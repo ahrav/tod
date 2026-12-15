@@ -10,7 +10,6 @@ use tod_core::records::{
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
-use crate::leases::guarded;
 use crate::ledger::{has_version_room, operation_id};
 use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
@@ -109,8 +108,11 @@ impl Kernel {
     /// the park's witness or the finish's wait check and stages before the step stores a payload. A step that
     /// continues or parks also checks each effect's store versions and compares the step's commit size with
     /// `TRANSACTION_BOUND` before it stores a payload. A park whose
-    /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
-    /// further look for its completion after the commit. A continuing or parking step and `request_effect`
+    /// new wait is born `Completed` lists that completion as handled. The task's one put reads its `woken` bit:
+    /// a park of a task whose bit is set stores it `Pending` with the bit clear, and a continuing step that
+    /// stores a new wait `Completed` beside a completion it does not list sets the bit. A wait this commit
+    /// stores `Open` takes one further look for its completion after the commit.
+    /// A continuing or parking step and `request_effect`
     /// share the checks in `plan_effect`. An effect whose stored operation is past `Intended` keeps the stored
     /// operation. A replacement of an `Intended` operation returns `Unavailable` after the `OutOfRange` check
     /// where exactly one of the effect and the stored operation names `owner`. A new or replacement intent to
@@ -372,6 +374,14 @@ impl Kernel {
             transaction = transaction.put(Record::Event(event), expect);
         }
         task.state = next;
+        // The task's one put answers its `woken` bit: a park stores a woken task `Pending` with the bit clear,
+        // and a continuing step whose new wait was born `Completed` beside an unlisted completion sets the bit.
+        if next == TaskState::Waiting && task.woken {
+            task.state = machines::task(next, TaskState::Pending, false)?;
+            task.woken = false;
+        } else if next == TaskState::Running && unlisted.is_some() {
+            task.woken = true;
+        }
         transaction = transaction.put(Record::Task(task), Expect::Version(version));
         let room = TRANSACTION_BOUND.saturating_sub(transaction.len());
         let mut counted = counted
@@ -404,7 +414,10 @@ impl Kernel {
     }
 
     /// A pending event that already carries the correlation id completes the wait in the registering commit
-    /// and is marked handled there, so an early completion stays observable until then. A wait this call stores
+    /// and is marked handled there, so an early completion stays observable until then. The registering commit
+    /// puts the task's row as the lease check read it, so a finish planned before it conflicts on the task's key
+    /// and reads the open waits again. If the finish commits first, registration retries: it returns the stored
+    /// state if the finish created the same wait, or `IllegalTransition` if the wait is absent. A wait this call stores
     /// `Open` takes one further look for a completion after the commit, under the fence of `lease`.
     /// The call returns the state that look settles or finds, or `Open` where the look finds no completion or
     /// its read or commit fails.
@@ -424,7 +437,7 @@ impl Kernel {
                 Some((stored, _)) if stored.task != task.id => Err(KernelError::WrongTask),
                 Some((stored, _)) => Ok(Registration::Found(stored.state)),
                 None if task.state != TaskState::Running => Err(KernelError::IllegalTransition),
-                None => return self.plan_registration(lease, &task, version, &wait),
+                None => return self.plan_registration(lease, task, version, &wait),
             };
             self.answer_under(task.id, version, answer)
         });
@@ -437,17 +450,23 @@ impl Kernel {
         })
     }
 
-    /// `version` must identify the `task` row that `leased` read.
+    /// `version` must identify the `task` row that `leased` read. The commit's one guard is the lease's fence,
+    /// and its puts are that row unchanged under `version`, the wait, and the completion where one is stored.
+    /// The task row's version guards which waits the task has; a plan that needs a wait still `Open` checks
+    /// that wait's row.
     fn plan_registration(
         &self,
         lease: &Lease,
-        task: &Task,
+        task: Task,
         version: u64,
         request: &WaitRequest,
     ) -> Result<Plan<Registration>, KernelError> {
-        let (new, completion) = self.new_wait(task, request)?;
+        let (new, completion) = self.new_wait(&task, request)?;
         let stored = new.clone();
-        let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);
+        let mut transaction = Transaction::new()
+            .fence(lease.task, lease.token)
+            .put(Record::Task(task), Expect::Version(version))
+            .put(Record::Wait(new), Expect::Absent);
         if let Some((event, event_version)) = completion {
             let expect = Expect::Version(event_version);
             transaction = transaction.put(Record::Event(event), expect);
@@ -584,13 +603,14 @@ impl Kernel {
         Ok(first.map(|(wait, version)| (wait.correlation_id, version)))
     }
 
-    /// One unfenced commit settles an `Open` wait under its version, marks a completion event handled and
-    /// returns a `Waiting` task to `Pending`. A completion is judged before the wait's state: the event must
-    /// exist, carry the wait's correlation id, stand in the wait's compartment and be unbound or bound to the
-    /// wait's task. A completion offered to a settled wait ends `Handled` and bound to the wait's task, in a
-    /// commit of the event alone, and the
-    /// call returns `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its
-    /// record and its store version, and a timeout offered to it answers `AlreadySettled` at any store time.
+    /// One unfenced commit settles an `Open` wait under its version, marks a completion event handled, returns
+    /// a `Waiting` task to `Pending` and puts a `Running` task whose `woken` bit is clear with the bit set; a
+    /// task in another state, or `Running` with the bit set, is checked at its version. A completion is judged
+    /// before the wait's state: the event must exist, carry the wait's correlation id, stand in the wait's
+    /// compartment and be unbound or bound to the wait's task. A completion offered to a settled wait ends
+    /// `Handled` and bound to the wait's task, in a commit of the event alone, and the call returns
+    /// `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its record and its
+    /// store version, and a timeout offered to it answers `AlreadySettled` at any store time.
     pub fn settle_wait(
         &self,
         correlation_id: CorrelationId,
@@ -610,7 +630,8 @@ impl Kernel {
     }
 
     /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction.
-    /// The fence judges the token of `lease.task` alone, so it guards the settlement of that task's waits.
+    /// The fence judges the token of `lease.task` alone, so it guards the settlement of that task's waits,
+    /// and the further look sets the bit of its running task under its verb's fence.
     fn settle_under(
         &self,
         lease: Option<&Lease>,
@@ -673,6 +694,12 @@ impl Kernel {
             transaction = match self.load::<Task>(&key)? {
                 Some((mut held, task_version)) if held.state == TaskState::Waiting => {
                     held.state = machines::task(held.state, TaskState::Pending, false)?;
+                    transaction.put(Record::Task(held), Expect::Version(task_version))
+                }
+                Some((mut held, task_version))
+                    if held.state == TaskState::Running && !held.woken =>
+                {
+                    held.woken = true;
                     transaction.put(Record::Task(held), Expect::Version(task_version))
                 }
                 Some((_, task_version)) => transaction.check(key, Expect::Version(task_version)),

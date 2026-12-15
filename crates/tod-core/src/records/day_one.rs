@@ -5,15 +5,15 @@
 //! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
 //! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
 //! write, and `schema_version` is the version of its form. `Task`'s two facts, `exposed` and `read_private`,
-//! stand before the common fields at level 1, which "The rules that keep stored bytes stable" in
-//! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose `Task` layout
-//! predates `exposed` and `read_private`: if the first two `scope` bytes are each 0 or 1, the decoder can read
-//! them as those flags and shift the remaining fields. A field added at a later level stands after
-//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it; the four fields of
-//! `Scope` behind `budget` joined its level 1 shape before the first deployment, as "`Scope` gains four fields in
-//! its level 1 shape" there has it. `Scope`'s `paused_at` stands behind those four at level 1 by the same rule,
-//! so a store whose `Scope` layout predates it is discarded too. Each `new` follows the rule under "What a
-//! record's constructor takes" in `docs/decisions/`.
+//! and its bit `woken` stand before the common fields at level 1, which "The rules that keep stored bytes
+//! stable" in `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose
+//! `Task` layout predates those fields: the decoder reads the first `scope` bytes as the missing flags and
+//! shifts the remaining fields, so an older body reads back as another task or fails to decode. A field added
+//! at a later level stands after `schema_version`, as "The rules that keep stored bytes stable" in
+//! `docs/decisions/` has it; the four fields of `Scope` behind `budget` joined its level 1 shape before the
+//! first deployment, as "`Scope` gains four fields in its level 1 shape" there has it. `Scope`'s `paused_at`
+//! stands behind those four at level 1 by the same rule, so a store whose `Scope` layout predates it is
+//! discarded too. Each `new` follows the rule under "What a record's constructor takes" in `docs/decisions/`.
 
 use super::{
     Alias, AliasSet, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
@@ -91,7 +91,11 @@ pub struct Event {
 /// task received untrusted content or committed a tool call that may return untrusted content: `bind` created
 /// the task from an event, `read` served it an event or a claim with `untrusted_origin` set, or `run_tool`
 /// committed its call. `read_private` is true once `read` served it a row whose compartment differs from the
-/// task's own. Both start false, and no kernel commit lowers either.
+/// task's own. Both start false, and no kernel commit lowers either. `woken` is true while a wait of the task
+/// settled as the task ran and no park has answered it: `settle_wait` sets it on a `Running` task, and so does a
+/// continuing step that stores a new wait `Completed` beside a completion it does not list. The next park that
+/// commits stores the task `Pending` and clears it. It starts false, every other commit keeps it as read, and it
+/// names no wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -103,6 +107,7 @@ pub struct Task {
     pub lease_expires_at: Option<Timestamp>,
     pub exposed: bool,
     pub read_private: bool,
+    pub woken: bool,
     pub scope: ScopeId,
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
@@ -333,6 +338,7 @@ impl Task {
             lease_expires_at: None,
             exposed: false,
             read_private: false,
+            woken: false,
             scope,
             compartment,
             created_at,
