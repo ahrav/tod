@@ -1034,7 +1034,7 @@ mod tests {
             self
         }
 
-        /// The store as the site's flags state it, with the row of `task()`, for `engine::witness::defines`.
+        /// The store as the site's flags state it, for `engine::witness::defines`.
         fn stored(&self, key: &Key) -> Option<Versioned> {
             let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
             let compartment = CompartmentId::of(scope);
