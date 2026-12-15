@@ -132,12 +132,16 @@ impl Snapshot {
         &self.destinations
     }
 
-    /// For each delivery id, the map keeps the last event that `events()` yields.
-    pub(super) fn events_by_delivery(&self) -> BTreeMap<(&SourceId, &DeliveryKey), &Event> {
-        let events = self.events();
-        let by_delivery =
-            events.map(|event| ((event.delivery_id.source(), event.delivery_id.key()), event));
-        by_delivery.collect()
+    /// Each delivery id with exactly one stored event maps to that event, and each id with more maps to `None`.
+    pub(super) fn events_by_delivery(&self) -> BTreeMap<(&SourceId, &DeliveryKey), Option<&Event>> {
+        let mut by_delivery = BTreeMap::new();
+        for event in self.events() {
+            let delivery = by_delivery.entry((event.delivery_id.source(), event.delivery_id.key()));
+            delivery
+                .and_modify(|one| *one = None)
+                .or_insert(Some(event));
+        }
+        by_delivery
     }
 
     pub(super) fn held_write(&self, operation: &Operation) -> Option<&HeldWrite> {

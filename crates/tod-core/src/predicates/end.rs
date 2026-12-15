@@ -163,6 +163,8 @@ pub fn end_work(last: &Snapshot, expected: &ExpectedWork) -> Tally {
     check.tally
 }
 
+/// `event_of` selects an event only when exactly one stored event matches the row's delivery id and that event's
+/// `correlation_id` is `None`.
 fn work<'a>(
     last: &'a Snapshot,
     expected: &ExpectedWork,
@@ -171,7 +173,7 @@ fn work<'a>(
     use OperationState::{Confirmed, Unknown};
     let events = last.events_by_delivery();
     let event_of = |row: &Row| {
-        let event = *events.get(&(row.delivery.source(), row.delivery.key()))?;
+        let event = (*events.get(&(row.delivery.source(), row.delivery.key()))?)?;
         event.correlation_id.is_none().then_some(event)
     };
     let row_operation = |task: TaskId, to: &DestinationId| {
@@ -246,7 +248,9 @@ mod tests {
         Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, at, correlation,
         delivery, destination, event_id, functions, operation_id, receipt, source, task_id,
     };
-    use super::super::{Concern, HeldWrite, Tally, check_end, i1_a, i3_a};
+    use super::super::{
+        Concern, HeldWrite, Tally, Violation, check_end, check_state, i1_a, i1_c, i3_a,
+    };
     use super::{
         ExpectedWork, PlannedTask, Row, RowKind, end_intake, end_operations, end_waits, end_work,
     };
@@ -825,6 +829,58 @@ mod tests {
         fixture.event(10, ("alpha", "r7"), EventStatus::Pending, Some(4), None);
         fixture.operation(4, MAIL, state, None);
         fixture
+    }
+
+    #[test]
+    fn a_planned_row_whose_delivery_has_two_events_has_no_event_in_either_key_order() {
+        let r2 = Concern::Delivery(delivery("alpha", "r2"));
+        for (key, planned, clause, concern) in [
+            ("r1", 2, "I6.i", Concern::Planned(0)),
+            ("r2", 1, "I6.g", r2),
+        ] {
+            for (id, bound, correlated) in [0, 10]
+                .into_iter()
+                .flat_map(|id| [None, Some(planned), Some(5)].map(|bound| (id, bound)))
+                .flat_map(|(id, bound)| [None, Some(4)].map(|by| (id, bound, by)))
+            {
+                let case =
+                    format!("{key}: event {id}, bound to {bound:?}, correlation {correlated:?}");
+                let mut fixture = final_state();
+                fixture.task(5, TaskState::Running, 1);
+                let handled = EventStatus::Handled;
+                fixture.event(id, ("alpha", key), handled, bound, correlated);
+                let last = fixture.snapshot();
+                let ended = Violation::new("end_work", clause, concern.clone());
+                assert_eq!(end_work(&last, &expected()).violations, [ended], "{case}");
+                let twice = Concern::Delivery(delivery("alpha", key));
+                let twice = Violation::new("i1_c", "I1.c", twice);
+                assert_eq!(i1_c(&last).violations, [twice], "{case}");
+                assert!(end_intake(&last).is_clean(), "{case}");
+                if correlated.is_none() {
+                    assert_only(&check_state(&last), "I1.c");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_task_whose_first_row_has_two_events_exempts_no_operation() {
+        let mut plan = expected();
+        plan.tasks[3]
+            .rows
+            .push(row("r7", RowKind::Effect(destination(MAIL))));
+        let open = Concern::Key(Key::Operation(operation_id(4, MAIL)));
+        for (id, bound) in [0, 11]
+            .into_iter()
+            .flat_map(|id| [None, Some(4)].map(|bound| (id, bound)))
+        {
+            let mut fixture = later_row(OperationState::Intended);
+            fixture.event(id, ("alpha", "r6"), EventStatus::Handled, bound, None);
+            let tally = end_operations(&fixture.snapshot(), &plan);
+            assert_violation(&tally, "end_operations", "I2.m", &open);
+            let exempt = tally.accepted_count("operation_of_blocked_task");
+            assert_eq!(exempt, 0, "event {id}, bound to {bound:?}");
+        }
     }
 
     #[test]

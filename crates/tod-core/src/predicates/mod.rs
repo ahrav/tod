@@ -19,7 +19,7 @@ pub use end::{
     ExpectedWork, PlannedTask, Row, RowKind, end_intake, end_operations, end_waits, end_work,
 };
 pub use snapshot::{DestinationLog, HeldWrite, RecordDiff, Snapshot, SourceLog};
-pub use state::{i1_a, i1_b, i3_a, i5_e};
+pub use state::{i1_a, i1_b, i1_c, i3_a, i5_e};
 pub use step::{i2_a, i3_c, i3_d, i6_c, i6_h};
 
 use crate::records::{DeliveryId, Key, SourceId};
@@ -137,7 +137,8 @@ impl Check {
 }
 
 pub fn check_state(snapshot: &Snapshot) -> Tally {
-    i1_a(snapshot).join(i1_b(snapshot)).join(i3_a(snapshot))
+    let tally = i1_a(snapshot).join(i1_b(snapshot));
+    tally.join(i1_c(snapshot)).join(i3_a(snapshot))
 }
 
 pub fn check_step(before: &Snapshot, after: &Snapshot) -> Tally {
@@ -170,7 +171,10 @@ mod tests {
             entries.sort_unstable();
             entries
         };
-        assert_eq!(names(check_state(&empty)), zero(&["i1_a", "i1_b", "i3_a"]));
+        assert_eq!(
+            names(check_state(&empty)),
+            zero(&["i1_a", "i1_b", "i1_c", "i3_a"])
+        );
         let step = check_step(&empty, &empty);
         assert_eq!(names(step), zero(&["i3_c", "i3_d", "i6_h", "i2_a"]));
         let end = check_end(&empty, &ExpectedWork::default());

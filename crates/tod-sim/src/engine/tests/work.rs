@@ -998,21 +998,23 @@ fn episodes_1_and_4_fire_by_whether_the_plan_cancels_the_dispatching_task() {
 enum End {
     Passes,
     AtEndWork,
+    AtI1c,
 }
 
-/// Asserts that `scenario`'s task reads as not planned for cancellation under each episode's profile: episode 1
-/// fires and episode 4 does not. The run then passes or ends at `end_work`, whose plan row the stored events
-/// may leave unmet.
+/// With `Oracle::Off`, `fired` returning `Some(1)` for episode 1 and `None` for episode 4 indicates that the task
+/// falls outside the cancellation plan.
 fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8]) -> Scenario) {
     for episode in [1, 4] {
         let (episodes, seed) = aimed(episode);
-        let report = run(scenario(episodes), CASE, seed, Oracle::On);
+        let unjudged = run(scenario(episodes), CASE, seed, Oracle::Off);
         let expected = (episode == 1).then_some(1);
-        assert_eq!(fired(&report), expected, "{name}, episode {episode}");
+        assert_eq!(fired(&unjudged), expected, "{name}, episode {episode}");
+        let report = run(scenario(episodes), CASE, seed, Oracle::On);
         let at_end_work = |failure: &Failure| matches!(&failure.id, FailureId::End { name, .. } if name == "end_work");
         let ended = match report.failure.as_ref() {
             None => Some(End::Passes),
             Some(failure) if at_end_work(failure) => Some(End::AtEndWork),
+            Some(failure) if failure.id == FailureId::Clause("I1.c".into()) => Some(End::AtI1c),
             Some(_) => None,
         };
         assert_eq!(
@@ -1075,8 +1077,9 @@ fn host_put(ctx: &SlotContext, record: Record, version: Option<u64>) {
 
 #[test]
 fn a_planned_delivery_with_two_events_names_no_cancelled_task_in_either_key_order() {
-    for (twin_first, end) in [(false, End::AtEndWork), (true, End::Passes)] {
-        reads_as_not_cancelled("two events of one delivery", end, |episodes| {
+    for twin_first in [false, true] {
+        let name = format!("two events of one delivery, the second first {twin_first}");
+        reads_as_not_cancelled(&name, End::AtI1c, |episodes| {
             let twin = move |ctx: &mut SlotContext| {
                 let snapshot = ctx.world().snapshot();
                 let mut stored = events_of(&snapshot, "k0");

@@ -1836,7 +1836,7 @@ pub enum Point<'a> {
     },
 }
 
-/// The oracle's one evaluation entry. A change runs the three state functions on `after`; where a stored record
+/// The oracle's one evaluation entry. A change runs the four state functions on `after`; where a stored record
 /// or its version differs from `before`, the four step functions and, under a fenced verb, `i6_c`; then the
 /// call rules it carries. A probe runs `i5_e`, and the end the four end conditions. The counts join `report`,
 /// and the first violation, where `report` holds no failure yet, becomes its failure, whose detail names every
