@@ -51,8 +51,12 @@ write the commit makes. A trigger fires only where one put is the defining write
 store would apply that put apart from the lease's fence: the put's `Expect` holds against the stored version,
 and every guard of the commit holds except the fence that carries the lease's task and token.
 
-`witness::defines` reads the stored row of the lease's task once and takes that row's `serves` value and its
-compartment. Where the store holds no row of the lease's task, the commit defines nothing, since the kernel
+`witness::defines` reads the stored row of the lease's task first and takes that row's `serves` value and its
+compartment; it reads that row again where the owner rule of the `request_effect` arm judges a stored
+operation of the lease's task and the row serves a finding, since the rule then reads the stored owner's row,
+and where the read of the guards meets a check of that task's key or a fence of that task under another
+token, for the stored version or token.
+Where the store holds no row of the lease's task, the commit defines nothing, since the kernel
 builds no commit of these verbs without that row. A commit that puts the lease's task row with another
 `serves` value or in another compartment than the stored row's defines nothing, for all three verbs: clause
 I2.a holds the owner row of an operation to its `serves` value and its compartment across a commit, the
@@ -90,8 +94,10 @@ would count the fence.
   matches stood pending at the verb's start mark: the engine reads that at the mark, through the world with
   the oracle on and off alike, as the wait absent and a `Pending` event of its correlation id in the
   compartment of the lease's task row, unbound or bound to the lease's task. The read walks the
-  pending-correlation index page by page to the first such event or to a short page, so it reads every
-  pending event of the correlation id, as the registration rule scans every event of the start snapshot. And
+  pending-correlation index page by page and ends at the first such event or at a short page, and the
+  registration rule's scan of the start snapshot's events ends at its first match as well: where no event
+  matches, the read has read every pending event of the correlation id and the rule every event of the start
+  snapshot. And
   the commit puts no event as `Handled` under the wait's correlation id, with any task or none and in any
   compartment (`ports::Call::handled`). The kernel completes a registration over such a completion. The
   applied form of an `Open` creation over a completion pending at the start mark fails I3.b, and the applied
@@ -164,10 +170,11 @@ Two limits stand. A fenced put of the lease's task's own stored intent, unchange
 mark ahead of the kernel's call still takes the episode and counts `row13.request_effect`: the reference
 kernel's own repeated request puts an `Intended` operation over an `Intended` one, and the engine cannot tell
 the two by state. A commit that a put other than the defining one dooms takes the episode as well, as the
-paragraph above states. So does a commit that puts another record than the lease's task row in another
-compartment beside its defining write: a trigger compares the compartment of the defining put, of the
-completion it consumes and of a put of the lease's task row, and the proposed-side case holds one such
-commit, with a second wait, as a control.
+paragraph above states. So does a commit that puts in another compartment, beside its defining write, a
+record that the trigger leaves unread: a trigger compares the compartment of the defining put, of the
+completion it consumes and of a put of the lease's task row, an `Open` creation defines nothing beside an
+event put as `Handled` under its wait's correlation id in any compartment, and the proposed-side case holds
+one commit with an unread put, a second wait in another compartment, as a control.
 
 The classifier names the fields of each clause one by one, so a proposal that the oracle's clauses would
 refuse on another field can still define, and the first ticket of the rig's next cycle judges a fenced
