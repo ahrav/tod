@@ -93,7 +93,10 @@ pub enum Deliverer {
     Uncertain,
 }
 
-/// The connection that delivered `event`. `event.delivered_by` takes precedence over `cursor`.
+/// The delivery origin of `event`. `event.delivered_by` takes precedence over `cursor`.
+///
+/// `cursor` is the stored cursor the caller read for the source of `event.delivery_id`, or `None` where the store
+/// holds none.
 ///
 /// `deliverer` returns `Inferred(intake)` when `event.delivered_by` is `DeliveredBy::Unrecorded` and `cursor`
 /// matches the source in `event.delivery_id`. Inferring `intake` requires every registered source to belong to
@@ -151,17 +154,16 @@ mod tests {
             delivered_by: DeliveredBy::Internal,
             ..event.clone()
         };
-        assert_eq!(
-            deliverer(&internal, Some(&own), &intake),
-            Deliverer::Internal
-        );
         let tracker = ConnectionId::new("tracker").unwrap();
         let named = Event {
             delivered_by: DeliveredBy::Connection(tracker.clone()),
             ..event.clone()
         };
         let recorded = Deliverer::Recorded(tracker);
-        assert_eq!(deliverer(&named, Some(&own), &intake), recorded);
+        for handed in [Some(&own), Some(&other), None] {
+            assert_eq!(deliverer(&internal, handed, &intake), Deliverer::Internal);
+            assert_eq!(deliverer(&named, handed, &intake), recorded);
+        }
         let same = Event {
             delivered_by: DeliveredBy::Connection(intake.clone()),
             ..event

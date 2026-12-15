@@ -36,6 +36,11 @@ pub const FORM_LEVEL: SchemaVersion = {
     highest
 };
 
+const _: () = assert!(
+    FORM_LEVEL.get() == 2,
+    "decode reads every tag below a kind's level through the level 1 copies"
+);
+
 /// The failures of `encode`, `decode` and `Key::from_bytes`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
