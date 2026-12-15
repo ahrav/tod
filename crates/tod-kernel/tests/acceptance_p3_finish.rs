@@ -20,6 +20,7 @@ use tod_core::ports::record_store::{
     PendingSummary, Put, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
     Versioned,
 };
+use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId,
     DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, IntakeFailure,
@@ -33,7 +34,7 @@ use tod_core::verbs::{
 use tod_kernel::{CheckStage, Kernel, KernelError};
 
 use support::{
-    Handoff, Hooked, NoScan, Rig, START, Stream, arrival, assert_refused,
+    BlobLog, Handoff, Hooked, NoScan, Rig, START, Stream, arrival, assert_refused,
     assert_refused_after_hook, kernel_of, peer_put, snapshot, tod_seed, tracker, wait_on,
 };
 
@@ -115,6 +116,20 @@ impl Fx {
         let store = Hooked::over(self.rig.worker_store());
         let kernel = kernel_of(&self.rig, store.clone(), self.rig.destination.clone());
         (kernel, store)
+    }
+
+    /// The returned `BlobLog` records only payload puts from the hooked worker's kernel.
+    fn logged(&self) -> (Kernel, Arc<Hooked>, Arc<BlobLog>) {
+        let (store, blobs) = (
+            Hooked::over(self.rig.worker_store()),
+            BlobLog::over(&self.rig),
+        );
+        let mut ports: Ports = self.rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        ports.destination = self.rig.destination.clone();
+        ports.blob_store = blobs.clone();
+        let worker = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        (Kernel::new(ports, worker), store, blobs)
     }
 
     fn probed(&self, fault: bool) -> (Kernel, Arc<Probe>, Arc<Hooked>) {
@@ -2247,7 +2262,7 @@ mod acceptance {
             }
             fx.time_out(settled);
             let version = fx.rig.task(lease.task).1;
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let (peer, _) = fx.worker();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let handed = handoff.clone();
@@ -2303,6 +2318,7 @@ mod acceptance {
             }
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "{rule}: no plan reaches a commit");
+            assert_eq!(blobs.stored(), vec![], "{rule}: no plan puts a payload");
         }
 
         /// A peer dispatches the first of 63 effects after a continuing step reads its stored `Intended`
@@ -2318,15 +2334,25 @@ mod acceptance {
                 fx.kernel().request_effect(&lease, named[0].clone()),
                 Ok(first)
             );
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let commits = applied(&hooked);
             let (peer, _) = fx.worker();
             let held = lease.clone();
             hooked.after_get(Key::Operation(first), move || {
                 assert_eq!(peer.dispatch(&held, first), Ok(OperationState::Confirmed));
             });
-            assert_eq!(kernel.commit_step(&lease, proceed(vec![], named)), Ok(()));
+            let step = proceed(vec![], named.clone());
+            assert_eq!(kernel.commit_step(&lease, step), Ok(()));
             assert_eq!(hooked.ran().after_get, 1, "the peer's dispatch ran");
+            let mut puts = blobs.stored();
+            puts.sort();
+            let mut fitting: Vec<_> = named[1..]
+                .iter()
+                .map(|request| (fx.home(), request.payload.clone()))
+                .collect();
+            fitting.sort();
+            assert_eq!(puts.len(), 62, "the plan that fits puts 62 payloads");
+            assert_eq!(puts, fitting, "the plan over the bound puts none");
             assert_eq!(fx.rig.operation(first).state, OperationState::Confirmed);
             let commits = commits.lock().unwrap();
             let [commit] = &commits[..] else {
@@ -2366,7 +2392,7 @@ mod acceptance {
             let own = fx.rig.event(rebound);
             let mut moved = own.clone();
             moved.task = Some(other.task);
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let (put, handed) = (peer_put(&fx.rig, Record::Event(moved)), handoff.clone());
             let key = Key::Event(rebound);
@@ -2417,6 +2443,7 @@ mod acceptance {
             );
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "{rule}: no plan reaches a commit");
+            assert_eq!(blobs.stored(), vec![], "{rule}: no plan puts a payload");
         }
 
         /// The `Park` step lists 63 events to handle, including a pending completion for an open wait its task
@@ -2702,7 +2729,7 @@ mod acceptance {
             let lease = fx.task(Serves::Goal);
             let handled = bound_events(&fx, lease.task, 62);
             let moved = handled[stream.index(62)];
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let handoff = Handoff::new();
             for _ in 0..8 {
                 let put = peer_put(&fx.rig, Record::Event(fx.rig.event(moved)));
@@ -2724,6 +2751,11 @@ mod acceptance {
             );
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "the call ends before any commit attempt");
+            assert_eq!(
+                blobs.stored(),
+                vec![],
+                "none of the eight plans puts a payload"
+            );
         }
 
         /// For both a park and a continuing step, the size check returns `TooLarge` before any commit attempt when
