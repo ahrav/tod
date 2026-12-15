@@ -356,8 +356,7 @@ mod tests {
     use super::*;
     use tod_core::records::{CompartmentId, ContentHash, CorrelationId, ScopeId, SubjectId};
 
-    #[test]
-    fn largest_fast_path_event_fits_with_all_optional_fields() {
+    fn widest_event(subjects: usize) -> Record {
         let at = Timestamp::from_millis(0);
         let scope = ScopeId::mint(at, 0).unwrap();
         let source = SourceId::new(&"s".repeat(SourceId::MAX_LEN)).unwrap();
@@ -372,10 +371,21 @@ mod tests {
             CompartmentId::of(scope),
             Timestamp::from_millis(u64::MAX),
         );
-        event.subjects = vec![SubjectId::mint(at, 0).unwrap(); ALWAYS_FITS];
+        event.subjects = vec![SubjectId::mint(at, 0).unwrap(); subjects];
         event.task = TaskId::mint(at, 0);
         event.correlation_id = CorrelationId::mint(at, 0);
         event.delivered_by = DeliveredBy::Connection(ConnectionId::new("intake").unwrap());
-        assert!(encode(&Record::Event(event)).is_ok());
+        Record::Event(event)
+    }
+
+    #[test]
+    fn largest_fast_path_event_fits_with_all_optional_fields() {
+        assert!(encode(&widest_event(ALWAYS_FITS)).is_ok());
+    }
+
+    /// Sixteen subjects encode as 256 bytes, the margin of `ALWAYS_FITS`.
+    #[test]
+    fn an_event_one_margin_past_the_fast_path_passes_the_body() {
+        assert!(encode(&widest_event(ALWAYS_FITS + 16)).is_err());
     }
 }

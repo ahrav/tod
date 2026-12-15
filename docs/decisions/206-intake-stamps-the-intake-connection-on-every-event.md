@@ -28,7 +28,10 @@ the three entries stands.
   `admissible` takes an event of up to `ALWAYS_FITS` subjects without encoding it, on a margin of 256 bytes for the
   fixed fields; the stamp takes 8 of those bytes, `02 06` and the six bytes of `intake`, and the largest such event
   with every optional field still encodes inside the bound, so `ALWAYS_FITS` keeps its value. The unit case
-  `intake::tests::largest_fast_path_event_fits_with_all_optional_fields` builds that event with the stamp.
+  `intake::tests::largest_fast_path_event_fits_with_all_optional_fields` builds that event with the stamp. A second
+  unit case, `intake::tests::an_event_one_margin_past_the_fast_path_passes_the_body`, builds the same event with 16
+  subjects more, the 256 bytes of the margin, and reads that it passes the bound: the mutation stage's run left
+  alive two mutants of the constant that cut the fast path to 0 and to 220 subjects, and each fails that case.
 - **W14.** A verb that puts an event it read stores the value it read, so an event that a fixture or an earlier
   build stored with `DeliveredBy::Unrecorded` keeps it. The four binders (`bind`, `register_wait`, a step's new wait
   and `settle_wait`) already put the event they read with named fields changed, and this change leaves each as it
