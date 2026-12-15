@@ -1,0 +1,158 @@
+//! `begin_run` stores a run's checkpoint: the wake context and the probes of the task's jobs as lines of ids and
+//! state names. The first committed checkpoint of a run stands, and a later call returns its id.
+
+use tod_core::ports::sandbox::Presence;
+use tod_core::records::{CorrelationId, Cost, OperationState, RunId, TraceId, WaitState};
+use tod_core::trace::{TraceContext, TraceError, TraceLabel, run_entry_id};
+use tod_core::verbs::{Lease, WakeContext};
+
+use crate::trace::{Written, kind_only};
+use crate::{Kernel, KernelError};
+
+impl Kernel {
+    /// `begin_run` returns the same checkpoint id for every successful call with the same `run`, and the
+    /// first committed checkpoint of the run stays its checkpoint. `jobs` holds each of the task's jobs with its
+    /// probe. The lease read of `renew` comes first, in its order, and no fence guards the write. A call that
+    /// finds no checkpoint returns the refusal of `wake_context`, `Denied(Read)` among them, as given, and
+    /// otherwise stores the rendered lines in the task row's compartment with cost zero and no version. A port
+    /// failure of that write keeps its kind alone, with an empty detail, and a failed key read is `Unavailable`.
+    pub fn begin_run(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        jobs: &[(CorrelationId, Presence)],
+    ) -> Result<TraceId, KernelError> {
+        let (task, version) = self.running(lease)?;
+        let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
+        if self
+            .run_entry(id, &task, run, TraceLabel::Checkpoint)?
+            .is_some()
+        {
+            self.admitted(lease, (task, version))?;
+            return Ok(id);
+        }
+        let mut wake = self.wake_context(lease.task)?;
+        let home = wake.task.compartment;
+        let foreign = wake.operations.iter().any(|row| row.compartment != home)
+            || wake.waits.iter().any(|row| row.compartment != home);
+        if foreign {
+            return Err(KernelError::WrongTask);
+        }
+        let zero = Cost::from_billionths(0);
+        let placed = &wake.task;
+        let context = TraceContext::new(placed.id, run, zero, placed.scope, placed.compartment);
+        let refused = KernelError::Trace(TraceError::PromptTooLarge);
+        let bytes = checkpoint(&mut wake, jobs).ok_or(refused)?;
+        drop(wake);
+        let kind = TraceLabel::Checkpoint.kind();
+        let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
+        if wrote.map_err(kind_only)? != Written::New
+            && self
+                .run_entry(id, &task, run, TraceLabel::Checkpoint)?
+                .is_none()
+        {
+            return Err(KernelError::Contended);
+        }
+        Ok(id)
+    }
+}
+
+/// The checkpoint's lines, in order: operations stored `Unknown`, then `Dispatched`; jobs probed unknown, then
+/// gone; operations `Intended`, `Failed` and `Confirmed`; jobs probed live; `Open` waits, then the others; the
+/// pending events. Within each group, operations, waits and events appear in ascending id order and jobs keep
+/// their input order. A line is a kind word, the id in lowercase hexadecimal at full width, the state's variant
+/// name and a line feed. `checkpoint` sorts `wake.operations`, `wake.waits` and `wake.pending_events` in place
+/// even when buffer reservation fails and `checkpoint` returns `None`.
+fn checkpoint(wake: &mut WakeContext, jobs: &[(CorrelationId, Presence)]) -> Option<Vec<u8>> {
+    wake.operations.sort_unstable_by_key(|row| row.id);
+    wake.waits
+        .sort_unstable_by_key(|wait| (wait.state != WaitState::Open, wait.correlation_id));
+    wake.pending_events.sort_unstable();
+    let mut len = 0_usize;
+    lines(wake, jobs, &mut |kind, id, state| {
+        len = len.saturating_add(kind.len() + 2 * id.len() + state.len() + 3);
+    });
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    lines(wake, jobs, &mut |kind, id, state| {
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.push(b' ');
+        for byte in id {
+            bytes.push(HEX[usize::from(byte >> 4)]);
+            bytes.push(HEX[usize::from(byte & 15)]);
+        }
+        bytes.push(b' ');
+        bytes.extend_from_slice(state.as_bytes());
+        bytes.push(b'\n');
+    });
+    Some(bytes)
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+type Line<'a> = dyn FnMut(&str, &[u8], &str) + 'a;
+
+/// `checkpoint` uses the same line sequence to size and write the output buffer.
+fn lines(wake: &WakeContext, jobs: &[(CorrelationId, Presence)], line: &mut Line<'_>) {
+    let operations = |line: &mut Line<'_>, states: &[OperationState]| {
+        for &state in states {
+            for row in wake.operations.iter().filter(|row| row.state == state) {
+                line("operation", row.id.as_bytes(), operation_state(state));
+            }
+        }
+    };
+    let probed = |line: &mut Line<'_>, probes: &[Presence]| {
+        for &presence in probes {
+            for (id, _) in jobs.iter().filter(|(_, probe)| *probe == presence) {
+                line("job", &id.to_bytes(), presence_name(presence));
+            }
+        }
+    };
+    operations(line, &[OperationState::Unknown, OperationState::Dispatched]);
+    probed(line, &[Presence::Unknown, Presence::Gone]);
+    let settled = [
+        OperationState::Intended,
+        OperationState::Failed,
+        OperationState::Confirmed,
+    ];
+    operations(line, &settled);
+    probed(line, &[Presence::Live]);
+    for wait in &wake.waits {
+        let id = wait.correlation_id.to_bytes();
+        line("wait", &id, wait_state(wait.state));
+    }
+    for id in &wake.pending_events {
+        line("event", &id.to_bytes(), "Pending");
+    }
+}
+
+const fn operation_state(state: OperationState) -> &'static str {
+    match state {
+        OperationState::Intended => "Intended",
+        OperationState::Dispatched => "Dispatched",
+        OperationState::Confirmed => "Confirmed",
+        OperationState::Failed => "Failed",
+        OperationState::Unknown => "Unknown",
+    }
+}
+
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+const fn presence_name(presence: Presence) -> &'static str {
+    match presence {
+        Presence::Unknown => "Unknown",
+        Presence::Gone => "Gone",
+        Presence::Live => "Live",
+    }
+}
+
+const fn wait_state(state: WaitState) -> &'static str {
+    match state {
+        WaitState::Open => "Open",
+        WaitState::Completed => "Completed",
+        WaitState::TimedOut => "TimedOut",
+        WaitState::Cancelled => "Cancelled",
+    }
+}

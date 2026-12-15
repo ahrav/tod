@@ -62,14 +62,7 @@ impl Kernel {
     /// `LeaseLost`, `renew` returns `TaskCancelled` if a fresh read finds the task in `TaskState::Cancelled`.
     pub fn renew(&self, lease: &Lease) -> Result<Lease, KernelError> {
         let renewed = self.attempt(|| {
-            let held = self.fetch::<Task>(Key::Task(lease.task))?;
-            if held.0.state == TaskState::Cancelled {
-                return Err(KernelError::TaskCancelled);
-            }
-            let (mut task, version) = self.fenced(lease, held)?;
-            if task.state != TaskState::Running {
-                return Err(KernelError::IllegalTransition);
-            }
+            let (mut task, version) = self.running(lease)?;
             let expires_at = lease_expiry(self.now()?)?;
             task.lease_expires_at = Some(expires_at);
             let put = Transaction::new()
@@ -91,6 +84,21 @@ impl Kernel {
     fn cancelled(&self, task: TaskId) -> bool {
         self.fetch::<Task>(Key::Task(task))
             .is_ok_and(|(task, _)| task.state == TaskState::Cancelled)
+    }
+
+    /// The lease read of `renew`, in its order: an absent task is `NotFound`, a cancelled one `TaskCancelled`,
+    /// a stale token `LeaseLost`, a token no claim granted `NotLeased`, and a task that is not `Running`
+    /// `IllegalTransition`. It returns the task with its store version.
+    pub(crate) fn running(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
+        let held = self.fetch::<Task>(Key::Task(lease.task))?;
+        if held.0.state == TaskState::Cancelled {
+            return Err(KernelError::TaskCancelled);
+        }
+        let held = self.fenced(lease, held)?;
+        if held.0.state != TaskState::Running {
+            return Err(KernelError::IllegalTransition);
+        }
+        Ok(held)
     }
 
     /// `leased` returns the task with the store version from the same fetch, once the lease's token holds.

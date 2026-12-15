@@ -6,7 +6,7 @@ use std::fmt;
 use crate::port_error::PortError;
 use crate::records::{
     Bounded, CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Locator,
-    ModelVersion, RunId, ScopeId, TaskId, TraceKind,
+    ModelVersion, RunId, ScopeId, TaskId, Timestamp, TraceId, TraceKind,
 };
 
 /// The format number `Manifest::to_bytes` writes first; `Manifest::from_bytes` refuses a higher one. The number
@@ -22,18 +22,23 @@ pub const MANIFEST_FORMAT: u64 = 1;
 /// [`MANIFEST_FORMAT`] in the same commit, and a reader of the earlier format refuses the new manifests as newer.
 pub const MAX_MANIFEST_LEN: usize = 1 << 20;
 
-/// The three kind labels this unit names. Of them the trace methods act on `request` alone: a rebuild reads only
-/// an entry of that kind, and `Kernel::record_model_request` writes it. `Kernel::record_trace` takes any valid
-/// `TraceKind`, and an entry of any kind can be a part of a request.
+/// Each label has a stable string representation in the digest computed by [`run_entry_id`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceLabel {
     /// A model request, whose payload is a manifest.
     Request,
     /// A model's output.
     Output,
+    /// A model output whose successor input committed first.
+    LateOutput,
     /// A checkpoint. The step's checkpoint entry carries this label through the fenced step commit; a host can
-    /// also record a checkpoint of its own through `Kernel::record_trace`.
+    /// also record a checkpoint of its own through `Kernel::record_trace`, and `Kernel::begin_run` records a
+    /// run's checkpoint at position 0.
     Checkpoint,
+    /// The bytes a run appended for one model turn.
+    Input,
+    /// A model turn's fault: the payload is the fault class's fixed name.
+    Fault,
 }
 
 impl TraceLabel {
@@ -42,7 +47,10 @@ impl TraceLabel {
         match self {
             Self::Request => "request",
             Self::Output => "output",
+            Self::LateOutput => "late-output",
             Self::Checkpoint => "checkpoint",
+            Self::Input => "input",
+            Self::Fault => "fault",
         }
     }
 
@@ -53,6 +61,41 @@ impl TraceLabel {
     pub fn kind(self) -> TraceKind {
         TraceKind::new(self.as_str()).expect("each trace label is a valid kind label")
     }
+}
+
+/// The version byte that opens the input of [`run_entry_id`]'s digest. A change of the framing takes a new version.
+const RUN_ENTRY_ENCODING: u8 = 1;
+
+/// The id of `run`'s entry under `label` at `position`: `TraceId::mint(t, draw)`, where `t` is the run id's time
+/// part (its bytes 0 to 5 as big-endian milliseconds) and `draw` the first 16 bytes, as a big-endian number, of
+/// the BLAKE3 digest of the version byte and then each field as its length in 8 little-endian bytes and its
+/// bytes: the label's text, the run id's 16 bytes and `position` in 8 little-endian bytes. The id's bytes 0 to 5
+/// are the run id's, and its bytes 6 to 15 are the digest's. Positions count from 0, and a model turn's entries
+/// share their turn's position, so a second kernel handle finds a run's entries by key.
+///
+/// # Panics
+///
+/// Never: six bytes of milliseconds lie inside the 48-bit time range of an id.
+#[must_use]
+pub fn run_entry_id(run: RunId, label: TraceLabel, position: u64) -> TraceId {
+    let run = run.to_bytes();
+    let mut frame = [0; 1 + 3 * 8 + TraceKind::MAX_LEN + 16 + 8];
+    frame[0] = RUN_ENTRY_ENCODING;
+    let mut end = 1;
+    for field in [label.as_str().as_bytes(), &run, &position.to_le_bytes()] {
+        frame[end..end + 8].copy_from_slice(&(field.len() as u64).to_le_bytes());
+        end += 8;
+        frame[end..end + field.len()].copy_from_slice(field);
+        end += field.len();
+    }
+    let digest = blake3::hash(&frame[..end]);
+    let mut head = [0; 16];
+    head.copy_from_slice(&digest.as_bytes()[..16]);
+    let mut millis = [0; 8];
+    millis[2..].copy_from_slice(&run[..6]);
+    let at = Timestamp::from_millis(u64::from_be_bytes(millis));
+    TraceId::mint(at, u128::from_be_bytes(head))
+        .expect("a run id's time part lies inside the id range")
 }
 
 /// The values a trace entry takes from its caller, the host. The kernel copies them into the entry as given:
@@ -526,6 +569,7 @@ mod tests {
     use super::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel,
     };
+    use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{ContentHash, EventId, EvidenceRef, TraceId};
 
     const EVENT: [u8; 16] = [
@@ -819,11 +863,117 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_gives_back_the_fields_it_was_built_from() {
+        let manifest = golden();
+        assert_eq!(manifest.parts().len(), 4);
+        let event = EvidenceRef::Event(EventId::from_bytes(EVENT));
+        let parts = [
+            event,
+            EvidenceRef::Trace(TraceId::from_bytes(TRACE)),
+            EvidenceRef::Blob(ContentHash::of(b"blob part")),
+            event,
+        ];
+        assert_eq!(
+            manifest.parts(),
+            parts,
+            "the parts by identity, in the order given"
+        );
+        assert_eq!(manifest.breakpoints(), [1, 3, 4]);
+        assert_eq!(manifest.total_len(), 300);
+        assert_eq!(hex(manifest.prompt_hash().as_bytes()), PROMPT);
+    }
+
+    #[test]
+    fn each_refusal_has_its_text() {
+        let newer = ManifestError::NewerFormat {
+            stored: 2,
+            reader: 1,
+        };
+        for (error, text) in [
+            (
+                ManifestError::BreakpointsNotRising,
+                "the breakpoints do not rise strictly from at least 1",
+            ),
+            (
+                ManifestError::BreakpointPastParts,
+                "a breakpoint passes the count of parts",
+            ),
+            (newer, "the manifest is at format 2, above the reader's 1"),
+            (ManifestError::Malformed, "the bytes are no manifest"),
+            (
+                ManifestError::NotItsHash,
+                "the manifest's bytes do not match their hash",
+            ),
+            (
+                ManifestError::TooLong,
+                "the manifest is longer than 1048576 bytes",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
+        let port = PortError::new(PortErrorKind::Refused, "busy");
+        let length = TraceError::LengthMismatch {
+            stated: 3,
+            actual: 1 << 64,
+        };
+        for (error, text) in [
+            (TraceError::UnknownTrace, "no trace entry has that id"),
+            (
+                TraceError::NotARequest,
+                "the trace entry is no model request",
+            ),
+            (
+                TraceError::MalformedManifest(ManifestError::Malformed),
+                "the manifest is malformed: the bytes are no manifest",
+            ),
+            (TraceError::MissingManifest, "the manifest blob is missing"),
+            (TraceError::MissingPart(2), "part 2 is missing"),
+            (
+                TraceError::ForeignPart(3),
+                "part 3 lies in another compartment",
+            ),
+            (
+                TraceError::PartMismatch(4),
+                "part 4's bytes do not match its hash",
+            ),
+            (TraceError::PointerPart(5), "part 5 names a pointer payload"),
+            (
+                length,
+                "the prompt is 18446744073709551616 bytes, and the manifest states 3",
+            ),
+            (
+                TraceError::PromptHashMismatch,
+                "the prompt's hash differs from the manifest's",
+            ),
+            (TraceError::IdUnavailable, "no trace id could be minted"),
+            (TraceError::Port(port), "a port failed: refused: busy"),
+            (
+                TraceError::PromptTooLarge,
+                "room for the prompt's bytes or its breakpoint offsets could not be reserved",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
+    #[test]
     fn the_labels_are_kind_labels() {
         for (label, text) in [
             (TraceLabel::Request, "request"),
             (TraceLabel::Output, "output"),
             (TraceLabel::Checkpoint, "checkpoint"),
+        ] {
+            assert_eq!(label.as_str(), text);
+            assert_eq!(label.kind().as_str(), text);
+        }
+    }
+
+    #[test]
+    fn the_run_labels_are_kind_labels() {
+        for (label, text) in [
+            (TraceLabel::Input, "input"),
+            (TraceLabel::Fault, "fault"),
+            (TraceLabel::LateOutput, "late-output"),
         ] {
             assert_eq!(label.as_str(), text);
             assert_eq!(label.kind().as_str(), text);
