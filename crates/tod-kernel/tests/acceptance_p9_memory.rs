@@ -1,5 +1,6 @@
 //! After a change of a fact behind `Memory`, the run answers with the current fact alone.
-//! In each recall of the scenario, only the earlier fact satisfies `superseded`.
+//! In each full recall after the change, only the earlier fact satisfies `superseded`.
+//! `answer`, `change` and `Rotating` are this file's scripted doubles over the in-memory `Memory` adapter.
 
 use std::cmp::Ordering;
 use std::sync::Mutex;
@@ -38,8 +39,10 @@ fn change(memory: &dyn Memory, earlier: &Claim, current: &Claim) {
         .expect("the earlier fact is marked");
 }
 
-/// Conjunct (6): callers must select `claim` from `recall` so both claims come from the same recall.
-fn superseded(claim: &Claim, recall: &[Claim]) -> bool {
+/// `superseded` judges the claim at `at` in `recall` against every claim of the same slice.
+/// The conjunct numbers follow `docs/decisions/232-superseded-is-the-predicate-of-one-test-over-one-recall.md`.
+fn superseded(recall: &[Claim], at: usize) -> bool {
+    let claim = &recall[at];
     let behind = claim.evidence.get(1..).unwrap_or_default();
     claim.state == ClaimState::Disputed // (1)
         && recall.iter().any(|other| {
@@ -114,7 +117,7 @@ impl Facts {
             subject: SubjectId::mint(at, id()).unwrap(),
             origin: RunId::mint(at, id()).unwrap(),
             sources: [0; 3].map(|_| EventId::mint(at, id()).unwrap()),
-            ids: [0; 4].map(|_| ClaimId::mint(at, id()).unwrap()),
+            ids: std::array::from_fn(|fact| ClaimId::mint(times[fact], id()).unwrap()),
             statements,
             times,
         }
@@ -156,10 +159,10 @@ impl Facts {
                 answered, current,
                 "the run answers with the current fact alone"
             );
-            for claim in &recall {
+            for (at, claim) in recall.iter().enumerate() {
                 let earlier = claim.id == self.ids[EARLIER];
                 assert_eq!(
-                    superseded(claim, &recall),
+                    superseded(&recall, at),
                     earlier,
                     "the earlier fact alone is superseded"
                 );
@@ -182,23 +185,23 @@ mod acceptance {
             let mut stream = Stream::new(tod_seed(), LABEL);
             let whens = [Ordering::Less, Ordering::Equal, Ordering::Greater];
             let scenarios = whens.map(|when| Facts::drawn(&mut stream, when));
-            let orders = scenarios
-                .each_ref()
-                .map(|facts| facts.times[CURRENT].cmp(&facts.times[EARLIER]));
-            assert_eq!(
-                orders,
-                [Ordering::Less, Ordering::Equal, Ordering::Greater],
-                "the current fact's time stands before, at and after the earlier fact's"
-            );
-            for facts in &scenarios {
-                let newest = facts.times[EARLIER].max(facts.times[CURRENT]);
-                assert!(
-                    facts.times[LATER_DISPUTED..].iter().all(|&at| at > newest),
-                    "the later claims are newer than both facts"
-                );
+            let orders = [Ordering::Less, Ordering::Equal, Ordering::Greater];
+            for (facts, order) in scenarios.iter().zip(orders) {
                 let [e1, e2, e3] = facts.sources.map(EvidenceRef::Event);
                 let earlier = facts.claim(EARLIER, ClaimState::Verified, vec![e1]);
                 let current = facts.claim(CURRENT, ClaimState::Verified, vec![e2]);
+                assert_eq!(
+                    current.created_at.cmp(&earlier.created_at),
+                    order,
+                    "the current fact's time stands before, at or after the earlier fact's"
+                );
+                if order != Ordering::Equal {
+                    assert_eq!(
+                        current.id.cmp(&earlier.id),
+                        order,
+                        "the ids of the two facts follow their times"
+                    );
+                }
                 let memory = Rotating::default();
                 let (compartment, subject) = (CompartmentId::of(facts.scope), facts.subject);
 
@@ -237,6 +240,13 @@ mod acceptance {
 
                 let disputed = facts.claim(LATER_DISPUTED, ClaimState::Disputed, vec![e2]);
                 let unchecked = facts.claim(LATER_CLAIMED, ClaimState::Claimed, vec![e3, e2]);
+                let newest = earlier.created_at.max(current.created_at);
+                assert!(
+                    [&disputed, &unchecked]
+                        .iter()
+                        .all(|later| later.created_at > newest),
+                    "the later claims are newer than both facts"
+                );
                 for later in [&disputed, &unchecked] {
                     memory.remember(later).expect("a later claim is kept");
                 }
@@ -247,9 +257,9 @@ mod acceptance {
                         .cloned()
                         .collect();
                     assert_eq!(both.len(), 2, "the recall holds two disputed claims");
-                    for claim in &both {
+                    for at in 0..both.len() {
                         assert!(
-                            !superseded(claim, &both),
+                            !superseded(&both, at),
                             "a disputed claim supersedes no claim"
                         );
                     }

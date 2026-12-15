@@ -1,4 +1,6 @@
 //! Under one cap, a run that reads one slice a call finds more needed items than a run of the first slice.
+//! `Reader`, `Host`, `Flagging` and `Remembering` are this file's scripted doubles over in-memory adapters.
+//! `Host` calls the model port directly.
 //!
 //! Review alone judges the host's comparison where spend plus quote equals the cap exactly.
 //! Review alone judges a write that passes `Remembering`, the memory wrapper.
@@ -10,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
-use tod_core::ports::memory::{InMemoryMemory, Memory};
+use tod_core::ports::memory::Memory;
 use tod_core::ports::model_access::{
     InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest,
     StopReason, Submitted, Usage,
@@ -31,6 +33,8 @@ use tod_core::run::{RunRefusal, RunReply, RunRequest};
 mod support;
 
 use support::{BlobLog, Stream, locked, tod_seed};
+
+use remembering::Remembering;
 
 const LABEL: &str = "acceptance::p9::recursive_inference_finds_more_evidence";
 
@@ -97,7 +101,9 @@ impl Fixture {
             stand_in.quote(&model, prompt, items as u32).billionths()
         };
         let rest = stream.between(0, quote(last) - 1);
-        let cap = Cost::from_billionths(quote(per) * admitted as u64 + rest);
+        let calls = quote(per).checked_mul(admitted as u64);
+        let cap = calls.and_then(|calls| calls.checked_add(rest));
+        let cap = Cost::from_billionths(cap.expect("the cap fits"));
         let mut id = || u128::from(stream.draw());
         Self {
             seed,
@@ -152,10 +158,10 @@ impl Fixture {
                 "a slice's prompt stays within the limit"
             );
         }
-        let mut spend = 0;
+        let mut spend = Some(Cost::from_billionths(0));
         let admits = self.slices.iter().take_while(|slice| {
-            spend += self.quote(slice).billionths();
-            spend <= self.cap.billionths()
+            spend = spend.and_then(|spend| spend.checked_add(self.quote(slice)));
+            spend.is_some_and(|spend| spend <= self.cap)
         });
         let admits = admits.count();
         assert_eq!(
@@ -180,38 +186,62 @@ impl Fixture {
     }
 }
 
-/// `remembered` includes `claim.id` even when `inner.remember` returns an error.
-#[derive(Default)]
-struct Remembering {
-    inner: InMemoryMemory,
-    remembered: Mutex<Vec<ClaimId>>,
-}
+mod remembering {
+    use std::sync::Mutex;
 
-impl Memory for Remembering {
-    fn remember(&self, claim: &Claim) -> Result<(), PortError> {
-        locked(&self.remembered).push(claim.id);
-        self.inner.remember(claim)
+    use tod_core::port_error::PortError;
+    use tod_core::ports::memory::{InMemoryMemory, Memory};
+    use tod_core::records::{Claim, ClaimId, CompartmentId, SubjectId};
+
+    use super::support::locked;
+
+    /// `remembered` includes `claim.id` even when `inner.remember` returns an error.
+    #[derive(Default)]
+    pub(super) struct Remembering {
+        inner: InMemoryMemory,
+        remembered: Mutex<Vec<ClaimId>>,
     }
 
-    fn recall(
-        &self,
-        compartment: CompartmentId,
-        subject: SubjectId,
-    ) -> Result<Vec<Claim>, PortError> {
-        self.inner.recall(compartment, subject)
+    impl Remembering {
+        /// `remembered` returns the id of each claim the wrapper was asked to remember, in order.
+        pub(super) fn remembered(&self) -> Vec<ClaimId> {
+            locked(&self.remembered).clone()
+        }
+    }
+
+    impl Memory for Remembering {
+        fn remember(&self, claim: &Claim) -> Result<(), PortError> {
+            locked(&self.remembered).push(claim.id);
+            self.inner.remember(claim)
+        }
+
+        fn recall(
+            &self,
+            compartment: CompartmentId,
+            subject: SubjectId,
+        ) -> Result<Vec<Claim>, PortError> {
+            self.inner.recall(compartment, subject)
+        }
     }
 }
 
+/// `Flagging` spends each correlation id at its first `call`, ahead of every other check.
 struct Flagging {
     stand_in: InMemoryModelAccess,
     limit: usize,
+    attempted: Mutex<BTreeSet<CorrelationId>>,
 }
 
 impl Flagging {
     fn over(fixture: &Fixture) -> Self {
         let stand_in = InMemoryModelAccess::new(fixture.seed);
         let limit = fixture.limit;
-        Self { stand_in, limit }
+        let attempted = Mutex::default();
+        Self {
+            stand_in,
+            limit,
+            attempted,
+        }
     }
 }
 
@@ -229,6 +259,11 @@ impl ModelAccess for Flagging {
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
     ) -> Result<ModelAnswer, ModelError> {
+        let fresh = locked(&self.attempted).insert(correlation);
+        if !fresh {
+            let detail = "the correlation id is spent";
+            return Err(ModelError::new(ModelFault::Invalid, detail));
+        }
         if request.prompt.len() > self.limit {
             let detail = "the prompt passes the test's limit";
             return Err(ModelError::new(ModelFault::TooLong, detail));
@@ -285,7 +320,6 @@ struct World {
 impl World {
     fn new(fixture: &Fixture) -> Self {
         let records = InMemoryRecordStore::new();
-        records.set(AT);
         let compartment = CompartmentId::of(fixture.scope);
         let budget = Budget::capped_at(fixture.cap);
         let scope = Scope::new(fixture.scope, Authority::empty(), budget, compartment, AT);
@@ -335,7 +369,7 @@ impl World {
         Stores {
             scans: kinds.map(scan),
             puts: self.blobs.stored().len(),
-            remembered: locked(&self.memory.remembered).clone(),
+            remembered: self.memory.remembered(),
             recalled: recalled.expect("the recall answers"),
         }
     }
@@ -387,7 +421,6 @@ struct Host<'a> {
     world: &'a World,
     fixture: &'a Fixture,
     spent: Cost,
-    calls: u128,
 }
 
 impl Host<'_> {
@@ -401,7 +434,7 @@ impl Host<'_> {
                 .expect("a poll of the accepted run")
             {
                 RunPoll::Asked { seq, request } => {
-                    let reply = self.subcall(&request);
+                    let reply = self.subcall(seq, &request);
                     let answered = self.world.runner.answer(run, seq, reply);
                     answered.expect("the runner takes the reply");
                 }
@@ -415,7 +448,7 @@ impl Host<'_> {
         panic!("the run asked more requests than one for each slice and one more");
     }
 
-    fn subcall(&mut self, request: &RunRequest) -> RunReply {
+    fn subcall(&mut self, seq: u64, request: &RunRequest) -> RunReply {
         let invalid = RunReply::Refused(RunRefusal::Invalid);
         let RunRequest::ModelCall(bytes) = request else {
             return invalid;
@@ -423,8 +456,11 @@ impl Host<'_> {
         if bytes.len() != 16 {
             return invalid;
         }
-        let position = |chunk: &[u8]| u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
-        let (start, end) = (position(&bytes[..8]), position(&bytes[8..]));
+        let position =
+            |chunk: &[u8]| usize::try_from(u64::from_le_bytes(chunk.try_into().unwrap()));
+        let (Ok(start), Ok(end)) = (position(&bytes[..8]), position(&bytes[8..])) else {
+            return invalid;
+        };
         let Some(addresses) = self.world.addresses.get(start..end) else {
             return invalid;
         };
@@ -440,11 +476,11 @@ impl Host<'_> {
             .model
             .quote(model, prompt.len() as u64, max_output);
         let cap = self.world.scope_row(self.fixture.scope).budget.cap();
-        if self.spent.billionths() + quote.billionths() > cap.billionths() {
+        let total = self.spent.checked_add(quote);
+        if total.is_none_or(|total| total > cap) {
             return RunReply::Refused(RunRefusal::Denied);
         }
-        self.calls += 1;
-        let correlation = CorrelationId::mint(AT, self.calls).unwrap();
+        let correlation = CorrelationId::mint(AT, u128::from(seq)).unwrap();
         let breakpoints = [INSTRUCTION.len() as u64];
         let request = ModelRequest {
             prompt: &prompt,
@@ -469,7 +505,7 @@ struct Arm {
     found: BTreeSet<usize>,
     spent: Cost,
     log: Vec<RunEvent>,
-    prompts: Vec<Vec<u8>>,
+    sent: Vec<(Vec<u8>, Vec<u64>)>,
     scope: Scope,
     before: Stores,
     after: Stores,
@@ -495,37 +531,40 @@ fn arm(fixture: &Fixture, plan: &[Range<usize>]) -> Arm {
         world: &world,
         fixture,
         spent: Cost::from_billionths(0),
-        calls: 0,
     };
     host.serve();
     let spent = host.spent;
-    let prompts = world
+    let sent = world
         .model
         .stand_in
         .calls()
         .into_iter()
-        .map(|sent| sent.prompt)
+        .map(|sent| (sent.prompt, sent.breakpoints))
         .collect();
     Arm {
         found: locked(&found).clone(),
         spent,
         log: world.runner.log(fixture.run),
-        prompts,
+        sent,
         scope: world.scope_row(fixture.scope),
         before,
         after: world.stores(),
     }
 }
 
-fn expected_log(fixture: &Fixture, answered: &[Range<usize>], denied: bool) -> Vec<RunEvent> {
+fn expected_log(
+    fixture: &Fixture,
+    answered: &[Range<usize>],
+    tail: Option<RunRefusal>,
+) -> Vec<RunEvent> {
     let mut log = Vec::new();
     for (seq, slice) in (1..).zip(answered) {
         let reply = RunReply::Model(fixture.flags(slice));
         log.extend([RunEvent::Asked(seq), RunEvent::Answered(seq, reply)]);
     }
-    if denied {
+    if let Some(refusal) = tail {
         let seq = answered.len() as u64 + 1;
-        let reply = RunReply::Refused(RunRefusal::Denied);
+        let reply = RunReply::Refused(refusal);
         log.extend([RunEvent::Asked(seq), RunEvent::Answered(seq, reply)]);
     }
     log.push(RunEvent::Ended(RunEnd::Exited));
@@ -568,31 +607,71 @@ mod acceptance {
                 vec![],
                 "the refused call reaches no stand-in"
             );
+            let first = fixture.prompt(fixture.slices[0].clone());
+            let fitting = ModelRequest {
+                prompt: &first,
+                max_output: fixture.slices[0].len() as u32,
+                ..request
+            };
+            let repeat = model.call(fixture.run, &fitting);
+            let fault = repeat
+                .expect_err("a fitting call under the refused id")
+                .fault();
+            assert_eq!(
+                fault,
+                ModelFault::Invalid,
+                "a call under a spent id is invalid"
+            );
+            let fresh = CorrelationId::mint(AT, 1).unwrap();
+            assert!(
+                model.call(fresh, &fitting).is_ok(),
+                "a fitting call answers"
+            );
+            let repeat = model.call(fresh, &request);
+            let fault = repeat
+                .expect_err("a long call under the answered id")
+                .fault();
+            assert_eq!(
+                fault,
+                ModelFault::Invalid,
+                "a call under a spent id is invalid"
+            );
+            let fitted = vec![fixture.prompt(fixture.slices[0].clone())];
+            let prompts: Vec<Vec<u8>> = model
+                .stand_in
+                .calls()
+                .into_iter()
+                .map(|sent| sent.prompt)
+                .collect();
+            assert_eq!(
+                prompts, fitted,
+                "each repeat under a spent id reaches no stand-in"
+            );
 
             let slices = &fixture.slices;
             let reach = &slices[..fixture.admitted];
             let one = arm(&fixture, &slices[..1]);
             let every = arm(&fixture, slices);
 
-            let prompts = |slices: &[Range<usize>]| -> Vec<Vec<u8>> {
-                slices
-                    .iter()
-                    .map(|slice| fixture.prompt(slice.clone()))
-                    .collect()
+            let sent = |slices: &[Range<usize>]| -> Vec<(Vec<u8>, Vec<u64>)> {
+                let instruction = vec![INSTRUCTION.len() as u64];
+                let call =
+                    |slice: &Range<usize>| (fixture.prompt(slice.clone()), instruction.clone());
+                slices.iter().map(call).collect()
             };
             assert_eq!(
-                one.prompts,
-                prompts(&slices[..1]),
-                "one call reads the first slice"
+                one.sent,
+                sent(&slices[..1]),
+                "one call reads the first slice behind the instruction text"
             );
             assert_eq!(
-                every.prompts,
-                prompts(reach),
-                "each subcall reads its own slice alone"
+                every.sent,
+                sent(reach),
+                "each subcall reads its own slice alone behind the instruction text"
             );
-            let log = expected_log(&fixture, &slices[..1], false);
+            let log = expected_log(&fixture, &slices[..1], None);
             assert_eq!(one.log, log, "the one-call run asks once and exits");
-            let log = expected_log(&fixture, reach, true);
+            let log = expected_log(&fixture, reach, Some(RunRefusal::Denied));
             assert_eq!(
                 every.log, log,
                 "the recursive run asks a slice a call until the cap denies"
@@ -623,9 +702,9 @@ mod acceptance {
                 full,
                 "one call spends one full quote"
             );
-            let spent = full * fixture.admitted as u64;
+            let spent = full.checked_mul(fixture.admitted as u64);
             assert_eq!(
-                every.spent.billionths(),
+                Some(every.spent.billionths()),
                 spent,
                 "each admitted call spends one full quote"
             );
