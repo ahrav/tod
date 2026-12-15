@@ -47,7 +47,7 @@ mod invariant {
         const LATER_EVENT: &str = "its path ends at a later event of its own task";
         const LEGACY: &str = "its path ends at a legacy root";
         const NO_EVENT: &str = "its path ends at a record that is no event";
-        const NOT_PLANTED: &str = "its path starts at an entry the snapshot lacks";
+        const NO_START: &str = "its path starts at an entry the snapshot lacks";
         const NO_CAUSE: &str = "its path stops at an entry with no cause";
         const DANGLING: &str = "its path stops at an entry that names a key the snapshot lacks";
         const NO_ROOT_KIND: &str = "its path stops at a cause of no root kind";
@@ -266,6 +266,10 @@ mod invariant {
                 CorrelationId::mint(self.at(), self.draw()).expect(MINTED)
             }
 
+            fn trace_id(&self) -> TraceId {
+                TraceId::mint(self.at(), self.draw()).expect(MINTED)
+            }
+
             fn worker(&self) -> Worker {
                 let ordinal = self.workers.get().wrapping_add(1);
                 self.workers.set(ordinal);
@@ -305,8 +309,11 @@ mod invariant {
 
             fn rows(&self) -> Vec<(Record, u64)> {
                 let rows = RecordKind::ALL.into_iter().flat_map(|kind| self.scan(kind));
-                rows.map(|row| (row.record().clone(), row.version()))
-                    .collect()
+                rows.map(|row| {
+                    let version = row.version();
+                    (row.into_record(), version)
+                })
+                .collect()
             }
 
             fn row(&self, key: &Key) -> Option<Record> {
@@ -569,11 +576,20 @@ mod invariant {
 
         impl Played {
             fn started_by(&self, task: TaskId) -> EventId {
-                let found = self.started.iter().find(|(made, _)| *made == task);
-                found.map_or_else(
-                    || panic!("{}: {task:?} is no task of the script", self.fx.run),
-                    |(_, event)| *event,
-                )
+                let Some((_, event)) = self.started.iter().find(|(made, _)| *made == task) else {
+                    panic!("{}: {task:?} is no task of the script", self.fx.run);
+                };
+                *event
+            }
+
+            fn next_operation(&self, operation: OperationId) -> OperationId {
+                let Some(at) = self.operations.iter().position(|id| *id == operation) else {
+                    panic!(
+                        "{}: {operation:?} is no operation of the script",
+                        self.fx.run
+                    );
+                };
+                self.operations[(at + 1) % self.operations.len()]
             }
 
             fn other(&self, task: TaskId) -> TaskId {
@@ -713,7 +729,7 @@ mod invariant {
 
         fn fault_reason(fault: &PathFault) -> &'static str {
             if matches!(fault, PathFault::NoEntry(_)) {
-                NOT_PLANTED
+                NO_START
             } else if matches!(fault, PathFault::NoCause(_)) {
                 NO_CAUSE
             } else if matches!(fault, PathFault::Dangling(_)) {
@@ -801,6 +817,10 @@ mod invariant {
             LegacyFirst,
             NoCauseFirst,
             SecondWithoutCause,
+            DanglingFirst,
+            NoRootKindFirst,
+            CycleFirst,
+            Orphan,
         }
 
         const ALL: &[usize] = &[0, 1, 2, 3, 4];
@@ -808,7 +828,7 @@ mod invariant {
         const ERRORS: &[usize] = &[0, 1];
         const SECOND_TASK: &[usize] = &[1, 4];
 
-        const ROWS: [(Defect, &[usize], usize, &str); 12] = [
+        const ROWS: [(Defect, &[usize], usize, &str); 16] = [
             (Defect::NoEntry, ALL, 1, NO_ENTRY),
             (Defect::OtherTask, ALL, 1, NO_ENTRY),
             (Defect::OtherOperation, ALL, 1, NO_ENTRY),
@@ -821,6 +841,10 @@ mod invariant {
             (Defect::LegacyFirst, ALL, 2, LEGACY),
             (Defect::NoCauseFirst, ALL, 2, NO_CAUSE),
             (Defect::SecondWithoutCause, ALL, 1, NO_CAUSE),
+            (Defect::DanglingFirst, ALL, 2, DANGLING),
+            (Defect::NoRootKindFirst, ALL, 2, NO_ROOT_KIND),
+            (Defect::CycleFirst, ALL, 2, CYCLE),
+            (Defect::Orphan, ALL, 1, NO_CAUSE),
         ];
 
         fn failed() -> Outcome {
@@ -830,12 +854,12 @@ mod invariant {
 
         fn planted(
             fx: &Fixture,
+            id: TraceId,
             task: TaskId,
             kind: &str,
             cause: Cause,
             inputs: Vec<Key>,
         ) -> TraceEntry {
-            let id = TraceId::mint(fx.at(), fx.draw()).expect(MINTED);
             let run = RunId::mint(fx.at(), fx.draw()).expect(MINTED);
             let kind = TraceKind::new(kind).expect("a valid kind label");
             let payload = PayloadRef::Stored(ContentHash::of(b"a planted step"));
@@ -849,8 +873,9 @@ mod invariant {
         }
 
         #[track_caller]
-        fn commit(fx: &Fixture, entry: &TraceEntry) -> TraceId {
-            let put = Transaction::new().put(Record::TraceEntry(entry.clone()), Expect::Absent);
+        fn commit(fx: &Fixture, entry: TraceEntry) -> TraceId {
+            let id = entry.id;
+            let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
             let committed = fx.base.ports().record_store.commit(put);
             assert_eq!(
                 committed,
@@ -858,50 +883,41 @@ mod invariant {
                 "{}: the host's handle commits a planted entry",
                 fx.run
             );
-            entry.id
+            id
         }
 
         struct Plant {
             ids: Vec<TraceId>,
             first: Option<TraceId>,
             second: Option<TraceId>,
+            orphan: Option<TraceId>,
         }
 
         fn plant(played: &Played, broken: Option<(usize, Defect)>) -> Plant {
             let fx = &played.fx;
-            let mut ids = Vec::new();
-            let (mut first_of_broken, mut second_of_broken) = (None, None);
+            let mut plant = Plant {
+                ids: Vec::new(),
+                first: None,
+                second: None,
+                orphan: None,
+            };
             for (at, fact) in played.facts.iter().enumerate() {
                 let defect = broken
                     .filter(|(index, _)| *index == at)
                     .map(|(_, defect)| defect);
-                if defect == Some(Defect::NoEntry) {
-                    continue;
-                }
                 let task = fact.task;
-                let first_cause = match defect {
-                    Some(Defect::LegacyFirst) => Cause::Legacy,
-                    Some(Defect::NoCauseFirst) => Cause::Unrecorded,
-                    _ => Cause::By(Key::Event(played.started_by(task))),
-                };
-                let first = planted(fx, task, FIRST_KIND, first_cause, Vec::new());
-                ids.push(commit(fx, &first));
-                if defect.is_some() {
-                    first_of_broken = Some(first.id);
-                }
+                let first = fx.trace_id();
+                let mut first_cause = Cause::By(Key::Event(played.started_by(task)));
+                let mut cause = Cause::By(Key::TraceEntry(first));
+                let (mut owner, mut operation) = (task, fact.operation);
                 let (mut kind, mut outcome) = match fact.class {
                     Class::Receipt => (RECEIPT, Some(Outcome::Completed)),
                     Class::Error => (ERROR_KIND, Some(failed())),
                 };
-                let (mut owner, mut cause) = (task, Cause::By(Key::TraceEntry(first.id)));
-                let mut operation = fact.operation;
                 match defect {
+                    Some(Defect::NoEntry) => continue,
                     Some(Defect::OtherTask) => owner = played.other(task),
-                    Some(Defect::OtherOperation) => {
-                        let at = played.operations.iter().position(|id| *id == operation);
-                        let next = at.map_or(0, |at| (at + 1) % played.operations.len());
-                        operation = played.operations[next];
-                    }
+                    Some(Defect::OtherOperation) => operation = played.next_operation(operation),
                     Some(Defect::OtherLabel) => kind = ERROR_KIND,
                     Some(Defect::FailedReceipt) => outcome = Some(failed()),
                     Some(Defect::CompletedError) => outcome = Some(Outcome::Completed),
@@ -911,30 +927,51 @@ mod invariant {
                         cause = Cause::By(Key::Event(other));
                     }
                     Some(Defect::LaterEvent) => cause = Cause::By(Key::Event(played.completion)),
-                    Some(
-                        Defect::NoEntry
-                        | Defect::LegacyFirst
-                        | Defect::NoCauseFirst
-                        | Defect::SecondWithoutCause,
-                    )
-                    | None => {}
+                    Some(Defect::LegacyFirst) => first_cause = Cause::Legacy,
+                    Some(Defect::NoCauseFirst) => first_cause = Cause::Unrecorded,
+                    Some(Defect::DanglingFirst) => {
+                        let absent = EventId::mint(fx.at(), fx.draw()).expect(MINTED);
+                        first_cause = Cause::By(Key::Event(absent));
+                    }
+                    Some(Defect::NoRootKindFirst) => first_cause = Cause::By(Key::Task(task)),
+                    Some(Defect::CycleFirst) => first_cause = Cause::By(Key::TraceEntry(first)),
+                    Some(Defect::SecondWithoutCause | Defect::Orphan) | None => {}
                 }
-                let inputs = vec![Key::Operation(operation)];
-                let mut standing = planted(fx, owner, kind, cause, inputs.clone());
-                standing.outcome = outcome.clone();
-                ids.push(commit(fx, &standing));
+                let (op, task_key) = (Key::Operation(operation), Key::Task(task));
+                let inputs = match fact.class {
+                    Class::Receipt => vec![task_key, op],
+                    Class::Error => vec![op, task_key],
+                };
+                let entry = planted(fx, first, task, FIRST_KIND, first_cause, Vec::new());
+                plant.ids.push(commit(fx, entry));
+                if defect.is_some() {
+                    plant.first = Some(first);
+                }
+                let ids = [fx.trace_id(), fx.trace_id()];
+                let (standing, second) = if at % 2 == 0 {
+                    (ids[1], ids[0])
+                } else {
+                    (ids[0], ids[1])
+                };
                 if defect == Some(Defect::SecondWithoutCause) {
-                    let mut second = planted(fx, owner, kind, Cause::Unrecorded, inputs);
-                    second.outcome = outcome;
-                    second_of_broken = Some(commit(fx, &second));
-                    ids.push(second.id);
+                    let no_cause = Cause::Unrecorded;
+                    let mut entry = planted(fx, second, owner, kind, no_cause, inputs.clone());
+                    entry.outcome.clone_from(&outcome);
+                    plant.ids.push(commit(fx, entry));
+                    plant.second = Some(second);
+                }
+                let mut entry = planted(fx, standing, owner, kind, cause, inputs);
+                entry.outcome = outcome;
+                plant.ids.push(commit(fx, entry));
+                if defect == Some(Defect::Orphan) {
+                    let orphan = fx.trace_id();
+                    let inputs = vec![Key::Operation(fact.operation)];
+                    let entry = planted(fx, orphan, task, FIRST_KIND, Cause::Unrecorded, inputs);
+                    plant.ids.push(commit(fx, entry));
+                    plant.orphan = Some(orphan);
                 }
             }
-            Plant {
-                ids,
-                first: first_of_broken,
-                second: second_of_broken,
-            }
+            plant
         }
 
         #[track_caller]
@@ -993,9 +1030,12 @@ mod invariant {
                         at + 1
                     );
                     assert_eq!(lines.len(), count, "{named}");
-                    let fact = played.facts[at].text();
+                    let lead = match plant.orphan {
+                        Some(orphan) => format!("{}, standing for no fact", entry_part(orphan)),
+                        None => played.facts[at].text(),
+                    };
                     assert!(
-                        lines[0].starts_with(&fact) && lines[0].ends_with(reason),
+                        lines[0].starts_with(&lead) && lines[0].ends_with(reason),
                         "{named}"
                     );
                     if count == 2 {

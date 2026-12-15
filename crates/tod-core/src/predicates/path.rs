@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::Snapshot;
+use crate::ports::record_store::RecordKind;
 use crate::records::{Cause, Key, TraceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +22,7 @@ pub enum PathFault {
     NoEntry(TraceId),
     /// `NoCause` identifies the entry that holds `Cause::Unrecorded`.
     NoCause(TraceId),
-    /// `Dangling` identifies the entry whose `cause` or `inputs` references a missing record.
+    /// `Dangling` identifies the entry whose `cause` or `inputs` holds a key that the snapshot lacks.
     Dangling(TraceId),
     /// `NoRootKind` identifies the entry whose cause names a stored record of a kind that the root rule refuses.
     NoRootKind(TraceId),
@@ -29,11 +30,12 @@ pub enum PathFault {
     Cycle(TraceId),
 }
 
-/// `causal_root` follows `cause` from the trace entry `entry` over `snapshot` and returns the root of the path,
-/// or the first fault encountered. Before examining `cause` at each entry, including the terminal entry, the walk
-/// checks that every `inputs` key names a stored record. The walk follows `cause` and identifies a record root by
-/// its stored `Event` key. It keeps the entries it has passed, so it takes at most as many steps as the snapshot
-/// holds trace entries.
+/// `causal_root` follows `cause` from `entry` through `snapshot`. It returns the path root or reports the first
+/// faulty entry. A record counts as stored when `snapshot` contains its key; a caller that audits a store builds the
+/// snapshot from every record kind. At each entry, the last one included, the walk checks that every `inputs` key
+/// names a stored record. The walk follows `cause` through trace entries and ends at a stored `Event`. If an entry
+/// has two faults, `causal_root` reports one. The walk keeps the entries it has passed, so it takes at most as many
+/// steps as the snapshot holds trace entries.
 pub fn causal_root(snapshot: &Snapshot, entry: TraceId) -> Result<Root, PathFault> {
     let mut at = snapshot
         .trace_entry(entry)
@@ -53,7 +55,7 @@ pub fn causal_root(snapshot: &Snapshot, entry: TraceId) -> Result<Root, PathFaul
         let next = match cause {
             Key::TraceEntry(next) => *next,
             key if !stored(key) => return Err(PathFault::Dangling(at.id)),
-            key if starts_a_path(key) => return Ok(Root::Record(key.clone())),
+            key if starts_a_path(key.kind()) => return Ok(Root::Record(key.clone())),
             _ => return Err(PathFault::NoRootKind(at.id)),
         };
         if passed.contains(&next) {
@@ -66,19 +68,19 @@ pub fn causal_root(snapshot: &Snapshot, entry: TraceId) -> Result<Root, PathFaul
 }
 
 /// Only a stored `Event` can terminate the walk as `Root::Record`.
-const fn starts_a_path(key: &Key) -> bool {
-    match key {
-        Key::Event(_) => true,
-        Key::Scope(_)
-        | Key::Task(_)
-        | Key::Wait(_)
-        | Key::Operation(_)
-        | Key::TraceEntry(_)
-        | Key::Subject(_)
-        | Key::Link(_)
-        | Key::Claim(_)
-        | Key::SourceCursor(_)
-        | Key::Note(_) => false,
+const fn starts_a_path(kind: RecordKind) -> bool {
+    match kind {
+        RecordKind::Event => true,
+        RecordKind::Scope
+        | RecordKind::Task
+        | RecordKind::Wait
+        | RecordKind::Operation
+        | RecordKind::TraceEntry
+        | RecordKind::Subject
+        | RecordKind::Link
+        | RecordKind::Claim
+        | RecordKind::SourceCursor
+        | RecordKind::Note => false,
     }
 }
 
@@ -136,7 +138,7 @@ mod tests {
             fixture.wait(1, 1, 50, WaitState::Completed);
             fixture.event(2, ("alpha", "a2"), EventStatus::Handled, Some(1), Some(1));
             fixture.entry(1, by(event(1)), Vec::new());
-            fixture.entry(5, by(event(1)), Vec::new());
+            fixture.entry(5, Cause::Unrecorded, Vec::new());
             let inputs = vec![Key::Wait(correlation(1)), event(2), entry(5)];
             fixture.entry(2, join.clone(), inputs.clone());
             fixture.entry(3, by(entry(2)), Vec::new());
@@ -163,6 +165,7 @@ mod tests {
             (Cause::Unrecorded, fault(PathFault::NoCause)),
             (by(entry(9)), fault(PathFault::Dangling)),
             (by(event(9)), fault(PathFault::Dangling)),
+            (by(Key::Task(task_id(9))), fault(PathFault::Dangling)),
             (by(Key::Task(task_id(1))), fault(PathFault::NoRootKind)),
         ];
         for (cause, want) in middles {
@@ -178,6 +181,15 @@ mod tests {
         }
         let unknown = Err(PathFault::NoEntry(trace_id(7)));
         assert_eq!(walk(&with_event(), 7), unknown);
+        let mut two = with_event();
+        two.entry(1, Cause::Unrecorded, Vec::new());
+        two.entry(2, by(entry(1)), vec![event(9)]);
+        two.entry(3, by(entry(2)), Vec::new());
+        for n in [2, 3] {
+            let dangling = Err(PathFault::Dangling(trace_id(2)));
+            assert_eq!(walk(&two, n), dangling, "two faults, from entry {n}");
+        }
+        assert_eq!(walk(&two, 1), Err(PathFault::NoCause(trace_id(1))));
     }
 
     #[test]
@@ -241,13 +253,7 @@ mod tests {
     #[test]
     fn events_alone_start_a_path() {
         for kind in RecordKind::ALL {
-            let bytes: &[u8] = match kind {
-                RecordKind::Operation => &[7; 32],
-                RecordKind::SourceCursor => b"alpha",
-                _ => &[7; 16],
-            };
-            let key = Key::from_bytes(kind, bytes).expect("a key of the kind");
-            assert_eq!(starts_a_path(&key), kind == RecordKind::Event, "{kind:?}");
+            assert_eq!(starts_a_path(kind), kind == RecordKind::Event, "{kind:?}");
         }
         let mut fixture = with_event();
         fixture.wait(1, 1, 50, WaitState::Open);

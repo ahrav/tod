@@ -218,8 +218,6 @@ impl RecordDiff {
     }
 }
 
-/// Hand-built records, logs and snapshots for the module's unit tests. The fixture mints `ScopeId`, `TaskId`,
-/// `CorrelationId` and `EventId` values at `Timestamp::from_millis(1)`.
 #[cfg(test)]
 pub(super) mod fixture {
     use std::collections::BTreeMap;
