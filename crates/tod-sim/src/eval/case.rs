@@ -731,7 +731,9 @@ mod tests {
         );
         assert_eq!(CaseSet::new(Vec::new()), Err(SetRefusal::Empty));
         let other = build(ABOUT_A, &[(H1, Some(P1))], None).expect("another case of id atlas-0001");
-        let twice = CaseSet::new(vec![example_a(), other]);
-        assert_eq!(twice, Err(SetRefusal::Twice(id("atlas-0001"))));
+        for second in [example_a(), other] {
+            let twice = CaseSet::new(vec![example_a(), second]);
+            assert_eq!(twice, Err(SetRefusal::Twice(id("atlas-0001"))));
+        }
     }
 }

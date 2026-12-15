@@ -67,18 +67,23 @@ pub fn record(
     let mut held = Vec::with_capacity(events.len());
     for event in events {
         let bytes = blobs.get(event.compartment, &event.payload_hash);
-        let bytes = bytes.map_err(RecordError::Port)?;
+        held.push((
+            event.created_at,
+            event.payload_hash,
+            bytes.map_err(RecordError::Port)?,
+        ));
+    }
+    held.sort_unstable();
+    let mut inputs = Vec::with_capacity(held.len());
+    for (_, hash, bytes) in held {
+        let address = hex(hash.as_bytes());
         if bytes
             .as_ref()
-            .is_some_and(|bytes| ContentHash::of(bytes) != event.payload_hash)
+            .is_some_and(|bytes| ContentHash::of(bytes) != hash)
         {
-            return Err(RecordError::Changed(hex(event.payload_hash.as_bytes())));
+            return Err(RecordError::Changed(address));
         }
-        held.push((event.created_at, event.payload_hash, bytes));
+        inputs.push((address, bytes));
     }
-    held.sort();
-    let inputs = held
-        .into_iter()
-        .map(|(_, hash, bytes)| (hex(hash.as_bytes()), bytes));
-    Case::new(id, split, label, project, inputs.collect(), None).map_err(RecordError::Case)
+    Case::new(id, split, label, project, inputs, None).map_err(RecordError::Case)
 }

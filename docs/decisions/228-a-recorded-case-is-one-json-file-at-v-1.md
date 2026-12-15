@@ -47,7 +47,8 @@ no space outside a text value, the keys of each object in the order of their byt
 `\` written `\"` and `\\`, the bytes 08, 09, 0a, 0c and 0d as `\b`, `\t`, `\n`, `\f` and `\r`, every other
 byte below 20 as `\u00` and two lowercase hex digits, and every other byte as itself. `serde_json::to_string`
 of a `Value` under the default map, which keeps its keys in byte order, gives these bytes, and the written
-forms of the companion's examples A, B and C (#211) reproduce byte for byte. The companion writes the six-byte
+forms of the companion's examples A, B and C (#211) reproduce byte for byte. `render` inserts each object's
+keys in their byte order, so the bytes stay the same where a build turns on `serde_json`'s `preserve_order`. The companion writes the six-byte
 text of CA-3 as `"a\n\"\\\t\^@"`; F1's rule gives the byte 00 as `\u0000`, and the specification governs, so
 the unit table holds `"a\n\"\\\t\u0000"`.
 
@@ -86,9 +87,11 @@ task id with no row, a task that is not `Done`, and a finished task with no hand
 is the event's `payload_hash` as the record holds it, never a hash of the bytes read, so wrong bytes cannot
 certify themselves. An absent blob gives an input with no bytes; bytes that hash to another address end the
 call with that address, or with the adapter's own refusal where the adapter checks, as the local blob store
-does. The inputs stand in the order of the events' `created_at` and then of the address; the order reads no
-event key and no scan order, since an event's id takes its time from the worker's clock and its low bits from
-a draw. The recorder records no verdict, since no stored record states one before the triage agent, so a
+does. The inputs stand in the order of the events' `created_at`, then of the address, then of the bytes read,
+an input with no bytes ahead of one with bytes; the order reads no event key and no scan order, since an
+event's id takes its time from the worker's clock and its low bits from a draw. The recorder reads every blob
+before it orders the inputs and checks each input's bytes in that order, so where two blobs hash to another
+address it names the first in input order, as the pin check does. The recorder records no verdict, since no stored record states one before the triage agent, so a
 recorded case's `did` is `{}`.
 
 The recorder's limits, for which the module's documentation names this entry:

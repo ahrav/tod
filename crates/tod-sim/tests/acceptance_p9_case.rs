@@ -214,10 +214,10 @@ mod acceptance {
             #[track_caller]
             fn pinned(world: &World, task: TaskId) -> Vec<Vec<u8>> {
                 let case = recorded(world.ports.record_store(), &world.blobs(Fault::None), task);
-                let answer = answer(pin(&case.expect("a case")));
-                answer.unwrap_or_else(|other| {
-                    panic!("{other:?} where the recorded case is replayable")
-                })
+                match answer(pin(&case.expect("a case"))) {
+                    Ok(bytes) => bytes,
+                    Err(other) => panic!("{other:?} where the recorded case is replayable"),
+                }
             }
 
             #[track_caller]
