@@ -18,7 +18,10 @@ use tod_sim::world::{Fixture, FixtureSource};
 pub(crate) const NESTED_PANIC: Case = Case {
     name: "engine::tests::nested_panic_fixture",
     invariant: 0,
-    run: |seed, oracle| tod_sim::engine::run(nested_panic(), NESTED_PANIC.name, seed, oracle),
+    run: |seed, oracle| tod_sim::report::Report {
+        replay: tod_sim::report::Replay::IgnoredTest,
+        ..tod_sim::engine::run(nested_panic(), NESTED_PANIC.name, seed, oracle)
+    },
 };
 
 enum PanicRole {
