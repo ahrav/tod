@@ -28,7 +28,8 @@ case draws its times from `TOD_SEED`.
 
 Beside its sentence, case 3 plants a pause ahead of a refusal's note at the bound, which answers `Paused` with no
 note. Case 7 grants a task whose compartment differs from its scope's, so the note and the text stand in the
-task's own compartment, and pins the figure 8. Case 10 reads the count behind a registration and a settlement as
+task's own compartment, and pins the figure 8. Case 8 reads `status` list the task at the bound and list it no
+more behind a step under the last grant's token. Case 10 reads the count behind a registration and a settlement as
 well. Case 11 reads, over forged rows, `NotLeased` ahead of the bound, the bound ahead of the token's
 `OutOfRange`, the token's `OutOfRange` under the bound, and counts above 8. Case 12 also holds the claim under a
 failing blob store and under a failed lookup of the note, each `Unavailable` with no note. Case 13 reads `status`
