@@ -679,9 +679,12 @@ mod acceptance {
                 "the claim past the bound"
             );
             fx.refused(task, KernelError::RestartBound);
+            let standing = vec![StandingAlert::new(fx.alert(task), true)];
+            assert_eq!(fx.restart_alerts(), standing, "listed at the bound");
             let stepped = fx.kernel.commit_step(&lease, continuing());
             assert_eq!(stepped, Ok(()), "a step under the last grant's token");
             assert_eq!(fx.row(task).0.grants_since_step, 0);
+            assert_eq!(fx.restart_alerts(), vec![], "the step ends the listing");
             let again = fx.kernel.claim(task).expect("a grant behind the step");
             assert!(again.token > lease.token);
             assert_eq!(fx.row(task).0.grants_since_step, 1);
