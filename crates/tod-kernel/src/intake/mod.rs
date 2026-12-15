@@ -44,6 +44,18 @@ impl Kernel {
     /// `docs/decisions/173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md` for a refused arrival.
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
         let mut outcome = IntakeOutcome::new(Vec::new(), 0, Position::START);
+        match self.intake_into(source, max, &mut outcome) {
+            Err(error) if outcome.stored.is_empty() && outcome.duplicates == 0 => Err(error),
+            _ => Ok(outcome),
+        }
+    }
+
+    pub(crate) fn intake_into(
+        &self,
+        source: &SourceId,
+        max: usize,
+        outcome: &mut IntakeOutcome,
+    ) -> Result<(), KernelError> {
         let mut remaining = max;
         let mut chunk = Chunk {
             limit: 0,
@@ -51,16 +63,16 @@ impl Kernel {
         };
         loop {
             chunk.limit = remaining.min(COMMIT_BOUND);
-            let consumed = match self.intake_chunk(source, &mut chunk, &mut outcome) {
+            let consumed = match self.intake_chunk(source, &mut chunk, outcome) {
                 Ok(consumed) => consumed,
                 Err(error) if outcome.stored.is_empty() && outcome.duplicates == 0 => {
                     return Err(error);
                 }
-                Err(_) => return Ok(outcome),
+                Err(_) => return Ok(()),
             };
             remaining = remaining.saturating_sub(consumed);
             if consumed == 0 || remaining == 0 {
-                return Ok(outcome);
+                return Ok(());
             }
         }
     }

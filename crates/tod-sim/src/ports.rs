@@ -1,6 +1,7 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
 //! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
 //! `Entropy::next_u128` each count toward the run bound through `Engine::local` before calling their adapter.
+//! `Sandbox` and `Compute` call their adapters directly.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -145,22 +146,23 @@ pub enum Keys {
     Source(SourceId),
 }
 
-/// One operation that a commit puts: the id, the task, the state and the destination the put proposes, with
-/// the put's expectation.
+/// `expect` specifies the put's precondition; the remaining fields hold proposed operation values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationPut {
     pub id: OperationId,
     pub task: TaskId,
+    pub compartment: CompartmentId,
     pub state: OperationState,
     pub destination: DestinationId,
     pub expect: Expect,
 }
 
-/// One wait that a commit puts: the id, the task and the state the put proposes, with the put's expectation.
+/// `expect` specifies the put's precondition; the remaining fields hold proposed wait values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitPut {
     pub id: CorrelationId,
     pub task: TaskId,
+    pub compartment: CompartmentId,
     pub state: WaitState,
     pub expect: Expect,
 }
@@ -171,6 +173,7 @@ pub struct Completion {
     pub event: EventId,
     pub wait: CorrelationId,
     pub task: TaskId,
+    pub compartment: CompartmentId,
     pub expect: Expect,
 }
 
@@ -220,6 +223,7 @@ impl Call {
                 Record::Operation(held) => call.operations.push(OperationPut {
                     id: held.id,
                     task: held.task,
+                    compartment: held.compartment,
                     state: held.state,
                     destination: held.destination.clone(),
                     expect,
@@ -227,6 +231,7 @@ impl Call {
                 Record::Wait(held) => call.waits.push(WaitPut {
                     id: held.correlation_id,
                     task: held.task,
+                    compartment: held.compartment,
                     state: held.state,
                     expect,
                 }),
@@ -235,6 +240,7 @@ impl Call {
                         event: held.id,
                         wait,
                         task,
+                        compartment: held.compartment,
                         expect,
                     };
                     let named = held.correlation_id.zip(held.task);
@@ -609,6 +615,8 @@ pub fn slot_ports(
         entropy: wrapped(&gate, inner.entropy),
         intake: wrapped(&gate, inner.intake),
         destination: wrapped(&gate, adapters),
+        sandbox: inner.sandbox,
+        compute: inner.compute,
         model_access: inner.model_access,
     };
     (ports, gate)
@@ -2575,6 +2583,7 @@ mod tests {
         let proposed = |id, state, expect| WaitPut {
             id,
             task: task.id,
+            compartment: compartment(),
             state,
             expect,
         };
@@ -2590,6 +2599,7 @@ mod tests {
             event: EventId::mint(at(), 1).expect("a time inside the id range"),
             wait: completed,
             task: task.id,
+            compartment: compartment(),
             expect: Expect::Version(2),
         };
         assert_eq!(
@@ -2623,6 +2633,7 @@ mod tests {
         let proposed = |held: &Operation, state| OperationPut {
             id: held.id,
             task: held.task,
+            compartment: compartment(),
             state,
             destination: to(),
             expect: Expect::Absent,
@@ -2637,6 +2648,49 @@ mod tests {
         assert_eq!(rig.a.record_store.commit(transaction), Ok(()));
         let seen = before_after(A, &call, Outcome::Done);
         assert_eq!(rig.engine.seen(), seen, "the wrapper passes the same call");
+    }
+
+    #[test]
+    fn a_commit_s_call_holds_each_proposed_wait_event_and_operation_with_its_own_compartment() {
+        let within = |draw| {
+            let scope = ScopeId::mint(at(), draw).expect("a time inside the id range");
+            CompartmentId::of(scope)
+        };
+        let (waits, events, operations) = (within(7), within(8), within(9));
+        let task = task(2);
+        let id = CorrelationId::mint(at(), 6).expect("a time inside the id range");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(id, task.id, trigger, at(), rule, scope(), waits, at());
+        let key = DeliveryKey::new("d1").expect("a valid delivery key");
+        let kind = EventKind::new("build").expect("a valid kind");
+        let mut event = Event::new(
+            EventId::mint(at(), 1).expect("a time inside the id range"),
+            DeliveryId::new(source(), key),
+            kind,
+            ContentHash::of(b"e"),
+            scope(),
+            events,
+            at(),
+        );
+        event.status = EventStatus::Handled;
+        (event.correlation_id, event.task) = (Some(id), Some(task.id));
+        let mut intent = operation(3, b"a");
+        intent.compartment = operations;
+        let transaction = Transaction::new()
+            .put(Record::Task(task), Expect::Absent)
+            .put(Record::Wait(wait), Expect::Absent)
+            .put(Record::Event(event), Expect::Absent)
+            .put(Record::Operation(intent), Expect::Absent);
+        let call = Call::commit(&transaction);
+        let proposed = (
+            call.waits.iter().map(|put| put.compartment).collect(),
+            call.completions.iter().map(|put| put.compartment).collect(),
+            call.operations.iter().map(|put| put.compartment).collect(),
+        );
+        assert_eq!(proposed, (vec![waits], vec![events], vec![operations]));
+        let all = [compartment(), waits, events, operations];
+        let distinct: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), 4, "four compartments");
     }
 
     #[test]
