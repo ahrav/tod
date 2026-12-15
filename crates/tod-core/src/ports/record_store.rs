@@ -6816,7 +6816,7 @@ mod tests {
         OversizedCommitsInTwoParts,
         PutComparesLow32Bits,
         CheckComparesLow32Bits,
-        CursorScanInCommitOrder,
+        ScanInCommitOrder(RecordKind),
         CheckPassesTheVersionBefore,
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
@@ -6829,6 +6829,7 @@ mod tests {
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
         ConnectionLoses(Lost),
+        DisputedClaimKeptAsVerified,
         KeepsTheLow63BitsOf(Wide),
         KeepsItsStored(Stood),
         Bound {
@@ -7527,6 +7528,21 @@ mod tests {
                     };
                     Some(commit(guards, &puts.iter().map(losing).collect::<Vec<_>>()))
                 }
+                Fault::DisputedClaimKeptAsVerified => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Claim(claim) = &mut put.record
+                            && claim.state == ClaimState::Disputed
+                        {
+                            claim.state = ClaimState::Verified;
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
                 Fault::TaskKeepsItsFactsBesideItsState => {
                     let keeping = |put: &Put| {
                         let mut put = put.clone();
@@ -7600,16 +7616,14 @@ mod tests {
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
                 }
-                Fault::CursorScanInCommitOrder => {
+                Fault::ScanInCommitOrder(kind) => {
                     let outcome = commit(guards, puts);
                     if outcome.is_ok() {
                         let mut inserted =
                             self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
                         let order = inserted.len();
-                        let cursors = puts
-                            .iter()
-                            .filter(|put| put.record.kind() == RecordKind::SourceCursor);
-                        for put in cursors {
+                        let rows = puts.iter().filter(|put| put.record.kind() == kind);
+                        for put in rows {
                             inserted.entry(put.key()).or_insert(order);
                         }
                     }
@@ -7710,7 +7724,7 @@ mod tests {
                 let own = own.values().filter(|row| row.record().kind() == kind);
                 rows = own.cloned().collect();
             }
-            if self.fault == Fault::CursorScanInCommitOrder {
+            if self.fault == Fault::ScanInCommitOrder(kind) {
                 let inserted = self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
                 let order = |row: &Versioned| inserted.get(&row.record().key()).copied();
                 rows.sort_by_key(|row| order(row).unwrap_or(usize::MAX));
@@ -8650,7 +8664,13 @@ mod tests {
     // Rules that call `scan` share this panic text. Only the mixed-kinds rule commits a cursor whose key lies
     // below a cursor that an earlier commit of the same handle inserted.
     fn the_first_suite_catches_a_cursor_scan_in_commit_order() {
-        run_first_faulty(Fault::CursorScanInCommitOrder);
+        run_first_faulty(Fault::ScanInCommitOrder(RecordKind::SourceCursor));
+    }
+
+    #[test]
+    #[should_panic(expected = "a scan of Note returns each key once, in key order")]
+    fn the_first_suite_catches_a_note_scan_in_commit_order() {
+        run_first_faulty(Fault::ScanInCommitOrder(RecordKind::Note));
     }
 
     #[test]
@@ -8751,6 +8771,12 @@ mod tests {
     #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
     fn the_first_suite_catches_a_task_that_keeps_its_facts_beside_its_state() {
         run_first_faulty(Fault::TaskKeepsItsFactsBesideItsState);
+    }
+
+    #[test]
+    #[should_panic(expected = "a Claim keeps the state it was put in")]
+    fn the_first_suite_catches_a_disputed_claim_kept_as_verified() {
+        run_first_faulty(Fault::DisputedClaimKeptAsVerified);
     }
 
     /// `Fault::ConnectionLoses` strips the selected value from the `Connection` on a put.
