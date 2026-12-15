@@ -1311,9 +1311,12 @@ mod acceptance {
                 });
             let second = world.take_in("b");
             let (reads, gets) = (world.store.clock_reads(), world.store.gets().len());
+            let drawn = world.draws();
             let b = world.kernel().bind(second).unwrap().expect("a task for b");
             let rule = "the creating bind reads the store's clock once";
             assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
+            let rule = "the creating bind draws once, for the task's id";
+            assert_eq!(world.draws() - drawn, 1, "{rule}");
             let read = world.store.gets();
             let rows = read[gets..]
                 .iter()
