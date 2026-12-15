@@ -669,6 +669,40 @@ mod tests {
         EffectKind::new("send").expect("a valid label")
     }
 
+    /// `World::holds_write` checks the host's destination adapter directly for the operation's id.
+    #[test]
+    fn holds_write_answers_for_a_write_of_the_operation_s_own_id_at_its_destination() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut world = World::new(5, START, fixture());
+        let builds = Arc::new(AtomicU64::new(0));
+        world.snapshot_builds = Some(Arc::clone(&builds));
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let operation = |draw: u128| {
+            let task = TaskId::mint(START, draw).expect("a time inside the id range");
+            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &to(0));
+            let hash = ContentHash::of(b"x");
+            Operation::new(id, task, hash, to(0), scope, compartment, START)
+        };
+        let (own, other) = (operation(2), operation(3));
+        let mail = world.host().destination();
+        mail.deliver(&other, b"x").expect("the other's write");
+        let held: Vec<OperationId> = mail
+            .writes(&to(0))
+            .iter()
+            .map(|w| w.operation_id())
+            .collect();
+        assert_eq!(held, [other.id], "the destination holds the other's write");
+        assert!(
+            !world.holds_write(&own),
+            "a write of another operation's id at the same destination, with none of its own"
+        );
+        assert!(world.holds_write(&other), "the other's own write");
+        mail.deliver(&own, b"x").expect("the operation's own write");
+        assert!(world.holds_write(&own), "its own write at its destination");
+        assert_eq!(builds.load(Ordering::Relaxed), 0, "no snapshot was built");
+    }
+
     #[test]
     fn worker_is_called_once_at_build_and_once_for_each_fill() {
         let world = World::new(5, START, fixture());
