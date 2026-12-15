@@ -1525,6 +1525,65 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
     case.remove();
 }
 
+fn meta_rows(path: &Path) -> Vec<(i64, i64, i64, i64)> {
+    let connection = Connection::open(path).expect("open a reader");
+    let mut statement = connection
+        .prepare("SELECT id, layout, form_level, clock_mark FROM meta ORDER BY id")
+        .expect("prepare");
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query");
+    rows.collect::<Result<_, _>>().expect("read the meta rows")
+}
+
+fn a_second_meta_row_is_refused(case: &str, enter: fn(&Path) -> Result<SqliteStore, OpenError>) {
+    let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case);
+    case.store("base");
+    let base = base_store(case.path());
+    for (level, second) in [(1, 0), (1, 2), (2, 0), (2, 2)] {
+        let name = format!("level_{level}_row_{second}");
+        let dir = case.store(&name);
+        owner_store(&dir, &base);
+        let file = dir.join(FILE_NAME);
+        let edit = |sql: &str| {
+            Connection::open(&file)
+                .and_then(|connection| connection.execute_batch(sql))
+                .expect("edit the meta table");
+        };
+        edit(&format!(
+            "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = {level};
+             INSERT INTO meta (id, layout, form_level, clock_mark) VALUES ({second}, 2, {level}, 0);"
+        ));
+        let mut planted = vec![(1, 2, level, 0), (second, 2, level, 0)];
+        planted.sort_unstable();
+        assert_eq!(meta_rows(&file), planted, "{name}: the fixture's two rows");
+        let before = listing(&dir);
+        assert_eq!(enter(&dir).expect_err(&name), OpenError::Meta, "{name}");
+        assert_eq!(listing(&dir), before, "{name}");
+        edit(&format!("DELETE FROM meta WHERE id = {second}"));
+        drop(enter(&dir).expect(&name));
+        assert_eq!(meta_rows(&file), [(1, 2, 2, 0)], "{name}: the one row");
+    }
+    case.remove();
+}
+
+#[test]
+fn open_refuses_a_meta_table_with_a_second_row() {
+    a_second_meta_row_is_refused("store-file-meta-second-row-open", |dir| {
+        SqliteStore::open(dir, clock())
+    });
+}
+
+#[test]
+fn from_connection_refuses_a_meta_table_with_a_second_row() {
+    a_second_meta_row_is_refused("store-file-meta-second-row-adopted", |dir| {
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open the copy");
+        SqliteStore::from_connection(connection, clock())
+    });
+}
+
 fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
