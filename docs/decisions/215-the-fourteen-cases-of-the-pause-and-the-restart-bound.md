@@ -1,0 +1,33 @@
+# The fourteen cases of the pause and the restart bound
+Area: Kernel verbs
+
+Each case holds one sentence of `215-claim-refuses-under-the-store-s-pause.md` or
+`215-claim-refuses-a-task-at-the-restart-bound.md`. Cases 1 to 13 stand in
+`crates/tod-kernel/tests/acceptance_claim_bound.rs` under `acceptance::claim_bound`, over one fixture whose claimant
+runs over the acceptance support's hooked store, which records each applied commit with its guards and puts, and
+over a blob store that can refuse its puts. Case 14 stands in `crates/tod-kernel/tests/acceptance_p5_loop.rs`
+under `acceptance::p5`, beside the worker's case of a full page of refused claims, on that file's fixture. Each
+case draws its times from `TOD_SEED`.
+
+| # | Case | The sentence it holds |
+|---|---|---|
+| 1 | `paused_store_refuses_every_claim` | While the store's own scope row holds a pause time, `claim` answers `Paused` for every task id, ahead of every other answer, after one read of that row, with no clock read and no commit. |
+| 2 | `a_granted_claim_reads_the_stores_row_once_and_checks_it` | A granted claim reads the store's scope row once, ahead of the task, and its one commit checks that row at the version read, or as absent, beside the task's put. |
+| 3 | `pause_racing_a_claim_wins` | A pause that commits between a claim's read of the store's row and its commit fails that commit, and the call answers `Paused` with the task row unchanged. |
+| 4 | `a_pause_on_the_tasks_own_scope_refuses_no_claim` | `claim` reads the store's own scope row alone: a pause on a scope of the task's chain refuses no claim. |
+| 5 | `claim_propagates_a_failed_or_misshapen_store_row` | A failed read of the store's scope row, and a row out of the store's own shape, each answer `Unavailable` with nothing written. |
+| 6 | `a_lease_taken_before_the_pause_renews_and_steps` | `renew` and `commit_step` read no pause, so a lease granted before a pause renews and commits its steps under it. |
+| 7 | `claim_past_the_bound_is_refused_and_alerts_once` | A task takes at most 8 grants with no committed step between them; the claim that would be the ninth answers `RestartBound`, the first such claim writes one note that names the task, and a later one writes nothing. |
+| 8 | `a_committed_step_sets_the_count_back` | `Task` holds a count of grants since its last committed step: a granted claim raises it by one and a committed step sets it to zero. |
+| 9 | `park_and_wake_cycles_pass_the_bound_in_tokens_and_are_never_refused` | The fencing token does not serve as the count, since it rises on every grant of a task's life: a task that parks and wakes more than 8 times is never refused. |
+| 10 | `renewals_and_effect_requests_keep_the_count` | Every other write of a task row, a renewal, an effect request and a read mark among them, leaves the count as it stands. |
+| 11 | `a_live_lease_answers_lease_held_ahead_of_the_bound` | `LeaseHeld` answers ahead of `RestartBound`: a claim against another worker's live lease writes no note, whatever the count. |
+| 12 | `a_step_racing_the_refusal_wins` | The note's commit checks the task's version, so a step that commits between a refused claim's read and its commit wins: the next attempt reads a count of zero, and no note stands. |
+| 13 | `status_lists_a_task_at_the_bound_until_its_cancel` | `status` lists each claimable task at the bound as a standing alert of the kind `restarts` that names the task, by a walk of the claimable index, until the task is cancelled or a step sets its count back. |
+| 14 | `seeking_passes_claim_behind_a_full_page_at_the_restart_bound` | A task at the bound stays in the claimable index, and a seeking worker reads behind a page whose every claim is refused: with a page of 64 it claims an eligible task behind 64 tasks at the bound with no cancel, at one idle pass a page ahead of each grant. |
+
+Case 12 also holds the claim under a failing blob store and under a failed lookup of the note, each `Unavailable`
+with no note. Case 13 reads `status` twice ahead of the first refused claim, each reading `recorded=no` with
+nothing written, and reads that a task at the bound under a live last lease is listed only once that lease
+expires. A cancelled task at the bound answers `IllegalTransition` in case 13, and the case of CL-9 that a done
+task answers `IllegalTransition` under no pause stands in case 1.

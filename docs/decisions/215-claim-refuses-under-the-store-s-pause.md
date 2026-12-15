@@ -1,0 +1,53 @@
+# Claim refuses under the store's pause
+Area: Kernel verbs
+
+`claim` reads the store's own scope row first, through `load_store_scope`, the loader that `bind`, the dispatch
+mark, `publish_denial` and `status` read it by, and answers the new error `KernelError::Paused` while that row
+holds a pause time. The read stands ahead of every other answer: on a paused store `claim` reads no task and no
+clock and commits nothing, for a pending, a done, a held, an unknown task and a task at the restart bound alike. A
+failed read of the row, or a row whose fields other than `created_at` and `paused_at` differ from `Scope::store`'s,
+answers `Unavailable` with nothing written. `claim` reads no scope of the task's chain, so a pause on the task's own
+scope or an ancestor refuses no claim; a chain's pause holds back `bind`'s new tasks and the dispatch mark, as
+`70-bind-and-the-dispatch-mark-honor-the-store-s-pause.md` has it.
+
+A granted claim's one commit checks the store's row at the version read, or as absent where no row was stored,
+beside the task's put, in the pattern of `bind`. A pause that commits between the read and the commit fails that
+commit with `Conflict` on the store's key; the kernel's attempt loop reads again, and the next attempt answers
+`Paused` with the task row unchanged. A row that changed and holds no pause grants on the next attempt. The store's
+row has two writers, the operator's `pause` and `resume`, and the whole cost of a claim that answered `Paused` from
+the conflict alone, where a pause and a resume both committed inside it, is one refused claim; no case plants that
+pair, and this entry holds the sentence.
+
+`renew` and `commit_step` read no pause. A lease granted before a pause renews and commits its steps under it, and
+a step judges its lease by the token and the fence alone, so it also commits under an expired lease that nobody
+took. The case of EK-12, `acceptance::p8::a_pause_changes_no_other_verb`, lifts the store's pause around each of
+its three claims, a claim through a second handle answering `Paused` ahead of each lift, and its read table holds
+one read of the store's row for each claim and none for every other verb.
+
+**The answers of `claim`, in order.** The first that holds: the store's row (`Paused`, or `Unavailable`); an absent
+task, `NotFound`; a done or cancelled task, `IllegalTransition`; half a lease, `NotLeased`; the clock read
+(`Unavailable` where it fails); another worker's live lease, `LeaseHeld`; a `grants_since_step` at or above
+`RESTART_BOUND`, `RestartBound`; then the two `OutOfRange` checks of the token and the expiry. `LeaseHeld` judges
+another worker alone, so a holder's claim of its own live lease at the bound reads `RestartBound`.
+
+**Where the two answers go.** Three matches of the kernel sort every `KernelError` with no wildcard arm and name
+both: the error's printed text (`the store is paused`, `the task reached its restart bound`); the step's
+`is_refusal`, which answers false for both; and the worker relay's `map`, where both join `LeaseHeld`, the other
+answer that `claim` alone gives, in the arm that answers `RunRefusal::Invalid`. No relayed verb calls `claim`, so
+that arm is unreachable today. The worker's seek moves past each to its next task, as it moves past `LeaseHeld`,
+and ends a pass on `Unavailable` alone. The simulation rig's `classify` sorts both as `Class::Refused`, ahead of the
+wildcard arm that would fail a simulation case as unclassified. The binary's operator module holds one match over
+`KernelError` with a wildcard arm, in `cancel`; it matches the answer of `cancel_task`, which calls no `claim`, so
+neither new error reaches it.
+
+**What a claim costs.** Before this change a granted claim made one get (the task), one clock read and one commit
+of one put. A granted claim now makes two gets (the store's row, then the task), one clock read and one commit of
+one check and one put, the four port calls of the rig's `CLAIM_CALLS`. A claim refused under the pause makes one
+get. A claim refused at the bound makes three gets (the store's row, the task, the note) and one clock read, and
+the first refusal of a stand one blob put and one commit more. A seeking pass over a full page of 64 tasks at the
+bound costs 64 refused claims and reads `Idle`.
+
+**The other half of #72's question.** #72 asked whether a pause stops a worker's claims and a run's model and tool
+calls. The claims half is this entry. For the calls half: a lease taken before the pause finishes its step, and the
+fixed run of this increment makes no model call and no tool call, so that half returns with the first run that
+makes one.
