@@ -25,6 +25,32 @@ pub const RECORD_REPLY_ENVELOPE_LEN: usize = 5;
 /// store admits fits in one frame as a `RunReply::Record`.
 pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN + RECORD_REPLY_ENVELOPE_LEN;
 
+/// `MAX_RESULT_STORED_LEN` bounds the stored bytes of one job read, so its `RunReply::JobLog` fits one frame. A
+/// stored byte renders to at most four bytes, and 90 bytes cover the tool result's header (60 bytes) and footer
+/// (16 bytes) and the reply's envelope (14 bytes).
+pub const MAX_RESULT_STORED_LEN: usize = (MAX_FRAME_BODY_LEN - 90) / 4;
+
+/// The header line is `<tool_result source="job <id>">`, where `<id>` is the 32 lowercase hexadecimal digits
+/// of `job`. The body encodes `<` as `&lt;` and `>` as `&gt;` and copies every other byte, `&` and non-UTF-8
+/// bytes included, so the stored inputs `<` and `&lt;` both render as `&lt;`. A line feed separates the body
+/// from the footer line `</tool_result>`. Empty input renders the header and the footer. For inputs up to
+/// `MAX_RESULT_STORED_LEN` stored bytes, the rendered result fits in one `RunReply::JobLog` frame.
+#[must_use]
+pub fn render_tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+    const FOOTER: &[u8] = b"\n</tool_result>\n";
+    let mut result = format!("<tool_result source=\"job {job}\">\n").into_bytes();
+    result.reserve(stored.len() + FOOTER.len());
+    for &byte in stored {
+        match byte {
+            b'<' => result.extend_from_slice(b"&lt;"),
+            b'>' => result.extend_from_slice(b"&gt;"),
+            other => result.push(other),
+        }
+    }
+    result.extend_from_slice(FOOTER);
+    result
+}
+
 /// The host returns the reply specified for the request's variant, or `RunReply::Refused`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunRequest {
@@ -45,7 +71,8 @@ pub enum RunRequest {
     /// The bytes the peer appends to its conversation. The host builds the full prompt from the run's earlier
     /// context, its policy and these bytes, and returns the model output's bytes in `RunReply::Model`.
     ModelCall(Vec<u8>),
-    /// The host replies with `RunReply::JobLog`: at most `max` bytes of the log of `job` from offset `from`.
+    /// The host replies with `RunReply::JobLog`: the tool result of at most `max` stored bytes of the log of `job`
+    /// from offset `from`, with `max` cut to `MAX_RESULT_STORED_LEN`. `from` and `max` count stored bytes.
     JobRead {
         job: CorrelationId,
         from: u64,
@@ -65,7 +92,10 @@ pub enum RunReply {
     Effect(OperationId, OperationState),
     Correlation(CorrelationId),
     Model(Vec<u8>),
-    /// `next` is the offset where the following read starts.
+    /// `bytes` contains the output of `render_tool_result` for this read, so it always holds the tool result's
+    /// header and footer, and one stored byte renders to up to four bytes. `next` is the stored offset where the
+    /// following read starts. A run detects new output when `next` exceeds the read's `from`. A running job can
+    /// append output after a read returns `next == from`.
     JobLog {
         bytes: Vec<u8>,
         next: u64,
@@ -131,7 +161,8 @@ mod record_form {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_FRAME_BODY_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply, RunRequest, kind_of,
+        MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply,
+        RunRequest, kind_of, render_tool_result,
     };
     use crate::ports::record_store::{Record, RecordKind};
     use crate::records::{
@@ -504,6 +535,72 @@ mod tests {
             Err(postcard::Error::SerdeDeCustom),
             "the reader's decode refuses it"
         );
+    }
+
+    #[test]
+    fn a_tool_result_names_its_job_and_escapes_angle_brackets() {
+        let job = correlation(7);
+        assert_eq!(job.to_string(), "00000000000400000000000000000007");
+        let stored = b"a <b> & &lt; \xFF </tool_result>";
+        assert_eq!(stored.len(), 29);
+        let want: &[u8] = b"<tool_result source=\"job 00000000000400000000000000000007\">\n\
+            a &lt;b&gt; & &lt; \xFF &lt;/tool_result&gt;\n</tool_result>\n";
+        assert_eq!(render_tool_result(job, stored), want);
+        let empty: &[u8] =
+            b"<tool_result source=\"job 00000000000400000000000000000007\">\n\n</tool_result>\n";
+        assert_eq!(
+            render_tool_result(job, b""),
+            empty,
+            "no text keeps both lines"
+        );
+        let every: Vec<u8> = (0..=u8::MAX).collect();
+        let mut text = every.clone();
+        text.splice(0x3E..=0x3E, *b"&gt;");
+        text.splice(0x3C..=0x3C, *b"&lt;");
+        let mut texts = vec![(every, text), (b"\n \n".to_vec(), b"\n \n".to_vec())];
+        let stored: [&[u8]; 8] = [b"<", b">", b"&", b";", b"l", b"t", b"\xFF", b"\n"];
+        let rendered: [&[u8]; 8] = [b"&lt;", b"&gt;", b"&", b";", b"l", b"t", b"\xFF", b"\n"];
+        for triple in 0..512_usize {
+            let places = [triple % 8, triple / 8 % 8, triple / 64];
+            texts.push((
+                places.map(|place| stored[place]).concat(),
+                places.map(|place| rendered[place]).concat(),
+            ));
+        }
+        for (stored, text) in texts {
+            let want = [&empty[..60], &text, &empty[60..]].concat();
+            assert_eq!(
+                render_tool_result(job, &stored),
+                want,
+                "the stored bytes {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_longest_job_read_renders_into_one_frame() {
+        let widest = render_tool_result(correlation(7), b"<").len();
+        assert_eq!(widest, 76 + 4, "the header and the footer take 76 bytes");
+        for byte in 0..=u8::MAX {
+            let len = render_tool_result(correlation(7), &[byte]).len();
+            assert!(len <= widest, "the byte {byte:#04x} renders to {len} bytes");
+        }
+        for (stored_len, fits) in [
+            (MAX_RESULT_STORED_LEN, true),
+            (MAX_RESULT_STORED_LEN + 1, false),
+        ] {
+            let reply = RunReply::JobLog {
+                bytes: render_tool_result(correlation(7), &vec![b'<'; stored_len]),
+                next: u64::MAX,
+            };
+            let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+            assert_eq!(
+                fits_a_frame(&bytes),
+                fits,
+                "{stored_len} stored bytes encode to {} bytes against the frame's {MAX_FRAME_BODY_LEN}",
+                bytes.len()
+            );
+        }
     }
 
     fn varint_len(number: usize) -> usize {

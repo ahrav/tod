@@ -42,39 +42,53 @@ and marks and no record, so the engine counts them itself.
 The mark, the method and the put keys also fit an earlier commit inside the same mark, so a trigger reads what
 the commit proposes. The port wrapper hands the engine, beside a commit's put keys, its guards
 (`ports::Call::fences` and `checks`), each put of an operation and of a wait with its key, its owner task, its
-proposed state and its `Expect` (`operations` and `waits`), and each event the commit puts as `Handled` under a
-correlation id and a task, with its key and its `Expect` (`completions`). `witness::defines` reads the stored
-record and version of each key it needs and answers which verb's defining write the commit makes. A trigger
-fires only where one put is the defining write of the lease's task and the store would apply that put apart
-from the lease's fence: the put's `Expect` holds against the stored version, and every guard of the commit
-holds except the fence that carries the lease's task and token.
+compartment, its proposed state and its `Expect` (`operations` and `waits`), and each event the commit puts as
+`Handled` under a correlation id and a task, with its key, its compartment and its `Expect` (`completions`).
+`witness::defines` reads the stored record and version of each key it needs and answers which verb's defining
+write the commit makes. A trigger fires only where one put is the defining write of the lease's task and the
+store would apply that put apart from the lease's fence: the put's `Expect` holds against the stored version,
+and every guard of the commit holds except the fence that carries the lease's task and token.
 
 `witness::defines` reads the stored row of the lease's task once and takes that row's compartment. Where the
 store holds no row of the lease's task, the commit defines nothing, since the kernel builds no commit of these
 verbs without that row. The kernel refuses a defining record in another compartment than the task's:
 `request_effect` and the mark of `dispatch` answer `WrongTask` for a stored operation of another compartment,
 and a completion counts for a wait only in the wait's compartment, which is the task's. Each trigger therefore
-compares the compartment of the stored record it rests on with the task's.
+compares two compartments with the task's: that of each record its defining write proposes, which
+`Call::commit` takes from the put's own record, and that of the stored record it rests on. The proposed side
+needs its own comparison. The takeover that a trigger orders fences the commit, so a record proposed in
+another compartment reaches no snapshot, the oracle's compartment rule never judges it, and the watch of row 13
+would count the fence.
 
-- `request_effect`: a put of an operation of the lease's task at the marked destination, proposed `Intended`,
-  where the store holds no such operation or holds it `Intended` in the compartment of the lease's task.
-- `register_wait`: a put of the marked wait, owned by the lease's task, where the store holds no such wait,
-  proposed `Open`, or proposed `Completed` beside a put that consumes the wait's stored completion. That put
-  proposes an event as `Handled` under the wait's correlation id and the lease's task. The store holds the
-  event under the put's key as `Pending` with the wait's correlation id, in the compartment of the lease's
-  task, unbound or bound to the lease's task, at the version the put expects. A `Completed` creation beside an
-  event the store does not hold, beside an event stored in another compartment than the task's, beside an
-  event stored bound to another task, beside a stored event that is no pending completion of the marked wait,
-  or beside its completion at another version than the put expects defines nothing: the episode stays unfired
-  and no row counts. The kernel's completing registration reads the completion and puts it at the version it
-  read, so it is the defining write. A `Handled` event beside the wait is no evidence alone: a commit that
-  consumes no pending completion makes no registration the kernel makes, and taking it would spend the episode
-  and count `row13.register_wait` for it.
-- `dispatch`: a put of the marked operation, with the lease's task as its stored and its proposed owner, stored
-  `Intended` in the compartment of the lease's task and proposed `Dispatched`.
+- `request_effect`: a put of an operation of the lease's task at the marked destination, proposed `Intended`
+  in the compartment of the lease's task, where the store holds no such operation or holds it `Intended` in
+  that compartment.
+- `register_wait`: a put of the marked wait, owned by the lease's task and proposed in the task's compartment,
+  where the store holds no such wait, proposed `Open`, or proposed `Completed` beside a put that consumes the
+  wait's stored completion. That put proposes an event as `Handled` under the wait's correlation id and the
+  lease's task, in the task's compartment. The store holds the event under the put's key as `Pending` with the
+  wait's correlation id, in the compartment of the lease's task, unbound or bound to the lease's task, at the
+  version the put expects. A `Completed` creation beside an event the store does not hold, beside an event put
+  or stored in another compartment than the task's, beside an event stored bound to another task, beside a
+  stored event that is no pending completion of the marked wait, or beside its completion at another version
+  than the put expects defines nothing: the episode stays unfired and no row counts. The kernel's completing
+  registration reads the completion and puts it at the version it read, so it is the defining write. A
+  `Handled` event beside the wait is no evidence alone: a commit that consumes no pending completion makes no
+  registration the kernel makes, and taking it would spend the episode and count `row13.register_wait` for it.
+- `dispatch`: a put of the marked operation, with the lease's task as its stored and its proposed owner and
+  the task's compartment as its stored and its proposed compartment, stored `Intended` and proposed
+  `Dispatched`.
 
-`a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing` holds the three triggers, each
-beside a control that differs in the one stored compartment, and the store without the row of the lease's task.
+Two cases judge `witness::defines` alone over the compartments.
+`a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing` holds the stored side. A
+completing registration, a replaced intent and a send each stand beside a control that differs in the one
+stored compartment, over the store without the row of the lease's task, over the task's row moved alone to
+another compartment with its scope kept, and, as a second control, over the row, the stored record and the
+proposal in one compartment that the task's scope does not bound. An `Open` creation and a fresh intent, which
+rest on no stored record, are judged over the task's row alone, over an empty store and over the same two
+moved rows. `a_proposed_record_outside_the_compartment_of_the_lease_s_task_defines_nothing` holds the proposed
+side: an `Open` creation, a `Completed` creation with the wait and the event moved apart, a fresh intent, a
+replaced intent and a send, each beside a control that differs in the one proposed compartment.
 
 No trigger requires a fence, so a defining write that carries none still meets the takeover. A `Conflict` on
 the lease's task that carries the lease's fence ahead of `Fenced` still counts once.
@@ -85,23 +99,22 @@ lease's own fence: a check of any key, a fence of another task, and a fence of t
 token. It reads the expectation of no other put, and it does not judge whether the transaction is valid. A doom
 that lies in another put therefore fires the episode, and the store then answers the fence first, so row 13
 counts behind a commit that the store would have refused on that put. The reference kernel's defining commits
-carry one such put: `request_effect` puts the task under the version it read. The runs of this decision reached
-no schedule that changes the task between the kernel's read and its commit and leaves the lease's token stored;
-none was searched for beyond them. A registration that completes its wait puts the completion event under the
+carry two such puts: `request_effect` and, since ticket 174, `register_wait` each put the task under the version
+they read. A settlement that sets the bit of a running task moves that row under a live lease, between the
+kernel's read and its commit, and leaves the lease's token stored. The runs of this decision searched for no
+schedule of that kind. A registration that completes its wait puts the completion event under the
 version it read, and the trigger reads that put: where the stored event moved between the kernel's read and its
 commit, the commit defines nothing, the store answers `Conflict` on the event, and the kernel's next attempt
 proposes the registration from fresh reads. An invalid transaction is answered `Invalid` ahead of every guard,
 so it spends the episode and earns no count.
 
-Three limits stand. A fenced put of the lease's task's own stored intent, unchanged, inside a `request_effect`
+Two limits stand. A fenced put of the lease's task's own stored intent, unchanged, inside a `request_effect`
 mark ahead of the kernel's call still takes the episode and counts `row13.request_effect`: the reference
 kernel's own repeated request puts an `Intended` operation over an `Intended` one, and the engine cannot tell
 the two by state. A commit that a put other than the defining one dooms takes the episode as well, as the
-paragraph above states. A trigger compares the compartment of the stored side alone. The call record carries
-no compartment of a wait, an operation or an event that the commit itself proposes (`ports::WaitPut`,
-`OperationPut` and `Completion` hold none), so a put that proposes such a record in another compartment than
-the task's still takes the episode. The comparison of the proposed side, with the fields it needs, stands with
-the rig's next cycle.
+paragraph above states. So does a commit that puts another record in another compartment beside its defining
+write: a trigger compares the compartment of the defining put and of the completion it consumes, and the
+proposed-side case holds one such commit as a control.
 
 ### The claim watch, the first-claim entry and the rows judge the record behind an applied commit
 
@@ -138,7 +151,9 @@ did. The `Conflict` arm of the watch reads the same condition.
 ### The table of forged and preliminary commits
 
 `engine::tests::witness_table` holds one row for each forged or preliminary commit that the reviews of these
-witnesses named, each with the oracle on and off. A row asserts three things: the forged commit leaves the
+witnesses named, apart from two that the compartment cases above judge through `witness::defines` alone: a
+commit that rests on a stored record of another compartment, and one that proposes an operation in another
+compartment. Each row runs with the oracle on and off. A row asserts three things: the forged commit leaves the
 episode unfired, or the watch or the entry the row names unarmed; the row's counter stands at zero behind it;
 and the kernel's own commit fires the episode and counts once. The kernel's own commit follows the forged one
 in the same run, or, where the forged commit stands in its place, in a second run of the scenario without it.
@@ -152,9 +167,11 @@ absent, so the row of that event sets the binding through the host's store ahead
 clears it behind that commit, which leaves the event two versions above the one the kernel's own run stores.
 A store that holds a `Handled` event of an absent wait breaks I3.a at the next snapshot, so the table runs no
 row over one. The case `a_completed_creation_defines_where_its_event_put_consumes_the_stored_pending_completion`
-judges `witness::defines` alone over each field the `Completed` arm reads: a stored event that is absent,
-`Handled`, of another wait or of none, bound to another task, or at another version than the put expects, and
-a put under another wait's correlation id or bound to another task.
+judges `witness::defines` alone over each field the `Completed` arm reads apart from the compartments: a stored
+event that is absent, `Handled`, of another wait or of none, bound to another task, or at another version than
+the put expects, and a put under another wait's correlation id or bound to another task. The stored event's
+compartment stands in `a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing`, and the
+proposed wait's and event's in `a_proposed_record_outside_the_compartment_of_the_lease_s_task_defines_nothing`.
 
 | Row | What the forged commit differs in |
 |---|---|
@@ -180,3 +197,5 @@ a put under another wait's correlation id or bound to another task.
 | a defining commit under another token, ahead of the takeover | a trigger reads every guard other than the lease's fence |
 | a defining commit under another token, behind the takeover | the `Fenced` arm of the watch of row 13 |
 | a commit under another token in a stale flight | row 10 |
+| a creation of the marked wait proposed in another compartment than the task's | the `register_wait` trigger reads the proposed wait's compartment |
+| a creation of the marked wait as `Completed` beside its completion put in another compartment than the task's | the `register_wait` trigger reads the proposed event's compartment |

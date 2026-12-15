@@ -7,14 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::blob_store::{BlobStore, InMemoryBlobStore};
 use super::clock::{Clock, InMemoryClock};
+use super::compute::{Compute, InMemoryCompute};
 use super::destination::{Destination, InMemoryDestination};
 use super::entropy::{Entropy, InMemoryEntropy};
 use super::intake::{InMemoryIntake, Intake};
 use super::model_access::{InMemoryModelAccess, ModelAccess};
 use super::record_store::{InMemoryRecordStore, RecordStore};
+use super::sandbox::{InMemorySandbox, Sandbox};
 use crate::records::Timestamp;
 
-/// The seven called ports of one worker. The record store's `now` is the clock of every stored time (a
+/// The nine called ports of one worker. The record store's `now` is the clock of every stored time (a
 /// `created_at`, a lease expiry, a wait's deadline, an intake check); `clock` feeds only the time prefix of the
 /// ids the worker mints.
 #[derive(Clone)]
@@ -28,6 +30,10 @@ pub struct Ports {
     /// The host wires every worker of one destination id to one destination store, within which the key rule
     /// of [`Destination`] holds.
     pub destination: Arc<dyn Destination>,
+    /// Runs the jobs of `run_tool` on the instances of `compute`.
+    pub sandbox: Arc<dyn Sandbox>,
+    /// Provisions the instance a task's tool calls run on.
+    pub compute: Arc<dyn Compute>,
     /// `Kernel::model_call` is its one caller.
     pub model_access: Arc<dyn ModelAccess>,
 }
@@ -91,8 +97,8 @@ impl Entropy for WorkerEntropy {
 
 /// The in-memory adapters of one worker. `new` builds the first worker over a fresh store; `worker` builds a
 /// further worker with its own store handle, clock and entropy stream over the same records, blob store,
-/// intake, destination and model stand-in. The stand-in takes the family's seed and draws nothing from a
-/// worker's entropy stream.
+/// intake, destination, sandbox, compute and model stand-in. The sandbox runs its jobs on the instances of that
+/// compute adapter. The stand-in takes the family's seed and draws nothing from a worker's entropy stream.
 #[derive(Debug)]
 pub struct InMemoryPorts {
     record_store: Arc<InMemoryRecordStore>,
@@ -101,6 +107,8 @@ pub struct InMemoryPorts {
     entropy: Arc<WorkerEntropy>,
     intake: Arc<InMemoryIntake>,
     destination: Arc<InMemoryDestination>,
+    sandbox: Arc<InMemorySandbox>,
+    compute: Arc<InMemoryCompute>,
     model_access: Arc<InMemoryModelAccess>,
     seed: u64,
     workers: Arc<AtomicU64>,
@@ -109,6 +117,7 @@ pub struct InMemoryPorts {
 impl InMemoryPorts {
     #[must_use]
     pub fn new(seed: u64) -> Self {
+        let compute = Arc::new(InMemoryCompute::default());
         Self {
             record_store: Arc::new(InMemoryRecordStore::new()),
             blob_store: Arc::new(InMemoryBlobStore::new()),
@@ -116,6 +125,8 @@ impl InMemoryPorts {
             entropy: Arc::new(WorkerEntropy::new(seed)),
             intake: Arc::new(InMemoryIntake::new()),
             destination: Arc::new(InMemoryDestination::new()),
+            sandbox: Arc::new(InMemorySandbox::new(Arc::clone(&compute))),
+            compute,
             model_access: Arc::new(InMemoryModelAccess::new(seed)),
             seed,
             workers: Arc::new(AtomicU64::new(0)),
@@ -161,6 +172,8 @@ impl InMemoryPorts {
             entropy: Arc::new(WorkerEntropy::new(worker_seed)),
             intake: Arc::clone(&self.intake),
             destination: Arc::clone(&self.destination),
+            sandbox: Arc::clone(&self.sandbox),
+            compute: Arc::clone(&self.compute),
             model_access: Arc::clone(&self.model_access),
             seed: self.seed,
             workers: Arc::clone(&self.workers),
@@ -176,6 +189,8 @@ impl InMemoryPorts {
             entropy: self.entropy.clone(),
             intake: self.intake.clone(),
             destination: self.destination.clone(),
+            sandbox: self.sandbox.clone(),
+            compute: self.compute.clone(),
             model_access: self.model_access.clone(),
         }
     }
@@ -200,6 +215,16 @@ impl InMemoryPorts {
         &self.destination
     }
 
+    #[must_use]
+    pub fn sandbox(&self) -> &InMemorySandbox {
+        &self.sandbox
+    }
+
+    #[must_use]
+    pub fn compute(&self) -> &InMemoryCompute {
+        &self.compute
+    }
+
     /// The shared stand-in, as an `Arc` a hook can hold.
     #[must_use]
     pub const fn model_access(&self) -> &Arc<InMemoryModelAccess> {
@@ -215,10 +240,12 @@ mod tests {
     use super::{
         InMemoryPorts, MAX_WORKER_DRAWS, MAX_WORKER_ORDINAL, SPLIT_MIX_INCREMENT, WorkerEntropy,
     };
+    use crate::ports::compute::LiveInstance;
     use crate::ports::entropy::{Entropy, InMemoryEntropy};
     use crate::ports::intake::Arrival;
     use crate::ports::model_access::{InMemoryModelAccess, ModelAccess, ModelFault, ModelRequest};
     use crate::ports::record_store::{CommitError, Expect, Record, Transaction};
+    use crate::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
     use crate::records::{
         CompartmentId, ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind,
         EventKind, InstructionVersion, Key, ModelVersion, Operation, OperationId, Position,
@@ -462,6 +489,43 @@ mod tests {
         let writes = worker.destination().writes(&to);
         assert_eq!(writes.len(), 1, "the destination holds one write");
         assert_eq!(writes[0].payload(), payload);
+    }
+
+    #[test]
+    fn workers_share_the_sandbox_and_the_compute() {
+        let first = InMemoryPorts::new(3);
+        let worker = first.worker();
+        let (first_ports, worker_ports) = (first.ports(), worker.ports());
+        let at = Timestamp::from_millis(1);
+        let owner = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
+        let until = Timestamp::from_millis(10);
+        let instance = first_ports.compute.provision(owner, until).unwrap();
+        let held = worker_ports.compute.held(owner).unwrap();
+        assert_eq!(held, vec![LiveInstance { instance, until }]);
+        assert_eq!(worker.compute().live(), vec![(owner, held[0])]);
+
+        let job = CorrelationId::mint(at, 4).expect("a time inside the 48-bit range");
+        let command = [COMMAND_V1, 7];
+        let submitted = worker_ports.sandbox.submit(instance, job, &command);
+        assert_eq!(
+            submitted,
+            Ok(Submitted::New),
+            "the worker runs on the first's instance"
+        );
+        first.sandbox().append(job, b"out");
+        let read = worker_ports.sandbox.log(job, 0, 8).unwrap();
+        assert_eq!(read.bytes, b"out", "the worker reads the first's log");
+        assert_eq!(
+            first_ports.sandbox.probe(ResourceHandle::Job(job)),
+            Presence::Live
+        );
+        assert_eq!(first.sandbox().submitted().len(), 1, "one submit in all");
+        assert_eq!(worker_ports.compute.release(instance), Ok(()));
+        assert_eq!(
+            first_ports.sandbox.probe(ResourceHandle::Job(job)),
+            Presence::Gone,
+            "a release through the worker ends the first's job"
+        );
     }
 
     #[test]
