@@ -20,7 +20,9 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   wait a deadline, at or after the store's time, the store clock moves one millisecond past the nearest that
   `reachable_past` accepts, one trace record of kind `0x0302` with the target, and another round starts; else the
   phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry. An
-  instant that `reachable_past` refuses, `u64::MAX` among them, lies past the reach of the store clock
+  instant that `reachable_past` refuses, `u64::MAX` among them, gets no move past it. `reachable_past` accepts
+  an instant only where one millisecond past it lies in the reach of the store clock, so it refuses each instant
+  past that reach and the reach's last millisecond as well, where the clock can stand and which it cannot pass
   (`28-what-counts-as-liveness-progress.md` gives the reach). One move departs from issue 28's rule of one
   millisecond past: the kernel times a wait out once the store's time stands on its deadline, so for an `Open`
   wait whose deadline is later than the store's time and within the clock's reach, while one millisecond past it
@@ -82,7 +84,14 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   reservation alone, which no case of the crate runs. The cases
   `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound` and
   `a_verb_that_asks_for_the_store_s_version_bound_in_a_loop_ends_its_run_at_the_bound` run it with the oracle on
-  and off.
+  and off. The local bound replaces three clauses of `25-the-rig-interposes-at-the-six-called-ports.md` (that
+  `Clock::now` and `Entropy::next_u128` pass through, that they neither fail nor count, and that the engine
+  trait has four methods, `local` being its fifth) and one clause of
+  `25-a-crash-is-fail-stop-at-the-port-layer.md` (that a dead slot's `Clock::now` still answers, which now holds
+  inside the bound and ahead of the run's first failure), because a verb that loops on either port has to end
+  its run and a frame resumed behind a failure has to reach no adapter; both entries stand in every other
+  clause, and the two calls still take no fault grant and no draw and stay outside a dead slot's 64 fallible
+  calls.
 - **What the bound's detail says.** A round changed a record version where a commit with at least one put applied
   in it, as `28-what-counts-as-liveness-progress.md` states. The detail names the round in progress, cut by the
   bound, and the last completed round, `none` where no round completed. `yes` for the round in progress shows a run

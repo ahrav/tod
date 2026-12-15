@@ -16,9 +16,12 @@ A step that acts with no port call counts one against the liveness bound, so a r
 still ends the run at that bound.
 
 During the fault phase the engine reserves room for the largest possible clock skew because a refill may draw
-a new offset. After the final refill it uses the actual slot offsets. It moves past reachable lease expiries
-and wait deadlines before deciding whether work remains. An open wait with an unreachable deadline fails as
-`not-live`; an unreachable lease expiry alone does not. A valid deadline near the upper limit of an identifier's
+a new offset. After the final refill it uses the actual slot offsets. It moves past each lease expiry and wait
+deadline that `reachable_past` accepts before deciding whether work remains. An instant that `reachable_past`
+refuses gets no move past it, and the last millisecond of the reach is refused as well, since no millisecond
+past it is in reach; the next paragraph gives the move onto a wait's deadline there. An open wait whose refused
+deadline stands at or after the store's time when the phase would end fails as `not-live`; a refused lease
+expiry alone does not. A valid deadline near the upper limit of an identifier's
 timestamp can therefore release work on a run whose slots have no skew.
 
 The reach ends at the last millisecond at which the furthest-ahead slot clock still reads a time an identifier
