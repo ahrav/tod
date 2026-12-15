@@ -6,11 +6,12 @@ one of them, it replaces that rule; the rest stands. The review panel's short ro
 fixes found each point.
 
 **A panic in the edited-value case.** This amends `30-replayable-acceptance-cases-and-receipt-witnesses.md`.
-The case's body runs under the engine's panic capture. A panic in the setup, in an edit or in an evaluation
+The case's body runs under a panic capture. A panic in the setup, in an edit or in an evaluation
 returns a failed report of the case at its seed, with the failure id `panic` and the payload's text, so the
-runner prints the failure text with both replay commands and the binary exits with status 1. A payload other
-than text is leaked, as the engine's handler leaks it, since its destructor could panic outside the capture.
-The engine's `text`, which reads a payload's text, is `pub(crate)` for this use.
+runner prints the failure text with both replay commands and the binary exits with status 1.
+`engine::panic_text` consumes the caught payload: it returns a text payload's text and drops the payload, and
+it leaks a payload other than text, as the engine's handler does, since its destructor could panic outside the
+capture. `panic_text` is `pub(crate)` for this use.
 
 **A planned-cancel operation in flight.** This amends `30-the-host-and-run-steps-of-the-tasks-scenario.md`,
 whose sentence on row 4's witness is corrected in place. The run step's selection read the step's own snapshot
@@ -23,12 +24,13 @@ holds its id. The set adds no draw to a slot's stream, and both oracle settings 
 that stands `Dispatched` with no held write and no `dispatch` in flight stays a candidate.
 
 **The way into the scenario's roles.** This amends the paragraph "The way into the scenario" of
-`30-second-review-changes-to-the-tasks-scenario-s-effect-rows.md`. `Host::new`, `Run::new` and the `plan` field
-of each role are `pub(crate)`. The roles index a plan's tasks by an ordinal of its expected work and the
-expected work by an ordinal of its tasks, and a plan built by hand can hold the two at different lengths. The
-crate builds the roles in `scenarios::tasks::scenario`, over a plan that `TaskPlan::new` drew, and in its own
-unit tests. Another crate names the two types and builds neither, which a doc test of each type holds. The
-fields of `TaskPlan` stay public, since the plan tests of the graded file read them.
+`30-second-review-changes-to-the-tasks-scenario-s-effect-rows.md`. `Host::new` and the `plan` field of each
+role are `pub(crate)`, and `Run::new` is private to `roles::tasks`. The roles index a plan's tasks by an ordinal
+of its expected work and the expected work by an ordinal of its tasks, and a plan built by hand can hold the two
+at different lengths. `Slot::all` builds every slot of a scenario, each with its `Host` and its `Run`, over one
+sending set; `scenarios::tasks::scenario` calls it over a plan that `TaskPlan::new` drew, and the crate's own
+unit tests build the roles too. Another crate names the two types and builds neither, which a doc test of each
+type holds. The fields of `TaskPlan` stay public, since the plan tests of the graded file read them.
 
 **The rows of an edit's failure text.** This amends the paragraph "The graded checks" of
 `30-second-review-changes-to-the-tasks-scenario-s-effect-rows.md`, whose first sentences are corrected in place.
