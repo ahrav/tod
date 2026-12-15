@@ -2210,7 +2210,6 @@ fn a_put_of_a_stored_operation_at_another_destination_defines_nothing() {
     };
     let (intended, dispatched) = (OperationState::Intended, OperationState::Dispatched);
     let held = operation(task, intended, 0);
-    let of_another_task = operation(other_task(), intended, 0);
     let request = |ordinal: usize| Verb::RequestEffect(to(ordinal));
     let dispatch = Verb::Dispatch(id);
     let defines = |verb: &Verb, proposal: &Transaction, beside: Option<&Record>| {
@@ -2233,13 +2232,6 @@ fn a_put_of_a_stored_operation_at_another_destination_defines_nothing() {
             "a replaced intent at its stored destination",
             request(0),
             Some(&held),
-            proposes(intended, 0, stored),
-            Some(FencedVerb::RequestEffect),
-        ),
-        (
-            "a replaced intent of another task of the same finding, at its stored destination",
-            request(0),
-            Some(&of_another_task),
             proposes(intended, 0, stored),
             Some(FencedVerb::RequestEffect),
         ),
@@ -2268,6 +2260,197 @@ fn a_put_of_a_stored_operation_at_another_destination_defines_nothing() {
     let mut failures = Vec::new();
     for (name, verb, beside, proposal, expected) in forms {
         let answer = defines(&verb, &proposal, beside);
+        if answer != expected {
+            failures.push(format!("{name}: {answer:?}, expected {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_put_over_a_stored_intent_defines_only_where_its_owner_passes_i2_a() {
+    use tod_core::ports::record_store::Versioned;
+    use tod_core::records::{CompartmentId, ContentHash, Operation, ScopeId, Serves, SubjectId};
+
+    use crate::faults::FencedVerb;
+    let at = super::super::STORE_START;
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let elsewhere = ScopeId::mint(at, 6).expect("an id");
+    let (home, away) = (CompartmentId::of(scope), CompartmentId::of(elsewhere));
+    let (task, first) = (TaskId::mint(at, 2).expect("an id"), other_task());
+    let subject = |draw: u128| Serves::Finding(SubjectId::mint(at, draw).expect("an id"));
+    let (finding, another) = (subject(8), subject(9));
+    let lease = Lease::new(task, FencingToken::new(3).expect("a token"), at);
+    let row = |id: TaskId, serves: Serves, compartment: CompartmentId| {
+        Record::Task(Task::new(id, serves, scope, compartment, at))
+    };
+    let kind = EffectKind::new("send").expect("a label");
+    let id = OperationId::derive(home, task, finding, &kind, &to(0));
+    let of_the_first = OperationId::derive(home, first, finding, &kind, &to(0));
+    assert_eq!(id, of_the_first, "two tasks of one finding derive one id");
+    let operation = |owner: TaskId, state: OperationState| {
+        let hash = ContentHash::of(b"x");
+        let mut held = Operation::new(id, owner, hash, to(0), scope, home, at);
+        held.state = state;
+        Record::Operation(held)
+    };
+    let (intended, dispatched) = (OperationState::Intended, OperationState::Dispatched);
+    let (stored, absent) = (Expect::Version(7), Expect::Absent);
+    let fenced = || Transaction::new().fence(task, lease.token);
+    let intends = || fenced().put(operation(task, intended), stored);
+    let sends = || fenced().put(operation(task, dispatched), stored);
+    let opens = || {
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(correlation(), task, trigger, at, rule, scope, home, at);
+        fenced().put(Record::Wait(wait), absent)
+    };
+    let leased = row(task, finding, home);
+    let owner = |serves: Serves, compartment: CompartmentId| row(first, serves, compartment);
+    let (of_the_owner, of_the_task) = (operation(first, intended), operation(task, intended));
+    let handed_over = |own: &Record, owner: Option<Record>| {
+        let rows = [Some(own.clone()), owner, Some(of_the_owner.clone())];
+        rows.into_iter().flatten().collect::<Vec<Record>>()
+    };
+    let kept = || vec![leased.clone(), of_the_task.clone()];
+    let with_row = |proposal: Transaction, serves: Serves, compartment: CompartmentId| {
+        proposal.put(row(task, serves, compartment), stored)
+    };
+    let request = Verb::RequestEffect(to(0));
+    let (dispatch, register) = (Verb::Dispatch(id), Verb::RegisterWait(correlation()));
+    let defines = |verb: &Verb, proposal: &Transaction, rows: &[Record]| {
+        let held = |key: &Key| {
+            let row = rows.iter().find(|row| row.key() == *key)?;
+            Some(Versioned::new(row.clone(), 7))
+        };
+        witness::defines(verb, &lease, &Call::commit(proposal), &held, false)
+    };
+    let forms = [
+        (
+            "a hand-over between two tasks of one finding",
+            &request,
+            handed_over(&leased, Some(owner(finding, home))),
+            intends(),
+            Some(FencedVerb::RequestEffect),
+        ),
+        (
+            "a hand-over from an owner that serves Goal",
+            &request,
+            handed_over(&leased, Some(owner(Serves::Goal, home))),
+            intends(),
+            None,
+        ),
+        (
+            "a hand-over between two tasks that each serve Goal",
+            &request,
+            handed_over(
+                &row(task, Serves::Goal, home),
+                Some(owner(Serves::Goal, home)),
+            ),
+            intends(),
+            None,
+        ),
+        (
+            "a hand-over from an owner that serves another finding",
+            &request,
+            handed_over(&leased, Some(owner(another, home))),
+            intends(),
+            None,
+        ),
+        (
+            "a hand-over from an owner with no stored row",
+            &request,
+            handed_over(&leased, None),
+            intends(),
+            None,
+        ),
+        (
+            "a hand-over from an owner in another compartment",
+            &request,
+            handed_over(&leased, Some(owner(finding, away))),
+            intends(),
+            None,
+        ),
+        (
+            "a hand-over whose commit puts the resulting owner's row as stored",
+            &request,
+            handed_over(&leased, Some(owner(finding, home))),
+            with_row(intends(), finding, home),
+            Some(FencedVerb::RequestEffect),
+        ),
+        (
+            "a hand-over whose commit puts the resulting owner's row with another serves",
+            &request,
+            handed_over(&leased, Some(owner(finding, home))),
+            with_row(intends(), another, home),
+            None,
+        ),
+        (
+            "a hand-over whose commit puts the resulting owner's row in another compartment",
+            &request,
+            handed_over(&leased, Some(owner(finding, home))),
+            with_row(intends(), finding, away),
+            None,
+        ),
+        (
+            "a replaced intent of the lease's task whose commit puts the task's row as stored",
+            &request,
+            kept(),
+            with_row(intends(), finding, home),
+            Some(FencedVerb::RequestEffect),
+        ),
+        (
+            "a replaced intent of the lease's task whose commit puts another task's row as stored",
+            &request,
+            [kept(), vec![owner(Serves::Goal, home)]].concat(),
+            intends().put(owner(Serves::Goal, home), stored),
+            Some(FencedVerb::RequestEffect),
+        ),
+        (
+            "a replaced intent of the lease's task whose commit puts the task's row with another serves",
+            &request,
+            kept(),
+            with_row(intends(), Serves::Goal, home),
+            None,
+        ),
+        (
+            "a replaced intent of the lease's task whose commit puts the task's row in another compartment",
+            &request,
+            kept(),
+            with_row(intends(), finding, away),
+            None,
+        ),
+        (
+            "a send whose commit puts the lease's task row as stored",
+            &dispatch,
+            kept(),
+            with_row(sends(), finding, home),
+            Some(FencedVerb::Dispatch),
+        ),
+        (
+            "a send whose commit puts the lease's task row with another serves",
+            &dispatch,
+            kept(),
+            with_row(sends(), Serves::Goal, home),
+            None,
+        ),
+        (
+            "an Open creation whose commit puts the lease's task row as stored",
+            &register,
+            kept(),
+            with_row(opens(), finding, home),
+            Some(FencedVerb::RegisterWait),
+        ),
+        (
+            "an Open creation whose commit puts the lease's task row with another serves",
+            &register,
+            kept(),
+            with_row(opens(), Serves::Goal, home),
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, verb, rows, proposal, expected) in forms {
+        let answer = defines(verb, &proposal, &rows);
         if answer != expected {
             failures.push(format!("{name}: {answer:?}, expected {expected:?}"));
         }
@@ -2393,6 +2576,7 @@ fn an_open_creation_beside_its_handled_event_or_over_a_pending_completion_define
 
 #[test]
 fn a_pending_completion_is_read_as_the_registration_rule_matches_it() {
+    use tod_core::ports::record_store::TRANSACTION_BOUND;
     use tod_core::records::{CompartmentId, ContentHash, EventKind, ScopeId, Serves};
 
     let at = super::super::STORE_START;
@@ -2402,13 +2586,32 @@ fn a_pending_completion_is_read_as_the_registration_rule_matches_it() {
     let task = TaskId::mint(at, 2).expect("an id");
     let lease = Lease::new(task, FencingToken::new(3).expect("a token"), at);
     let leased = Record::Task(Task::new(task, Serves::Goal, scope, home, at));
-    let completion = |bound: Option<TaskId>, compartment: CompartmentId| {
-        let delivery = DeliveryId::new(source(0), DeliveryKey::new("c0").expect("a valid key"));
+    let event = |draw: u128, bound: Option<TaskId>, compartment: CompartmentId| {
+        let key = DeliveryKey::new(&format!("c{draw}")).expect("a valid key");
+        let delivery = DeliveryId::new(source(0), key);
         let kind = EventKind::new("reply").expect("a valid label");
-        let (id, hash) = (EventId::mint(at, 4).expect("an id"), ContentHash::of(b"c0"));
+        let (id, hash) = (
+            EventId::mint(at, draw).expect("an id"),
+            ContentHash::of(b"c0"),
+        );
         let mut held = Event::new(id, delivery, kind, hash, scope, compartment, at);
         (held.correlation_id, held.task) = (Some(correlation()), bound);
         Record::Event(held)
+    };
+    let completion = |bound, compartment| event(4, bound, compartment);
+    let crowd = |count: u128, matching: bool| {
+        let unmatched = (0..count).map(|n| match n % 2 {
+            0 => event(100 + n, Some(other_task()), home),
+            _ => event(100 + n, None, away),
+        });
+        let last = matching.then(|| event(100 + count, None, home));
+        let events: Vec<Record> = unmatched.chain(last).collect();
+        let ordered = events.windows(2).all(|pair| pair[0].key() < pair[1].key());
+        assert!(
+            ordered,
+            "the events stand in key order, the matching one last"
+        );
+        [vec![leased.clone()], events].concat()
     };
     let stored_wait = {
         let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
@@ -2455,17 +2658,32 @@ fn a_pending_completion_is_read_as_the_registration_rule_matches_it() {
             false,
         ),
         ("no completion", vec![leased.clone()], false),
+        (
+            "65 pending events of the correlation that match no registration of the lease's task, \
+             with keys below one that matches",
+            crowd(65, true),
+            true,
+        ),
+        ("the same 65 events alone", crowd(65, false), false),
+        (
+            "128 such events, two full pages, with keys below one that matches",
+            crowd(128, true),
+            true,
+        ),
+        ("the same 128 events alone", crowd(128, false), false),
     ];
     let mut failures = Vec::new();
     for (name, records, expected) in forms {
         let world = crate::world::World::new(1, at, fixture());
-        let puts = records.into_iter();
-        let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
-        world
-            .host()
-            .record_store()
-            .commit(setup)
-            .expect("the store takes the records");
+        for batch in records.chunks(TRANSACTION_BOUND) {
+            let puts = batch.iter().cloned();
+            let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
+            world
+                .host()
+                .record_store()
+                .commit(setup)
+                .expect("the store takes the records");
+        }
         let answer = witness::pending_completion(&world, correlation(), &lease);
         if answer != expected {
             failures.push(format!("{name}: {answer}, expected {expected}"));
