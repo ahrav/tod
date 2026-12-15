@@ -4,8 +4,8 @@ Area: Kernel verbs
 Two commits of the verbs put the trace entries of the causal path, so following `cause` from a receipt's or an
 error's entry ends at the event from which `bind` made its task. `begin_run`, `model_call` and the two host calls
 of the kernel's trace module (`record_trace`, `record_model_request`) put the entries of a run, as the entries of
-ticket 80 state, and keep them as they were; the crate summary's sentence that two commits put trace entries names
-the entries of the causal path. This is unit U3 of specification #196, PR1; its ids (decisions 1 to 10, F2
+ticket 80 state, and keep them as they were; the crate summary points to this entry for the entries of the causal
+path. This is unit U3 of specification #196, PR1; its ids (decisions 1 to 10, F2
 to F8, W8 to W16) are the specification's. The ids, the run and the payload of these entries stand in "The ids,
 the run and the payload of an entry a verb writes" (`205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md`),
 and the class and code of each error in "Each error a verb records on an operation has a class and a code"
@@ -28,12 +28,17 @@ and the class and code of each error in "Each error a verb records on an operati
   (kind label `receipt`, `outcome` `Completed`) or the failed entry (kind label `send`, `outcome` `Failed` with
   the class and code of its row). Each entry holds the operation's task, scope and compartment, names the
   operation's key as its one input and cites the first entry of the operation's task. The commit reads no other
-  record. A conflict plans again from a fresh read and derives every value again. The core's state machine judges
-  each move the table chooses, and a move it refuses would answer `IllegalTransition`; every move of the table is
-  one it admits.
+  record. A conflict plans again from a fresh read and derives every value again. The ledger's private function
+  `settle` holds the decision: it picks the state and the reply from the outcome asked and whether the call's own
+  first mark holds the version read, and the core's state machine judges the move from the row read, so a pair
+  the machine refuses answers the stored state. Only a refusal over a `Dispatched` row under the call's own first
+  mark stores `Failed`, since the machine also admits `Unknown` to `Failed`. The unit case
+  `ledger::tests::an_outcome_stores_only_the_rows_of_its_table` checks every outcome asked, row read and value of
+  the first mark against the table below.
 - **The functions.** The kernel's private module `entries` holds the builder: `put_first`, which `bind` calls,
   and `put_outcome`, which `store_outcome` calls with a `Reply` (a receipt or one of the three errors of an
-  answer), both over the private `put`. `put_outcome` builds the entry of an attempt left open from the reply: a
+  answer), both over the private `put`, which takes one closed value for each fact (a first entry with its event,
+  a receipt, an error with its row) and derives the entry's role, input, cause and outcome from it. `put_outcome` builds the entry of an attempt left open from the reply: a
   receipt and an answer with no valid outcome carry whether the row read `Dispatched` without the call's own
   first mark, a refusal stored `Unknown` always holds that entry and a refusal stored `Failed` never does. These
   names are the kernel's own and add no public name.
@@ -48,16 +53,18 @@ and the class and code of each error in "Each error a verb records on an operati
 | `Unknown` | `Dispatched` | yes | `Unknown` | `destination-no-valid-answer` |
 | `Unknown` | `Dispatched` | no | `Unknown` | `destination-no-valid-answer` and `mark-without-outcome` |
 
-No other verb writes an entry: `claim`, `intake`, a step, `request_effect`, the dispatch mark, a registration, a
+No other verb writes an entry of the causal path: `claim`, `intake`, a step, `request_effect`, the dispatch mark, a registration, a
 settlement and a cancel put none, and a call that commits nothing writes none. No verb gains a commit, an entropy
-draw, a read of a worker's clock, a store read, a scan or a blob put, and no port gains a method. The one port
-call a verb gains is the store's clock reading in each planning pass of an outcome's commit that stores a row of
-the table.
+draw, a read of a worker's clock, a store read, a scan or a blob put, and no port gains a method, with one
+exception for reads: a stable `bind` of a 61-scope chain, which the base committed after 63 reads, now refuses it
+after reading those rows again ("The bound of `bind`" below). The one port call a verb gains is the store's clock
+reading in each planning pass of an outcome's commit that stores a row of the table.
 
 **The failure a caller sees.** A clock reading that fails in an outcome's pass ends the call `Unavailable` before
-the commit, with the operation as stored. An outcome commit that answers `Unavailable` leaves open whether it
+the commit, and that call commits no outcome. An outcome commit that answers `Unavailable` leaves open whether it
 applied; the operation and its entries share that commit, so they stand or fall together. The call that settles
-the operation later writes the entry of the attempt left open where it reads the row `Dispatched`. Behind a first
+the operation later writes the entry of the attempt left open where it reads the row `Dispatched` and holds no
+first mark of its own at the version read. Behind a first
 send's refusal a failed clock reading loses the refusal: the row stays `Dispatched`, and a later `dispatch` that
 passes its admission, its lookup and the three-version budget of "A send mark takes three store versions of its
 operation" (`11-a-send-mark-takes-three-store-versions-of-its-operation.md`) sends again; a second refusal is
@@ -73,8 +80,8 @@ as before, so both verbs now stop at the same depth. An outcome's commit holds a
 The refusal of a 61-scope chain takes the existing path of an oversized plan, which reads the rows it read again
 before it answers `TooLarge`, as the refusal of a deeper chain did before; on a chain of 61 scopes that path
 replaces the mint, the clock reading and the commit the base spent. The take-in of the worker loop leaves an
-event of such a chain `Pending` and tries its bind again on each pass, as it did for an event of a deeper chain,
-until an ancestor is shortened.
+event of such a chain `Pending` and tries its bind again whenever a later page of its source lists it, as it did
+for an event of a deeper chain, until an ancestor is shortened.
 
 This replaces two sentences of earlier entries. In "bind and the dispatch mark honor the store's pause"
 (`70-bind-and-the-dispatch-mark-honor-the-store-s-pause.md`), "its one commit holds the two puts" now reads three
@@ -98,11 +105,14 @@ Each convention binds the writer named with it.
   a new task id on each pass. So an outcome over a row that a put outside the verbs moved back to `Dispatched`
   after its outcome was stored ends `Contended` wherever an entry it would put already stands. The row then stays
   `Dispatched`, and each `dispatch` over it can mark it and send again, where without the entries the first such
-  call would have stored the outcome and ended the sends. Where the destination holds the write, `dispatch` over
-  such a row ends `Contended` after its lookup with no mark and no send, and `reconcile` and `reconcile_task` end
-  `Contended` at that row; a wake of the task runs `reconcile_task` after its claim, so each wake of that task ends
-  there until a put outside the verbs restores the stored outcome. A lookup that finds no write leaves the row as
-  stored. Confirmations committed for earlier rows stand. No verb writes such a put.
+  call would have stored the outcome and ended the sends. Where the destination holds the write, a `dispatch`
+  over such a row that passes its admission and has one version left for the confirmation ends `Contended` after
+  its lookup with no mark and no send, and answers `OutOfRange` with none left; `reconcile` and `reconcile_task`
+  end `Contended` at that row, and a wake of the task runs `reconcile_task` after its claim, so each wake of that
+  task whose walk reaches the row ends there until a put outside the verbs restores the stored outcome. A lookup
+  of `reconcile` that finds no write leaves the row as stored, and a `dispatch` whose lookup finds none goes on to
+  its send again where its version budget allows. Confirmations committed for earlier rows stand. No verb writes
+  such a put.
 - **W9** (the entry builder). An absent value says that this entry records none, and nothing about whether a step
   is still open. Every entry of this increment holds `Completed` or `Failed` in `outcome`.
 - **W10** (the entry builder). A logical trace is the work that follows from one root record: here one task's work
@@ -125,6 +135,8 @@ Each convention binds the writer named with it.
   entry, whose cause is the record the task was made from. So the entry a later commit cites is stored for every
   task a verb made, and W3 holds for it with no read. For a task that no verb made (one a fixture, a host or an
   earlier build put), the outcome's entries cite a key that is not stored, and the walk answers a dangling cause.
+  An entry that a put outside the verbs stores at that key, or one that shares it through a collision of the 80
+  digest bits an id keeps, takes the first entry's place in the walk and proves no provenance.
 - **W16** (the outcome's commit). An outcome's commit changes the operation and puts new entries that hold the
   operation's task and name the operation among their `inputs`, and changes no other record. No such entry is put
   in a transaction that lacks the operation's versioned put. This is the rule the oracle's widened delivery

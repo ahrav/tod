@@ -65,6 +65,29 @@ fn delivery_outcome(
     }
 }
 
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+fn settle(
+    asked: OperationState,
+    stored: OperationState,
+    own: bool,
+) -> Option<(OperationState, Reply)> {
+    use OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
+    let left_open = stored == Dispatched && !own;
+    let (state, reply) = match asked {
+        Confirmed => (Confirmed, Reply::Receipt { left_open }),
+        Failed if own && stored == Dispatched => (Failed, Reply::Refused),
+        Failed => (Unknown, Reply::RefusedNotFinal),
+        Unknown => (Unknown, Reply::NoValidAnswer { left_open }),
+        Intended | Dispatched => return None,
+    };
+    machines::operation(stored, state)
+        .ok()
+        .map(|state| (state, reply))
+}
+
 impl Kernel {
     /// Creates the operation `Intended` in a fenced commit, or returns the id the same action already has.
     /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
@@ -263,6 +286,9 @@ impl Kernel {
     ///
     /// The commit that stores the outcome also puts the outcome's trace entries. A failed reading of the store's
     /// clock in that commit's pass answers `Unavailable` with the operation as stored.
+    ///
+    /// [`CommitError::Unavailable`](tod_core::ports::record_store::CommitError::Unavailable) leaves open whether
+    /// the outcome commit applied.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -424,19 +450,12 @@ impl Kernel {
         receipt: Option<Receipt>,
         admitted: Option<u64>,
     ) -> Result<OperationState, KernelError> {
-        use OperationState::{Confirmed, Dispatched, Failed, Unknown};
         self.attempt(|| {
             let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
             let own = admitted == Some(version);
-            let left_open = operation.state == Dispatched && !own;
-            let (state, reply) = match (asked, operation.state) {
-                (Confirmed, Dispatched | Unknown) => (Confirmed, Reply::Receipt { left_open }),
-                (Failed, Dispatched) if own => (Failed, Reply::Refused),
-                (Failed, Dispatched) => (Unknown, Reply::RefusedNotFinal),
-                (Unknown, Dispatched) => (Unknown, Reply::NoValidAnswer { left_open }),
-                _ => return Ok(Plan::Done(operation.state)),
+            let Some((state, reply)) = settle(asked, operation.state, own) else {
+                return Ok(Plan::Done(operation.state));
             };
-            let state = machines::operation(operation.state, state)?;
             let at = self.now()?;
             operation.state = state;
             if receipt.is_some() {
@@ -461,6 +480,9 @@ impl Kernel {
     ///
     /// The commit writes the open attempt's entry before the receipt's entry if the row read `Dispatched` and
     /// the call's first mark was absent or no longer matched the operation's version.
+    ///
+    /// [`CommitError::Unavailable`](tod_core::ports::record_store::CommitError::Unavailable) leaves open whether
+    /// the outcome commit applied.
     pub fn record_receipt(
         &self,
         operation: OperationId,
@@ -479,6 +501,9 @@ impl Kernel {
     ///
     /// The commit writes the open attempt's entry before the receipt's entry if the row read `Dispatched` and
     /// the call's first mark was absent or no longer matched the operation's version.
+    ///
+    /// [`CommitError::Unavailable`](tod_core::ports::record_store::CommitError::Unavailable) leaves open whether
+    /// the outcome commit applied.
     pub fn reconcile(&self, operation: OperationId) -> Result<OperationState, KernelError> {
         let (stored, _) = self.fetch::<Operation>(Key::Operation(operation))?;
         match stored.state {
@@ -541,5 +566,58 @@ impl Kernel {
         question: Question,
     ) -> Result<CorrelationId, KernelError> {
         Err(KernelError::NotBuilt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::records::OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
+
+    use super::settle;
+    use crate::entries::Reply;
+
+    #[test]
+    fn an_outcome_stores_only_the_rows_of_its_table() {
+        let states = [Intended, Dispatched, Confirmed, Failed, Unknown];
+        let rows = [
+            (
+                (Confirmed, Dispatched, true),
+                (Confirmed, Reply::Receipt { left_open: false }),
+            ),
+            (
+                (Confirmed, Dispatched, false),
+                (Confirmed, Reply::Receipt { left_open: true }),
+            ),
+            (
+                (Confirmed, Unknown, true),
+                (Confirmed, Reply::Receipt { left_open: false }),
+            ),
+            (
+                (Confirmed, Unknown, false),
+                (Confirmed, Reply::Receipt { left_open: false }),
+            ),
+            ((Failed, Dispatched, true), (Failed, Reply::Refused)),
+            (
+                (Failed, Dispatched, false),
+                (Unknown, Reply::RefusedNotFinal),
+            ),
+            (
+                (Unknown, Dispatched, true),
+                (Unknown, Reply::NoValidAnswer { left_open: false }),
+            ),
+            (
+                (Unknown, Dispatched, false),
+                (Unknown, Reply::NoValidAnswer { left_open: true }),
+            ),
+        ];
+        for asked in states {
+            for stored in states {
+                for own in [false, true] {
+                    let row = rows.iter().find(|row| row.0 == (asked, stored, own));
+                    let case = format!("{asked:?} asked over {stored:?}, own mark: {own}");
+                    assert_eq!(settle(asked, stored, own), row.map(|row| row.1), "{case}");
+                }
+            }
+        }
     }
 }

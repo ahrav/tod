@@ -33,10 +33,11 @@ the kernel and adds no public name.
 **The host run.** `run` on each such entry is the task's host run, `host_run` of the same module: `RunId::mint(t,
 d)` over the same framing with the role text `host-run`, the task id's 16 bytes and an empty third field. Every
 kernel step of one task holds one run value. A model run's id is minted by the host from entropy, and both share
-one `RunId` space: they differ by that minting, and `begin_run` takes the run id its caller gives. The rustdoc of
-`TraceEntry` says that each entry a kernel verb writes uses the task's host run as `run`; a kernel verb there is
-`bind` and an outcome's commit, and the entries of the model path hold their model run. What `payload_ref` and
-`trace` hold on these entries and the payload rule stand in this entry alone, under "The other fields" below.
+one `RunId` space: they differ by that minting, and `begin_run` takes the run id its caller gives. Each entry that
+`bind` and an outcome's commit write holds the task's host run as `run`, and the entries of the model path hold
+their model run. That sentence, what `payload_ref` and `trace` hold on these entries and the payload rule stand in
+this entry alone, under "The other fields" below, and the rustdoc of `TraceEntry` keeps W1 to W7 in the words of
+ticket 190.
 
 **Known answers.** For the task id `01a3185c500000000000000000007a5c` (`TaskId::mint` at 1,800,000,000,000 ms
 with the draw `0x7a5c`) and the operation id `OperationId::derive` of the compartment of the scope
@@ -116,7 +117,8 @@ so:
   call path of ticket 80 are no verbs in that sense.
 - An entry cites a record that an earlier commit stored, or, for a first entry, the event its own commit puts
   again.
-- W3 gives way for a task that no verb made: its outcomes' entries cite a first entry that is not stored.
+- W3 gives way for a task that no verb made: its outcomes' entries cite a first entry that is not stored. An
+  entry that a put outside the verbs stores at that key proves no provenance.
 - W6 asks one entry for each fact, so an operation left `Dispatched` that a send again turns `Unknown` has two:
   the entry of its unknown outcome and the entry of the attempt left open.
 - Any stored outcome settles an attempt left open, `Unknown` among them.

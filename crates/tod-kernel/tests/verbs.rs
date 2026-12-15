@@ -5177,12 +5177,7 @@ fn near_the_top(
 /// An `Intended` comment of a task leased by the rig's kernel.
 fn intended_comment(rig: &Rig) -> (Lease, OperationId) {
     let lease = rig.leased_task("start");
-    let effect = EffectRequest::new(
-        EffectKind::new("comment").unwrap(),
-        tracker(),
-        b"x".to_vec(),
-    );
-    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let operation = rig.kernel.request_effect(&lease, comment(b"x")).unwrap();
     (lease, operation)
 }
 
@@ -5960,6 +5955,11 @@ fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
                 rig.operation(operation).receipt.as_ref(),
                 Some(writes[0].receipt())
             );
+            let want = entry_set(&[
+                "receipt completed",
+                "send UnknownOutcome mark-without-outcome",
+            ]);
+            assert_eq!(rig.outcome_entries(operation), want, "{left} left");
         }
     }
 }
@@ -6128,6 +6128,11 @@ fn a_held_write_s_confirmation_judges_its_version_room_by_the_bound_the_store_st
             let writes = rig.ports.destination().writes(&tracker());
             let receipt = Some(writes[0].receipt().clone());
             assert_eq!(rig.operation(operation).receipt, receipt, "{case}");
+            let want = entry_set(&[
+                "receipt completed",
+                "send UnknownOutcome mark-without-outcome",
+            ]);
+            assert_eq!(rig.outcome_entries(operation), want, "{case}");
         }
     }
 }

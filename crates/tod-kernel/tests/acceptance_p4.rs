@@ -363,9 +363,16 @@ impl World {
         let faults = handle.destination.faults_ran();
         let version = self.rig.row(&Key::Operation(id)).version();
         let commits = handle.store.records().commits();
+        let traces = || self.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+        let entries = traces();
         handle.destination.fail_next(PortErrorKind::Unavailable);
         let unreached = self.sent_after_mark(handle, id, || handle.kernel.dispatch(lease, id));
         assert_eq!(unreached, Err(KernelError::Unavailable));
+        assert_eq!(
+            traces(),
+            entries,
+            "a mark with no outcome puts no trace entry"
+        );
         let rule = "the scripted Unavailable ran";
         assert_eq!(handle.destination.faults_ran(), faults + 1, "{rule}");
         let rule = "an unreached send commits its mark and no outcome";
@@ -380,6 +387,14 @@ impl World {
     #[track_caller]
     fn sent_after_mark<T>(&self, handle: &Handle, id: OperationId, send: impl FnOnce() -> T) -> T {
         sent_after_mark(&self.rig, &handle.destination, id, send)
+    }
+
+    fn reopen(&self, id: OperationId) -> Option<Receipt> {
+        let mut row = self.rig.operation(id);
+        let receipt = row.receipt.take();
+        row.state = OperationState::Dispatched;
+        self.rig.put(Record::Operation(row));
+        receipt
     }
 
     fn land(&self, id: OperationId, payload: &[u8]) -> Receipt {
@@ -1163,7 +1178,7 @@ mod acceptance {
             recorded(&other, open, receipt);
             world.assert_confirmed(open);
 
-            let (again, _) = world.fresh(&worker, &lease, "again");
+            let (again, again_payload) = world.fresh(&worker, &lease, "again");
             world.unreached(&worker, &lease, again);
             let faults = worker.destination.faults_ran();
             worker.destination.fail_next(PortErrorKind::Refused);
@@ -1207,68 +1222,78 @@ mod acceptance {
             worker
                 .destination
                 .on_deliver(advance_version(other.store.clone(), vanished));
-            worker.destination.fail_next(PortErrorKind::OutcomeUnknown);
+            world.rig.ports.destination().lose_next_response();
             assert_eq!(worker.kernel.dispatch(&lease, vanished), UNKNOWN);
             let rule = "a lost answer to a first send whose mark's version moved leaves the outcome Unknown";
             let ran = (
                 worker.destination.hooks_ran(),
                 worker.destination.faults_ran(),
             );
-            assert_eq!(ran, (hooks + 2, faults + 3), "{rule}");
-            assert_eq!(world.held_ids(), [open], "the refused sends hold no write");
+            assert_eq!(ran, (hooks + 2, faults + 2), "{rule}");
+            let stored = world.rig.operation(vanished);
+            let unknown = (OperationState::Unknown, None);
+            assert_eq!((stored.state, stored.receipt), unknown, "{rule}");
+            let mut held = world.held_ids();
+            held.sort();
+            let mut want = vec![open, vanished];
+            want.sort();
+            let rule =
+                "the refused sends hold no write, and the send whose answer was lost holds one";
+            assert_eq!(held, want, "{rule}");
+
+            let (drifted, _) = world.fresh(&worker, &lease, "drifted");
+            worker
+                .destination
+                .on_deliver(advance_version(other.store.clone(), drifted));
+            assert_eq!(worker.kernel.dispatch(&lease, drifted), CONFIRMED);
+            let rule = "a first send whose mark's version moved confirms with its own receipt";
+            assert_eq!(worker.destination.hooks_ran(), hooks + 3, "{rule}");
+            world.assert_confirmed(drifted);
             let sets = [
                 (failed, entry_set(&[REFUSED])),
                 (open, entry_set(&[RECEIPT, LEFT_OPEN])),
                 (again, entry_set(&[NOT_FINAL, LEFT_OPEN])),
                 (moved, entry_set(&[NOT_FINAL, LEFT_OPEN])),
                 (vanished, entry_set(&[NO_ANSWER, LEFT_OPEN])),
+                (drifted, entry_set(&[RECEIPT, LEFT_OPEN])),
             ];
             for (id, want) in sets {
                 assert_eq!(world.entries(id), want, "the entries of {id:?}");
             }
 
-            let mut reopened = world.rig.operation(open);
-            let receipt = reopened.receipt.take().expect("the stored receipt");
-            reopened.state = OperationState::Dispatched;
-            world.rig.put(Record::Operation(reopened));
+            let contended = Err(KernelError::Contended);
+            let receipt = world.reopen(open).expect("the stored receipt");
             let before = snapshot(world.rig.observer());
             let rule = "an outcome over filled entry keys ends Contended and stores nothing";
-            let contended = Err(KernelError::Contended);
             assert_eq!(other.kernel.reconcile(open), contended, "{rule}");
             assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
-            let receipted = other.kernel.record_receipt(open, receipt);
-            assert_eq!(receipted, contended, "{rule}");
-            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            world.refused(&other, KernelError::Contended, || {
+                other.kernel.record_receipt(open, receipt)
+            });
 
             let (alone, _) = world.fresh(&worker, &lease, "alone");
             assert_eq!(worker.kernel.dispatch(&lease, alone), CONFIRMED);
             let rule = "a first send confirmed under its own mark holds the receipt's entry alone";
             assert_eq!(world.entries(alone), entry_set(&[RECEIPT]), "{rule}");
-            let mut reopened = world.rig.operation(alone);
-            let receipt = reopened.receipt.take().expect("the stored receipt");
-            reopened.state = OperationState::Dispatched;
-            world.rig.put(Record::Operation(reopened));
+            let receipt = world.reopen(alone).expect("the stored receipt");
             let before = snapshot(world.rig.observer());
             let rule = "an outcome over a filled receipt key ends Contended and stores nothing";
             assert_eq!(other.kernel.reconcile(alone), contended, "{rule}");
             assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
-            let receipted = other.kernel.record_receipt(alone, receipt);
-            assert_eq!(receipted, contended, "{rule}");
-            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            world.refused(&other, KernelError::Contended, || {
+                other.kernel.record_receipt(alone, receipt)
+            });
 
-            let mut rewound = world.rig.operation(again);
-            assert_eq!(
-                rewound.receipt, None,
-                "the refused send again holds no receipt"
-            );
-            rewound.state = OperationState::Dispatched;
-            world.rig.put(Record::Operation(rewound));
+            let rule = "the refused send again holds no receipt";
+            assert_eq!(world.reopen(again), None, "{rule}");
+            let receipt = world.land(again, &again_payload);
             let before = snapshot(world.rig.observer());
-            let rule = "a receipt over a filled left-open key ends Contended and stores nothing";
-            let late = Receipt::new("again-receipt").unwrap();
-            let receipted = other.kernel.record_receipt(again, late);
-            assert_eq!(receipted, contended, "{rule}");
+            let rule = "an outcome over a filled left-open key ends Contended and stores nothing";
+            assert_eq!(other.kernel.reconcile(again), contended, "{rule}");
             assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            world.refused(&other, KernelError::Contended, || {
+                other.kernel.record_receipt(again, receipt)
+            });
             world.checked();
         }
 
