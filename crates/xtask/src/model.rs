@@ -359,12 +359,12 @@ pub fn command(scratch: &Scratch, quint: &Path, home: &Path, root: &Path, pin: &
 }
 
 /// `verdict` treats an exit status of 1 with a `[violation] Found an issue` line prefix as a failure
-/// regardless of `states` when `out` also contains the exact line `Error: Invariant q_inv is violated.`
+/// regardless of `states` when `out` also contains one of the two exact lines of `NAMED`.
 /// At exit status 0, `verdict` returns `Verdict::Unrun` when `out` contains the completion line and a line
-/// that starts with `Error: Invariant ` or `[violation]`, in either order.
+/// that starts with `Error: `, `[violation]` or `[error]`, in either order.
 pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
     let lines: Vec<&str> = out.lines().collect();
-    let named = lines.contains(&"Error: Invariant q_inv is violated.");
+    let named = lines.iter().any(|l| NAMED.contains(l));
     if exit == Some(1)
         && named
         && lines
@@ -374,10 +374,18 @@ pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
         return Verdict::Fail("violation of q_inv".to_string());
     }
     let completed = lines.contains(&"Model checking completed. No error has been found.");
-    let issue = |l: &&str| l.starts_with("Error: Invariant ") || l.starts_with("[violation]");
-    if exit == Some(0) && completed && lines.iter().any(issue) {
-        let cause = "a violation beside the completion, exit 0";
-        return Verdict::Unrun(cause.to_string());
+    let starts = |markers: &[&str]| {
+        let marked = |l: &&str| markers.iter().any(|m| l.starts_with(m));
+        lines.iter().any(marked)
+    };
+    if exit == Some(0) && completed && starts(&["Error: ", "[violation]", "[error]"]) {
+        let violation = starts(&["Error: Invariant ", "[violation]"]);
+        let found = if violation {
+            "a violation"
+        } else {
+            "an error line"
+        };
+        return Verdict::Unrun(format!("{found} beside the completion, exit 0"));
     }
     let census = |line: &&&str| line.contains(" states generated, ");
     let counts: Vec<Option<u64>> = lines
@@ -394,6 +402,12 @@ pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
         }
     }
 }
+
+/// TLC reports `q_inv` violations with a generic diagnostic or one that names the initial state.
+const NAMED: [&str; 2] = [
+    "Error: Invariant q_inv is violated.",
+    "Error: Invariant q_inv is violated by the initial state:",
+];
 
 /// `distinct` returns the distinct-state count from a complete TLC census line with an empty queue. Both
 /// counts must match their `u64` decimal rendering, and the distinct count must be at most the generated count.
@@ -487,16 +501,65 @@ mod tests {
         }
         let wrong = STATES.replace("1000 distinct", "999 distinct");
         assert_eq!(read(0, &format!("{COMPLETED}{wrong}{VIOLATION}")), conflict);
-        for line in [" [violation] Found an issue", "No Error: Invariant"] {
+        let error = "UNRUN an error line beside the completion, exit 0";
+        for marker in [
+            "Error: Deadlock reached.",
+            "Error: ",
+            "[error] Runtime error",
+        ] {
+            for out in [format!("{pass}{marker}\n"), format!("{marker}\n{pass}")] {
+                assert_eq!(read(0, &out), error, "{out}");
+            }
+        }
+        for line in [
+            " [violation] Found an issue",
+            " Error: Invariant q_inv is violated.",
+            "No Error: Invariant q_inv is violated.",
+            " [error] Runtime error",
+            "Error:",
+            "[ok] No violation found (17069ms).",
+        ] {
             assert_eq!(read(0, &format!("{pass}{line}\n")), "pass", "{line}");
         }
         assert_eq!(
             read(0, &format!("{VIOLATION}{STATES}")),
             "UNRUN no complete run, exit 0"
         );
+        let unnamed = format!("{pass}[violation] Found an issue\nError: Deadlock reached.\n");
+        for (exit, status) in [(Some(1), "1"), (Some(2), "2"), (None, "none")] {
+            assert_eq!(
+                verdict(1000, exit, &unnamed).text(),
+                format!("UNRUN no complete run, exit {status}")
+            );
+        }
         assert_eq!(
             read(1, &format!("{VIOLATION}{pass}")),
             "FAIL violation of q_inv"
+        );
+    }
+
+    #[test]
+    fn a_violation_by_the_initial_state_at_exit_1_is_a_violation_of_q_inv() {
+        const INITIAL: &str = "Error: Invariant q_inv is violated by the initial state:\n\
+                               /\\ verdict = \"Init\"\n[violation] Found an issue (563ms).\n";
+        assert_eq!(read(1, INITIAL), "FAIL violation of q_inv");
+        let pass = format!("{COMPLETED}{STATES}");
+        assert_eq!(
+            read(1, &format!("{pass}{INITIAL}")),
+            "FAIL violation of q_inv"
+        );
+        for other in [
+            INITIAL.replace("q_inv", "i2"),
+            INITIAL.replace("state:", "state: x"),
+            INITIAL.replace("Error: ", " Error: "),
+            INITIAL.replace("[violation] Found an issue", "[violation]"),
+        ] {
+            assert_eq!(read(1, &other), "UNRUN no complete run, exit 1", "{other}");
+        }
+        assert_eq!(read(0, INITIAL), "UNRUN no complete run, exit 0");
+        assert_eq!(
+            read(0, &format!("{pass}{INITIAL}")),
+            "UNRUN a violation beside the completion, exit 0"
         );
     }
 

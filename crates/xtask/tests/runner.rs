@@ -624,10 +624,13 @@ fn system_tool(name: &str) -> PathBuf {
         fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
     let mut files = std::env::split_paths(&dirs).map(|dir| dir.join(name));
-    files
-        .find(executable)
-        .unwrap_or_else(|| panic!("no {name} on the PATH"))
+    let found = files.find(executable);
+    std::path::absolute(found.unwrap_or_else(|| panic!("no {name} on the PATH"))).unwrap()
 }
+
+#[cfg(target_os = "linux")]
+const BOUND: &str = "[ \"$(readlink /proc/self/ns/mnt)\" != \"$3\" ] || exit 125; \
+\"$0\" --bind \"$1\" \"$2\" || exit 125; [ \"$1\" -ef \"$2\" ] || exit 125; shift 3; exec \"$@\"";
 
 #[cfg(target_os = "linux")]
 const NO_USER_NAMESPACE: &str = "TOD_TEST_NO_USER_NAMESPACE";
@@ -656,12 +659,44 @@ fn a_full_run_over_a_controlled_tree_whose_record_is_current_prints_digests_curr
     };
     let (unshare, mount) = (system_tool("unshare"), system_tool("mount"));
     let over = root().join("verification");
-    let namespace = ["--user", "--map-root-user", "--mount", "--"];
-    let mut probe = Command::new(&unshare);
-    probe.args(namespace).arg(&mount).arg("--bind");
-    let probe = probe.arg(&held).arg(&over).output().unwrap();
-    if !probe.status.success() {
-        let cause = String::from_utf8_lossy(&probe.stderr);
+    let own = fs::read_link("/proc/self/ns/mnt").unwrap();
+    let in_tree = |unshare: &Path, mount: &Path, command: Command| {
+        let mut outer = Command::new(unshare);
+        outer.args(["--user", "--map-root-user", "--mount", "--"]);
+        outer.args(["sh", "-c", BOUND]).arg(mount);
+        outer.arg(&held).arg(&over).arg(&own);
+        outer.arg(command.get_program()).args(command.get_args());
+        if let Some(dir) = command.get_current_dir() {
+            outer.current_dir(dir);
+        }
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => outer.env(key, value),
+                None => outer.env_remove(key),
+            };
+        }
+        let output = outer.output().unwrap();
+        let out = String::from_utf8_lossy(&output.stdout).into_owned();
+        (out, output.status.code(), output.stderr)
+    };
+    let runner = |mode: &[&str]| {
+        let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
+        command.args(mode);
+        command
+    };
+    let refused = (String::new(), Some(125), Vec::new());
+    // The stand's `unshare` preserves the test's mount namespace, so `BOUND` exits at the namespace check.
+    let same = in_tree(
+        &stand.dir.join("unshare"),
+        &mount,
+        runner(&["formal", "--record"]),
+    );
+    assert_eq!(same, refused);
+    assert!(stand.calls().is_empty(), "no runner started");
+    assert_eq!(record_bytes(), record);
+    let (_, probed, cause) = in_tree(&unshare, &mount, Command::new("true"));
+    if probed != Some(0) {
+        let cause = String::from_utf8_lossy(&cause);
         let waived = std::env::var_os(NO_USER_NAMESPACE).is_some_and(|set| set == "1");
         assert!(
             waived,
@@ -675,25 +710,22 @@ fn a_full_run_over_a_controlled_tree_whose_record_is_current_prints_digests_curr
         remove_held();
         return;
     }
+    let unbound = in_tree(
+        &unshare,
+        &stand.dir.join("mount"),
+        runner(&["formal", "--record"]),
+    );
+    assert_eq!(unbound, refused);
+    assert!(stand.calls().is_empty(), "no runner started");
+    assert_eq!(record_bytes(), record);
     let in_tree = |mode: &[&str]| {
-        let mut inner = stand.bare((PROBE, 0), (PASS, "", 0));
-        inner.args(mode);
-        let mut outer = Command::new(&unshare);
-        outer.args(namespace).args(["sh", "-c"]);
-        outer.arg("\"$0\" --bind \"$1\" \"$2\" || exit 125; shift 2; exec \"$@\"");
-        outer.arg(&mount).arg(&held).arg(&over);
-        outer.arg(inner.get_program()).args(inner.get_args());
-        outer.current_dir(inner.get_current_dir().unwrap());
-        for (key, value) in inner.get_envs() {
-            match value {
-                Some(value) => outer.env(key, value),
-                None => outer.env_remove(key),
-            };
-        }
-        let output = outer.output().unwrap();
-        let out = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(output.stderr.is_empty(), "{mode:?}: {output:?}");
-        (out, output.status.code())
+        let (out, status, err) = in_tree(&unshare, &mount, runner(mode));
+        assert!(
+            err.is_empty(),
+            "{mode:?}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        (out, status)
     };
     let lanes = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
     let recorded = in_tree(&["formal", "--record"]);
@@ -941,6 +973,11 @@ fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() 
     let found_last = format!("{MODEL_PASS}{found}");
     let found_first = format!("{violation}{}", MODEL_PASS.replace(APALACHE_LINE, ""));
     let conflict = "UNRUN a violation beside the completion, exit 0";
+    let error_last = format!("{MODEL_PASS}Error: Deadlock reached.\n");
+    let initial = format!(
+        "{APALACHE_LINE}Error: Invariant q_inv is violated by the initial state:\n\
+         verdict = \"Init\"\n[violation] Found an issue (563ms).\n"
+    );
     let cut = MODEL_PASS.replace("Model checking completed. No error has been found.\n", "");
     let counted = MODEL_PASS.replace(APALACHE_LINE, "");
     let older = MODEL_PASS.replace("0.63.0 |", "0.62.4 |");
@@ -1098,6 +1135,26 @@ fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() 
                 1,
             ),
             &found_first,
+            "",
+        ),
+        ran(
+            case(
+                "error-last",
+                &[("STAND_QUINT_OUT", &error_last)],
+                "UNRUN an error line beside the completion, exit 0",
+                2,
+            ),
+            &error_last,
+            "",
+        ),
+        ran(
+            case(
+                "initial-violation",
+                &[("STAND_QUINT_OUT", &initial), ("STAND_QUINT_STATUS", "1")],
+                "FAIL violation of q_inv",
+                1,
+            ),
+            &initial,
             "",
         ),
         ran(
