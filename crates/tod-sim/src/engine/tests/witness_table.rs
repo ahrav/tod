@@ -2117,3 +2117,95 @@ fn a_proposed_record_outside_the_compartment_of_the_lease_s_task_defines_nothing
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn a_put_of_a_stored_operation_at_another_destination_defines_nothing() {
+    use tod_core::ports::record_store::Versioned;
+    use tod_core::records::{CompartmentId, ContentHash, Operation, ScopeId, Serves};
+
+    use crate::faults::FencedVerb;
+    let at = super::super::STORE_START;
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let home = CompartmentId::of(scope);
+    let task = TaskId::mint(at, 2).expect("an id");
+    let lease = Lease::new(task, FencingToken::new(3).expect("a token"), at);
+    let leased = Record::Task(Task::new(task, Serves::Goal, scope, home, at));
+    let kind = EffectKind::new("send").expect("a label");
+    let id = OperationId::derive(home, task, Serves::Goal, &kind, &to(0));
+    let operation = |owner: TaskId, state: OperationState, ordinal: usize| {
+        let hash = ContentHash::of(b"x");
+        let mut held = Operation::new(id, owner, hash, to(ordinal), scope, home, at);
+        held.state = state;
+        Record::Operation(held)
+    };
+    let (stored, absent) = (Expect::Version(7), Expect::Absent);
+    let proposes = |state: OperationState, ordinal: usize, expect: Expect| {
+        let fenced = Transaction::new().fence(task, lease.token);
+        fenced.put(operation(task, state, ordinal), expect)
+    };
+    let (intended, dispatched) = (OperationState::Intended, OperationState::Dispatched);
+    let held = operation(task, intended, 0);
+    let of_another_task = operation(other_task(), intended, 0);
+    let request = |ordinal: usize| Verb::RequestEffect(to(ordinal));
+    let dispatch = Verb::Dispatch(id);
+    let defines = |verb: &Verb, proposal: &Transaction, beside: Option<&Record>| {
+        let rows = |key: &Key| {
+            let mut rows = [Some(&leased), beside].into_iter().flatten();
+            let row = rows.find(|row| row.key() == *key)?;
+            Some(Versioned::new(row.clone(), 7))
+        };
+        witness::defines(verb, &lease, &Call::commit(proposal), &rows)
+    };
+    let forms = [
+        (
+            "a fresh intent, which rests on no stored operation",
+            request(1),
+            None,
+            proposes(intended, 1, absent),
+            Some(FencedVerb::RequestEffect),
+        ),
+        (
+            "a replaced intent at its stored destination",
+            request(0),
+            Some(&held),
+            proposes(intended, 0, stored),
+            Some(FencedVerb::RequestEffect),
+        ),
+        (
+            "a replaced intent of another task of the same finding, at its stored destination",
+            request(0),
+            Some(&of_another_task),
+            proposes(intended, 0, stored),
+            Some(FencedVerb::RequestEffect),
+        ),
+        (
+            "a replaced intent proposed at the marked destination, stored at another",
+            request(1),
+            Some(&held),
+            proposes(intended, 1, stored),
+            None,
+        ),
+        (
+            "a send at its stored destination",
+            dispatch.clone(),
+            Some(&held),
+            proposes(dispatched, 0, stored),
+            Some(FencedVerb::Dispatch),
+        ),
+        (
+            "a send proposed at another destination than the stored one",
+            dispatch,
+            Some(&held),
+            proposes(dispatched, 1, stored),
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, verb, beside, proposal, expected) in forms {
+        let answer = defines(&verb, &proposal, beside);
+        if answer != expected {
+            failures.push(format!("{name}: {answer:?}, expected {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

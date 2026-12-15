@@ -61,7 +61,11 @@ pub(crate) fn defines(
         let row = stored(&Key::Operation(put.id));
         let expected = put.expect.holds(row.as_ref().map(Versioned::version));
         let held = match row.as_ref().map(Versioned::record) {
-            Some(Record::Operation(held)) if held.compartment != home => return None,
+            Some(Record::Operation(held))
+                if held.compartment != home || held.destination != put.destination =>
+            {
+                return None;
+            }
             Some(Record::Operation(held)) => Some((held.state, held.task)),
             _ => None,
         };

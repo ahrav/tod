@@ -62,7 +62,7 @@ would count the fence.
 
 - `request_effect`: a put of an operation of the lease's task at the marked destination, proposed `Intended`
   in the compartment of the lease's task, where the store holds no such operation or holds it `Intended` in
-  that compartment.
+  that compartment and at that destination.
 - `register_wait`: a put of the marked wait, owned by the lease's task and proposed in the task's compartment,
   where the store holds no such wait, proposed `Open`, or proposed `Completed` beside a put that consumes the
   wait's stored completion. That put proposes an event as `Handled` under the wait's correlation id and the
@@ -77,7 +77,15 @@ would count the fence.
   registration the kernel makes, and taking it would spend the episode and count `row13.register_wait` for it.
 - `dispatch`: a put of the marked operation, with the lease's task as its stored and its proposed owner and
   the task's compartment as its stored and its proposed compartment, stored `Intended` and proposed
-  `Dispatched`.
+  `Dispatched` at its stored destination.
+
+A put that proposes a stored operation's id at another destination than the stored one defines nothing, for
+`request_effect` and for `dispatch` alike. The takeover would fence such a put, so no snapshot would hold the
+moved operation, the oracle's rule on an operation's identity would never judge it, and the watch of row 13
+would count the fence. `a_put_of_a_stored_operation_at_another_destination_defines_nothing` judges
+`witness::defines` alone: a replaced intent and a send each stand beside a control at the stored destination,
+a fresh intent defines with no stored destination to compare, and a replaced intent of another task that
+serves the same finding defines at its stored destination.
 
 Two cases judge `witness::defines` alone over the compartments.
 `a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing` holds the stored side. A
