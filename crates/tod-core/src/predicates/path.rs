@@ -80,7 +80,8 @@ const fn starts_a_path(kind: RecordKind) -> bool {
         | RecordKind::Link
         | RecordKind::Claim
         | RecordKind::SourceCursor
-        | RecordKind::Note => false,
+        | RecordKind::Note
+        | RecordKind::Spend => false,
     }
 }
 

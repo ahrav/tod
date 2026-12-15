@@ -12,10 +12,10 @@ use crate::records::{
     CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
     CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
-    GoalVersion, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
+    GoalVersion, Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
     MAX_BODY_LEN, ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin,
     Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
-    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId,
     SubjectKind, Task, TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind,
     Trigger, Wait, WaitState, WorkerId, encode,
 };
@@ -45,6 +45,11 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 /// [`RecordStore::records_due`] uses the `(time, key)` pair for ordering and pagination. For
 /// all four reads a page shorter than its limit is the last one.
 pub trait RecordStore: Send + Sync {
+    /// The layout guarantees it can represent record versions from 1 through this inclusive bound. A wrapper
+    /// can forward the underlying store's bound or guarantee a smaller range. Zero denotes an empty range.
+    /// An adapter must report its exact maximum version.
+    fn max_version(&self) -> u64;
+
     /// Readings of `now` on one handle form a nondecreasing sequence.
     fn now(&self) -> Result<Timestamp, PortError>;
 
@@ -135,6 +140,7 @@ pub enum Record {
     Claim(Claim),
     SourceCursor(SourceCursor),
     Note(Note),
+    Spend(Spend),
 }
 
 /// The kind of a record, in the order of [`Key`]'s variants.
@@ -151,11 +157,12 @@ pub enum RecordKind {
     Claim,
     SourceCursor,
     Note,
+    Spend,
 }
 
 impl RecordKind {
     /// `ALL` holds every kind in [`Key`] order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Scope,
         Self::Event,
         Self::Task,
@@ -167,6 +174,7 @@ impl RecordKind {
         Self::Claim,
         Self::SourceCursor,
         Self::Note,
+        Self::Spend,
     ];
 }
 
@@ -185,6 +193,7 @@ impl Record {
             Self::Claim(record) => Key::Claim(record.id),
             Self::SourceCursor(record) => Key::SourceCursor(record.source.clone()),
             Self::Note(record) => Key::Note(record.id),
+            Self::Spend(record) => Key::Spend(record.scope),
         }
     }
 
@@ -209,6 +218,7 @@ impl Key {
             Self::Claim(_) => RecordKind::Claim,
             Self::SourceCursor(_) => RecordKind::SourceCursor,
             Self::Note(_) => RecordKind::Note,
+            Self::Spend(_) => RecordKind::Spend,
         }
     }
 }
@@ -378,8 +388,7 @@ impl Transaction {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitError {
-    /// A check or a put found its key in an unexpected state, or a put under `Version(u64::MAX)` found no later
-    /// version to store.
+    /// A check or put found an unexpected key state, or the put needs a successor above [`RecordStore::max_version`].
     Conflict(Key),
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),
@@ -486,6 +495,8 @@ pub enum IndexEntry {
     ClaimableFrom(Timestamp),
     /// An `Open` wait holds the entry of its deadline.
     OpenWaitDeadline(Timestamp),
+    /// Every source cursor holds the `Source` index entry.
+    Source,
 }
 
 impl IndexEntry {
@@ -504,11 +515,13 @@ impl IndexEntry {
             Self::OwnerLinkTo(_) => RecordKind::Link,
             Self::ResultOf(_) => RecordKind::Claim,
             Self::ChildOf(_) | Self::ClaimableFrom(_) => RecordKind::Task,
+            Self::Source => RecordKind::SourceCursor,
         }
     }
 
     /// `rows` returns the record kind that can hold the entry. The second value is that kind's least key where
-    /// the kind's id is minted and `mint` succeeds, otherwise `None`.
+    /// the kind's id is minted and `mint` succeeds, or the one-byte name `\0`, the least source name, for the
+    /// cursor kind, otherwise `None`.
     fn rows(&self) -> (RecordKind, Option<Key>) {
         let first = Timestamp::from_millis(0);
         let kind = self.kind();
@@ -518,6 +531,7 @@ impl IndexEntry {
             RecordKind::Task => TaskId::mint(first, 0).map(Key::Task),
             RecordKind::Link => LinkId::mint(first, 0).map(Key::Link),
             RecordKind::Claim => ClaimId::mint(first, 0).map(Key::Claim),
+            RecordKind::SourceCursor => SourceId::new("\0").ok().map(Key::SourceCursor),
             _ => None,
         };
         (kind, least)
@@ -604,11 +618,12 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
             }
             ClaimState::Claimed => Vec::new(),
         },
+        Record::SourceCursor(_) => vec![IndexEntry::Source],
         Record::Scope(_)
         | Record::TraceEntry(_)
         | Record::Subject(_)
-        | Record::SourceCursor(_)
-        | Record::Note(_) => Vec::new(),
+        | Record::Note(_)
+        | Record::Spend(_) => Vec::new(),
     }
 }
 
@@ -731,6 +746,15 @@ impl InMemoryRecordStore {
         state.clock = state.clock.max(at);
     }
 
+    /// `set_version` sets the version of the row at `key` to `version` and returns `true` when the row exists and
+    /// `version` is at or above the row's version; otherwise it changes nothing and returns `false`.
+    #[cfg(feature = "fixtures")]
+    pub fn set_version(&self, key: &Key, version: u64) -> bool {
+        let mut state = self.lock();
+        let row = state.rows.get_mut(key).filter(|row| row.version <= version);
+        row.map(|row| row.version = version).is_some()
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -744,17 +768,20 @@ impl InMemoryRecordStore {
 }
 
 impl State {
-    /// The rows that hold `entry`, in key order, past `after`. The walk starts at `after`, or at the least key of
-    /// the entry's kind, and ends at the first key of a later kind.
+    /// The rows that hold `entry`, in key order, past `after`. The walk starts past `after` when it is of the
+    /// entry's kind or later, at the least key of the entry's kind for no cursor or one of an earlier kind where
+    /// that key is known, and past `after` or at the first key otherwise; it ends at the first key of a later
+    /// kind.
     fn matching<'a>(
         &'a self,
         entry: &'a IndexEntry,
         after: Option<Key>,
     ) -> impl Iterator<Item = &'a Versioned> + 'a {
         let (kind, least) = entry.rows();
-        let start = match after {
-            Some(after) => Bound::Excluded(after),
-            None => least.map_or(Bound::Unbounded, Bound::Included),
+        let start = match (after, least) {
+            (Some(after), Some(least)) if after.kind() < kind => Bound::Included(least),
+            (Some(after), _) => Bound::Excluded(after),
+            (None, least) => least.map_or(Bound::Unbounded, Bound::Included),
         };
         let rows = self.rows.range((start, Bound::Unbounded));
         let rows = rows.skip_while(move |(key, _)| key.kind() < kind);
@@ -765,6 +792,10 @@ impl State {
 }
 
 impl RecordStore for InMemoryRecordStore {
+    fn max_version(&self) -> u64 {
+        u64::MAX
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         Ok(self.lock().clock)
     }
@@ -973,6 +1004,7 @@ pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
         check_guards_a_key_it_does_not_write(store, &mut mint);
         failed_guard_applies_nothing(store, &mut mint);
         mixed_kinds_land_together(store, &mut mint);
+        same_state_puts_keep_task_facts(store, &mut mint);
         fence_passes_the_current_token_only(store, other, &mut mint);
         unfenced_put_ignores_the_token(store, &mut mint);
         scan_returns_one_kind_in_key_order(store, &mut mint);
@@ -1305,6 +1337,20 @@ impl Mint {
                 }
                 Record::Note(note)
             }
+            RecordKind::Spend => {
+                let key = ScopeId::mint(ids, self.draw()).expect("an id time inside the id range");
+                let mut spend = Spend::new(key, compartment, at);
+                if full {
+                    let (first, second) = (correlation_id(self), correlation_id(self));
+                    let last = Timestamp::from_millis(u64::MAX);
+                    spend.settled = Cost::from_billionths(u64::MAX - 1);
+                    spend.holds = vec![
+                        Hold::new(second, largest, last),
+                        Hold::new(first, Cost::from_billionths(3), at),
+                    ];
+                }
+                Record::Spend(spend)
+            }
         }
     }
 
@@ -1363,6 +1409,7 @@ impl Mint {
                     Record::Link(record) => record.id = LinkId::mint(ids, draw)?,
                     Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
                     Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
+                    Record::Spend(record) => record.scope = ScopeId::mint(ids, draw)?,
                     Record::Operation(_) | Record::SourceCursor(_) => return None,
                 }
                 Some(record)
@@ -1409,6 +1456,7 @@ fn touched(record: &Record) -> Record {
         Record::Claim(record) => &mut record.created_at,
         Record::SourceCursor(record) => &mut record.created_at,
         Record::Note(record) => &mut record.created_at,
+        Record::Spend(record) => &mut record.created_at,
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
     record
@@ -2120,7 +2168,7 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     for reversed in [false, true] {
         let mut siblings = mint.siblings();
-        assert_eq!(siblings.len(), 9, "nine kinds are keyed by an id");
+        assert_eq!(siblings.len(), 10, "ten kinds are keyed by an id");
         if reversed {
             siblings.reverse();
         }
@@ -2136,6 +2184,28 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             let rule = "a row keeps its record beside rows of other kinds with the same id bits";
             holds(store, record, 1, rule);
             scans(store, record, 1, rule);
+        }
+    }
+}
+
+fn same_state_puts_keep_task_facts(store: &dyn RecordStore, mint: &mut Mint) {
+    for full in [false, true] {
+        let Record::Task(mut task) = mint.record(RecordKind::Task, full) else {
+            unreachable!("the builder builds a task")
+        };
+        task.state = TaskState::Cancelled;
+        put_new(store, &Record::Task(task.clone()));
+        for version in [1, 2] {
+            if version == 1 {
+                task.exposed = !task.exposed;
+            } else {
+                task.read_private = !task.read_private;
+            }
+            let flipped = Record::Task(task.clone());
+            let rule = "a Task keeps the facts of a put that leaves its state";
+            lands(store, put(&flipped, Expect::Version(version)), rule);
+            holds(store, &flipped, version + 1, rule);
+            scans(store, &flipped, version + 1, rule);
         }
     }
 }
@@ -2576,7 +2646,7 @@ pub fn conformance_indexed(
     body_at_the_bound_lands(store, &mut mint);
     scan_orders_ids_of_two_times(store, &mut mint);
     now_after_a_commit_on_another_handle(store, other, &mut mint);
-    stopped_handle_refuses_commits(store, stopped, &mut mint);
+    source_holds_its_rules(store, other, stopped, &mut mint);
 }
 
 fn delivery(source: &str, key: &str) -> DeliveryId {
@@ -2622,6 +2692,7 @@ fn with_schema(record: &Record, version: SchemaVersion) -> Record {
         Record::Claim(record) => &mut record.schema_version,
         Record::SourceCursor(record) => &mut record.schema_version,
         Record::Note(record) => &mut record.schema_version,
+        Record::Spend(record) => &mut record.schema_version,
     };
     *schema_version = version;
     record
@@ -4179,6 +4250,7 @@ struct Reads {
     correlation: Vec<Versioned>,
     waits: Vec<Versioned>,
     with: Vec<Versioned>,
+    sources: Vec<Versioned>,
     due: Vec<Versioned>,
 }
 
@@ -4207,6 +4279,7 @@ fn every_read(handle: &dyn RecordStore, subjects: [&Key; 2], event: &Event, task
         correlation: PagedRead::Correlation(correlation).page(handle, None, limit),
         waits: PagedRead::Task(task).page(handle, None, limit),
         with: PagedRead::With(IndexEntry::WaitTask(task)).page(handle, None, limit),
+        sources: PagedRead::With(IndexEntry::Source).page(handle, None, limit),
         due: walk_due(handle, DueIndex::OpenWaitDeadline, deadline, None, limit)
             .into_iter()
             .filter(|row| matches!(row.record(), Record::Wait(wait) if wait.task == task))
@@ -4237,6 +4310,10 @@ fn stopped_handle_refuses_commits(
     let (held_key, fresh_key) = (held.key(), fresh.key());
     let keys = [&held_key, &fresh_key];
     let row = |record: &Record, version| Versioned::new(record.clone(), version);
+    let mut sources = filtered_scan(store, &PagedRead::With(IndexEntry::Source));
+    sources.truncate(PAGE_BOUND);
+    let rule = "the stopped handle's fixture stands beside the cursors of the Source rules";
+    assert!(!sources.is_empty(), "{rule}");
     let before = Reads {
         held: Some(row(&held, 1)),
         fresh: None,
@@ -4246,6 +4323,7 @@ fn stopped_handle_refuses_commits(
         correlation: vec![row(&pending, 1)],
         waits: vec![row(&wait, 1)],
         with: vec![row(&wait, 1)],
+        sources: sources.clone(),
         due: vec![row(&wait, 1)],
     };
     let rule = "the live handle reads the stopped handle's fixture";
@@ -4342,6 +4420,7 @@ fn stopped_handle_refuses_commits(
         correlation: Vec::new(),
         waits: Vec::new(),
         with: vec![row(&cancelled, 2)],
+        sources,
         due: Vec::new(),
     };
     let rule = "the stopped handle reads a later commit of the live handle";
@@ -4931,6 +5010,194 @@ fn cursors_of_other_kinds() -> (Key, Key) {
     let earlier = ScopeId::mint(latest, u128::MAX).expect("an id time inside the id range");
     let later = NoteId::mint(Timestamp::from_millis(0), 0).expect("an id time inside the id range");
     (Key::Scope(earlier), Key::Note(later))
+}
+
+/// The suite's cursors for the rules of [`IndexEntry::Source`]: four past a full page.
+const SOURCE_CURSORS: usize = PAGE_BOUND + 4;
+
+/// The initial scan accounts for preexisting cursors. Each subsequent expectation comes from a fixture write.
+/// The stopped handle refuses a commit before its first `Source` read. Both readers probe the changed cursor
+/// before a scan can refresh a stale index.
+fn source_holds_its_rules(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    stopped: &dyn RecordStore,
+    mint: &mut Mint,
+) {
+    let read = PagedRead::With(IndexEntry::Source);
+    let mut expected = scan(store, RecordKind::SourceCursor);
+    let failure = || PortError::new(PortErrorKind::Unavailable, "conformance");
+    let mut fixture: Vec<Record> = (0..SOURCE_CURSORS)
+        .map(|place| {
+            let Record::SourceCursor(mut cursor) = mint.record(RecordKind::SourceCursor, false)
+            else {
+                unreachable!("the builder builds a cursor")
+            };
+            if place % 3 == 0 {
+                cursor.last_failure = Some(IntakeFailure::new(mint.at, failure()));
+            }
+            Record::SourceCursor(cursor)
+        })
+        .collect();
+    let stem = mint.ascii();
+    for (record, tail) in fixture.iter_mut().zip(["Za", "aZ", "aZ~"]) {
+        if let Record::SourceCursor(cursor) = record {
+            cursor.source = Mint::label(&format!("{stem}{tail}"), SourceId::new);
+        }
+    }
+    for batch in fixture
+        .iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .chunks(TRANSACTION_BOUND)
+    {
+        lands(store, put_all(batch.iter().copied()), "the cursors land");
+    }
+    expected.extend(
+        fixture
+            .iter()
+            .cloned()
+            .map(|record| Versioned::new(record, 1)),
+    );
+    expected.sort_by_key(|row| row.record().key());
+    source_pages_are_slices(store, &read, &expected);
+    let gap = Key::SourceCursor(source_id(&format!("{stem}aZ!")));
+    let rule = "Source: an unstored source key bounds the page";
+    assert_eq!(get(store, &gap), None, "{rule}");
+    let start = expected.partition_point(|row| row.record().key() < gap);
+    let page = read.page(store, Some(gap), PageLimit::MAX);
+    assert_eq!(
+        page,
+        expected[start..expected.len().min(start + PAGE_BOUND)],
+        "{rule}"
+    );
+    let (earlier, later) = cursors_of_other_kinds();
+    let rule = "Source: a cursor of an earlier kind starts at the first match";
+    let page = read.page(store, Some(earlier), PageLimit::MAX);
+    assert_eq!(page.as_slice(), &expected[..PAGE_BOUND], "{rule}");
+    let rule = "Source: a cursor of a later kind returns no record";
+    assert!(
+        read.page(store, Some(later), PageLimit::MAX).is_empty(),
+        "{rule}"
+    );
+    let subjects = scan(store, RecordKind::Subject);
+    let rule = "the stopped handle refuses every commit with Unavailable";
+    refused(stopped, Transaction::new(), CommitError::Unavailable, rule);
+    let rule = "a commit the stopped handle refuses applies nothing";
+    assert_eq!(scan(store, RecordKind::Subject), subjects, "{rule}");
+    stopped_handle_refuses_commits(store, stopped, mint);
+    let middle = PageLimit::new(PAGE_BOUND / 2 + 1).expect("a limit from 1 to the page bound");
+    let rule = "Source: the stopped handle pages the cursors as the live handle does";
+    assert_eq!(
+        read_in_pages(stopped, &read, middle, |_| {}),
+        expected,
+        "{rule}"
+    );
+    // The name sorts after every fixture name, so after the first full page whatever names other rows hold, and
+    // a stored name past it keeps its place in the expected rows.
+    let name = format!("\u{10ffff}{}", mint.ascii());
+    let Record::SourceCursor(mut past) = mint.record(RecordKind::SourceCursor, false) else {
+        unreachable!("the builder builds a cursor")
+    };
+    past.source = Mint::label(&name, SourceId::new);
+    let past = Versioned::new(Record::SourceCursor(past), 1);
+    let mut pending = Some(past.record().clone());
+    let walked = read_in_pages(store, &read, PageLimit::MAX, |_| {
+        let rule = "the other handle commits a cursor past the last key between two pages";
+        if let Some(record) = pending.take() {
+            lands(other, put_all([&record]), rule);
+        }
+    });
+    let rule =
+        "Source: a cursor committed past the last key between two pages is in the continuation";
+    assert!(pending.is_none(), "{rule}");
+    let at = expected.partition_point(|row| row.record().key() < past.record().key());
+    expected.insert(at, past);
+    assert_eq!(walked, expected, "{rule}");
+    let rule =
+        "Source: after a new cursor lands, the stopped handle pages it as the live handle does";
+    assert_eq!(
+        read_in_pages(stopped, &read, middle, |_| {}),
+        expected,
+        "{rule}"
+    );
+    let Record::SourceCursor(held) = fixture[SOURCE_CURSORS / 2].clone() else {
+        unreachable!("the fixture holds cursors")
+    };
+    let key = Key::SourceCursor(held.source.clone());
+    let place = expected.partition_point(|row| row.record().key() < key);
+    let before = place.checked_sub(1).map(|at| expected[at].record().key());
+    let probe = |handle: &dyn RecordStore| read.page(handle, before.clone(), middle);
+    let mut moved = Vec::new();
+    let mut cursor = held;
+    for change in 0..3 {
+        match change {
+            0 => {
+                cursor.position =
+                    Position::new(cursor.position.get() + 1).expect("a valid position")
+            }
+            1 => cursor.checked_at = Some(mint.at),
+            _ => cursor.last_failure = Some(IntakeFailure::new(mint.at, failure())),
+        }
+        moved.push(cursor.clone());
+    }
+    for handle in [store, stopped] {
+        let rule = "Source: the page that starts at a cursor holds it first";
+        let first = probe(handle).first().map(|row| row.record().key());
+        assert_eq!(first, Some(key.clone()), "{rule}");
+    }
+    for (version, cursor) in (1..).zip(moved) {
+        let changed = Record::SourceCursor(cursor);
+        lands(
+            other,
+            put(&changed, Expect::Version(version)),
+            "a cursor is put again",
+        );
+        let held = Versioned::new(changed, version + 1);
+        expected[place] = held.clone();
+        let kept =
+            "Source: a put that changes a cursor's position, check or failure keeps it in the read";
+        let live = format!("{kept}, read before any scan");
+        let live = live.as_str();
+        let halted = "Source: after a put, the stopped handle pages the changed cursor as the live handle does";
+        // Each handle reads first after one of the puts, so neither reads a row the other's read refreshed.
+        let probes = [(store, live), (stopped, halted)];
+        for at in [version % 2, 1 - version % 2] {
+            let (handle, rule) = probes[usize::from(at == 1)];
+            assert_eq!(probe(handle).first(), Some(&held), "{rule}");
+        }
+        let indexed = read_in_pages(store, &read, PageLimit::MAX, |_| {});
+        let rule = "Source: a cursor update preserves every other source row";
+        assert_eq!(indexed, expected, "{rule}");
+        let paged = read_in_pages(stopped, &read, middle, |_| {});
+        assert_eq!(paged, expected, "{halted}");
+        assert_eq!(
+            paged,
+            read_in_pages(store, &read, middle, |_| {}),
+            "{halted}"
+        );
+        let rule = "Source: after a put, the stopped handle's pages at the largest limit equal the live handle's";
+        let at_most = read_in_pages(stopped, &read, PageLimit::MAX, |_| {});
+        assert_eq!(at_most, indexed, "{rule}");
+        source_pages_are_slices(store, &read, &expected);
+    }
+}
+
+/// `expected` includes preexisting `SourceCursor` rows and accounts for the suite's inserts and updates.
+#[track_caller]
+fn source_pages_are_slices(store: &dyn RecordStore, read: &PagedRead, expected: &[Versioned]) {
+    let whole = filtered_scan(store, read);
+    assert_eq!(
+        whole, expected,
+        "Source: the scan holds every expected cursor"
+    );
+    for size in [1, PAGE_BOUND / 2 + 1, PAGE_BOUND] {
+        let limit = PageLimit::new(size).expect("a limit from 1 to the page bound");
+        let rule = format!(
+            "Source: each page of {size} equals the same slice of a filter of scan over the whole store"
+        );
+        assert_eq!(read_in_pages(store, read, limit, |_| {}), whole, "{rule}");
+    }
 }
 
 fn equal_read_holds_its_rules(
@@ -5620,6 +5887,41 @@ fn due_record_leaves_and_moves(
     );
 }
 
+pub fn conformance_max_version(store: &dyn RecordStore, plant: &dyn Fn(&Key, u64), run: u64) {
+    let bound = store.max_version();
+    let mut mint = Mint::new(store.now().expect("now answers"), run);
+    let first = Record::Subject(mint.subject());
+    let beside = Record::Subject(mint.subject());
+    let key = first.key();
+    let mut top = None;
+    if bound >= 1 {
+        put_new(store, &first);
+        top = Some(first.clone());
+    }
+    if bound >= 2 {
+        plant(&key, bound - 1);
+        let rule = "the fixture route plants the row one under the bound the store states";
+        holds(store, &first, bound - 1, rule);
+        let last = touched(&first);
+        let rule = "the put one under the bound the store states lands";
+        lands(store, put(&last, Expect::Version(bound - 1)), rule);
+        top = Some(last);
+    }
+    let past = match &top {
+        Some(top) => put(&beside, Expect::Absent).put(touched(top), Expect::Version(bound)),
+        None => put_all([&first, &beside]),
+    };
+    let top = top.map(|top| Versioned::new(top, bound));
+    let rule = "the store holds a record at the bound it states";
+    assert_eq!(get(store, &key), top, "{rule}");
+    let rule = "a put that carries a version past the bound the store states conflicts";
+    refused(store, past, CommitError::Conflict(key.clone()), rule);
+    let rule = "a put refused past the bound stores nothing beside it";
+    absent(store, &beside, rule);
+    let rule = "a put refused past the bound leaves the row as it stood";
+    assert_eq!(get(store, &key), top, "{rule}");
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::Any;
@@ -5632,9 +5934,10 @@ mod tests {
         CommitError, DueIndex, EqualRead, Expect, Guard, InMemoryRecordStore, IndexEntry, Key,
         Mint, PAGE_BOUND, PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind,
         RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        correlation_id, equal_read_holds_its_rules, equal_reads, exact_time_reads, filtered_scan,
-        holds, index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it, put_new,
-        read_in_pages, scan, touched, wait_of, waits_of_a_task, with_schema,
+        conformance_max_version, correlation_id, equal_read_holds_its_rules, equal_reads,
+        exact_time_reads, filtered_scan, holds, index_entries, judge, land_paged,
+        leaves_in_the_commit_that_changes_it, put_new, read_in_pages, scan, source_holds_its_rules,
+        source_pages_are_slices, touched, wait_of, waits_of_a_task, with_schema,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
@@ -5651,6 +5954,10 @@ mod tests {
     }
 
     impl RecordStore for Scripted<'_> {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
             let millis = if call < self.drop_at { 1_001 } else { 1_000 };
@@ -5992,15 +6299,16 @@ mod tests {
         fixture.extend(task_rows(mint));
         fixture.extend(operation_link_and_claim_rows(mint));
         let others = [
-            RecordKind::Scope,
-            RecordKind::TraceEntry,
-            RecordKind::Subject,
-            RecordKind::SourceCursor,
-            RecordKind::Note,
+            (RecordKind::Scope, Vec::new()),
+            (RecordKind::TraceEntry, Vec::new()),
+            (RecordKind::Subject, Vec::new()),
+            (RecordKind::SourceCursor, vec![IndexEntry::Source]),
+            (RecordKind::Note, Vec::new()),
+            (RecordKind::Spend, Vec::new()),
         ];
-        for kind in others {
+        for (kind, entries) in others {
             for full in [false, true] {
-                fixture.push((mint.record(kind, full), Vec::new()));
+                fixture.push((mint.record(kind, full), entries.clone()));
             }
         }
         fixture
@@ -6313,6 +6621,34 @@ mod tests {
         WithKeepsARefusedEntry,
         WithKeepsItsFirstPage,
         WithHidesARowBesideALeave,
+        SourceIgnoresTheCursor,
+        SourceDropsAFailedCursor,
+        /// The live handle's `Source` rows keep each key's first-read version until that handle scans the
+        /// cursor kind.
+        SourceKeepsRowsUntilAScan,
+        SourceRequiresAStoredBound,
+        SourceUpdateDropsAnotherCursor,
+        /// The live handle's `Source` rows keep a key's last-read version while the cursor's position and check
+        /// stay as read, so a change of its failure alone is lost.
+        SourceKeepsARowWhoseFailureAloneChanged,
+        /// The stopped handle's `Source` rows keep each key's first-read version.
+        StoppedKeepsSourceBodies,
+        /// The stopped handle's `Source` read past a cursor key returns no record.
+        StoppedEndsSourceAtItsFirstPage,
+        /// The stopped handle's `Source` read past a cursor key at the largest limit returns no record.
+        StoppedEndsSourceAtTheLargestLimit,
+        /// After the stopped handle's first refused commit, each `Source` query keeps the keys of its first
+        /// answer, with each key's current version.
+        StoppedFreezesSourceKeysAtItsStop,
+        /// The live handle's `Source` rows keep a key's last-read row across a put that changes the named field
+        /// of its cursor and leaves the other two of position, check and failure as read.
+        SourceLosesAChangeOfOnly(Lone),
+        /// A `Source` page at a limit under the largest holds at most half the page bound's records.
+        /// `run_faulty` gives the fault to the stopped handle.
+        SourceHalvesAPageUnderTheLargestLimit,
+        /// The handle built with a peer returns the row its peer read last for a key whose stored cursor
+        /// differs from that row in the position alone. The peer keeps each `Source` row it reads.
+        StoppedReadsAPositionOnceItsPeerHas,
         WithLeavesOutAKey,
         WithReturnsAnotherVersionOfAKey,
         GetChangesTheBodyOfAKey,
@@ -6348,6 +6684,7 @@ mod tests {
         CheckPassesTheVersionBefore,
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
+        SettledHeldAsADouble,
         ScanStopsAtAThousand,
         RefusesABodyAtTheBound,
         OversizedAppliesTheRest,
@@ -6357,6 +6694,13 @@ mod tests {
         TaskKeepsItsFactsBesideItsState,
         KeepsTheLow63BitsOf(Wide),
         KeepsItsStored(Stood),
+        Bound {
+            states: u64,
+            holds: u64,
+        },
+        LandsOneUnderItsBound,
+        PastTheBoundAppliesTheRest,
+        PastTheBoundStoresItsBody,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6383,7 +6727,30 @@ mod tests {
         PendingAlertAt,
     }
 
-    /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
+    /// `Lone` names the one field of position, check and failure in which two rows of a cursor differ.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lone {
+        Position,
+        Check,
+        Failure,
+    }
+
+    impl Lone {
+        /// Whether `old` and `new` are cursors that differ in this field and agree in the other two.
+        fn alone_changed(self, old: &Record, new: &Record) -> bool {
+            let (Record::SourceCursor(old), Record::SourceCursor(new)) = (old, new) else {
+                return false;
+            };
+            let changed = [
+                old.position != new.position,
+                old.checked_at != new.checked_at,
+                old.last_failure != new.last_failure,
+            ];
+            changed == [Self::Position, Self::Check, Self::Failure].map(|field| field == self)
+        }
+    }
+
+    /// The conformance suites use `Fault` to exercise `RecordStore` contract violations.
     /// The caching faults keep indexed answers by query on their own handle and drop them on that handle's
     /// successful commits.
     struct Faulty<'a> {
@@ -6405,6 +6772,12 @@ mod tests {
         stale: Mutex<BTreeMap<Key, Vec<IndexEntry>>>,
         /// The index entries of each put of a refused commit, which `WithKeepsARefusedEntry` matches on.
         refused: Mutex<Vec<(Key, Vec<IndexEntry>)>>,
+        /// The `Source` rows the faults that keep a row's version hold, by key.
+        sources: Mutex<BTreeMap<Key, Versioned>>,
+        /// Whether the handle has refused a commit with `Unavailable`.
+        stopped: Mutex<bool>,
+        /// The handle whose `sources` the fault `StoppedReadsAPositionOnceItsPeerHas` reads.
+        peer: Option<&'a Self>,
     }
 
     impl<'a> Faulty<'a> {
@@ -6426,6 +6799,9 @@ mod tests {
                 stray: None,
                 stale: Mutex::new(BTreeMap::new()),
                 refused: Mutex::new(Vec::new()),
+                sources: Mutex::new(BTreeMap::new()),
+                stopped: Mutex::new(false),
+                peer: None,
             }
         }
 
@@ -6665,7 +7041,8 @@ mod tests {
                 Fault::DueContinuesFromItsFirstPage
                 | Fault::DueContinuationDropsAMovedRecord
                 | Fault::DueKeepsItsViewUntilAScan
-                | Fault::WithKeepsFirstPagesUntilAScan => true,
+                | Fault::WithKeepsFirstPagesUntilAScan
+                | Fault::StoppedFreezesSourceKeysAtItsStop => true,
                 _ => false,
             };
             if self.fault == Fault::CachesLastMiss {
@@ -6737,6 +7114,46 @@ mod tests {
 
         fn own_rows(&self) -> MutexGuard<'_, BTreeMap<Key, Versioned>> {
             self.own.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// When `bound_commit` returns `None`, `commit` passes the transaction to `first_suite_commit`.
+        fn bound_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
+            let top = self.inner.max_version();
+            let conflict = |put: &Put| Some(Err(CommitError::Conflict(put.key())));
+            let mut puts = transaction.puts.iter();
+            match self.fault {
+                Fault::Bound { holds, .. } => {
+                    conflict(puts.find(|put| put.expect.next().is_none_or(|next| next > holds))?)
+                }
+                Fault::LandsOneUnderItsBound => {
+                    let reaching = puts.find(|put| put.expect.next() == Some(top))?;
+                    let outcome = self.inner.commit(transaction.clone());
+                    if outcome.is_ok() {
+                        let mut state = self.inner.lock();
+                        let row = state.rows.get_mut(&reaching.key());
+                        row.expect("the put landed").version = top - 1;
+                    }
+                    Some(outcome)
+                }
+                Fault::PastTheBoundAppliesTheRest => {
+                    let past = puts.find(|put| put.expect.next().is_none())?;
+                    let rest = transaction.puts.iter();
+                    let rest = rest.filter(|put| put.expect.next().is_some());
+                    let rest = Transaction {
+                        guards: Vec::new(),
+                        puts: rest.cloned().collect(),
+                    };
+                    let _ = self.inner.commit(rest);
+                    conflict(past)
+                }
+                Fault::PastTheBoundStoresItsBody => {
+                    let past = puts.find(|put| put.expect.next().is_none())?;
+                    let row = Versioned::new(past.record.clone(), top);
+                    self.inner.lock().rows.insert(past.key(), row);
+                    conflict(past)
+                }
+                _ => None,
+            }
         }
 
         /// `None` indicates that `first_suite_commit` leaves the transaction unhandled. A `Some` outcome returns from
@@ -6883,6 +7300,20 @@ mod tests {
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
                 }
+                Fault::SettledHeldAsADouble => {
+                    let rounding = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Spend(spend) = &mut put.record {
+                            let double = spend.settled.billionths() as f64;
+                            spend.settled = crate::records::Cost::from_billionths(double as u64);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(rounding).collect::<Vec<_>>(),
+                    ))
+                }
                 Fault::TaskKeepsItsFirst(kept) => {
                     let keeping = |put: &Put| {
                         let mut put = put.clone();
@@ -6997,6 +7428,13 @@ mod tests {
     }
 
     impl RecordStore for Faulty<'_> {
+        fn max_version(&self) -> u64 {
+            match self.fault {
+                Fault::Bound { states, .. } => states,
+                _ => self.inner.max_version(),
+            }
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             let now = self.inner.now()?;
             if !matches!(self.fault, Fault::LaggingClock | Fault::LaggingStoppedClock) {
@@ -7028,6 +7466,12 @@ mod tests {
                 Fault::DueKeepsItsViewUntilAScan | Fault::WithKeepsFirstPagesUntilAScan
             ) {
                 self.answers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            }
+            if self.fault == Fault::SourceKeepsRowsUntilAScan && kind == RecordKind::SourceCursor {
+                self.sources
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clear();
@@ -7335,13 +7779,122 @@ mod tests {
                     | IndexEntry::OpenWaitTask(_)
             );
             match (self.fault, after) {
-                (Fault::StoppedLosesTheNewReads, _) => return Ok(Vec::new()),
+                (Fault::StoppedLosesTheNewReads, _) if *entry != IndexEntry::Source => {
+                    return Ok(Vec::new());
+                }
+                (
+                    Fault::SourceKeepsRowsUntilAScan
+                    | Fault::SourceKeepsARowWhoseFailureAloneChanged
+                    | Fault::StoppedKeepsSourceBodies,
+                    _,
+                ) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    let mut kept = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                    let held = |row: Versioned| {
+                        let key = row.record().key();
+                        let same = |old: &Versioned| match (old.record(), row.record()) {
+                            (Record::SourceCursor(old), Record::SourceCursor(new)) => {
+                                (old.position, old.checked_at) == (new.position, new.checked_at)
+                            }
+                            _ => false,
+                        };
+                        let keep = match self.fault {
+                            Fault::SourceKeepsARowWhoseFailureAloneChanged => {
+                                kept.get(&key).is_some_and(same)
+                            }
+                            _ => kept.contains_key(&key),
+                        };
+                        if !keep {
+                            kept.insert(key.clone(), row);
+                        }
+                        kept[&key].clone()
+                    };
+                    return Ok(rows.into_iter().map(held).collect());
+                }
+                (Fault::SourceLosesAChangeOfOnly(lone), _) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    let mut kept = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                    let held = |row: Versioned| {
+                        let key = row.record().key();
+                        let lost = |old: &Versioned| lone.alone_changed(old.record(), row.record());
+                        if !kept.get(&key).is_some_and(lost) {
+                            kept.insert(key.clone(), row);
+                        }
+                        kept[&key].clone()
+                    };
+                    return Ok(rows.into_iter().map(held).collect());
+                }
+                (Fault::SourceHalvesAPageUnderTheLargestLimit, _)
+                    if *entry == IndexEntry::Source && limit != PageLimit::MAX =>
+                {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    return Ok(rows.into_iter().take(PAGE_BOUND / 2).collect());
+                }
+                (Fault::StoppedReadsAPositionOnceItsPeerHas, _) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    let Some(peer) = self.peer else {
+                        let mut kept = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                        kept.extend(rows.iter().map(|row| (row.record().key(), row.clone())));
+                        return Ok(rows);
+                    };
+                    let kept = peer.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                    let read = |row: Versioned| {
+                        let behind = |old: &&Versioned| {
+                            Lone::Position.alone_changed(old.record(), row.record())
+                        };
+                        let old = kept.get(&row.record().key()).filter(behind).cloned();
+                        old.unwrap_or(row)
+                    };
+                    return Ok(rows.into_iter().map(read).collect());
+                }
+                (Fault::StoppedEndsSourceAtItsFirstPage, Some(_))
+                    if *entry == IndexEntry::Source =>
+                {
+                    return Ok(Vec::new());
+                }
+                (Fault::StoppedEndsSourceAtTheLargestLimit, Some(_))
+                    if *entry == IndexEntry::Source && limit == PageLimit::MAX =>
+                {
+                    return Ok(Vec::new());
+                }
+                (Fault::StoppedFreezesSourceKeysAtItsStop, _) if *entry == IndexEntry::Source => {
+                    assert!(
+                        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner),
+                        "the stopped reader has observed a refusal"
+                    );
+                    let query = format!("Source keys after {after:?} at {}", limit.get());
+                    let keys = self.remembered(query, Vec::is_empty, || {
+                        let rows = self.inner.records_with(entry, after, limit)?;
+                        Ok(rows
+                            .iter()
+                            .map(|row| row.record().key())
+                            .collect::<Vec<Key>>())
+                    })?;
+                    let mut rows = Vec::new();
+                    for key in keys {
+                        rows.extend(self.inner.get(&key)?);
+                    }
+                    return Ok(rows);
+                }
                 (Fault::WithKeepsFirstPagesUntilAScan, None) => {
                     let query = format!("first page of {entry:?} at {}", limit.get());
                     let read = || self.inner.records_with(entry, None, limit);
                     return self.remembered(query, Vec::is_empty, read);
                 }
                 (Fault::WithDropsLandedEntries, _) if landed => return Ok(Vec::new()),
+                (Fault::SourceIgnoresTheCursor, _) if *entry == IndexEntry::Source => {
+                    return self.inner.records_with(entry, None, limit);
+                }
+                (Fault::SourceRequiresAStoredBound, Some(key @ Key::SourceCursor(_)))
+                    if *entry == IndexEntry::Source && self.inner.get(key)?.is_none() =>
+                {
+                    return Ok(Vec::new());
+                }
+                (Fault::SourceDropsAFailedCursor, _) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?.into_iter();
+                    let sound = |row: &Versioned| !matches!(row.record(), Record::SourceCursor(cursor) if cursor.last_failure.is_some());
+                    return Ok(rows.filter(sound).collect());
+                }
                 (Fault::WithLeavesOutAKey | Fault::WithReturnsAnotherVersionOfAKey, _) => {
                     let rows = self.inner.records_with(entry, after, limit)?.into_iter();
                     let aimed = |row: &Versioned| {
@@ -7518,6 +8071,9 @@ mod tests {
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            if let Some(outcome) = self.bound_commit(&transaction) {
+                return outcome;
+            }
             if let Some(outcome) = self.first_suite_commit(&transaction) {
                 return outcome;
             }
@@ -7639,6 +8195,24 @@ mod tests {
                 .map(|put| put.record().clone())
                 .collect();
             let outcome = self.inner.commit(transaction);
+            if self.fault == Fault::SourceUpdateDropsAnotherCursor && outcome.is_ok() {
+                for record in &stored {
+                    if let Record::SourceCursor(_) = record {
+                        let key = record.key();
+                        let mut state = self.inner.lock();
+                        if state.rows[&key].version() > 1
+                            && let Some(other) = state
+                                .rows
+                                .keys()
+                                .rev()
+                                .find(|k| **k != key && k.kind() == RecordKind::SourceCursor)
+                                .cloned()
+                        {
+                            state.rows.remove(&other);
+                        }
+                    }
+                }
+            }
             if self.fault == Fault::WithKeepsARefusedEntry
                 && outcome.is_err()
                 && outcome != Err(CommitError::Unavailable)
@@ -7661,6 +8235,9 @@ mod tests {
                 };
                 let mut frozen = self.frozen.lock().unwrap_or_else(PoisonError::into_inner);
                 *frozen = outcome.is_err().then(rows);
+            }
+            if outcome == Err(CommitError::Unavailable) {
+                *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
             }
             if self.fault == Fault::FencedMarkLeavesTheReads
                 && matches!(outcome, Err(CommitError::Fenced(_)))
@@ -7706,6 +8283,7 @@ mod tests {
             | Fault::CachesHits
             | Fault::DeliveryFolds(_)
             | Fault::DeliveryMatchesAKeyPrefix
+            | Fault::SourceUpdateDropsAnotherCursor
             | Fault::DeliveryMissesATaskBoundEvent => {
                 conformance_indexed(&inner, &Faulty::new(&worker, fault), &stopped, 1);
             }
@@ -7715,8 +8293,21 @@ mod tests {
             | Fault::StoppedRefusesTheDueRead
             | Fault::StoppedJudgesAFence
             | Fault::StoppedWritesAnotherSubject
-            | Fault::StoppedScanLeavesOutASubject { .. } => {
+            | Fault::StoppedScanLeavesOutASubject { .. }
+            | Fault::StoppedKeepsSourceBodies
+            | Fault::StoppedEndsSourceAtItsFirstPage
+            | Fault::StoppedEndsSourceAtTheLargestLimit
+            | Fault::StoppedFreezesSourceKeysAtItsStop
+            | Fault::SourceHalvesAPageUnderTheLargestLimit => {
                 conformance_indexed(&inner, &worker, &Faulty::new(&stopped, fault), 1);
+            }
+            Fault::StoppedReadsAPositionOnceItsPeerHas => {
+                let live = Faulty::new(&inner, fault);
+                let halted = Faulty {
+                    peer: Some(&live),
+                    ..Faulty::new(&stopped, fault)
+                };
+                conformance_indexed(&live, &worker, &halted, 1);
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
         }
@@ -7732,6 +8323,18 @@ mod tests {
             }
             _ => conformance(&Faulty::new(&inner, fault), &worker, 1),
         }
+    }
+
+    const SIGNED: u64 = i64::MAX as u64;
+
+    fn run_bound_faulty(fault: Fault) {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let plant = |key: &Key, version| {
+            let rule = "the fixture route finds the row the suite stored";
+            assert!(inner.set_version(key, version), "{rule}");
+        };
+        conformance_max_version(&Faulty::new(&inner, fault), &plant, 1);
     }
 
     #[test]
@@ -7877,6 +8480,15 @@ mod tests {
         run_first_faulty(Fault::KeepsADeadlineOfZero);
     }
 
+    /// `Fault::SettledHeldAsADouble` models a store with an `f64` column for `settled`. When `settled` equals
+    /// `u64::MAX - 1`, the `f64` cast rounds it to 2^64. The cast back saturates to `u64::MAX`, changing the
+    /// stored value. A `settled` of `u64::MAX` returns from the two casts unchanged.
+    #[test]
+    #[should_panic(expected = "each Spend landed")]
+    fn the_first_suite_catches_a_settled_sum_held_as_a_double() {
+        run_first_faulty(Fault::SettledHeldAsADouble);
+    }
+
     /// Under `Fault::TaskKeepsItsFirst`, updates to a held task preserve the selected field's first stored value.
     #[test]
     #[should_panic(expected = "a Task keeps the state it was put in")]
@@ -7952,6 +8564,99 @@ mod tests {
     #[should_panic(expected = "a scan returns every row of its kind, past a page of 1,000 rows")]
     fn the_first_suite_catches_a_scan_that_stops_at_a_thousand_rows() {
         run_first_faulty(Fault::ScanStopsAtAThousand);
+    }
+
+    #[test]
+    fn the_version_suite_passes_a_store_that_holds_the_range_it_states() {
+        for bound in [0, 1, 2, 3, SIGNED, u64::MAX] {
+            run_bound_faulty(Fault::Bound {
+                states: bound,
+                holds: bound,
+            });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the put one under the bound the store states lands")]
+    fn the_version_suite_catches_a_bound_above_what_the_store_holds() {
+        run_bound_faulty(Fault::Bound {
+            states: u64::MAX,
+            holds: SIGNED,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the put one under the bound the store states lands")]
+    fn the_version_suite_catches_a_refusal_one_version_under_the_bound() {
+        run_bound_faulty(Fault::Bound {
+            states: u64::MAX,
+            holds: u64::MAX - 1,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a put that carries a version past the bound the store states conflicts"
+    )]
+    fn the_version_suite_catches_a_bound_of_zero_over_a_store_that_commits() {
+        run_bound_faulty(Fault::Bound {
+            states: 0,
+            holds: u64::MAX,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a put that carries a version past the bound the store states conflicts"
+    )]
+    fn the_version_suite_catches_a_put_past_a_bound_under_what_the_store_holds() {
+        run_bound_faulty(Fault::Bound {
+            states: SIGNED,
+            holds: u64::MAX,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the store holds a record at the bound it states")]
+    fn the_version_suite_catches_a_put_that_lands_one_under_the_bound() {
+        run_bound_faulty(Fault::LandsOneUnderItsBound);
+    }
+
+    #[test]
+    #[should_panic(expected = "a put refused past the bound stores nothing beside it")]
+    fn the_version_suite_catches_a_put_stored_beside_the_refused_one() {
+        run_bound_faulty(Fault::PastTheBoundAppliesTheRest);
+    }
+
+    #[test]
+    #[should_panic(expected = "a put refused past the bound leaves the row as it stood")]
+    fn the_version_suite_catches_a_refused_put_that_stores_its_body() {
+        run_bound_faulty(Fault::PastTheBoundStoresItsBody);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the fixture route plants the row one under the bound the store states"
+    )]
+    fn the_version_suite_catches_a_fixture_route_that_plants_nothing() {
+        conformance_max_version(&InMemoryRecordStore::new(), &|_, _| (), 1);
+    }
+
+    #[test]
+    fn set_version_answers_whether_the_row_stands() {
+        let store = InMemoryRecordStore::new();
+        let record = Record::Subject(Mint::new(Timestamp::from_millis(1), 1).subject());
+        let key = record.key();
+        assert!(!store.set_version(&key, 7), "an absent key holds no row");
+        assert_eq!(store.get(&key), Ok(None), "the absent key stays absent");
+        put_new(&store, &record);
+        for version in [7, u64::MAX - 1] {
+            assert!(store.worker().set_version(&key, version));
+            holds(&store, &record, version, "the row reads at the set version");
+        }
+        let rule = "a version under the row's leaves the row as it stands";
+        assert!(!store.set_version(&key, u64::MAX - 2), "{rule}");
+        holds(&store, &record, u64::MAX - 1, rule);
     }
 
     #[test]
@@ -8393,6 +9098,147 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "keys past `after`")]
+    fn the_second_suite_catches_a_source_read_that_ignores_its_cursor() {
+        run_faulty(Fault::SourceIgnoresTheCursor);
+    }
+
+    #[test]
+    #[should_panic(expected = "Source: each page of 1 equals the same slice of a filter of scan")]
+    fn the_second_suite_catches_a_source_read_that_drops_a_failed_cursor() {
+        run_faulty(Fault::SourceDropsAFailedCursor);
+    }
+
+    #[test]
+    #[should_panic(expected = "Source: an unstored source key bounds the page")]
+    fn source_rules_reject_a_required_stored_bound() {
+        run_faulty(Fault::SourceRequiresAStoredBound);
+    }
+
+    #[test]
+    #[should_panic(expected = "Source: a cursor update preserves every other source row")]
+    fn source_rules_reject_an_update_that_drops_another_cursor() {
+        run_faulty(Fault::SourceUpdateDropsAnotherCursor);
+    }
+
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_source_rows_kept_until_a_scan() {
+        run_faulty(Fault::SourceKeepsRowsUntilAScan);
+    }
+
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_a_change_of_its_failure_alone() {
+        run_faulty(Fault::SourceKeepsARowWhoseFailureAloneChanged);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Source: after a put, the stopped handle pages the changed cursor as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_keeps_its_source_rows() {
+        run_faulty(Fault::StoppedKeepsSourceBodies);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Source: the stopped handle pages the cursors as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_ends_source_at_its_first_page() {
+        run_faulty(Fault::StoppedEndsSourceAtItsFirstPage);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Source: after a put, the stopped handle's pages at the largest limit equal the live handle's"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_ends_source_at_the_largest_limit() {
+        run_faulty(Fault::StoppedEndsSourceAtTheLargestLimit);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Source: after a new cursor lands, the stopped handle pages it as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_freezes_its_source_keys_at_its_stop() {
+        run_faulty(Fault::StoppedFreezesSourceKeysAtItsStop);
+    }
+
+    /// The first of the three puts on the changed cursor moves its position alone.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_a_change_of_its_position_alone() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Position));
+    }
+
+    /// The second of the three puts sets the cursor's check alone.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_a_change_of_its_check_alone() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Check));
+    }
+
+    /// The third of the three puts gives a failure to a cursor that held none, so the row before it and the
+    /// row behind it differ in the failure.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_the_first_failure_of_its_cursor() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Failure));
+    }
+
+    /// The stopped handle's walks take a limit of more than half the page bound and under the largest.
+    #[test]
+    #[should_panic(
+        expected = "Source: the stopped handle pages the cursors as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_cuts_a_source_page_to_half_the_bound() {
+        run_faulty(Fault::SourceHalvesAPageUnderTheLargestLimit);
+    }
+
+    /// The slices rule walks one limit of more than half the page bound and under the largest.
+    #[test]
+    #[should_panic(expected = "Source: each page of 33 equals the same slice of a filter of scan")]
+    fn source_slices_reject_a_page_under_the_largest_limit_cut_to_half_the_bound() {
+        let inner = InMemoryRecordStore::new();
+        let mut mint = Mint::new(Timestamp::from_millis(0), 1);
+        for _ in 0..=PAGE_BOUND / 2 {
+            put_new(&inner, &mint.record(RecordKind::SourceCursor, false));
+        }
+        let expected = scan(&inner, RecordKind::SourceCursor);
+        let store = Faulty::new(&inner, Fault::SourceHalvesAPageUnderTheLargestLimit);
+        source_pages_are_slices(&store, &PagedRead::With(IndexEntry::Source), &expected);
+    }
+
+    /// The stopped handle reads first behind the put that moves the cursor's position.
+    #[test]
+    #[should_panic(
+        expected = "Source: after a put, the stopped handle pages the changed cursor as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_reads_a_position_once_the_live_handle_has() {
+        run_faulty(Fault::StoppedReadsAPositionOnceItsPeerHas);
+    }
+
+    /// The source rule's fixture on a scratch store: four cursors past a full page, a failure on every third,
+    /// one cursor committed between two pages, and one failure set by the last of the three puts.
+    #[test]
+    fn the_source_fixture_stores_the_bound_plus_four_cursors_and_a_failure_on_every_third() {
+        let store = InMemoryRecordStore::new();
+        let (worker, stopped) = (store.worker(), store.worker());
+        stopped.kill_after(0);
+        let mut mint = Mint::new(Timestamp::from_millis(0), 1);
+        source_holds_its_rules(&store, &worker, &stopped, &mut mint);
+        let cursors = scan(&store, RecordKind::SourceCursor);
+        assert_eq!(cursors.len(), PAGE_BOUND + 4 + 1);
+        let failed = |row: &&Versioned| match row.record() {
+            Record::SourceCursor(cursor) => cursor.last_failure.is_some(),
+            _ => false,
+        };
+        let failed = cursors.iter().filter(failed).count();
+        assert_eq!(failed, (PAGE_BOUND + 4).div_ceil(3) + 1);
+    }
+
+    #[test]
     fn indexed_fixture_accepts_a_stored_zero_task_id() {
         let store = InMemoryRecordStore::new();
         let stopped = store.worker();
@@ -8404,6 +9250,22 @@ mod tests {
         put_new(&store, &record);
         conformance_indexed(&store, &store.worker(), &stopped, 1);
         holds(&store, &record, 1, "the existing task stays unchanged");
+    }
+
+    #[test]
+    fn indexed_fixture_accepts_a_stored_source_name_of_the_largest_length() {
+        let store = InMemoryRecordStore::new();
+        let stopped = store.worker();
+        stopped.kill_after(0);
+        let mut mint = Mint::new(Timestamp::from_millis(0), 0);
+        let Record::SourceCursor(mut cursor) = mint.record(RecordKind::SourceCursor, false) else {
+            unreachable!("the builder builds a cursor")
+        };
+        cursor.source = super::source_id(&"\u{10ffff}".repeat(64));
+        let record = Record::SourceCursor(cursor);
+        put_new(&store, &record);
+        conformance_indexed(&store, &store.worker(), &stopped, 1);
+        holds(&store, &record, 1, "the existing cursor stays unchanged");
     }
 
     #[test]
@@ -8588,6 +9450,42 @@ mod tests {
     #[should_panic(expected = "the stopped handle answers every read as the live handle does")]
     fn the_second_suite_catches_a_stopped_handle_that_answers_no_indexed_read() {
         run_faulty(Fault::StoppedLosesTheNewReads);
+    }
+
+    #[test]
+    fn the_in_memory_source_read_holds_the_cursor_of_the_least_name() {
+        let store = InMemoryRecordStore::new();
+        let zero = Timestamp::from_millis(0);
+        let mut mint = Mint::new(zero, 1);
+        let mut cursor = |name: &str| {
+            let Record::SourceCursor(mut cursor) = mint.record(RecordKind::SourceCursor, false)
+            else {
+                unreachable!("the builder builds a cursor")
+            };
+            cursor.source = super::source_id(name);
+            Record::SourceCursor(cursor)
+        };
+        let (least, next) = (cursor("\0"), cursor("a"));
+        let scope = mint.record(RecordKind::Scope, false);
+        let landed = [&least, &next, &scope]
+            .into_iter()
+            .fold(Transaction::new(), |all, record| {
+                all.put(record.clone(), Expect::Absent)
+            });
+        assert_eq!(store.commit(landed), Ok(()), "the cursors and a scope land");
+        let rows = [Versioned::new(least.clone(), 1), Versioned::new(next, 1)];
+        let (earlier, later) = super::cursors_of_other_kinds();
+        let limit = PageLimit::MAX;
+        let read = |after: Option<&Key>| store.records_with(&IndexEntry::Source, after, limit);
+        let rule =
+            "a first page and the page behind a cursor of an earlier kind start at the least name";
+        for after in [None, Some(&earlier), Some(&scope.key())] {
+            assert_eq!(read(after), Ok(rows.to_vec()), "{rule}: after {after:?}");
+        }
+        let rule = "the page behind the least name holds the cursors past it";
+        assert_eq!(read(Some(&least.key())), Ok(rows[1..].to_vec()), "{rule}");
+        let rule = "the page behind a cursor of a later kind holds none";
+        assert_eq!(read(Some(&later)), Ok(Vec::new()), "{rule}");
     }
 
     #[test]

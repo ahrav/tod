@@ -41,6 +41,7 @@ pub struct Hooked {
     after_get: Mutex<Vec<(Key, Hook)>>,
     get_fault: Mutex<Option<(Key, PortErrorKind)>>,
     gets: Mutex<Vec<Key>>,
+    clock_reads: Mutex<usize>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
     before_read: Mutex<Vec<Hook>>,
@@ -75,6 +76,7 @@ impl Hooked {
             after_get: Mutex::new(vec![]),
             get_fault: Mutex::new(None),
             gets: Mutex::new(vec![]),
+            clock_reads: Mutex::new(0),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
             before_read: Mutex::new(vec![]),
@@ -162,6 +164,11 @@ impl Hooked {
         locked(&self.gets).clone()
     }
 
+    /// `clock_reads` includes calls that return `PortError`.
+    pub fn clock_reads(&self) -> usize {
+        *locked(&self.clock_reads)
+    }
+
     /// The result of each commit attempt through this handle, applied or refused, in order.
     pub fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
         locked(&self.commits).clone()
@@ -246,7 +253,12 @@ fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
 }
 
 impl RecordStore for Hooked {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
+        *locked(&self.clock_reads) += 1;
         self.inner.now()
     }
 
@@ -389,6 +401,10 @@ impl NoScan {
 }
 
 impl RecordStore for NoScan {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }

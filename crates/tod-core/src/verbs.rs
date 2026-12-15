@@ -222,8 +222,13 @@ pub enum Denial {
         scope: ScopeId,
         allowed: Vec<DestinationId>,
     },
-    /// A scope of the task's chain is absent or ill-formed, or the walk meets a scope twice.
+    /// The read returns `Chain` if the walk encounters a missing or malformed scope, revisits a scope, or
+    /// reaches [`ScopeId::STORE`]. A hold or a pause of the store's scope takes precedence over `Chain`.
     Chain,
+    /// If the store's scope row has the store's record shape and a `paused_at` time, `scope` is
+    /// [`ScopeId::STORE`]. Otherwise `scope` is the first scope of the task's resolved chain, from the task's own
+    /// scope toward the root, with a `paused_at` time.
+    Paused { scope: ScopeId },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]

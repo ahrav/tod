@@ -62,9 +62,14 @@ fn a_loose_umask_leaves_owner_only_modes() {
             "the child runs under its umask"
         );
         assert_eq!(mode(&dir), 0o700, "the spool directory is owner-only");
-        for name in ["spool.db", "spool.db-wal", "spool.db-shm"] {
+        for name in ["spool.lock", "spool.db", "spool.db-wal", "spool.db-shm"] {
             assert_eq!(mode(&dir.join(name)), 0o600, "{name} is owner-only");
         }
+        let lock = fs::symlink_metadata(dir.join("spool.lock")).expect("read spool.lock");
+        assert!(
+            lock.is_file() && lock.len() == 0,
+            "spool.lock is an empty regular file"
+        );
         child.finish("the child's end");
     }
     case.remove();
