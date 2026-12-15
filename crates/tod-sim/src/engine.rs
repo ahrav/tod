@@ -21,8 +21,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, FencingToken, Key, OperationId, SourceId, TaskId, TaskState, Timestamp,
-    WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, SourceId, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
