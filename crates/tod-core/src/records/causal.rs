@@ -144,6 +144,11 @@ mod tests {
         assert_ne!(cased.source, own.source);
         let inferred = Deliverer::Inferred(intake.clone());
         assert_eq!(deliverer(&event, Some(&own), &intake), inferred);
+        let gateway = ConnectionId::new("gateway").unwrap();
+        assert_eq!(
+            deliverer(&event, Some(&own), &gateway),
+            Deliverer::Inferred(gateway.clone())
+        );
         for foreign in [&other, &cased] {
             assert_eq!(
                 deliverer(&event, Some(foreign), &intake),
