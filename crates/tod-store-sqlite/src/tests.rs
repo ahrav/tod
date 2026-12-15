@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -102,9 +102,47 @@ fn clock() -> HostClock {
     Arc::new(system_clock)
 }
 
+type Made = (PathBuf, PathBuf, (u64, u64));
+
+/// Each `MADE` entry stores `dir` as supplied, `FILE_NAME` under the canonicalized `dir`, and the device and
+/// inode of that file.
+static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+
+fn identity(path: &std::path::Path) -> (u64, u64) {
+    let found = fs::symlink_metadata(path).expect("read the store file's metadata");
+    (found.dev(), found.ino())
+}
+
+/// Returns `maker`, the handle that made the store in `dir`, after recording the store file for `connect`.
+fn made<T>(dir: &std::path::Path, maker: T) -> T {
+    let resolved = fs::canonicalize(dir).expect("resolve the store directory");
+    let path = resolved.join(FILE_NAME);
+    let found = identity(&path);
+    MADE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dir.to_owned(), path, found));
+    maker
+}
+
 fn connect(dir: &std::path::Path) -> Connection {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open the store file")
+    let recorded = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(named, ..)| named == dir)
+        .map(|(_, path, found)| (path.clone(), *found));
+    let (path, found) = recorded.expect("a store that `made` recorded");
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(&path, flags).expect("open the store file");
+    assert_eq!(
+        identity(&path),
+        found,
+        "the store file's name holds the file the case made"
+    );
+    connection
 }
 
 type Row = (i64, Vec<u8>, i64, Vec<u8>);
@@ -142,7 +180,7 @@ fn rows(connection: &Connection) -> Vec<Row> {
 
 fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
     let dir = fresh(name);
-    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let store = made(&dir, SqliteStore::create(&dir, clock()).expect("create"));
     let inner = store.inner.lock().expect("lock");
     live(&inner)
         .execute_batch(
@@ -191,7 +229,10 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
         .create(&dir)
         .expect("make the store directory");
     let file = dir.join(FILE_NAME);
-    let connection = Connection::open(&file).expect("create the store file");
+    let connection = made(
+        &dir,
+        Connection::open(&file).expect("create the store file"),
+    );
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("set 0600");
     connection
         .execute_batch("PRAGMA journal_mode = WAL")
@@ -255,7 +296,10 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
 #[test]
 fn a_lowered_synchronous_setting_reads_back_full() {
     let dir = fresh("synchronous");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let connection = connect(&dir);
     connection
         .execute_batch("PRAGMA synchronous = OFF; PRAGMA read_uncommitted = ON;")
@@ -366,7 +410,10 @@ fn the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default() {
 #[test]
 fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     let dir = fresh("busy");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let settings = |store: &SqliteStore| -> [i64; 4] {
         let inner = store.inner.lock().expect("lock");
         [
@@ -611,7 +658,10 @@ fn migrate_judges_the_store_under_the_write_lock() {
 #[test]
 fn the_raise_runs_inside_the_migration_s_write_transaction() {
     let dir = fresh("raise-in-the-migration");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     connect(&dir)
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("lower the form level");
@@ -776,7 +826,10 @@ fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
 fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
     for close_checkpoint in [false, true] {
         let dir = fresh(&format!("chunked-raise-{close_checkpoint}"));
-        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        drop(made(
+            &dir,
+            SqliteStore::create(&dir, clock()).expect("create"),
+        ));
         connect(&dir)
             .execute_batch("UPDATE meta SET form_level = 1")
             .expect("lower the form level");
@@ -821,7 +874,10 @@ fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
 #[test]
 fn the_schema_check_sees_one_object_past_the_layout() {
     let dir = fresh("one-object-past");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let expected = layout::scratch_rows(layout::STEPS).expect("the layout's rows");
     let connection = connect(&dir);
     assert_eq!(layout::holds(&connection, &expected), Ok(true));
@@ -840,7 +896,10 @@ fn the_schema_check_sees_one_object_past_the_layout() {
 #[test]
 fn a_failed_check_ends_its_read_transaction() {
     let dir = fresh("check-transaction");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let connection = connect(&dir);
     connection
         .execute_batch("PRAGMA application_id = 7")
@@ -865,7 +924,10 @@ fn a_failed_check_ends_its_read_transaction() {
 #[test]
 fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
     let dir = fresh("long-log-name");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let main = dir.join("s".repeat(252));
     fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
     let code = fs::symlink_metadata(super::sidecar(&main, "-wal"))
@@ -920,7 +982,10 @@ fn attachment_lookup_error_is_not_an_absent_database() {
 #[test]
 fn admit_refuses_a_connection_with_an_active_statement() {
     let dir = fresh("active-statement");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let connection = connect(&dir);
     for sql in ["SELECT id FROM meta", "SELECT 1 UNION ALL SELECT 2"] {
         let mut statement = connection.prepare(sql).expect("prepare");
@@ -958,7 +1023,10 @@ fn admit_refuses_a_connection_with_an_active_statement() {
 #[test]
 fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     let dir = fresh("refused-transaction");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let connection = connect(&dir);
     connection
         .execute_batch(
@@ -1231,7 +1299,10 @@ fn a_commit_with_an_older_reading_keeps_the_mark() {
     use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
     use tod_core::records::Timestamp;
     let dir = fresh("older-reading");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    drop(made(
+        &dir,
+        SqliteStore::create(&dir, clock()).expect("create"),
+    ));
     let behind = SqliteStore::open(&dir, fixed(5_000)).expect("a handle behind");
     let ahead = SqliteStore::open(&dir, fixed(10_000)).expect("a handle ahead");
     assert_eq!(behind.now(), Ok(Timestamp::from_millis(5_000)));
@@ -1261,7 +1332,10 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     ];
     for (draw, edit) in (1..).zip(edits) {
         let dir = fresh("moved-meta");
-        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        drop(made(
+            &dir,
+            SqliteStore::create(&dir, clock()).expect("create"),
+        ));
         let store = SqliteStore::open(&dir, clock()).expect("open");
         connect(&dir)
             .execute_batch(edit)
@@ -1315,7 +1389,7 @@ fn a_refused_begin_quarantines_the_handle() {
 fn a_transaction_left_open_is_rolled_back_at_the_next_call() {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
     let dir = fresh("left-open");
-    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let store = made(&dir, SqliteStore::create(&dir, clock()).expect("create"));
     {
         let inner = store.inner.lock().expect("lock");
         live(&inner)
@@ -1360,7 +1434,7 @@ mod adapter {
         Timestamp, Trigger, Wait, WaitState,
     };
 
-    use super::{clock, connect, fresh, remove, subject};
+    use super::{clock, connect, fresh, made, remove, subject};
     use crate::{ErrorClass, FILE_NAME, Phase, SqliteStore};
 
     const AT: u64 = 1_700_000_000_000;
@@ -1401,7 +1475,7 @@ mod adapter {
 
     fn store_with(name: &str, held: Record) -> (std::path::PathBuf, SqliteStore) {
         let dir = fresh(name);
-        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let store = made(&dir, SqliteStore::create(&dir, clock()).expect("create"));
         store.commit(put(held)).expect("the held record lands");
         (dir, store)
     }
@@ -1992,7 +2066,7 @@ mod adapter {
         ];
         for (edit, by_correlation) in cases {
             let dir = fresh("selector-damage");
-            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let store = made(&dir, SqliteStore::create(&dir, clock()).expect("create"));
             let records = [
                 Record::Event(genuine.clone()),
                 Record::Event(other.clone()),
@@ -2235,7 +2309,7 @@ mod adapter {
         ];
         for (edit, read, before) in reads {
             let dir = fresh("index-disagrees");
-            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let store = made(&dir, SqliteStore::create(&dir, clock()).expect("create"));
             let records = [
                 Record::Event(first.clone()),
                 Record::Event(second.clone()),
@@ -2510,7 +2584,7 @@ mod adapter {
         ];
         for (index, read) in reads {
             let dir = fresh("missing-index");
-            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let store = made(&dir, SqliteStore::create(&dir, clock()).expect("create"));
             let records = [
                 Record::Event(pending.clone()),
                 Record::Task(owner.clone()),
@@ -2683,7 +2757,10 @@ mod adapter {
         let plants: [Plant<'_>; 4] = [&zero, &below, &text_one, &text_two];
         for plant in plants {
             let dir = fresh("malformed-level");
-            drop(SqliteStore::create(&dir, clock()).expect("create"));
+            drop(made(
+                &dir,
+                SqliteStore::create(&dir, clock()).expect("create"),
+            ));
             plant(&dir);
             let before = listing(&dir);
             let refused = SqliteStore::open(&dir, clock()).expect_err("a malformed level");
@@ -3036,7 +3113,7 @@ mod directory_sync {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
 
     use super::scratch::Scratch;
-    use super::{clock, connect, fresh, layout, remove, subject};
+    use super::{clock, connect, fresh, layout, made, remove, subject};
     use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
 
     const DIR_SYNC: &str = "sync the store directory";
@@ -3236,7 +3313,7 @@ mod directory_sync {
     /// A store at the current layout with one committed record, closed cleanly, so that no log stands.
     fn closed_store(name: &str) -> PathBuf {
         let dir = fresh(name);
-        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let store = made(&dir, SqliteStore::create(&dir, clock()).expect("create"));
         let put = Transaction::new().put(subject(1), Expect::Absent);
         store.commit(put).expect("commit one record");
         drop(store);
