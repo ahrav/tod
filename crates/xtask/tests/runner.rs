@@ -101,7 +101,8 @@ const LAUNCHER: &str = "home/apalache-dist-0.63.0/apalache/bin/apalache-mc";
 /// The workspace's root, canonicalized once for every case of the process.
 fn root() -> PathBuf {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    let root = || fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let parents = || Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent();
+    let root = || fs::canonicalize(parents().unwrap()).unwrap();
     ROOT.get_or_init(root).clone()
 }
 
@@ -648,8 +649,12 @@ fn system_tool(name: &str) -> PathBuf {
     std::path::absolute(found.unwrap_or_else(|| panic!("no {name} on the PATH"))).unwrap()
 }
 
+/// `sh -c` runs `BOUND` behind `unshare` with `mount` as `$0`, the bind's source as `$1`, its target as `$2`, the
+/// test's mount namespace ID as `$3`, and the command and its arguments starting at `$4`. `BOUND` exits with
+/// status 125 before `mount` if `readlink` fails, `ns` is empty or `ns` equals `$3`, and before the command if
+/// `mount` fails or `$1` and `$2` name different directories.
 #[cfg(target_os = "linux")]
-const BOUND: &str = "[ \"$(readlink /proc/self/ns/mnt)\" != \"$3\" ] || exit 125; \
+const BOUND: &str = "ns=$(readlink /proc/self/ns/mnt) && [ -n \"$ns\" ] && [ \"$ns\" != \"$3\" ] || exit 125; \
 \"$0\" --bind \"$1\" \"$2\" || exit 125; [ \"$1\" -ef \"$2\" ] || exit 125; shift 3; exec \"$@\"";
 
 #[cfg(target_os = "linux")]
@@ -657,34 +662,43 @@ const NO_USER_NAMESPACE: &str = "TOD_TEST_NO_USER_NAMESPACE";
 #[cfg(target_os = "linux")]
 const PINS: &str =
     "tools:\n  - kani 0.68.0\n  - cbmc 6.11.0\n  - quint 0.35.0\n  - apalache 0.63.0\n";
+#[cfg(target_os = "linux")]
+const SUBJECTS: &str = "{\"harnesses\": {\"crates/tod-core/src/proofs.rs\": {\n\
+\"kani_i2_operation_identity\": [\"crates/tod-core/src/machines.rs\", \"crates/tod-core/src/records/ids.rs\", \
+\"crates/tod-core/src/records/operation.rs\", \"crates/tod-core/src/records/refs.rs\", \
+\"crates/tod-core/src/records/states.rs\", \"crates/tod-core/src/records/values.rs\"],\n\
+\"kani_i3_wait_settles_once\": [\"crates/tod-core/src/machines.rs\", \"crates/tod-core/src/records/states.rs\"],\n\
+\"kani_i6_fencing\": [\"crates/tod-core/src/records/values.rs\"]\n\
+}}}\n";
 
 /// Each run starts the built runner in a user and mount namespace where `mount --bind` puts the stand's
-/// `verification` directory over the checkout's. That directory holds `project.yaml` with the contents of
-/// `PINS`, a copy of the checkout's subject list, and the record that the `--record` run writes there.
+/// `verification` directory over the checkout's.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_run_over_a_controlled_tree_whose_record_is_current_prints_digests_current_with_status_0()
 {
     let stand = Stand::new("controlled");
     let record = record_bytes();
-    let held = stand.dir.join("verification");
+    let (held, ahead) = (stand.dir.join("verification"), stand.dir.join("ahead"));
     new_dir(&held);
     new_dir(&held.join("kani"));
+    new_dir(&ahead);
     fs::write(held.join("project.yaml"), PINS).unwrap();
-    let subjects = root().join("verification/kani/subjects.json");
-    fs::copy(subjects, held.join("kani/subjects.json")).unwrap();
+    fs::write(held.join("kani/subjects.json"), SUBJECTS).unwrap();
     let remove_held = || {
+        remove_by_name(&ahead, &["readlink"]);
         remove_by_name(&held.join("kani"), &["subjects.json"]);
         remove_by_name(&held, &["project.yaml", "digests.json"]);
     };
     let (unshare, mount) = (system_tool("unshare"), system_tool("mount"));
-    let over = root().join("verification");
+    let (passing, logging) = (stand.dir.join("unshare"), stand.dir.join("mount"));
+    let (over, spare) = (root().join("verification"), stand.dir.join("empty-home"));
     let own = fs::read_link("/proc/self/ns/mnt").unwrap();
-    let in_tree = |unshare: &Path, mount: &Path, command: Command| {
+    let in_tree = |unshare: &Path, mount: &Path, onto: &Path, command: Command| {
         let mut outer = Command::new(unshare);
         outer.args(["--user", "--map-root-user", "--mount", "--"]);
         outer.args(["sh", "-c", BOUND]).arg(mount);
-        outer.arg(&held).arg(&over).arg(&own);
+        outer.arg(&held).arg(onto).arg(&own);
         outer.arg(command.get_program()).args(command.get_args());
         if let Some(dir) = command.get_current_dir() {
             outer.current_dir(dir);
@@ -695,26 +709,34 @@ fn a_full_run_over_a_controlled_tree_whose_record_is_current_prints_digests_curr
                 None => outer.env_remove(key),
             };
         }
-        let output = outer.output().unwrap();
-        let out = String::from_utf8_lossy(&output.stdout).into_owned();
-        (out, output.status.code(), output.stderr)
+        let (out, err, status) = captured(&mut outer);
+        (String::from_utf8_lossy(&out).into_owned(), status, err)
     };
     let runner = |mode: &[&str]| {
         let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
         command.args(mode);
         command
     };
+    let prints = |path: &str| {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo started"]);
+        command.env("STAND_DIR", &stand.dir).env("PATH", path);
+        command
+    };
+    let mounts = || {
+        let calls = stand.quint_calls();
+        let mounts = calls.into_iter().filter(|call| call.starts_with("mount "));
+        mounts.collect::<Vec<_>>()
+    };
+    let path = std::env::var("PATH").unwrap();
     let refused = (String::new(), Some(125), Vec::new());
     // The stand's `unshare` preserves the test's mount namespace, so `BOUND` exits at the namespace check.
-    let same = in_tree(
-        &stand.dir.join("unshare"),
-        &mount,
-        runner(&["formal", "--record"]),
-    );
+    let same = in_tree(&passing, &logging, &spare, prints(&path));
     assert_eq!(same, refused);
+    assert_eq!(mounts(), [""; 0]);
     assert!(stand.calls().is_empty(), "no runner started");
     assert_eq!(record_bytes(), record);
-    let (_, probed, cause) = in_tree(&unshare, &mount, Command::new("true"));
+    let (_, probed, cause) = in_tree(&unshare, &mount, &spare, Command::new("true"));
     if probed != Some(0) {
         let cause = String::from_utf8_lossy(&cause);
         let waived = std::env::var_os(NO_USER_NAMESPACE).is_some_and(|set| set == "1");
@@ -730,16 +752,25 @@ fn a_full_run_over_a_controlled_tree_whose_record_is_current_prints_digests_curr
         remove_held();
         return;
     }
-    let unbound = in_tree(
-        &unshare,
-        &stand.dir.join("mount"),
-        runner(&["formal", "--record"]),
-    );
+    let (failing, silent) = ("#!/bin/sh\necho 'mnt:[1]'\nexit 1\n", "#!/bin/sh\n");
+    for readlink in [failing, silent] {
+        fs::write(ahead.join("readlink"), readlink).unwrap();
+        fs::set_permissions(ahead.join("readlink"), fs::Permissions::from_mode(0o755)).unwrap();
+        let first = format!("{}:{path}", ahead.display());
+        let unread = in_tree(&unshare, &logging, &spare, prints(&first));
+        assert_eq!(unread, refused, "{readlink}");
+        assert_eq!(mounts(), [""; 0], "{readlink}");
+    }
+    // If `mount` succeeds while source and target still name distinct directories, `BOUND` exits with status 125
+    // before running the command.
+    let unbound = in_tree(&unshare, &logging, &spare, prints(&path));
     assert_eq!(unbound, refused);
+    let bind = format!("mount <--bind> <{}> <{}>", held.display(), spare.display());
+    assert_eq!(mounts(), [bind]);
     assert!(stand.calls().is_empty(), "no runner started");
     assert_eq!(record_bytes(), record);
     let in_tree = |mode: &[&str]| {
-        let (out, status, err) = in_tree(&unshare, &mount, runner(mode));
+        let (out, status, err) = in_tree(&unshare, &mount, &over, runner(mode));
         assert!(
             err.is_empty(),
             "{mode:?}: {}",
@@ -754,10 +785,13 @@ fn a_full_run_over_a_controlled_tree_whose_record_is_current_prints_digests_curr
     let current = format!("{lanes}formal: digests current\n");
     assert_eq!(in_tree(&["formal"]), (current, Some(0)));
 
-    let text = fs::read_to_string(held.join("digests.json")).unwrap();
+    let text = String::from_utf8(bounded(&held.join("digests.json")).unwrap()).unwrap();
     let model = "[\"model\", \"quint/tod_kernel.qnt\", \"";
-    let (head, digest) = text.split_once(model).unwrap();
-    let changed = format!("{head}{model}{}{}", "0".repeat(64), &digest[64..]);
+    let (head, rest) = text.split_once(model).unwrap();
+    let (digest, tail) = rest.split_once('"').unwrap();
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    assert!(digest.len() == 64 && digest.bytes().all(hex), "{digest}");
+    let changed = format!("{head}{model}{}\"{tail}", "0".repeat(64));
     assert_ne!(changed, text);
     fs::write(held.join("digests.json"), changed).unwrap();
     let stale = format!("{lanes}formal: digest stale: model: quint/tod_kernel.qnt\n");
@@ -1575,18 +1609,59 @@ fn bounded(path: &Path) -> Option<Vec<u8>> {
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Ok(meta) if meta.is_file() => {
             let file = fs::File::open(path).unwrap();
-            let mut bytes = Vec::new();
-            let mut limited = std::io::Read::take(file, RECORD_LIMIT + 1);
-            std::io::Read::read_to_end(&mut limited, &mut bytes).unwrap();
-            let size = bytes.len() as u64;
-            assert!(
-                size <= RECORD_LIMIT,
-                "{}: over {RECORD_LIMIT} bytes",
-                path.display()
-            );
-            Some(bytes)
+            Some(capped(file, &path.display().to_string()))
         }
         other => panic!("{}: {other:?}", path.display()),
+    }
+}
+
+fn capped(stream: impl std::io::Read, name: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut limited = stream.take(RECORD_LIMIT + 1);
+    std::io::Read::read_to_end(&mut limited, &mut bytes).unwrap();
+    drop(limited);
+    let size = bytes.len() as u64;
+    assert!(size <= RECORD_LIMIT, "{name}: over {RECORD_LIMIT} bytes");
+    bytes
+}
+
+/// Draining stdout and stderr concurrently prevents a full pipe from blocking the child while the parent reads
+/// the other pipe.
+fn captured(command: &mut Command) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (out, err) = std::thread::scope(|scope| {
+        let err = scope.spawn(move || capped(err, "standard error"));
+        let out = capped(out, "standard output");
+        let err = err.join();
+        (
+            out,
+            err.unwrap_or_else(|over| std::panic::resume_unwind(over)),
+        )
+    });
+    (out, err, child.wait().unwrap().code())
+}
+
+#[test]
+fn a_childs_stream_at_the_bound_is_captured_whole_and_one_byte_more_fails_the_case() {
+    let printed = |count: u64, to: &str| {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("head -c {count} /dev/zero{to}")]);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| captured(&mut command)))
+    };
+    let cases = [
+        ("", "standard output", [RECORD_LIMIT, 0]),
+        (" >&2", "standard error", [0, RECORD_LIMIT]),
+    ];
+    for (to, name, whole) in cases {
+        let (out, err, status) = printed(RECORD_LIMIT, to).unwrap();
+        let sizes = [out.len() as u64, err.len() as u64];
+        assert_eq!((sizes, status), (whole, Some(0)), "{name}");
+        let over = printed(RECORD_LIMIT + 1, to).expect_err(name);
+        let message = over.downcast_ref::<String>().unwrap();
+        assert_eq!(message, &format!("{name}: over {RECORD_LIMIT} bytes"));
     }
 }
 
