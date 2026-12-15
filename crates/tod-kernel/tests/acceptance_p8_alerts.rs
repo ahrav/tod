@@ -2454,12 +2454,25 @@ mod acceptance {
                 let event = world.event_in(leaf, "deep");
                 let (before, draws) = (support::snapshot(world.observer()), world.draws());
                 let attempts = world.store.commit_attempts().len();
+                let gets = world.store.gets().len();
                 let bound = world.kernel().bind(event);
+                let mut read = world.store.gets().split_off(gets);
                 if binds {
                     let task = bound.unwrap().expect("a task over 60 scopes");
                     assert_eq!(world.event_row(event).0.task, Some(task));
+                    let rule = "a bind that commits reads the event, the store's scope and each scope once";
+                    assert_eq!(read.len(), 62, "{rule}");
                 } else {
                     assert_eq!(bound, Err(KernelError::TooLarge), "61 scopes");
+                    let rule = "a bind that refuses 61 scopes reads its 63 rows and the same rows once more";
+                    assert_eq!(read.len(), 63 + 63, "{rule}");
+                    let mut again = read.split_off(63);
+                    let mut rows: Vec<Key> = chain.iter().map(|id| Key::Scope(*id)).collect();
+                    rows.extend([Key::Scope(ScopeId::STORE), Key::Event(event)]);
+                    read.sort();
+                    again.sort();
+                    rows.sort();
+                    assert_eq!([read, again], [rows.clone(), rows], "{rule}");
                     assert_eq!(support::snapshot(world.observer()), before);
                     assert_eq!(world.draws(), draws, "the refused bind draws nothing");
                     world.pause(ScopeId::STORE);
