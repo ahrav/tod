@@ -23,7 +23,7 @@ by its own assertion with the text that `run_case` returns; no test uses `#[shou
   and asserts that nothing is missing or unequal.
 
 The file's `plan` module checks the plan's sizes over seeds 0 to 63 and replays, with the oracle on, seeds
-that failed while this ticket was built. The four seeds of that failure, 31, 45, 10 and 15, stand in
+that failed while this ticket was built. The five seeds of that failure, 31, 45, 10, 15 and 199, stand in
 `sim/seeds.txt`, where the gate's seed run replays them. Each failed
 with `end_work` or `end_operations` where the liveness phase ended with the store clock on a stored lease
 expiry; the liveness phase now counts an instant equal to the store's time

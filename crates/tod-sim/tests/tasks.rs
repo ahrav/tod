@@ -268,13 +268,12 @@ mod plan {
         assert_eq!(tod_sim::roles::tasks::lehmer(1, 3), [1, 0, 2]);
     }
 
-    /// The liveness phase once ended with the store clock on a stored lease expiry, and `end_operations`
-    /// failed I2.m at seed 45 of the first draft's schedule; the phase now moves one millisecond past such an
-    /// expiry. With each slot's role order drawn, seeds 10 and 15 reach that state, and each fails I2.m where
-    /// the phase skips an instant equal to the store's time.
+    /// When the store clock equals a stored lease expiry, the liveness phase advances the clock one millisecond
+    /// past the expiry. Seeds 31 and 199 reach that boundary: seed 31 exercises I2.m in `end_operations` and seed
+    /// 199 exercises I6.i in `end_work`. Seeds 45, 10 and 15 replay other schedules of the case.
     #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
-        for seed in [45, 10, 15] {
+        for seed in [45, 10, 15, 31, 199] {
             let report = run_shape(&I2_SHAPE, I2, seed, Oracle::On);
             assert_eq!(
                 report.failure,
