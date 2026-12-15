@@ -33,6 +33,14 @@ smallest form that reaches `cli::run` and `run_case`, which build the text from 
 `report::Case` keeps its three fields, and the engine, the scenarios and the roles keep every signature. The
 diagnostic stays out of the graded case list so ordinary sweeps do not run it.
 
+For these two fixtures' reports alone, the one line narrows the sentence of
+`25-a-run-is-named-by-commit-case-and-seed-and-its-digest-covers.md` and of
+`28-what-a-failing-run-reports.md` that a failure text holds two replay commands; both files keep their bytes,
+and the sentence holds for every report whose `replay` is the default. The engine's own report of each panic
+is such a report: the report that `execute` returns for the nested panic and for the opaque-payload panic
+holds the failure id `panic`, the seed and both commands, and `tests/replay.rs` holds both commands for the
+nested panic's own report through `cli::run`.
+
 The two panic fixtures read the seed of the whole test run, and a nested step panics at 31 of the seeds 0 to
 63: the nested-panic fixture's at 28 of them and the opaque-payload fixture's at 27. Each fixture is therefore
 two tests. The suite's case, `the_nested_panic_fixture_passes_or_panics_with_its_planned_detail` and its

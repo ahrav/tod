@@ -110,6 +110,28 @@ fn the_binarys_body_runs_the_nested_panic_in_process_and_returns_failure() {
     }
 }
 
+#[test]
+fn the_engines_own_panic_report_prints_both_replay_commands_through_the_binarys_body() {
+    let case = NESTED_PANIC.name;
+    let engine = tod_sim::report::Case {
+        run: |seed, oracle| {
+            tod_sim::engine::run(nested::nested_panic(), NESTED_PANIC.name, seed, oracle)
+        },
+        ..NESTED_PANIC
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = cli::run(&[engine], &args("1", case), &mut out, &mut err);
+    assert_eq!(status, 1, "seed 1 nests the panic");
+    let text = String::from_utf8(err).unwrap();
+    for field in [
+        "failure: panic: the nested step's own panic\n".to_owned(),
+        format!("replay: TOD_SEED=1 cargo test -p tod-sim -- {case} --exact\n"),
+        format!("replay: cargo run --release --locked --bin tod-sim -- --seed 1 --case {case}\n"),
+    ] {
+        assert!(text.contains(&field), "{text}");
+    }
+}
+
 /// `cli::run` preserves the case's exit status and stdout report line when `err` rejects writes.
 #[test]
 fn a_refused_standard_error_leaves_the_exit_status_and_the_report_line() {
