@@ -30,7 +30,7 @@ of the word ends 2 with a line of its own, `formal: the verdict word of the lane
 in form, whatever its verdict, and nothing on whether the lane passed. The check compares bytes, so the
 caller's locale has no part in it. The command line's selector parses `--line` beside `--row` and `--record`,
 behind the checkout's refusal; the check reads the pin file through the one call that every mode uses, and
-returns before any scratch directory, probe, lane or record. The form rule so stands in `formal::line_word` and
+returns before any scratch directory, probe, lane or record. The form rule so stands in `formal::line_form` and
 `formal::prefix` with the lane table's texts, outside the launcher's bytes: a change of them is a change of the
 formal runner, which `reach.py` selects for the formal stage, and the retained launcher test holds each case
 below.

@@ -8,7 +8,7 @@ with the launcher's fifth text, the source test's controls and the escaped `FAIL
 of each one a sentence, a run that reaches what the sentence speaks about, and a deliberate change that the
 check must reject. Every run below was made on the aarch64 worker under Kani 0.68.0 with CBMC 6.11.0, Quint
 0.35.0, Apalache 0.63.0 and Java 21, one `quint verify` at a time, and each once unless a count is given. A
-lane's run went through the built runner in a scratch copy of the head (`git archive`); the model's whole
+lane's run went through the built runner in the checkout or in an archived copy of the revision under test; the model's whole
 check and the variants' checks ran `quint verify` with the lane's arguments in a new user and network
 namespace whose one interface is the loopback. The scratch copies, the variants and the logs are not
 committed.
@@ -75,8 +75,9 @@ so the graph is the same. The control that tells the two observations apart is t
 `Failed`, which "The receipt row, four more witnesses and whole stored states in the model's directed runs"
 records.
 
-**The records, on the real tools.** In one scratch copy of the head, one change a run, each a full run of the
-four lanes unless it says otherwise:
+**The records, on the real tools.** The unchanged run used `82491d71`. The changed subject and model, edited
+record, cut subject list and change during `--record` used copies of `a5225396`. The changed cover and pin
+controls used copies of `2ef6f792`. Each case ran all four lanes unless stated otherwise:
 
 - unchanged: the four `pass` lines and `formal: digests current`, status 0;
 - a line feed appended to `crates/tod-core/src/machines.rs` and a space to the model's first line: the four

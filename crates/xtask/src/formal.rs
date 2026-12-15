@@ -12,7 +12,7 @@ use crate::kani;
 use crate::lanes::{LANES, Lane, Tool};
 use crate::model::{self, Scratch};
 
-const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record | --line <lane>]";
+const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]";
 
 /// The project file whose `tools` lines hold the pins, from the root.
 pub const PROJECT: &str = "verification/project.yaml";
@@ -864,10 +864,7 @@ mod tests {
         ] {
             assert_eq!(
                 select(&words(args)).map(|l| l.0.len()),
-                Err(
-                    "usage: cargo xtask formal [--row <ledger row id> | --record | --line <lane>]"
-                        .to_string()
-                ),
+                Err("usage: cargo xtask formal [--row <ledger row id> | --record]".to_string()),
                 "{args:?}"
             );
         }

@@ -547,7 +547,12 @@ run receiptBeforeCancelTest = sending.then(send("w1", "lost")).then(recordReceip
 // The start state read whole, and cancel_open_waits, which no other run commits: beside an operation row the
 // open wait of the cancelled task settles Cancelled at its next version, and the task's row stands.
 run startStateTest = init
-  .expect(wk == WORKERS.mapBy(w => startWorker(w)) and hist == initialHistory and verdict == "Init")
+  .expect(wk == Set("w1", "w2").mapBy(_ => {
+    alive: true, held: 0, flight: "idle", id: { act: "effect", salt: "" }, admitted: 0,
+    p: { phase: "idle", taskV: 0, waitV: 0, baseToken: 0, src: "", pick: "", wake: false } }))
+  .expect(hist == { admits: Set(), uncertain: Set(), first: "Open", appliedTwice: false, fenced: Set(),
+    grants: Set(), killedHolder: 0, refused: false, resettled: false, late: false })
+  .expect(verdict == "Init")
   .expect(stores({ state: "Pending", holder: "", token: 0, expired: false, ver: 1 }, "Absent", 0, Map(), Set()))
 run cancelSettlesOpenWaitTest = held.then(registerWait("w1", false)).then(requestEffect("w1")).then(cancelTask).then(cancelWaits)
   .expect(verdict == "Ok" and wFirstCancelled and not(hist.appliedTwice))

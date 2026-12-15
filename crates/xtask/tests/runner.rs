@@ -54,8 +54,7 @@ Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
 const I6_PREFIX: &str = "formal: kani-i6 kani exhaustive-within-bounds [every pair of 64-bit tokens and row presence, \
 no loop, no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: ";
 const I6_CALL: &str = "3:kani --harness kani_i6_fencing";
-const USAGE_LINE: &str =
-    "usage: cargo xtask formal [--row <ledger row id> | --record | --line <lane>]\n";
+const USAGE_LINE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]\n";
 
 /// `quint-calls` records invocations of `unshare`, `ss`, and `quint` in execution order, each argument in
 /// angle brackets. `quint` appends `|`-separated fields for its physical working directory and selected
