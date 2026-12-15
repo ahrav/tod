@@ -359,7 +359,9 @@ pub fn command(scratch: &Scratch, quint: &Path, home: &Path, root: &Path, pin: &
 }
 
 /// `verdict` treats an exit status of 1 with a `[violation] Found an issue` line prefix as a failure
-/// regardless of the state census. When `exit` is `None`, `verdict` returns `Verdict::Unrun`.
+/// regardless of `states` when `out` also contains the exact line `Error: Invariant q_inv is violated.`
+/// At exit status 0, `verdict` returns `Verdict::Unrun` when `out` contains the completion line and a line
+/// that starts with `Error: Invariant ` or `[violation]`, in either order.
 pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
     let lines: Vec<&str> = out.lines().collect();
     let named = lines.contains(&"Error: Invariant q_inv is violated.");
@@ -372,6 +374,11 @@ pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
         return Verdict::Fail("violation of q_inv".to_string());
     }
     let completed = lines.contains(&"Model checking completed. No error has been found.");
+    let issue = |l: &&str| l.starts_with("Error: Invariant ") || l.starts_with("[violation]");
+    if exit == Some(0) && completed && lines.iter().any(issue) {
+        let cause = "a violation beside the completion, exit 0";
+        return Verdict::Unrun(cause.to_string());
+    }
     let census = |line: &&&str| line.contains(" states generated, ");
     let counts: Vec<Option<u64>> = lines
         .iter()
@@ -444,6 +451,53 @@ mod tests {
             "FAIL states 999, pinned 1000"
         );
         assert_eq!(read(0, STATES), "UNRUN no complete run, exit 0");
+        // The distinct-state count must match the pin exactly; a prefix match in either direction yields `FAIL`.
+        let longer = STATES.replace("5023 states", "50230 states");
+        let longer = longer.replace("1000 distinct", "10000 distinct");
+        assert_eq!(
+            read(0, &format!("{COMPLETED}{longer}")),
+            "FAIL states 10000, pinned 1000"
+        );
+        let shorter = STATES.replace("1000 distinct", "100 distinct");
+        assert_eq!(
+            read(0, &format!("{COMPLETED}{shorter}")),
+            "FAIL states 100, pinned 1000"
+        );
+    }
+
+    /// At exit status 0, `read` returns `UNRUN` for either marker order with a census, and also when the
+    /// marker follows completion without a census. At exit status 1, `read` returns `FAIL violation of q_inv`
+    /// when `VIOLATION` precedes completion.
+    #[test]
+    fn a_violation_beside_the_completion_at_exit_0_is_no_pass_in_either_order() {
+        let pass = format!("{COMPLETED}{STATES}");
+        let conflict = "UNRUN a violation beside the completion, exit 0";
+        assert_eq!(read(0, &format!("{pass}{VIOLATION}")), conflict);
+        assert_eq!(read(0, &format!("{VIOLATION}{pass}")), conflict);
+        let (named, found) = VIOLATION.split_once('\n').unwrap();
+        let other = "Error: Invariant i2 is violated.";
+        for marker in [named, found.trim_end(), other, "[violation]"] {
+            for out in [format!("{pass}{marker}\n"), format!("{marker}\n{pass}")] {
+                assert_eq!(read(0, &out), conflict, "{out}");
+            }
+            let between = format!("{COMPLETED}{marker}\n{STATES}");
+            assert_eq!(read(0, &between), conflict, "{between}");
+            let uncounted = format!("{COMPLETED}{marker}\n");
+            assert_eq!(read(0, &uncounted), conflict, "{uncounted}");
+        }
+        let wrong = STATES.replace("1000 distinct", "999 distinct");
+        assert_eq!(read(0, &format!("{COMPLETED}{wrong}{VIOLATION}")), conflict);
+        for line in [" [violation] Found an issue", "No Error: Invariant"] {
+            assert_eq!(read(0, &format!("{pass}{line}\n")), "pass", "{line}");
+        }
+        assert_eq!(
+            read(0, &format!("{VIOLATION}{STATES}")),
+            "UNRUN no complete run, exit 0"
+        );
+        assert_eq!(
+            read(1, &format!("{VIOLATION}{pass}")),
+            "FAIL violation of q_inv"
+        );
     }
 
     #[test]

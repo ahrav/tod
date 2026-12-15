@@ -122,9 +122,15 @@ UTF-8 with no byte 0, as for the Kani lanes, by one function that both lanes cal
 decides:
 
 1. Exit status 1, the whole line `Error: Invariant q_inv is violated.` and a line that starts `[violation] Found
-   an issue`: `FAIL violation of q_inv`. A `[violation]` line with no such line, such as a failed assumption,
-   falls to rule 2.
-2. The command did not start, another status than 0, no whole line `Model checking completed. No error has been
+   an issue`: `FAIL violation of q_inv`. The order of the two lines decides nothing, and a completion line
+   beside them changes nothing at this status. A `[violation]` line with no such line, such as a failed
+   assumption, falls to rule 2.
+2. No complete run, which reads `UNRUN` with one of two causes. Exit status 0 and the whole line `Model checking
+   completed. No error has been found.` beside a line that starts `Error: Invariant ` or `[violation]`, in
+   either order and with or without a census line: `UNRUN a violation beside the completion, exit 0`. The
+   checker's own output then contradicts itself, and the lane gives it no verdict, as it gives none to two
+   Apalache banners of which one is off the pin; it never reads `pass`. Else the command did not start, another
+   status than 0, no whole line `Model checking completed. No error has been
    found.`, or not exactly one census line, a line that holds ` states generated, `, in the form `<g> states generated, <n> distinct states found, 0 states left on queue.` with
    both counts in decimal, no sign and no leading zero, and `<n>` at most `<g>`: `UNRUN no complete run, exit
    <status>`. TLC's progress lines read `states generated (`, so they are no census line.

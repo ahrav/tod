@@ -819,6 +819,12 @@ fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() 
     let found = "Error: Invariant q_inv is violated.\n[violation] Found an issue (2040ms).\n";
     let violation = format!("{APALACHE_LINE}{found}");
     let other = MODEL_PASS.replace("5690695 distinct", "5690694 distinct");
+    let longer = MODEL_PASS.replace("28670429 states", "286704290 states");
+    let longer = longer.replace("5690695 distinct", "56906950 distinct");
+    let shorter = MODEL_PASS.replace("5690695 distinct", "569069 distinct");
+    let found_last = format!("{MODEL_PASS}{found}");
+    let found_first = format!("{violation}{}", MODEL_PASS.replace(APALACHE_LINE, ""));
+    let conflict = "UNRUN a violation beside the completion, exit 0";
     let cut = MODEL_PASS.replace("Model checking completed. No error has been found.\n", "");
     let counted = MODEL_PASS.replace(APALACHE_LINE, "");
     let older = MODEL_PASS.replace("0.63.0 |", "0.62.4 |");
@@ -923,6 +929,59 @@ fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() 
                 1,
             ),
             &other,
+            "",
+        ),
+        ran(
+            case(
+                "count-longer",
+                &[("STAND_QUINT_OUT", &longer)],
+                "FAIL states 56906950, pinned 5690695",
+                1,
+            ),
+            &longer,
+            "",
+        ),
+        ran(
+            case(
+                "count-prefix",
+                &[("STAND_QUINT_OUT", &shorter)],
+                "FAIL states 569069, pinned 5690695",
+                1,
+            ),
+            &shorter,
+            "",
+        ),
+        ran(
+            case(
+                "violation-last",
+                &[("STAND_QUINT_OUT", &found_last)],
+                conflict,
+                2,
+            ),
+            &found_last,
+            "",
+        ),
+        ran(
+            case(
+                "violation-first",
+                &[("STAND_QUINT_OUT", &found_first)],
+                conflict,
+                2,
+            ),
+            &found_first,
+            "",
+        ),
+        ran(
+            case(
+                "violation-first-exit-1",
+                &[
+                    ("STAND_QUINT_OUT", &found_first),
+                    ("STAND_QUINT_STATUS", "1"),
+                ],
+                "FAIL violation of q_inv",
+                1,
+            ),
+            &found_first,
             "",
         ),
         ran(
