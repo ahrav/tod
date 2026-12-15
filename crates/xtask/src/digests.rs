@@ -1176,6 +1176,12 @@ mod tests {
         assert_eq!(tree.bytes(RECORD), b"old\n");
         assert_eq!(tree.bytes("verification/.stage"), b"staged\n");
         assert_eq!(tree.bytes(&leftover), b"leftover\n");
+        let name = stage();
+        let nanos = name.strip_prefix(&format!(".digests.json.{}-", std::process::id()));
+        assert!(
+            nanos.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            "{name}"
+        );
     }
 
     #[test]

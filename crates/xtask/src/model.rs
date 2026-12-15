@@ -52,8 +52,7 @@ impl Scratch {
         scratch.path = std::fs::canonicalize(&scratch.path)?;
         scratch.entries[0].0 = scratch.path.clone();
         let parent = std::fs::metadata(scratch.path.parent().unwrap_or(Path::new("/")))?;
-        let open = parent.mode() & 0o022 != 0 && parent.mode() & 0o1000 == 0;
-        if open || (parent.uid() != mine && parent.uid() != 0) {
+        if foreign(parent.mode(), parent.uid(), mine) {
             return Err(std::io::Error::other(
                 "a parent that another account can change",
             ));
@@ -104,6 +103,11 @@ impl Scratch {
         }
         command
     }
+}
+
+/// `foreign` flags potential directory entry renames by accounts other than `mine` and root.
+fn foreign(mode: u32, owner: u32, mine: u32) -> bool {
+    (mode & 0o022 != 0 && mode & 0o1000 == 0) || (owner != mine && owner != 0)
 }
 
 impl Drop for Scratch {
@@ -892,6 +896,91 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_that_another_account_can_change_refuses_the_scratch_directory() {
+        let (mine, third) = (7, 8);
+        for (mode, owner, refused) in [
+            (0o700, mine, false),
+            (0o755, mine, false),
+            (0o755, 0, false),
+            (0o1777, mine, false),
+            (0o1777, 0, false),
+            (0o1775, mine, false),
+            (0o777, mine, true),
+            (0o775, mine, true),
+            (0o757, mine, true),
+            (0o777, 0, true),
+            (0o700, third, true),
+            (0o1777, third, true),
+        ] {
+            assert_eq!(foreign(mode, owner, mine), refused, "{mode:o} {owner}");
+        }
+        let open = fresh("open");
+        std::fs::create_dir(&open).unwrap();
+        let set = |mode| std::fs::set_permissions(&open, PermissionsExt::from_mode(mode)).unwrap();
+        for mode in [0o777, 0o770] {
+            set(mode);
+            let refused = Scratch::new(open.join("inner")).err();
+            assert_eq!(
+                refused.map(|e| e.to_string()).as_deref(),
+                Some("a parent that another account can change"),
+                "{mode:o}"
+            );
+            assert!(!open.join("inner").exists(), "{mode:o}");
+        }
+        set(0o1777);
+        let scratch = Scratch::new(open.join("inner")).unwrap();
+        drop(scratch);
+        assert!(!open.join("inner").exists());
+        std::fs::remove_dir(&open).unwrap();
+    }
+
+    /// The parent test runs this test in a child process to capture stderr from `Scratch::drop`.
+    #[test]
+    fn a_child_drops_a_scratch_directory_it_changed() {
+        let Some(case) = std::env::var_os("SCRATCH_DROP") else {
+            return;
+        };
+        let path = PathBuf::from(std::env::var_os("SCRATCH_PATH").unwrap());
+        let scratch = Scratch::new(path.clone()).unwrap();
+        if case == "gone" {
+            std::fs::remove_file(path.join(".apalache.json")).unwrap();
+        } else {
+            std::fs::rename(&path, path.with_extension("moved")).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        drop(scratch);
+    }
+
+    #[test]
+    fn an_entry_that_is_gone_draws_no_line_and_an_entry_that_cannot_be_read_draws_its_cause() {
+        let child = |case: &str, path: &Path| {
+            let name = "model::tests::a_child_drops_a_scratch_directory_it_changed";
+            let run = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads", "1"])
+                .env("SCRATCH_DROP", case)
+                .env("SCRATCH_PATH", path)
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&run.stdout).to_string();
+            assert!(shown.contains("test result: ok. 1 passed;"), "{shown}");
+            String::from_utf8(run.stderr).unwrap()
+        };
+        let gone = fresh("gone");
+        assert_eq!(child("gone", &gone), "");
+        assert!(!gone.exists());
+        let file = fresh("file");
+        let physical = std::fs::canonicalize(file.parent().unwrap()).unwrap();
+        let physical = physical.join(file.file_name().unwrap());
+        let line = format!(
+            "formal: scratch directory {}/.apalache.json: Not a directory (os error 20)\n",
+            physical.display()
+        );
+        assert_eq!(child("file", &file), line);
+        std::fs::remove_file(&file).unwrap();
+        remove_named(&file.with_extension("moved"), &[".apalache.json"], &["tmp"]);
+    }
+
+    #[test]
     fn a_run_of_kani_lanes_makes_no_scratch_directory_and_a_taken_name_is_refused_once() {
         let kani = &crate::lanes::LANES[..3];
         assert!(
@@ -937,6 +1026,8 @@ mod tests {
         for (name, text, cause) in [
             ("same-file", "module m {\n  import tod_kernel.*\n}\n", None),
             ("comment", "// import other.* from \"./other\"\n", None),
+            ("word", "module m {\n  val s = xfrom \"y\"\n}\n", None),
+            ("name", "module m {\n  val fromOpen = 1\n}\n", None),
             (
                 "import",
                 "module m {\n  import other.* from \"../other\"\n}\n",
@@ -972,6 +1063,8 @@ mod tests {
         let names = [
             "same-file",
             "comment",
+            "word",
+            "name",
             "import",
             "export",
             "regular",

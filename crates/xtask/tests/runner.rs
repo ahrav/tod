@@ -1068,6 +1068,44 @@ fn a_quint_or_an_unshare_that_fails_to_start_is_unrun() {
 }
 
 #[test]
+fn a_quint_ahead_on_the_path_that_is_no_executable_file_is_passed_over() {
+    for (name, directory) in [("plain-quint", false), ("dir-quint", true)] {
+        let stand = Stand::new(name);
+        let ahead = stand.dir.join("empty-home");
+        let decoy = ahead.join("quint");
+        if directory {
+            new_dir(&decoy);
+        } else {
+            fs::write(&decoy, QUINT).unwrap();
+            fs::set_permissions(&decoy, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let path = format!(
+            "{}:{}:{}",
+            ahead.display(),
+            stand.dir.display(),
+            std::env::var("PATH").unwrap()
+        );
+        let output = stand
+            .bare((PROBE, 0), (PASS, "", 0))
+            .args(["formal", "--row", "model-i3"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        if directory {
+            fs::remove_dir(&decoy).unwrap();
+        } else {
+            fs::remove_file(&decoy).unwrap();
+        }
+        assert_eq!(
+            output.stdout,
+            format!("{MODEL_PREFIX}pass\n").as_bytes(),
+            "{name}: {output:?}"
+        );
+        assert_model_calls(&stand);
+    }
+}
+
+#[test]
 fn relative_and_default_homes_and_links_reach_the_children_as_one_physical_path() {
     let stand = Stand::new("relative");
     let output = stand
