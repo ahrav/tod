@@ -1,0 +1,254 @@
+//! After a change of a fact behind `Memory`, the run answers with the current fact alone.
+//! In each recall of the scenario, only the earlier fact satisfies `superseded`.
+
+use std::cmp::Ordering;
+use std::sync::Mutex;
+
+use tod_core::port_error::PortError;
+use tod_core::ports::memory::{InMemoryMemory, Memory};
+use tod_core::ports::record_store::RecordKind;
+use tod_core::records::{
+    Claim, ClaimId, ClaimState, CompartmentId, EventId, EvidenceRef, RunId, ScopeId, Statement,
+    SubjectId, Timestamp,
+};
+
+mod support;
+
+use support::{Stream, locked, tod_seed};
+
+const LABEL: &str = "acceptance::p9::current_fact_used_changed_fact_superseded";
+
+fn answer(memory: &dyn Memory, compartment: CompartmentId, subject: SubjectId) -> Vec<Statement> {
+    let recalled = memory
+        .recall(compartment, subject)
+        .expect("the recall answers");
+    let verified = recalled
+        .into_iter()
+        .filter(|claim| claim.state == ClaimState::Verified);
+    verified.map(|claim| claim.statement).collect()
+}
+
+fn change(memory: &dyn Memory, earlier: &Claim, current: &Claim) {
+    memory.remember(current).expect("the current fact is kept");
+    let mut marked = earlier.clone();
+    marked.state = ClaimState::Disputed;
+    marked.evidence.push(current.evidence[0]);
+    memory
+        .remember(&marked)
+        .expect("the earlier fact is marked");
+}
+
+/// Conjunct (6): callers must select `claim` from `recall` so both claims come from the same recall.
+fn superseded(claim: &Claim, recall: &[Claim]) -> bool {
+    let behind = claim.evidence.get(1..).unwrap_or_default();
+    claim.state == ClaimState::Disputed // (1)
+        && recall.iter().any(|other| {
+            other.id != claim.id // (2)
+                && other.state == ClaimState::Verified // (3)
+                && other.evidence.first() // (4)
+                    .is_some_and(|source| behind.contains(source)) // (5)
+        })
+}
+
+#[derive(Default)]
+struct Rotating {
+    inner: InMemoryMemory,
+    by: Mutex<usize>,
+}
+
+impl Memory for Rotating {
+    fn remember(&self, claim: &Claim) -> Result<(), PortError> {
+        self.inner.remember(claim)
+    }
+
+    fn recall(
+        &self,
+        compartment: CompartmentId,
+        subject: SubjectId,
+    ) -> Result<Vec<Claim>, PortError> {
+        let mut claims = self.inner.recall(compartment, subject)?;
+        if !claims.is_empty() {
+            let by = *locked(&self.by) % claims.len();
+            claims.rotate_left(by);
+        }
+        Ok(claims)
+    }
+}
+
+struct Facts {
+    when: Ordering,
+    scope: ScopeId,
+    subject: SubjectId,
+    origin: RunId,
+    sources: [EventId; 3],
+    ids: [ClaimId; 4],
+    statements: [Statement; 4],
+    times: [Timestamp; 4],
+}
+
+impl Facts {
+    fn drawn(stream: &mut Stream, when: Ordering) -> Self {
+        let earlier = stream.between(10_000, 1_000_000);
+        let current = match when {
+            Ordering::Less => earlier - stream.between(1, 9_999),
+            Ordering::Equal => earlier,
+            Ordering::Greater => earlier + stream.between(1, 9_999),
+        };
+        let newest = earlier.max(current);
+        let later = [0; 2].map(|_| newest + stream.between(1, 9_999));
+        let times = [earlier, current, later[0], later[1]].map(Timestamp::from_millis);
+        let shard = stream.between(1, 99);
+        let statements = [0, 1, 2, 3].map(|fact| {
+            let entries = stream.between(1, 9_999);
+            let text = format!("fact {fact}: shard {shard} of the cache holds {entries} entries");
+            Statement::new(&text).unwrap()
+        });
+        let at = Timestamp::from_millis(0);
+        let mut id = || u128::from(stream.draw());
+        Self {
+            when,
+            scope: ScopeId::mint(at, id()).unwrap(),
+            subject: SubjectId::mint(at, id()).unwrap(),
+            origin: RunId::mint(at, id()).unwrap(),
+            sources: [0; 3].map(|_| EventId::mint(at, id()).unwrap()),
+            ids: [0; 4].map(|_| ClaimId::mint(at, id()).unwrap()),
+            statements,
+            times,
+        }
+    }
+
+    fn claim(&self, fact: usize, state: ClaimState, evidence: Vec<EvidenceRef>) -> Claim {
+        Claim {
+            id: self.ids[fact],
+            subject: self.subject,
+            statement: self.statements[fact].clone(),
+            origin_run: self.origin,
+            evidence,
+            untrusted_origin: false,
+            state,
+            scope: self.scope,
+            compartment: CompartmentId::of(self.scope),
+            created_at: self.times[fact],
+            schema_version: RecordKind::Claim.level(),
+        }
+    }
+
+    fn each_rotation(&self, memory: &Rotating, len: usize, check: impl Fn(&[Claim])) {
+        let (compartment, subject) = (CompartmentId::of(self.scope), self.subject);
+        let mut firsts = Vec::new();
+        for by in 0..len {
+            *locked(&memory.by) = by;
+            let recall = memory
+                .recall(compartment, subject)
+                .expect("the recall answers");
+            assert_eq!(
+                recall.len(),
+                len,
+                "the recall holds every kept claim of the subject"
+            );
+            firsts.push(recall[0].id);
+            let current = vec![self.statements[1].clone()];
+            let answered = answer(memory, compartment, subject);
+            assert_eq!(
+                answered, current,
+                "the run answers with the current fact alone"
+            );
+            check(&recall);
+        }
+        firsts.sort();
+        let mut ids = self.ids[..len].to_vec();
+        ids.sort();
+        assert_eq!(firsts, ids, "each claim stands first in one rotation");
+    }
+}
+
+mod acceptance {
+    mod p9 {
+        use super::super::*;
+
+        #[test]
+        fn current_fact_used_changed_fact_superseded() {
+            let mut stream = Stream::new(tod_seed(), LABEL);
+            let whens = [Ordering::Less, Ordering::Equal, Ordering::Greater];
+            let scenarios = whens.map(|when| Facts::drawn(&mut stream, when));
+            for facts in &scenarios {
+                let [e1, e2, e3] = facts.sources.map(EvidenceRef::Event);
+                let earlier = facts.claim(0, ClaimState::Verified, vec![e1]);
+                let current = facts.claim(1, ClaimState::Verified, vec![e2]);
+                let order = current.created_at.cmp(&earlier.created_at);
+                assert_eq!(order, facts.when, "the current fact's time stands as drawn");
+                let memory = Rotating::default();
+                let (compartment, subject) = (CompartmentId::of(facts.scope), facts.subject);
+
+                memory.remember(&earlier).expect("the earlier fact is kept");
+                let before = answer(&memory, compartment, subject);
+                let first = vec![facts.statements[0].clone()];
+                assert_eq!(
+                    before, first,
+                    "before the change the run answers with the earlier fact"
+                );
+
+                change(&memory, &earlier, &current);
+                let marked = Claim {
+                    id: facts.ids[0],
+                    subject: facts.subject,
+                    statement: facts.statements[0].clone(),
+                    origin_run: facts.origin,
+                    evidence: vec![e1, e2],
+                    untrusted_origin: false,
+                    state: ClaimState::Disputed,
+                    scope: facts.scope,
+                    compartment,
+                    created_at: facts.times[0],
+                    schema_version: RecordKind::Claim.level(),
+                };
+                let mut expected = vec![marked, current.clone()];
+                expected.sort_by_key(|claim| claim.id);
+                facts.each_rotation(&memory, 2, |recall| {
+                    let mut sorted = recall.to_vec();
+                    sorted.sort_by_key(|claim| claim.id);
+                    assert_eq!(
+                        sorted, expected,
+                        "the recall holds the marked and the current fact"
+                    );
+                    for claim in recall {
+                        let earlier = claim.id == facts.ids[0];
+                        assert_eq!(
+                            superseded(claim, recall),
+                            earlier,
+                            "the earlier fact alone is superseded"
+                        );
+                    }
+                });
+
+                let disputed = facts.claim(2, ClaimState::Disputed, vec![e2]);
+                let unchecked = facts.claim(3, ClaimState::Claimed, vec![e3, e2]);
+                for later in [&disputed, &unchecked] {
+                    memory.remember(later).expect("a later claim is kept");
+                }
+                facts.each_rotation(&memory, 4, |recall| {
+                    for claim in recall {
+                        let earlier = claim.id == facts.ids[0];
+                        assert_eq!(
+                            superseded(claim, recall),
+                            earlier,
+                            "the earlier fact alone is superseded"
+                        );
+                    }
+                    let both: Vec<Claim> = recall
+                        .iter()
+                        .filter(|claim| claim.state == ClaimState::Disputed)
+                        .cloned()
+                        .collect();
+                    assert_eq!(both.len(), 2, "the recall holds two disputed claims");
+                    for claim in &both {
+                        assert!(
+                            !superseded(claim, &both),
+                            "a disputed claim supersedes no claim"
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
