@@ -19,7 +19,7 @@ pub enum AlertKind {
     Pause,
     /// The scope denies a reservation that would exceed its cap.
     Budget,
-    /// `claim` refuses a task at `RESTART_BOUND` grants since its last committed step.
+    /// `claim` refuses a task at or above `RESTART_BOUND` grants since its last committed step.
     RestartBound,
 }
 

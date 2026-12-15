@@ -23,8 +23,8 @@ cases pass with the bound at 8, and the runs were not counted again. The figure 
 **One stand, one note.** A stand at the bound is one task at one fencing token whose count is at or above the
 bound. The first claim of a stand that answers `RestartBound` writes one note of the restart alert
 (`215-the-restart-alert-names-the-task-at-the-bound.md`), as the budget alert is written: the kind's text into the
-task's compartment of the blob store first, then the note, expected absent, in one commit with a check of the
-task's version and no put of the task. A step that commits inside that call changes the task's version, so the
+task's compartment of the blob store first, then the note, expected absent, in one commit with checks of the
+store's row and of the task's version and no put of the task. A step that commits inside that call changes the task's version, so the
 note's commit fails with `Conflict` on the task's key, the next attempt reads the count the step set and grants,
 and no note stands. A later refusal of the same stand finds the note at its id and commits nothing. A later stand
 of the same task, at a higher token behind a step and eight more grants, takes another note.
@@ -33,6 +33,11 @@ of the same task, at a higher token behind a step and eight more grants, takes a
 range `OutOfRange`, and a note's commit that conflicts on every attempt `Contended`; each grants nothing, and the
 task row is unchanged. The limit that follows: on #82's worker, a task at the bound at the head of the claimable
 index holds a seeking worker while the blob store fails, since the seek ends its pass on `Unavailable`.
+
+**Which ends spend a grant.** Every grant counts whether its holder died or ended its run with no committed step:
+a worker's run that ends `NotStarted`, `Deadline`, `PeerGone` or `TurnCap` with no step behind its claim leaves
+the count raised, so eight grants that end so with no step between them, as a runner that stays unavailable
+through eight claims makes them, bring the task to the bound and to an operator's cancel.
 
 **What becomes of a task at the bound.** A refusal writes no task row, so the task stays in the claimable index
 until an operator's cancel or a committed step under the last grant's token. A seeking worker reads behind a page

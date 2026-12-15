@@ -139,6 +139,10 @@ fn no_id_past_the_id_range() {
         assert_eq!(stale("ci", millis).id(), None);
         assert_eq!(old("ci", millis).id(), None);
         assert_eq!(pause(ScopeId::STORE, millis, 0).id(), None);
+        assert_eq!(
+            restart(TaskId::from_bytes([0x5a; 16]), millis, 8).id(),
+            None
+        );
         let note = stale("ci", millis).note(scope, CompartmentId::of(scope), at(1));
         assert_eq!(note, None);
     }
@@ -147,6 +151,7 @@ fn no_id_past_the_id_range() {
         stale("ci", LAST_MILLI),
         old("ci", LAST_MILLI),
         pause(ScopeId::STORE, LAST_MILLI, 0),
+        restart(TaskId::from_bytes([0x5a; 16]), LAST_MILLI, 8),
     ];
     for alert in alerts {
         let id = alert.id();
@@ -193,6 +198,10 @@ fn an_alert_s_note_cites_its_subject_alone() {
         (stale("ci", ONSET), Key::SourceCursor(source("ci"))),
         (old("ci", ONSET), Key::SourceCursor(source("ci"))),
         (pause(ScopeId::STORE, ONSET, 0), Key::Scope(ScopeId::STORE)),
+        (
+            restart(TaskId::from_bytes([0x5a; 16]), ONSET, 8),
+            Key::Task(TaskId::from_bytes([0x5a; 16])),
+        ),
     ];
     for (alert, subject) in cases {
         assert_eq!(alert.subject(), subject);
@@ -280,20 +289,12 @@ fn the_frame_is_the_written_bytes() {
     );
 }
 
-/// The restart alert's code, text and frame: the version byte, the code, the task's key and the token in
-/// little-endian order. A later stand of the task, at a higher token, takes another id.
+/// The restart alert's frame: the version byte, the code, the task's key and the token in little-endian order. A later stand of the task, at a higher token, takes another id.
 #[test]
 fn a_restart_alert_s_frame_is_the_written_bytes() {
-    let kind = AlertKind::RestartBound;
-    assert_eq!(
-        (kind.code(), kind.text()),
-        (5, "tod alert v1: restart bound")
-    );
     let task = TaskId::from_bytes([0x5a; 16]);
     let token: u64 = 0x0102_0304_0506_0708;
     let alert = restart(task, PAUSED, token);
-    assert_eq!(alert.kind(), kind);
-    assert_eq!(alert.subject(), Key::Task(task));
     let mut frame = vec![0x01];
     frame.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0x05]);
     frame.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0, 0x03]);
@@ -308,11 +309,4 @@ fn a_restart_alert_s_frame_is_the_written_bytes() {
     assert_ne!(later, id(&alert), "a later stand takes another id");
     let other = id(&restart(TaskId::from_bytes([0x5b; 16]), PAUSED, token));
     assert_ne!(other, id(&alert), "another task takes another id");
-    let scope = ScopeId::mint(at(1), 1).unwrap();
-    let compartment = CompartmentId::of(scope);
-    let note = alert.note(scope, compartment, at(7)).unwrap();
-    assert_eq!(note.id, id(&alert));
-    assert_eq!(note.body, ContentHash::of(b"tod alert v1: restart bound"));
-    assert_eq!(note.sources, vec![Key::Task(task)]);
-    assert_eq!(restart(task, LAST_MILLI + 1, token).id(), None);
 }

@@ -26,8 +26,14 @@ case draws its times from `TOD_SEED`.
 | 13 | `status_lists_a_task_at_the_bound_until_its_cancel` | `status` lists each claimable task at the bound as a standing alert of the kind `restarts` that names the task, by a walk of the claimable index, until the task is cancelled or a step sets its count back. |
 | 14 | `seeking_passes_claim_behind_a_full_page_at_the_restart_bound` | A task at the bound stays in the claimable index, and a seeking worker reads behind a page whose every claim is refused: with a page of 64 it claims an eligible task behind 64 tasks at the bound with no cancel, at one idle pass a page ahead of each grant. |
 
-Case 12 also holds the claim under a failing blob store and under a failed lookup of the note, each `Unavailable`
-with no note. Case 13 reads `status` twice ahead of the first refused claim, each reading `recorded=no` with
-nothing written, and reads that a task at the bound under a live last lease is listed only once that lease
-expires. A cancelled task at the bound answers `IllegalTransition` in case 13, and the case of CL-9 that a done
-task answers `IllegalTransition` under no pause stands in case 1.
+Beside its sentence, case 3 plants a pause ahead of a refusal's note at the bound, which answers `Paused` with no
+note. Case 7 grants a task whose compartment differs from its scope's, so the note and the text stand in the
+task's own compartment, and pins the figure 8. Case 10 reads the count behind a registration and a settlement as
+well. Case 11 reads, over forged rows, `NotLeased` ahead of the bound, the bound ahead of the token's
+`OutOfRange`, the token's `OutOfRange` under the bound, and counts above 8. Case 12 also holds the claim under a
+failing blob store and under a failed lookup of the note, each `Unavailable` with no note. Case 13 reads `status`
+twice ahead of the first refused claim, each reading `recorded=no` with nothing written and behind the source's
+alert; reads two tasks at the bound in the index's order, which is not their ids' order; reads that a task at the
+bound under a live last lease is listed only once that lease expires; and reads 65 tasks at the bound across two
+pages of the walk, at counts 8, 9 and `u32::MAX`, with a task at 7 among them unlisted. A cancelled task at the
+bound answers `IllegalTransition` in case 13, and a done task answers `IllegalTransition` under no pause in case 1.

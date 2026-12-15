@@ -7,7 +7,7 @@
 //! write, and `schema_version` is the version of its form. `Task` stores `exposed`, `read_private`, `woken`
 //! and `grants_since_step` before the common fields, which "The rules that keep stored bytes stable" in
 //! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose
-//! `Task` layout predates those fields: the decoder reads the first `scope` bytes as the missing flags and
+//! `Task` layout predates those fields: the decoder reads the first `scope` bytes as the missing fields and
 //! shifts the remaining fields, so an older body reads back as another task or fails to decode. A field added
 //! at a later level stands after `schema_version`, as "The rules that keep stored bytes stable" in
 //! `docs/decisions/` has it; the four fields of `Scope` behind `budget` joined its level 1 shape before the

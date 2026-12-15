@@ -110,14 +110,12 @@ impl Fx {
 
     /// A pending task of `scope`, stored through the observer.
     fn task_in(&self, scope: ScopeId) -> TaskId {
+        self.task_of(scope, CompartmentId::of(scope))
+    }
+
+    fn task_of(&self, scope: ScopeId, compartment: CompartmentId) -> TaskId {
         let id = TaskId::mint(self.rig.at(), self.rig.draw()).unwrap();
-        let task = Task::new(
-            id,
-            Serves::Goal,
-            scope,
-            CompartmentId::of(scope),
-            self.now(),
-        );
+        let task = Task::new(id, Serves::Goal, scope, compartment, self.now());
         self.rig.put(Record::Task(task));
         id
     }
@@ -248,16 +246,24 @@ impl Fx {
     }
 
     fn restart_alerts(&self) -> Vec<StandingAlert> {
-        let status = self.kernel.status().unwrap();
-        let kind = |standing: &StandingAlert| standing.alert.kind() == AlertKind::RestartBound;
-        let first = status.alerts.iter().position(kind);
-        let behind = first.map_or(&[][..], |first| &status.alerts[first..]);
-        assert!(
-            behind.iter().all(kind),
-            "the restart alerts stand behind every other alert: {:?}",
-            status.alerts
-        );
-        behind.to_vec()
+        let alerts = self.kernel.status().unwrap().alerts;
+        let restarts = |standing: &StandingAlert| standing.alert.kind() == AlertKind::RestartBound;
+        alerts.into_iter().filter(restarts).collect()
+    }
+
+    /// A task row of the rig's scope, stored as given: `Running` under another worker's lease that expired one
+    /// millisecond ago, at `token` and `count`, with no lease expiry where `half` is set.
+    fn forged(&self, token: u64, count: u32, half: bool) -> TaskId {
+        let id = self.task();
+        let mut row = self.row(id).0;
+        row.state = TaskState::Running;
+        row.lease_holder = Some(WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap());
+        let expired = Timestamp::from_millis(self.now().as_millis() - 1);
+        row.lease_expires_at = (!half).then_some(expired);
+        row.fencing_token = FencingToken::new(token).unwrap();
+        row.grants_since_step = count;
+        self.rig.put(Record::Task(row));
+        id
     }
 }
 
@@ -302,21 +308,14 @@ mod acceptance {
             fx.rig.observer().advance(fx.draw(0, 1_000));
             fx.pause();
             let ids = [pending, done, held, bound, unknown];
+            let one_read = Calls {
+                gets: vec![Key::Scope(ScopeId::STORE)],
+                clock_reads: 0,
+                commits: vec![],
+                puts: vec![],
+            };
             for id in ids {
-                let before = snapshot(fx.rig.observer());
-                let (answer, calls) = fx.measured(|| fx.kernel.claim(id));
-                assert_eq!(answer, Err(KernelError::Paused), "{id:?}");
-                assert_eq!(
-                    snapshot(fx.rig.observer()),
-                    before,
-                    "{id:?}: nothing written"
-                );
-                let one_read = Calls {
-                    gets: vec![Key::Scope(ScopeId::STORE)],
-                    clock_reads: 0,
-                    commits: vec![],
-                    puts: vec![],
-                };
+                let (_, calls) = fx.measured(|| fx.refused(id, KernelError::Paused));
                 assert_eq!(calls, one_read, "{id:?}: one read of the store's row");
             }
             fx.resume();
@@ -419,6 +418,26 @@ mod acceptance {
                 assert_eq!(fx.store_row().map(|(row, _)| row), Some(paused), "{stored}");
                 fx.resume();
             }
+            let task = fx.task();
+            fx.grants(task, RESTART_BOUND);
+            fx.expire();
+            let before = fx.row(task);
+            let id = fx.alert(task).id().unwrap();
+            let paused = fx.store_paused(Some(fx.now()));
+            fx.store
+                .before_commit(peer_put(&fx.rig, Record::Scope(paused.clone())));
+            let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
+            assert_eq!(
+                answer,
+                Err(KernelError::Paused),
+                "the pause wins over the note"
+            );
+            let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
+            let what = "the note's commit fails on the store's row";
+            assert_eq!(calls.commits, [conflict], "{what}");
+            assert_eq!(fx.note(id), None, "no note stands under the pause");
+            assert_eq!(fx.row(task), before, "the task row is equal");
+            assert_eq!(fx.store_row().map(|(row, _)| row), Some(paused));
         }
 
         #[test]
@@ -432,12 +451,12 @@ mod acceptance {
                 &[root, child],
             )));
             let at = Timestamp::from_millis(fx.now().as_millis() + fx.draw(0, 1_000));
-            let paused = |id: ScopeId| {
+            let paused = |id: ScopeId, paused_at: Option<Timestamp>| {
                 let mut scope = match fx.rig.row(&Key::Scope(id)).into_record() {
                     Record::Scope(scope) => scope,
                     other => panic!("{other:?} under a scope key"),
                 };
-                scope.paused_at = Some(at);
+                scope.paused_at = paused_at;
                 fx.rig.put(Record::Scope(scope));
             };
             for (scope, pauses) in [
@@ -446,7 +465,7 @@ mod acceptance {
                 (child, vec![root]),
             ] {
                 for &id in &pauses {
-                    paused(id);
+                    paused(id, Some(at));
                 }
                 let task = fx.task_in(scope);
                 let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
@@ -457,6 +476,9 @@ mod acceptance {
                     "{scope:?}: the store's row alone of the scopes"
                 );
                 assert_eq!(fx.store_row(), None, "the store's row stays unwritten");
+                for &id in &pauses {
+                    paused(id, None);
+                }
             }
         }
 
@@ -536,7 +558,9 @@ mod acceptance {
         #[test]
         fn claim_past_the_bound_is_refused_and_alerts_once() {
             let fx = Fx::new("claim_past_the_bound_is_refused_and_alerts_once");
-            let task = fx.task();
+            assert_eq!(RESTART_BOUND, 8, "the ninth claim is the first refused");
+            let apart = ScopeId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let task = fx.task_of(fx.rig.scope, CompartmentId::of(apart));
             let last = fx.grants(task, RESTART_BOUND);
             assert_eq!(
                 last.token,
@@ -559,9 +583,13 @@ mod acceptance {
                 calls, refused,
                 "three reads, the clock, the text's put and the note's commit"
             );
-            let checked = vec![Guard::Check(Key::Task(task), Expect::Version(version))];
+            assert_ne!(before.compartment, CompartmentId::of(before.scope));
+            let checked = vec![
+                Guard::Check(Key::Scope(ScopeId::STORE), Expect::Absent),
+                Guard::Check(Key::Task(task), Expect::Version(version)),
+            ];
             let put = vec![(Key::Note(id), Expect::Absent)];
-            let what = "the note, expected absent, under a check of the task's version";
+            let what = "the note, expected absent, under checks of the store's row and the task";
             assert_eq!(guards_and_puts(&fx.last_commit()), (checked, put), "{what}");
             let note = fx.note(id).expect("the note at the alert's id");
             let body = ContentHash::of(&text());
@@ -624,7 +652,12 @@ mod acceptance {
             fx.expire();
             let lease = fx.grants(task, RESTART_BOUND);
             fx.expire();
-            fx.kernel.claim(task).expect_err("the claim past the bound");
+            let first = fx.kernel.claim(task);
+            assert_eq!(
+                first,
+                Err(KernelError::RestartBound),
+                "the claim past the bound"
+            );
             fx.refused(task, KernelError::RestartBound);
             let stepped = fx.kernel.commit_step(&lease, continuing());
             assert_eq!(stepped, Ok(()), "a step under the last grant's token");
@@ -698,7 +731,20 @@ mod acceptance {
                 .read(task, &Key::Event(event))
                 .expect("a served event");
             assert!(fx.row(task).0.exposed, "the read marks the task");
-            kept("a read mark", version);
+            let version = kept("a read mark", version);
+            let wait = fx.rig.correlation();
+            let deadline = fx.now().as_millis() + fx.draw(1, 1_000);
+            let registered = fx.kernel.register_wait(&renewed, wait_on(wait, deadline));
+            assert!(registered.is_ok(), "a registration: {registered:?}");
+            let version = kept("a registration", version);
+            fx.rig.observer().set(Timestamp::from_millis(deadline));
+            let settled = fx.kernel.settle_wait(wait, Settlement::Timeout);
+            assert_eq!(settled, Ok(SettleOutcome::Settled), "a settlement");
+            assert!(
+                fx.row(task).0.woken,
+                "the settlement wakes the running task"
+            );
+            kept("a settlement", version);
         }
 
         #[test]
@@ -727,6 +773,24 @@ mod acceptance {
                 Err(KernelError::RestartBound),
                 "the holder's own claim"
             );
+            let bound = RESTART_BOUND;
+            let last = u64::MAX - 1;
+            let rows = [
+                (8, bound, true, KernelError::NotLeased),
+                (last, bound, false, KernelError::RestartBound),
+                (last, bound - 1, false, KernelError::OutOfRange),
+                (8, bound + 1, false, KernelError::RestartBound),
+                (8, u32::MAX, false, KernelError::RestartBound),
+            ];
+            for (token, count, half, want) in rows {
+                let forged = fx.forged(token, count, half);
+                let id = fx.alert(forged).id().unwrap();
+                let answer = fx.kernel.claim(forged);
+                let row = format!("token {token}, count {count}, half lease {half}");
+                assert_eq!(answer, Err(want.clone()), "{row}");
+                let noted = fx.note(id).is_some();
+                assert_eq!(noted, want == KernelError::RestartBound, "{row}: the note");
+            }
             assert!(
                 fx.note(id).is_some(),
                 "the holder's refusal writes the note"
@@ -788,61 +852,84 @@ mod acceptance {
         #[test]
         fn status_lists_a_task_at_the_bound_until_its_cancel() {
             let fx = Fx::new("status_lists_a_task_at_the_bound_until_its_cancel");
-            let (expired, live) = (fx.task(), fx.task());
+            let (live, expired) = (fx.task(), fx.task());
             fx.grants(expired, RESTART_BOUND);
             fx.expire();
             let last = fx.grants(live, RESTART_BOUND);
             assert!(
                 fx.now() <= last.expires_at,
-                "the second task's last lease is live"
+                "the live task's last lease is live"
             );
-            let standing = |recorded| vec![StandingAlert::new(fx.alert(expired), recorded)];
+            let standing = |task, recorded| StandingAlert::new(fx.alert(task), recorded);
             for reading in 0..2 {
                 let before = snapshot(fx.rig.observer());
-                let (listed, calls) = fx.measured(|| fx.restart_alerts());
+                let (status, calls) = fx.measured(|| fx.kernel.status().unwrap());
+                let kinds: Vec<_> = status.alerts.iter().map(|one| one.alert.kind()).collect();
+                let others = [AlertKind::StaleIntake, AlertKind::OldWork];
+                let what = "the source's alerts, then the task at the bound";
+                assert_eq!(kinds.last(), Some(&AlertKind::RestartBound), "{what}");
+                assert!(others.contains(&kinds[0]), "{what}: {kinds:?}");
+                let (writes, puts) = (calls.commits, calls.puts);
                 assert_eq!(
-                    listed,
-                    standing(false),
-                    "reading {reading}: listed and unrecorded"
-                );
-                assert_eq!(
-                    calls.commits,
-                    [],
-                    "reading {reading}: status commits nothing"
+                    (writes, puts),
+                    (vec![], vec![]),
+                    "reading {reading} writes nothing"
                 );
                 assert_eq!(snapshot(fx.rig.observer()), before, "reading {reading}");
+                let listed = vec![standing(expired, false)];
+                assert_eq!(fx.restart_alerts(), listed, "reading {reading}: unrecorded");
             }
             let id = fx.alert(expired).id().unwrap();
             assert_eq!(fx.note(id), None, "status writes no note");
             assert_eq!(fx.kernel.claim(expired), Err(KernelError::RestartBound));
+            let recorded = vec![standing(expired, true)];
+            assert_eq!(fx.restart_alerts(), recorded, "recorded behind the refusal");
+            let past = last.expires_at.as_millis() + fx.draw(1, 1_000);
+            fx.rig.observer().set(Timestamp::from_millis(past));
+            let both = vec![standing(expired, true), standing(live, false)];
             assert_eq!(
                 fx.restart_alerts(),
-                standing(true),
-                "recorded behind the refusal"
+                both,
+                "in the index's order, not the ids'"
             );
             assert_eq!(fx.kernel.cancel_task(expired), Ok(()));
-            assert_eq!(
-                fx.restart_alerts(),
-                vec![],
-                "a cancelled task is listed no more"
-            );
-            let (cancelled, _) = fx.row(expired);
-            let what = "the cancel keeps the count";
-            assert_eq!(
-                (cancelled.state, cancelled.grants_since_step),
-                (TaskState::Cancelled, RESTART_BOUND),
-                "{what}"
-            );
-            fx.refused(expired, KernelError::IllegalTransition);
-            fx.rig
-                .observer()
-                .set(Timestamp::from_millis(last.expires_at.as_millis() + 1));
-            let listed = vec![StandingAlert::new(fx.alert(live), false)];
+            let listed = vec![standing(live, false)];
             assert_eq!(
                 fx.restart_alerts(),
                 listed,
-                "the second task once its lease expired"
+                "a cancelled task is listed no more"
             );
+            let (cancelled, _) = fx.row(expired);
+            let kept = (cancelled.state, cancelled.grants_since_step);
+            assert_eq!(
+                kept,
+                (TaskState::Cancelled, RESTART_BOUND),
+                "the cancel keeps the count"
+            );
+            fx.refused(expired, KernelError::IllegalTransition);
+            assert_eq!(fx.kernel.cancel_task(live), Ok(()));
+
+            let counts = [RESTART_BOUND, RESTART_BOUND + 1, u32::MAX];
+            let mut walked = Vec::new();
+            for n in 0..=PageLimit::MAX.get() {
+                if n == 1 {
+                    fx.forged(8, RESTART_BOUND - 1, false);
+                }
+                let forged = fx.forged(8, counts[n % counts.len()], false);
+                walked.push(standing(forged, false));
+            }
+            let before = snapshot(fx.rig.observer());
+            let (listed, calls) = fx.measured(|| fx.restart_alerts());
+            assert_eq!(
+                listed, walked,
+                "every task at the bound past the first page, in order"
+            );
+            assert_eq!(
+                (calls.commits, calls.puts),
+                (vec![], vec![]),
+                "the walk writes nothing"
+            );
+            assert_eq!(snapshot(fx.rig.observer()), before);
         }
     }
 }

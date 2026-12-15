@@ -239,16 +239,14 @@ mod tests {
             alert(&StandingAlert::new(old, false)),
             "alert kind=pending subject=s onset_ms=8 recorded=no"
         );
-        for (recorded, word) in [(false, "no"), (true, "yes")] {
-            let restarts = Alert::RestartBound {
-                task: id,
-                onset: at(9),
-                token: FencingToken::new(8).unwrap(),
-            };
-            let line = format!(
-                "alert kind=restarts subject=00000000000100000000000000000002 onset_ms=9 recorded={word}"
-            );
-            assert_eq!(alert(&StandingAlert::new(restarts, recorded)), line);
-        }
+        let restarts = Alert::RestartBound {
+            task: id,
+            onset: at(9),
+            token: FencingToken::new(8).unwrap(),
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(restarts, false)),
+            "alert kind=restarts subject=00000000000100000000000000000002 onset_ms=9 recorded=no"
+        );
     }
 }

@@ -5,6 +5,7 @@ use tod_core::records::{
 use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
 use super::conditions;
+use crate::leases::restart_alert;
 use crate::{Kernel, KernelError, advances, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
@@ -122,9 +123,10 @@ impl Kernel {
     ///
     /// # Errors
     ///
-    /// The first error of any source ends the read. `Unavailable` for a failed port read, a stored record that
-    /// does not decode or is of another kind than its key names, a store scope row out of the shape that
-    /// [`Kernel::store_scope_row`] names, a page whose keys do not rise, or a health state that `SourceState::of` does not know;
+    /// The first error of any source or of the walk ends the read. `Unavailable` for a failed port read, a stored
+    /// record that does not decode or is of another kind than its key names, a store scope row out of the shape
+    /// that [`Kernel::store_scope_row`] names, a page whose keys do not rise, a claimable task whose index time is
+    /// missing or past `at`, or a health state that `SourceState::of` does not know;
     /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
@@ -164,7 +166,7 @@ impl Kernel {
             }
             sources.push(SourceStatus::new(source, state, health));
         }
-        self.restart_alerts(at, &mut alerts)?;
+        alerts.extend(self.restart_alerts(at)?);
         let mut standing = Vec::with_capacity(alerts.len());
         for alert in alerts {
             let recorded = match alert.id() {
@@ -188,12 +190,12 @@ impl Kernel {
         self.load_store_scope()
     }
 
-    /// Appends the restart alert of each task that the claimable index lists at or before `at` with
-    /// `grants_since_step` at least `RESTART_BOUND`, page by page in the index's order. A row whose index time
-    /// is missing or past `at`, or whose pair of time and key does not rise, is `Unavailable`.
-    fn restart_alerts(&self, at: Timestamp, alerts: &mut Vec<Alert>) -> Result<(), KernelError> {
+    /// The restart alert of each task that the claimable index lists at or before `at` with `grants_since_step`
+    /// at or above `RESTART_BOUND`, page by page in the index's order. A row whose index time is missing or past
+    /// `at`, or whose pair of time and key does not rise, is `Unavailable`.
+    fn restart_alerts(&self, at: Timestamp) -> Result<Vec<Alert>, KernelError> {
         let index = DueIndex::ClaimableFrom;
-        let mut after = None;
+        let (mut alerts, mut after) = (Vec::new(), None);
         loop {
             let page = self
                 .ports
@@ -208,15 +210,11 @@ impl Kernel {
                 after = Some(next);
                 let (task, _) = unpack::<Task>(row)?;
                 if task.grants_since_step >= RESTART_BOUND {
-                    alerts.push(Alert::RestartBound {
-                        task: task.id,
-                        onset: task.created_at,
-                        token: task.fencing_token,
-                    });
+                    alerts.push(restart_alert(&task));
                 }
             }
             if last {
-                return Ok(());
+                return Ok(alerts);
             }
         }
     }

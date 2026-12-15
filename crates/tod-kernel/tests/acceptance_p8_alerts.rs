@@ -1373,9 +1373,9 @@ mod acceptance {
             world.advance(gap);
             let lease = world.kernel().claim(b).unwrap();
             let later = world.scope_id();
-            world.put_scope(later, None);
             let rooted = world.kernel().claim(world.task_in(later)).unwrap();
             world.pause(ScopeId::STORE);
+            world.put_scope(later, None);
             let first = world.effect("first", &payloads[5]);
             let step = Step::new(vec![second], vec![], vec![first.clone()], StepEnd::Continue);
             assert_eq!(world.kernel().commit_step(&lease, step), Ok(()));
@@ -1595,7 +1595,7 @@ mod acceptance {
                         assert_eq!(
                             version,
                             open_version + puts,
-                            "{held:?}: the pause's one put"
+                            "{held:?}: the pause's put and two for each lift"
                         );
                     }
                     None => assert_eq!(fields, Scope::store(fields.created_at), "{held:?}"),

@@ -13,6 +13,16 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
         .fence(lease.task, lease.token)
 }
 
+/// The restart alert of `task` at the token it holds: the one alert that `claim` writes and `status` lists for a
+/// stand at the bound.
+pub(crate) fn restart_alert(task: &Task) -> Alert {
+    Alert::RestartBound {
+        task: task.id,
+        onset: task.created_at,
+        token: task.fencing_token,
+    }
+}
+
 /// `lease_expiry` requires `now + LEASE_TERM_MS < u64::MAX`, so the store's clock can pass the expiry, and
 /// returns `OutOfRange` on equality or overflow.
 fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
@@ -32,11 +42,13 @@ impl Kernel {
     /// `claim` answers the first of these that holds: the store's scope row holds a pause time, `Paused`, or
     /// fails its read or the store's shape, `Unavailable`; an absent task, `NotFound`; a done or cancelled task,
     /// `IllegalTransition`; half a lease, `NotLeased`; a failed clock read; another worker's live lease,
-    /// `LeaseHeld`; a `grants_since_step` at least `RESTART_BOUND`, `RestartBound`; then the two `OutOfRange`
-    /// checks of the token and the expiry. A grant stores the count plus one, and its commit checks the store's
-    /// row at the version read, or as absent, beside the task's put, so a pause that commits inside the call
-    /// fails the commit and the next attempt answers `Paused`. A row that changed and holds no pause grants on
-    /// the next attempt. `renew` and `commit_step` read no pause.
+    /// `LeaseHeld`; a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`; then the two `OutOfRange`
+    /// checks of the token and the expiry. Where the first refusal of a stand at the bound cannot write its note,
+    /// `claim` answers `Unavailable`, `OutOfRange` or `Contended` and grants nothing. A grant stores the count
+    /// plus one. Each commit of `claim`, a grant's and a note's, checks the store's row at the version read, or
+    /// as absent, so a pause that commits inside the call fails the commit and the next attempt answers
+    /// `Paused`. A row that changed and holds no pause commits on the next attempt. `renew` and `commit_step`
+    /// read no pause.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let store = self.load_store_scope()?;
@@ -46,6 +58,10 @@ impl Kernel {
             {
                 return Err(KernelError::Paused);
             }
+            let unpaused = Transaction::new().check(
+                Key::Scope(ScopeId::STORE),
+                expect_of(store.map(|(_, row)| row)),
+            );
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
             let state = machines::task(held.state, TaskState::Running, false)?;
             if !held.is_well_formed() {
@@ -61,7 +77,7 @@ impl Kernel {
                 return Err(KernelError::LeaseHeld);
             }
             if held.grants_since_step >= RESTART_BOUND {
-                return self.restart_bound(&held, version, now);
+                return self.refuse_at_restart_bound(unpaused, &held, version, now);
             }
             let token = held
                 .fencing_token
@@ -74,32 +90,25 @@ impl Kernel {
             held.lease_expires_at = Some(expires_at);
             held.fencing_token = token;
             held.grants_since_step += 1;
-            let put = Transaction::new()
-                .check(
-                    Key::Scope(ScopeId::STORE),
-                    expect_of(store.map(|(_, version)| version)),
-                )
-                .put(Record::Task(held), Expect::Version(version));
+            let put = unpaused.put(Record::Task(held), Expect::Version(version));
             Ok(Plan::Commit(put, Ok(Lease::new(task, token, expires_at))))
         })?
     }
 
-    /// The refusal of a task at the bound. The first refusal of one stand, one task at one fencing token,
-    /// puts the restart alert's text into the task's compartment and commits the alert's note, expected absent,
-    /// under a check of the task's version, so a step that commits inside the call conflicts the note's commit
-    /// and the next attempt reads the count it set. A later refusal finds the note and commits nothing. A failed
-    /// blob put or note lookup is `Unavailable`, and an id past the id range `OutOfRange`.
-    fn restart_bound(
+    /// The refusal of `held` at the bound, whose commit starts from `unpaused`, the check of the store's row.
+    /// The first refusal of one stand, one task at one fencing token, puts the restart alert's text into the
+    /// task's compartment and commits the alert's note, expected absent, under a check of the task's version,
+    /// so a step that commits inside the call conflicts the note's commit and the next attempt reads the count it
+    /// set. A later refusal finds the note and commits nothing. A failed blob put or note lookup is
+    /// `Unavailable`, and an id past the id range `OutOfRange`.
+    fn refuse_at_restart_bound(
         &self,
+        unpaused: Transaction,
         held: &Task,
         version: u64,
         now: Timestamp,
     ) -> Result<Plan<Result<Lease, KernelError>>, KernelError> {
-        let alert = Alert::RestartBound {
-            task: held.id,
-            onset: held.created_at,
-            token: held.fencing_token,
-        };
+        let alert = restart_alert(held);
         let note = alert
             .note(held.scope, held.compartment, now)
             .ok_or(KernelError::OutOfRange)?;
@@ -111,7 +120,7 @@ impl Kernel {
             .blob_store
             .put(held.compartment, text)
             .map_err(unavailable)?;
-        let put = Transaction::new()
+        let put = unpaused
             .check(Key::Task(held.id), Expect::Version(version))
             .put(Record::Note(note), Expect::Absent);
         Ok(Plan::Commit(put, Err(KernelError::RestartBound)))

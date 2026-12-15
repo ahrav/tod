@@ -13,7 +13,9 @@ scope or an ancestor refuses no claim; a chain's pause holds back `bind`'s new t
 A granted claim's one commit checks the store's row at the version read, or as absent where no row was stored,
 beside the task's put, in the pattern of `bind`. A pause that commits between the read and the commit fails that
 commit with `Conflict` on the store's key; the kernel's attempt loop reads again, and the next attempt answers
-`Paused` with the task row unchanged. A row that changed and holds no pause grants on the next attempt. The store's
+`Paused` with the task row unchanged. The commit of a refusal's note at the restart bound carries the same check,
+so a pause that commits inside a refusing claim also answers `Paused` with no note; the text's blob put ahead of
+that commit may stand, as it may beside a step that wins the race. A row that changed and holds no pause grants on the next attempt. The store's
 row has two writers, the operator's `pause` and `resume`, and the whole cost of a claim that answered `Paused` from
 the conflict alone, where a pause and a resume both committed inside it, is one refused claim; no case plants that
 pair, and this entry holds the sentence.
