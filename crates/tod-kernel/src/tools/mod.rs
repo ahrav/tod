@@ -2,7 +2,7 @@ use tod_core::machines;
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
-use tod_core::ports::sandbox::{COMMAND_V1, ResourceHandle, Submitted};
+use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
 use tod_core::records::{
     CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, Task, TaskId,
     TaskState, Timestamp, Trigger, Wait, WaitState,
@@ -15,6 +15,8 @@ use tod_core::verbs::{
 use crate::gate::chain_reads;
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable, unpack};
+
+type Rows = Vec<(Key, Option<u64>)>;
 
 fn call_deadline(now: Timestamp, term: u64) -> Result<Timestamp, KernelError> {
     NoteId::mint(now, 0).ok_or(KernelError::OutOfRange)?;
@@ -258,27 +260,7 @@ impl Kernel {
         max: usize,
     ) -> Result<JobOutput, KernelError> {
         let read = self.attempt(|| {
-            let (task, task_version) = self.lease_held(lease)?;
-            let key = Key::Wait(job);
-            let (wait, wait_version) = self.fetch::<Wait>(key.clone())?;
-            if wait.task != lease.task {
-                return Err(KernelError::WrongTask);
-            }
-            let id = call_note_id(CallKind::Tool, job, wait.created_at)
-                .ok_or(KernelError::NotFound(key))?;
-            let (note, note_version) = self.fetch::<Note>(Key::Note(id))?;
-            let mut rows = vec![
-                (Key::Task(task.id), Some(task_version)),
-                (Key::Wait(job), Some(wait_version)),
-                (Key::Note(id), Some(note_version)),
-            ];
-            let chain = self.scope_chain(task.scope, &mut rows)?;
-            if wait.compartment != task.compartment
-                || note.compartment != wait.compartment
-                || !chain.is_some_and(|chain| chain_reads(&chain, wait.compartment))
-            {
-                return Err(KernelError::Denied(DenialKind::Read));
-            }
+            let (rows, _) = self.readable_job(lease, job)?;
             let log = self
                 .ports
                 .sandbox
@@ -290,5 +272,55 @@ impl Kernel {
             Ok(Plan::Done(JobOutput::new(job, log.bytes, log.next)))
         });
         self.after_contention(lease, read)
+    }
+
+    /// `job_presence` applies `job_log`'s read checks and probes the sandbox only for an `Open` wait. A wait in
+    /// another state answers `NotFound`.
+    pub(crate) fn job_presence(
+        &self,
+        lease: &Lease,
+        job: CorrelationId,
+    ) -> Result<Presence, KernelError> {
+        let read = self.attempt(|| {
+            let (rows, state) = self.readable_job(lease, job)?;
+            if state != WaitState::Open {
+                return Err(KernelError::NotFound(Key::Wait(job)));
+            }
+            let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
+            if !self.unchanged(&rows)? {
+                return Ok(Plan::Retry);
+            }
+            Ok(Plan::Done(presence))
+        });
+        self.after_contention(lease, read)
+    }
+
+    fn readable_job(
+        &self,
+        lease: &Lease,
+        job: CorrelationId,
+    ) -> Result<(Rows, WaitState), KernelError> {
+        let (task, task_version) = self.lease_held(lease)?;
+        let key = Key::Wait(job);
+        let (wait, wait_version) = self.fetch::<Wait>(key.clone())?;
+        if wait.task != lease.task {
+            return Err(KernelError::WrongTask);
+        }
+        let id =
+            call_note_id(CallKind::Tool, job, wait.created_at).ok_or(KernelError::NotFound(key))?;
+        let (note, note_version) = self.fetch::<Note>(Key::Note(id))?;
+        let mut rows = vec![
+            (Key::Task(task.id), Some(task_version)),
+            (Key::Wait(job), Some(wait_version)),
+            (Key::Note(id), Some(note_version)),
+        ];
+        let chain = self.scope_chain(task.scope, &mut rows)?;
+        if wait.compartment != task.compartment
+            || note.compartment != wait.compartment
+            || !chain.is_some_and(|chain| chain_reads(&chain, wait.compartment))
+        {
+            return Err(KernelError::Denied(DenialKind::Read));
+        }
+        Ok((rows, wait.state))
     }
 }

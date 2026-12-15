@@ -32,6 +32,8 @@ use tod_core::verbs::{
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
+#[path = "support/script.rs"]
+mod script;
 mod support;
 
 use support::*;
@@ -3311,6 +3313,54 @@ fn log_contention_legs(label: &str) {
             "{last:?}: eight log reads, each discarded"
         );
     }
+}
+
+#[test]
+fn job_presence_ends_the_run_on_final_retry_lease_loss() {
+    use tod_core::ports::runner::{InMemoryRunner, RunEvent};
+    use tod_core::run::RunRequest;
+    use tod_kernel::{EndCause, PassKind, RunLimits, Worker};
+
+    let world = World::new("job_presence_ends_the_run_on_final_retry_lease_loss");
+    let lease = world.leased();
+    let job = world.call(&lease, &world.input(8));
+    world.observer().advance(LEASE_TERM_MS + 1);
+    let runner = Arc::new(InMemoryRunner::default());
+    runner.on_submit(Box::new(move |_| {
+        let request = RunRequest::JobRead {
+            job,
+            from: 0,
+            max: 0,
+        };
+        script::peer(script::Role::once(vec![script::Step::Ask(request)]), 0)
+    }));
+    let mut ports = world.rig.ports.worker().ports();
+    ports.record_store = world.store.clone();
+    let limits = RunLimits::new(8, 600_000, PageLimit::MAX);
+    let mut worker = Worker::new(ports, runner.clone(), vec![], limits).unwrap();
+    assert_eq!(worker.pass().did, PassKind::Claimed);
+    assert_eq!(worker.pass().did, PassKind::Started);
+
+    let scope = Key::Scope(world.rig.scope);
+    let first = world.store.ran().after_get;
+    for _ in 0..7 {
+        world
+            .store
+            .after_get(scope.clone(), rewrite(&world.rig, lease.task, |_| {}));
+    }
+    world
+        .store
+        .after_get(scope, peer_write(&world.rig, lease.task, Writer::Takeover));
+    let pass = worker.pass();
+    assert_eq!(world.store.ran().after_get - first, 8);
+    assert_eq!(pass.did, PassKind::Ended(EndCause::LeaseLost));
+    let run = runner.runs()[0];
+    assert!(
+        !runner
+            .log(run)
+            .iter()
+            .any(|event| matches!(event, RunEvent::Answered(..)))
+    );
 }
 
 #[test]
