@@ -1161,7 +1161,7 @@ mod acceptance {
             const HALF_MIB: usize = MIB / 2;
 
             fn batch_plan() -> BatchPlan {
-                let mut draws = Draws::new(16);
+                let mut draws = Draws::new(17);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(16, 64);
                 let warm = draws.bytes(len);
@@ -1185,6 +1185,17 @@ mod acceptance {
 
             fn batch_hashes(batch: &[&[u8]]) -> Vec<ContentHash> {
                 batch.iter().map(|bytes| hash_of(bytes)).collect()
+            }
+
+            /// `regular_len` examines the directory entry at `path` itself and returns the file length for a regular
+            /// file or 0 for a missing entry.
+            fn regular_len(path: &Path) -> u64 {
+                match fs::symlink_metadata(path) {
+                    Ok(found) if found.is_file() => found.len(),
+                    Ok(_) => panic!("{path:?} is no regular file"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                    Err(error) => panic!("measure {path:?}: {error}"),
+                }
             }
 
             fn killed_batch(root: &Path, plan: &BatchPlan, index: usize) -> ! {
@@ -1228,16 +1239,18 @@ mod acceptance {
                         false
                     }))
                     .expect("install the commit hook");
-                let log_armed = Arc::clone(&armed);
-                connection
-                    .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
-                        if cut == 2 && log_armed.load(Ordering::SeqCst) {
-                            report("cut 2");
-                            block();
-                        }
-                        Ok(())
-                    }))
-                    .expect("install the log hook");
+                if cut == 2 {
+                    let log_armed = Arc::clone(&armed);
+                    connection
+                        .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                            if log_armed.load(Ordering::SeqCst) {
+                                report("cut 2");
+                                block();
+                            }
+                            Ok(())
+                        }))
+                        .expect("install the log hook");
+                }
                 store
                     .adopt(plan.home, connection)
                     .expect("adopt the hooked connection");
@@ -1269,7 +1282,8 @@ mod acceptance {
                     Ok(hash_of(&plan.warm))
                 );
                 let mut held = vec![plan.warm.clone()];
-                let mut log_name = file_of(&root, plan.home).into_os_string();
+                let main = file_of(&root, plan.home);
+                let mut log_name = main.clone().into_os_string();
                 log_name.push("-wal");
                 let log = PathBuf::from(log_name);
                 let (mut reached, mut killed, mut reopened, mut checked) = (0, 0, 0, 0);
@@ -1278,10 +1292,11 @@ mod acceptance {
                     let what =
                         format!("a batch of three new payloads of {len} bytes killed at cut {cut}");
                     assert_eq!(
-                        fs::metadata(&log).map_or(0, |found| found.len()),
+                        regular_len(&log),
                         0,
                         "{what}: the child starts with no frame in the log"
                     );
+                    let main_before = regular_len(&main);
                     let mut running =
                         Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
                     running.what = format!("{}, {what}", running.what);
@@ -1297,11 +1312,19 @@ mod acceptance {
                     );
                     protocol.finish(&running.what);
                     killed += 1;
-                    let log_len = fs::metadata(&log).map_or(0, |found| found.len());
+                    let log_len = regular_len(&log);
                     if *cut < 2 && len == HALF_MIB {
                         assert!(
                             log_len >= HALF_MIB as u64,
                             "{what}: the transaction wrote {log_len} bytes into the log"
+                        );
+                    }
+                    if *cut == 3 && len == HALF_MIB {
+                        let grown = regular_len(&main) - main_before;
+                        assert!(
+                            grown >= 3 * HALF_MIB as u64,
+                            "{what}: the automatic checkpoint behind the commit grew the compartment's file by \
+                             {grown} bytes"
                         );
                     }
                     let store = open(&root);

@@ -2960,6 +2960,12 @@ mod batch {
         batch.iter().map(|bytes| ContentHash::of(bytes)).collect()
     }
 
+    fn changes(store: &FsBlobStore, at: CompartmentId) -> (u64, bool) {
+        let state = store.lock();
+        let connection = &state.open[&at].connection;
+        (connection.total_changes(), connection.is_autocommit())
+    }
+
     /// The rows of `at`'s file, read through a connection of the case's own.
     fn rows(root: &Path, at: CompartmentId) -> i64 {
         open_file(&root.join(crate::hex(at) + ".db"))
@@ -3047,7 +3053,10 @@ mod batch {
 
     #[test]
     fn a_batch_refused_at_the_probes_bind_or_the_rows_write_stores_none_of_it() {
-        for (step, over) in [("probe for the payload", 2000), ("write the payload", 990)] {
+        for (step, over, staged) in [
+            ("probe for the payload", 2000, 0),
+            ("write the payload", 990, 2),
+        ] {
             let at = compartment(61);
             let name = format!("a_batch_refused_at_{}", step.replace(' ', "_"));
             let (dir, root) = stored(&name, at, b"small");
@@ -3064,9 +3073,17 @@ mod batch {
                 vec![9; over],
             );
             let batch: [&[u8]; 4] = [&first, &second, &large, &last];
+            let (before, _) = changes(&store, at);
             let error = store
                 .put_batch(at, &batch)
                 .expect_err("the batch is refused");
+            let (after, outside) = changes(&store, at);
+            assert_eq!(
+                after - before,
+                staged,
+                "{step}: the rows the batch wrote ahead of the refusal"
+            );
+            assert!(outside, "{step}: the refusal ends the batch's transaction");
             assert_eq!(error.kind(), PortErrorKind::Refused, "{step}: {error}");
             assert_eq!(
                 error.detail(),
@@ -3080,6 +3097,13 @@ mod batch {
                 Ok(hashes(&fitting)),
                 "{step}"
             );
+            for bytes in fitting {
+                assert_eq!(
+                    store.get(at, &ContentHash::of(bytes)),
+                    Ok(Some(bytes.to_vec())),
+                    "{step}: each payload of the fitting batch reads back"
+                );
+            }
             drop(store);
             dir.finish();
         }
@@ -3146,5 +3170,108 @@ mod batch {
         assert_eq!(fault.code, 22, "{fault}");
         drop(store);
         dir.finish();
+    }
+
+    fn misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {
+        const INDEX: &str = "sqlite_autoindex_blob_1";
+        let strict = crate::file::LAYOUT
+            .lines()
+            .next()
+            .and_then(|line| line.strip_suffix(';'))
+            .expect("the blob table's text");
+        let unindexed = strict.replace(" UNIQUE", "");
+        let connection = rusqlite::Connection::open(path).expect("open the file for the fixture");
+        let page: i64 = connection
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
+                [INDEX],
+                |row| row.get(0),
+            )
+            .expect("read the index's root page");
+        let id: i64 = connection
+            .query_row(
+                "SELECT id FROM blob WHERE hash = ?1",
+                [&ContentHash::of(named).as_bytes()[..]],
+                |row| row.get(0),
+            )
+            .expect("find the named row");
+        connection
+            .execute_batch("PRAGMA writable_schema = ON")
+            .expect("allow schema edits");
+        connection
+            .execute("DELETE FROM sqlite_schema WHERE name = ?1", [INDEX])
+            .expect("hide the hash index");
+        connection
+            .execute(
+                "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'blob'",
+                [&unindexed],
+            )
+            .expect("drop the table's unique constraint");
+        drop(connection);
+        let connection = rusqlite::Connection::open(path).expect("open the unindexed file");
+        connection
+            .execute(
+                "UPDATE blob SET hash = ?1, data = ?2 WHERE id = ?3",
+                rusqlite::params![&key.as_bytes()[..], bytes, id],
+            )
+            .expect("change the row behind the index");
+        connection
+            .execute_batch("PRAGMA writable_schema = ON")
+            .expect("allow schema edits");
+        connection
+            .execute(
+                "INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) VALUES ('index', ?1, 'blob', ?2, NULL)",
+                rusqlite::params![INDEX, page],
+            )
+            .expect("restore the hash index");
+        connection
+            .execute(
+                "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'blob'",
+                [strict],
+            )
+            .expect("restore the table's text");
+        id
+    }
+
+    #[test]
+    fn a_batch_over_a_hash_index_that_names_another_row_fails_and_keeps_that_row() {
+        let (named, other) = (b"named payload".as_slice(), b"other payload".as_slice());
+        let other_key = ContentHash::of(other);
+        for (leg, bytes) in [("another payload's row", other), ("another key", named)] {
+            let at = compartment(64);
+            let name = format!(
+                "a_batch_over_a_misindexed_row_{}",
+                leg.replace([' ', '\''], "_")
+            );
+            let (dir, root) = stored(&name, at, named);
+            let path = open(&root).path(at);
+            let id = misindex(&path, named, &other_key, bytes);
+            let store = open(&root);
+            let new = numbered(1, 64);
+            let batch: [&[u8]; 2] = [&new, named];
+            let error = store
+                .put_batch(at, &batch)
+                .expect_err("the index names another row");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
+            let fault = store
+                .fault()
+                .expect("the failed check quarantines the handle");
+            assert_eq!(fault.step, "check the written payload", "{leg}: {fault}");
+            drop(store);
+            let row: (Vec<u8>, Vec<u8>) = open_file(&path)
+                .expect("open the file")
+                .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .expect("read the row by its id");
+            assert_eq!(
+                row,
+                (other_key.as_bytes().to_vec(), bytes.to_vec()),
+                "{leg}: the row the index names keeps its hash and its bytes"
+            );
+            assert_eq!(rows(&root, at), 1, "{leg}: the batch stores no row");
+            none_stored(&root, at, &[&new], leg);
+            dir.finish();
+        }
     }
 }

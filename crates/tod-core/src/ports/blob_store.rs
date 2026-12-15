@@ -180,24 +180,105 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
             Ok(hashes.clone()),
             "a batch gives one hash a payload in input order, on its {call} call"
         );
-    }
-    for payload in [&new, &second] {
-        assert_eq!(
-            get(other, &ContentHash::of(payload)),
-            None,
-            "a batch's new payload is absent from the other compartment"
-        );
+        for (payload, hash) in batch.iter().zip(&hashes) {
+            assert_eq!(
+                get(home, hash),
+                Some(payload.to_vec()),
+                "each payload of a batch reads back after its {call} call"
+            );
+        }
+        for payload in [&new, &second] {
+            assert_eq!(
+                get(other, &ContentHash::of(payload)),
+                None,
+                "a batch's new payload is absent from the other compartment after its {call} call"
+            );
+        }
     }
     for (payload, hash) in batch.iter().zip(&hashes) {
-        assert_eq!(
-            get(home, hash),
-            Some(payload.to_vec()),
-            "each payload of a batch reads back"
-        );
         assert_eq!(
             store.put(home, payload),
             Ok(*hash),
             "a put of a batch's payload gives the batch's hash"
+        );
+    }
+    let new_hash = ContentHash::of(&new);
+    assert_eq!(
+        store.put_batch(other, &[&new]),
+        Ok(vec![new_hash]),
+        "a payload held in one compartment is batched into another"
+    );
+    for compartment in [home, other] {
+        assert_eq!(
+            get(compartment, &new_hash),
+            Some(new.clone()),
+            "a payload batched into two compartments reads back from each"
+        );
+    }
+    assert_eq!(
+        get(other, &empty),
+        None,
+        "empty bytes are absent from the other compartment ahead of its batch"
+    );
+    assert_eq!(
+        store.put_batch(other, &[b""]),
+        Ok(vec![empty]),
+        "a batch of one empty payload gives one hash"
+    );
+    assert_eq!(
+        get(other, &empty),
+        Some(Vec::new()),
+        "the empty payload of a batch reads back"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An in-memory store that takes the default `put_batch` and records each `put` it receives.
+    #[derive(Default)]
+    struct Recorded {
+        inner: InMemoryBlobStore,
+        puts: Mutex<Vec<(CompartmentId, Vec<u8>)>>,
+    }
+
+    impl BlobStore for Recorded {
+        fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            self.puts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((compartment, bytes.to_vec()));
+            self.inner.put(compartment, bytes)
+        }
+
+        fn get(
+            &self,
+            compartment: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            self.inner.get(compartment, hash)
+        }
+    }
+
+    #[test]
+    fn the_default_batch_puts_each_payload_once_in_input_order() {
+        let store = Recorded::default();
+        let at = CompartmentId::of(
+            ScopeId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range"),
+        );
+        let batch: [&[u8]; 4] = [b"second", b"first", b"second", b""];
+        assert_eq!(
+            store.put_batch(at, &batch),
+            Ok(batch.iter().map(|bytes| ContentHash::of(bytes)).collect()),
+            "one hash a payload in input order"
+        );
+        let puts: Vec<(CompartmentId, Vec<u8>)> =
+            batch.iter().map(|bytes| (at, bytes.to_vec())).collect();
+        assert_eq!(
+            *store.puts.lock().unwrap_or_else(PoisonError::into_inner),
+            puts,
+            "one put a payload in input order, the equal payload's again"
         );
     }
 }
