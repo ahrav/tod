@@ -20,7 +20,9 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   wait a deadline, at or after the store's time, the store clock moves one millisecond past the nearest that
   `reachable_past` accepts, one trace record of kind `0x0302` with the target, and another round starts; else the
   phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry. An
-  instant that `reachable_past` refuses, `u64::MAX` among them, lies past the reach of the store clock
+  instant that `reachable_past` refuses, `u64::MAX` among them, gets no move past it. `reachable_past` accepts
+  an instant only where one millisecond past it lies in the reach of the store clock, so it refuses each instant
+  past that reach and the reach's last millisecond as well, where the clock can stand and which it cannot pass
   (`28-what-counts-as-liveness-progress.md` gives the reach). One move departs from issue 28's rule of one
   millisecond past: the kernel times a wait out once the store's time stands on its deadline, so for an `Open`
   wait whose deadline is later than the store's time and within the clock's reach, while one millisecond past it
@@ -45,10 +47,12 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   reaches its adapter, after every step, after a role that idles before the step tries the next role, and before
   it records a role's error: a run whose count reaches the bound fails with `liveness-bound` at the next check.
   The call that brings the count to the bound reaches its adapter, and a call made once the count stands at the
-  bound is answered with a crash, so it reaches no adapter and its slot is dead. For a taskless run the bound the
-  engine checks is the greater of `liveness::bound` and the intake cost plus one, which
-  `28-what-counts-as-liveness-progress.md` gives. The end conditions still run once with the oracle on; their
-  premise and accepted counts join the report, and the failure's detail holds their violations.
+  bound is answered with a crash, so it reaches no adapter and its slot is dead. The bound the engine checks holds
+  the intake cost that `28-what-counts-as-liveness-progress.md` gives: for a taskless run it is the greater of
+  `liveness::bound` and the intake cost plus one, and for a run that plans a task it is their sum
+  (`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`). The end conditions still run once with
+  the oracle on; their premise and accepted counts join the report, and the failure's detail holds their
+  violations.
 - **The run's cap.** Decision 14's time budget, `liveness::RUN_BOUND`, 1,200 port calls across both phases,
   holds every run, by the lead's ruling on the engine's and the liveness draft's review rounds: a verb that
   keeps calling a port inside one step reaches no phase bound between steps. The engine checks the cap at every
@@ -58,8 +62,10 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   with a crash, the suspended call behind a nested step or claim among them. The list of failure ids stays closed.
   The workload plans of the `burst` and `tasks` scenarios keep the planned liveness bound at or under 600. A
   taskless run's
-  bound is the greater of the planned bound and its intake cost plus one (`28-what-counts-as-liveness-progress.md`
-  gives the intake cost and the cap's check points), which can pass 600, 631 for 45 single-arrival waves, so a run
+  bound is the greater of the planned bound and its intake cost plus one, and the bound of a run that plans a task
+  is their sum (`28-what-counts-as-liveness-progress.md`
+  gives the intake cost and the cap's check points). Either can pass 600, a taskless run's with 631 for 45
+  single-arrival waves, so a run
   within both phase bounds can still reach the cap, and the cap then fails it with `liveness-bound`. The case
   `a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap` runs it with the oracle on and off. The run's
   `Clock::now` and `Entropy::next_u128` calls, of a live slot or a dead one, count against `liveness::LOCAL_BOUND`,
@@ -68,11 +74,24 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   `Engine::local` ahead of its adapter, outside the fault gate, and draws nothing from the fault plan or the
   schedule (decision 1); the call past the bound panics ahead of its adapter, and the run fails with
   `liveness-bound`, whose detail names that bound, so a verb that loops on the clock or the entropy port ends its
-  run. The counter stands apart from the cap's: over the seeds 0 to 63 of each case of the crate's tests a run made
+  run. `RecordStore::max_version`, the record store's one infallible method, passes the same gate with no draw
+  and counts on the same counter, so a verb that loops on it ends its run as well (C7 of the eighth short round
+  on pull request 129). The counter stands apart from the cap's: over the seeds 0 to 63 of each case of the
+  crate's tests a run made
   at most 222 clock and entropy calls, 228 over every seed the tests run, and a run below the cap at most 1,110
-  port, clock and entropy calls together. The case
-  `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound` runs it with the oracle on
-  and off.
+  port, clock and entropy calls together. Measured again on this branch's cases with the version query counted,
+  the three figures stand and no run's count moved: the kernel asks for the version bound in its spend
+  reservation alone, which no case of the crate runs. The cases
+  `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound` and
+  `a_verb_that_asks_for_the_store_s_version_bound_in_a_loop_ends_its_run_at_the_bound` run it with the oracle on
+  and off. The local bound replaces three clauses of `25-the-rig-interposes-at-the-six-called-ports.md` (that
+  `Clock::now` and `Entropy::next_u128` pass through, that they neither fail nor count, and that the engine
+  trait has four methods, `local` being its fifth) and one clause of
+  `25-a-crash-is-fail-stop-at-the-port-layer.md` (that a dead slot's `Clock::now` still answers, which now holds
+  inside the bound and ahead of the run's first failure), because a verb that loops on either port has to end
+  its run and a frame resumed behind a failure has to reach no adapter; both entries stand in every other
+  clause, and the two calls still take no fault grant and no draw and stay outside a dead slot's 64 fallible
+  calls.
 - **What the bound's detail says.** A round changed a record version where a commit with at least one put applied
   in it, as `28-what-counts-as-liveness-progress.md` states. The detail names the round in progress, cut by the
   bound, and the last completed round, `none` where no round completed. `yes` for the round in progress shows a run
@@ -91,7 +110,8 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   each only while `2 * n + 12 * w` stays below `12 * n`, that is in fewer than `5 * n / 6` waves, since each wave
   can end with a closing empty chunk: seven arrivals in six waves at a batch of three take 86 port calls against
   a planned bound of 84. The intake cost of `28-what-counts-as-liveness-progress.md` covers the waves past that,
-  and the engine checks the greater of the planned bound and the intake cost plus one; the intake cost promises
+  and for a taskless run the engine checks the greater of the planned bound and the intake cost plus one; the
+  intake cost promises
   nothing for roles outside the pump. The floor also gives a scenario with no task and no
   arrival a bound of 24 that an idle phase does not reach. The `burst` plans of 20 to 50 arrivals over two sources
   keep their planned bound of 240 to 600. The cases

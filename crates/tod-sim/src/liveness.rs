@@ -26,7 +26,7 @@ pub const PER_ARRIVAL: u32 = 6;
 pub const MIN_ARRIVALS: usize = 2;
 /// Decision 14's time budget: one case and seed makes at most this many port calls, across both phases.
 pub const RUN_BOUND: u32 = 1_200;
-/// The run's local-call budget covers `Clock::now` and `Entropy::next_u128`.
+/// The run's local-call budget covers `Clock::now`, `Entropy::next_u128` and `RecordStore::max_version`.
 pub const LOCAL_BOUND: u32 = RUN_BOUND;
 
 fn times(count: usize, each: u32) -> u32 {
@@ -67,9 +67,20 @@ impl IntakeCost {
         }
     }
 
-    pub(crate) fn bound(&self, planned: u32) -> u32 {
-        // Reaching the bound fails the run, so the last call needs one unit of headroom.
-        planned.max(self.0.saturating_add(1))
+    /// The intake cost in port calls.
+    pub(crate) const fn calls(&self) -> u32 {
+        self.0
+    }
+
+    /// When `tasked` is true, `planned` budgets for task work. When `tasked` is false, `planned` budgets for
+    /// the intake.
+    pub(crate) fn bound(&self, planned: u32, tasked: bool) -> u32 {
+        if tasked {
+            planned.saturating_add(self.0)
+        } else {
+            // Reaching the bound fails the run, so the last call needs one unit of headroom.
+            planned.max(self.0.saturating_add(1))
+        }
     }
 }
 
@@ -174,8 +185,9 @@ fn yes(changed: bool) -> &'static str {
 /// `liveness-bound`.
 pub(crate) fn fail_local(engine: &Run) {
     let detail = format!(
-        "the run reached its bound of {LOCAL_BOUND} clock and entropy calls, counted apart from its port calls \
-         (decision 14's figure), where a verb kept calling the clock or the entropy port"
+        "the run reached its bound of {LOCAL_BOUND} clock and entropy calls and version queries, counted apart \
+         from its port calls (decision 14's figure), where a verb kept calling the clock, the entropy port or \
+         the store's version query"
     );
     conclude_bound(engine, detail);
 }
@@ -209,7 +221,7 @@ mod tests {
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
     use tod_core::records::{CorrelationId, DeliveryId, DeliveryKey, Timestamp};
 
-    use super::{bound, next_move};
+    use super::{IntakeCost, bound, next_move};
     use crate::world::testing::{source, to};
 
     fn row(kind: RowKind) -> Row {
@@ -255,6 +267,25 @@ mod tests {
             24,
             "a scenario with nothing planned has a bound above 0"
         );
+    }
+
+    #[test]
+    fn the_intake_cost_adds_to_a_tasked_plan_and_is_compared_with_a_taskless_one() {
+        let mut cost = IntakeCost::default();
+        assert_eq!(cost.bound(56, true), 56, "the planned figure is the floor");
+        assert_eq!(cost.bound(24, false), 24);
+        cost.add(8, true);
+        assert_eq!(
+            cost.calls(),
+            70,
+            "eight for each arrival and six for the wave"
+        );
+        assert_eq!(cost.bound(56, true), 126);
+        assert_eq!(cost.bound(56, false), 71, "one call of headroom");
+        assert_eq!(cost.bound(600, false), 600);
+        cost.add(1, false);
+        assert_eq!(cost.bound(56, true), 134);
+        assert_eq!(cost.bound(u32::MAX, true), u32::MAX);
     }
 
     #[test]

@@ -51,7 +51,10 @@ the count and the chosen ordinal, as the role core's rules give; the kinds of th
 
 A role action that is a form of the fault table runs only where the run enables its word, and reports the word
 through the slot context where it changed an event: the request made again and the receipt recorded again after
-`Confirmed` report `duplicate` where their call answered `Ok` and the state they see moved inside it.
+`Confirmed` report `duplicate` where their call answered `Ok` and the state they see moved inside it. For the
+receipt recorded again that state is the operation's store version on the two sides of the whole
+`record_receipt` call. The word follows the version and not the call's own put, so it is also reported where a
+callback nested inside the call put the operation again and `record_receipt` wrote nothing.
 
 The role steps test no lease's token or expiry: the kernel judges, so a stale holder calls whichever fenced verb
 its row needs next. A verb's error is classified by the role core's `classify`, with `moved` read from the store

@@ -119,7 +119,7 @@ mod plan {
     use tod_sim::plan_tasks::{Closing, RowPlan, Shape, TaskPlan, delivery, destination};
     use tod_sim::plan_waits::{Class, DEADLINES_MS, Rows, WaitRow, Waits, correlation};
     use tod_sim::report::{Decision, Oracle, Word};
-    use tod_sim::roles::tasks::witness;
+    use tod_sim::roles::tasks::{KIND_RECEIPT_VERB, witness};
     use tod_sim::roles::waits::witness::WAIT_AGAIN;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::scenarios::waits;
@@ -649,6 +649,17 @@ mod plan {
                 assert_eq!(count(witness::ROW_3_AGAIN), 0, "seed {seed}");
                 assert_eq!(count(witness::RECEIPT_AGAIN), 0, "seed {seed}");
             }
+            assert!(
+                count(witness::ROW_3_SUCCESSOR) <= count(witness::ROW_3_AGAIN),
+                "seed {seed}: a successor's credit beside no repeated request"
+            );
+            let records = report.trace.records().iter();
+            let receipts = records.filter(|d| (d.kind, d.value) == (KIND_RECEIPT_VERB, 0));
+            let receipts = u64::try_from(receipts.count()).expect("a count fits in u64");
+            assert!(
+                count(witness::RECEIPT_AGAIN) <= receipts,
+                "seed {seed}: a repeated receipt beside no record_receipt draw"
+            );
             let other = if cohort(seed) % 2 == 1 {
                 witness::ROW_4_RECONCILE
             } else {
@@ -702,13 +713,12 @@ mod plan {
         assert_eq!(tod_sim::roles::tasks::lehmer(1, 3), [1, 0, 2]);
     }
 
-    /// The liveness phase once ended with the store clock on a stored lease expiry, and `end_operations`
-    /// failed I2.m at seed 45 of the first draft's schedule; the phase now moves one millisecond past such an
-    /// expiry. With each slot's role order drawn, seeds 10 and 15 reach that state, and each fails I2.m where
-    /// the phase skips an instant equal to the store's time.
+    /// When the store clock equals a stored lease expiry, the liveness phase advances the clock one millisecond
+    /// past the expiry. Seeds 31 and 199 reach that boundary: seed 31 exercises I2.m in `end_operations` and seed
+    /// 199 exercises I6.i in `end_work`. Seeds 45, 10 and 15 replay other schedules of the case.
     #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
-        for seed in [45, 10, 15] {
+        for seed in [45, 10, 15, 31, 199] {
             let report = run_shape(&I2_SHAPE, I2, seed, Oracle::On);
             assert_eq!(
                 report.failure,
@@ -971,6 +981,77 @@ mod witness {
                 assert_eq!(counted.unwrap_or(0), fired, "{name}, seed {seed}");
             }
         }
+    }
+}
+
+mod setup {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use tod_sim::faults::Profile;
+    use tod_sim::plan_tasks::Shape;
+    use tod_sim::report::{Case, FailureId, Oracle};
+    use tod_sim::scenarios::tasks::{I2_SHAPE, run_shape};
+    use tod_sim::seed::read_seed;
+
+    const SIZES: &str = "setup::a_shape_outside_the_sizes";
+    const EPISODE: &str = "setup::an_episode_outside_the_four";
+
+    fn outside_the_sizes(seed: u64, oracle: Oracle) -> tod_sim::report::Report {
+        let shape = Shape {
+            slots: (3, 2),
+            ..I2_SHAPE
+        };
+        run_shape(&shape, SIZES, seed, oracle)
+    }
+
+    fn outside_the_episodes(seed: u64, oracle: Oracle) -> tod_sim::report::Report {
+        let profile = Profile {
+            episodes: &[5],
+            ..I2_SHAPE.profile
+        };
+        let shape = Shape {
+            profile,
+            ..I2_SHAPE
+        };
+        run_shape(&shape, EPISODE, seed, oracle)
+    }
+
+    #[test]
+    fn a_setup_that_panics_inside_graded_yields_its_report() {
+        let case = |name, run| Case {
+            name,
+            invariant: 2,
+            run,
+        };
+        let cases = [
+            case(SIZES, outside_the_sizes),
+            case(EPISODE, outside_the_episodes),
+        ];
+        let seed = read_seed().expect("a seed");
+        for case in &cases {
+            let name = case.name;
+            let failed = catch_unwind(AssertUnwindSafe(|| crate::graded(&cases, name)));
+            let text = failed
+                .err()
+                .and_then(|panic| panic.downcast::<String>().ok());
+            let text = text.map(|text| *text);
+            let report = (case.run)(seed, Oracle::On);
+            assert_eq!((report.case, report.seed), (name, seed));
+            let id = report.failure.as_ref().map(|failure| &failure.id);
+            assert_eq!(id, Some(&FailureId::Panic), "{name}");
+            assert_eq!(text, report.failure_text(), "{name}");
+            let text = text.unwrap_or_default();
+            for part in [
+                format!("case {name} failed at seed {seed}\n"),
+                "\nfailure: panic: ".to_owned(),
+                format!("TOD_SEED={seed} cargo test -p tod-sim -- {name} --exact"),
+            ] {
+                assert!(text.contains(&part), "{name}: {text}");
+            }
+        }
+        let sizes = outside_the_sizes(seed, Oracle::On).failure;
+        let sizes = sizes.map(|failure| failure.detail);
+        assert_eq!(sizes.as_deref(), Some("shape.slots 3..=2 outside 2..=3"));
     }
 }
 

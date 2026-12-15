@@ -16,14 +16,13 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::COMMIT_BOUND;
-use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
 use tod_core::predicates::{
-    Concern, ExpectedWork, RecordDiff, Snapshot, Tally, check_end, check_state, check_step, i5_e,
-    i6_c,
+    Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, DestinationId, EventStatus, FencingToken, Key, OperationId, OperationState,
-    SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, FencingToken, Key, OperationId, SourceId, TaskId, TaskState, Timestamp,
+    WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -48,43 +47,7 @@ pub const KIND_LIVENESS_CLOCK: u16 = 0x0302;
 pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
 
-pub mod witness {
-    /// An applied commit advances a source's stored cursor to or before its last push, so the advance covers a
-    /// delivery.
-    pub const ROW_1_STORED: &str = "row1.stored";
-    pub const ROW_1_ACKED: &str = "row1.acked";
-    pub const ROW_2: &str = "row2";
-    pub const PUSH_DURING_REGISTRATION: &str = "wait.push_during_registration";
-    pub const ROW_7: &str = "row7";
-    pub const ROW_9: &str = "row9";
-    pub const ROW_10: &str = "row10";
-    pub const ROW_11: &str = "row11";
-    pub const ROW_13_REGISTER_WAIT: &str = "row13.register_wait";
-    pub const ROW_13_REQUEST_EFFECT: &str = "row13.request_effect";
-    pub const ROW_13_DISPATCH: &str = "row13.dispatch";
-    pub const ROW_14: &str = "row14";
-    pub const EPISODE_3: &str = "episode3";
-    /// Episode 4's lost answer, counted at the port call where the fault plan fires it.
-    pub const EPISODE_4: &str = "episode4";
-    pub const NESTED_COMMIT: &str = "fault.nested_commit";
-    pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
-    pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
-    /// The slot crashes after its `intake` commit applies and before it acknowledges the source.
-    pub const CRASH_BEFORE_ACK: &str = "fault.crash_before_ack";
-    pub const FAILED_STORE_READ: &str = "fault.failed_store_read";
-    pub const FAILED_INTAKE_STORE_READ: &str = "fault.failed_store_read.intake";
-    pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
-    pub const FAILED_ACK: &str = "fault.failed_ack";
-    pub const ACK_AGAIN: &str = "fault.ack_again";
-    /// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
-    /// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
-    pub const SPLIT_READ: &str = "workload.split_read";
-    /// An applied `intake` commit whose consumed deliveries repeat a key among themselves, one count a commit.
-    pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
-    /// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
-    /// commit.
-    pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
-}
+pub mod witness;
 
 /// The verb in flight of a slot, recorded at its start mark and cleared at its end mark.
 struct Flight {
@@ -94,7 +57,6 @@ struct Flight {
     has_applied: bool,
     /// A completion eligible for the marked registration was pending at the verb's start.
     pending_completion: bool,
-    opened: Vec<CorrelationId>,
     commit_attempts: u32,
     /// The lease's token differed from its task's stored token at the start mark.
     stale: bool,
@@ -213,35 +175,28 @@ struct Core {
     grants: Vec<Grant>,
     /// Per slot, its last port call was a commit that applied.
     committed: Vec<bool>,
-    /// Per slot, the source positions its pending call may move: stored for a commit, acknowledged for an `ack`.
-    positions: Vec<Vec<(SourceId, u64)>>,
+    /// `ahead[slot]` holds what the engine read of the store just before the slot's pending commit or
+    /// acknowledgement reached its adapter.
+    ahead: Vec<witness::Ahead>,
     acks: Acks,
-    /// `predecessors[slot]` holds the stored holder and token of the marked task, read just before a pending
-    /// commit of `claim` that puts that task.
-    predecessors: Vec<Option<(Option<WorkerId>, FencingToken)>>,
-    /// `live_cancels[slot]` flags a pending commit that puts the marked `CancelTask` target while the store holds
-    /// that task in a state other than `Cancelled`.
-    live_cancels: Vec<bool>,
-    /// For a pending commit of a `CommitStep`, `free[slot]` lists the marked destinations at which the store
-    /// holds no operation of the lease's task before the commit.
-    free: Vec<Vec<DestinationId>>,
-    /// `first_claims` records the token and worker from each task's first applied claim: the commit behind
-    /// which the stored task names the claiming slot's worker under a token above the one read before it.
+    /// `first_claims` records the token and worker from each task's first grant, as `witness::grants` reads
+    /// one.
     first_claims: BTreeMap<TaskId, (FencingToken, WorkerId)>,
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
-    /// The slot and task of the last observed grant: an applied commit of `claim` behind which the stored task
-    /// names the claiming slot's worker under a token above the one read before it. Episode 2 clears it ahead
-    /// of its nested claim and takes it behind that claim.
+    /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
+    /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
+    /// Episode 4 uses this slot to match the targeted `deliver` to its outcome.
+    lost_answer: Option<SlotId>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
     snapshots: u64,
     /// Applied commits, applied acknowledgements and deliveries that reached their adapter.
     effects: u64,
-    /// The generation of the fault phase's idle marks: `effects` with pushes, store clock moves, refills and
-    /// role steps that acted, top-level and nested.
+    /// The generation of the fault phase's idle marks: `effects` with pushes, store clock moves, refills, role
+    /// steps that acted, top-level and nested, and crash grants returned to a wrapper.
     changes: u64,
     /// Whether this round and the last completed round changed a record version.
     round: (bool, Option<bool>),
@@ -295,6 +250,9 @@ impl Core {
 #[cfg(test)]
 pub(crate) type TestCheck = Box<dyn Fn(Option<&Snapshot>, &Snapshot, u64) -> Tally + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type TestHanded = Box<dyn Fn(&Mark, &Snapshot, &Snapshot) + Send + Sync>;
+
 /// A unit test's view of each `after`, ahead of its snapshot: the slot, the call, the outcome and the stack.
 #[cfg(test)]
 pub(crate) type TestWatch = Box<dyn Fn(SlotId, &Call, &Outcome, &[SlotId]) + Send + Sync>;
@@ -320,6 +278,8 @@ pub(crate) struct Hooks {
     judgment: Option<TestJudgment>,
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
+    #[cfg(test)]
+    pub(crate) handed: Option<TestHanded>,
     #[cfg(test)]
     pub(crate) watch: Option<TestWatch>,
     #[cfg(test)]
@@ -481,16 +441,14 @@ pub(crate) fn execute(
         workers: vec![None; n],
         grants: vec![Grant::Proceed; n],
         committed: vec![false; n],
-        positions: vec![Vec::new(); n],
+        ahead: (0..n).map(|_| witness::Ahead::default()).collect(),
         acks: Acks::default(),
-        predecessors: vec![None; n],
-        live_cancels: vec![false; n],
-        free: vec![Vec::new(); n],
         first_claims: BTreeMap::new(),
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
         lost_send: None,
         granted: None,
+        lost_answer: None,
         stale: None,
         last: None,
         snapshots: 0,
@@ -530,10 +488,10 @@ pub(crate) fn execute(
         .into_iter()
         .map(|roles| roles.into_iter().map(ManuallyDrop::new).collect())
         .collect();
-    let driven = capture_panic(|| {
+    let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
         banner(case, seed);
         run.drive(slots, streams.workloads, words);
-    });
+    }));
     if let Err(payload) = driven {
         let detail = panic_text(payload);
         let id = if detail == DEAD_SLOT_PANIC {
@@ -547,10 +505,6 @@ pub(crate) fn execute(
     let weak = Arc::downgrade(&run);
     drop(run);
     (report, weak)
-}
-
-pub(crate) fn capture_panic<T>(run: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {
-    std::panic::catch_unwind(AssertUnwindSafe(run))
 }
 
 impl Run {
@@ -572,7 +526,12 @@ impl Run {
 
     #[cfg(test)]
     pub(crate) fn liveness_bound(&self) -> u32 {
-        self.core().intake_cost.bound(self.planned_bound)
+        self.phase_bound(&self.core())
+    }
+
+    fn phase_bound(&self, core: &Core) -> u32 {
+        let tasked = !self.expected.tasks.is_empty();
+        core.intake_cost.bound(self.planned_bound, tasked)
     }
 
     pub(crate) fn in_liveness(&self) -> bool {
@@ -611,12 +570,17 @@ impl Run {
         let detail = if core.spent[0].saturating_add(core.spent[1]) >= RUN_BOUND {
             format!("the run reached its cap of {RUN_BOUND} port calls across both phases")
         } else if core.phase == Phase::Liveness
-            && core.spent[1].saturating_add(core.silent[1])
-                >= core.intake_cost.bound(self.planned_bound)
+            && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
+            let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
+            let terms = if self.expected.tasks.is_empty() || intake == 0 {
+                String::new()
+            } else {
+                let planned = self.planned_bound;
+                format!(" {planned} planned and {intake} for the intake of its arrivals,")
+            };
             format!(
-                "the liveness phase reached its bound of {} port calls, where a role step that acted with no port call counts one",
-                core.intake_cost.bound(self.planned_bound)
+                "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one"
             )
         } else {
             return false;
@@ -816,7 +780,7 @@ impl Run {
             let registering = arrival.correlation_id().is_some_and(|id| {
                 view.registering(id) && self.world.read(&Key::Wait(id)).is_none()
             });
-            let starts_wave = (self.expected.tasks.is_empty() && self.in_liveness()).then(|| {
+            let starts_wave = self.in_liveness().then(|| {
                 let source = &self.world.fixture().sources[push.source].source;
                 self.unacked(source) == 0
             });
@@ -1035,41 +999,14 @@ impl Run {
         })
     }
 
-    /// The source positions that the call may move, read just before it reaches its adapter.
-    fn positions(&self, call: &Call) -> Vec<(SourceId, u64)> {
-        let entry = |source: &SourceId| (source.clone(), self.position(source, call.method));
-        match &call.keys {
-            Keys::Puts(puts) => puts
-                .iter()
-                .filter_map(|key| match key {
-                    Key::SourceCursor(source) => Some(entry(source)),
-                    _ => None,
-                })
-                .collect(),
-            Keys::Source(source) if call.method == Method::Ack => vec![entry(source)],
-            _ => Vec::new(),
-        }
-    }
-
-    fn position(&self, source: &SourceId, method: Method) -> u64 {
-        if method == Method::Ack {
-            return self.world.host().intake().acked(source).get();
-        }
-        match self.world.read(&Key::SourceCursor(source.clone())) {
-            Some(Record::SourceCursor(cursor)) => cursor.position.get(),
-            _ => 0,
-        }
-    }
-
     fn unacked(&self, source: &SourceId) -> usize {
         let acked =
             usize::try_from(self.world.host().intake().acked(source).get()).unwrap_or(usize::MAX);
         self.world.pushed_on(source).saturating_sub(acked)
     }
 
-    /// In episode 2, the engine runs the claim in `other`'s stack frame. The watch of row 13 starts where the
-    /// engine observed the grant: a commit of that claim behind which the stored task names `other`'s worker
-    /// under a raised token.
+    /// In episode 2, the engine runs the claim in `other`'s stack frame. The watch of row 13 starts where a
+    /// commit of that claim was a grant of `task` to `other`, as `witness::grants` reads one.
     fn claim_for(&self, holder: SlotId, mark: Option<&Mark>, other: SlotId, task: TaskId) {
         let mut seat = self.take(other);
         {
@@ -1173,6 +1110,7 @@ impl Run {
         match (grant, call.method) {
             (Grant::Crash, method) => {
                 core.crashed.extend(core.workers[at]);
+                core.changed();
                 if after_commit {
                     core.count(witness::CRASH_AFTER_COMMIT);
                 }
@@ -1210,50 +1148,19 @@ impl Run {
             core.snapshots = core.snapshots.wrapping_add(1);
             (core.last.replace(Arc::clone(&after)), core.snapshots)
         };
-        // The registration rule judges the applied commit that creates the marked wait.
+        // The registration rule judges the applied commit that creates a wait the mark names.
+        let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
         let registration = rules
             .registration
             .as_ref()
             .filter(|(mark, _)| match &mark.verb {
-                Verb::RegisterWait(id) => before.as_deref().is_none_or(|b| b.wait(*id).is_none()),
+                Verb::RegisterWait(id) => absent(*id),
+                Verb::CommitStep { waits, .. } => waits
+                    .iter()
+                    .any(|&id| absent(id) && after.wait(id).is_some()),
                 _ => false,
             });
-        let creation = rules
-            .step
-            .as_ref()
-            .or_else(|| registration.map(|(mark, _)| mark));
-        if let (Some(mark), Some(before), Some(lease)) =
-            (creation, before.as_deref(), fence.as_ref())
-        {
-            let waits = match &mark.verb {
-                Verb::RegisterWait(id) => std::slice::from_ref(id),
-                Verb::CommitStep { waits, .. } => waits.as_slice(),
-                _ => unreachable!(),
-            };
-            let opened = waits
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    before.wait(id).is_none()
-                        && after
-                            .wait(id)
-                            .is_some_and(|w| w.task == lease.task && w.state == WaitState::Open)
-                })
-                .collect();
-            self.core()
-                .flights
-                .get_mut(&mark.slot)
-                .expect("the creating verb is in flight")
-                .opened = opened;
-        }
-        let fence = fence
-            .filter(|lease| {
-                rules.opened.is_empty()
-                    || !before.as_deref().is_some_and(|before| {
-                        settles_opened_wait(lease.task, &rules.opened, before, &after)
-                    })
-            })
-            .map(|lease| (lease.task, lease.token));
+        let fence = fence.map(|lease| (lease.task, lease.token));
         let point = Point::Change {
             before: before.as_deref(),
             after: &after,
@@ -1276,6 +1183,18 @@ impl Run {
                 check(before.as_deref(), &after, ordinal),
                 None,
             );
+        }
+        #[cfg(test)]
+        if let (
+            Some(handed),
+            Point::Change {
+                registration: Some((mark, start)),
+                after,
+                ..
+            },
+        ) = (&self.hooks.handed, &point)
+        {
+            handed(mark, start, after);
         }
         self.merge(scratch);
     }
@@ -1332,15 +1251,13 @@ impl Run {
     /// Ends the fault phase: the plan stops every fault, each slot takes the liveness phase, and each crashed
     /// slot is refilled.
     pub(crate) fn stop_faults(&self) {
-        if self.expected.tasks.is_empty() {
-            for plan in &self.world.fixture().sources {
-                let arrivals = self.unacked(&plan.source);
-                if arrivals > 0 {
-                    self.core().intake_cost.add(arrivals, true);
-                } else if self.world.needs_pump(&plan.source) {
-                    // A caught-up source with a stored read failure takes one empty chunk.
-                    self.core().intake_cost.add(0, true);
-                }
+        for plan in &self.world.fixture().sources {
+            let arrivals = self.unacked(&plan.source);
+            if arrivals > 0 {
+                self.core().intake_cost.add(arrivals, true);
+            } else if self.world.needs_pump(&plan.source) {
+                // A caught-up source with a stored read failure takes one empty chunk.
+                self.core().intake_cost.add(0, true);
             }
         }
         let refills = {
@@ -1396,59 +1313,14 @@ impl Run {
     }
 }
 
-/// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the
-/// `register_wait` mark whose applied commit puts the marked wait, with the run's last snapshot at that mark.
-/// The registration rule applies to the commit that creates the marked wait.
+/// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the mark whose
+/// applied commit puts a wait the mark names, with the run's last snapshot at that mark. That mark is a
+/// `register_wait` with its marked wait or a `commit_step` with a wait of its step. The registration rule
+/// applies to the commit that creates such a wait.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
-    opened: Vec<CorrelationId>,
-}
-
-fn settles_opened_wait(
-    task: TaskId,
-    opened: &[CorrelationId],
-    before: &Snapshot,
-    after: &Snapshot,
-) -> bool {
-    let diff = RecordDiff::between(before, after);
-    let keys = diff.keys();
-    let Some(event) = keys.iter().find_map(|k| match k {
-        Key::Event(id) => before.event(*id),
-        _ => None,
-    }) else {
-        return false;
-    };
-    let Some(id) = event.correlation_id.filter(|id| opened.contains(id)) else {
-        return false;
-    };
-    let Some(wait) = before.wait(id).filter(|w| w.task == task) else {
-        return false;
-    };
-    if event.status != EventStatus::Pending || event.task.is_some_and(|owner| owner != task) {
-        return false;
-    }
-    let mut handled = event.clone();
-    handled.status = EventStatus::Handled;
-    handled.task = Some(task);
-    if after.event(event.id) != Some(&handled) {
-        return false;
-    }
-    if wait.state != WaitState::Open {
-        return keys.len() == 1;
-    }
-    let mut completed = wait.clone();
-    completed.state = WaitState::Completed;
-    if after.wait(id) != Some(&completed) {
-        return false;
-    }
-    if let Some(waiting) = before.task(task).filter(|t| t.state == TaskState::Waiting) {
-        let mut woken = waiting.clone();
-        woken.state = TaskState::Pending;
-        return keys.len() == 3 && after.task(task) == Some(&woken);
-    }
-    keys.len() == 2
 }
 
 impl Engine for Run {
@@ -1479,37 +1351,12 @@ impl Engine for Run {
         let delivery = matches!(verb, Some(Verb::Dispatch(_))) && call.method == Method::Deliver;
         let cancel_planned =
             faulting && delivery && lease.is_some_and(|lease| self.cancel_planned(lease.task));
-        let puts: &[Key] = match &call.keys {
-            Keys::Puts(puts) => puts,
-            _ => &[],
-        };
-        let from_intended = match (verb, lease) {
-            (Some(Verb::Dispatch(operation)), Some(lease))
-                if faulting && call.method == Method::Commit =>
-            {
-                let sends = (*operation, lease.task, OperationState::Dispatched);
-                let proposed = call.operations.iter();
-                proposed
-                    .map(|(id, task, state, _)| (*id, *task, *state))
-                    .any(|put| put == sends)
-                    && matches!(
-                        self.world.read(&Key::Operation(*operation)),
-                        Some(Record::Operation(held))
-                            if held.state == OperationState::Intended && held.task == lease.task
-                    )
-            }
-            _ => false,
-        };
-        let wait_absent = match verb {
-            Some(Verb::RegisterWait(wait))
-                if faulting
-                    && call.method == Method::Commit
-                    && puts.contains(&Key::Wait(*wait)) =>
-            {
-                self.world.read(&Key::Wait(*wait)).is_none()
-            }
-            _ => false,
-        };
+        let defines = verb
+            .zip(lease)
+            .filter(|_| faulting)
+            .and_then(|(verb, lease)| {
+                witness::defines(verb, lease, call, &|key| self.world.stored(key))
+            });
         let now = self.world.store_time();
         let instants = if faulting && delay {
             self.instants(Phase::Fault, now).0
@@ -1517,9 +1364,7 @@ impl Engine for Run {
             Vec::new()
         };
         #[cfg(test)]
-        if let Some(seen) = self.hooks.instants.as_ref().filter(|_| faulting && delay) {
-            seen(&instants);
-        }
+        let mut handed = None;
         let answer = {
             let mut core = self.core();
             let at = slot_index(slot);
@@ -1554,12 +1399,15 @@ impl Engine for Run {
                     verb,
                     holder,
                     cancel_planned,
-                    from_intended,
-                    wait_absent,
+                    defines,
                     stack,
                     now,
                     instants: &instants,
                 };
+                #[cfg(test)]
+                if faulting && delay {
+                    handed = Some(ctx.instants.to_vec());
+                }
                 let fired = plan.fired();
                 let answer = plan.choose(&ctx);
                 core.drain();
@@ -1573,11 +1421,15 @@ impl Engine for Run {
                 }
                 let episode_4 = core.plan.episode() == Some(Episode::LostAnswer);
                 if !fired && core.plan.fired() && episode_4 {
-                    core.count(witness::EPISODE_4);
+                    core.lost_answer = Some(slot);
                 }
                 answer
             }
         };
+        #[cfg(test)]
+        if let (Some(seen), Some(instants)) = (&self.hooks.instants, &handed) {
+            seen(instants);
+        }
         #[cfg(test)]
         let answer = match self
             .hooks
@@ -1605,7 +1457,7 @@ impl Engine for Run {
         if (answer.order.is_some() && self.fail_at_bound()) || self.failed() {
             return Grant::Crash;
         }
-        let positions = self.positions(call);
+        let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call, now);
         let backlog = match (verb, &call.keys) {
             (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
                 let stored = self.stored_position(source);
@@ -1614,47 +1466,16 @@ impl Engine for Run {
             }
             _ => None,
         };
-        let predecessor = match verb {
-            Some(Verb::Claim(task))
-                if call.method == Method::Commit && puts.contains(&Key::Task(*task)) =>
-            {
-                let held = self.world.task(*task);
-                held.map(|held| (held.lease_holder, held.fencing_token))
-            }
-            _ => None,
-        };
-        let live_cancel = match verb {
-            Some(Verb::CancelTask(task))
-                if call.method == Method::Commit && puts.contains(&Key::Task(*task)) =>
-            {
-                let stored = self.world.task(*task);
-                stored.is_some_and(|held| held.state != TaskState::Cancelled)
-            }
-            _ => false,
-        };
-        let free = match (verb, lease) {
-            (Some(Verb::CommitStep { destinations, .. }), Some(lease))
-                if call.method == Method::Commit && !destinations.is_empty() =>
-            {
-                let held = self.world.task_operations(lease.task);
-                let free = |to: &&DestinationId| held.iter().all(|op| op.destination != **to);
-                destinations.iter().filter(free).cloned().collect()
-            }
-            _ => Vec::new(),
-        };
         #[cfg(test)]
         if let Some(seen) = &self.hooks.grant {
             seen(slot, call, answer.grant);
         }
         let mut core = self.core();
-        Self::granted(&mut core, slot, call, answer.grant, &positions);
+        Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
         }
-        core.positions[slot_index(slot)] = positions;
-        core.predecessors[slot_index(slot)] = predecessor;
-        core.live_cancels[slot_index(slot)] = live_cancel;
-        core.free[slot_index(slot)] = free;
+        core.ahead[slot_index(slot)] = ahead;
         answer.grant
     }
 
@@ -1682,62 +1503,42 @@ impl Engine for Run {
         if wrote {
             self.written.fetch_add(1, Ordering::Relaxed);
         }
-        let (mark, first, mut positions, live_cancel, free, prior, worker) = {
+        if call.method == Method::Deliver && self.core().lost_answer == Some(slot) {
+            let held = matches!(&call.keys, Keys::Operation(id, _) if matches!(
+                self.world.read(&Key::Operation(*id)),
+                Some(Record::Operation(held)) if self.world.holds_write(&held)
+            ));
+            let mut core = self.core();
+            core.lost_answer = None;
+            let lost =
+                core.grants[at] == Grant::ApplyAndFail && matches!(outcome, Outcome::Failed(_));
+            if held && lost {
+                core.count(witness::EPISODE_4);
+            }
+        }
+        let (mark, first, ahead, worker) = {
             let mut core = self.core();
             let flight = core.flights.get(&slot);
             (
                 flight.map(|f| f.mark.clone()),
                 applied && flight.is_some_and(|f| !f.has_applied),
-                std::mem::take(&mut core.positions[at]),
-                std::mem::take(&mut core.live_cancels[at]),
-                std::mem::take(&mut core.free[at]),
-                core.predecessors[at].take(),
+                std::mem::take(&mut core.ahead[at]),
                 core.workers[at],
             )
         };
         let verb = mark.as_ref().map(|mark| &mark.verb);
-        let lease_task = mark
-            .as_ref()
-            .and_then(|mark| mark.lease.as_ref())
-            .map(|lease| lease.task);
-        let claimed = match (verb, prior) {
-            (Some(Verb::Claim(task)), Some((predecessor, token))) if applied => {
-                let raised = |held: &tod_core::records::Task| {
-                    held.lease_holder.is_some()
-                        && held.lease_holder == worker
-                        && held.fencing_token > token
-                };
-                let held = self.world.task(*task).filter(raised);
-                held.zip(worker)
-                    .map(|(held, worker)| (held, worker, predecessor))
-            }
-            _ => None,
-        };
-        let cancels = match verb {
-            Some(Verb::CancelTask(task)) if applied && live_cancel => {
-                let stored = self.world.task(*task);
-                stored.is_some_and(|held| held.state == TaskState::Cancelled)
-            }
-            _ => false,
-        };
-        let done = lease_task
-            .filter(|_| applied)
-            .and_then(|task| self.world.task(task))
-            .filter(|task| task.state == TaskState::Done);
         let intake = matches!(verb, Some(Verb::Intake(_))) && applied;
         let (early, late) = if intake {
             self.completion_order(puts)
         } else {
             (0, false)
         };
-        let lone = intake
-            && puts.iter().any(|key| matches!(key, Key::Event(_)))
-            && self.scan(RecordKind::Task).is_empty();
         let intake_host = self.world.host().intake();
-        let facts: Vec<_> = positions
+        let facts: Vec<_> = ahead
+            .positions()
             .iter()
             .map(|(source, then)| {
-                let now = self.position(source, call.method);
+                let now = witness::position(&self.world, source, call.method);
                 let advance = now.saturating_sub(*then);
                 let repeats = if intake && usize::try_from(advance).is_ok_and(|n| n >= puts.len()) {
                     self.world.repeats(source, now - advance, now)
@@ -1748,21 +1549,10 @@ impl Engine for Run {
                 (source.clone(), now, adapter_acked, advance, repeats)
             })
             .collect();
-        positions.retain(|(source, then)| {
-            if !applied && !acked {
-                return false;
-            }
-            let now = self.position(source, call.method);
-            *then < now
-                && (acked || usize::try_from(now).is_ok_and(|n| n <= self.world.pushed_on(source)))
-        });
-        let carries_step_work = match verb {
-            Some(Verb::CommitStep { waits, .. }) if first => puts.iter().any(|key| match key {
-                Key::Wait(id) if waits.contains(id) => matches!(self.world.read(key), Some(Record::Wait(wait)) if Some(wait.task) == lease_task),
-                Key::Operation(_) => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && free.contains(&op.destination)),
-                _ => false,
-            }),
-            _ => false,
+        let shown = if applied || acked {
+            witness::Applied::read(&self.world, ahead, mark.as_ref(), call, worker, first)
+        } else {
+            witness::Applied::default()
         };
         let created_wait = match verb {
             Some(Verb::RegisterWait(id)) if applied && puts.contains(&Key::Wait(*id)) => {
@@ -1794,7 +1584,7 @@ impl Engine for Run {
                 core.count(witness::APPLIED_UNAVAILABLE);
             }
             core.committed[at] = applied;
-            for _ in positions {
+            for _ in shown.advanced {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
                 } else {
@@ -1822,10 +1612,10 @@ impl Engine for Run {
                     Self::consumed(&mut core, slot, advance, repeats);
                 }
             }
-            if lone {
+            if shown.lone {
                 core.count(witness::ROW_7);
             }
-            if let Some((task, claimant, predecessor)) = &claimed {
+            if let Some((task, claimant, predecessor)) = &shown.grant {
                 core.granted = Some((slot, task.id));
                 let first = (task.fencing_token, *claimant);
                 let (_, first_worker) = *core.first_claims.entry(task.id).or_insert(first);
@@ -1834,8 +1624,8 @@ impl Engine for Run {
                     core.taken_over.insert(task.id);
                 }
             }
-            if let Some(task) = &done
-                && core.taken_over.remove(&task.id)
+            if let Some(task) = shown.done
+                && core.taken_over.remove(&task)
             {
                 core.count(witness::ROW_9);
             }
@@ -1855,20 +1645,21 @@ impl Engine for Run {
                 return;
             };
             flight.has_applied |= applied;
-            let fenced_out = matches!(outcome, Outcome::Refused(CommitError::Fenced(_)));
             let stale = flight.stale;
             let mark = flight.mark.clone();
             let start = flight.start.clone();
             let mut rules = Rules::default();
-            if applied && !first && call.fences.is_empty() {
-                rules.opened.clone_from(&flight.opened);
-            }
             match &mark.verb {
-                Verb::CommitStep { .. } if first => {
-                    if carries_step_work {
-                        core.count(witness::ROW_2);
+                Verb::CommitStep { waits, .. } => {
+                    if first {
+                        if shown.step_work {
+                            core.count(witness::ROW_2);
+                        }
+                        rules.step = Some(mark.clone());
                     }
-                    rules.step = Some(mark.clone());
+                    if applied && waits.iter().any(|id| puts.contains(&Key::Wait(*id))) {
+                        rules.registration = start.map(|start| (mark.clone(), start));
+                    }
                 }
                 Verb::RegisterWait(correlation)
                     if applied && puts.contains(&Key::Wait(*correlation)) =>
@@ -1878,11 +1669,15 @@ impl Engine for Run {
                     }
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
-                Verb::CancelTask(_) if cancels && flight.commit_attempts == 1 => {
+                Verb::CancelTask(_) if shown.cancels && flight.commit_attempts == 1 => {
                     core.count(witness::ROW_14)
                 }
                 _ => {}
             }
+            let fenced_out = mark.lease.as_ref().is_some_and(|lease| {
+                let refused = witness::refusal(call, outcome, lease.task, lease.token);
+                refused == Some(witness::Refusal::Fenced)
+            });
             if fenced_out && stale {
                 core.count(witness::ROW_10);
             }
@@ -1916,7 +1711,6 @@ impl Engine for Run {
             start: core.last.clone(),
             has_applied: false,
             pending_completion,
-            opened: Vec::new(),
             commit_attempts: 0,
             stale,
             stored: position,
@@ -1995,9 +1789,9 @@ impl Run {
         }
     }
 
-    /// Episode 2's witness of row 13: after the other slot's claim applied, the holder's verb meets a commit
-    /// answered `Fenced` on the lease's task, with only commits answered `Conflict` on that task, each carrying
-    /// the lease's fence, ahead of it. Any other commit outcome of the holder ends the watch.
+    /// Episode 2's witness of row 13: after the other slot's grant, the holder's verb meets a commit that
+    /// `witness::refusal` reads as `Fenced` under the watched lease, with only commits it reads as `Conflict`
+    /// ahead of it. Any other commit outcome of the holder ends the watch.
     fn watch_stale(core: &mut Core, slot: SlotId, call: &Call, outcome: &Outcome) {
         let Some(watch) = core.stale.as_ref().filter(|watch| watch.holder == slot) else {
             return;
@@ -2005,16 +1799,14 @@ impl Run {
         if call.method != Method::Commit {
             return;
         }
-        let (task, fence) = (watch.task, (watch.task, watch.token));
-        match outcome {
-            Outcome::Refused(CommitError::Fenced(fenced)) if *fenced == task => {
+        match witness::refusal(call, outcome, watch.task, watch.token) {
+            Some(witness::Refusal::Fenced) => {
                 let counter = watch.counter;
                 core.stale = None;
                 core.count(counter);
             }
-            Outcome::Refused(CommitError::Conflict(Key::Task(conflict)))
-                if *conflict == task && call.fences.contains(&fence) => {}
-            _ => core.stale = None,
+            Some(witness::Refusal::Conflict) => {}
+            None => core.stale = None,
         }
     }
 }
@@ -2029,8 +1821,8 @@ pub enum Point<'a> {
         fence: Option<(TaskId, FencingToken)>,
         /// The `commit_step` mark whose first applied commit made the change.
         step: Option<&'a Mark>,
-        /// The `register_wait` mark whose applied commit created the marked wait in this change, with the run's
-        /// last snapshot at the mark.
+        /// The `register_wait` or `commit_step` mark whose applied commit created a wait the mark names in this
+        /// change, with the run's last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
     },
     Probe {

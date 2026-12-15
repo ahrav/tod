@@ -18,8 +18,8 @@ use tod_core::records::{
     Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus,
     FencingToken, Key, Link, LinkId, LinkKind, Note, NoteId, Operation, OperationId,
     OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
-    Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
+    TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::trace::TraceError;
 use tod_core::verbs::{
@@ -1087,6 +1087,71 @@ fn a_cancel_refuses_an_absent_root_and_a_live_task_at_the_last_token() {
         "the walk stops at the child at the last token"
     );
     refused(KernelError::OutOfRange, root);
+}
+
+/// A parent cycle that stored rows hold, a task that is its own parent and two tasks that are each other's
+/// parent, ends the cancel walk with every reached task `Cancelled`. The second read of a root's row panics, so
+/// a walk that comes back to a node fails the case at once, and so does a seventh indexed read: each of the three
+/// tasks has its children listed once and its open waits read once, so a walk that lists the children of a
+/// task it met again fails the case where it would otherwise run on.
+#[test]
+fn a_cancel_ends_on_a_stored_parent_cycle() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let mint = || TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let (own, first, second) = (mint(), mint(), mint());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(own, own));
+    rig.put(task(first, second));
+    rig.put(task(second, first));
+    store.before_read(|| panic!("the walks make a seventh indexed read"));
+    for _ in 0..6 {
+        store.before_read(|| {});
+    }
+    for root in [own, first] {
+        let key = Key::Task(root);
+        store.before_get(key.clone(), || {});
+        store.before_get(key, move || panic!("the walk reads {root} a second time"));
+        assert_eq!(rig.kernel.cancel_task(root), Ok(()));
+    }
+    for id in [own, first, second] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{id}");
+    }
+    assert_eq!(
+        store.ran().before_read,
+        6,
+        "six indexed reads in the two walks"
+    );
+}
+
+#[test]
+fn a_cancel_past_a_stored_parent_cycle_reaches_every_task_it_holds() {
+    let (rig, _) = Rig::over(NoScan::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let [second, low, first, high] = [1, 2, 3, 4]
+        .map(|millis| TaskId::mint(Timestamp::from_millis(millis), rig.draw()).unwrap());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(first, second));
+    for child in [second, low, high] {
+        let parent = if child == second { first } else { second };
+        rig.put(task(child, parent));
+    }
+    assert_eq!(rig.kernel.cancel_task(first), Ok(()));
+    let rule = "the walk meets the task it began at between a child whose id sorts before that task and \
+                one whose id sorts after it, skips it and goes on";
+    for id in [first, second, low, high] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{rule}: {id}");
+    }
 }
 
 #[test]
@@ -3421,6 +3486,10 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
             "the change needs the owner".to_owned(),
         ),
         (
+            KernelError::Denied(DenialKind::Budget),
+            "budget denied".to_owned(),
+        ),
+        (
             KernelError::Unproven(CheckStage::Evidence),
             "the finish fails the Evidence stage".to_owned(),
         ),
@@ -3476,7 +3545,8 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
         ),
         (
             KernelError::TooLarge,
-            "the commit exceeds the transaction bound".to_owned(),
+            "the commit exceeds the transaction bound or a record's stored body exceeds its bound"
+                .to_owned(),
         ),
         (
             KernelError::Contended,
@@ -3484,7 +3554,7 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
         ),
         (
             KernelError::OutOfRange,
-            "a clock, a token or an operation's store version is out of range".to_owned(),
+            "a time, token, spend amount or record version is out of range".to_owned(),
         ),
         (
             KernelError::NotLeased,
@@ -3511,6 +3581,7 @@ fn bystanders(rig: &Rig, stranger: TaskId, shared: CorrelationId, count: usize) 
     let elsewhere = SourceId::new("elsewhere").unwrap();
     let cursor = SourceCursor::new(elsewhere.clone(), STALE_AFTER_MS, scope, compartment, at);
     rig.put(Record::SourceCursor(cursor));
+    rig.put(Record::Spend(Spend::new(scope, compartment, at)));
     rig.put(Record::Task(Task::new(
         stranger,
         Serves::Goal,
@@ -4825,64 +4896,36 @@ fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle()
     assert_eq!(rig.destination.log().len(), 1, "one shared log");
 }
 
-/// A store handle over the rig's records that shows the rows of one key `offset` store versions above the
-/// stored ones, so a test puts an operation near the largest version. A put on that key under
-/// `Version(u64::MAX)` conflicts, as the store's contract has it for every key. Its `scan` panics, as `NoScan`'s
-/// does, so a version-edge case fails a verb that scans.
+/// `Shifted` makes a version-edge test panic if the kernel verb calls `scan`.
 struct Shifted {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     key: Key,
-    offset: u64,
 }
 
 impl Shifted {
-    /// A handle that shows `key`, which stands at its stored version now, at `version`.
     fn at(rig: &Rig, key: Key, version: u64) -> Arc<Self> {
-        let stored = rig.row(&key).version();
-        Arc::new(Self {
-            inner: rig.ports.record_store().worker(),
-            key,
-            offset: version - stored,
-        })
+        assert!(rig.ports.record_store().set_version(&key, version));
+        let inner = rig.ports.record_store().worker();
+        Arc::new(Self { inner, key })
     }
 
     /// The version this handle shows for its key.
     fn version(&self) -> u64 {
         self.get(&self.key).unwrap().unwrap().version()
     }
-
-    fn shown(&self, row: Versioned) -> Versioned {
-        if row.record().key() != self.key {
-            return row;
-        }
-        let version = row.version() + self.offset;
-        Versioned::new(row.into_record(), version)
-    }
-
-    /// The stored expectation for a shown one. `u64::MAX` is a version no stored row of the inner handle
-    /// holds, so a put under it, and a check below the offset, conflict there.
-    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
-        match expect {
-            Expect::Version(version) if *key == self.key => {
-                let below = version.checked_sub(self.offset);
-                Expect::Version(
-                    below
-                        .filter(|_| !put || version < u64::MAX)
-                        .unwrap_or(u64::MAX),
-                )
-            }
-            expect => expect,
-        }
-    }
 }
 
 impl RecordStore for Shifted {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        Ok(self.inner.get(key)?.map(|row| self.shown(row)))
+        self.inner.get(key)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -4890,20 +4933,7 @@ impl RecordStore for Shifted {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        let mut stored = Transaction::new();
-        for guard in transaction.guards() {
-            stored = match guard {
-                Guard::Check(key, expect) => {
-                    stored.check(key.clone(), self.stored(key, *expect, false))
-                }
-                Guard::Fence(task, token) => stored.fence(*task, *token),
-            };
-        }
-        for put in transaction.puts() {
-            let expect = self.stored(&put.key(), put.expect(), true);
-            stored = stored.put(put.record().clone(), expect);
-        }
-        self.inner.commit(stored)
+        self.inner.commit(transaction)
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
@@ -5088,6 +5118,78 @@ fn a_send_mark_with_two_store_versions_left_is_refused_before_any_send() {
     }
 }
 
+/// For `owner` alone the payload's load stands ahead of the version bound.
+#[test]
+fn an_owner_send_mark_with_two_store_versions_left_answers_for_its_payload_first() {
+    let owner = tod_core::records::DestinationId::new(tod_core::message::OWNER).unwrap();
+    let rows = [
+        (
+            "owner, its payload stored",
+            &owner,
+            true,
+            KernelError::OutOfRange,
+            1,
+        ),
+        (
+            "owner, its payload absent",
+            &owner,
+            false,
+            KernelError::PayloadMissing,
+            1,
+        ),
+        (
+            "tracker, its payload absent",
+            &tracker(),
+            false,
+            KernelError::OutOfRange,
+            0,
+        ),
+    ];
+    for (row, to, present, want, loads) in rows {
+        let rig = Rig::new();
+        let Record::Scope(mut scope) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+            panic!("a record other than a scope under the root's key");
+        };
+        scope.authority = scope.authority.clone().with_publish(owner.clone());
+        rig.put(Record::Scope(scope));
+        let lease = rig.leased_task("start");
+        let kind = EffectKind::new("notice").unwrap();
+        let effect = EffectRequest::new(kind, to.clone(), b"x".to_vec());
+        let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+        if !present {
+            let mut lost = rig.operation(operation);
+            lost.payload_hash = ContentHash::of(b"a hash that names no blob");
+            rig.put(Record::Operation(lost));
+        }
+        let store = Shifted::at(&rig, Key::Operation(operation), u64::MAX - 2);
+        let destination = Scripted::over(&rig, vec![]);
+        let mut ports: Ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        ports.destination = destination.clone();
+        let blobs = Counted::under(&mut ports);
+        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        let held = rig.row(&Key::Operation(operation));
+        let (before, commits) = (snapshot(rig.observer()), store.inner.commits());
+        assert_eq!(kernel.dispatch(&lease, operation), Err(want), "{row}");
+        let rule = "the mark at the version bound loads a payload for owner alone and puts no blob";
+        let gets = blobs.gets.load(std::sync::atomic::Ordering::SeqCst);
+        let calls = (gets, blobs.puts_since(0));
+        assert_eq!(
+            calls,
+            (loads, vec![]),
+            "{rule}: the blob gets and puts, {row}"
+        );
+        assert_eq!(rig.row(&Key::Operation(operation)), held, "no mark: {row}");
+        let rule = "the answer at the version bound writes nothing";
+        assert_eq!(snapshot(rig.observer()), before, "{rule}: the store, {row}");
+        let caller = store.inner.commits();
+        assert_eq!(caller, commits, "{rule}: the caller's commits, {row}");
+        assert_eq!(store.version(), u64::MAX - 2, "{row}");
+        assert_eq!(calls_of(&destination), Vec::<&str>::new(), "no send: {row}");
+        assert_eq!(rig.ports.destination().sends(to), vec![], "no send: {row}");
+    }
+}
+
 /// A request that rewords `intended_comment`'s effect to `bytes`.
 fn reworded(bytes: &[u8]) -> EffectRequest {
     EffectRequest::new(
@@ -5150,6 +5252,135 @@ fn a_payload_replacement_that_leaves_a_send_too_few_versions_is_refused() {
         assert_eq!(writes.len(), 1, "by step: {by_step}");
         assert_eq!(writes[0].payload(), b"x", "by step: {by_step}");
     }
+}
+
+/// Each row isolates one condition of `plan_effect`'s owner guard on a stored `Intended` operation. `SlowBlobs`
+/// advances the store clock by one millisecond per put, so an unchanged clock rules out a blob put at the
+/// version bound.
+#[test]
+fn a_replacement_at_its_version_bound_answers_out_of_range_ahead_of_the_owner_guard() {
+    let owner = tod_core::records::DestinationId::new(tod_core::message::OWNER).unwrap();
+    let timed_puts = |rig: &Rig, operation: OperationId, version: u64| {
+        let store = Shifted::at(rig, Key::Operation(operation), version);
+        let destination = Scripted::over(rig, vec![]);
+        let mut ports: Ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        ports.destination = destination.clone();
+        ports.blob_store = Arc::new(SlowBlobs {
+            inner: ports.blob_store.clone(),
+            store: rig.worker_store(),
+            skew: 1,
+        });
+        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        (store, destination, kernel)
+    };
+    let plan = |kernel: &Kernel, lease: &Lease, by_step: bool, request: EffectRequest| {
+        if by_step {
+            let step = Step::new(vec![], vec![], vec![request], StepEnd::Continue);
+            kernel.commit_step(lease, step)
+        } else {
+            kernel.request_effect(lease, request).map(|_| ())
+        }
+    };
+    let rows = [
+        (
+            "a request to owner over a row to tracker",
+            owner.clone(),
+            tracker(),
+            false,
+        ),
+        (
+            "a request to tracker over a row to owner",
+            tracker(),
+            owner.clone(),
+            false,
+        ),
+        (
+            "a request to owner over an owner row of another compartment",
+            owner.clone(),
+            owner.clone(),
+            true,
+        ),
+    ];
+    for (row, requested, stored, moved) in rows {
+        for by_step in [false, true] {
+            let rig = Rig::new();
+            let lease = rig.leased_task("start");
+            let kind = EffectKind::new("notice").unwrap();
+            let request =
+                |bytes: &[u8]| EffectRequest::new(kind.clone(), requested.clone(), bytes.to_vec());
+            let operation = rig.kernel.request_effect(&lease, request(b"x")).unwrap();
+            let mut planted = rig.operation(operation);
+            planted.destination = stored.clone();
+            if moved {
+                let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+                planted.compartment = CompartmentId::of(elsewhere);
+            }
+            rig.put(Record::Operation(planted));
+            let case = format!("{row}, by step: {by_step}");
+            let (by, refusal, bound_rule, at_bound) = if moved {
+                (
+                    "the compartment check",
+                    KernelError::WrongTask,
+                    "the compartment check answers ahead of the version bound",
+                    KernelError::WrongTask,
+                )
+            } else {
+                (
+                    "the owner guard",
+                    KernelError::Unavailable,
+                    "the version bound answers ahead of the owner guard",
+                    KernelError::OutOfRange,
+                )
+            };
+            let rule = format!("with room for a replacement {by} refuses the row");
+            let guarded = plan(&rig.kernel, &lease, by_step, request(b"y"));
+            assert_eq!(guarded, Err(refusal.clone()), "{rule}: {case}");
+            let Record::Scope(bare) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+                panic!("a record other than a scope under the root's key");
+            };
+            let mut granted = bare.clone();
+            granted.authority = granted.authority.with_publish(owner.clone());
+            rig.put(Record::Scope(granted));
+            let rule = format!("under a chain that grants owner {by} refuses the row");
+            let guarded = plan(&rig.kernel, &lease, by_step, request(b"y"));
+            assert_eq!(guarded, Err(refusal), "{rule}: {case}");
+            rig.put(Record::Scope(bare));
+            let (store, destination, kernel) = timed_puts(&rig, operation, u64::MAX - 3);
+            assert_eq!(store.version(), u64::MAX - 3, "{case}");
+            let before = snapshot(rig.observer());
+            let (commits, at) = (store.inner.commits(), rig.observer().now());
+            let bound = plan(&kernel, &lease, by_step, request(b"y"));
+            assert_eq!(bound, Err(at_bound), "{bound_rule}: {case}");
+            let rule = "the answer at the version bound writes nothing";
+            assert_eq!(
+                snapshot(rig.observer()),
+                before,
+                "{rule}: the store, {case}"
+            );
+            let caller = store.inner.commits();
+            assert_eq!(caller, commits, "{rule}: the caller's commits, {case}");
+            let now = rig.observer().now();
+            assert_eq!(now, at, "{rule}: the store clock, so no blob put, {case}");
+            assert_eq!(store.version(), u64::MAX - 3, "{case}");
+            assert_eq!(calls_of(&destination), Vec::<&str>::new(), "{case}");
+        }
+    }
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let kind = EffectKind::new("notice").unwrap();
+    let request = |bytes: &[u8]| EffectRequest::new(kind.clone(), owner.clone(), bytes.to_vec());
+    let operation = rig.kernel.request_effect(&lease, request(b"x")).unwrap();
+    let (store, _, kernel) = timed_puts(&rig, operation, u64::MAX - 4);
+    let at = rig.observer().now().unwrap().as_millis();
+    let rule = "a replacement one version below the bound puts its payload once, and the put moves the clock";
+    assert_eq!(
+        plan(&kernel, &lease, false, request(b"y")),
+        Ok(()),
+        "{rule}"
+    );
+    let now = rig.observer().now().unwrap().as_millis();
+    assert_eq!((now, store.version()), (at + 1, u64::MAX - 3), "{rule}");
 }
 
 #[test]

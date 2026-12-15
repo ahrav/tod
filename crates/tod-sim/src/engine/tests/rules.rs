@@ -98,12 +98,18 @@ fn the_end_point_names_its_first_condition_and_lists_every_violation_and_says_so
         clauses: vec!["I1.e".to_owned()],
     };
     assert_eq!(failure.id, id, "{}", failure.detail);
-    let listed = failure.detail.lines().skip(1).count();
-    let head = format!("{listed} violation(s) at snapshot 2, ");
-    assert!(failure.detail.starts_with(&head), "{}", failure.detail);
-    for line in ["end_intake I1.e: ", "end_work I6.i: planned task 0"] {
-        assert!(failure.detail.contains(line), "{}", failure.detail);
-    }
+    let head = "3 violation(s) at snapshot 2, ";
+    assert!(failure.detail.starts_with(head), "{}", failure.detail);
+    let listed: Vec<&str> = failure.detail.lines().skip(1).collect();
+    assert_eq!(listed.len(), 3, "{}", failure.detail);
+    let held = |line: &str| listed.iter().filter(|listed| **listed == line).count();
+    let delivery =
+        r#"  end_intake I1.e: DeliveryId { source: SourceId("alpha"), key: DeliveryKey("k0") }"#;
+    assert_eq!(held(delivery), 1, "{}", failure.detail);
+    let log = r#"  end_intake I1.e: Some(SourceLog { source: SourceId("alpha"), pushed: [DeliveryKey("k0")], stored: 0, acked: 0 })"#;
+    assert_eq!(held(log), 1, "{}", failure.detail);
+    let planned = "  end_work I6.i: planned task 0";
+    assert_eq!(held(planned), 1, "{}", failure.detail);
     assert!(
         evaluate(&mut report, 3, &point),
         "a point with a violation says so where the report already holds a failure"
@@ -944,10 +950,26 @@ fn episode_2_s_claim_of_a_finished_task_reads_as_moved_and_the_run_passes() {
                 let run = hold(&cell, "run").upgrade().unwrap();
                 let verb = Verb::RegisterWait(correlation());
                 let put = ctx.call(verb, Some(&lease), |_| {
-                    let version = tod_core::ports::record_store::Expect::Version(1);
-                    let refused = put_wait(&run.world, &ports, &lease, &request, false, version);
-                    let absent = CommitError::Conflict(Key::Wait(correlation()));
-                    assert_eq!(refused, Err(absent), "the store holds no such wait");
+                    use tod_core::ports::record_store::{Expect, Record, Transaction};
+                    let task = run.world.task(lease.task).expect("the lease's task");
+                    let wait = tod_core::records::Wait::new(
+                        request.correlation_id,
+                        task.id,
+                        request.trigger,
+                        request.deadline,
+                        request.cancel_rule,
+                        task.scope,
+                        task.compartment,
+                        run.world.store_time(),
+                    );
+                    let cursor = Key::SourceCursor(source(0));
+                    let stored = run.world.read(&cursor).expect("the stored cursor");
+                    let planted = Transaction::new()
+                        .put(Record::Wait(wait), Expect::Absent)
+                        .put(stored, Expect::Absent);
+                    let refused = ports.record_store.commit(planted);
+                    let held = CommitError::Conflict(cursor);
+                    assert_eq!(refused, Err(held), "the store holds the cursor");
                     Ok(())
                 });
                 Some(taken(put))

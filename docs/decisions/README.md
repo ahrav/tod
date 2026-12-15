@@ -23,6 +23,7 @@ line of this file that opens with `- ` is an area:
 - Local blob store
 - Intake spool
 - SQLite record store
+- Operator commands
 - Measures
 - Formal evidence
 - Simulation rig

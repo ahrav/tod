@@ -46,7 +46,11 @@ and counts against its once-per-row-and-slot budget only on an `Ok` answer; the 
 `Confirmed` counts against its once-per-operation-and-slot budget the same way. A cut repeat stays eligible for
 the refilled slot. Each reports `duplicate` where its call answered `Ok` and the store version of the operation
 it names moved inside the call. A receipt recorded again on a `Confirmed` operation writes nothing on the
-reference kernel and reports no word.
+reference kernel. The host step reads the operation's store version ahead of the whole `record_receipt` call and
+behind it, and reports `duplicate` where the call answered `Ok` and the two versions differ. The report's word
+follows the version and not the call's own put: where a callback nested inside the call put the operation again,
+the word is reported although `record_receipt` wrote nothing, and where no commit put the operation inside the
+call, no word is reported.
 
 **The error readings.** The role steps read `moved` from the store after a call for `IllegalTransition` alone:
 the lease's task no longer `Running` for `request_effect` and `commit_step`, and the task `Done` or `Cancelled`

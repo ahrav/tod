@@ -16,6 +16,7 @@
 45 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), on that draft and by that defect, fixed in e6e5606 (pull request 141)
 10 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of 4967d87, whose slots draw their role order; passes at 4967d87 (pull request 141)
 15 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of 4967d87, whose slots draw their role order; passes at 4967d87 (pull request 141)
+199 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of 6e586c5, whose kernel verbs make the merged kernel's port calls; passes at 6e586c5 (pull request 141)
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2

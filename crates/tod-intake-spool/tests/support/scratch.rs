@@ -92,6 +92,7 @@ impl Scratch {
     /// files in it, and returns the directory's path.
     pub fn spool(&mut self, name: &str) -> PathBuf {
         let dir = self.dir(self.root.join(name));
+        self.file(dir.join("spool.lock"));
         self.database(dir.join("spool.db"));
         dir
     }

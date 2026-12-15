@@ -6,11 +6,15 @@ the engine pushes the arrivals that are ready and applies the fault plan's acts 
 (`FaultPlan::between_steps`) at the top frame: refills in list order and clock moves. The idle slice it passes
 marks a slot idle where its last step idled and nothing changed since the pick of that step: no commit,
 acknowledgement or delivery applied, no arrival was pushed, the store clock did not move, no slot was
-refilled and no role step acted, so a change inside an idle step leaves the mark stale and the slot steps again.
+refilled, no role step acted and no slot was crashed, so a change inside an idle step leaves the mark stale and
+the slot steps again.
 A step that acted counts whether it stood at the top frame or was nested, and whether it made a port call, a
 read alone or none: it may have enabled another slot through state the engine does not read, such as a flag
-two roles share. The phase's exit reads the same marks, so the phase ends, and the fault plan refills the slot
-that episode 3 holds, only once every other slot idled behind the last step that acted. After acts that refill
+two roles share. A crash grant that the engine returns to a wrapper counts as well: the step it cuts ends
+through the dead slot with no result of its own, and what that step did ahead of the crash may have enabled
+another slot the same way. The phase's exit reads the same marks, so the phase ends, and the fault plan refills
+the slot that episode 3 holds, only once every other slot idled behind the last step that acted and behind the
+crash itself. After acts that refill
 a slot or move the clock, the engine pushes the arrivals that became ready before it picks. The phase ends at
 `engine::FAULT_BOUND`, 600 port calls, which fails nothing, or when every slot is live and idles on the current
 state after the pushes; a crashed slot keeps the phase going until its refill. A role step that acts with no

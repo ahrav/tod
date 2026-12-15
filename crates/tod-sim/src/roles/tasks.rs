@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use OperationState::{Confirmed, Dispatched, Intended};
 use TaskState::Running;
 use tod_core::ports::record_store::Record;
-use tod_core::predicates::Snapshot;
+use tod_core::predicates::{PlannedTask, Snapshot};
 use tod_core::records::{
     DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, TaskId, TaskState,
+    Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::KernelError;
@@ -21,9 +21,7 @@ use crate::ports::{Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
-use crate::roles::{
-    Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
-};
+use crate::roles::{Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb};
 use crate::slot::{Attempt, SlotContext};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
@@ -104,6 +102,13 @@ pub(crate) fn event_at<'a>(snapshot: &'a Snapshot, of: &DeliveryId) -> Option<&'
     let mut events = snapshot.events().filter(|event| event.delivery_id == *of);
     let first = events.next()?;
     events.next().is_none().then_some(first)
+}
+
+/// The stored task that the first row's event of `planned` is bound to, where that event carries no correlation
+/// id.
+fn task_of<'a>(snapshot: &'a Snapshot, planned: &PlannedTask) -> Option<&'a Task> {
+    let first = event_at(snapshot, &planned.rows.first()?.delivery)?;
+    snapshot.task(first.correlation_id.is_none().then_some(first)?.task?)
 }
 
 /// The plan ordinal of the planned task whose stored task is `task`.
@@ -215,21 +220,31 @@ impl Slot {
         };
         (0..plan.slots).map(slot).collect()
     }
-}
 
-impl Role for Slot {
-    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+    /// `tried` identifies roles by fixed index: 0 for `pump`, 1 for `host`, and 2 for `run`.
+    pub(crate) fn step_noting(
+        &mut self,
+        ctx: &mut SlotContext,
+        mut tried: impl FnMut(&SlotContext, usize, Did),
+    ) -> Result<Did, Failure> {
         for at in order(ctx, KIND_ROLE_ORDER, 3) {
             let did = match at {
                 0 => self.pump.step(ctx)?,
                 1 => self.host.step(ctx)?,
                 _ => self.run.step(ctx)?,
             };
+            tried(ctx, at, did);
             if did == Did::Acted || ctx.is_dead() {
                 return Ok(did);
             }
         }
         Ok(Did::Idle)
+    }
+}
+
+impl Role for Slot {
+    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        self.step_noting(ctx, |_, _, _| ())
     }
 }
 
@@ -320,8 +335,9 @@ impl Host {
     /// reads `Cancelled`, the plan's closing verb; and where the run enables `duplicate`, `record_receipt` once
     /// more for a `Confirmed` operation, once for each operation.
     ///
-    /// A closing verb that returns `Confirmed` counts its `row4` witness where a keyed read of the store after
-    /// the call holds the operation `Confirmed` with the receipt of its held write.
+    /// `Form::Close` earns the verb's `row4` witness when the verb returns `Confirmed` and a subsequent keyed
+    /// read finds the operation `Confirmed` with the held write's receipt. `Form::Again` earns
+    /// `fault.receipt_again` from `record_receipt` under the same answer and read.
     fn receipt(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let snapshot = ctx.world().snapshot();
         let tasks = self.tasks(&snapshot);
@@ -379,14 +395,13 @@ impl Host {
             }
             changed_again(ctx, form == Form::Again, &target, before);
             let counter = match (form, verb) {
-                (Form::Again, _) => Some(witness::RECEIPT_AGAIN),
+                (Form::Again, Closing::RecordReceipt) => Some(witness::RECEIPT_AGAIN),
                 (Form::Close, Closing::RecordReceipt) => Some(witness::ROW_4_RECORD_RECEIPT),
                 (Form::Close, Closing::Reconcile) => Some(witness::ROW_4_RECONCILE),
-                (Form::Late, _) => None,
+                (Form::Late, _) | (Form::Again, Closing::Reconcile) => None,
             };
             let counter = counter.filter(|_| state == Confirmed);
-            let counter =
-                counter.filter(|_| form != Form::Close || stored_with(ctx, &target, &receipt));
+            let counter = counter.filter(|_| stored_with(ctx, &target, &receipt));
             if let Some(counter) = counter {
                 ctx.count(counter);
             }
@@ -537,6 +552,8 @@ impl Run {
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
+    /// A repeat `request_effect` earns `row3.successor` when the call returns `Ok` and the stored payload
+    /// satisfies `succeeds(bytes, &ours)`.
     fn request(
         &mut self,
         ctx: &mut SlotContext,
@@ -557,7 +574,7 @@ impl Run {
             Some(bytes) if ours.contains(bytes) => bytes.clone(),
             _ => ours[0].clone(),
         };
-        let successor = payload.as_ref().is_some_and(|bytes| succeeds(bytes, &ours));
+        let successor = again && payload.as_ref().is_some_and(|bytes| succeeds(bytes, &ours));
         let effect = request(to, bytes);
         let (task, before) = (held.lease.task, stored.map(|held| held.payload_hash));
         let name = if step.is_some() { "step" } else { "request" };
@@ -729,7 +746,7 @@ mod tests {
     };
     use crate::scenarios::tasks::{I2, I2_SHAPE};
     use crate::world::World;
-    use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source};
+    use crate::world::testing::{A, B, Rig, START, arrival, rig, source};
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
@@ -959,6 +976,42 @@ mod tests {
             (Vec::new(), false),
         ] {
             assert_eq!(succeeds(&payload, &ours), counted, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn a_successor_s_credit_is_earned_by_its_own_request_and_by_no_step() {
+        for step in [true, false] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut first = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut first, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let plan = plan(expected.clone(), None);
+            let mut runs = Slot::all(&plan).into_iter().map(|slot| slot.run);
+            let mut ahead = runs.next().expect("the first slot's run step");
+            let mut successor = runs.next().expect("the second slot's run step");
+            assert_eq!(claim(&mut first, &expected), Ok(Did::Acted));
+            assert_eq!(ask(&mut ahead, &mut first, None), Ok(Did::Acted));
+            let built = payload(&first, &world.task_operations(task)[0]).expect("a payload");
+            assert_eq!(built[..16], first.worker().to_bytes(), "step={step}");
+            world.move_store(past(first.lease().expect("a lease").expires_at));
+            let mut second = rig.slot(B, 0);
+            assert_eq!(claim(&mut second, &expected), Ok(Did::Acted));
+            assert_ne!(second.worker(), first.worker(), "step={step}");
+            let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+            let did = ask(&mut successor, &mut second, step.then_some(event));
+            assert_eq!(did, Ok(Did::Acted), "step={step}");
+            let count = |name| second.counters().get(name).copied().unwrap_or(0);
+            let names = [
+                witness::ROW_3_SUCCESSOR,
+                witness::ROW_3_AGAIN,
+                witness::NAMED_STORED,
+            ];
+            let earned = if step { [0, 0, 1] } else { [1, 1, 0] };
+            assert_eq!(names.map(count), earned, "step={step}");
+            assert!(first.counters().is_empty(), "step={step}");
+            rig.engine.release();
         }
     }
 
@@ -1328,9 +1381,12 @@ mod tests {
         rig.engine.release();
     }
 
+    /// The slot handles a repeated receipt through `record_receipt`. If the nested put reopens the operation as
+    /// `Unknown`, the operation ends the call in `Confirmed`.
     #[test]
     fn a_receipt_recorded_again_reports_duplicate_where_the_operation_moved() {
-        for moved in [false, true] {
+        for nested in [None, Some(Confirmed), Some(OperationState::Unknown)] {
+            let moved = nested.is_some();
             let mut rig = rig();
             rig.shared.words.insert(Word::Duplicate);
             let world = Arc::clone(&rig.shared.world);
@@ -1340,15 +1396,35 @@ mod tests {
             let row = &expected.tasks[0].rows[0];
             assert_eq!(step_and_dispatch(&rig, &mut slot, task, row), Confirmed);
             let id = world.task_operations(task)[0].id;
-            if moved {
+            if let Some(state) = nested {
                 let host = Arc::clone(&world);
                 rig.engine.nest(A, before_calls(&rig, A), move || {
-                    put_again(&host, &Key::Operation(id));
+                    let store = host.host().record_store();
+                    let row = store.get(&Key::Operation(id)).unwrap().unwrap();
+                    let Record::Operation(mut held) = row.record().clone() else {
+                        panic!("an operation under its key");
+                    };
+                    held.state = state;
+                    let put = Transaction::new()
+                        .put(Record::Operation(held), Expect::Version(row.version()));
+                    store.commit(put).unwrap();
                 });
             }
             let before = stored(&world, id);
             let mut host = Host::new(plan(expected, None));
+            let first = before_calls(&rig, A);
+            let started = |rig: &Rig| {
+                let receipts = starts(rig, A, |verb| matches!(verb, Verb::RecordReceipt(_)));
+                let reconciles = starts(rig, A, |verb| matches!(verb, Verb::Reconcile(_)));
+                (receipts, reconciles)
+            };
+            assert_eq!(started(&rig), (0, 0), "nested={nested:?}");
             assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "moved={moved}");
+            assert_eq!(started(&rig), (1, 0), "nested={nested:?}: the verb");
+            let drawn = (A, KIND_RECEIPT_VERB, 0);
+            assert!(rig.decisions().contains(&drawn), "nested={nested:?}");
+            let looked = methods_since(&rig, A, first).any(|method| method == Method::Lookup);
+            assert!(!looked, "nested={nested:?}: a destination lookup");
             assert!(
                 rig.engine.unused().is_empty(),
                 "moved={moved}: the nested put"

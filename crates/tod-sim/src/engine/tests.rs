@@ -38,6 +38,7 @@ mod nested;
 
 mod defining_commit;
 mod idle_marks;
+mod witness_table;
 
 type Stepped = Result<Did, crate::report::Failure>;
 
@@ -214,6 +215,16 @@ fn every_seed_of_the_pump_scenario_passes_refills_a_crashed_slot_and_ends_with_e
             "seed {seed}: one premise for each of the eight distinct keys that pumps pushes"
         );
         let records = report.trace.records();
+        let refills = records.iter().enumerate();
+        for (at, refill) in refills.filter(|(_, d)| d.kind == KIND_REFILL) {
+            let picked = records[at..].iter().any(|d| {
+                d.kind == super::KIND_PICK && d.value & 0xffff_ffff == u64::from(refill.slot)
+            });
+            assert!(
+                picked,
+                "seed {seed}: a pick of the refilled slot follows every refill of the run"
+            );
+        }
         let stop = records
             .iter()
             .position(|d| d.kind == KIND_STOP)
@@ -2598,13 +2609,11 @@ fn lost_claim_scenario() -> (Scenario, Arc<Mutex<LostClaim>>) {
     (scenario, seen)
 }
 
-/// The liveness clock advances one millisecond past `expiry` because the lease remains live at `expiry`. In seed
-/// 1114 the fault plan answers slot 1's claim commit with apply-and-fail and later moves the store clock onto
-/// the stored expiry, so the liveness phase starts at that instant with a lease that no slot holds.
+/// The liveness clock advances one millisecond past `expiry` because the lease remains live at `expiry`.
 #[test]
 fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry() {
     use crate::faults::{ANSWERED, KIND_MOVE};
-    let seed = 1114;
+    let seed = 826;
     assert_eq!(crate::seed::cohort(seed), 2, "duplicate and delay");
     let (scenario, seen) = lost_claim_scenario();
     let report = run(scenario, CASE, seed, Oracle::On);
@@ -4395,9 +4404,6 @@ fn bound_by_the_host(
     (host, bound.expect("a new task"))
 }
 
-/// One slot whose one step commits source 0's cursor at `position` through the slot's wrapped record store,
-/// inside an `intake` mark, with one arrival pushed on source 0 ahead of it. Where `store_first` holds, the step
-/// first stores that arrival through an intake.
 fn cursor_at(position: u64, store_first: bool) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     let (hooks, cell) = run_handle();
@@ -4550,6 +4556,67 @@ fn a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the
             );
             assert!(weak.upgrade().is_none(), "{at}: the run frees its adapters");
         }
+    }
+}
+
+#[test]
+fn a_verb_that_asks_for_the_store_s_version_bound_in_a_loop_ends_its_run_at_the_bound() {
+    use crate::liveness::LOCAL_BOUND;
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (hooks, cell) = run_handle();
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let seen = Arc::clone(&counts);
+        let mut done = false;
+        let role = script(move |ctx| {
+            if done {
+                return Ok(Did::Idle);
+            }
+            done = true;
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let bound = ctx.world().host().record_store().max_version();
+            let looped = ctx.call(Verb::Intake(source(0)), None, |_| {
+                let run = hold(&cell, "the run's handle").upgrade();
+                let ahead = run
+                    .expect("the run stands while its step runs")
+                    .local_calls();
+                hold(&seen, "counts").0 = LOCAL_BOUND - ahead;
+                for _ in 0..100_000 {
+                    assert_eq!(ports.record_store.max_version(), bound);
+                    hold(&seen, "counts").1 += 1;
+                }
+                Ok(())
+            });
+            taken(looped).map(|_| Did::Acted)
+        });
+        let (report, weak) = execute(
+            scenario(vec![vec![role]], Vec::new()),
+            CASE,
+            0,
+            oracle,
+            hooks,
+        );
+        let at = format!("oracle {oracle:?}: {}", report.line());
+        let failure = report.failure.as_ref().expect(&at);
+        assert_eq!(
+            failure.id,
+            FailureId::LivenessBound,
+            "{at}: {}",
+            failure.detail
+        );
+        assert!(
+            failure
+                .detail
+                .contains("its bound of 1200 clock and entropy calls and version queries"),
+            "{at}: {}",
+            failure.detail
+        );
+        let (room, answered) = *hold(&counts, "counts");
+        assert!(room > 0, "{at}: the loop starts inside the bound");
+        assert_eq!(
+            answered, room,
+            "{at}: the queries inside the bound are answered and no later one"
+        );
+        assert!(weak.upgrade().is_none(), "{at}: the run frees its adapters");
     }
 }
 

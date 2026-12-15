@@ -28,7 +28,9 @@ repeat budget alone, spent on an `Ok` answer.
 **The duplicate word of a repeated request.** It lands where the payload hash of the row's operation after an
 `Ok` answer differs from the hash before the call. While the slot's fenced call answers `Ok`, no other slot's
 commit replaces that payload, so a nested receipt that confirms the same operation lands no word. The receipt
-recorded again keeps the version rule of the first review entry.
+recorded again keeps the version rule of the first review entry: it reports `duplicate` where the operation's
+store version differs on the two sides of the whole `record_receipt` call, also where a callback nested inside
+the call put the operation again and the call's own commit wrote nothing.
 
 **`row3.successor`.** It counts where the stored payload is another worker's encoding of this task and row:
 the same bytes behind the worker's id as one of this worker's two encodings, and a different id. A payload of

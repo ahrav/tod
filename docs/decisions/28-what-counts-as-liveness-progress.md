@@ -16,9 +16,12 @@ A step that acts with no port call counts one against the liveness bound, so a r
 still ends the run at that bound.
 
 During the fault phase the engine reserves room for the largest possible clock skew because a refill may draw
-a new offset. After the final refill it uses the actual slot offsets. It moves past reachable lease expiries
-and wait deadlines before deciding whether work remains. An open wait with an unreachable deadline fails as
-`not-live`; an unreachable lease expiry alone does not. A valid deadline near the upper limit of an identifier's
+a new offset. After the final refill it uses the actual slot offsets. It moves past each lease expiry and wait
+deadline that `reachable_past` accepts before deciding whether work remains. An instant that `reachable_past`
+refuses gets no move past it, and the last millisecond of the reach is refused as well, since no millisecond
+past it is in reach; the next paragraph gives the move onto a wait's deadline there. An open wait whose refused
+deadline stands at or after the store's time when the phase would end fails as `not-live`; a refused lease
+expiry alone does not. A valid deadline near the upper limit of an identifier's
 timestamp can therefore release work on a run whose slots have no skew.
 
 The reach ends at the last millisecond at which the furthest-ahead slot clock still reads a time an identifier
@@ -28,13 +31,16 @@ store's time stands on its deadline, so in the liveness phase the clock moves on
 roles run there. A wait that is still open with the clock on that deadline fails as `not-live`, and a lease
 expiry at that millisecond gets no move, since a lease is live at its expiry.
 
-For taskless runs, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
+In every run, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
 at the phase boundary or later push, plus six calls for each time a source starts with or returns to a nonempty
 backlog. A source that has no unacknowledged arrival at the phase boundary but still needs the pump, since its
 cursor holds a stored read failure, takes one empty chunk of six calls, which the engine charges there; a
 source with a backlog at the boundary takes no second charge, since its backlog's six calls cover its closing
-empty read. A separate wave can require a separate empty read before the pump returns. The engine takes the greater
-of the planned bound and this intake cost plus one: reaching the bound exactly stops the run. The run-wide cap
+empty read. A separate wave can require a separate empty read before the pump returns. For a taskless run the
+engine takes the greater of the planned bound and this intake cost plus one: reaching the bound exactly stops the
+run. For a run that plans a task it takes the planned bound plus this intake cost, since that run's planned bound
+budgets for its tasks' verbs and holds no call of the pump
+(`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`). The run-wide cap
 still applies. Two deliveries on one source in separate waves can therefore use their full 28 calls.
 
 The engine checks both bounds before every gated call, after every step of either phase, behind a nested step or
@@ -49,5 +55,10 @@ liveness draft's second delta round). The cases
 `a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied` run them with the oracle on and off.
 
 The first failure closes admission to both fallible and infallible port adapters. The clock and entropy wrappers
-share one atomic counter: each admitted call consumes one unit, and a recorded failure closes the counter.
-This keeps a resumed outer verb from consuming another entropy draw after a nested failure.
+and the record store's wrapped version query, `RecordStore::max_version`, share one atomic counter: each
+admitted call consumes one unit, and a recorded failure closes the counter.
+This keeps a resumed outer verb from consuming another entropy draw after a nested failure. The version query
+is the record store's one infallible method. It joined the counter with C7 of the eighth short round on pull
+request 129: until then it reached its adapter behind the run's first failure and counted against no bound.
+`the_version_query_refuses_the_first_call_after_an_oracle_failure` runs the call behind a failure, and
+`a_version_query_asks_the_engine_ahead_of_its_adapter` shows that a refused query reaches no adapter.

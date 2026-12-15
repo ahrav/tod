@@ -137,7 +137,8 @@ impl World {
     ///
     /// # Panics
     ///
-    /// Panics if `start` is outside the id time range or the store refuses a fixture record.
+    /// Panics if `start` is outside the id time range or the store refuses a fixture record, as it does where
+    /// the fixture lists a source twice.
     pub fn new(seed: u64, start: Timestamp, fixture: Fixture) -> Self {
         Self::try_new(seed, start, fixture)
             .expect("a fresh store takes the fixture's records, each source named once")
@@ -213,7 +214,12 @@ impl World {
     }
 
     pub(crate) fn read(&self, key: &Key) -> Option<Record> {
-        stored(self.host.record_store().get(key)).map(Versioned::into_record)
+        self.stored(key).map(Versioned::into_record)
+    }
+
+    /// The record the store holds under `key` with its version, read through the host handle.
+    pub(crate) fn stored(&self, key: &Key) -> Option<Versioned> {
+        stored(self.host.record_store().get(key))
     }
 
     pub(crate) fn task(&self, id: TaskId) -> Option<Task> {
@@ -310,8 +316,8 @@ impl World {
             Some(Record::SourceCursor(cursor)) => cursor.position,
             _ => Position::START,
         };
-        self.pushed_on(source) > length(source, position)
-            || self.host.intake().acked(source) < position
+        let pushed = u64::try_from(self.pushed_on(source)).expect("a count of pushes fits in u64");
+        pushed > position.get() || self.host.intake().acked(source) < position
     }
 
     /// Reports repeats within the slice and against its prefix only when every delivery in the slice has a stored event.
@@ -812,10 +818,10 @@ mod tests {
             World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),
             Err(super::CommitError::Invalid)
         ));
-        // With the other 4,063 destinations at 256 bytes, 211 bytes fills the root body exactly.
-        fixture.destinations[0] = DestinationId::new(&"x".repeat(211)).unwrap();
+        // With the other 4,063 destinations at 256 bytes, 210 bytes fills the root body exactly.
+        fixture.destinations[0] = DestinationId::new(&"x".repeat(210)).unwrap();
         assert!(World::try_new(5, at, fixture.clone()).is_ok());
-        for len in [212, 247] {
+        for len in [211, 246] {
             fixture.destinations[0] = DestinationId::new(&"x".repeat(len)).unwrap();
             assert!(
                 matches!(
@@ -1061,6 +1067,42 @@ mod tests {
         assert_eq!(
             check_state(&snapshot).violations,
             [Violation::new("i1_b", "I1.b", concern)]
+        );
+    }
+
+    #[test]
+    fn a_stored_position_past_u32_max_needs_a_pump_only_with_a_stored_failure() {
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::records::IntakeFailure;
+        let world = World::new(5, START, fixture());
+        for key in ["k1", "k2", "k3"] {
+            world.push(0, arrival(key));
+        }
+        let store = world.host().record_store();
+        let key = Key::SourceCursor(source(0));
+        let row = store.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under the cursor's key");
+        };
+        let far = Position::new(u64::from(u32::MAX) + 2).expect("a position");
+        cursor.position = far;
+        let held = Record::SourceCursor(cursor.clone());
+        let put = Transaction::new().put(held, Expect::Version(row.version()));
+        store.commit(put).expect("the store takes the cursor");
+        let acked = world.host().intake().ack(&source(0), far);
+        acked.expect("the source takes the acknowledgement");
+        assert!(
+            !world.needs_pump(&source(0)),
+            "three pushes against a stored position of u32::MAX + 2, acknowledged at that position"
+        );
+        let error = PortError::new(PortErrorKind::Unavailable, "a failed read");
+        cursor.last_failure = Some(IntakeFailure::new(START, error));
+        let failed = Record::SourceCursor(cursor);
+        let put = Transaction::new().put(failed, Expect::Version(row.version() + 1));
+        store.commit(put).expect("the store takes the cursor");
+        assert!(
+            world.needs_pump(&source(0)),
+            "the same cursor with a stored failure"
         );
     }
 

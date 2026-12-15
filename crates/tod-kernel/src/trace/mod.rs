@@ -1,9 +1,10 @@
 //! The kernel's three trace methods. Each is a host-side write or read with no fence: the host calls them,
 //! supplies each entry's task, scope and compartment in a `TraceContext`, and authorizes every read of a rebuilt
-//! prompt, since no gate check stands in front of a rebuild.
+//! prompt, since no gate check stands in front of a rebuild. Beside the minted writes stand three crate-private
+//! writes at an id the caller passes, which the model path uses for a run's derived ids.
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::record_store::{CommitError, Expect, Record, Transaction, Versioned};
+use tod_core::ports::record_store::{CommitError, Expect, Guard, Record, Transaction, Versioned};
 use tod_core::records::{
     CompartmentId, ContentHash, EvidenceRef, Key, PayloadRef, TraceEntry, TraceId, TraceKind,
 };
@@ -39,14 +40,34 @@ impl Kernel {
         context: &TraceContext,
         manifest: &Manifest,
     ) -> Result<TraceId, KernelError> {
+        let payload = TracePayload::Bytes(self.checked_manifest(context, manifest)?);
+        Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
+    }
+
+    pub(crate) fn request_blob(
+        &self,
+        context: &TraceContext,
+        manifest: &Manifest,
+    ) -> Result<(ContentHash, ContentHash), TraceError> {
+        let bytes = self.checked_manifest(context, manifest)?;
+        let stored = self.ports.blob_store.put(context.compartment, &bytes)?;
+        Ok((stored, ContentHash::of(&bytes)))
+    }
+
+    /// The manifest's bytes, after every part reads in the context's compartment and the parts' summed length
+    /// equals `total_len`.
+    fn checked_manifest(
+        &self,
+        context: &TraceContext,
+        manifest: &Manifest,
+    ) -> Result<Vec<u8>, TraceError> {
         let bytes = manifest.to_bytes().map_err(TraceError::MalformedManifest)?;
         let mut actual: u128 = 0;
         for (index, part) in manifest.parts().iter().enumerate() {
             actual += self.read_part(context.compartment, index, part)?.len() as u128;
         }
         manifest.check_len(actual)?;
-        let payload = TracePayload::Bytes(bytes);
-        Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
+        Ok(bytes)
     }
 
     /// Rebuilds a request's prompt from the stores of the entry's own compartment and returns it only when every
@@ -62,6 +83,11 @@ impl Kernel {
     }
 
     fn rebuild(&self, trace: TraceId) -> Result<Prompt, TraceError> {
+        let entry = self.trace_entry(trace)?;
+        self.rebuild_entry(&entry)
+    }
+
+    pub(crate) fn trace_entry(&self, trace: TraceId) -> Result<TraceEntry, TraceError> {
         let Some(Record::TraceEntry(entry)) = self
             .ports
             .record_store
@@ -70,6 +96,10 @@ impl Kernel {
         else {
             return Err(TraceError::UnknownTrace);
         };
+        Ok(entry)
+    }
+
+    pub(crate) fn rebuild_entry(&self, entry: &TraceEntry) -> Result<Prompt, TraceError> {
         let hash = match entry.payload_ref {
             PayloadRef::Stored(hash) if entry.kind.as_str() == TraceLabel::Request.as_str() => hash,
             _ => return Err(TraceError::NotARequest),
@@ -85,7 +115,7 @@ impl Kernel {
         manifest.rebuild(|index, part| self.read_part(entry.compartment, index, part))
     }
 
-    fn read_part(
+    pub(crate) fn read_part(
         &self,
         compartment: CompartmentId,
         index: usize,
@@ -98,17 +128,19 @@ impl Kernel {
                 _ => return Err(TraceError::ForeignPart(index)),
             },
             EvidenceRef::Trace(id) => match self.part_record(&Key::TraceEntry(id), index)? {
-                Record::TraceEntry(entry) if entry.compartment == compartment => {
-                    match entry.payload_ref {
-                        PayloadRef::Stored(hash) => hash,
-                        PayloadRef::Fetchable { .. } => {
-                            return Err(TraceError::PointerPart(index));
-                        }
-                    }
-                }
+                Record::TraceEntry(entry) => stored_hash(&entry, compartment, index)?,
                 _ => return Err(TraceError::ForeignPart(index)),
             },
         };
+        self.verified_blob(compartment, index, hash)
+    }
+
+    pub(crate) fn verified_blob(
+        &self,
+        compartment: CompartmentId,
+        index: usize,
+        hash: ContentHash,
+    ) -> Result<Vec<u8>, TraceError> {
         let bytes = self
             .ports
             .blob_store
@@ -135,14 +167,93 @@ impl Kernel {
         kind: TraceKind,
         payload: TracePayload,
     ) -> Result<TraceId, TraceError> {
-        let payload_ref = match payload {
+        let payload_ref = self.payload_ref(context, payload)?;
+        let id = TraceId::mint(self.ports.clock.now(), self.ports.entropy.next_u128())
+            .ok_or(TraceError::IdUnavailable)?;
+        let put = self.entry_put(Transaction::new(), id, context, kind, payload_ref)?;
+        self.ports
+            .record_store
+            .commit(put)
+            .map_err(commit_refusal)?;
+        Ok(id)
+    }
+
+    /// `record_trace` of `bytes` at `id` in place of a minted id, committed with a check that each entry of
+    /// `absent` is still absent.
+    pub(crate) fn write_entry_at(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        bytes: &[u8],
+        absent: &[TraceId],
+    ) -> Result<Written, TraceError> {
+        let guards = absent.iter().fold(Transaction::new(), |tx, &id| {
+            tx.check(Key::TraceEntry(id), Expect::Absent)
+        });
+        self.write_guarded_entry(id, context, kind, bytes, &guards)
+    }
+
+    pub(crate) fn write_guarded_entry(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        bytes: &[u8],
+        guards: &Transaction,
+    ) -> Result<Written, TraceError> {
+        let stored = self.ports.blob_store.put(context.compartment, bytes)?;
+        self.commit_entry(id, context, kind, stored, guards)
+    }
+
+    pub(crate) fn commit_entry(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        stored: ContentHash,
+        guards: &Transaction,
+    ) -> Result<Written, TraceError> {
+        let payload_ref = PayloadRef::Stored(stored);
+        let put = self.entry_put(guards.clone(), id, context, kind, payload_ref)?;
+        match self.ports.record_store.commit(put) {
+            Ok(()) => Ok(Written::New),
+            Err(CommitError::Conflict(key)) if key == Key::TraceEntry(id) => Ok(Written::Taken),
+            Err(CommitError::Fenced(_)) => Ok(Written::Fenced),
+            Err(CommitError::Conflict(key))
+                if guards
+                    .guards()
+                    .iter()
+                    .any(|guard| matches!(guard, Guard::Check(check, _) if check == &key)) =>
+            {
+                Ok(Written::Guarded(key))
+            }
+            Err(error) => Err(commit_refusal(error)),
+        }
+    }
+
+    fn payload_ref(
+        &self,
+        context: &TraceContext,
+        payload: TracePayload,
+    ) -> Result<PayloadRef, TraceError> {
+        Ok(match payload {
             TracePayload::Bytes(bytes) => {
                 PayloadRef::Stored(self.ports.blob_store.put(context.compartment, &bytes)?)
             }
             TracePayload::Pointer { locator, hash } => PayloadRef::Fetchable { locator, hash },
-        };
-        let id = TraceId::mint(self.ports.clock.now(), self.ports.entropy.next_u128())
-            .ok_or(TraceError::IdUnavailable)?;
+        })
+    }
+
+    /// The put of the entry at `id` under `Expect::Absent`, its `created_at` from the record store's clock.
+    fn entry_put(
+        &self,
+        transaction: Transaction,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        payload_ref: PayloadRef,
+    ) -> Result<Transaction, TraceError> {
         let mut entry = TraceEntry::new(
             id,
             context.task,
@@ -158,13 +269,32 @@ impl Kernel {
         entry
             .instruction_version
             .clone_from(&context.instruction_version);
-        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
-        self.ports
-            .record_store
-            .commit(put)
-            .map_err(commit_refusal)?;
-        Ok(id)
+        Ok(transaction.put(Record::TraceEntry(entry), Expect::Absent))
     }
+}
+
+pub(crate) fn stored_hash(
+    entry: &TraceEntry,
+    compartment: CompartmentId,
+    index: usize,
+) -> Result<ContentHash, TraceError> {
+    match entry.payload_ref {
+        _ if entry.compartment != compartment => Err(TraceError::ForeignPart(index)),
+        PayloadRef::Stored(hash) => Ok(hash),
+        PayloadRef::Fetchable { .. } => Err(TraceError::PointerPart(index)),
+    }
+}
+
+/// The outcome of a commit at a given trace id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The commit applied.
+    New,
+    /// The store reported a conflict on the entry's own key.
+    Taken,
+    Guarded(Key),
+    /// The store's fence refused the lease token of the commit's guards.
+    Fenced,
 }
 
 /// `Conflict`, `Fenced` and `Invalid` leave every record unchanged, so they are `Refused`. `Unavailable` can be a
@@ -177,6 +307,15 @@ fn commit_refusal(error: CommitError) -> TraceError {
         _ => PortErrorKind::OutcomeUnknown,
     };
     TraceError::Port(PortError::new(kind, &error.to_string()))
+}
+
+/// The model path's trace refusal: a port failure keeps its kind and loses its detail, so no adapter's text
+/// leaves the path, and every other trace refusal stands as given.
+pub(crate) fn kind_only(error: TraceError) -> KernelError {
+    KernelError::Trace(match error {
+        TraceError::Port(failure) => TraceError::Port(PortError::new(failure.kind(), "")),
+        other => other,
+    })
 }
 
 impl From<TraceError> for KernelError {
@@ -198,14 +337,15 @@ mod tests {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind,
-        EvidenceRef, InstructionVersion, Key, Locator, ModelVersion, PayloadRef, RunId, ScopeId,
-        SourceId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
+        EvidenceRef, FencingToken, InstructionVersion, Key, Locator, ModelVersion, PayloadRef,
+        RunId, ScopeId, SourceId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
     };
     use tod_core::trace::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError,
         TraceLabel, TracePayload,
     };
 
+    use super::Written;
     use crate::{Kernel, KernelError};
 
     fn at(millis: u64) -> Timestamp {
@@ -332,10 +472,11 @@ mod tests {
     }
 
     /// A record port over an in-memory store that, when armed, applies a commit and then answers `Unavailable`,
-    /// fails `get` for one key, or fails `now`.
+    /// answers one commit with a given refusal and applies nothing, fails `get` for one key, or fails `now`.
     struct Flaky {
         inner: Arc<dyn RecordStore>,
         lose_reply: Mutex<bool>,
+        refuse_commit: Mutex<Option<CommitError>>,
         fail_get: Mutex<Option<Key>>,
         fail_now: Mutex<bool>,
         attempts: Mutex<usize>,
@@ -348,6 +489,7 @@ mod tests {
             Arc::new(Self {
                 inner,
                 lose_reply: Mutex::new(false),
+                refuse_commit: Mutex::new(None),
                 fail_get: Mutex::new(None),
                 fail_now: Mutex::new(false),
                 attempts: Mutex::new(0),
@@ -356,6 +498,10 @@ mod tests {
     }
 
     impl RecordStore for Flaky {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             if *locked(&self.fail_now) {
                 return Err(PortError::new(PortErrorKind::Unavailable, READ_FAILED));
@@ -428,6 +574,9 @@ mod tests {
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
             *locked(&self.attempts) += 1;
+            if let Some(refusal) = locked(&self.refuse_commit).take() {
+                return Err(refusal);
+            }
             self.inner.commit(transaction)?;
             if *locked(&self.lose_reply) {
                 return Err(CommitError::Unavailable);
@@ -638,6 +787,53 @@ mod tests {
             memory.ports().blob_store.get(home.compartment, &hash),
             Ok(Some(b"landed".to_vec()))
         );
+    }
+
+    #[test]
+    fn a_write_at_an_id_names_the_key_its_commit_met() {
+        let memory = InMemoryPorts::new(3);
+        let flaky = Flaky::over(memory.ports().record_store);
+        let ports = Ports {
+            record_store: flaky.clone(),
+            ..memory.ports()
+        };
+        let kernel = kernel(ports);
+        let home = context(1);
+        let id = |draw| TraceId::mint(at(1), draw).expect("time 1 has ids");
+        let (own, guard, free, other) = (id(1), id(2), id(3), id(4));
+        let write = |id, absent: &[TraceId]| {
+            kernel.write_entry_at(id, &home, TraceLabel::Input.kind(), b"x", absent)
+        };
+        assert_eq!(write(guard, &[]), Ok(Written::New));
+        let met = Key::TraceEntry(guard);
+        assert_eq!(write(own, &[free, guard]), Ok(Written::Guarded(met)));
+        assert_eq!(write(own, &[free]), Ok(Written::New));
+        assert_eq!(write(own, &[free]), Ok(Written::Taken));
+        assert_eq!(entries(memory.record_store()).len(), 2);
+
+        let task = Key::Task(home.task);
+        let guarded = |guards: Transaction| {
+            kernel.write_guarded_entry(free, &home, TraceLabel::Input.kind(), b"x", &guards)
+        };
+        let versioned = Transaction::new().check(task.clone(), Expect::Version(7));
+        assert_eq!(guarded(versioned), Ok(Written::Guarded(task)));
+        let fenced = Transaction::new().fence(home.task, FencingToken::INITIAL);
+        assert_eq!(guarded(fenced), Ok(Written::Fenced));
+        assert_eq!(entries(memory.record_store()).len(), 2);
+
+        // A store that names a key the commit holds neither as its entry nor as a guard.
+        for key in [Key::TraceEntry(other), Key::Task(home.task)] {
+            let conflict = CommitError::Conflict(key);
+            let detail = conflict.to_string();
+            *locked(&flaky.refuse_commit) = Some(conflict);
+            assert_eq!(
+                write(free, &[own]),
+                Err(TraceError::Port(PortError::new(
+                    PortErrorKind::Refused,
+                    &detail
+                )))
+            );
+        }
     }
 
     #[test]

@@ -22,8 +22,9 @@ by its own assertion with the text that `run_case` returns; no test uses `#[shou
 - `witness::dev_seeds_reach_every_witness` calls `report::sweep` over this file's cases with the oracle seed 0
   and asserts that nothing is missing or unequal.
 
-The file's `plan` module checks the plan's sizes over seeds 0 to 63 and replays, with the oracle on, the seeds
-that failed while this ticket was built, since the seed list does not stand on this branch's base. Each failed
+The file's `plan` module checks the plan's sizes over seeds 0 to 63 and replays, with the oracle on, seeds
+that failed while this ticket was built. The five seeds of that failure, 31, 45, 10, 15 and 199, stand in
+`sim/seeds.txt`, where the gate's seed run replays them. Each failed
 with `end_work` or `end_operations` where the liveness phase ended with the store clock on a stored lease
 expiry; the liveness phase now counts an instant equal to the store's time
 (`28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`), and each passes.

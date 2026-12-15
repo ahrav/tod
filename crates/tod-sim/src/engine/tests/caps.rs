@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use tod_core::predicates::Tally;
 
 use super::{
-    CASE, Did, FailureId, Oracle, Phase, Push, RecordKind, SlotId, arrival, execute, hold,
-    one_arrival, run_handle, scenario, script, source, violation, wrappers,
+    CASE, Did, FailureId, Oracle, Phase, Push, RecordKind, RecordStore, SlotId, arrival, execute,
+    hold, one_arrival, run_handle, scenario, script, source, violation, wrappers,
 };
 use crate::liveness::{LOCAL_BOUND, RUN_BOUND};
 use crate::ports::Verb;
@@ -51,6 +51,45 @@ fn clock_and_entropy_refuse_the_first_call_after_an_oracle_failure() {
         );
         assert_eq!(stage.load(Ordering::Relaxed), 1);
     }
+}
+
+#[test]
+fn the_version_query_refuses_the_first_call_after_an_oracle_failure() {
+    let (mut hooks, cell) = run_handle();
+    hooks.check = Some(Box::new(|_, _, ordinal| {
+        if ordinal == 2 {
+            violation("T.stop")
+        } else {
+            Tally::default()
+        }
+    }));
+    let stage = Arc::new(AtomicU8::new(0));
+    let seen = Arc::clone(&stage);
+    let role = script(move |ctx| {
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let bound = ctx.world().host().record_store().max_version();
+        assert_eq!(ports.record_store.max_version(), bound);
+        seen.store(1, Ordering::Relaxed);
+        let _ = ctx.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 1));
+        assert!(run.failed());
+        seen.store(2, Ordering::Relaxed);
+        let _ = ports.record_store.max_version();
+        seen.store(3, Ordering::Relaxed);
+        Ok(Did::Idle)
+    });
+    let (report, _) = execute(
+        scenario(vec![vec![role]], one_arrival()),
+        CASE,
+        0,
+        Oracle::On,
+        hooks,
+    );
+    assert_eq!(
+        report.failure.unwrap().id,
+        FailureId::Clause("T.stop".into())
+    );
+    assert_eq!(stage.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -231,8 +270,10 @@ struct Nested {
 
 /// Slot 0 commits source 1's stored cursor again and again through its wrapped store, inside an `intake` mark,
 /// until the run fails. Slot 1's step, nested in one of those commits, scans the store until the run's count of
-/// port calls stands at the cap, reads the cursor's version and returns `Acted`. With the oracle on, a check of
-/// the test's own fails each snapshot taken once that step returned.
+/// port calls stands at the cap, reads the cursor's version and returns `Acted`. Each of the two loops takes at
+/// most `RUN_BOUND` turns and then asserts the state it was to reach, so a run whose count stops advancing
+/// fails the case. With the oracle on, a check of the test's own fails each snapshot taken once that step
+/// returned.
 fn nested_at_the_cap() -> (crate::scenarios::Scenario, super::Hooks, Nested) {
     use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
     let (mut hooks, cell) = run_handle();
@@ -259,7 +300,10 @@ fn nested_at_the_cap() -> (crate::scenarios::Scenario, super::Hooks, Nested) {
         let ports = wrappers(&outer_cell, ctx, SlotId(0));
         mark.store(true, Ordering::Relaxed);
         let _ = ctx.call(Verb::Intake(source(1)), None, |_| {
-            while !run.failed() {
+            for _ in 0..RUN_BOUND {
+                if run.failed() {
+                    break;
+                }
                 let store = run.world().host().record_store();
                 let row = store
                     .get(&cursor_key())
@@ -269,6 +313,10 @@ fn nested_at_the_cap() -> (crate::scenarios::Scenario, super::Hooks, Nested) {
                     Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
                 let _ = ports.record_store.commit(put);
             }
+            assert!(
+                run.failed(),
+                "slot 0's commits end at the run's failure inside {RUN_BOUND} commits"
+            );
             Ok(())
         });
         mark.store(false, Ordering::Relaxed);
@@ -282,9 +330,17 @@ fn nested_at_the_cap() -> (crate::scenarios::Scenario, super::Hooks, Nested) {
         let run = hold(&inner_cell, "the run's handle").upgrade();
         let run = run.expect("the run stands while its step runs");
         let ports = wrappers(&inner_cell, ctx, SlotId(1));
-        while run.spent() < RUN_BOUND {
+        for _ in 0..RUN_BOUND {
+            if run.spent() >= RUN_BOUND {
+                break;
+            }
             let _ = ports.record_store.scan(RecordKind::Task);
         }
+        assert!(
+            run.spent() >= RUN_BOUND,
+            "slot 1's scans bring the run's count of port calls to the cap: {}",
+            run.spent()
+        );
         let row = ctx.world().host().record_store().get(&cursor_key());
         let stored = row.expect("a read").expect("the cursor").version();
         *hold(&seen, "version") = Some(stored);
