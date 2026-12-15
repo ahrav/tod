@@ -275,6 +275,16 @@ mod acceptance {
                     memory.remember(later).expect("a later claim is kept");
                 }
                 facts.assert_each_rotation(&memory, 4, |recall| {
+                    for (fact, state, evidence) in [
+                        (LATER_DISPUTED, ClaimState::Disputed, &[e2][..]),
+                        (LATER_CLAIMED, ClaimState::Claimed, &[e3, e2][..]),
+                    ] {
+                        let later = recall
+                            .iter()
+                            .find(|claim| claim.id == facts.ids[fact])
+                            .unwrap();
+                        assert_eq!((later.state, later.evidence.as_slice()), (state, evidence));
+                    }
                     let both: Vec<Claim> = recall
                         .iter()
                         .filter(|claim| claim.state == ClaimState::Disputed)

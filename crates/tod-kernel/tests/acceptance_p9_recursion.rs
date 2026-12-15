@@ -291,8 +291,12 @@ impl ModelAccess for Flagging {
         let answer = self.stand_in.call(correlation, request)?;
         let marker = MARKER.as_bytes();
         let flag = |line: &[u8]| u8::from(line.windows(marker.len()).any(|word| word == marker));
-        let lines = data(request).split_inclusive(|&byte| byte == b'\n');
-        let flags: Vec<u8> = lines.map(flag).take(request.max_output as usize).collect();
+        let mut lines = data(request).split_inclusive(|&byte| byte == b'\n');
+        let flags: Vec<u8> = lines
+            .by_ref()
+            .take(request.max_output as usize)
+            .map(flag)
+            .collect();
         let output = flags.len() as u64;
         let prompt = request.prompt.len() as u64;
         Ok(ModelAnswer {
@@ -302,7 +306,11 @@ impl ModelAccess for Flagging {
                 ..answer.usage
             },
             output: flags,
-            stop: StopReason::End,
+            stop: if lines.next().is_some() {
+                StopReason::OutputLimit
+            } else {
+                StopReason::End
+            },
             model: answer.model,
         })
     }
@@ -535,9 +543,9 @@ struct Arm {
 fn arm(fixture: &Fixture, plan: &[Range<usize>]) -> Arm {
     let world = World::new(fixture);
     let found = Arc::new(Mutex::new(BTreeSet::new()));
-    let (plan, handle) = (plan.to_vec(), found.clone());
+    let (peer_plan, handle) = (plan.to_vec(), found.clone());
     world.runner.on_submit(Box::new(move |_| {
-        let plan = plan.clone().into_iter();
+        let plan = peer_plan.clone().into_iter();
         let found = handle.clone();
         Box::new(Reader {
             plan,
@@ -554,6 +562,20 @@ fn arm(fixture: &Fixture, plan: &[Range<usize>]) -> Arm {
         spent: Cost::from_billionths(0),
     };
     host.serve();
+    let log = world.runner.log(fixture.run);
+    let asked = log
+        .iter()
+        .filter(|event| matches!(event, RunEvent::Asked(_)))
+        .count();
+    let reads = plan
+        .iter()
+        .take(asked)
+        .flat_map(|slice| slice.clone())
+        .map(|at| (world.compartment, world.addresses[at]));
+    assert!(
+        locked(&world.blobs.gets).iter().copied().eq(reads),
+        "the host reads exactly the blobs of the requested slices in order"
+    );
     let spent = host.spent;
     let sent = world
         .model
@@ -565,7 +587,7 @@ fn arm(fixture: &Fixture, plan: &[Range<usize>]) -> Arm {
     Arm {
         found: locked(&found).clone(),
         spent,
-        log: world.runner.log(fixture.run),
+        log,
         sent,
         quoted: locked(&world.model.quoted).clone(),
         scope: world.scope_row(fixture.scope),
@@ -612,7 +634,8 @@ mod acceptance {
                 max_output: fixture.items.len() as u32,
             };
             let quote = model.quote(&fixture.model, whole.len() as u64, request.max_output);
-            let refused = model.call(fixture.run, &request);
+            let oversized = CorrelationId::mint(AT, 0).unwrap();
+            let refused = model.call(oversized, &request);
             let fault = refused.expect_err("one call on the whole history").fault();
             assert_eq!(
                 fault,
@@ -635,7 +658,7 @@ mod acceptance {
                 max_output: fixture.slices[0].len() as u32,
                 ..request
             };
-            let repeat = model.call(fixture.run, &fitting);
+            let repeat = model.call(oversized, &fitting);
             let fault = repeat
                 .expect_err("a fitting call under the refused id")
                 .fault();
@@ -645,9 +668,12 @@ mod acceptance {
                 "a call under a spent id is invalid"
             );
             let fresh = CorrelationId::mint(AT, 1).unwrap();
-            assert!(
-                model.call(fresh, &fitting).is_ok(),
-                "a fitting call answers"
+            assert_eq!(
+                model
+                    .call(fresh, &fitting)
+                    .expect("a fitting call answers")
+                    .stop,
+                StopReason::End
             );
             let repeat = model.call(fresh, &request);
             let fault = repeat
@@ -710,6 +736,11 @@ mod acceptance {
                 let id = CorrelationId::mint(AT, draw).unwrap();
                 let answer = model.call(id, &unshaped).expect("a fitting call answers");
                 assert_eq!(
+                    answer.stop,
+                    StopReason::OutputLimit,
+                    "one data line remains beyond the output limit"
+                );
+                assert_eq!(
                     answer.output,
                     lines[..first_slice.len()],
                     "offsets out of shape leave the whole prompt as data, cut at the output limit"
@@ -733,6 +764,28 @@ mod acceptance {
             assert!(
                 matches!(reader.next(Some(&denied)), PeerMove::Exit),
                 "the run exits at a refusal with slices left in its plan"
+            );
+
+            let world = World::new(&fixture);
+            world
+                .model
+                .stand_in
+                .fail_next(ModelError::new(ModelFault::Server, "billed attempt"));
+            let mut host = Host {
+                world: &world,
+                fixture: &fixture,
+                spent: Cost::from_billionths(0),
+            };
+            let request =
+                RunRequest::ModelCall([0, first_slice.end as u64].map(u64::to_le_bytes).concat());
+            assert_eq!(
+                host.subcall(1, &request),
+                RunReply::Refused(RunRefusal::Invalid)
+            );
+            assert_eq!(
+                host.spent,
+                fixture.quote(first_slice),
+                "a server fault charges the full quote"
             );
 
             let slices = &fixture.slices;
