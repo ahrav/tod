@@ -8,7 +8,7 @@ use tod_core::records::{
     CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task, TaskId,
     TaskState, Wait, WaitState,
 };
-use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
+use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
 use crate::ledger::{has_version_room, operation_id};
 use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
@@ -65,6 +65,7 @@ fn is_refusal(error: &KernelError) -> bool {
         | KernelError::NotFound(_)
         | KernelError::Unproven(_) => true,
         KernelError::NotBuilt
+        | KernelError::Refused
         | KernelError::Denied(_)
         | KernelError::LeaseLost
         | KernelError::LeaseHeld
@@ -765,20 +766,6 @@ impl Kernel {
             return Ok(Plan::Done(false));
         }
         Ok(Plan::Commit(transaction, true))
-    }
-}
-
-#[expect(
-    unused_variables,
-    reason = "run_tool stays NotBuilt through the reference kernel and reads no parameter"
-)]
-impl Kernel {
-    pub fn run_tool(
-        &self,
-        lease: &Lease,
-        request: ToolRequest,
-    ) -> Result<CorrelationId, KernelError> {
-        Err(KernelError::NotBuilt)
     }
 }
 

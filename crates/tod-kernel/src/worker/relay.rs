@@ -185,6 +185,7 @@ const fn map(
         KernelError::Contended => Ok(RunRefusal::Busy),
         KernelError::OutcomeUnknown | KernelError::Unavailable => Ok(RunRefusal::OutcomeUnknown),
         KernelError::NotBuilt
+        | KernelError::Refused
         | KernelError::LeaseHeld
         | KernelError::SourceUnreadable
         | KernelError::NotFound(_)

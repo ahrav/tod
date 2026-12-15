@@ -13,6 +13,7 @@ use tod::stores;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
 use tod_core::ports::clock::{Clock, InMemoryClock};
+use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::{Destination, InMemoryDestination};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::{Batch, InMemoryIntake, Intake};
@@ -21,6 +22,7 @@ use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
     Record, RecordKind, RecordStore, Transaction, Versioned,
 };
+use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Alert, Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
@@ -458,12 +460,15 @@ struct Memory {
     entropy: Arc<Counted<InMemoryEntropy>>,
     intake: Arc<Counted<InMemoryIntake>>,
     destination: Arc<Counted<InMemoryDestination>>,
+    sandbox: Arc<InMemorySandbox>,
+    compute: Arc<InMemoryCompute>,
 }
 
 impl Memory {
     fn new(at: Timestamp) -> Self {
         let records = InMemoryRecordStore::new();
         records.set(at);
+        let compute = Arc::new(InMemoryCompute::default());
         Self {
             records,
             blobs: Arc::new(InMemoryBlobStore::new()),
@@ -471,6 +476,8 @@ impl Memory {
             entropy: Counted::new(InMemoryEntropy::new(0)),
             intake: Counted::new(InMemoryIntake::new()),
             destination: Counted::new(InMemoryDestination::new()),
+            sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+            compute,
         }
     }
 
@@ -487,6 +494,8 @@ impl Memory {
             entropy: self.entropy.clone(),
             intake: self.intake.clone(),
             destination: self.destination.clone(),
+            sandbox: self.sandbox.clone(),
+            compute: self.compute.clone(),
             model_access: Arc::new(InMemoryModelAccess::default()),
         }
     }
