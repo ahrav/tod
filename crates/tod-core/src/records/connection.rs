@@ -3,7 +3,9 @@ use super::{
     SchemaVersion, ScopeId, Timestamp,
 };
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize)]
+/// Each `Connection` has its own admission state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionState {
     Proposed,
     Admitted,
@@ -11,7 +13,9 @@ pub enum ConnectionState {
     Revoked,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+/// A serialized `Connection` identifies credentials solely by reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
     pub id: ConnectionId,
     pub connector: ConnectorName,

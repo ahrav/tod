@@ -5,7 +5,7 @@ mod connections {
     use tod::connections::{Error, INTAKE, TRACKER, store_admitted};
     use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
     use tod_core::ports::record_store::{
-        CommitError, InMemoryRecordStore, Record, RecordKind, RecordStore,
+        CommitError, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
     };
     use tod_core::records::{
         CompartmentId, Connection, ConnectionId, ConnectionState, ConnectorName, ConnectorVersion,
@@ -78,6 +78,28 @@ mod connections {
         }
     }
 
+    fn repeat_attempts_no_commit(handle: &InMemoryRecordStore, blobs: &dyn BlobStore, case: &str) {
+        let applied = handle.commits();
+        handle.kill_after(applied);
+        assert_eq!(write(handle, blobs), Ok(0), "{case}: the repeat");
+        assert_eq!(
+            handle.commits(),
+            applied,
+            "{case}: the repeat applies no commit"
+        );
+        assert!(!handle.killed(), "{case}: the repeat attempts no commit");
+        let control = handle.commit(Transaction::new());
+        assert_eq!(
+            control,
+            Err(CommitError::Unavailable),
+            "{case}: the armed kill"
+        );
+        assert!(
+            handle.killed(),
+            "{case}: the armed kill fires at the next commit"
+        );
+    }
+
     fn manifests_read_back(records: &dyn RecordStore, blobs: &dyn BlobStore) {
         for (id, _, manifest) in ROWS {
             let connection = stored(records, id);
@@ -116,8 +138,7 @@ mod connections {
             assert_eq!(writer.commits(), 1, "{case}: one commit");
             as_built(&records, Timestamp::from_millis(MOVED_TO), &case);
             manifests_read_back(&records, &blobs);
-            assert_eq!(write(&writer, &blobs), Ok(0), "{case}: the second call");
-            assert_eq!(writer.commits(), 1, "{case}: the repeat commits nothing");
+            repeat_attempts_no_commit(&writer, &blobs, &case);
         }
     }
 
@@ -158,8 +179,7 @@ mod connections {
             "a completed kill",
         );
         manifests_read_back(&records, &blobs);
-        assert_eq!(write(&second, &blobs), Ok(0), "the repeat commits nothing");
-        assert_eq!(second.commits(), 1, "the repeat's count");
+        repeat_attempts_no_commit(&second, &blobs, "a completed kill");
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
@@ -171,7 +191,7 @@ mod connections {
         use tod_core::ports::record_store::RecordStore;
         use tod_core::records::CompartmentId;
 
-        use super::{ROWS, expected, key, manifests_read_back, put_by_hand, scope, stored, write};
+        use super::{ROWS, as_built, key, manifests_read_back, put_by_hand, scope, stored, write};
 
         fn names(dir: &Path) -> Vec<String> {
             let entries = fs::read_dir(dir).expect("the directory reads");
@@ -203,12 +223,7 @@ mod connections {
         }
 
         fn same_but_the_time(records: &dyn RecordStore, case: &str) {
-            let at = stored(records, ROWS[0].0).created_at;
-            for (id, connector, manifest) in ROWS {
-                let row = stored(records, id);
-                assert_eq!(row.created_at, at, "{case}: {id} holds the call's one time");
-                assert_eq!(row, expected(id, connector, manifest, at), "{case}: {id}");
-            }
+            as_built(records, stored(records, ROWS[0].0).created_at, case);
         }
 
         #[test]

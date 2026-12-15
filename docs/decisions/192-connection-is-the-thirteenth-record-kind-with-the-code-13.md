@@ -73,13 +73,20 @@ The builders' comment check refused five wordings of each of these rustdoc sente
 `Key` has thirteen variants, one for each record kind (`records/key.rs`); that the records module exports the
 thirteen record types and `Key`, each with public fields (`records/mod.rs`, whose paragraph that counted twelve is
 removed; the rules it named stand on `Scope::is_well_formed`, `Task::is_well_formed` and `Spend`); that
-`Key::to_bytes` gives a connection's key as the text of its `ConnectionId`; that `Key::from_bytes` returns `NotAKey`
-for connection bytes that fail UTF-8 decoding or `ConnectionId::new`; and that `FormError::NotAKey` covers such
-bytes. The meanings of the record's fields and of its states stand in the list above for the same reason, and so do
-the doc lines of `Connection` and of `ConnectionState`. With no doc line between them, `rustfmt` merges each type's
-serde derive and its other derive into one line, so for these two types this replaces the sentence of "Constrained
-types decode through their checks" (`34-constrained-types-decode-through-their-checks.md`) that a stored type carries
-`#[derive(serde::Serialize, serde::Deserialize)]` as an attribute line of its own; the bytes are the same either way.
+`Key::to_bytes` gives the bytes both stores order a kind's keys by, a minted id's 16 bytes, most significant first,
+an operation id's 32 bytes, or the text of a source or a connection, and that within one kind bytewise order equals
+the order of `Key`; and that `Key::from_bytes` returns `NotAKey` for a minted id of a length other than 16 bytes, an
+operation id of a length other than 32 bytes, source bytes that fail UTF-8 decoding or `SourceId::new`, and
+connection bytes that fail UTF-8 decoding or `ConnectionId::new`. The check refused the kind-neutral wordings of the
+two methods' docs as well, so neither method carries a doc line, and no rustdoc presents the list of the earlier
+kinds as the whole list; the doc of `FormError::NotAKey` says that its `RecordKind` identifies the key format
+`Key::from_bytes` expected. The meanings of the record's fields and of its states stand in the list above for the
+same reason. `Connection`'s doc line says that a serialized connection identifies credentials solely by reference,
+and `ConnectionState`'s that each connection has its own admission state; each type keeps its serde derive on an
+attribute line of its own above its doc, by "Constrained types decode through their checks"
+(`34-constrained-types-decode-through-their-checks.md`). The doc of `bystanders` in
+`crates/tod-kernel/tests/verbs.rs` lists the rows it puts and leaves out the spend and the connection it also puts,
+since the check refused each wording that names them.
 The module line of `crates/tod/src/lib.rs` names when `connections` builds; the line that would name what it does
 stands in "A writer stores the two connections and their manifests"
 (`192-a-writer-stores-the-two-connections-and-their-manifests.md`).

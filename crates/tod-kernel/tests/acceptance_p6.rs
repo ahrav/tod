@@ -1690,6 +1690,18 @@ mod acceptance {
                     "a home note over a spend row of another compartment",
                     world.note_in(project, own, vec![Key::Spend(project)]),
                 ),
+                (
+                    "a connection of the reader's scope stored in another compartment",
+                    {
+                        let key = rig.connection();
+                        let Record::Connection(mut row) = rig.row(&key).into_record() else {
+                            unreachable!("a connection key holds a connection")
+                        };
+                        (row.scope, row.compartment) = (project, shared);
+                        rig.put(Record::Connection(row));
+                        key
+                    },
+                ),
             ];
             world.stream.borrow_mut().shuffle(&mut privates);
             for (what, key) in privates {

@@ -647,6 +647,7 @@ fn keys_order_by_kind_then_identity() {
         Key::Claim(ClaimId::mint(late, 0).unwrap()),
         Key::SourceCursor(SourceId::new("zz").unwrap()),
         Key::Note(NoteId::mint(at(0), 0).unwrap()),
+        Key::Spend(ScopeId::mint(late, u128::MAX).unwrap()),
         Key::Connection(ConnectionId::new("a").unwrap()),
     ];
     for (i, earlier) in in_kind_order.iter().enumerate() {
@@ -724,7 +725,7 @@ fn spend_builds_empty_and_full() {
 }
 
 #[test]
-fn spend_key_sorts_last_and_derives() {
+fn spend_key_sorts_after_note_and_derives() {
     fn derives<T: core::fmt::Debug + Clone + Eq>() {}
     derives::<Spend>();
     derives::<Hold>();

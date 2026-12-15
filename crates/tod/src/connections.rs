@@ -1,3 +1,5 @@
+use std::fmt;
+
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
@@ -36,6 +38,27 @@ pub enum Error {
     Commit(CommitError),
 }
 
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Label(_) => "a listed connection text is no label",
+            Self::Read(_) => "the record store's read of a key or of its clock failed",
+            Self::Blob(_) => "the blob store's put of a manifest failed",
+            Self::Commit(_) => "the record store's commit of the connections failed",
+        })
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Label(error) => Some(error),
+            Self::Read(error) | Self::Blob(error) => Some(error),
+            Self::Commit(error) => Some(error),
+        }
+    }
+}
+
 /// `store_admitted` creates connections for absent keys in state `ConnectionState::Admitted` and returns the
 /// count of records it committed.
 ///
@@ -44,10 +67,15 @@ pub enum Error {
 /// under `CompartmentId::of(scope)`, reads the record store's clock once, and commits the absent records in one
 /// transaction, each under `Expect::Absent`. `store_admitted` preserves existing records.
 ///
+/// `store_admitted` uses key presence alone to classify a record as already stored.
+///
 /// # Precondition
 ///
 /// The caller keeps the ids of `admitted` distinct and `admitted.len()` at most
 /// [`TRANSACTION_BOUND`](tod_core::ports::record_store::TRANSACTION_BOUND).
+///
+/// The caller pairs `records` with a `blobs` that keeps each acknowledged manifest while `records` keeps a record
+/// naming its hash, across retries, reopens and restores.
 ///
 /// # Errors
 ///

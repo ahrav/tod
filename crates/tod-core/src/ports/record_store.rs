@@ -1430,6 +1430,7 @@ impl Mint {
 
     fn siblings(&mut self) -> Vec<Record> {
         let (ids, draw) = (self.ids, self.draw());
+        let text = format!("sibling-{:x}-{draw:x}", ids.as_millis());
         let kinds = RecordKind::ALL.into_iter();
         kinds
             .filter_map(|kind| {
@@ -1447,9 +1448,9 @@ impl Mint {
                     Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
                     Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
                     Record::Spend(record) => record.scope = ScopeId::mint(ids, draw)?,
-                    Record::Operation(_) | Record::SourceCursor(_) | Record::Connection(_) => {
-                        return None;
-                    }
+                    Record::SourceCursor(record) => record.source = SourceId::new(&text).ok()?,
+                    Record::Connection(record) => record.id = ConnectionId::new(&text).ok()?,
+                    Record::Operation(_) => return None,
                 }
                 Some(record)
             })
@@ -2216,20 +2217,23 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     for reversed in [false, true] {
         let mut siblings = mint.siblings();
-        assert_eq!(siblings.len(), 10, "ten kinds are keyed by an id");
+        let rule = "ten kinds are keyed by an id, and two share one text";
+        assert_eq!(siblings.len(), 12, "{rule}");
         if reversed {
             siblings.reverse();
         }
         for (index, record) in siblings.iter().enumerate() {
             for later in &siblings[index..] {
-                let rule = "a key is empty beside rows of other kinds with the same id bits";
+                let rule =
+                    "a key is empty beside rows of other kinds with the same id bits or text";
                 absent(store, later, rule);
                 scans_none(store, later, rule);
             }
             put_new(store, record);
         }
         for record in &siblings {
-            let rule = "a row keeps its record beside rows of other kinds with the same id bits";
+            let rule =
+                "a row keeps its record beside rows of other kinds with the same id bits or text";
             holds(store, record, 1, rule);
             scans(store, record, 1, rule);
         }
@@ -5989,9 +5993,9 @@ mod tests {
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
-        ClaimState, CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, FormError,
-        IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SourceId, TaskId, TaskState,
-        Timestamp, WaitState,
+        ClaimState, CompartmentId, Connection, ConnectionState, CorrelationId, DeliveryId, EventId,
+        EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SourceId,
+        TaskId, TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -6353,11 +6357,27 @@ mod tests {
             (RecordKind::SourceCursor, vec![IndexEntry::Source]),
             (RecordKind::Note, Vec::new()),
             (RecordKind::Spend, Vec::new()),
-            (RecordKind::Connection, Vec::new()),
         ];
         for (kind, entries) in others {
             for full in [false, true] {
                 fixture.push((mint.record(kind, full), entries.clone()));
+            }
+        }
+        for full in [false, true] {
+            let Record::Connection(built) = mint.record(RecordKind::Connection, full) else {
+                unreachable!("the builder builds a connection")
+            };
+            for state in [
+                ConnectionState::Proposed,
+                ConnectionState::Admitted,
+                ConnectionState::Suspended,
+                ConnectionState::Revoked,
+            ] {
+                let connection = Connection {
+                    state,
+                    ..built.clone()
+                };
+                fixture.push((Record::Connection(connection), Vec::new()));
             }
         }
         fixture

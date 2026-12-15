@@ -3343,6 +3343,12 @@ fn records_keep_the_largest_numbers() {
         };
         records.push((kind, record, fields));
     }
+    let total: usize = records.iter().map(|(_, _, fields)| fields).sum();
+    assert_eq!(
+        total,
+        32 + 1,
+        "the base's 32 largest numbers and a connection's created_at"
+    );
     for (kind, record, fields) in records {
         let body = encode(&record).expect("a record at the level encodes");
         let written = body
