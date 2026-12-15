@@ -56,18 +56,36 @@ no loop, no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: ";
 const I6_CALL: &str = "3:kani --harness kani_i6_fencing";
 const USAGE_LINE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]\n";
 
-/// The stand-ins of the model's lane: `unshare` logs its call and starts what follows its `--`, `ip` does
-/// nothing, `ss` prints `STAND_SS`, and `quint` logs its arguments, its physical directory, its `TMPDIR`, its
-/// `FORCE_COLOR` and its `QUINT_HOME`, then answers `--version` with `STAND_QUINT_VERSION` and the status
-/// `STAND_QUINT_VERSION_STATUS`, and a check with `STAND_QUINT_OUT`, `STAND_QUINT_ERR` and `STAND_QUINT_STATUS`.
-const UNSHARE: &str = "#!/bin/sh\nprintf 'unshare %s\\n' \"$*\" >> \"$STAND_DIR/quint-calls\"\n\
+/// `quint-calls` records invocations of `unshare`, `ss`, and `quint` in execution order, each argument in
+/// angle brackets. `quint` appends `|`-separated fields for its physical working directory and selected
+/// environment variables.
+const UNSHARE: &str = "#!/bin/sh\nprintf 'unshare' >> \"$STAND_DIR/quint-calls\"\n\
+printf ' <%s>' \"$@\" >> \"$STAND_DIR/quint-calls\"\necho >> \"$STAND_DIR/quint-calls\"\n\
 while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
 const IP: &str = "#!/bin/sh\nexit 0\n";
-const SS: &str = "#!/bin/sh\nprintf '%s' \"$STAND_SS\"\n";
-const QUINT: &str = "#!/bin/sh\nprintf '%s|%s|%s|%s|%s\\n' \"$*\" \"$(pwd -P)\" \"$TMPDIR\" \"${FORCE_COLOR-unset}\" \
-\"${QUINT_HOME-unset}\" >> \"$STAND_DIR/quint-calls\"\n\
-case \"$1\" in --version) printf '%s' \"$STAND_QUINT_VERSION\"; exit \"$STAND_QUINT_VERSION_STATUS\" ;; esac\n\
-printf '%s' \"$STAND_QUINT_OUT\"; printf '%s' \"$STAND_QUINT_ERR\" >&2; exit \"$STAND_QUINT_STATUS\"\n";
+const MOUNT: &str = "#!/bin/sh\nprintf 'mount' >> \"$STAND_DIR/quint-calls\"\n\
+printf ' <%s>' \"$@\" >> \"$STAND_DIR/quint-calls\"\necho >> \"$STAND_DIR/quint-calls\"\n";
+const SS: &str = "#!/bin/sh\nprintf 'ss' >> \"$STAND_DIR/quint-calls\"\n\
+printf ' <%s>' \"$@\" >> \"$STAND_DIR/quint-calls\"\necho >> \"$STAND_DIR/quint-calls\"\n\
+printf '%b' \"$STAND_SS\"\nexit \"${STAND_SS_STATUS-0}\"\n";
+const QUINT: &str = "#!/bin/sh\n\
+if [ -r /proc/$$/environ ]; then received=$(tr '\\0' '\\n' < /proc/$$/environ | sed -n 's/^PWD=/=/p'); \
+else received=unread; fi\n\
+{ printf '%s' \"$0\"; printf ' <%s>' \"$@\"; \
+printf '|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$(pwd -P)\" \"$received\" \"$TMPDIR\" \"${FORCE_COLOR-unset}\" \
+\"${QUINT_HOME-unset}\" \"${OUT_DIR-unset}\" \"${RUN_DIR-unset}\" \"${CONFIG_FILE-unset}\" \"${APALACHE_JAR-unset}\" \
+\"${grpc_proxy-unset}\" \"${https_proxy-unset}\" \"${http_proxy-unset}\"; } >> \"$STAND_DIR/quint-calls\"\n\
+case \"$1\" in --version) printf '%b' \"$STAND_QUINT_VERSION\"; exit \"$STAND_QUINT_VERSION_STATUS\" ;; esac\n\
+printf '%b' \"$STAND_QUINT_OUT\"; printf '%b' \"$STAND_QUINT_ERR\" >&2; exit \"$STAND_QUINT_STATUS\"\n";
+const INHERITED: [(&str, &str); 7] = [
+    ("OUT_DIR", "/stand-out"),
+    ("RUN_DIR", "/stand-run"),
+    ("CONFIG_FILE", "/stand-config.json"),
+    ("APALACHE_JAR", "/stand.jar"),
+    ("grpc_proxy", "http://proxy.invalid:3128"),
+    ("https_proxy", "http://proxy.invalid:3129"),
+    ("http_proxy", "http://proxy.invalid:3130"),
+];
 const APALACHE_LINE: &str =
     "# APALACHE version: 0.63.0 | build: 67b8ec6                       I@20:51:45.792\n";
 const MODEL_PASS: &str = "# APALACHE version: 0.63.0 | build: 67b8ec6                       I@20:51:45.792\n\
@@ -86,8 +104,9 @@ fn root() -> PathBuf {
 
 /// The plain names a stand makes in its directory: the stand-ins, the link to the root and the logs the
 /// stand-ins write when they run.
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 12] = [
     "cargo",
+    "mount",
     "root-link",
     "calls",
     "unshare",
@@ -95,17 +114,22 @@ const NAMES: [&str; 8] = [
     "ss",
     "quint",
     "quint-calls",
+    ".quint",
+    "hop",
+    "hop-home",
 ];
 
 /// The directories a stand makes, each removed empty, the innermost first: the model's scratch directory
 /// stands in `tmp` while a run lasts, so a run that leaves it fails the case's end.
-const DIRS: [&str; 6] = [
+const DIRS: [&str; 8] = [
     "home/apalache-dist-0.63.0/apalache/bin",
     "home/apalache-dist-0.63.0/apalache",
     "home/apalache-dist-0.63.0",
     "home",
     "empty-home",
+    "tmp/deep",
     "tmp",
+    "sp ace",
 ];
 
 /// Makes `dir` new: the case fails with a line that names the path where the name already stands.
@@ -152,6 +176,7 @@ impl Stand {
             ("cargo", STAND_IN),
             ("unshare", UNSHARE),
             ("ip", IP),
+            ("mount", MOUNT),
             ("ss", SS),
             ("quint", QUINT),
         ] {
@@ -162,6 +187,8 @@ impl Stand {
             new_dir(&stand.dir.join(dir));
         }
         fs::write(stand.dir.join(LAUNCHER), "").unwrap();
+        fs::write(stand.dir.join("calls"), "").unwrap();
+        fs::write(stand.dir.join("quint-calls"), "").unwrap();
         symlink(root(), stand.dir.join("root-link")).unwrap();
         stand
     }
@@ -199,13 +226,13 @@ impl Stand {
             .env("STAND_QUINT_OUT", MODEL_PASS)
             .env("STAND_QUINT_ERR", "")
             .env("STAND_QUINT_STATUS", "0")
-            .env("STAND_SS", SS_HEADER);
+            .env("STAND_SS", SS_HEADER)
+            .envs(INHERITED);
         command
     }
 
-    /// The model lane's calls: `quint --version`, then `unshare` with the check behind it, each as logged.
     fn quint_calls(&self) -> Vec<String> {
-        let log = fs::read_to_string(self.dir.join("quint-calls")).unwrap_or_default();
+        let log = fs::read_to_string(self.dir.join("quint-calls")).unwrap();
         log.lines().map(str::to_string).collect()
     }
 
@@ -221,7 +248,7 @@ impl Stand {
     }
 
     fn log(&self) -> String {
-        fs::read_to_string(self.dir.join("calls")).unwrap_or_default()
+        fs::read_to_string(self.dir.join("calls")).unwrap()
     }
 
     fn calls(&self) -> Vec<String> {
@@ -235,6 +262,10 @@ impl Stand {
 impl Drop for Stand {
     fn drop(&mut self) {
         if !std::thread::panicking() {
+            for dir in DIRS {
+                let kind = fs::symlink_metadata(self.dir.join(dir)).map(|m| m.file_type());
+                assert!(kind.is_ok_and(|kind| kind.is_dir()), "{dir}");
+            }
             fs::remove_file(self.dir.join(LAUNCHER)).unwrap();
             for dir in DIRS {
                 let path = self.dir.join(dir);
@@ -525,25 +556,58 @@ fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
     assert_eq!(output.status.code(), Some(status), "{out}");
 }
 
-/// The model lane's two quint calls and the `unshare` between them: the probe and the check each in one new
-/// scratch directory under the stand's `tmp`, with `TMPDIR` inside it, and the model named by its whole path.
 fn assert_model_calls(stand: &Stand) {
     let calls = stand.quint_calls();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    let model = root().join("quint/tod_kernel.qnt");
-    let check = format!(
-        "verify {} --main main --backend tlc --apalache-version 0.63.0 --invariants i2 i3 i6",
-        model.display()
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    let quint = fs::canonicalize(stand.dir.join("quint")).unwrap();
+    let quint = quint.display().to_string();
+    let model = root().join("quint/tod_kernel.qnt").display().to_string();
+    let check = [
+        "verify",
+        &model,
+        "--main",
+        "main",
+        "--backend",
+        "tlc",
+        "--apalache-version",
+        "0.63.0",
+        "--invariants",
+        "i2",
+        "i3",
+        "i6",
+    ];
+    let wrapped = |words: &[&str]| words.iter().map(|w| format!(" <{w}>")).collect::<String>();
+    assert_eq!(calls[1], format!("ss{}", wrapped(&["-ltn"])));
+    let shell = [
+        "--user",
+        "--map-root-user",
+        "--net",
+        "--mount",
+        "--",
+        "sh",
+        "-c",
+    ];
+    let shell = [
+        &shell[..],
+        &[
+            "ip link set lo up && mount -t tmpfs -o mode=0700 tmpfs tmp && exec \"$@\"",
+            "sh",
+            &quint,
+        ],
+    ]
+    .concat();
+    assert_eq!(
+        calls[2],
+        format!("unshare{}{}", wrapped(&shell), wrapped(&check))
     );
-    let unshare = format!(
-        "unshare --user --map-root-user --net -- sh -c ip link set lo up && exec \"$@\" sh quint {check}"
-    );
-    assert_eq!(calls[1], unshare);
+    let mount = ["-t", "tmpfs", "-o", "mode=0700", "tmpfs", "tmp"];
+    assert_eq!(calls[3], format!("mount{}", wrapped(&mount)));
     let (probe, run) = (
         calls[0].split('|').collect::<Vec<_>>(),
-        calls[2].split('|').collect::<Vec<_>>(),
+        calls[4].split('|').collect::<Vec<_>>(),
     );
-    assert_eq!((probe[0], run[0]), ("--version", check.as_str()));
+    assert_eq!(probe[0], format!("{quint}{}", wrapped(&["--version"])));
+    assert_eq!(run[0], format!("{quint}{}", wrapped(&check)));
     let tmp = fs::canonicalize(stand.dir.join("tmp")).unwrap();
     let scratch = probe[1];
     let name = scratch
@@ -553,10 +617,22 @@ fn assert_model_calls(stand: &Stand) {
         name.starts_with("tod-formal-") && !name.contains('/'),
         "{name}"
     );
-    let home = stand.dir.join("home").display().to_string();
+    let received = format!("={scratch}");
+    let home = fs::canonicalize(stand.dir.join("home")).unwrap();
+    let home = home.display().to_string();
     let fields = [scratch, &format!("{scratch}/tmp"), "0", &home];
-    assert_eq!(&probe[1..], fields);
-    assert_eq!(&run[1..], fields);
+    for call in [&probe, &run] {
+        assert_eq!(call[1], scratch);
+        assert!(call[2] == received || call[2] == "unread", "{call:?}");
+        assert_eq!(&call[3..6], &fields[1..]);
+    }
+    let kept: Vec<&str> = INHERITED.iter().map(|(_, value)| *value).collect();
+    assert_eq!(&probe[6..], kept);
+    let config = format!("{scratch}/.apalache.json");
+    let jar = format!("{home}/apalache-dist-0.63.0/apalache/lib/apalache.jar");
+    let out = format!("{scratch}/tmp/out");
+    let set = [&out, "unset", &config, &jar, "unset", "unset", "unset"];
+    assert_eq!(&run[6..], set);
 }
 
 #[test]
@@ -618,19 +694,34 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
     }
 }
 
-/// A case of the model's row: its name, the stand's variables it sets, the lane's verdict text, the status, and
-/// the replayed standard output and standard error where the check ran.
-type ModelCase<'a> = (
-    &'a str,
-    Vec<(&'a str, &'a str)>,
-    &'a str,
-    i32,
-    Option<(&'a str, &'a str)>,
-);
+struct ModelCase<'a> {
+    name: &'a str,
+    envs: Vec<(&'a str, String)>,
+    line: String,
+    status: i32,
+    replay: Option<(String, String)>,
+    calls: usize,
+}
 
-/// A model row runs the model lane alone, from any directory, and compares no record. A probe that fails, the
-/// first in the order quint, apalache, listener, starts no check; a violation, another count, a cut log, the
-/// checker's lines on standard error alone and another Apalache in the check's own line each replay the run.
+fn case<'a>(name: &'a str, envs: &[(&'a str, &str)], line: &str, status: i32) -> ModelCase<'a> {
+    let envs = envs.iter().map(|(k, v)| (*k, v.to_string())).collect();
+    let line = line.to_string();
+    ModelCase {
+        name,
+        envs,
+        line,
+        status,
+        replay: None,
+        calls: 1,
+    }
+}
+
+fn ran<'a>(mut case: ModelCase<'a>, out: &str, err: &str) -> ModelCase<'a> {
+    case.replay = Some((out.to_string(), err.to_string()));
+    case.calls = 5;
+    case
+}
+
 #[test]
 fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() {
     for row in ["model-i2", "model-i3", "model-i6"] {
@@ -654,117 +745,342 @@ fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() 
     let cut = MODEL_PASS.replace("Model checking completed. No error has been found.\n", "");
     let counted = MODEL_PASS.replace(APALACHE_LINE, "");
     let older = MODEL_PASS.replace("0.63.0 |", "0.62.4 |");
-    let older_line = format!(
-        "UNRUN apalache {}, pinned 0.63.0",
-        older.lines().next().unwrap()
+    let older_banner = older.lines().next().unwrap().to_string();
+    let older_line = format!("UNRUN apalache {older_banner}, pinned 0.63.0");
+    let older_violation = violation.replace("0.63.0 |", "0.62.4 |");
+    let second = format!("{MODEL_PASS}{older_banner}\n");
+    let fewer = MODEL_PASS.replace("28670429 states", "5690694 states");
+    let queued = format!(
+        "{MODEL_PASS}28670429 states generated, 5690695 distinct states found, 3 states left on queue.\n"
     );
+    let damaged = MODEL_PASS.replace("build:", "build\\0377");
+    let header_wildcard = format!("{SS_HEADER}LISTEN 0 4096 *:8822 *:*\n");
+    let scoped = format!("{SS_HEADER}LISTEN 0 4096 [::]%eth0:8822 *:*\n");
+    let ss_utf8 = format!("{SS_HEADER}LISTEN 0 4096 127.0.0.1:88\\0377 *:*\n");
+    let ss_nul = format!("{SS_HEADER}LISTEN 0 4096 127.0.0.1:88\\0000 *:*\n");
     let version_off = ("STAND_QUINT_VERSION", "quint 0.36.0\n");
     let no_home = ("QUINT_HOME", "empty-home");
     let off = "UNRUN quint quint 0.36.0, pinned 0.35.0";
-    let listener = ("STAND_SS", "LISTEN 0 4096 *:8822 *:*\n");
-    let cases: Vec<ModelCase> = vec![
-        ("version", vec![version_off], off, 2, None),
-        (
+    let mut listener = case(
+        "listener",
+        &[("STAND_SS", &header_wildcard)],
+        "UNRUN a listener on *:8822",
+        2,
+    );
+    listener.calls = 2;
+    let mut scoped_listener = case(
+        "scoped",
+        &[("STAND_SS", &scoped)],
+        "UNRUN a listener on [::]%eth0:8822",
+        2,
+    );
+    scoped_listener.calls = 2;
+    let mut ss_status = case(
+        "ss-status",
+        &[("STAND_SS_STATUS", "1")],
+        "UNRUN ss absent",
+        2,
+    );
+    ss_status.calls = 2;
+    let utf8 = "UNRUN listener probe's standard output not UTF-8";
+    let mut ss_bad = case("ss-utf8", &[("STAND_SS", &ss_utf8)], utf8, 2);
+    ss_bad.calls = 2;
+    let nul = "UNRUN listener probe's standard output holds a NUL byte";
+    let mut ss_zero = case("ss-nul", &[("STAND_SS", &ss_nul)], nul, 2);
+    ss_zero.calls = 2;
+    let unrun = "UNRUN no complete run, exit 0";
+    let cases = vec![
+        case("version", &[version_off], off, 2),
+        case(
             "version-status",
-            vec![("STAND_QUINT_VERSION_STATUS", "1")],
+            &[("STAND_QUINT_VERSION_STATUS", "1")],
             "UNRUN quint absent",
             2,
-            None,
         ),
-        ("home", vec![no_home], "UNRUN apalache absent", 2, None),
-        ("version-and-home", vec![version_off, no_home], off, 2, None),
-        (
-            "listener",
-            vec![listener],
-            "UNRUN a listener on *:8822",
+        case(
+            "version-empty",
+            &[("STAND_QUINT_VERSION", "")],
+            "UNRUN quint absent",
             2,
-            None,
         ),
-        (
-            "violation",
-            vec![("STAND_QUINT_OUT", &violation), ("STAND_QUINT_STATUS", "1")],
-            "FAIL violation of q_inv",
-            1,
-            Some((&violation, "")),
-        ),
-        (
-            "count",
-            vec![("STAND_QUINT_OUT", &other)],
-            "FAIL states 5690694, pinned 5690695",
-            1,
-            Some((&other, "")),
-        ),
-        (
-            "cut",
-            vec![("STAND_QUINT_OUT", &cut)],
-            "UNRUN no complete run, exit 0",
+        case(
+            "probe-nul",
+            &[("STAND_QUINT_VERSION", "0.35.0\\0000\n")],
+            "UNRUN probe's standard output holds a NUL byte",
             2,
-            Some((&cut, "")),
         ),
-        (
-            "stderr",
-            vec![
-                ("STAND_QUINT_OUT", APALACHE_LINE),
-                ("STAND_QUINT_ERR", &counted),
-            ],
-            "UNRUN no complete run, exit 0",
+        case(
+            "probe-utf8",
+            &[("STAND_QUINT_VERSION", "0.35.0\\0377\n")],
+            "UNRUN probe's standard output not UTF-8",
             2,
-            Some((APALACHE_LINE, &counted)),
         ),
-        (
-            "apalache",
-            vec![("STAND_QUINT_OUT", &older)],
-            &older_line,
+        case("home", &[no_home], "UNRUN apalache absent", 2),
+        case("version-and-home", &[version_off, no_home], off, 2),
+        case(
+            "home-and-listener",
+            &[no_home, ("STAND_SS", &header_wildcard)],
+            "UNRUN apalache absent",
             2,
-            Some((&older, "")),
+        ),
+        listener,
+        scoped_listener,
+        ss_status,
+        ss_bad,
+        ss_zero,
+        ran(
+            case(
+                "violation",
+                &[("STAND_QUINT_OUT", &violation), ("STAND_QUINT_STATUS", "1")],
+                "FAIL violation of q_inv",
+                1,
+            ),
+            &violation,
+            "",
+        ),
+        ran(
+            case(
+                "count",
+                &[("STAND_QUINT_OUT", &other)],
+                "FAIL states 5690694, pinned 5690695",
+                1,
+            ),
+            &other,
+            "",
+        ),
+        ran(
+            case("cut", &[("STAND_QUINT_OUT", &cut)], unrun, 2),
+            &cut,
+            "",
+        ),
+        ran(
+            case(
+                "stderr",
+                &[
+                    ("STAND_QUINT_OUT", APALACHE_LINE),
+                    ("STAND_QUINT_ERR", &counted),
+                ],
+                unrun,
+                2,
+            ),
+            APALACHE_LINE,
+            &counted,
+        ),
+        ran(
+            case("apalache", &[("STAND_QUINT_OUT", &older)], &older_line, 2),
+            &older,
+            "",
+        ),
+        ran(
+            case(
+                "apalache-fail",
+                &[
+                    ("STAND_QUINT_OUT", &older_violation),
+                    ("STAND_QUINT_STATUS", "1"),
+                ],
+                &older_line,
+                2,
+            ),
+            &older_violation,
+            "",
+        ),
+        ran(
+            case(
+                "no-banner",
+                &[("STAND_QUINT_OUT", &counted)],
+                "UNRUN apalache: no version line in the check's output",
+                2,
+            ),
+            &counted,
+            "",
+        ),
+        ran(
+            case(
+                "second-banner",
+                &[("STAND_QUINT_OUT", &second)],
+                &older_line,
+                2,
+            ),
+            &second,
+            "",
+        ),
+        ran(
+            case("fewer-generated", &[("STAND_QUINT_OUT", &fewer)], unrun, 2),
+            &fewer,
+            "",
+        ),
+        ran(
+            case("queued", &[("STAND_QUINT_OUT", &queued)], unrun, 2),
+            &queued,
+            "",
+        ),
+        ran(
+            case(
+                "out-utf8",
+                &[("STAND_QUINT_OUT", &damaged)],
+                "UNRUN command's standard output not UTF-8",
+                2,
+            ),
+            &damaged,
+            "",
+        ),
+        ran(
+            case(
+                "err-nul",
+                &[("STAND_QUINT_ERR", "warning\\0000\n")],
+                "UNRUN command's standard error holds a NUL byte",
+                2,
+            ),
+            MODEL_PASS,
+            "warning\\0000\n",
         ),
     ];
-    for (name, envs, line, status, replay) in cases {
+    for case in cases {
+        let name = case.name;
         let stand = Stand::new(name);
         let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
         command.args(["formal", "--row", "model-i3"]);
-        for (key, value) in envs {
-            match key {
+        for (key, value) in &case.envs {
+            match *key {
                 "QUINT_HOME" => command.env(key, stand.dir.join(value)),
                 _ => command.env(key, value),
             };
         }
         let output = command.output().unwrap();
         let shown = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(shown, format!("{MODEL_PREFIX}{}\n", case.line), "{name}");
+        assert_eq!(output.status.code(), Some(case.status), "{name}");
+        let (out, err) = case.replay.unwrap_or_default();
+        assert_eq!(
+            output.stderr,
+            [written(&out), written(&err)].concat(),
+            "{name}"
+        );
+        assert_eq!(stand.quint_calls().len(), case.calls, "{name}");
+        if case.calls == 5 {
+            assert_model_calls(&stand);
+        }
+    }
+}
+
+#[test]
+fn a_quint_or_an_unshare_that_fails_to_start_is_unrun() {
+    for (name, missing, line, calls) in [
+        ("no-quint", "quint", "UNRUN quint absent", 0),
+        (
+            "no-unshare",
+            "unshare",
+            "UNRUN no complete run, exit none",
+            2,
+        ),
+    ] {
+        let stand = Stand::new(name);
+        fs::remove_file(stand.dir.join(missing)).unwrap();
+        let output = stand
+            .bare((PROBE, 0), (PASS, "", 0))
+            .args(["formal", "--row", "model-i3"])
+            .env("PATH", &stand.dir)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
         assert_eq!(shown, format!("{MODEL_PREFIX}{line}\n"), "{name}");
-        assert_eq!(output.status.code(), Some(status), "{name}");
-        let (out, err) = replay.unwrap_or(("", ""));
-        let replayed = format!("{out}{err}");
-        assert_eq!(String::from_utf8_lossy(&output.stderr), replayed, "{name}");
-        let calls = if replay.is_some() { 3 } else { 1 };
+        assert!(output.stderr.is_empty(), "{name}: {output:?}");
+        assert_eq!(output.status.code(), Some(2), "{name}");
         assert_eq!(stand.quint_calls().len(), calls, "{name}");
     }
 }
 
-/// A scratch directory that cannot be made ends the run with its one line and status 2, ahead of any lane,
-/// for the model's row and for a full run, whose Kani lanes stand ahead of the model's.
+#[test]
+fn relative_and_default_homes_and_links_reach_the_children_as_one_physical_path() {
+    let stand = Stand::new("relative");
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .args(["formal", "--row", "model-i3"])
+        .current_dir(&stand.dir)
+        .env("TMPDIR", "tmp")
+        .env("QUINT_HOME", "home")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.stdout,
+        format!("{MODEL_PREFIX}pass\n").as_bytes(),
+        "{output:?}"
+    );
+    assert_model_calls(&stand);
+
+    let stand = Stand::new("empty-home");
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .args(["formal", "--row", "model-i3"])
+        .current_dir(stand.dir.join("home"))
+        .env("QUINT_HOME", "")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.stdout,
+        format!("{MODEL_PREFIX}pass\n").as_bytes(),
+        "{output:?}"
+    );
+    assert_model_calls(&stand);
+
+    let stand = Stand::new("default-home");
+    symlink(stand.dir.join("home"), stand.dir.join(".quint")).unwrap();
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .args(["formal", "--row", "model-i3"])
+        .env_remove("QUINT_HOME")
+        .env("HOME", &stand.dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.stdout,
+        format!("{MODEL_PREFIX}pass\n").as_bytes(),
+        "{output:?}"
+    );
+    assert_model_calls(&stand);
+
+    let stand = Stand::new("hops");
+    symlink(stand.dir.join("tmp/deep"), stand.dir.join("hop")).unwrap();
+    let distribution = stand.dir.join("home/apalache-dist-0.63.0");
+    symlink(distribution, stand.dir.join("hop-home")).unwrap();
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .args(["formal", "--row", "model-i3"])
+        .env("TMPDIR", stand.dir.join("hop/.."))
+        .env("QUINT_HOME", stand.dir.join("hop-home/.."))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.stdout,
+        format!("{MODEL_PREFIX}pass\n").as_bytes(),
+        "{output:?}"
+    );
+    assert_model_calls(&stand);
+}
+
 #[test]
 fn a_scratch_directory_that_cannot_be_made_ends_the_run_before_any_lane() {
     for args in [&["formal", "--row", "model-i2"][..], &["formal"]] {
-        let stand = Stand::new("scratch");
-        let missing = stand.dir.join("tmp/missing");
-        let output = stand
-            .bare((PROBE, 0), (PASS, "", 0))
-            .args(args)
-            .env("TMPDIR", &missing)
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&output.stderr);
-        let start = format!(
-            "formal: scratch directory {}/tod-formal-",
-            missing.display()
-        );
-        let end = ": No such file or directory (os error 2)\n";
-        assert!(err.starts_with(&start) && err.ends_with(end), "{err}");
-        assert_eq!(err.lines().count(), 1, "{err}");
-        assert!(output.stdout.is_empty(), "{output:?}");
-        assert_eq!(output.status.code(), Some(2));
-        assert!(stand.calls().is_empty() && stand.quint_calls().is_empty());
+        for (parent, end) in [
+            ("tmp/missing", ": No such file or directory (os error 2)\n"),
+            ("sp ace", ": a space, a tab or a line feed in the path\n"),
+        ] {
+            let stand = Stand::new("scratch");
+            let parent = stand.dir.join(parent);
+            let output = stand
+                .bare((PROBE, 0), (PASS, "", 0))
+                .args(args)
+                .env("TMPDIR", &parent)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&output.stderr);
+            let start = format!("formal: scratch directory {}/tod-formal-", parent.display());
+            assert!(err.starts_with(&start) && err.ends_with(end), "{err}");
+            assert_eq!(err.lines().count(), 1, "{err}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert_eq!(output.status.code(), Some(2));
+            assert!(stand.calls().is_empty() && stand.quint_calls().is_empty());
+        }
     }
 }
 
