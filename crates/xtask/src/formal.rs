@@ -46,7 +46,7 @@ pub fn main(args: &[String]) -> u8 {
     };
     let project = std::fs::read_to_string(root.join(PROJECT)).unwrap_or_default();
     let pins = pins(&project);
-    let scratch = match Scratch::of(lanes) {
+    let scratch = match Scratch::of(lanes, Scratch::name) {
         Ok(scratch) => scratch,
         Err(refusal) => {
             let _ = writeln!(std::io::stderr(), "{refusal}");
@@ -56,10 +56,11 @@ pub fn main(args: &[String]) -> u8 {
     let mut verdicts = Vec::new();
     for lane in lanes {
         let (verdict, run) = match (&lane.tool, &scratch) {
+            (Tool::Kani { .. }, _) => run_lane(lane, root, &pins),
             (Tool::Model { states }, Some(scratch)) => {
                 model::run(lane, root, &pins, scratch, *states)
             }
-            _ => run_lane(lane, root, &pins),
+            (Tool::Model { .. }, None) => (Verdict::Unrun("no scratch directory".into()), None),
         };
         // A closed standard output or standard error leaves the verdicts and the status as they are.
         let line = prefix(lane, &pins) + &verdict.text();
@@ -145,6 +146,7 @@ pub fn pins(project: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// `pin` returns the version of the first pin line that names `tool`.
 pub fn pin<'a>(pins: &[(&str, &'a str)], tool: &str) -> Option<&'a str> {
     pins.iter()
         .find(|(name, _)| *name == tool)
@@ -180,11 +182,10 @@ pub fn probe_cause(tools: &[&str], pins: &[(&str, &str)], probe: Option<&str>) -
     })
 }
 
-/// One lane: the rules before its command, then its command and the tool's reader. The captured run comes
-/// back where the command started.
+/// `run_lane` returns the captured Kani output alongside its verdict.
 fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option<Output>) {
     let Tool::Kani { harness, covers } = lane.tool else {
-        return (Verdict::Unrun("no scratch directory".into()), None);
+        return (Verdict::Unrun("no Kani lane".into()), None);
     };
     if let Some(cause) = kani::table(root).or_else(|| no_pin(lane.tools, pins)) {
         return (Verdict::Unrun(cause), None);
@@ -203,18 +204,30 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
     (read(lane, pins, &run), Some(run))
 }
 
-/// The verdict of one captured run: both streams decoded strictly, standard output first, then the tool's
-/// reader, and rules 3 and 4 over the run's own standard output behind a `pass` or `FAIL`.
+/// When `kani::verdict` yields a pass or failure, `read` checks the same run's standard output with
+/// `probe_cause`. A reported cause takes precedence over the Kani verdict.
 pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
     let Tool::Kani { covers, .. } = lane.tool else {
         return Verdict::Unrun("no Kani lane".into());
     };
+    let judge = |out: &str, err: &str| kani::verdict(covers, run.status.code(), out, err);
+    decide(run, judge, |out| probe_cause(lane.tools, pins, Some(out)))
+}
+
+/// `decide` calls `judge` only when both streams decode successfully. If both fail to decode, `decide`
+/// returns the standard output error as `Verdict::Unrun`. If `judge` returns a pass or failure and
+/// `version(out)` returns `Some(cause)`, `decide` returns `Verdict::Unrun(cause)`.
+pub fn decide(
+    run: &Output,
+    judge: impl FnOnce(&str, &str) -> Verdict,
+    version: impl FnOnce(&str) -> Option<String>,
+) -> Verdict {
     let out = text(&run.stdout, "command's standard output");
     let err = text(&run.stderr, "command's standard error");
     match (out, err) {
-        (Ok(out), Ok(err)) => match kani::verdict(covers, run.status.code(), out, err) {
+        (Ok(out), Ok(err)) => match judge(out, err) {
             Verdict::Unrun(cause) => Verdict::Unrun(cause),
-            decided => probe_cause(lane.tools, pins, Some(out)).map_or(decided, Verdict::Unrun),
+            decided => version(out).map_or(decided, Verdict::Unrun),
         },
         (Err(cause), _) | (_, Err(cause)) => Verdict::Unrun(cause),
     }
