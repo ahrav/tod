@@ -80,7 +80,9 @@ impl Kernel {
     ///
     /// If an `Intended` row has fewer than `1 + SEND_VERSIONS` versions left and `repeats` matches the request
     /// to the row, `request_effect` returns the row's id without a commit when both task reads yield the same
-    /// version.
+    /// version. For a stored operation row, `request_effect` returns `OutOfRange` from `plan_effect` only when
+    /// the task row and the operation row match the versions the plan read; if either version changed,
+    /// `request_effect` plans again from new reads.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -101,7 +103,17 @@ impl Kernel {
             if task.state != TaskState::Running {
                 return Err(KernelError::IllegalTransition);
             }
-            let Some((operation, expect)) = self.plan_effect(&task, &request, current)? else {
+            let held = current.as_ref().map(|(_, expect)| *expect);
+            let planned = self.plan_effect(&task, &request, current);
+            if let (Err(KernelError::OutOfRange), Some(Expect::Version(held))) = (&planned, held)
+                && !self.unchanged(&[
+                    (Key::Task(task.id), Some(version)),
+                    (Key::Operation(id), Some(held)),
+                ])?
+            {
+                return Ok(Plan::Retry);
+            }
+            let Some((operation, expect)) = planned? else {
                 return self.answer_under(task.id, version, Ok(id));
             };
             let transaction = Transaction::new()

@@ -6348,6 +6348,229 @@ fn an_unchanged_request_answers_under_the_task_version_it_read() {
     assert_eq!(store.commit_attempts(), vec![], "no commit attempt");
 }
 
+struct Capped {
+    inner: Arc<Hooked>,
+    bound: u64,
+}
+
+impl RecordStore for Capped {
+    fn max_version(&self) -> u64 {
+        self.bound
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.inner.scan(kind)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.inner.commit(transaction)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_due(index, through, after, limit)
+    }
+}
+
+fn notice(bytes: &[u8]) -> EffectRequest {
+    let owner = tod_core::records::DestinationId::new(tod_core::message::OWNER).unwrap();
+    EffectRequest::new(EffectKind::new("notice").unwrap(), owner, bytes.to_vec())
+}
+
+/// `kernel` runs over `store` behind `Capped` and logs its blob puts in `blobs`. `peer` runs over a `NoScan`
+/// store capped at the same bound and logs its destination calls in `sent`.
+struct Retry {
+    rig: Rig,
+    lease: Lease,
+    operation: OperationId,
+    name: tod_core::records::ScopeName,
+    store: Arc<Hooked>,
+    blobs: Arc<BlobLog>,
+    kernel: Kernel,
+    peer: Arc<Kernel>,
+    sent: Arc<Scripted>,
+}
+
+/// The fixture starts with a version-1 operation for `notice(b"x")`, on stores capped at `bound`.
+fn retry_under(bound: u64) -> Retry {
+    let (rig, _) = Rig::over(|records| NoScan::capped(records, bound));
+    let Record::Scope(mut root) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+        panic!("a record other than a scope under the rig's scope key");
+    };
+    root.authority = root.authority.clone().with_publish(notice(b"").destination);
+    let name = root.name.clone();
+    rig.put(Record::Scope(root));
+    let lease = rig.leased_task("start");
+    let operation = rig.kernel.request_effect(&lease, notice(b"x")).unwrap();
+    assert_eq!(rig.row(&Key::Operation(operation)).version(), 1);
+    let store = Hooked::over(rig.worker_store());
+    let (blobs, sent) = (BlobLog::over(&rig), Scripted::over(&rig, vec![]));
+    let mut ports: Ports = rig.ports.worker().ports();
+    let inner = store.clone();
+    ports.record_store = Arc::new(Capped { inner, bound });
+    ports.blob_store = blobs.clone();
+    ports.destination = sent.sharing("retry", vec![]);
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let capped = NoScan::capped(rig.worker_store(), bound);
+    let peer = Arc::new(kernel_of(&rig, capped, sent.clone()));
+    Retry {
+        rig,
+        lease,
+        operation,
+        name,
+        store,
+        blobs,
+        kernel,
+        peer,
+        sent,
+    }
+}
+
+impl Retry {
+    /// `kernel` returns the stored operation ID with zero blob puts and zero commit attempts. The shared log
+    /// holds one call, the peer's delivery of the envelope of `bytes`, and the row is `Confirmed` at `version`.
+    #[track_caller]
+    fn answered(&self, again: Result<OperationId, KernelError>, bytes: &[u8], version: u64) {
+        assert_eq!(again, Ok(self.operation), "the retry answers the stored id");
+        assert_eq!(self.blobs.stored(), vec![], "no payload put");
+        assert_eq!(self.store.commit_attempts(), vec![], "no commit attempt");
+        let envelope =
+            tod_core::message::envelope(self.lease.task, self.rig.scope, &self.name, bytes);
+        let delivery = Call {
+            handle: "scripted",
+            verb: "deliver",
+            operation: self.operation,
+            payload: envelope,
+        };
+        assert_eq!(self.sent.log(), vec![delivery], "one delivery");
+        let sends = self.rig.ports.destination().sends(&notice(b"").destination);
+        assert_eq!(sends, vec![self.operation], "one send through every handle");
+        let row = self.rig.row(&Key::Operation(self.operation));
+        let state = self.rig.operation(self.operation).state;
+        assert_eq!((state, row.version()), (OperationState::Confirmed, version));
+    }
+}
+
+/// On stores capped at 4, the operation row at version 1 has three versions left.
+#[test]
+fn a_retry_over_a_row_dispatched_and_a_scope_renamed_under_it_answers_the_operation() {
+    let fx = retry_under(4);
+    let (rig, lease, operation) = (&fx.rig, fx.lease.clone(), fx.operation);
+    let Record::Scope(mut renamed) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+        panic!("a record other than a scope under the rig's scope key");
+    };
+    renamed.name = tod_core::records::ScopeName::new("renamed").unwrap();
+    assert_ne!(renamed.name, fx.name);
+    let (peer, rename) = (fx.peer.clone(), peer_put(rig, Record::Scope(renamed)));
+    fx.store.before_get(Key::Scope(rig.scope), move || {
+        let sent = peer.dispatch(&lease, operation);
+        assert_eq!(sent, Ok(OperationState::Confirmed));
+        rename();
+    });
+    let task = rig.row(&Key::Task(fx.lease.task));
+    let again = fx.kernel.request_effect(&fx.lease, notice(b"x"));
+    assert_eq!(
+        fx.store.ran().before_get,
+        1,
+        "the dispatch and the rename ran"
+    );
+    assert_eq!(
+        rig.row(&Key::Task(fx.lease.task)),
+        task,
+        "the task row stands"
+    );
+    // The mark and the receipt take versions 2 and 3.
+    fx.answered(again, b"x", 3);
+}
+
+/// On stores capped at 5, a peer's step under the same lease parks the task and rewords the notice in one
+/// commit. After the retry's first task read, the park advances the operation row to version 2, leaving three
+/// versions available.
+#[test]
+fn a_retry_that_read_its_task_before_a_park_reworded_the_row_answers_the_operation() {
+    for (dispatch_at, task_hooks) in [("the scope read", 0), ("the second plan's task read", 3)] {
+        let fx = retry_under(5);
+        let (rig, lease, operation) = (&fx.rig, fx.lease.clone(), fx.operation);
+        let task = Key::Task(lease.task);
+        let wait = wait_on(rig.correlation(), START + 50_000);
+        let park = Step::new(vec![], vec![wait], vec![notice(b"y")], StepEnd::Park);
+        let peer = fx.peer.clone();
+        fx.store.after_get(task.clone(), move || {
+            assert_eq!(peer.commit_step(&lease, park), Ok(()));
+        });
+        let (peer, lease) = (fx.peer.clone(), fx.lease.clone());
+        let dispatch = move || {
+            let sent = peer.dispatch(&lease, operation);
+            assert_eq!(sent, Ok(OperationState::Confirmed));
+        };
+        if task_hooks == 0 {
+            fx.store.before_get(Key::Scope(rig.scope), dispatch);
+        } else {
+            // The first plan reads the task row twice: the lease read and the version check.
+            fx.store.before_get(task.clone(), || {});
+            fx.store.before_get(task.clone(), || {});
+            fx.store.before_get(task, dispatch);
+        }
+        let again = fx.kernel.request_effect(&fx.lease, notice(b"x"));
+        let ran = fx.store.ran();
+        let hooks = (ran.after_get, ran.before_get);
+        assert_eq!(hooks, (1, task_hooks.max(1)), "a dispatch at {dispatch_at}");
+        let (parked, _) = rig.task(fx.lease.task);
+        assert_eq!(parked.state, TaskState::Waiting, "{dispatch_at}");
+        // The step's put, the mark and the receipt take versions 2, 3 and 4.
+        fx.answered(again, b"y", 4);
+    }
+}
+
 #[test]
 fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants_no_read() {
     let (rig, store) = Rig::over(NoScan::over);
