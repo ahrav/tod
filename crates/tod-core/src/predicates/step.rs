@@ -189,9 +189,9 @@ mod tests {
         Authority, Budget, Cause, Claim, ClaimId, CompartmentId, Component, ComponentName,
         ComponentVersion, ContentHash, Cost, EventStatus, FaultClass, FaultCode,
         InstructionVersion, Key, Link, LinkId, LinkKind, ModelVersion, Note, NoteId, OperationId,
-        OperationState, Origin, Outcome, PayloadRef, RunId, Scope, ScopeId, Serves, Statement,
-        Subject, SubjectId, SubjectKind, Task, TaskState, TraceEntry, TraceId, TraceKind,
-        WaitState, WorkerId,
+        OperationState, Origin, Outcome, PayloadRef, RunId, Scope, ScopeId, Serves, Spend,
+        Statement, Subject, SubjectId, SubjectKind, Task, TaskState, TraceEntry, TraceId,
+        TraceKind, WaitState, WorkerId,
     };
 
     fn history() -> Vec<Fixture> {
@@ -1229,7 +1229,7 @@ mod tests {
         }
     }
 
-    fn kinds_the_fixture_leaves_out() -> [Record; 5] {
+    fn kinds_the_fixture_leaves_out() -> [Record; 6] {
         let minted = "a millisecond inside the id range";
         let (scope, made) = (ScopeId::mint(at(1), 3).expect(minted), at(1));
         let within = CompartmentId::of(scope);
@@ -1253,6 +1253,7 @@ mod tests {
                 claim, subject, said, run, false, scope, within, made,
             )),
             Record::Note(Note::new(note, body, scope, within, made)),
+            Record::Spend(Spend::new(scope, within, made)),
         ]
     }
 
