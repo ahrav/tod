@@ -446,6 +446,12 @@ mod tests {
         std::env::temp_dir().join(format!("model-{tag}-{}-{nanos}", std::process::id()))
     }
 
+    fn private(recursive: bool) -> std::fs::DirBuilder {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).recursive(recursive);
+        builder
+    }
+
     fn remove_named(base: &Path, files: &[&str], dirs: &[&str]) {
         for file in files {
             std::fs::remove_file(base.join(file)).unwrap();
@@ -842,12 +848,16 @@ mod tests {
     #[test]
     fn the_apalache_probe_reads_the_launcher_of_the_pinned_distribution_in_the_quint_home() {
         let home = fresh("home");
-        std::fs::create_dir(&home).unwrap();
+        private(false).create(&home).unwrap();
         let bin = home.join("apalache-dist-0.63.0/apalache/bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        private(true).create(&bin).unwrap();
+        for dir in [&home, &bin] {
+            let mode = std::fs::metadata(dir).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
         let absent = Some("apalache absent".to_string());
         assert_eq!(apalache_cause(Some(&home), "0.63.0"), absent);
-        std::fs::create_dir(bin.join("apalache-mc")).unwrap();
+        private(false).create(bin.join("apalache-mc")).unwrap();
         assert_eq!(apalache_cause(Some(&home), "0.63.0"), absent, "a directory");
         std::fs::remove_dir(bin.join("apalache-mc")).unwrap();
         std::fs::write(bin.join("apalache-mc"), "").unwrap();
@@ -1021,8 +1031,12 @@ mod tests {
     #[test]
     fn a_link_followed_by_a_parent_step_names_the_physical_directory() {
         let base = fresh("hop");
-        std::fs::create_dir(&base).unwrap();
-        std::fs::create_dir_all(base.join("a/b")).unwrap();
+        private(false).create(&base).unwrap();
+        private(true).create(base.join("a/b")).unwrap();
+        for dir in [base.clone(), base.join("a"), base.join("a/b")] {
+            let mode = std::fs::metadata(&dir).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
         std::os::unix::fs::symlink(base.join("a/b"), base.join("link")).unwrap();
         let scratch = Scratch::new(base.join("link/../made")).unwrap();
         let physical = std::fs::canonicalize(&base).unwrap().join("a/made");
@@ -1151,10 +1165,10 @@ mod tests {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         assert_eq!(model_cause(&checkout), None);
         let base = fresh("models");
-        std::fs::create_dir(&base).unwrap();
+        private(false).create(&base).unwrap();
         let root = |name: &str| {
             let root = base.join(name);
-            std::fs::create_dir_all(root.join("quint")).unwrap();
+            private(true).create(root.join("quint")).unwrap();
             root
         };
         let no_file = Some(format!(
@@ -1187,7 +1201,11 @@ mod tests {
         std::os::unix::fs::symlink(regular.join(MODEL), linked.join(MODEL)).unwrap();
         assert_eq!(model_cause(&linked), no_file, "a linked file");
         let above = base.join("above");
-        std::fs::create_dir(&above).unwrap();
+        private(false).create(&above).unwrap();
+        for dir in [base.clone(), regular.join("quint"), above.clone()] {
+            let mode = std::fs::metadata(&dir).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
         std::os::unix::fs::symlink(regular.join("quint"), above.join("quint")).unwrap();
         assert_eq!(model_cause(&above), no_file, "a linked directory");
         let fifo = root("fifo");

@@ -15,8 +15,9 @@ bytes.
 - **Four witnesses** for the four actions whose loss from `step` left every invariant and every directed run as
   it was ("Each check of the model has a witness and a control, and eight more runs pin what no check
   rejected"). Each is a `val` of `module tod_kernel`, false at the start, whose state only its action reaches.
-  The four values stand in `module tod_kernel` beside the sixteen earlier witnesses, their addition changes
-  no invariant, action, guard or initial state of that module, and the distinct count stays 5,690,695.
+  The four values stand in `module tod_kernel` beside the eighteen earlier witness values (the sixteen
+  witnesses of the sheets, `wOneRow` and `wOneRowStrict`), their addition changes no invariant, action, guard
+  or initial state of that module, and the distinct count stays 5,690,695.
   `wRenewed`: a fenced put logged on a `Running` task with no wait and no operation; of the other five fenced
   puts, `registerWait` leaves a wait for good, `requestEffect` and `mark` an operation row for good, `finish`
   the end state `Done`, and `park` needs an open wait. `wParked` and `wFinished`: a `Waiting` and a `Done` task, which `park`
@@ -28,12 +29,14 @@ bytes.
   conjunct shuts one out of the last step (no expiry, both alive, the send still marked, and `recordReceipt` on
   a cancelled task logs a late receipt), so `reconcile` is the last step.
 - **The directed runs of `module main`.** `stores(...)` reads the stored state whole (the task row, the wait and
-  its version, the operation rows and the held writes). Each of the fifteen runs that end on an expectation
-  and put a row ends with it, so a change of a field that the run's other expectations leave unnamed fails the
+  its version, the operation rows and the held writes). Each of the sixteen runs that end on an expectation
+  and put a row ends with it, and so does `startStateTest`, which puts none, so a change of a field that the run's other expectations leave unnamed fails the
   run, and three of them read it again right after a refused or conflicting step: the refused read again of
   `settleRaceEqualPicksTest`, the refused outcome of `droppedAdmitsRetryTest` and the park conflict of
   `taskVersionConflictsTest`. Five runs keep, beside the store read, the read of a worker's row through the
-  worker's own key, `rowOf(w)`, which the base's text held: `supersededRefusalAfterDeliveryTest` (`rowOf("w1")`,
+  worker's own key, `rowOf(w)`, which the base's text held, four as the whole row and
+  `supersededRefusalAfterDeliveryTest` as the state alone, which the read here widens to the whole row:
+  `supersededRefusalAfterDeliveryTest` (`rowOf("w1")`,
   `Unknown` at version 4), `lostKeepsWriteTest` (`rowOf("w1")`, `Dispatched` at version 2),
   `droppedAdmitsRetryTest` (`rowOf("w2")`, `Confirmed` at version 4), `takeoverAfterKillTest` (`rowOf("w2")`,
   `Confirmed` at version 3) and `cancelThenLateReceiptTest` (`rowOf("w1")`, `Confirmed` at version 4). The store

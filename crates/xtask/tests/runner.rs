@@ -17,7 +17,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -137,7 +137,7 @@ const DIRS: [&str; 8] = [
 
 /// Makes `dir` new: the case fails with a line that names the path where the name already stands.
 fn new_dir(dir: &Path) {
-    if let Err(error) = fs::create_dir(dir) {
+    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(dir) {
         panic!("a new directory {}: {error}", dir.display());
     }
 }
@@ -580,41 +580,61 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     assert_eq!(record_bytes(), record);
 }
 
-/// On stdout, `lanes` precedes the digest status: a current marker or one or more stale diagnostics. A full run
-/// exits with `lane_status` when the digest record is current. A stale record yields exit status 1; each stale
-/// line names a key from the checkout's record.
+/// After `lanes`, a current digest record preserves `lane_status`; one or more stale diagnostics yield exit
+/// status 1.
 fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
     let out = String::from_utf8_lossy(&output.stdout);
     let rest = out.strip_prefix(lanes).unwrap_or_else(|| panic!("{out}"));
     let current = rest == "formal: digests current\n";
-    let keys = record_keys(&record_bytes().unwrap_or_default());
-    let stale =
-        !rest.is_empty() && rest.ends_with('\n') && rest.lines().all(|l| stale_key(l, &keys));
+    let stale = !rest.is_empty() && rest.ends_with('\n') && rest.lines().all(stale_line);
     assert!(current || stale, "{rest}");
     let status = if current { lane_status } else { 1 };
     assert_eq!(output.status.code(), Some(status), "{out}");
 }
 
-/// Stale diagnostics identify record entries by key: the lane for a `claim` entry and `<lane>: <path>` for a
-/// file's entry.
-fn record_keys(record: &[u8]) -> Vec<String> {
-    let key = |line: &str| {
-        let fields: Vec<&str> = line.split('"').collect();
-        match fields[..] {
-            ["[", lane, ", ", "claim", ", ", _, _] => Some(lane.to_string()),
-            ["[", lane, ", ", path, ", ", _, _] => Some(format!("{lane}: {path}")),
-            _ => None,
-        }
+/// `stale_line` accepts `formal: digest stale: ` followed by one name or by `<lane>: <key>`. Each part contains
+/// one or more printable ASCII characters other than `"` and `\`.
+fn stale_line(line: &str) -> bool {
+    let plain = |text: &str| {
+        let printable = |b: u8| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\';
+        !text.is_empty() && text.bytes().all(printable)
     };
-    String::from_utf8_lossy(record)
-        .lines()
-        .filter_map(key)
-        .collect()
+    match line.strip_prefix("formal: digest stale: ") {
+        Some(named) => match named.split_once(": ") {
+            Some((lane, key)) => plain(lane) && plain(key) && !key.contains(": "),
+            None => plain(named),
+        },
+        None => false,
+    }
 }
 
-fn stale_key(line: &str, keys: &[String]) -> bool {
-    let named = line.strip_prefix("formal: digest stale: ");
-    named.is_some_and(|named| keys.iter().any(|key| key == named))
+#[test]
+fn a_stale_line_names_a_lane_a_lanes_key_or_the_record_file() {
+    for named in [
+        "model",
+        "model: quint/tod_kernel.qnt",
+        "kani-i9: claim",
+        "verification/digests.json",
+    ] {
+        assert!(
+            stale_line(&format!("formal: digest stale: {named}")),
+            "{named}"
+        );
+    }
+    for line in [
+        "formal: digest stale: ",
+        "formal: digest stale: model: ",
+        "formal: digest stale: : claim",
+        "formal: digest stale: model: a: b",
+        "formal: digest stale: mo\"del",
+        "formal: digest stale: model\t",
+        "formal: digests stale: model",
+        "formal: subjects stale: kani_i6_fencing",
+        "formal: digests current",
+        " formal: digest stale: model",
+    ] {
+        assert!(!stale_line(line), "{line}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1544,12 +1564,62 @@ fn dev_full() -> Option<fs::File> {
 /// The checkout's digest record as it stands, or `None` where the tree holds no entry at its name. Its type is
 /// read first, so the case fails on a name that holds no regular file and never opens it.
 fn record_bytes() -> Option<Vec<u8>> {
-    let path = root().join("verification/digests.json");
-    match fs::symlink_metadata(&path) {
+    bounded(&root().join("verification/digests.json"))
+}
+
+const RECORD_LIMIT: u64 = 1 << 20;
+
+/// `bounded` panics for an entry that is not a regular file and for a regular file over `RECORD_LIMIT` bytes.
+fn bounded(path: &Path) -> Option<Vec<u8>> {
+    match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Ok(meta) if meta.is_file() => Some(fs::read(&path).unwrap()),
+        Ok(meta) if meta.is_file() => {
+            let file = fs::File::open(path).unwrap();
+            let mut bytes = Vec::new();
+            let mut limited = std::io::Read::take(file, RECORD_LIMIT + 1);
+            std::io::Read::read_to_end(&mut limited, &mut bytes).unwrap();
+            let size = bytes.len() as u64;
+            assert!(
+                size <= RECORD_LIMIT,
+                "{}: over {RECORD_LIMIT} bytes",
+                path.display()
+            );
+            Some(bytes)
+        }
         other => panic!("{}: {other:?}", path.display()),
     }
+}
+
+#[test]
+fn a_stand_makes_each_of_its_directories_owner_only() {
+    let stand = Stand::new("modes");
+    for dir in [""].iter().chain(&DIRS) {
+        let mode = fs::metadata(stand.dir.join(dir))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{dir}");
+    }
+}
+
+#[test]
+fn the_record_snapshot_reads_a_file_at_its_bound_and_refuses_one_byte_more() {
+    let stand = Stand::new("bound");
+    let file = stand.dir.join("hop");
+    assert_eq!(bounded(&file), None);
+    fs::write(&file, vec![b'a'; RECORD_LIMIT as usize]).unwrap();
+    assert_eq!(
+        bounded(&file).map(|bytes| bytes.len() as u64),
+        Some(RECORD_LIMIT)
+    );
+    fs::write(&file, vec![b'a'; RECORD_LIMIT as usize + 1]).unwrap();
+    let over = std::panic::catch_unwind(|| bounded(&file));
+    let message = over.expect_err("a file over the bound");
+    let message = message.downcast_ref::<String>().unwrap();
+    assert!(
+        message.ends_with(&format!(": over {RECORD_LIMIT} bytes")),
+        "{message}"
+    );
 }
 
 #[test]
