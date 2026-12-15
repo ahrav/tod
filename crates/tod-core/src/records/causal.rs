@@ -1,5 +1,5 @@
-//! Stored field types for `Event` and `TraceEntry`. [`deliverer`] identifies the connection that delivered an
-//! event.
+//! This module defines stored field types for `Event` and `TraceEntry`. [`deliverer`] identifies an event's delivery
+//! origin.
 
 use super::{ComponentName, ComponentVersion, ConnectionId, Event, FaultCode, Key, SourceCursor};
 
@@ -13,10 +13,7 @@ pub enum Cause {
     By(Key),
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-/// `DeliveredBy` represents the connection that delivered an [`Event`]. Variant order defines the stored
-/// representation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum DeliveredBy {
     Unrecorded,
     Internal,
@@ -143,12 +140,16 @@ mod tests {
         };
         let own = cursor(event.delivery_id.source().as_str());
         let other = cursor("mail");
+        let cased = cursor(&event.delivery_id.source().as_str().to_ascii_uppercase());
+        assert_ne!(cased.source, own.source);
         let inferred = Deliverer::Inferred(intake.clone());
         assert_eq!(deliverer(&event, Some(&own), &intake), inferred);
-        assert_eq!(
-            deliverer(&event, Some(&other), &intake),
-            Deliverer::Uncertain
-        );
+        for foreign in [&other, &cased] {
+            assert_eq!(
+                deliverer(&event, Some(foreign), &intake),
+                Deliverer::Uncertain
+            );
+        }
         assert_eq!(deliverer(&event, None, &intake), Deliverer::Uncertain);
         let internal = Event {
             delivered_by: DeliveredBy::Internal,
@@ -160,16 +161,16 @@ mod tests {
             ..event.clone()
         };
         let recorded = Deliverer::Recorded(tracker);
+        let same = Event {
+            delivered_by: DeliveredBy::Connection(intake.clone()),
+            ..event.clone()
+        };
+        let recorded_intake = Deliverer::Recorded(intake.clone());
         for handed in [Some(&own), Some(&other), None] {
             assert_eq!(deliverer(&internal, handed, &intake), Deliverer::Internal);
             assert_eq!(deliverer(&named, handed, &intake), recorded);
+            assert_eq!(deliverer(&same, handed, &intake), recorded_intake);
         }
-        let same = Event {
-            delivered_by: DeliveredBy::Connection(intake.clone()),
-            ..event
-        };
-        let recorded_intake = Deliverer::Recorded(intake.clone());
-        assert_eq!(deliverer(&same, Some(&own), &intake), recorded_intake);
         assert_ne!(recorded_intake, inferred);
     }
 }

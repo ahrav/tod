@@ -29,9 +29,13 @@ the same transaction holds the binary's form level, and each raise of a kind tak
 of such a body would first have moved that row above this binary's form level.
 
 `FORM_LEVEL` is the store's compatibility marker, the level of the `meta` row, and no record's version: a put of a
-kind whose level is 1 stamped with 2 is `Invalid`. `RecordKind::level` is the version a kind's record is written at
-and the highest tag its reader takes. The builders' comment check refused each rustdoc sentence that says so, and
-the sentences of the crate doc, `checked` and `judge` that this paragraph corrects, so this entry holds them.
+kind whose level is 1 stamped with 2 is `Invalid` on an available handle. `RecordKind::level` is the version a kind's
+record is written at and the highest tag its reader takes. The builders' comment check refused each rustdoc sentence
+that says so. The rustdoc of the crate, of `checked` and of `judge` in `src/store.rs` keeps three sentences that the
+paragraph above corrects, since the check refused their deletion as well: "A read of a row above its kind's level
+returns `Refused` and quarantines nothing", "A body above its kind's level is `Refused` with both numbers", and "since
+the `meta` row read in this transaction holds the binary's form level". The docs of `Bad`, of the unit case
+`a_newer_task_body_under_a_fence_is_damage` and of the acceptance step `newer_tag`, which said the same, are deleted.
 
 ## The raise
 
@@ -39,39 +43,55 @@ the sentences of the crate doc, `checked` and `judge` that this paragraph correc
 `migrate` runs one `BEGIN IMMEDIATE` transaction: the checks under the write lock; any pending layout step; the raise;
 the checks again; the commit. The raise is one statement, `UPDATE main.meta SET form_level = ?1 WHERE id = 1 AND
 form_level < ?1`, guarded by "below the level this binary writes". A raise with no step pending runs neither statement
-of `layout::apply`, so the raise is the transaction's only write: one page of the log, which the specification read as
-4,152 bytes with the log's headers on a fresh log of 4,096-byte pages. That figure is the length of the raise's log
-append. The handle keeps the engine's automatic checkpoint, so where the log already holds frames at the engine's
-threshold, the raise's `COMMIT` can also copy earlier pages into `store.db` and sync it before `open` returns; on the
-base the same checkpoint runs at the handle's first commit. `migrate` returns
+of `layout::apply`, so the raise is the transaction's only write, one guarded statement. On a fresh log of 4,096-byte
+pages with the engine's default powersafe overwrite, which the fixture keeps, it appends one frame, 4,152 bytes with
+the log's headers, the figure the specification read; with powersafe overwrite off at `synchronous=FULL` the engine
+can append padding copies of that frame. The handle keeps the engine's automatic checkpoint, so where the log
+already holds frames at the engine's threshold, the raise's `COMMIT` can also copy earlier pages into `store.db` and
+sync it before `open` returns; on the base the same checkpoint runs at the handle's first commit that writes frames.
+`from_connection` sets the main file's chunk size on the adopted connection to 0 before its first read, as the blob
+store does, so that checkpoint and every later one truncate the main file to whole pages; with a chunk size the
+truncation rounds up to the chunk, and the next `open` refuses the store as `Damaged`. `open` makes its own
+connection, whose chunk size is 0. `migrate` returns
 with no write where the layout is whole and the level is the binary's. The last check commits only where it finds the
 whole layout and the binary's level, and the handle takes the `meta` values of that check; a store that any check
 refuses is never raised. `from_connection` raises as `open` does, since `validate` serves both. `commit`, every read and
-the in-memory adapter keep their code, and a read leaves each stored body as it was: a level 1 body keeps its bytes
-until a put writes the record again, at level 2.
+the in-memory adapter keep their code. `open` and every read leave every stored body's bytes as they were. A put of
+`Event` or `TraceEntry` writes level 2, a level 1 body of either kind keeping its bytes until a put writes the record
+again, and a put of each of the nine other kinds writes level 1.
 
 The step text "run the pending layout steps" stands in the open error's public field `step` for a `Failed` answer of
 the transaction's `BEGIN IMMEDIATE` or `COMMIT`, of a pending layout step, of the raise, and of a last check that
 finds the store short of this binary's layout or form level, also where no layout step was pending. The checks under
-the write lock keep their own steps and typed refusals (`Schema`, `Meta`, `NewerLayout`, `NewerFormLevel`,
-`PopulatedOlderLayout`), and an engine answer of corruption is `Damaged`. An `open` of a store at both the binary's
-layout and its form level starts no `BEGIN IMMEDIATE`; the first `open` of an old store starts one. It waits up to the
-busy timeout (5 seconds for `open`, the caller's for `from_connection`), and under a peer's held write lock it fails
-with that step text and the class `Busy` and writes nothing. Where a layout step or the raise is pending, the
+the write lock keep their own steps and typed refusals (among them `Schema`, `Meta`, `NewerLayout`, `NewerFormLevel`
+and `PopulatedOlderLayout`), and an engine answer of corruption is `Damaged`. An `open` of a store at both the binary's
+layout and its form level starts no `BEGIN IMMEDIATE`; the first `open` of an old store starts one. It waits under the
+busy timeout of 5 seconds for `open`, a budget for the engine's lock retries, and under the adopted connection's own
+busy policy for `from_connection`, which can retry without limit. Where that policy gives up under a peer's held
+write lock, the call fails with that step text and the class `Busy` and writes nothing. Where a layout step or the raise is pending, the
 migration's write is the call's first: a store whose log or index the engine opened read-only fails that write inside
 the call, at that step text, where a settled store opens and the engine refuses the handle's first write.
 
-An error of the transaction's own `COMMIT` can follow its durability, so a failed `open` leaves the store whole at
-level 1 or at level 2. Where that error has class I/O or full, the log can hold the raise's commit frame on bytes
-whose sync failed, and an `open` that recovers that frame finds the store settled and writes nothing. The caller then
-takes the way out that "The record store syncs its directory at open and quarantines a handle whose sync failed"
-(`160-the-record-store-syncs-its-directory-at-open-and-quarantines.md`) gives: it drops every handle on the store, in
-every process, opens the store with `open` and drops that handle as the last connection, which folds the log into the
-main file with a sync of its own and removes it, and resumes writes only once the log's name is absent. It removes no
-log by hand, since the log can hold committed frames. Where the frame did not survive, that `open` raises the store
-again. No case injects a failed sync: the adapter admits a connection on the engine's `unix` file layer alone, and the
-kill cases are process kills. The builders' comment check refused this paragraph's sentences in the rustdoc of
-`from_connection`, which keeps "the caller reopens the store to learn its layout", so this entry holds them.
+An error of the transaction's own `COMMIT` can follow its durability, so a failed call leaves the store whole at
+level 1 or at level 2, and the returned error does not tell which. The caller judges the error alone. A `Failed` at
+"run the pending layout steps" of class `Busy` wrote nothing and is retried as it stands. One of class I/O or full
+can come from the raise's `COMMIT` after its frame reached the log on bytes that no passed sync covers: a later open
+that recovers that frame finds the store settled, writes nothing and admits writers, and a power loss can then cut
+the log at that frame and drop the commits behind it. No procedure of this adapter proves those bytes durable. A fold
+of the log into the main file copies the frame as the system returns it at the fold, and the absence of the log's
+name afterwards is no evidence that the bytes reached the device. So after such an error the host keeps every
+writer and every opener off that store file, in every process and across a restart, and keeps its files as they
+are; it removes no log by hand, since the log can hold committed frames. It then takes the store back from the copy
+of the store at level 1 that the upgrade took, with every writer stopped, before this binary first opened it, as
+"Each record kind has its own stored-form level" asks, and opens that copy again on sound storage, which raises it
+again behind syncs of its own. A host without such a copy has no recovery this adapter can verify. A process kill on
+sound storage needs none of this, as the kill cases below show. The rustdoc of `from_connection` held the sentence
+"An error from the migration's `COMMIT` can come after the new layout or form level became durable, and the caller
+reopens the store to learn its layout"; it is deleted, and this paragraph holds the rule. It completes "Layout steps
+under `user_version`" (`36-layout-steps-under-user-version.md`), whose "the next `open` reads its layout" holds for a
+`COMMIT` error that follows a passed sync. No case injects a failed log sync inside the raise's `COMMIT`: the kill
+cases are process kills, the unit cases fail a directory sync alone, and the caller's precondition that the
+connection stands on the engine's `unix` file layer leaves the tests no seam for a failing log sync.
 
 ## What the cases observe
 

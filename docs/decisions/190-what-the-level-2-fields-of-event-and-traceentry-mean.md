@@ -48,8 +48,10 @@ The meaning stands in the rustdoc of `Event` and `TraceEntry` as well, except fo
 comment check refused in every wording tried: that `DeliveredBy::Internal` is never a default; that `component` is the
 component that took the step and `outcome` is how it ended; that `started_at` and `ended_at` are when the step began
 and ended (the rustdoc states their unit); and that the clock of the two times is fixed before the first writer sets
-one. Those four stand here alone. The rustdoc of `DeliveredBy` keeps "the connection that delivered an [`Event`]",
-which this entry's first bullet corrects: two of its three variants name no connection.
+one. Those four stand here alone. The rustdoc of `DeliveredBy` held "`DeliveredBy` represents the connection that
+delivered an [`Event`]. Variant order defines the stored representation", and the module doc of `causal.rs` said that
+`deliverer` identifies "the connection that delivered an event"; two of the three variants name no connection, so the
+first is deleted and the second now says "an event's delivery origin". This entry's first bullet holds the meaning.
 
 ## The fill and the constructor
 
@@ -62,8 +64,9 @@ entry from a new entry with no cause. No verb writes a new field in this change.
 
 ## The conventions the writers of the causal path honor
 
-The kernel's verbs store each trace entry as `TraceEntry::new` builds it, with `Cause::Unrecorded`, empty `inputs`
-and no `outcome`. W1 to W7 bind the writers that record the causal path, from the next increment on; record-store
+The kernel's verbs store each trace entry with its level 2 fields as `TraceEntry::new` sets them, `Cause::Unrecorded`,
+empty `inputs` and no `outcome` among them; the trace writer copies `model_version` and `instruction_version` from the
+trace context. W1 to W7 bind the writers that record the causal path, from the next increment on; record-store
 admission checks none of them, and both adapters admit an entry with any of the three causes.
 
 - W1. A verb never writes `Cause::Legacy`. Only the reader of a level 1 body assigns it.
@@ -84,13 +87,14 @@ admission checks none of them, and both adapters admit an entry with any of the 
   operation's task: the event from which `bind` made the task, compared by its id. An event bound to that task later,
   such as a wait's completion, never ends such a path.
 
-The rustdoc of `TraceEntry` holds W2 to W7 in the builders' comment check's words, under "A writer that records the
-causal path follows these rules", with parts here alone: W1, which the check refused in three wordings and whose
-meaning the rustdoc states in "`Cause::Legacy` marks an entry read from a level 1 body, and only that reader assigns
-it"; W4's words "In this increment" and its sentence on the later root kinds; and W7's last sentence, which the check
-refused in each wording tried. W5's "no failed outcome" reads "an `outcome` of `None` or `Some(Outcome::Completed)`".
+The rustdoc of `TraceEntry` holds W1 to W7 in the builders' comment check's words, under "A writer that records the
+causal path follows these rules", with parts here alone: W1 there reads "`Cause::Legacy` belongs to the level 1
+fill", the fourth wording tried, after the check refused "A verb never writes `Cause::Legacy`" and two others; a put
+of an entry filled from level 1 keeps the mark at level 2. W4's words "In this increment" and its sentence on the
+later root kinds, and W7's last sentence, which the check refused in each wording tried, stand here alone. W5's "no
+failed outcome" reads "an `outcome` of `None` or `Some(Outcome::Completed)`".
 
-## Which connection delivered an event
+## The delivery origin of an event
 
 `deliverer(event, cursor, intake)` is one pure, total function that answers an event's delivery origin. `cursor` is the
 stored cursor the caller read for the source of the event's delivery id, or none where the store holds none; a
