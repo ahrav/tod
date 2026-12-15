@@ -106,6 +106,10 @@ kind_label! {
     /// The name of a scope. [`Scope::new`](super::Scope::new) gives a scope the default name [`ScopeName::of`]
     /// its id.
     ScopeName;
+    ComponentName;
+    ComponentVersion;
+    FaultCode;
+    ConnectionId;
 }
 
 /// A minted id encodes the 16 bytes from [`ScopeId::to_bytes`] as 32 lowercase hexadecimal digits, most
@@ -373,10 +377,10 @@ impl DeliveryId {
 pub(super) mod tests {
     use super::ScopeId;
     use super::{
-        Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId,
-        EffectKind, EventKind, InstructionVersion, LinkKind, Locator, ModelVersion, Purpose,
-        Receipt, ScopeName, SourceId, Statement, SubjectKind, TextError, TraceKind, id_text,
-        is_hidden,
+        Alias, AliasSet, AliasSetError, CommitId, ComponentName, ComponentVersion, ConnectionId,
+        DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, FaultCode,
+        InstructionVersion, LinkKind, Locator, ModelVersion, Purpose, Receipt, ScopeName, SourceId,
+        Statement, SubjectKind, TextError, TraceKind, id_text, is_hidden,
     };
 
     #[test]
@@ -439,6 +443,12 @@ pub(super) mod tests {
             Receipt = 1024
         );
         holds!(Locator = 2048, Statement = 4096, Purpose = 256);
+        holds!(
+            ComponentName = 64,
+            ComponentVersion = 64,
+            FaultCode = 64,
+            ConnectionId = 64
+        );
     }
 
     #[test]

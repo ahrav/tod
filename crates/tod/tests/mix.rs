@@ -1992,7 +1992,7 @@ mod mix {
                 root.join(RECORDS).join(tod_store_sqlite::FILE_NAME),
                 OpenFlags::SQLITE_OPEN_READ_WRITE,
             )
-            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 2"))
+            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 3"))
             .expect("a peer moves the meta row");
             let at = Timestamp::from_millis(START);
             let scope = ScopeId::mint(at, 1).expect("a scope");
