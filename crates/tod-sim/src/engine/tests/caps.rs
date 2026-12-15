@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use tod_core::predicates::Tally;
 
 use super::{
-    CASE, Did, FailureId, Oracle, Phase, Push, RecordKind, SlotId, arrival, execute, hold,
-    one_arrival, run_handle, scenario, script, source, violation, wrappers,
+    CASE, Did, FailureId, Oracle, Phase, Push, RecordKind, RecordStore, SlotId, arrival, execute,
+    hold, one_arrival, run_handle, scenario, script, source, violation, wrappers,
 };
 use crate::liveness::{LOCAL_BOUND, RUN_BOUND};
 use crate::ports::Verb;
@@ -51,6 +51,45 @@ fn clock_and_entropy_refuse_the_first_call_after_an_oracle_failure() {
         );
         assert_eq!(stage.load(Ordering::Relaxed), 1);
     }
+}
+
+#[test]
+fn the_version_query_refuses_the_first_call_after_an_oracle_failure() {
+    let (mut hooks, cell) = run_handle();
+    hooks.check = Some(Box::new(|_, _, ordinal| {
+        if ordinal == 2 {
+            violation("T.stop")
+        } else {
+            Tally::default()
+        }
+    }));
+    let stage = Arc::new(AtomicU8::new(0));
+    let seen = Arc::clone(&stage);
+    let role = script(move |ctx| {
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let bound = ctx.world().host().record_store().max_version();
+        assert_eq!(ports.record_store.max_version(), bound);
+        seen.store(1, Ordering::Relaxed);
+        let _ = ctx.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 1));
+        assert!(run.failed());
+        seen.store(2, Ordering::Relaxed);
+        let _ = ports.record_store.max_version();
+        seen.store(3, Ordering::Relaxed);
+        Ok(Did::Idle)
+    });
+    let (report, _) = execute(
+        scenario(vec![vec![role]], one_arrival()),
+        CASE,
+        0,
+        Oracle::On,
+        hooks,
+    );
+    assert_eq!(
+        report.failure.unwrap().id,
+        FailureId::Clause("T.stop".into())
+    );
+    assert_eq!(stage.load(Ordering::Relaxed), 2);
 }
 
 #[test]

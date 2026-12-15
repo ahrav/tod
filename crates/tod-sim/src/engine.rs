@@ -1143,8 +1143,16 @@ impl Run {
             );
         }
         #[cfg(test)]
-        if let (Some(handed), Some((mark, start))) = (&self.hooks.handed, registration) {
-            handed(mark, start, &after);
+        if let (
+            Some(handed),
+            Point::Change {
+                registration: Some((mark, start)),
+                after,
+                ..
+            },
+        ) = (&self.hooks.handed, &point)
+        {
+            handed(mark, start, after);
         }
         self.merge(scratch);
     }

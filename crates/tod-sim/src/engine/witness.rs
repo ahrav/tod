@@ -67,10 +67,15 @@ pub(crate) fn defines(
         return None;
     }
     let version = |key: &Key| stored(key).map(|row| row.version());
+    let home = match stored(&Key::Task(lease.task)).map(Versioned::into_record) {
+        Some(Record::Task(held)) => held.compartment,
+        _ => return None,
+    };
     let operation = |put: &OperationPut| {
         let row = stored(&Key::Operation(put.id));
         let expected = put.expect.holds(row.as_ref().map(Versioned::version));
         let held = match row.as_ref().map(Versioned::record) {
+            Some(Record::Operation(held)) if held.compartment != home => return None,
             Some(Record::Operation(held)) => Some((held.state, held.task)),
             _ => None,
         };
@@ -84,6 +89,7 @@ pub(crate) fn defines(
                 let pending = match row.as_ref().map(Versioned::record) {
                     Some(Record::Event(held)) => {
                         held.status == EventStatus::Pending
+                            && held.compartment == home
                             && held.correlation_id == Some(*id)
                             && held.task.is_none_or(|bound| bound == lease.task)
                     }
