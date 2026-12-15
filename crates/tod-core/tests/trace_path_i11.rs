@@ -821,6 +821,7 @@ mod invariant {
             NoRootKindFirst,
             CycleFirst,
             Orphan,
+            DanglingInput,
         }
 
         const ALL: &[usize] = &[0, 1, 2, 3, 4];
@@ -828,7 +829,7 @@ mod invariant {
         const ERRORS: &[usize] = &[0, 1];
         const SECOND_TASK: &[usize] = &[1, 4];
 
-        const ROWS: [(Defect, &[usize], usize, &str); 16] = [
+        const ROWS: [(Defect, &[usize], usize, &str); 17] = [
             (Defect::NoEntry, ALL, 1, NO_ENTRY),
             (Defect::OtherTask, ALL, 1, NO_ENTRY),
             (Defect::OtherOperation, ALL, 1, NO_ENTRY),
@@ -845,6 +846,7 @@ mod invariant {
             (Defect::NoRootKindFirst, ALL, 2, NO_ROOT_KIND),
             (Defect::CycleFirst, ALL, 2, CYCLE),
             (Defect::Orphan, ALL, 1, NO_CAUSE),
+            (Defect::DanglingInput, ALL, 1, DANGLING),
         ];
 
         fn failed() -> Outcome {
@@ -910,6 +912,7 @@ mod invariant {
                 let mut first_cause = Cause::By(Key::Event(played.started_by(task)));
                 let mut cause = Cause::By(Key::TraceEntry(first));
                 let (mut owner, mut operation) = (task, fact.operation);
+                let mut absent_input = None;
                 let (mut kind, mut outcome) = match fact.class {
                     Class::Receipt => (RECEIPT, Some(Outcome::Completed)),
                     Class::Error => (ERROR_KIND, Some(failed())),
@@ -935,13 +938,18 @@ mod invariant {
                     }
                     Some(Defect::NoRootKindFirst) => first_cause = Cause::By(Key::Task(task)),
                     Some(Defect::CycleFirst) => first_cause = Cause::By(Key::TraceEntry(first)),
+                    Some(Defect::DanglingInput) => {
+                        let absent = EventId::mint(fx.at(), fx.draw()).expect(MINTED);
+                        absent_input = Some(Key::Event(absent));
+                    }
                     Some(Defect::SecondWithoutCause | Defect::Orphan) | None => {}
                 }
                 let (op, task_key) = (Key::Operation(operation), Key::Task(task));
-                let inputs = match fact.class {
+                let mut inputs = match fact.class {
                     Class::Receipt => vec![task_key, op],
                     Class::Error => vec![op, task_key],
                 };
+                inputs.extend(absent_input);
                 let entry = planted(fx, first, task, FIRST_KIND, first_cause, Vec::new());
                 plant.ids.push(commit(fx, entry));
                 if defect.is_some() {
@@ -1006,14 +1014,17 @@ mod invariant {
         #[test]
         fn planted_paths_pass_the_same_check() {
             let run = Run::new(PLANTED);
-            let played = play(run);
-            let plant = plant(&played, None);
-            let lines = judge_planted(&played, &plant);
-            assert_eq!(
-                lines,
-                Vec::<String>::new(),
-                "{run}: the check over the planted entries"
-            );
+            let bare_receipts = RECEIPTS.iter().map(|&at| Some((at, Defect::NoOutcome)));
+            for varied in std::iter::once(None).chain(bare_receipts) {
+                let played = play(run);
+                let plant = plant(&played, varied);
+                let lines = judge_planted(&played, &plant);
+                assert_eq!(
+                    lines,
+                    Vec::<String>::new(),
+                    "{run}: the check over the planted entries, a receipt's entry varied by {varied:?}"
+                );
+            }
         }
 
         #[test]
