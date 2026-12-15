@@ -6060,9 +6060,9 @@ mod tests {
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
-        ClaimState, CompartmentId, Connection, ConnectionState, CorrelationId, DeliveryId, EventId,
-        EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SourceId,
-        TaskId, TaskState, Timestamp, WaitState,
+        ClaimState, CompartmentId, Connection, ConnectionState, ConnectorName, ConnectorVersion,
+        CorrelationId, CredentialRef, DeliveryId, EventId, EventStatus, FormError, IntakeFailure,
+        MAX_BODY_LEN, OperationState, Origin, SourceId, TaskId, TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -6828,6 +6828,7 @@ mod tests {
         SizesOnlyInserts,
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
+        ConnectionLoses(Lost),
         KeepsTheLow63BitsOf(Wide),
         KeepsItsStored(Stood),
         Bound {
@@ -6844,6 +6845,52 @@ mod tests {
         State,
         Exposed,
         ReadPrivate,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lost {
+        State(ConnectionState, ConnectionState),
+        Definition,
+        Repeat,
+        Order,
+        ConnectorBound,
+        VersionBound,
+        CredentialBound,
+    }
+
+    impl Lost {
+        fn strip(self, connection: &mut Connection) {
+            let cut = |text: &str| text[..text.len().min(63)].to_owned();
+            match self {
+                Self::State(put, kept) if connection.state == put => connection.state = kept,
+                Self::State(..) => {}
+                Self::Definition => connection.definition = None,
+                Self::Repeat => {
+                    let mut kept = Vec::new();
+                    for credential in connection.credentials.drain(..) {
+                        if !kept.contains(&credential) {
+                            kept.push(credential);
+                        }
+                    }
+                    connection.credentials = kept;
+                }
+                Self::Order => connection.credentials.sort(),
+                Self::ConnectorBound => {
+                    let text = cut(connection.connector.as_str());
+                    connection.connector = ConnectorName::new(&text).expect("a label");
+                }
+                Self::VersionBound => {
+                    let text = cut(connection.connector_version.as_str());
+                    connection.connector_version = ConnectorVersion::new(&text).expect("a label");
+                }
+                Self::CredentialBound => {
+                    for credential in &mut connection.credentials {
+                        let text = cut(credential.as_str());
+                        *credential = CredentialRef::new(&text).expect("a label");
+                    }
+                }
+            }
+        }
     }
 
     /// A field whose value in the full fixture of its kind has bit 63 set.
@@ -7469,6 +7516,16 @@ mod tests {
                         guards,
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
+                }
+                Fault::ConnectionLoses(lost) => {
+                    let losing = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Connection(connection) = &mut put.record {
+                            lost.strip(connection);
+                        }
+                        put
+                    };
+                    Some(commit(guards, &puts.iter().map(losing).collect::<Vec<_>>()))
                 }
                 Fault::TaskKeepsItsFactsBesideItsState => {
                     let keeping = |put: &Put| {
@@ -8694,6 +8751,73 @@ mod tests {
     #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
     fn the_first_suite_catches_a_task_that_keeps_its_facts_beside_its_state() {
         run_first_faulty(Fault::TaskKeepsItsFactsBesideItsState);
+    }
+
+    /// `Fault::ConnectionLoses` strips the selected value from the `Connection` on a put.
+    #[test]
+    #[should_panic(expected = "a Connection keeps the state it was put in")]
+    fn the_first_suite_catches_a_revoked_connection_kept_as_suspended() {
+        let states = (ConnectionState::Revoked, ConnectionState::Suspended);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Connection keeps the state it was put in")]
+    fn the_first_suite_catches_a_suspended_connection_kept_as_admitted() {
+        let states = (ConnectionState::Suspended, ConnectionState::Admitted);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "-\")], state: Proposed, scope")]
+    fn the_first_suite_catches_an_admitted_connection_kept_as_proposed() {
+        let states = (ConnectionState::Admitted, ConnectionState::Proposed);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "credentials: [], state: Admitted")]
+    fn the_first_suite_catches_a_proposed_connection_kept_as_admitted() {
+        let states = (ConnectionState::Proposed, ConnectionState::Admitted);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "definition: None, credentials: [CredentialRef(\"credential-b-")]
+    fn the_first_suite_catches_a_connection_stored_without_its_definition() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::Definition));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "CredentialRef(\"credential-a-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-\")], state"
+    )]
+    fn the_first_suite_catches_a_connection_stored_without_a_repeated_credential() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::Repeat));
+    }
+
+    #[test]
+    #[should_panic(expected = "credentials: [CredentialRef(\"credential-a-")]
+    fn the_first_suite_catches_a_connection_stored_with_sorted_credentials() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::Order));
+    }
+
+    #[test]
+    #[should_panic(expected = "x\"), connector_version: ConnectorVersion(\"version-")]
+    fn the_first_suite_catches_a_connector_name_cut_below_its_bound() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::ConnectorBound));
+    }
+
+    #[test]
+    #[should_panic(expected = "x\"), manifest: ContentHash(")]
+    fn the_first_suite_catches_a_connector_version_cut_below_its_bound() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::VersionBound));
+    }
+
+    #[test]
+    #[should_panic(expected = "x\"), CredentialRef(\"credential-a-")]
+    fn the_first_suite_catches_a_credential_reference_cut_below_its_bound() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::CredentialBound));
     }
 
     #[test]

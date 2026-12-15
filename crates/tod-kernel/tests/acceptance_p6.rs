@@ -14,11 +14,12 @@ use tod_core::ports::record_store::{
     TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
-    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key,
-    LinkId, LinkKind, Note, NoteId, OperationId, OperationState, Origin, Receipt, RunId, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, Timestamp, TraceId, WaitState, WorkerId,
+    Authority, Budget, ClaimId, ClaimState, CompartmentId, ConnectionState, ContentHash,
+    CorrelationId, Cost, CredentialRef, DeliveryKey, DestinationId, EffectKind, EventId, EventKind,
+    EventStatus, FencingToken, Key, LinkId, LinkKind, Note, NoteId, OperationId, OperationState,
+    Origin, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend, Statement,
+    Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceId, WaitState,
+    WorkerId,
 };
 use tod_core::verbs::{
     ChangeRequest, DueWait, EffectRequest, HealthState, IntakeHealth, IntakeOutcome, LEASE_TERM_MS,
@@ -1267,6 +1268,22 @@ mod acceptance {
                 },
                 rig.connection(),
             ];
+            for state in [
+                ConnectionState::Proposed,
+                ConnectionState::Admitted,
+                ConnectionState::Suspended,
+                ConnectionState::Revoked,
+            ] {
+                let key = rig.connection();
+                let Record::Connection(mut connection) = rig.row(&key).into_record() else {
+                    unreachable!("a connection key holds a connection")
+                };
+                connection.state = state;
+                connection.definition = Some(ContentHash::of(b"a definition"));
+                connection.credentials = vec![CredentialRef::new("a-credential").unwrap()];
+                rig.put(Record::Connection(connection));
+                rows.push(key);
+            }
             for key in &rows {
                 let stored = rig.row(key).into_record();
                 assert_eq!(
@@ -1647,6 +1664,7 @@ mod acceptance {
             let home_row = world.subject_in(project, own);
             let root_row = world.subject_in(rig.scope, root);
             let neighbor = world.subject_in(sibling, own);
+            let across = rig.connection_in(sibling, own);
             let split = rig.connection_in(project, shared);
             world.put_scope(project, Some(rig.scope), &[root, own], true);
             let reader = world.task_in(project, own, (false, false));
@@ -1706,6 +1724,10 @@ mod acceptance {
                     "a connection of the reader's scope stored in another compartment",
                     split,
                 ),
+                (
+                    "a connection of another scope in a compartment two projects read",
+                    rig.connection_in(sibling, shared),
+                ),
             ];
             world.stream.borrow_mut().shuffle(&mut privates);
             for (what, key) in privates {
@@ -1723,6 +1745,12 @@ mod acceptance {
                     beside,
                     Ok(rig.row(&neighbor).into_record()),
                     "{what}: another scope's row in the home compartment"
+                );
+                let beside = world.kernel().read(task, &across);
+                assert_eq!(
+                    beside,
+                    Ok(rig.row(&across).into_record()),
+                    "{what}: another scope's connection in the home compartment"
                 );
                 assert_eq!(world.state(), before, "{what}: a home read sets nothing");
                 let (want, before) = (rig.row(&key).into_record(), snapshot(world.observer()));

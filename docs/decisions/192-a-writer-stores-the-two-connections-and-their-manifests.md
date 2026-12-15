@@ -126,6 +126,14 @@ applied commits, so a commit attempt of any outcome would fire the kill, and the
 its own to show the kill was armed. The second case, in memory, reaches "both manifests" by the store's own kill of
 the writer's first commit, and a call through a second handle completes from there with one commit.
 
+In memory the writer's blob store is a wrapper of the test's own that passes each call on and logs it. The log of a
+first call, of the killed call and of the call that completes it holds the put of `intake`'s manifest and then of
+`tracker`'s, and no `get`, whatever was put by hand; the log of a repeat is empty. A third case stores a `Revoked`
+`tracker` through a second handle ahead of one call: the call answers 1 in one commit, puts `intake`'s manifest
+alone, stores `intake` `Admitted` and leaves the stored row as it stands at version 1, with no manifest of its own.
+A fourth case lists, behind `INTAKE`, a value whose id, connector or version is no label: the call answers the label
+step's error, its log is empty, it attempts no commit and no record is stored.
+
 ## The limit on disk
 
 On the on-disk pair the cases observe by read-back and by bytes; they make no kill and no refusal. The order "every
@@ -135,9 +143,12 @@ its half: `a_kill_leaves_a_payload_whole_or_absent` of `crates/tod-blob-fs/tests
 `step_commits_with_resume_state::kills_at_three_sites` of `crates/tod-store-sqlite/tests/acceptance.rs` for a commit.
 No case observes a power loss, and no case makes a blob put, a `get` or the clock fail: that no error leaves a record
 without its manifest rests, for `Error::Blob`, on the code's order alone. No case drives a commit that answers
-`Conflict`, a commit that applies and answers `Unavailable`, a call with one listed key present and the other absent,
-or a stored connection that differs from its listed value; those paths rest on the port's all-or-none commit and
-`Expect::Absent` rules and on the writer's read of each key. No case counts the clock reads of a call. The in-memory
+`Conflict` or a commit that applies and answers `Unavailable`; those paths rest on the port's all-or-none commit and
+`Expect::Absent` rules and on the writer's read of each key. The in-memory store's kill refuses every later commit of
+its handle, so no case tells a writer that sends a refused commit a second time from one that returns it. The stored
+row of the third case differs from its listed value in its state and its time; no case stores a row that differs in
+another field. No case counts the record store's reads of a call, a key read ahead of a label's check and the clock
+reads among them. The in-memory
 clock stands still through a call; on disk both records of a call hold one time, which shows a read for each record
 only where the system clock moves between the two reads, and shows nothing of a read whose result the writer drops.
 The SQLite store offers no commit count and the package's stores take the system clock. So on disk, with every handle

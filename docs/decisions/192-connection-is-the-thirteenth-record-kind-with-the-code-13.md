@@ -67,6 +67,20 @@ neither untrusted nor flagged. By the gate's standing rule a read of a stored co
 whose scope chain reads its compartment, and a read of the reader's home compartment commits no fact. Whether such a
 read marks the reader as exposed waits for the connector host's package. No kernel verb puts a connection.
 
+The gate's answer holds in every state, with or without a definition and credentials, and for a connection of any
+scope. The kernel's case of reads that commit nothing serves,
+among its home rows, a connection in each of the four states that holds a definition and a credential, and the
+case of the private compartments serves a connection of another scope in the reader's home compartment and one in a
+compartment two projects read. The case of the kinds a verb puts sweeps the verbs of its list; the kernel's trace
+write stands outside that list, so no case holds the trace write to its one put.
+
+The suite's two fixtures and its two left-out states are what store each of the four states and each lossy field
+on both adapters, so the suite's own case has a control for each: a store under `Fault::ConnectionLoses` keeps a
+connection put as `Revoked` as `Suspended`, as `Suspended` as `Admitted`, as `Admitted` as `Proposed` or as
+`Proposed` as `Admitted`, drops its definition, drops a repeated credential, sorts its credentials, or cuts its
+connector, its version or a credential to 63 bytes, and the first suite fails on each. A fixture that left one of
+these out would pass such a store, and its control then fails.
+
 ## Sentences that stand here alone
 
 The builders' comment check refused five wordings of each of these rustdoc sentences, so each stands here alone: that
