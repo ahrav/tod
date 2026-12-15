@@ -544,6 +544,15 @@ run receiptBeforeCancelTest = sending.then(send("w1", "lost")).then(recordReceip
   .expect(not(hist.late))
   .expect(stores({ state: "Cancelled", holder: "w1", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Confirmed", version: 3 }), Set(ROW)))
 
+// The start state read whole, and cancel_open_waits, which no other run commits: beside an operation row the
+// open wait of the cancelled task settles Cancelled at its next version, and the task's row stands.
+run startStateTest = init
+  .expect(wk == WORKERS.mapBy(w => startWorker(w)) and hist == initialHistory and verdict == "Init")
+  .expect(stores({ state: "Pending", holder: "", token: 0, expired: false, ver: 1 }, "Absent", 0, Map(), Set()))
+run cancelSettlesOpenWaitTest = held.then(registerWait("w1", false)).then(requestEffect("w1")).then(cancelTask).then(cancelWaits)
+  .expect(verdict == "Ok" and wFirstCancelled and not(hist.appliedTwice))
+  .expect(stores({ state: "Cancelled", holder: "w1", token: 2, expired: false, ver: 2 }, "Cancelled", 2, Map(ROW -> { state: "Intended", version: 1 }), Set()))
+
 // Steps the sheets disable, each tried where its other guards hold: `.fail()` ends a run, so each has its own,
 // named by the step and the guard that stops it. The last two runs read the fence history at a token's first put.
 run requestAtLookupHitTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(expire).then(claimRead("w2")).then(claimCommit("w2"))
