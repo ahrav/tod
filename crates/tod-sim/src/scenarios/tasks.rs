@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::engine::{capture_panic, panic_text, run};
+use crate::engine::{panic_text, run};
 use crate::faults::Profile;
 use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
 use crate::report::{Case, Failure, FailureId, Oracle, Report};
@@ -69,7 +69,7 @@ pub fn run_shape(shape: &Shape, case: &'static str, seed: u64, oracle: Oracle) -
 }
 
 pub(crate) fn captured(case: &'static str, seed: u64, body: impl FnOnce() -> Report) -> Report {
-    let payload = match capture_panic(body) {
+    let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(report) => return report,
         Err(payload) => payload,
     };

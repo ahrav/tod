@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use OperationState::{Confirmed, Dispatched, Intended};
 use TaskState::Running;
 use tod_core::ports::record_store::Record;
-use tod_core::predicates::Snapshot;
+use tod_core::predicates::{PlannedTask, Snapshot};
 use tod_core::records::{
     DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, TaskId, TaskState,
+    Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::KernelError;
@@ -20,9 +20,7 @@ use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destinat
 use crate::ports::{Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
-use crate::roles::{
-    Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
-};
+use crate::roles::{Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb};
 use crate::slot::{Attempt, SlotContext};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
@@ -103,6 +101,13 @@ pub(crate) fn event_at<'a>(snapshot: &'a Snapshot, of: &DeliveryId) -> Option<&'
     let mut events = snapshot.events().filter(|event| event.delivery_id == *of);
     let first = events.next()?;
     events.next().is_none().then_some(first)
+}
+
+/// The stored task that the first row's event of `planned` is bound to, where that event carries no correlation
+/// id.
+fn task_of<'a>(snapshot: &'a Snapshot, planned: &PlannedTask) -> Option<&'a Task> {
+    let first = event_at(snapshot, &planned.rows.first()?.delivery)?;
+    snapshot.task(first.correlation_id.is_none().then_some(first)?.task?)
 }
 
 /// The plan ordinal of the planned task whose stored task is `task`.
