@@ -506,7 +506,7 @@ fn pass_dir(case: &Path, site: u8) -> PathBuf {
 /// `SqliteStore::create` makes the directory and
 /// the file by calls that fail where the name exists. The checks and the open are separate calls by name, so they
 /// hold for a tree that no other writer changes while the child runs.
-fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
+pub(crate) fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
     let refuse = |frame: &str, path: &Path, found: &dyn std::fmt::Debug| -> ! {
         harness::report(frame);
         panic!("{path:?} stands as {found:?}, not as the store the child makes or opens");
@@ -847,7 +847,7 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
     let refused = SqliteStore::open(dir, fixed(READER_CLOCK)).map(drop);
     assert_eq!(
         refused,
-        Err(OpenError::NewerFormLevel { found: 2, known: 1 }),
+        Err(OpenError::NewerFormLevel { found: 3, known: 2 }),
         "open refuses the raise"
     );
     assert_eq!(files(dir), before, "the refusal leaves the store as it was");
@@ -983,8 +983,6 @@ fn stored_rows(dir: &Path, plan: &Plan, applied: usize) {
     );
 }
 
-/// A row whose tag is above the binary's, stored through the case's own connection, makes `get` refuse with
-/// both numbers and `scan` of its kind fail whole.
 fn newer_tag(dir: &Path, plan: &Plan) {
     let subject = plan
         .first

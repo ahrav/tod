@@ -9,6 +9,7 @@ use super::{
     CompartmentId, ContentHash, IntakeFailure, Key, NoteId, Position, SchemaVersion, ScopeId,
     SourceId, SubjectId, Timestamp,
 };
+use crate::ports::record_store::RecordKind;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// A source cursor: one for each source, which registers the source and carries the evidence of its intake
@@ -80,7 +81,7 @@ impl SourceCursor {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::SourceCursor.level(),
         }
     }
 }
@@ -103,7 +104,7 @@ impl Note {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Note.level(),
         }
     }
 }
