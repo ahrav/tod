@@ -6572,6 +6572,28 @@ fn a_retry_that_read_its_task_before_a_park_reworded_the_row_answers_the_operati
 }
 
 #[test]
+fn a_request_over_a_tight_owner_row_of_another_task_is_refused_ahead_of_the_scope_read() {
+    let fx = retry_under(5);
+    let rig = &fx.rig;
+    let mut row = rig.operation(fx.operation);
+    row.task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    rig.put(Record::Operation(row));
+    let planted = rig.row(&Key::Operation(fx.operation));
+    assert_eq!(planted.version(), 2, "three below the bound");
+    let scope = Key::Scope(rig.scope);
+    fx.store
+        .fail_get_of(scope.clone(), PortErrorKind::Unavailable);
+    let request = || fx.kernel.request_effect(&fx.lease, notice(b"x"));
+    let (observer, caller) = (rig.observer(), fx.store.records());
+    let want = KernelError::OutOfRange;
+    assert_refused(observer, caller, &fx.sent, want, request);
+    assert_eq!(fx.store.reads(&scope), 0, "no scope read");
+    assert_eq!(fx.store.ran().read_faults, 0, "the armed failure stands");
+    assert_eq!(fx.blobs.stored(), vec![], "no payload put");
+    assert_eq!(fx.store.commit_attempts(), vec![], "no commit attempt");
+}
+
+#[test]
 fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants_no_read() {
     let (rig, store) = Rig::over(NoScan::over);
     let local = rig.take_in(arrival("goal"));

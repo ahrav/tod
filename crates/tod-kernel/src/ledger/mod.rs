@@ -225,7 +225,8 @@ impl Kernel {
     }
 
     /// When fewer than `1 + SEND_VERSIONS` versions remain, a matching `held` operation lets `plan_effect`
-    /// return `Ok(None)`. For an `owner` request, `repeats` hashes the envelope it builds.
+    /// return `Ok(None)`. For an `owner` request, `repeats` hashes the envelope it builds. `repeats` returns
+    /// `false` for a `held` operation of another task, scope or destination before it reads the scope row.
     fn repeats(
         &self,
         task: &Task,
@@ -234,7 +235,10 @@ impl Kernel {
     ) -> Result<bool, KernelError> {
         let same = (held.task, held.scope, &held.destination)
             == (task.id, task.scope, &request.destination);
-        let names = |bytes: &[u8]| same && held.payload_hash == ContentHash::of(bytes);
+        if !same {
+            return Ok(false);
+        }
+        let names = |bytes: &[u8]| held.payload_hash == ContentHash::of(bytes);
         if !is_owner_bound(&request.destination) {
             return Ok(names(&request.payload));
         }
