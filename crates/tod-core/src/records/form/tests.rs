@@ -1,4 +1,4 @@
-use super::{FormError, decode, encode, whole};
+use super::{FORM_LEVEL, FormError, decode, encode, whole};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::ports::record_store::{Record, RecordKind};
 use crate::records::text::tests::HIDDEN;
@@ -2294,6 +2294,13 @@ fn encode_refuses_a_record_off_the_level() {
         RecordKind::ALL.map(|kind| kind.level().get()),
         [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1]
     );
+}
+
+#[test]
+fn the_form_level_is_the_highest_level_of_a_kind() {
+    let levels = RecordKind::ALL.map(|kind| kind.level().get());
+    assert_eq!(levels.into_iter().max(), Some(FORM_LEVEL.get()));
+    assert_eq!(FORM_LEVEL.get(), 2);
 }
 
 fn stored<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
