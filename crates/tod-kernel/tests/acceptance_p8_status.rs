@@ -162,6 +162,10 @@ impl FailsAt {
 }
 
 impl RecordStore for FailsAt {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.read()?.now()
     }
@@ -271,9 +275,14 @@ mod acceptance {
                 );
                 assert_eq!(good.health.state, idle);
                 let seeded = Position::new(position).unwrap();
-                let mut held = IntakeHealth::new(idle, seeded, usize::try_from(count).unwrap());
-                held.checked_at = Some(world.ago(checked));
-                held.oldest_pending_at = count.checked_sub(1).map(|oldest| world.ago(oldest));
+                let held = IntakeHealth {
+                    state: idle,
+                    position: seeded,
+                    checked_at: Some(world.ago(checked)),
+                    last_failure: None,
+                    pending: usize::try_from(count).unwrap(),
+                    oldest_pending_at: count.checked_sub(1).map(|oldest| world.ago(oldest)),
+                };
                 let rule = "the good source's answer holds each value its fixture seeded";
                 assert_eq!(good.health, held, "{rule}");
                 assert_eq!(bad.health.last_failure, Some(failure));

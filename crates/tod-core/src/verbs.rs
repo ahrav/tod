@@ -4,9 +4,9 @@
 
 use crate::ports::sandbox::Presence;
 use crate::records::{
-    CancelRule, ContentHash, CorrelationId, DestinationId, EffectKind, EventId, FencingToken,
-    GoalVersion, IntakeFailure, Key, NoteId, Operation, Position, Statement, Task, TaskId,
-    Timestamp, Trigger, Wait, WaitState,
+    CancelRule, CorrelationId, DestinationId, EffectKind, EventId, FencingToken, GoalVersion,
+    IntakeFailure, Key, Operation, Position, ScopeId, Statement, Task, TaskId, Timestamp, Trigger,
+    Wait, WaitState,
 };
 
 /// The length of a lease, in milliseconds of the record store's clock.
@@ -304,6 +304,24 @@ impl ChangeRequest {
     pub fn new(target: Key, payload: Vec<u8>) -> Self {
         Self { target, payload }
     }
+}
+
+/// The gate rule that denies a task's send to a destination. `Kernel::publish_denial` derives it from the
+/// stored rows on demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Denial {
+    /// `Hold` reports that the task row holds both `exposed` and `read_private`.
+    Hold,
+    /// `scope` is the first scope, walking from the task's own scope toward the root, whose publish set lacks
+    /// the destination. `allowed` is the intersection of the publish sets of the whole chain, in strictly
+    /// ascending order. `allowed` is empty when the scopes share no publish destination.
+    Publish {
+        scope: ScopeId,
+        allowed: Vec<DestinationId>,
+    },
+    /// A scope of the task's chain is absent or ill-formed, or the walk meets a scope twice.
+    Chain,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]

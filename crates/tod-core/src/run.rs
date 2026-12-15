@@ -111,9 +111,7 @@ pub enum RunRefusal {
     Denied,
     /// The request names a wait, a job or an event of another task.
     WrongTask,
-    /// A required step could not finish. An effect's intent or dispatch mark may already be durable,
-    /// and its send may have reached the destination. Retry the same logical action so the host can
-    /// reconcile the operation by ID.
+    /// Contention stopped the call before it committed.
     Busy,
     /// The call may have committed.
     OutcomeUnknown,

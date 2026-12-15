@@ -2,14 +2,15 @@
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass and any pending layout steps have run. `now` reads the store's clock.
 //!
-//! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed commentlint: allow(JUDGE)
-//! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine commentlint: allow(JUDGE)
-//! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it commentlint: allow(JUDGE)
-//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets commentlint: allow(JUDGE)
-//! damage; or when a call finds a transaction a panic left open. `fault()` names the first fault, `Phase` lists commentlint: allow(JUDGE)
-//! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads, commentlint: allow(JUDGE)
-//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the commentlint: allow(JUDGE)
-//! transaction open, the handle closed its connection, and every later read and `now` on it returns commentlint: allow(JUDGE)
+//! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
+//! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine
+//! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
+//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
+//! damage; when a call finds a transaction a panic left open; or when `open` or `from_connection` could not open
+//! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
+//! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
+//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
+//! transaction open, the handle closed its connection, and every later read and `now` on it returns
 //! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body uses a
 //! newer form. With a valid key, a newer form returns `Refused` and leaves the handle usable.
 //! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
@@ -46,6 +47,11 @@ pub use error::{ErrorClass, Fault, OpenError, Phase};
 /// it takes the handle's lock.
 pub type HostClock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// The function that opens a directory's handle.
+type OpenDir<'a> = &'a dyn Fn(&Path) -> std::io::Result<File>;
+/// The function that syncs a directory's handle.
+type SyncDir<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
+
 /// The store file's name inside the store directory.
 pub const FILE_NAME: &str = "store.db";
 
@@ -81,11 +87,11 @@ pub struct SqliteStore {
 }
 
 struct Inner {
-    /// `None` once a `ROLLBACK` left the transaction open and the handle closed its connection. commentlint: allow(JUDGE)
+    /// `None` once a `ROLLBACK` left the transaction open and the handle closed its connection.
     connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema to hold what the handle's checks found. commentlint: allow(JUDGE)
+    /// A commit requires the `meta` row and the schema to hold what the handle's checks found.
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
@@ -97,7 +103,7 @@ struct Meta {
     level: i64,
 }
 
-/// `check` and every commit read the `meta` row with this statement. commentlint: allow(JUDGE)
+/// `check` and every commit read the `meta` row with this statement.
 const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
 
 impl std::fmt::Debug for SqliteStore {
@@ -117,19 +123,40 @@ impl SqliteStore {
     /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
+    /// Each sync runs on a handle that `create` opened before it made an entry in that directory: the parent's
+    /// before it makes `dir`, where the parent's path, links followed, names a directory, and `dir`'s once its
+    /// mode is set and before it creates `store.db`. A directory handle's sync reports each writeback error of
+    /// the directory recorded since the handle's open, once. It can also report one recorded before its open
+    /// that no descriptor had been told of. It never reports one that another descriptor was told of before this
+    /// handle opened. The engine's own directory sync is such a descriptor.
+    ///
     /// # Errors
     ///
     /// If `dir` exists, `create` returns `PathExists` and leaves the path untouched. If the engine answers
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
-    /// and leaves what it made in place, the engine's log and index among it. If either directory
-    /// sync fails, the layout has committed and `open` can open the store, but power loss may still erase
-    /// its directory entries. Before removing `dir` and retrying `create`, verify that the failed call
-    /// created the store and that the caller has had exclusive access since creation.
+    /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
+    /// answered at its sync's step with the open's class and code. If either directory sync fails, the layout
+    /// has committed and `open` can open the store, but power loss may still erase its directory entries. After
+    /// a failed directory sync the caller removes what the call left only where that call made it and the
+    /// caller has had exclusive access since, and creates again; the layout can already stand.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        Self::make(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
+    }
+
+    /// `make` runs `create` with the functions that open a directory's handle and sync a handle as arguments,
+    /// so the unit tests reach each open and each sync.
+    fn make(
+        dir: &Path,
+        clock: HostClock,
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
+    ) -> Result<Self, OpenError> {
         const WAL: &str = "switch to the write-ahead log";
         const LAYOUT: &str = "write the first layout";
         let dir = &absolute(dir)?;
+        let parent = dir.parent().unwrap_or(dir);
+        let above = directory(parent, open);
         DirBuilder::new()
             .mode(OWNER_DIR)
             .create(dir)
@@ -140,6 +167,7 @@ impl SqliteStore {
         // `create` reapplies both modes because the umask can clear owner bits.
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the store directory's mode"))?;
+        let held = open(dir);
         let path = dir.join(FILE_NAME);
         let file = OpenOptions::new()
             .write(true)
@@ -167,9 +195,11 @@ impl SqliteStore {
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        sync_dir(dir, "sync the store directory")?;
-        let parent = dir.parent().unwrap_or(dir);
-        sync_dir(parent, "sync the store directory's parent")?;
+        held.and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory"))?;
+        above
+            .and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory's parent"))?;
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
@@ -219,13 +249,40 @@ impl SqliteStore {
     /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
     /// a peer commits during close. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the original path bytes.
-    /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before commentlint: allow(JUDGE)
-    /// the step failed; recovery reads past them. commentlint: allow(JUDGE)
+    /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
+    /// the step failed; recovery reads past them.
+    ///
+    /// `open` opens the store directory's handle behind its checks by name and mode and before its first read
+    /// of the file, and syncs it once after its checks and every pending layout step have passed, behind the
+    /// restore of the close checkpoint. The sync covers the entries the call made in the store directory, the
+    /// log's name where the call's first read made the log; a passed sync is no evidence for an entry that stood
+    /// before the handle opened, an `open` beside a quarantined handle included, and the directory's own name rests
+    /// on `create`'s passed sync of the parent. A directory handle's sync
+    /// reports each writeback error of the directory recorded since the handle's open, once. It can also report
+    /// one recorded before its open that no descriptor had been told of. It never reports one that another
+    /// descriptor was told of before this handle opened. The engine's own directory sync is such a descriptor.
+    ///
+    /// Where the handle could not be opened or its sync failed, `open` returns the handle quarantined: `fault()`
+    /// names `Phase::DirectorySync` with the system error's class and number, the reads and `now` answer, and
+    /// every commit answers `Unavailable` and runs no statement for a commit. The handle's close still folds
+    /// the log into the main file. The caller reads `fault()` after the call, drops every handle on the store,
+    /// in every process, and opens again.
     ///
     /// # Errors
     ///
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
     pub fn open(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        Self::enter(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
+    }
+
+    /// `enter` runs `open` with the functions that open the store directory's handle and sync it as arguments,
+    /// so the unit tests reach the open and the sync.
+    fn enter(
+        dir: &Path,
+        clock: HostClock,
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
+    ) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
         // A trailing separator makes lstat follow the final symbolic link on Unix.
         let directory = match fs::symlink_metadata(dir.components().as_path()) {
@@ -260,10 +317,12 @@ impl SqliteStore {
         if protected {
             return Err(OpenError::setting(OPEN_FILE));
         }
+        let held = open(dir);
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
         Self::settle(connection, clock, false, true, Some(&path), checked)
+            .map(|store| store.synced(held, sync))
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -290,6 +349,11 @@ impl SqliteStore {
     /// After `synchronous=FULL` reads back, refusal uses the same empty-log cleanup as `open` if the caller's
     /// settings permit a close checkpoint and deletion of the log. Earlier refusals leave the sidecars in place.
     ///
+    /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
+    /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
+    /// `open`, with `open`'s answers: the call can return a handle whose `fault()` is set, and the caller leaves
+    /// that state as `open` states. Pending layout steps commit before the sync.
+    ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
     /// first read, after the main file's metadata, `from_connection` asks the `unix` VFS whether the connection's
@@ -309,28 +373,28 @@ impl SqliteStore {
     /// opened the file in: a rollback-mode file beside a non-empty log opens in write-ahead-log mode until a
     /// close removes the log.
     ///
-    /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no commentlint: allow(JUDGE)
-    /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its commentlint: allow(JUDGE)
-    /// transaction open. The handle checks that commentlint: allow(JUDGE)
-    /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that commentlint: allow(JUDGE)
-    /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract: commentlint: allow(JUDGE)
-    /// such a hook can drop a write that the engine then reports as done. commentlint: allow(JUDGE)
+    /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no
+    /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its
+    /// transaction open. The handle checks that
+    /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that
+    /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract:
+    /// such a hook can drop a write that the engine then reports as done.
     ///
     /// # Errors
     ///
-    /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
-    /// `NotRegularFile` where the entry at the main file's name is no regular file. commentlint: allow(JUDGE)
-    /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes. commentlint: allow(JUDGE)
-    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length commentlint: allow(JUDGE)
-    /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
-    /// page count times its page size. commentlint: allow(JUDGE)
-    /// Then the first reason that holds from `ApplicationId` to `PopulatedOlderLayout`, in `OpenError`'s order. commentlint: allow(JUDGE)
-    /// `Failed` for each refusal of the connection named above that has no variant of its own (a read-only or commentlint: allow(JUDGE)
-    /// `query_only` connection, an attachment, a rollback journal, exclusive locking, the schema repair setting, a commentlint: allow(JUDGE)
-    /// `temp` object), for a setting that reads back other than as set, and for any other engine or filesystem commentlint: allow(JUDGE)
-    /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the commentlint: allow(JUDGE)
-    /// first read, and "check that the store file stands at its name" where the connection's file no longer commentlint: allow(JUDGE)
-    /// stands at its name. commentlint: allow(JUDGE)
+    /// `InTransaction` for a connection inside a transaction or with an active statement.
+    /// `NotRegularFile` where the entry at the main file's name is no regular file.
+    /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes.
+    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length
+    /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its
+    /// page count times its page size.
+    /// Then the first reason that holds from `ApplicationId` to `PopulatedOlderLayout`, in `OpenError`'s order.
+    /// `Failed` for each refusal of the connection named above that has no variant of its own (a read-only or
+    /// `query_only` connection, an attachment, a rollback journal, exclusive locking, the schema repair setting, a
+    /// `temp` object), for a setting that reads back other than as set, and for any other engine or filesystem
+    /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the
+    /// first read, and "check that the store file stands at its name" where the connection's file no longer
+    /// stands at its name.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -340,11 +404,34 @@ impl SqliteStore {
         clock: HostClock,
         steps: &[&str],
     ) -> Result<Self, OpenError> {
+        Self::adopt(
+            connection,
+            clock,
+            steps,
+            &|path: &Path| File::open(path),
+            &File::sync_all,
+        )
+    }
+
+    /// `adopt` runs `with_steps` with the functions that open the store directory's handle and sync it as
+    /// arguments, so the unit tests reach the open and the sync.
+    fn adopt(
+        connection: Connection,
+        clock: HostClock,
+        steps: &[&str],
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
+    ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
+        let held = match connection.path().map(Path::new).and_then(Path::parent) {
+            Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
+            _ => Err(ErrorKind::NotFound.into()),
+        };
         let mut full = false;
         let checked =
             admit(&connection, &mut full).and_then(|main| validate(&connection, steps, &main));
         Self::settle(connection, clock, keep, full, None, checked)
+            .map(|store| store.synced(held, sync))
     }
 
     fn settle(
@@ -388,6 +475,17 @@ impl SqliteStore {
         Ok(Self::new(connection, clock, meta, schema))
     }
 
+    /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
+    /// Where that open or the sync failed, the handle is quarantined at `DirectorySync`.
+    fn synced(self, held: std::io::Result<File>, sync: SyncDir<'_>) -> Self {
+        if let Err(error) = held.and_then(|handle| sync(&handle)) {
+            self.raw()
+                .fault
+                .get_or_insert(Fault::directory_sync(&error));
+        }
+        self
+    }
+
     fn new(
         connection: Connection,
         clock: HostClock,
@@ -417,15 +515,15 @@ impl SqliteStore {
     }
 
     /// The store's time: the greatest of the host clock, this handle's last reading and the `meta` row's
-    /// `clock_mark`, read with one statement. Readings on one handle are nondecreasing. commentlint: allow(JUDGE)
+    /// `clock_mark`, read with one statement. Readings on one handle are nondecreasing.
     ///
     /// `now` calls the host clock before it takes the handle's lock, also on a call that then fails.
     ///
     /// # Errors
     ///
-    /// `Unavailable` where the clock mark is unreadable, while a transaction of this handle stays open, or once commentlint: allow(JUDGE)
-    /// the handle closed its connection after a `ROLLBACK` left its transaction open. A missing `meta` row and commentlint: allow(JUDGE)
-    /// a mark that is negative or of another storage class quarantine the handle as damage. commentlint: allow(JUDGE)
+    /// `Unavailable` where the clock mark is unreadable, while a transaction of this handle stays open, or once
+    /// the handle closed its connection after a `ROLLBACK` left its transaction open. A missing `meta` row and
+    /// a mark that is negative or of another storage class quarantine the handle as damage.
     pub fn now(&self) -> Result<Timestamp, PortError> {
         let host = (self.clock)().as_millis();
         let mut inner = self.settled();
@@ -466,8 +564,8 @@ fn validate(
     Ok((meta, schema))
 }
 
-/// `check` reports the first failure in validation order. On success, it returns the store's validated commentlint: allow(JUDGE)
-/// `user_version`, the `meta` row's layout and form level, and the schema rows of that layout. commentlint: allow(JUDGE)
+/// `check` reports the first failure in validation order. On success, it returns the store's validated
+/// `user_version`, the `meta` row's layout and form level, and the schema rows of that layout.
 fn check(
     connection: &Connection,
     steps: &[&str],
@@ -603,9 +701,9 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
     }
 }
 
-/// `admit` returns the main file's path, which is empty for a database with no file. A readback of commentlint: allow(JUDGE)
-/// `synchronous=FULL` sets `full`, also where `admit` then refuses, `InTransaction` after a rollback that left commentlint: allow(JUDGE)
-/// the connection idle among them. commentlint: allow(JUDGE)
+/// `admit` returns the main file's path, which is empty for a database with no file. A readback of
+/// `synchronous=FULL` sets `full`, also where `admit` then refuses, `InTransaction` after a rollback that left
+/// the connection idle among them.
 fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
     const LOCKING: &str = "check the main locking mode";
@@ -817,6 +915,17 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
     }
 }
 
+/// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no
+/// directory, `directory` answers an error of class I/O with code 0, and where its metadata cannot be read, that
+/// read's error.
+fn directory(path: &Path, open: OpenDir<'_>) -> std::io::Result<File> {
+    if fs::metadata(path)?.is_dir() {
+        open(path)
+    } else {
+        Err(ErrorKind::NotADirectory.into())
+    }
+}
+
 /// A path whose lookup ends at a missing entry or at a component that is no directory names no entry.
 fn absent(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
@@ -846,10 +955,4 @@ fn set_pragma(
     } else {
         Err(OpenError::setting(step))
     }
-}
-
-fn sync_dir(dir: &Path, step: &'static str) -> Result<(), OpenError> {
-    File::open(dir)
-        .and_then(|handle| handle.sync_all())
-        .map_err(OpenError::io(step))
 }

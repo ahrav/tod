@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
-use tod_core::records::{EventStatus, Key, SourceId, Timestamp, WaitState, WorkerId};
+use tod_core::records::{
+    CompartmentId, CorrelationId, EventStatus, Key, SourceId, Timestamp, WaitState, WorkerId,
+};
 use tod_core::verbs::{IntakeHealth, Lease};
 use tod_kernel::{Kernel, KernelError};
 
@@ -308,22 +310,55 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     tally
 }
 
-/// Registration must store the new wait settled, for the lease's task and in its compartment, if, at
-/// registration start, a `Pending` event matches the wait's correlation id and the compartment of the lease's
-/// task row in `start`, and is unbound or bound to the lease's task. Where `start` holds no row of that task, an
-/// event of any compartment matches, and the rule judges the stored wait's state and task.
+/// Registration must settle the new wait if, at registration start, a `Pending` event matches the wait's
+/// correlation id and the compartment of the lease's task row in `start`, and is unbound or bound to the lease's
+/// task. Where `start` holds no row of that task, an event of any compartment matches. The settled wait names
+/// the lease's task and stands in the compartment of that task's row, where `start` holds the row.
 /// Each such call counts one premise. `start` is the last snapshot before the slot's start
 /// mark and `after` the snapshot after the call's own commit; the engine picks that commit, the one whose puts
 /// hold the wait's key.
+///
+/// When `start` contains the lease's task row, each wait the call stores must match the row's compartment. A
+/// mismatch fails clause `registration` at the wait's key and counts no premise. The call stores a wait whose
+/// key `start` lacks and `after` holds: the wait of a `RegisterWait` mark, and each wait of a `CommitStep` mark
+/// for which `wait.task` equals `lease.task`.
 pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
     const NAME: &str = "registration";
-    let (&Verb::RegisterWait(correlation), Some(lease)) = (&mark.verb, &mark.lease) else {
-        return rule(NAME, false);
-    };
-    let Some(wait) = after.wait(correlation) else {
+    let Some(lease) = &mark.lease else {
         return rule(NAME, false);
     };
     let home = start.task(lease.task).map(|task| task.compartment);
+    let (named, mut tally) = match &mark.verb {
+        Verb::RegisterWait(id) => (
+            std::slice::from_ref(id),
+            settles(*id, lease, home, start, after),
+        ),
+        Verb::CommitStep { waits, .. } => (waits.as_slice(), rule(NAME, false)),
+        _ => return rule(NAME, false),
+    };
+    let registers = matches!(mark.verb, Verb::RegisterWait(_));
+    let mut judged = BTreeSet::new();
+    for &id in named.iter().filter(|&&id| judged.insert(id)) {
+        let stored = after.wait(id).filter(|_| start.wait(id).is_none());
+        let stored = stored.filter(|wait| registers || wait.task == lease.task);
+        if stored.is_some_and(|wait| home.is_some_and(|home| wait.compartment != home)) {
+            fail(&mut tally, NAME, NAME, Key::Wait(id));
+        }
+    }
+    tally
+}
+
+fn settles(
+    correlation: CorrelationId,
+    lease: &Lease,
+    home: Option<CompartmentId>,
+    start: &Snapshot,
+    after: &Snapshot,
+) -> Tally {
+    const NAME: &str = "registration";
+    let Some(wait) = after.wait(correlation) else {
+        return rule(NAME, false);
+    };
     let completion = start.events().any(|event| {
         event.correlation_id == Some(correlation)
             && home.is_none_or(|home| event.compartment == home)
@@ -349,9 +384,11 @@ mod tests {
     use std::sync::Arc;
 
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
-    use tod_core::predicates::Concern;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
+    use tod_core::predicates::{Concern, Snapshot};
     use tod_core::records::{
-        CancelRule, CorrelationId, EffectKind, Key, Timestamp, Trigger, WaitState,
+        CancelRule, CompartmentId, CorrelationId, EffectKind, Key, Serves, Task, Timestamp,
+        Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{EffectRequest, HealthState, Step, StepEnd, WaitRequest};
 
@@ -697,6 +734,152 @@ mod tests {
         assert_eq!(found, expected, "the state before the step's commit");
     }
 
+    /// The reference kernel's registration and its step's wait for a task whose compartment differs from
+    /// `CompartmentId::of` of its scope, read through the slot's marks and the world's snapshots. Each edit moves
+    /// one stored wait to the scope's own compartment.
+    #[test]
+    fn registration_fails_by_name_for_a_wait_stored_outside_the_registering_tasks_compartment() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let seeded = world.snapshot();
+        let scope = seeded.cursor(source(0)).expect("a cursor").scope;
+        let apart = seeded.cursor(source(1)).expect("a cursor").compartment;
+        let own = CompartmentId::of(scope);
+        assert_ne!(apart, own, "the task's compartment and its scope's own");
+        let task = task_id();
+        let row = Record::Task(Task::new(task, Serves::Goal, scope, apart, START));
+        let put = Transaction::new().put(row, Expect::Absent);
+        world.host().record_store().commit(put).expect("a task");
+        let lease = slot.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+        let lease = lease.expect("a claim");
+        let [first, second] = [8, 9].map(|draw| CorrelationId::mint(START, draw).expect("an id"));
+        let deadline = Timestamp::from_millis(START.as_millis() + 600_000);
+        let request =
+            |id| WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
+
+        let start = world.snapshot();
+        let verb = Verb::RegisterWait(first);
+        let registered = slot.call(verb.clone(), Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request(first))
+        });
+        assert_eq!(registered, Ok(WaitState::Open));
+        let after = world.snapshot();
+        let mark = Mark {
+            slot: A,
+            verb,
+            lease: Some(lease.clone()),
+        };
+        let step = Step::new(vec![], vec![request(second)], vec![], StepEnd::Continue);
+        let verb = step_verb(&step);
+        let before = world.snapshot();
+        let stepped = slot.call(verb.clone(), Some(&lease), |kernel| {
+            kernel.commit_step(&lease, step)
+        });
+        assert_eq!(stepped, Ok(()));
+        let ended = world.snapshot();
+        let step_mark = Mark {
+            slot: A,
+            verb,
+            lease: Some(lease),
+        };
+        let calls = [
+            ("register_wait", &mark, &start, &after, first),
+            ("commit_step", &step_mark, &before, &ended, second),
+        ];
+        let edited = |held: &Snapshot, id: CorrelationId, edit: &dyn Fn(&mut Wait)| {
+            let rows = held.records().values().map(|row| match row.record() {
+                Record::Wait(wait) if wait.correlation_id == id => {
+                    let mut wait = wait.clone();
+                    edit(&mut wait);
+                    Versioned::new(Record::Wait(wait), row.version())
+                }
+                _ => row.clone(),
+            });
+            Snapshot::new(held.at(), rows, Vec::new(), Vec::new())
+        };
+        let found = |mark: &Mark, start: &Snapshot, after: &Snapshot| {
+            let tally = registration(mark, start, after);
+            assert_eq!(tally.premise_count("registration"), 0, "no completion");
+            let named = tally.violations.into_iter();
+            named
+                .map(|violation| (violation.function, violation.clause, violation.concern))
+                .collect::<Vec<_>>()
+        };
+        let other = tod_core::records::TaskId::mint(START, 7).expect("an id");
+        for (call, mark, start, after, id) in calls {
+            assert_eq!(
+                found(mark, start, after),
+                [],
+                "{call}: the reference kernel"
+            );
+            let stored = after.wait(id).expect("the call's wait");
+            assert_eq!(
+                (stored.task, stored.scope, stored.compartment),
+                (task, scope, apart),
+                "{call}: the wait takes the task's compartment"
+            );
+            let moved = edited(after, id, &|wait| wait.compartment = own);
+            let by_name = ("registration", "registration", Concern::Key(Key::Wait(id)));
+            assert_eq!(
+                found(mark, start, &moved),
+                std::slice::from_ref(&by_name),
+                "{call}: a wait stored in the scope's own compartment"
+            );
+            assert_eq!(
+                found(mark, after, &moved),
+                [],
+                "{call}: a wait that the start holds is no wait of this call"
+            );
+            let rowless = start.records().values().cloned();
+            let rowless = rowless.filter(|row| row.record().key() != Key::Task(task));
+            let rowless = Snapshot::new(start.at(), rowless, Vec::new(), Vec::new());
+            assert_eq!(
+                found(mark, &rowless, &moved),
+                [],
+                "{call}: a start without the task's row names no compartment"
+            );
+            let unleased = Mark {
+                lease: None,
+                ..mark.clone()
+            };
+            assert_eq!(found(&unleased, start, &moved), [], "{call}: no lease");
+            let theirs = edited(&moved, id, &|wait| wait.task = other);
+            let judged = match mark.verb {
+                Verb::RegisterWait(_) => vec![by_name],
+                _ => Vec::new(),
+            };
+            assert_eq!(
+                found(mark, start, &theirs),
+                judged,
+                "{call}: the registration's own commit puts its wait, and a step's wait names its task"
+            );
+        }
+        let twice = Mark {
+            verb: Verb::CommitStep {
+                handled: Vec::new(),
+                waits: vec![second, first, second],
+                destinations: Vec::new(),
+            },
+            ..step_mark.clone()
+        };
+        let moved = edited(&ended, second, &|wait| wait.compartment = own);
+        assert_eq!(
+            found(&twice, &before, &moved),
+            [(
+                "registration",
+                "registration",
+                Concern::Key(Key::Wait(second))
+            )],
+            "a step judges each wait it stores once, and passes over the wait its start held"
+        );
+        let claim = Mark {
+            verb: Verb::Claim(task),
+            ..step_mark
+        };
+        assert_eq!(found(&claim, &before, &moved), [], "a mark of another verb");
+    }
+
     #[test]
     fn a_probe_asks_the_kernel_about_its_source_and_marks_that_source() {
         let rig = rig();
@@ -813,12 +996,16 @@ mod tests {
             CorrelationId::mint(START, 3).expect("a time inside the id range")
         }
 
+        fn home() -> CompartmentId {
+            CompartmentId::of(ScopeId::mint(START, 9).expect("a time inside the id range"))
+        }
+
         fn event(draw: u128, key: &str) -> Event {
             let id = EventId::mint(START, draw).expect("a time inside the id range");
             let source = SourceId::new("alpha").expect("a valid source");
             let delivery = DeliveryId::new(source, DeliveryKey::new(key).expect("a valid key"));
             let kind = EventKind::new("request").expect("a valid label");
-            let compartment = CompartmentId::of(scope());
+            let compartment = home();
             let mut event = Event::new(
                 id,
                 delivery,
@@ -833,7 +1020,7 @@ mod tests {
         }
 
         fn wait(state: WaitState) -> Wait {
-            let compartment = CompartmentId::of(scope());
+            let compartment = home();
             let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
             let mut wait = Wait::new(
                 correlation(),
@@ -850,7 +1037,7 @@ mod tests {
         }
 
         fn operation() -> Operation {
-            let compartment = CompartmentId::of(scope());
+            let compartment = home();
             let kind = EffectKind::new("send").expect("a valid label");
             let id = OperationId::derive(compartment, task(), Serves::Goal, &kind, &to(0));
             Operation::new(
@@ -1025,8 +1212,7 @@ mod tests {
             let mut elsewhere = operation();
             elsewhere.destination = to(1);
             let kind = EffectKind::new("send").expect("a valid label");
-            let compartment = CompartmentId::of(scope());
-            elsewhere.id = OperationId::derive(compartment, task(), Serves::Goal, &kind, &to(1));
+            elsewhere.id = OperationId::derive(home(), task(), Serves::Goal, &kind, &to(1));
             let whole = || {
                 vec![
                     Record::Wait(wait(WaitState::Open)),
@@ -1069,8 +1255,7 @@ mod tests {
 
         /// The leased task supplies the registration compartment in `start`.
         fn registering() -> Record {
-            let compartment = CompartmentId::of(scope());
-            Record::Task(Task::new(task(), Serves::Goal, scope(), compartment, START))
+            Record::Task(Task::new(task(), Serves::Goal, scope(), home(), START))
         }
 
         #[test]
@@ -1081,16 +1266,19 @@ mod tests {
             moved.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
             let after = snapshot(vec![Record::Wait(moved)]);
             let i3_b = [("I3.b", Concern::Key(Key::Wait(correlation())))];
+            let elsewhere = ("registration", Concern::Key(Key::Wait(correlation())));
             for binding in [None, Some(task())] {
                 completion.task = binding;
                 let start = snapshot(vec![registering(), Record::Event(completion.clone())]);
                 let tally = registration(&wait_mark(), &start, &after);
                 assert_eq!(
                     concerns(&tally),
-                    i3_b,
+                    [i3_b[0].clone(), elsewhere.clone()],
                     "{binding:?}: the stored wait's compartment moves no premise"
                 );
                 assert_eq!(tally.premise_count("registration"), 1);
+                let named = tally.violations.iter().map(|violation| violation.function);
+                assert_eq!(named.collect::<Vec<_>>(), ["registration"; 2]);
                 let unread = snapshot(vec![Record::Event(completion.clone())]);
                 let tally = registration(&wait_mark(), &unread, &after);
                 assert_eq!(
@@ -1098,21 +1286,57 @@ mod tests {
                     i3_b,
                     "{binding:?}: a start without the task's row judges the completion"
                 );
+                assert_eq!(tally.premise_count("registration"), 1);
+                assert_eq!(tally.violations[0].function, "registration");
+                for settled in [
+                    WaitState::Completed,
+                    WaitState::TimedOut,
+                    WaitState::Cancelled,
+                ] {
+                    let closed = snapshot(vec![Record::Wait(wait(settled))]);
+                    let tally = registration(&wait_mark(), &unread, &closed);
+                    assert!(
+                        tally.is_clean(),
+                        "{binding:?}: a start without the task's row passes a {settled:?} wait"
+                    );
+                    assert_eq!(tally.premise_count("registration"), 1);
+                }
+                let mut own = completion.clone();
+                own.compartment = CompartmentId::of(scope());
+                let unread = snapshot(vec![Record::Event(own)]);
+                let tally = registration(&wait_mark(), &unread, &after);
+                assert_eq!(
+                    concerns(&tally),
+                    i3_b,
+                    "{binding:?}: a start without the task's row judges an event of any compartment"
+                );
+                assert_eq!(tally.premise_count("registration"), 1);
             }
+            let late = registration(&wait_mark(), &snapshot(Vec::new()), &after);
+            assert!(late.is_clean(), "{:?}", late.violations);
+            assert_eq!(
+                late.premise_count("registration"),
+                0,
+                "a start with no task row and no event counts no premise"
+            );
         }
 
         #[test]
         fn registration_ignores_pending_events_in_another_compartment() {
+            assert_ne!(home(), CompartmentId::of(scope()));
+            let another = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
             let mut foreign = event(5, "c1");
             foreign.correlation_id = Some(correlation());
-            foreign.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
             let open = snapshot(vec![Record::Wait(wait(WaitState::Open))]);
-            for binding in [None, Some(task())] {
-                foreign.task = binding;
-                let start = snapshot(vec![registering(), Record::Event(foreign.clone())]);
-                let tally = registration(&wait_mark(), &start, &open);
-                assert!(tally.is_clean(), "{:?}", tally.violations);
-                assert_eq!(tally.premise_count("registration"), 0);
+            for compartment in [another, CompartmentId::of(scope())] {
+                foreign.compartment = compartment;
+                for binding in [None, Some(task())] {
+                    foreign.task = binding;
+                    let start = snapshot(vec![registering(), Record::Event(foreign.clone())]);
+                    let tally = registration(&wait_mark(), &start, &open);
+                    assert!(tally.is_clean(), "{:?}", tally.violations);
+                    assert_eq!(tally.premise_count("registration"), 0);
+                }
             }
         }
 
@@ -1137,11 +1361,13 @@ mod tests {
             misplaced.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
             let mut misbound = wait(WaitState::Completed);
             misbound.task = TaskId::mint(START, 7).expect("an id");
-            for wrong in [misplaced, misbound] {
+            let elsewhere = ("registration", Concern::Key(Key::Wait(correlation())));
+            let both = [i3_b[0].clone(), elsewhere];
+            for (wrong, expected) in [(misplaced, &both[..]), (misbound, &i3_b[..])] {
                 let judged = registration(&mark, &start, &after_wait(wrong));
                 assert_eq!(
                     concerns(&judged),
-                    i3_b,
+                    expected,
                     "a settled wait with the wrong owner"
                 );
                 assert_eq!(judged.premise_count("registration"), 1);

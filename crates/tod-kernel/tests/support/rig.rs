@@ -13,12 +13,13 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryKey,
     DestinationId, Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation,
-    OperationId, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId, Timestamp, Trigger, Wait,
-    WorkerId,
+    OperationId, Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, Trigger,
+    Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
 
+use super::blobs::BlobLog;
 use super::destination::Scripted;
 use super::store::{Hooked, NoScan};
 
@@ -40,6 +41,7 @@ pub struct Rig {
     pub ports: InMemoryPorts,
     pub kernel: Kernel,
     pub destination: Arc<Scripted>,
+    pub blobs: Arc<BlobLog>,
     pub scope: ScopeId,
     pub source: SourceId,
     draws: Cell<u128>,
@@ -83,14 +85,17 @@ impl Rig {
         let store = store(ports.record_store().worker());
         let mut wired: Ports = ports.ports();
         let destination = Scripted::named("rig", wired.destination.clone(), vec![]);
+        let blobs = BlobLog::wrapping(wired.blob_store.clone());
         wired.record_store = store.clone();
         wired.destination = destination.clone();
+        wired.blob_store = blobs.clone();
         let kernel = Kernel::new(wired, WorkerId::mint(at, 2).unwrap());
         let source = SourceId::new("ci").unwrap();
         let rig = Self {
             ports,
             kernel,
             destination,
+            blobs,
             scope,
             source,
             draws: Cell::new(3),
@@ -161,6 +166,19 @@ impl Rig {
         let event = self.take_in(arrival(key));
         let task = self.kernel.bind(event).unwrap().expect("a new task");
         self.kernel.claim(task).unwrap()
+    }
+
+    /// `leased_apart` stores a task in the rig's home compartment under a new child scope, so the task's
+    /// compartment differs from `CompartmentId::of` of its scope, and returns its lease with that scope.
+    pub fn leased_apart(&self) -> (Lease, ScopeId) {
+        let child = ScopeId::mint(self.at(), self.draw()).unwrap();
+        let delegated = self.scope_record(child, Some(self.scope), &[self.scope]);
+        self.put(Record::Scope(delegated));
+        let id = TaskId::mint(self.at(), self.draw()).unwrap();
+        let home = CompartmentId::of(self.scope);
+        let task = Task::new(id, Serves::Goal, child, home, self.at());
+        self.put(Record::Task(task));
+        (self.kernel.claim(id).unwrap(), child)
     }
 
     pub fn correlation(&self) -> CorrelationId {

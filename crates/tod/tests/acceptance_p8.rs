@@ -5,7 +5,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tod::cli::Command;
 use tod::operator::{self, Exit, Header};
@@ -18,8 +18,8 @@ use tod_core::ports::destination::{Destination, InMemoryDestination};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::{Batch, InMemoryIntake, Intake};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
-    PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
+    CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
+    Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
@@ -81,6 +81,10 @@ struct Faults {
     lose_reply: bool,
     /// `attempts` counts each `commit` call, applied or refused.
     attempts: usize,
+    /// `reads` counts each read call, answered or failed, and `read_at_attempt` holds the count at the latest
+    /// `commit` call.
+    reads: usize,
+    read_at_attempt: usize,
 }
 
 /// `true` where the armed count has run out, which disarms it; each passed call lowers it by one.
@@ -98,14 +102,13 @@ fn due(armed: &mut Option<usize>) -> bool {
     }
 }
 
-/// A handle whose `scan` fails the case, with one hook that runs before its next commit, one that runs before
-/// its next `get`, its read faults, and the count of versions it shows the store's scope above its stored one.
+/// `NoScan` runs each hook once, before the next corresponding `commit` or `get`, and can inject `get` failures
+/// or simulate a lost `commit` reply.
 struct NoScan(
     InMemoryRecordStore,
     std::sync::Mutex<Option<Hook>>,
     std::sync::Mutex<Option<Hook>>,
     std::sync::Mutex<Faults>,
-    AtomicU64,
     u64,
 );
 
@@ -121,31 +124,8 @@ impl NoScan {
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(Faults::default()),
-            AtomicU64::new(0),
             bound,
         )
-    }
-
-    /// From now on the handle shows the store's scope, which stands at its stored version now, at `version`, so
-    /// a case puts the row near the largest version. A put on the row under `Version(u64::MAX)` conflicts, as
-    /// the store's contract has it for every key.
-    fn show_store_scope_at(&self, version: u64) {
-        let stored = self.0.get(&Key::Scope(ScopeId::STORE)).unwrap().unwrap();
-        self.4.store(version - stored.version(), Ordering::SeqCst);
-    }
-
-    /// The stored expectation for a shown one; a version below the offset, and a put under `u64::MAX`, take
-    /// `u64::MAX`, which no stored row of the inner handle holds.
-    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
-        let offset = self.4.load(Ordering::SeqCst);
-        match expect {
-            Expect::Version(version) if *key == Key::Scope(ScopeId::STORE) => {
-                let below = version.checked_sub(offset);
-                let below = below.filter(|_| !put || version < u64::MAX);
-                Expect::Version(below.unwrap_or(u64::MAX))
-            }
-            expect => expect,
-        }
     }
 
     fn fail_get_after(&self, passed: usize) {
@@ -168,6 +148,17 @@ impl NoScan {
         self.3.lock().unwrap().attempts
     }
 
+    /// Every `commit` call, applied or refused, starts this count of read calls at zero again.
+    fn reads_behind_attempt(&self) -> usize {
+        let faults = self.3.lock().unwrap();
+        faults.reads - faults.read_at_attempt
+    }
+
+    fn read(&self) -> &InMemoryRecordStore {
+        self.3.lock().unwrap().reads += 1;
+        &self.0
+    }
+
     fn fault(&self, pick: fn(&mut Faults) -> &mut Option<usize>) -> Result<(), PortError> {
         let mut faults = self.3.lock().unwrap();
         if due(pick(&mut faults)) {
@@ -188,28 +179,21 @@ impl NoScan {
 
 impl RecordStore for NoScan {
     fn max_version(&self) -> u64 {
-        self.5
+        self.4
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
-        self.0.now()
+        self.read().now()
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let inner = self.read();
         let hook = self.2.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
         }
         self.fault(|faults| &mut faults.gets)?;
-        let offset = self.4.load(Ordering::SeqCst);
-        let shown = |row: Versioned| match row.record().key() == Key::Scope(ScopeId::STORE) {
-            true => {
-                let version = row.version() + offset;
-                Versioned::new(row.into_record(), version)
-            }
-            false => row,
-        };
-        Ok(self.0.get(key)?.map(shown))
+        inner.get(key)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -217,11 +201,11 @@ impl RecordStore for NoScan {
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-        self.0.event_by_delivery(delivery)
+        self.read().event_by_delivery(delivery)
     }
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-        self.0.pending_event_summary(source)
+        self.read().pending_event_summary(source)
     }
 
     fn pending_events_by_correlation(
@@ -230,7 +214,7 @@ impl RecordStore for NoScan {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.0
+        self.read()
             .pending_events_by_correlation(correlation, after, limit)
     }
 
@@ -240,7 +224,7 @@ impl RecordStore for NoScan {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.0.open_waits_of_task(task, after, limit)
+        self.read().open_waits_of_task(task, after, limit)
     }
 
     fn records_with(
@@ -249,10 +233,11 @@ impl RecordStore for NoScan {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        let inner = self.read();
         if *entry == IndexEntry::Source {
             self.fault(|faults| &mut faults.sources)?;
         }
-        self.0.records_with(entry, after, limit)
+        inner.records_with(entry, after, limit)
     }
 
     fn records_due(
@@ -262,30 +247,21 @@ impl RecordStore for NoScan {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.0.records_due(index, through, after, limit)
+        self.read().records_due(index, through, after, limit)
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        self.3.lock().unwrap().attempts += 1;
+        {
+            let mut faults = self.3.lock().unwrap();
+            faults.attempts += 1;
+            faults.read_at_attempt = faults.reads;
+        }
         let hook = self.1.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
         }
-        let mut stored = Transaction::new();
-        for guard in transaction.guards() {
-            stored = match guard {
-                Guard::Check(key, expect) => {
-                    stored.check(key.clone(), self.stored(key, *expect, false))
-                }
-                Guard::Fence(task, token) => stored.fence(*task, *token),
-            };
-        }
-        for put in transaction.puts() {
-            let expect = self.stored(&put.key(), put.expect(), true);
-            stored = stored.put(put.record().clone(), expect);
-        }
         let lose = std::mem::take(&mut self.3.lock().unwrap().lose_reply);
-        let answer = self.0.commit(stored);
+        let answer = self.0.commit(transaction);
         if lose && answer.is_ok() {
             return Err(CommitError::Unavailable);
         }
@@ -1191,6 +1167,8 @@ mod acceptance {
             assert_eq!(refused.to_string(), named, "{rule}");
             let tried = handle.commit_attempts() - attempts;
             assert_eq!(tried, 1, "{rule}: one commit attempt");
+            let behind = handle.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
             let (store, _) = record(&memory.records, Key::Scope(ScopeId::STORE), as_scope);
             assert_eq!(store.paused_at, Some(at), "{rule}");
 
@@ -1372,6 +1350,8 @@ mod acceptance {
             );
             assert_eq!(every_record(&taken.records), before, "{rule}");
             assert_eq!(handle.commit_attempts(), 1, "{rule}: one commit attempt");
+            let behind = handle.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
 
             let other = ScopeId::mint(at, 9).unwrap();
             for shape in ["parent", "scope", "compartment", "authority", "budget"] {
@@ -1453,8 +1433,8 @@ mod acceptance {
             for (shown, room) in [(u64::MAX - 2, true), (u64::MAX - 1, false)] {
                 let top = Memory::new(at);
                 put(&top.records, vec![Record::Scope(Scope::store(at))]);
+                assert!(top.records.set_version(&Key::Scope(ScopeId::STORE), shown));
                 let handle = Arc::new(NoScan::over(top.records.worker()));
-                handle.show_store_scope_at(shown);
                 let ports = top.over(&handle);
                 let (before, commits) = (every_record(&top.records), handle.0.commits());
                 let key = Key::Scope(ScopeId::STORE);
@@ -1520,6 +1500,8 @@ mod acceptance {
             assert_eq!(refused.to_string(), named, "{rule}");
             assert_eq!(losing.0.commits(), 1, "{rule}");
             assert_eq!(losing.commit_attempts(), 1, "{rule}: one commit attempt");
+            let behind = losing.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
             let (store, version) = record(&lost.records, key.clone(), as_scope);
             assert_eq!(
                 (store.paused_at, version),
@@ -1543,6 +1525,8 @@ mod acceptance {
             assert_eq!(refused.to_string(), named, "{rule}");
             assert_eq!(losing.0.commits(), 2, "{rule}");
             assert_eq!(losing.commit_attempts(), 2, "{rule}: one commit attempt");
+            let behind = losing.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
             let (store, version) = record(&lost.records, key, as_scope);
             assert_eq!(
                 (store.paused_at, version),
@@ -1567,6 +1551,8 @@ mod acceptance {
                 .to_string();
             let rule = "a pause whose commit the killed store refuses makes one commit attempt";
             assert_eq!(other.commit_attempts(), 1, "{rule}");
+            let behind = other.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}, and no read behind it");
             let rule = "neither record stands";
             assert_eq!(every_record(&fresh.records), Vec::new(), "{rule}");
             let rule = "a commit whose outcome is unknown takes its own reason";
@@ -1672,6 +1658,12 @@ mod acceptance {
             assert!(!err.contains("empty"), "{rule}: {err}");
             let stands = fs::symlink_metadata(&empty).map(|found| found.is_dir());
             assert_eq!(stands.ok(), Some(true), "the empty root stands");
+            let entries = fs::read_dir(&empty).expect("the empty root is read");
+            let names: Vec<OsString> = entries
+                .map(|entry| entry.expect("an entry of the empty root").file_name())
+                .collect();
+            let rule = "a status of a root with no store leaves the root with no entry";
+            assert_eq!(names, Vec::<OsString>::new(), "{rule}");
             let (bare, stores) = case.stores("no-source");
             drop(stores);
             let (code, out, _) = Case::run(&bare, "status", None);

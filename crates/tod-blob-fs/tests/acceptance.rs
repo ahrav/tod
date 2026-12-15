@@ -1448,10 +1448,10 @@ mod acceptance {
                     before,
                     "a refused create leaves the directory as it was"
                 );
-                // The seed runs use the usual umask, 022, under which the new directory holds group and commentlint: allow(JUDGE)
-                // other bits that `create` narrows to 0700. The assertion below checks that the directory commentlint: allow(JUDGE)
-                // holds at least one group or other bit before `create`, so a umask that takes them all fails commentlint: allow(JUDGE)
-                // the case where it would show no narrowing (the second delta round's C7). commentlint: allow(JUDGE)
+                // The seed runs use the usual umask, 022, under which the new directory holds group and
+                // other bits that `create` narrows to 0700. The assertion below checks that the directory
+                // holds at least one group or other bit before `create`, so a umask that takes them all fails
+                // the case where it would show no narrowing (the second delta round's C7).
                 let given = made_store(&dir, dir.join("given"), &[]);
                 DirBuilder::new()
                     .mode(0o755)
@@ -2905,7 +2905,7 @@ mod acceptance {
                 let probe = dir.owner_dir(dir.join("probe"));
                 let given = made_store(&dir, dir.owner_dir(probe.join("given")), &[]);
                 made_store(&dir, probe.join("root"), &[]);
-                // Mode 0300 denies the owner the read permission `sync_dir` needs to open `probe`.
+                // Mode 0300 denies the owner the read permission that `create` needs to open `probe`'s handle.
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
                     eprintln!(
@@ -2962,19 +2962,13 @@ mod acceptance {
                 assert_eq!(synced.fault(), None);
                 for (store, compartment) in [(&installed, home), (&building, fresh)] {
                     assert_eq!(
-                        kind(store.put(compartment, &bytes)),
-                        PortErrorKind::Unavailable
+                        store.put(compartment, &bytes),
+                        Ok(hash_of(&bytes)),
+                        "a handle that opened the root before it lost its read bit syncs that handle"
                     );
-                    let fault = store
-                        .fault()
-                        .expect("a failed root sync quarantines the handle");
-                    assert_eq!(fault.step, "sync the root", "{fault}");
+                    assert_eq!(store.fault(), None);
                 }
                 fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("set 0700");
-                assert_eq!(
-                    kind(building.put(fresh, &bytes)),
-                    PortErrorKind::Unavailable
-                );
                 assert_eq!(
                     installed.get(home, &hash_of(&bytes)),
                     Ok(Some(bytes.clone()))
@@ -2982,10 +2976,11 @@ mod acceptance {
                 drop((installed, building, synced));
                 assert_eq!(
                     open(&root).get(fresh, &hash_of(&bytes)),
-                    Ok(None),
-                    "the failed first put stored no row"
+                    Ok(Some(bytes.clone())),
+                    "the first put under the root without its read bit stored its row"
                 );
                 assert_eq!(rows(&root, home), model_rows([&bytes, &second, &third]));
+                assert_eq!(rows(&root, fresh), model_rows([&bytes]));
                 dir.finish();
             }
 
