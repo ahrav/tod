@@ -2258,7 +2258,8 @@ mod burst {
         fn bench_process(root: &Path) -> std::process::Output {
             let binary = std::env::current_exe().expect("the test binary");
             let mut again = Command::new(binary);
-            again.args([BENCH_CASE, "--exact", "--quiet"]);
+            // libtest's long-running-test notice comes from its timed loop, which needs 2+ threads.
+            again.args([BENCH_CASE, "--exact", "--quiet", "--test-threads=1"]);
             again.env(BENCH_ROOT, root);
             again.output().expect("the test binary runs again")
         }
