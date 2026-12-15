@@ -49,7 +49,11 @@ mod queue;
 mod router;
 mod spend;
 mod tasks;
+mod tools;
 mod trace;
+mod worker;
+
+pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
 
 pub use intake::{INTAKE_CONNECTION, intake_connection};
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
@@ -75,6 +79,8 @@ impl Kernel {
 #[non_exhaustive]
 pub enum KernelError {
     NotBuilt,
+    /// The sandbox refused the call, or would refuse its command.
+    Refused,
     Denied(DenialKind),
     /// A finish whose task fails the named check stage.
     Unproven(CheckStage),
@@ -89,11 +95,12 @@ pub enum KernelError {
     /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
     /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
     /// operation names `owner`.
-    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
-    /// scope row differs from the task's.
+    /// Planning a new or replacement intent to `owner` returns `Unavailable`, after the `OutOfRange` check of the
+    /// intent's version room, if the task and its scope row have different compartments.
     Unavailable,
     /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
-    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// through `request_effect` or a continuing or parking step, also returns `NotFound` after the `OutOfRange`
+    /// check of the intent's version room, with the key of the leased
     /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
     /// scope row.
     NotFound(Key),
@@ -121,8 +128,13 @@ pub enum KernelError {
     /// A time, fencing token, spend total, or required record version exceeds its representable range.
     /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
     /// then checks versions.
+    /// A new intent and a payload replacement each need four versions of the operation row within the store's
+    /// `max_version`, counted from 0 for a new intent: one for the intent's put and three for a send. With
+    /// fewer, `request_effect` and a continuing or parking step return `OutOfRange` before any payload put.
+    /// `request_effect` alone returns the stored id when the task, scope, destination, and computed payload
+    /// hash match such an `Intended` row; that answer reserves zero versions, and `dispatch` still requires its
+    /// three.
     OutOfRange,
-    /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
     Trace(TraceError),
 }
@@ -156,6 +168,9 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotBuilt => f.write_str("the verb is not built"),
+            Self::Refused => {
+                f.write_str("the sandbox refused the call or would refuse its command")
+            }
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
@@ -442,9 +457,9 @@ mod tests {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CompartmentId, ContentHash, FencingToken, IntakeFailure, Key, Position, ScopeId, Serves,
-        SourceCursor, SourceId, Statement, Task, TaskId, Timestamp, WorkerId,
+        SourceCursor, SourceId, Task, TaskId, Timestamp, WorkerId,
     };
-    use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
+    use tod_core::verbs::{ChangeRequest, Lease};
 
     use super::{DenialKind, Kernel, KernelError};
 
@@ -472,7 +487,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from seven trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from nine trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -482,32 +497,14 @@ mod tests {
             entropy: held.entropy,
             intake: held.intake,
             destination: held.destination,
+            sandbox: held.sandbox,
+            compute: held.compute,
             model_access: held.model_access,
         };
         Kernel::new(
             wired,
             WorkerId::mint(at, 1).expect("a time inside the 48-bit range"),
         )
-    }
-
-    #[test]
-    fn a_tool_call_and_a_question_refuse_and_write_nothing() {
-        let ports = InMemoryPorts::new(0);
-        let at = Timestamp::from_millis(1);
-        let kernel = kernel_over(&ports, at);
-        let lease = Lease::new(
-            TaskId::mint(at, 2).expect("a time inside the 48-bit range"),
-            FencingToken::INITIAL,
-            at,
-        );
-        let tool = ToolRequest::new(b"tool input".to_vec());
-        assert_eq!(kernel.run_tool(&lease, tool), Err(KernelError::NotBuilt));
-        let question = Question::new(Statement::new("which build?").unwrap());
-        assert_eq!(
-            kernel.ask_person(&lease, question),
-            Err(KernelError::NotBuilt)
-        );
-        assert_store_empty(&ports);
     }
 
     #[test]

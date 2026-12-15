@@ -6708,6 +6708,7 @@ mod tests {
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
         KeepsTheLow63BitsOf(Wide),
+        TradesTheStepTimes,
         KeepsItsStored(Stood),
         Bound {
             states: u64,
@@ -7400,6 +7401,19 @@ mod tests {
                     Some(commit(
                         guards,
                         &puts.iter().map(cutting).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::TradesTheStepTimes => {
+                    let trading = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::TraceEntry(entry) = &mut put.record {
+                            std::mem::swap(&mut entry.started_at, &mut entry.ended_at);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(trading).collect::<Vec<_>>(),
                     ))
                 }
                 Fault::KeepsItsStored(stood) => {
@@ -8588,6 +8602,12 @@ mod tests {
     #[should_panic(expected = "pending_alert_at: Some(Timestamp(9223372036854775803))")]
     fn the_first_suite_catches_an_old_work_onset_cut_to_63_bits() {
         run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAlertAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "started_at: Some(Timestamp(18446744073709551615))")]
+    fn the_first_suite_catches_a_store_that_trades_a_step_s_two_times() {
+        run_first_faulty(Fault::TradesTheStepTimes);
     }
 
     /// Under `Fault::KeepsItsStored`, a put on a held key stores the selected field as the held row has it.

@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -102,9 +102,42 @@ fn clock() -> HostClock {
     Arc::new(system_clock)
 }
 
+type Made = (PathBuf, PathBuf, (u64, u64));
+
+/// Each `MADE` entry stores `dir` as supplied, `FILE_NAME` under the canonicalized `dir`, and the device and
+/// inode of that file.
+static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+
+fn identity(path: &std::path::Path) -> (u64, u64) {
+    let found = fs::symlink_metadata(path).expect("read the store file's metadata");
+    (found.dev(), found.ino())
+}
+
+pub(super) fn record_file(dir: &std::path::Path, path: PathBuf, file: fs::Metadata) {
+    MADE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dir.to_owned(), path, (file.dev(), file.ino())));
+}
+
 fn connect(dir: &std::path::Path) -> Connection {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open the store file")
+    let recorded = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(named, ..)| named == dir)
+        .map(|(_, path, found)| (path.clone(), *found));
+    let (path, found) = recorded.expect("a recorded store file");
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(&path, flags).expect("open the store file");
+    assert_eq!(
+        identity(&path),
+        found,
+        "the store file's name holds the file the case made"
+    );
+    connection
 }
 
 type Row = (i64, Vec<u8>, i64, Vec<u8>);
@@ -192,6 +225,11 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
         .expect("make the store directory");
     let file = dir.join(FILE_NAME);
     let connection = Connection::open(&file).expect("create the store file");
+    record_file(
+        &dir,
+        fs::canonicalize(&file).expect("resolve the store file"),
+        fs::symlink_metadata(&file).expect("stat the store file"),
+    );
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("set 0600");
     connection
         .execute_batch("PRAGMA journal_mode = WAL")
@@ -882,6 +920,28 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
         })
     );
     drop(connection);
+    fs::remove_file(&main).expect("remove the long name");
+    remove(&dir);
+}
+
+#[test]
+fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("long-journal-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join("s".repeat(252));
+    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    let code = fs::symlink_metadata(super::sidecar(&main, "-journal"))
+        .expect_err("a journal name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    assert_eq!(
+        super::preflight(&main),
+        Err(OpenError::Failed {
+            step: "refuse a rollback journal beside the store file",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
     fs::remove_file(&main).expect("remove the long name");
     remove(&dir);
 }
