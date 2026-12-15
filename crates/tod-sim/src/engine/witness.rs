@@ -1,0 +1,329 @@
+//! Episode 2 uses `defines` to evaluate a proposed commit against pre-commit store state. The claim watch, the
+//! first-claim entry and the rows use `Ahead` and `Applied` to evaluate the records the store holds after an
+//! applied commit against the engine's reads before that commit. The row 13 watch and row 10 use `refusal` to
+//! read a refusal from a call and its outcome alone. The engine runs store reads for `defines`, `Ahead`, and
+//! `Applied` outside its lock, with
+//! the oracle on and off alike, and keeps the counts. The engine counts the fault words and row 11 from its
+//! grants and marks.
+
+use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
+use tod_core::records::{
+    DestinationId, EventStatus, FencingToken, Key, OperationState, SourceId, Task, TaskId,
+    TaskState, Timestamp, WaitState, WorkerId,
+};
+use tod_core::verbs::Lease;
+
+use crate::faults::FencedVerb;
+use crate::ports::{Call, Completion, Keys, Method, OperationPut, Outcome, Verb, WaitPut};
+use crate::slot::Mark;
+use crate::world::World;
+
+/// An applied commit advances a source's stored cursor to or before its last push, so the advance covers a
+/// delivery.
+pub const ROW_1_STORED: &str = "row1.stored";
+pub const ROW_1_ACKED: &str = "row1.acked";
+pub const ROW_2: &str = "row2";
+pub const PUSH_DURING_REGISTRATION: &str = "wait.push_during_registration";
+pub const ROW_7: &str = "row7";
+pub const ROW_9: &str = "row9";
+pub const ROW_10: &str = "row10";
+pub const ROW_11: &str = "row11";
+pub const ROW_13_REGISTER_WAIT: &str = "row13.register_wait";
+pub const ROW_13_REQUEST_EFFECT: &str = "row13.request_effect";
+pub const ROW_13_DISPATCH: &str = "row13.dispatch";
+pub const ROW_14: &str = "row14";
+pub const EPISODE_3: &str = "episode3";
+/// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
+/// destination.
+pub const EPISODE_4: &str = "episode4";
+pub const NESTED_COMMIT: &str = "fault.nested_commit";
+pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
+pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
+/// The slot crashes after its `intake` commit applies and before it acknowledges the source.
+pub const CRASH_BEFORE_ACK: &str = "fault.crash_before_ack";
+pub const FAILED_STORE_READ: &str = "fault.failed_store_read";
+pub const FAILED_INTAKE_STORE_READ: &str = "fault.failed_store_read.intake";
+pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
+pub const FAILED_ACK: &str = "fault.failed_ack";
+pub const ACK_AGAIN: &str = "fault.ack_again";
+/// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
+/// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
+pub const SPLIT_READ: &str = "workload.split_read";
+/// An applied `intake` commit whose consumed deliveries repeat a key among themselves, one count a commit.
+pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
+/// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
+/// commit.
+pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
+
+pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
+
+pub(crate) fn defines(
+    verb: &Verb,
+    lease: &Lease,
+    call: &Call,
+    stored: Stored<'_>,
+) -> Option<FencedVerb> {
+    use OperationState::{Dispatched, Intended};
+    if call.method != Method::Commit {
+        return None;
+    }
+    let version = |key: &Key| stored(key).map(|row| row.version());
+    let home = match stored(&Key::Task(lease.task)).map(Versioned::into_record) {
+        Some(Record::Task(held)) => held.compartment,
+        _ => return None,
+    };
+    let operation = |put: &OperationPut| {
+        let row = stored(&Key::Operation(put.id));
+        let expected = put.expect.holds(row.as_ref().map(Versioned::version));
+        let held = match row.as_ref().map(Versioned::record) {
+            Some(Record::Operation(held)) if held.compartment != home => return None,
+            Some(Record::Operation(held)) => Some((held.state, held.task)),
+            _ => None,
+        };
+        (put.task == lease.task && put.compartment == home && expected).then_some(held)
+    };
+    let defining = match verb {
+        Verb::RegisterWait(id) => {
+            let consumes = |put: &Completion| {
+                let row = stored(&Key::Event(put.event));
+                let expected = put.expect.holds(row.as_ref().map(Versioned::version));
+                let pending = match row.as_ref().map(Versioned::record) {
+                    Some(Record::Event(held)) => {
+                        held.status == EventStatus::Pending
+                            && held.compartment == home
+                            && held.correlation_id == Some(*id)
+                            && held.task.is_none_or(|bound| bound == lease.task)
+                    }
+                    _ => false,
+                };
+                let named = put.wait == *id && put.task == lease.task && put.compartment == home;
+                named && expected && pending
+            };
+            let creates = |put: &WaitPut| {
+                let state = match put.state {
+                    WaitState::Open => true,
+                    WaitState::Completed => call.completions.iter().any(consumes),
+                    WaitState::TimedOut | WaitState::Cancelled => false,
+                };
+                let named = put.id == *id && put.task == lease.task && put.compartment == home;
+                named && state && put.expect.holds(None)
+            };
+            let absent = stored(&Key::Wait(*id)).is_none();
+            (call.waits.iter().any(creates) && absent).then_some(FencedVerb::RegisterWait)
+        }
+        Verb::RequestEffect(to) => {
+            let intends = |put: &OperationPut| {
+                let open = |held: Option<(OperationState, TaskId)>| {
+                    held.is_none_or(|(state, _)| state == Intended)
+                };
+                put.state == Intended && put.destination == *to && operation(put).is_some_and(open)
+            };
+            let intended = call.operations.iter().any(intends);
+            intended.then_some(FencedVerb::RequestEffect)
+        }
+        Verb::Dispatch(id) => {
+            let sends = |put: &OperationPut| {
+                let marked = put.id == *id && put.state == Dispatched;
+                marked && operation(put) == Some(Some((Intended, lease.task)))
+            };
+            let sent = call.operations.iter().any(sends);
+            sent.then_some(FencedVerb::Dispatch)
+        }
+        _ => None,
+    }?;
+    let token = |task: &TaskId| match stored(&Key::Task(*task)).map(Versioned::into_record) {
+        Some(Record::Task(held)) => Some(held.fencing_token),
+        _ => None,
+    };
+    let own = (lease.task, lease.token);
+    let mut others = call.fences.iter().filter(|fence| **fence != own);
+    let holds = call
+        .checks
+        .iter()
+        .all(|(key, expect)| expect.holds(version(key)))
+        && others.all(|(task, presented)| presented.passes(token(task)));
+    holds.then_some(defining)
+}
+
+pub(crate) fn grants(held: &Task, worker: WorkerId, prior: FencingToken, now: Timestamp) -> bool {
+    held.lease_holder == Some(worker)
+        && held.fencing_token > prior
+        && held.state == TaskState::Running
+        && held.lease_expires_at.is_some_and(|expiry| now <= expiry)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Fenced,
+    Conflict,
+}
+
+pub(crate) fn refusal(
+    call: &Call,
+    outcome: &Outcome,
+    task: TaskId,
+    token: FencingToken,
+) -> Option<Refusal> {
+    let mut fences = call.fences.iter().filter(|(fenced, _)| *fenced == task);
+    let own = fences.next() == Some(&(task, token)) && fences.all(|fence| *fence == (task, token));
+    match outcome {
+        Outcome::Refused(CommitError::Fenced(fenced)) if own && *fenced == task => {
+            Some(Refusal::Fenced)
+        }
+        Outcome::Refused(CommitError::Conflict(Key::Task(conflict)))
+            if own && *conflict == task =>
+        {
+            Some(Refusal::Conflict)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Ahead {
+    holder: Option<(Option<WorkerId>, FencingToken)>,
+    entered: Option<Timestamp>,
+    live: bool,
+    free: Vec<DestinationId>,
+    positions: Vec<(SourceId, u64)>,
+}
+
+impl Ahead {
+    pub(crate) fn read(
+        world: &World,
+        mark: Option<&Mark>,
+        call: &Call,
+        entered: Timestamp,
+    ) -> Self {
+        let mut ahead = Self {
+            entered: Some(entered),
+            ..Self::default()
+        };
+        let source = |source: &SourceId| (source.clone(), position(world, source, call.method));
+        let puts = match &call.keys {
+            Keys::Puts(puts) if call.method == Method::Commit => puts,
+            Keys::Source(acked) if call.method == Method::Ack => {
+                ahead.positions.push(source(acked));
+                return ahead;
+            }
+            _ => return ahead,
+        };
+        ahead.positions = puts
+            .iter()
+            .filter_map(|key| match key {
+                Key::SourceCursor(stored) => Some(source(stored)),
+                _ => None,
+            })
+            .collect();
+        let Some(mark) = mark else {
+            return ahead;
+        };
+        match (&mark.verb, &mark.lease) {
+            (Verb::Claim(task), _) if puts.contains(&Key::Task(*task)) => {
+                let held = world.task(*task);
+                ahead.holder = held.map(|held| (held.lease_holder, held.fencing_token));
+            }
+            (Verb::CancelTask(task), _) if puts.contains(&Key::Task(*task)) => {
+                let held = world.task(*task);
+                ahead.live = held.is_some_and(|held| held.state != TaskState::Cancelled);
+            }
+            (Verb::CommitStep { destinations, .. }, Some(lease)) if !destinations.is_empty() => {
+                let held = world.task_operations(lease.task);
+                let free = |to: &&DestinationId| held.iter().all(|op| op.destination != **to);
+                ahead.free = destinations.iter().filter(free).cloned().collect();
+            }
+            _ => {}
+        }
+        ahead
+    }
+
+    /// The source positions the call may move, as `read` found them: stored for a commit, acknowledged for an
+    /// `ack`.
+    pub(crate) fn positions(&self) -> &[(SourceId, u64)] {
+        &self.positions
+    }
+}
+
+pub(crate) fn position(world: &World, source: &SourceId, method: Method) -> u64 {
+    if method == Method::Ack {
+        return world.host().intake().acked(source).get();
+    }
+    match world.read(&Key::SourceCursor(source.clone())) {
+        Some(Record::SourceCursor(cursor)) => cursor.position.get(),
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Applied {
+    pub(crate) grant: Option<(Task, WorkerId, Option<WorkerId>)>,
+    pub(crate) cancels: bool,
+    pub(crate) done: Option<TaskId>,
+    pub(crate) lone: bool,
+    pub(crate) step_work: bool,
+    pub(crate) advanced: Vec<SourceId>,
+}
+
+impl Applied {
+    pub(crate) fn read(
+        world: &World,
+        ahead: Ahead,
+        mark: Option<&Mark>,
+        call: &Call,
+        worker: Option<WorkerId>,
+        first: bool,
+    ) -> Self {
+        let acked = call.method == Method::Ack;
+        let advanced = |(source, then): (SourceId, u64)| {
+            let now = position(world, &source, call.method);
+            let covered =
+                acked || usize::try_from(now).is_ok_and(|n| n <= world.pushed_on(&source));
+            (then < now && covered).then_some(source)
+        };
+        let mut shown = Self {
+            advanced: ahead.positions.into_iter().filter_map(advanced).collect(),
+            ..Self::default()
+        };
+        let (Some(mark), Keys::Puts(puts)) = (mark, &call.keys) else {
+            return shown;
+        };
+        let leased = mark.lease.as_ref().map(|lease| lease.task);
+        let done = |task: &Task| task.state == TaskState::Done;
+        shown.done = leased.filter(|task| world.task(*task).is_some_and(|task| done(&task)));
+        match &mark.verb {
+            Verb::Claim(task) => {
+                let held = world.task(*task).zip(worker).zip(ahead.holder);
+                let read = held.zip(ahead.entered);
+                shown.grant = read.and_then(|(((held, worker), (predecessor, token)), entered)| {
+                    let granted = grants(&held, worker, token, entered);
+                    granted.then_some((held, worker, predecessor))
+                });
+            }
+            Verb::CancelTask(task) if ahead.live => {
+                let held = world.task(*task);
+                shown.cancels = held.is_some_and(|held| held.state == TaskState::Cancelled);
+            }
+            Verb::Intake(_) => {
+                let tasks = || world.host().record_store().scan(RecordKind::Task);
+                let none = || tasks().is_ok_and(|tasks| tasks.is_empty());
+                shown.lone = puts.iter().any(|key| matches!(key, Key::Event(_))) && none();
+            }
+            Verb::CommitStep { waits, .. } if first => {
+                let stored = |key: &Key| match world.read(key) {
+                    Some(Record::Wait(wait)) => Some(wait.task) == leased,
+                    Some(Record::Operation(held)) => {
+                        Some(held.task) == leased && ahead.free.contains(&held.destination)
+                    }
+                    _ => false,
+                };
+                shown.step_work = puts.iter().any(|key| match key {
+                    Key::Wait(id) => waits.contains(id) && stored(key),
+                    Key::Operation(_) => stored(key),
+                    _ => false,
+                });
+            }
+            _ => {}
+        }
+        shown
+    }
+}

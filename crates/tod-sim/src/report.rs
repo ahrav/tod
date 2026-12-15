@@ -94,8 +94,16 @@ impl Word {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailureId {
     Clause(String),
-    End { name: String, clauses: Vec<String> },
+    End {
+        name: String,
+        clauses: Vec<String>,
+    },
     LivenessBound,
+    /// At the run's end a slot retains an attempt whose last answer was `Contended`, or the liveness phase ends
+    /// with an `Open` wait whose deadline lies at or after the store's time.
+    NotLive,
+    /// At the liveness phase's quiescent end, a planned arrival whose condition never held stands unpushed.
+    ArrivalHeld,
     DeadSlotBound,
     UnclassifiedError,
     Panic,
@@ -107,6 +115,8 @@ impl fmt::Display for FailureId {
             Self::Clause(clause) => f.write_str(clause),
             Self::End { name, clauses } => write!(f, "{name}({})", clauses.join(",")),
             Self::LivenessBound => f.write_str("liveness-bound"),
+            Self::NotLive => f.write_str("not-live"),
+            Self::ArrivalHeld => f.write_str("arrival-held"),
             Self::DeadSlotBound => f.write_str("dead-slot-bound"),
             Self::UnclassifiedError => f.write_str("unclassified-error"),
             Self::Panic => f.write_str("panic"),
@@ -121,8 +131,9 @@ pub struct Failure {
 }
 
 /// The oracle observes the run. For a run that satisfies the oracle checks, both settings produce the same trace
-/// digest and witness counters. `sweep` checks that equality at one seed per case. A run with the oracle off
-/// still fails on a bound or a panic.
+/// digest and witness counters. `sweep` checks that equality at one seed per case. The switch turns off the
+/// predicates, the call rules and the end conditions alone; every other failure, such as a bound, a panic,
+/// `not-live` or an unclassified error of a role step, fails a run with the oracle off too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Oracle {
     On,
@@ -141,10 +152,13 @@ impl Oracle {
 pub type Counts = BTreeMap<&'static str, u64>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use = "inspect the simulation verdict"]
 pub struct Report {
     pub case: &'static str,
     pub seed: u64,
     pub trace: Trace,
+    /// Fault words selected by the plan, including those whose faults never land.
+    pub enabled_words: BTreeSet<Word>,
     pub words: BTreeSet<Word>,
     pub failure: Option<Failure>,
     pub witnesses: Counts,
@@ -155,7 +169,6 @@ pub struct Report {
 }
 
 impl Report {
-    #[must_use]
     pub fn new(case: &'static str, seed: u64) -> Self {
         Self {
             case,
@@ -220,11 +233,7 @@ impl Report {
             let _ = writeln!(text, "  #{index} {decision}");
         }
         if oracle == Oracle::On {
-            let _ = write!(
-                text,
-                "replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact\n\
-             replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}\n"
-            );
+            text.push_str(&replay(case, seed));
         }
         text
     }
@@ -232,6 +241,15 @@ impl Report {
     fn word_list(&self) -> String {
         joined(self.words.iter().map(|word| word.name().to_owned()))
     }
+}
+
+/// The two replay commands of a failed run of `case` at `seed`, each on a line of its own.
+#[must_use]
+pub fn replay(case: &str, seed: u64) -> String {
+    format!(
+        "replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact\n\
+         replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}\n"
+    )
 }
 
 fn joined(items: impl Iterator<Item = String>) -> String {
@@ -297,7 +315,7 @@ pub fn run_case(
     }
 }
 
-fn duplicate(cases: &[Case]) -> Option<&'static str> {
+pub(crate) fn duplicate(cases: &[Case]) -> Option<&'static str> {
     let mut names = BTreeSet::new();
     cases
         .iter()
@@ -339,9 +357,9 @@ fn observed(case: &Case, seed: u64, oracle: Oracle, found: &mut Vec<String>) -> 
 
 pub const SWEEP_SEEDS: std::ops::Range<u64> = 0..64;
 
-/// Witness occurrence counts the runs of `SWEEP_SEEDS` alone. Where `oracle_seed` lies in `SWEEP_SEEDS`, the
-/// oracle-off side of the comparison is that seed's run. The caller picks an `oracle_seed` whose run reaches a
-/// fault path.
+/// Witness occurrence counts the runs of `SWEEP_SEEDS` alone. When `oracle_seed` lies in `SWEEP_SEEDS`, `sweep`
+/// reuses that seed's `Oracle::Off` report for comparison. A caller compares oracle behavior on a fault path at
+/// an `oracle_seed` whose run reaches that path.
 #[must_use]
 pub fn sweep(
     cases: &[Case],
@@ -611,6 +629,8 @@ mod tests {
             FailureId::DeadSlotBound => 3,
             FailureId::UnclassifiedError => 4,
             FailureId::Panic => 5,
+            FailureId::NotLive => 6,
+            FailureId::ArrivalHeld => 7,
         }
     }
 
@@ -627,9 +647,11 @@ mod tests {
             (FailureId::DeadSlotBound, "dead-slot-bound"),
             (FailureId::UnclassifiedError, "unclassified-error"),
             (FailureId::Panic, "panic"),
+            (FailureId::NotLive, "not-live"),
+            (FailureId::ArrivalHeld, "arrival-held"),
         ];
         let variants: Vec<u8> = ids.iter().map(|(id, _)| variant(id)).collect();
-        assert_eq!(variants, [0, 1, 2, 3, 4, 5], "one id of each variant");
+        assert_eq!(variants, [0, 1, 2, 3, 4, 5, 6, 7], "one id of each variant");
         for (id, text) in ids {
             assert_eq!(id.to_string(), text);
         }
