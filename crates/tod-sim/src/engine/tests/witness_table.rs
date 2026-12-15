@@ -294,6 +294,18 @@ const ROWS: &[Row] = &[
         episode: None,
         run: |oracle, _| stale_flight(oracle, WaitPut::TwoFences),
     },
+    Row {
+        name: "a creation of the marked wait proposed in another compartment than the task's",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| forged_wait(oracle, WaitPut::Elsewhere),
+    },
+    Row {
+        name: "a creation of the marked wait as Completed beside its completion put in another compartment",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| forged_wait(oracle, WaitPut::EventElsewhere),
+    },
 ];
 
 #[test]
@@ -723,6 +735,10 @@ enum WaitPut {
     RefusedFence,
     /// Behind the lease's fence the commit carries a fence of the leased task with a token two above.
     TwoFences,
+    Elsewhere,
+    /// `EventElsewhere` pairs the `Completed` wait with a put of its completion event at the stored version in
+    /// a compartment different from the task's.
+    EventElsewhere,
 }
 
 impl WaitPut {
@@ -737,8 +753,16 @@ impl WaitPut {
                 | Self::OtherVersion
                 | Self::EventOfOtherWait
                 | Self::EventOfOtherTask
+                | Self::EventElsewhere
         )
     }
+}
+
+fn elsewhere(task: &Task) -> tod_core::records::CompartmentId {
+    let scope = tod_core::records::ScopeId::mint(super::super::STORE_START, 6).expect("an id");
+    let away = tod_core::records::CompartmentId::of(scope);
+    assert_ne!(away, task.compartment);
+    away
 }
 
 /// A put of the stored cursor of source 0 under `Expect::Absent`, which the store refuses with `Conflict`.
@@ -804,7 +828,7 @@ fn event_beside(run: &super::super::Run, lease: &Lease, put: WaitPut) -> Option<
             let (event, version) = completion(run);
             Some((event, Expect::Version(version + 1)))
         }
-        WaitPut::EventOfOtherWait | WaitPut::EventOfOtherTask => {
+        WaitPut::EventOfOtherWait | WaitPut::EventOfOtherTask | WaitPut::EventElsewhere => {
             let (event, version) = completion(run);
             assert_eq!((event.status, event.task), (EventStatus::Pending, None));
             Some((event, Expect::Version(version)))
@@ -829,6 +853,7 @@ fn wait_commit(
     let (mut token, mut expect) = (lease.token, Expect::Absent);
     match put {
         WaitPut::OtherOwner => wait.task = other_task(),
+        WaitPut::Elsewhere => wait.compartment = elsewhere(&task),
         WaitPut::Settled(state) => wait.state = state,
         WaitPut::Unexpected => expect = Expect::Version(1),
         WaitPut::OtherToken => token = later(lease.token, 2),
@@ -839,7 +864,8 @@ fn wait_commit(
         | WaitPut::OwnEvent
         | WaitPut::OtherVersion
         | WaitPut::EventOfOtherWait
-        | WaitPut::EventOfOtherTask => wait.state = WaitState::Completed,
+        | WaitPut::EventOfOtherTask
+        | WaitPut::EventElsewhere => wait.state = WaitState::Completed,
     }
     assert_ne!(wait.task == lease.task, put == WaitPut::OtherOwner);
     let mut transaction = Transaction::new().fence(lease.task, token);
@@ -865,6 +891,7 @@ fn wait_commit(
         match put {
             WaitPut::EventOfOtherWait => event.correlation_id = Some(fresh_correlation()),
             WaitPut::EventOfOtherTask => event.task = Some(other_task()),
+            WaitPut::EventElsewhere => event.compartment = elsewhere(&task),
             _ => {}
         }
         beside = Some(Key::Event(event.id));
@@ -1860,6 +1887,145 @@ fn a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing()
             let answer = defines(verb, proposal, &rows);
             if answer != defining {
                 failures.push(format!("{name}, {form}: {answer:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_proposed_record_outside_the_compartment_of_the_lease_s_task_defines_nothing() {
+    use tod_core::ports::record_store::Versioned;
+    use tod_core::records::{CompartmentId, ContentHash, EventKind, Operation, ScopeId, Serves};
+
+    use crate::faults::FencedVerb;
+    let at = super::super::STORE_START;
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let elsewhere = ScopeId::mint(at, 6).expect("an id");
+    let (home, away) = (CompartmentId::of(scope), CompartmentId::of(elsewhere));
+    let task = TaskId::mint(at, 2).expect("an id");
+    let lease = Lease::new(task, FencingToken::new(3).expect("a token"), at);
+    let leased = Record::Task(Task::new(task, Serves::Goal, scope, home, at));
+    let wait = |id: CorrelationId, state: WaitState, compartment: CompartmentId| {
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let mut wait = Wait::new(id, task, trigger, at, rule, scope, compartment, at);
+        wait.state = state;
+        Record::Wait(wait)
+    };
+    let completion = |compartment: CompartmentId| {
+        let delivery = DeliveryId::new(source(0), DeliveryKey::new("c0").expect("a valid key"));
+        let kind = EventKind::new("reply").expect("a valid label");
+        let (id, hash) = (EventId::mint(at, 4).expect("an id"), ContentHash::of(b"c0"));
+        let mut pending = Event::new(id, delivery, kind, hash, scope, compartment, at);
+        pending.correlation_id = Some(correlation());
+        pending
+    };
+    let handled = |compartment: CompartmentId| {
+        let mut consumed = completion(compartment);
+        (consumed.status, consumed.task) = (EventStatus::Handled, Some(task));
+        Record::Event(consumed)
+    };
+    let kind = EffectKind::new("send").expect("a label");
+    let id = OperationId::derive(home, task, Serves::Goal, &kind, &to(0));
+    let operation = |state: OperationState, compartment: CompartmentId| {
+        let hash = ContentHash::of(b"x");
+        let mut held = Operation::new(id, task, hash, to(0), scope, compartment, at);
+        held.state = state;
+        Record::Operation(held)
+    };
+    let fenced = || Transaction::new().fence(task, lease.token);
+    let (stored, absent) = (Expect::Version(7), Expect::Absent);
+    let opens = |put| fenced().put(wait(correlation(), WaitState::Open, put), absent);
+    let completes = |put, beside| {
+        let created = wait(correlation(), WaitState::Completed, put);
+        fenced().put(created, absent).put(handled(beside), stored)
+    };
+    let intends = |put, expect| fenced().put(operation(OperationState::Intended, put), expect);
+    let sends = |put| fenced().put(operation(OperationState::Dispatched, put), stored);
+    let other_wait = wait(fresh_correlation(), WaitState::Open, away);
+    let beside_another = opens(home).put(other_wait, absent);
+    let pending = Record::Event(completion(home));
+    let intended = operation(OperationState::Intended, home);
+    let (register, request) = (
+        Verb::RegisterWait(correlation()),
+        Verb::RequestEffect(to(0)),
+    );
+    let dispatch = Verb::Dispatch(id);
+    let defines = |verb: &Verb, proposal: &Transaction, beside: Option<&Record>| {
+        let held = |key: &Key| {
+            let mut rows = [Some(&leased), beside].into_iter().flatten();
+            let row = rows.find(|row| row.key() == *key)?;
+            Some(Versioned::new(row.clone(), 7))
+        };
+        witness::defines(verb, &lease, &Call::commit(proposal), &held)
+    };
+    let forms = [
+        (
+            "an Open creation",
+            &register,
+            None,
+            opens(home),
+            vec![("the wait", opens(away))],
+            FencedVerb::RegisterWait,
+        ),
+        (
+            "an Open creation beside another wait proposed in another compartment",
+            &register,
+            None,
+            beside_another,
+            Vec::new(),
+            FencedVerb::RegisterWait,
+        ),
+        (
+            "a Completed creation",
+            &register,
+            Some(&pending),
+            completes(home, home),
+            vec![
+                ("the wait", completes(away, home)),
+                ("the event", completes(home, away)),
+            ],
+            FencedVerb::RegisterWait,
+        ),
+        (
+            "a fresh intent",
+            &request,
+            None,
+            intends(home, absent),
+            vec![("the operation", intends(away, absent))],
+            FencedVerb::RequestEffect,
+        ),
+        (
+            "a replaced intent",
+            &request,
+            Some(&intended),
+            intends(home, stored),
+            vec![("the operation", intends(away, stored))],
+            FencedVerb::RequestEffect,
+        ),
+        (
+            "a dispatch",
+            &dispatch,
+            Some(&intended),
+            sends(home),
+            vec![("the operation", sends(away))],
+            FencedVerb::Dispatch,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, verb, beside, control, moved, fenced) in forms {
+        let answer = defines(verb, &control, beside);
+        if answer != Some(fenced) {
+            failures.push(format!(
+                "{name}, each defining record proposed in the task's compartment: {answer:?}"
+            ));
+        }
+        for (record, proposal) in moved {
+            let answer = defines(verb, &proposal, beside);
+            if answer.is_some() {
+                failures.push(format!(
+                    "{name}, {record} proposed in another compartment: {answer:?}"
+                ));
             }
         }
     }

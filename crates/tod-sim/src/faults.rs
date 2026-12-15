@@ -962,9 +962,11 @@ mod tests {
         to: DestinationId,
         expect: Expect,
     ) -> OperationPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
         OperationPut {
             id: operation(),
             task,
+            compartment: CompartmentId::of(scope),
             state,
             destination: to,
             expect,
@@ -973,9 +975,11 @@ mod tests {
 
     /// A put that creates the wait `id` as `Open` for `task()`.
     fn created(id: CorrelationId) -> WaitPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
         WaitPut {
             id,
             task: task(),
+            compartment: CompartmentId::of(scope),
             state: WaitState::Open,
             expect: Expect::Absent,
         }
