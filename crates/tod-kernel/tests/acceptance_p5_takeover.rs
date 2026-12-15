@@ -2569,7 +2569,13 @@ mod acceptance {
             };
             let outside = Key::Wait(apart.correlation_id);
             let read = Ask::Fixed(RunRequest::Read(outside.clone()));
-            let asks = vec![context.clone(), context.clone(), read, context];
+            let asks = vec![
+                context.clone(),
+                context.clone(),
+                read,
+                context.clone(),
+                context,
+            ];
             let (mut hand, store) = paged_hand(&world, 64);
             hand.play_with(reader(asks));
             hand.start();
@@ -2618,6 +2624,23 @@ mod acceptance {
                 "the read gate denies the wait apart"
             );
             assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Denied));
+            let scope = world.rig.scope;
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the read"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a context that leaves the wait apart out, read beside a scope that moved under the \
+                 read, is contended"
+            );
+            assert_eq!(hand.answered(4), RunReply::Refused(RunRefusal::Busy));
             for event in hand.log() {
                 assert!(
                     !matches!(&event, RunEvent::Answered(_, reply) if holds(reply, &outside)),
@@ -2630,7 +2653,7 @@ mod acceptance {
             let whole = world.rig.kernel.wake_context(task).unwrap();
             assert_eq!(whole.waits.len(), grown + 1);
             assert_eq!(
-                hand.answered(4),
+                hand.answered(5),
                 RunReply::WakeContext(whole),
                 "the wait stored in the task's compartment again is a row of the run's context"
             );
@@ -2868,6 +2891,7 @@ mod acceptance {
                     after: Some(unread.clone()),
                 },
                 RunRequest::RowKeys { after: None },
+                RunRequest::RowKeys { after: None },
                 RunRequest::Read(unlisted.clone()),
                 RunRequest::Read(unread.clone()),
             ]);
@@ -3075,6 +3099,22 @@ mod acceptance {
                      in another compartment, is the page of the store before it held them"
                 );
             }
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::RowKeys);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the page"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a first page that leaves the operation and the wait apart out, read beside a scope \
+                 that moved under the page, is contended"
+            );
+            assert_eq!(hand.last(), Some(RunReply::Refused(RunRefusal::Busy)));
             for what in ["operation", "wait"] {
                 assert_eq!(
                     turn(hand.did(), RequestKind::Read).refused,
