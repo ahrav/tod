@@ -1,6 +1,6 @@
 //! These tests run one task through the engine and pin the witnesses of rows 9, 11 and 13 and of episode 3.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -415,7 +415,7 @@ fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64, Opened) {
 }
 
 /// The attempts left open that a judged change carries, with that change's stored operations.
-type Opened = (BTreeSet<OperationId>, BTreeSet<OperationId>);
+type Opened = (BTreeSet<OperationId>, BTreeMap<OperationId, OperationState>);
 
 /// The returned `Opened` starts empty and tracks the last judged `Point::Change` with `paths: Some(_)`.
 fn watch_open(hooks: &mut Hooks) -> Arc<Mutex<Opened>> {
@@ -428,7 +428,10 @@ fn watch_open(hooks: &mut Hooks) -> Arc<Mutex<Opened>> {
             ..
         } = point
         {
-            let operations = after.operations().map(|held| held.id).collect();
+            let operations = after
+                .operations()
+                .map(|held| (held.id, held.state))
+                .collect();
             *hold(&sink, "the open set") = (paths.open.clone(), operations);
         }
     }));
@@ -452,17 +455,16 @@ fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_s
         "one snapshot for the fixture and one for each change"
     );
     assert_eq!(operations.len(), 1, "{}", fired.line());
-    assert_eq!(open, operations, "the cut send left its one operation open");
+    let ids: BTreeSet<OperationId> = operations.keys().copied().collect();
+    assert_eq!(open, ids, "the cut send left its one operation open");
     let (plain, built, changes, delivers, (open, operations)) =
         counted(working(vec![SENDS, IDLE], &[], false), seed);
     passed(&plain);
     assert_eq!(count(&plain, witness::ROW_11), 0, "{}", plain.line());
     assert_eq!((delivers, built), (1, 1 + changes));
-    assert_eq!(
-        (open, operations.len()),
-        (BTreeSet::new(), 1),
-        "the send confirmed"
-    );
+    let states: Vec<OperationState> = operations.into_values().collect();
+    assert_eq!(open, BTreeSet::new(), "{}", plain.line());
+    assert_eq!(states, [OperationState::Confirmed], "the send confirmed");
     let behind = count(&plain, witness::FACT_AFTER_TAKEOVER);
     assert_eq!(behind, 0, "an outcome with no takeover: {}", plain.line());
 }
@@ -496,14 +498,22 @@ fn a_dispatch_that_ends_inside_the_marking_dispatch_leaves_no_attempt_open() {
     let found = (0..512).find_map(|seed| {
         let ended = Arc::new(Mutex::new(None));
         let second = second_dispatch(Arc::clone(&ended));
-        let nested = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&nested);
+        let (nested, spoiled) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (seen, own) = (Arc::clone(&nested), Arc::clone(&spoiled));
         let mut hooks = Hooks {
-            watch: Some(Box::new(move |slot, _: &Call, _, stack: &[SlotId]| {
-                if slot == SlotId(1) && stack == [SlotId(0), SlotId(1)] {
-                    seen.store(true, Ordering::Relaxed);
-                }
-            })),
+            watch: Some(Box::new(
+                move |slot, call: &Call, outcome, stack: &[SlotId]| {
+                    let applied = call.method == Method::Commit && *outcome == Outcome::Done;
+                    if slot == SlotId(1) {
+                        let inside = stack == [SlotId(0), SlotId(1)];
+                        seen.fetch_or(inside, Ordering::Relaxed);
+                        own.fetch_or(applied || !inside, Ordering::Relaxed);
+                    }
+                },
+            )),
             forced: Some(Box::new(|slot, _: &Call| {
                 (slot == SlotId(0)).then_some(Grant::Proceed)
             })),
@@ -519,7 +529,8 @@ fn a_dispatch_that_ends_inside_the_marking_dispatch_leaves_no_attempt_open() {
             ..scenario(vec![vec![pump(), worker(SENDS)], vec![second]], arrivals())
         };
         let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
-        let inside = nested.load(Ordering::Relaxed) && *hold(&ended, "ended") == Some(true);
+        let inside = nested.load(Ordering::Relaxed) && !spoiled.load(Ordering::Relaxed);
+        let inside = inside && *hold(&ended, "ended") == Some(true);
         inside.then(|| (seed, report, hold(&opened, "the open set").clone()))
     });
     let (seed, report, (open, operations)) =

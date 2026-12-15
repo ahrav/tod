@@ -37,13 +37,17 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
         let left_open = paths.open.contains(&operation.id) && state != OperationState::Dispatched;
         let error = left_open || matches!(state, OperationState::Failed | OperationState::Unknown);
         let receipt = operation.receipt.is_some();
-        let held = [(receipt, false, "I11.W5"), (error, true, "I11.W6")];
-        for (_, is_error, clause) in held.into_iter().filter(|(fact, ..)| *fact) {
+        let owed = [(receipt, false, "I11.W5"), (error, true, "I11.W6")];
+        for (_, is_error, clause) in owed.into_iter().filter(|(fact, ..)| *fact) {
             facts += 1;
             let stands = |entry: &&TraceEntry| {
-                let label = is_error || entry.kind.as_str() == "receipt";
                 let own = entry.task == operation.task && entry.inputs.contains(&key);
-                own && label && failed(entry) == is_error
+                let fits = if is_error {
+                    failed(entry)
+                } else {
+                    entry.kind.as_str() == "receipt" && !failed(entry)
+                };
+                own && fits
             };
             let mut found = false;
             for entry in after.trace_entries().filter(stands) {
@@ -276,7 +280,7 @@ mod tests {
         let receipt = || Concern::Key(Key::Operation(operation_id(1)));
         let error = || Concern::Key(Key::Operation(operation_id(2)));
         let entry = |n| Concern::Key(Key::TraceEntry(entry_id(n)));
-        let edits: [(&str, Edit, &str, Concern); 14] = [
+        let edits: [(&str, Edit, &str, Concern); 17] = [
             ("no receipt entry", |f| f.unwrite(21), "I11.W5", receipt()),
             (
                 "another task",
@@ -363,6 +367,33 @@ mod tests {
                 },
                 "I11.W7",
                 entry(23),
+            ),
+            (
+                "a second entry with no cause ahead of the whole path",
+                |f| {
+                    f.entry(
+                        20,
+                        1,
+                        "receipt",
+                        Cause::Unrecorded,
+                        ops(1),
+                        Some(Outcome::Completed),
+                    )
+                },
+                "I11.W7",
+                entry(20),
+            ),
+            (
+                "another task's first event",
+                |f| f.traced(21, |e| e.cause = Cause::By(Key::Event(event(3)))),
+                "I11.W7",
+                entry(21),
+            ),
+            (
+                "a path through another task's first entry",
+                |f| f.traced(21, |e| e.cause = Cause::By(Key::TraceEntry(entry_id(12)))),
+                "I11.W7",
+                entry(21),
             ),
             (
                 "an unmapped task",

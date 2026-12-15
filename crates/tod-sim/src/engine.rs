@@ -70,7 +70,7 @@ struct Flight {
     split: bool,
     /// For an `intake`, the deliveries its source held past the stored cursor at its last source read.
     backlog: u64,
-    marked: bool,
+    marked: Option<OperationId>,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -406,7 +406,7 @@ pub fn run(scenario: Scenario, case: &'static str, seed: u64, oracle: Oracle) ->
 /// In each slot's store wrapper, `no_cause` changes only the `cause` field of each `Record::TraceEntry`, setting
 /// it to `Cause::Unrecorded`.
 pub(crate) fn planted(scenario: Scenario, case: &'static str, seed: u64) -> Report {
-    launch(scenario, case, seed, (Oracle::On, true), Hooks::default()).0
+    launch(scenario, case, seed, Oracle::On, Hooks::default(), true).0
 }
 
 pub(crate) fn execute(
@@ -416,15 +416,16 @@ pub(crate) fn execute(
     oracle: Oracle,
     hooks: Hooks,
 ) -> (Report, Weak<Run>) {
-    launch(scenario, case, seed, (oracle, false), hooks)
+    launch(scenario, case, seed, oracle, hooks, false)
 }
 
 fn launch(
     scenario: Scenario,
     case: &'static str,
     seed: u64,
-    (oracle, no_cause): (Oracle, bool),
+    oracle: Oracle,
     hooks: Hooks,
+    no_cause: bool,
 ) -> (Report, Weak<Run>) {
     let Scenario {
         slots,
@@ -439,11 +440,9 @@ fn launch(
     let mut world = World::new(streams.ports, STORE_START, fixture);
     world.no_cause = no_cause;
     #[cfg(test)]
-    let world = {
-        let mut world = world;
+    {
         world.snapshot_builds = hooks.built.clone();
-        world
-    };
+    }
     let world = Arc::new(world);
     let plan = FaultPlan::new(seed, count, &profile, streams.fault, streams.clock);
     let sources: BTreeSet<usize> = arrivals.iter().map(|push| push.source).collect();
@@ -1659,17 +1658,12 @@ impl Engine for Run {
                     core.count(witness::WAIT_RESUMED_ELSEWHERE);
                 }
             }
-            let settled = |put: &OperationPut| {
+            let settled = |put: &&OperationPut| {
                 use OperationState::{Confirmed, Failed, Unknown};
                 matches!(put.state, Confirmed | Unknown | Failed)
             };
-            let behind = |put: &OperationPut| core.behind_crash.contains(&put.task);
-            if applied
-                && call
-                    .operations
-                    .iter()
-                    .any(|put| settled(put) && behind(put))
-            {
+            let mut outcomes = call.operations.iter().filter(settled);
+            if applied && outcomes.any(|put| core.behind_crash.contains(&put.task)) {
                 core.count(witness::FACT_AFTER_TAKEOVER);
             }
             if let Some(task) = shown.done
@@ -1693,8 +1687,16 @@ impl Engine for Run {
                 return;
             };
             flight.has_applied |= applied;
-            flight.marked |= matches!(&flight.mark.verb, Verb::Dispatch(id) if applied
-                && call.operations.iter().any(|put| put.id == *id && put.state == OperationState::Dispatched));
+            let marks = |id: &OperationId| {
+                let put =
+                    |put: &OperationPut| put.id == *id && put.state == OperationState::Dispatched;
+                applied && call.operations.iter().any(put)
+            };
+            if let Verb::Dispatch(id) = &flight.mark.verb
+                && marks(id)
+            {
+                flight.marked = Some(*id);
+            }
             let stale = flight.stale;
             let mark = flight.mark.clone();
             let start = flight.start.clone();
@@ -1780,7 +1782,7 @@ impl Engine for Run {
             full: false,
             split: false,
             backlog: 0,
-            marked: false,
+            marked: None,
         };
         core.flights.insert(slot, flight);
     }
@@ -1822,19 +1824,7 @@ impl Engine for Run {
             {
                 core.stale = None;
             }
-            let marked = match flight {
-                Some(Flight {
-                    marked: true,
-                    mark:
-                        Mark {
-                            verb: Verb::Dispatch(id),
-                            ..
-                        },
-                    ..
-                }) => Some(id),
-                _ => None,
-            };
-            (core.last.clone(), marked)
+            (core.last.clone(), flight.and_then(|flight| flight.marked))
         };
         if let Some(id) = marked
             && matches!(self.world.read(&Key::Operation(id)),
@@ -1922,9 +1912,10 @@ pub enum Point<'a> {
 
 /// The oracle's one evaluation entry. A change runs the three state functions on `after`; where a stored record
 /// or its version differs from `before`, the four step functions and, under a fenced verb, `i6_c`; then the
-/// call rules it carries and, with its `paths`, `fact_paths`. A probe runs `i5_e`, and the end the four end conditions. The counts join `report`,
-/// and the first violation, where `report` holds no failure yet, becomes its failure, whose detail names every
-/// violation with the state the snapshot holds at its concern. Returns whether the point held a violation.
+/// call rules it carries and, with its `paths`, `fact_paths`. A probe runs `i5_e`, and the end the four end
+/// conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the
+/// report's failure. The failure detail lists each violation at that point alongside the corresponding snapshot
+/// state. Returns whether the point held a violation.
 pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
     let (at, tally) = match point {
         Point::Change {

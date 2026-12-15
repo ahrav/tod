@@ -18,6 +18,8 @@
 15 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of 4967d87, whose slots draw their role order; passes at 4967d87 (pull request 141)
 199 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of 6e586c5, whose kernel verbs make the merged kernel's port calls; passes at 6e586c5 (pull request 141)
 1351 # failed: sim::i3::waits_settle_once_under_racing_settlers, I6.c and I6.d, with the lease's fence taken out of the kernel's further look in a scratch copy of the merged tree of 5fcbe0a; the reference kernel passes there (pull request 177)
+31 # failed: engine::tests::work::a_dispatch_that_ends_inside_the_marking_dispatch_leaves_no_attempt_open, the open set held the operation, on the case's first draft ahead of 32296917, whose search took a run where the marking dispatch's commit applied and answered unavailable and so left the attempt open; the case forces the marking slot's grants to proceed since (ticket 194)
+35 # failed: engine::tests::work::a_dispatch_that_ends_inside_the_marking_dispatch_leaves_no_attempt_open, I11.W6, with the open set taking an operation at the end mark of any dispatch planted in a scratch copy of the tree of 32296917; passes at 32296917 (ticket 194)
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2

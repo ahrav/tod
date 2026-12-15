@@ -55,6 +55,9 @@ comparison of report lines shows; that the rule builds no snapshot and holds no 
 faults for a dangling key and a cycle, which reach `I11.W7` by the arm the planted case reaches for an entry
 with no cause; a path that reaches the right event through another task's entries; an entry put by an earlier
 call than the one that stored the fact; and an error's entry once its `Unknown` is replaced outside the set.
+A crash grant marks a slot dead and its wrappers answer each later call `Unavailable`, so a `dispatch` cut
+behind its mark returns and its end mark runs, as the scripted case of episode 1 shows; a dead slot's call past
+the bound of 64 panics past the end mark, and an attempt cut that way joins no set.
 No rule of the rig reads an entry's `run`, `trace`, times, component, fault class or code.
 
 The rule stands in the rig and not in the core: it needs two facts that no snapshot holds, which event a `bind`

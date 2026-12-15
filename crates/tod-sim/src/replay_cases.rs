@@ -653,22 +653,34 @@ mod tests {
         let failed = |id: &str| {
             let mut report = Report::new(NO_CAUSE, 3);
             report.words = [Word::Crash].into();
+            report.witnesses.insert("row9", 1);
+            report.trace.push(crate::report::Decision {
+                kind: 1,
+                slot: 0,
+                call: 2,
+                value: 3,
+            });
             report.failure = Some(Failure {
                 id: FailureId::Clause(id.into()),
                 detail: "a hand-built failure".into(),
             });
             report
         };
-        let rejected = turned(failed("I11.W7"));
+        let (before, rejected) = (failed("I11.W7"), turned(failed("I11.W7")));
+        assert_eq!(rejected.failure, None);
+        assert_eq!(rejected.digest(), before.digest());
         assert_eq!(
-            (rejected.failure, rejected.words),
-            (None, [Word::Crash].into())
+            (rejected.words, rejected.witnesses),
+            (before.words, before.witnesses)
         );
         let passed = turned(Report::new(NO_CAUSE, 3))
             .failure
             .map(|failure| failure.id);
         assert_eq!(passed, Some(FailureId::Clause("plant.unrejected".into())));
-        let other = turned(failed("I6.c")).failure.map(|failure| failure.id);
+        let (before, other) = (failed("I6.c"), turned(failed("I6.c")));
+        assert_eq!(other.digest(), before.digest());
+        assert_eq!(other.witnesses, before.witnesses);
+        let other = other.failure.map(|failure| failure.id);
         assert_eq!(other, Some(FailureId::Clause("I6.c".into())));
     }
 

@@ -357,6 +357,9 @@ pub struct Gate {
     engine: Arc<dyn Engine>,
     dead: AtomicBool,
     dead_calls: AtomicU64,
+    /// When `no_cause` is true, the store wrapper sets each trace entry's cause to `Cause::Unrecorded` before
+    /// calling the adapter.
+    no_cause: bool,
 }
 
 impl Gate {
@@ -421,18 +424,11 @@ fn unavailable() -> PortError {
 struct Wrapper<T: ?Sized> {
     gate: Arc<Gate>,
     inner: Arc<T>,
-    /// When `no_cause` is true, the store wrapper sets each trace entry's cause to `Cause::Unrecorded` before
-    /// calling the adapter.
-    no_cause: bool,
 }
 
 fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
     let gate = Arc::clone(gate);
-    Arc::new(Wrapper {
-        gate,
-        inner,
-        no_cause: false,
-    })
+    Arc::new(Wrapper { gate, inner })
 }
 
 /// `no_cause` changes only the `cause` field of each `Record::TraceEntry`, setting it to `Cause::Unrecorded`,
@@ -540,7 +536,7 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         let Some(grant) = self.gate.admit(&call) else {
             return Err(CommitError::Unavailable);
         };
-        let transaction = if self.no_cause {
+        let transaction = if self.gate.no_cause {
             no_cause(&transaction)
         } else {
             transaction
@@ -646,15 +642,11 @@ pub(crate) fn wired(
         engine,
         dead: AtomicBool::new(false),
         dead_calls: AtomicU64::new(0),
-    });
-    let inner = adapters.ports();
-    let record_store = Arc::new(Wrapper {
-        gate: Arc::clone(&gate),
-        inner: inner.record_store,
         no_cause,
     });
+    let inner = adapters.ports();
     let ports = Ports {
-        record_store,
+        record_store: wrapped(&gate, inner.record_store),
         blob_store: wrapped(&gate, inner.blob_store),
         clock: wrapped(&gate, inner.clock),
         entropy: wrapped(&gate, inner.entropy),
@@ -1419,6 +1411,7 @@ mod tests {
                 engine,
                 dead: AtomicBool::new(false),
                 dead_calls: AtomicU64::new(0),
+                no_cause: false,
             });
             let inner: Arc<dyn RecordStore> = adapter.clone();
             let store = wrapped(&gate, inner);
