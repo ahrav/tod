@@ -8,6 +8,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
+use crate::entries::{self, Place, Recorded};
 use crate::gate::{Admission, admission, expect_of};
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, commit_error, unavailable};
@@ -410,25 +411,35 @@ impl Kernel {
     fn store_outcome(
         &self,
         id: OperationId,
-        outcome: OperationState,
+        asked: OperationState,
         receipt: Option<Receipt>,
         admitted: Option<u64>,
     ) -> Result<OperationState, KernelError> {
+        use OperationState::{Confirmed, Dispatched, Failed, Unknown};
         self.attempt(|| {
             let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
-            let outcome = match outcome {
-                OperationState::Failed if admitted != Some(version) => OperationState::Unknown,
-                outcome => outcome,
+            let own = admitted == Some(version);
+            let (state, error) = match (asked, operation.state) {
+                (Confirmed, Dispatched | Unknown) => (Confirmed, None),
+                (Failed, Dispatched) if own => (Failed, Some(Recorded::Refused)),
+                (Failed, Dispatched) => (Unknown, Some(Recorded::RefusedNotFinal)),
+                (Unknown, Dispatched) => (Unknown, Some(Recorded::NoValidAnswer)),
+                _ => return Ok(Plan::Done(operation.state)),
             };
-            let Ok(state) = machines::operation(operation.state, outcome) else {
-                return Ok(Plan::Done(operation.state));
-            };
+            let left_open = operation.state == Dispatched && !own;
+            let at = self.now()?;
             operation.state = state;
             if receipt.is_some() {
                 operation.receipt.clone_from(&receipt);
             }
+            let place = Place {
+                task: operation.task,
+                scope: operation.scope,
+                compartment: operation.compartment,
+            };
             let put =
                 Transaction::new().put(Record::Operation(operation), Expect::Version(version));
+            let put = entries::put_outcome(put, id, place, left_open, error, at);
             Ok(Plan::Commit(put, state))
         })
     }

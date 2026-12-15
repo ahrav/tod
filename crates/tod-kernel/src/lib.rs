@@ -39,6 +39,7 @@ use tod_core::records::{
 use tod_core::trace::TraceError;
 
 mod context;
+mod entries;
 mod gate;
 mod intake;
 mod leases;

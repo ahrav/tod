@@ -838,14 +838,21 @@ const PUT_KINDS: [RecordKind; 5] = [
 ];
 
 /// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit.
-const VERB_PUTS: [(&str, RecordKind); 6] = [
+const VERB_PUTS: [(&str, RecordKind); 11] = [
     ("reserve_spend", RecordKind::Spend),
     ("settle_spend", RecordKind::Spend),
     ("begin_run", RecordKind::TraceEntry),
     ("model_call", RecordKind::Spend),
     ("model_call", RecordKind::TraceEntry),
     ("model_call", RecordKind::Note),
+    ("bind", RecordKind::TraceEntry),
+    ("dispatch", RecordKind::TraceEntry),
+    ("reconcile", RecordKind::TraceEntry),
+    ("reconcile_task", RecordKind::TraceEntry),
+    ("record_receipt", RecordKind::TraceEntry),
 ];
+
+const OUTCOME_VERBS: [&str; 4] = ["dispatch", "reconcile", "reconcile_task", "record_receipt"];
 
 /// One applied commit of the rig kernel's handle: the verb of the sweep's call that made it, `None` outside a
 /// sweep's call, and the kind of each row it put.
@@ -877,10 +884,26 @@ fn assert_put_kinds(commits: &[Commit], what: &str) {
         }
         for kind in own {
             let rows = kinds.iter().filter(|put| **put == kind).count();
-            assert!(
-                rows <= 1,
-                "{what}: {verb} puts {rows} {kind:?} rows in one commit"
-            );
+            let traced = kind == RecordKind::TraceEntry;
+            if traced && verb == "bind" {
+                let task = kinds.contains(&RecordKind::Task);
+                assert_eq!(
+                    rows,
+                    usize::from(task),
+                    "{what}: bind puts {rows} TraceEntry rows beside {kinds:?}"
+                );
+            } else if traced && OUTCOME_VERBS.contains(&verb) {
+                let operation = kinds.contains(&RecordKind::Operation);
+                assert!(
+                    rows <= 2 && (rows == 0 || operation),
+                    "{what}: {verb} puts {rows} TraceEntry rows beside {kinds:?}"
+                );
+            } else {
+                assert!(
+                    rows <= 1,
+                    "{what}: {verb} puts {rows} {kind:?} rows in one commit"
+                );
+            }
         }
     }
 }
@@ -2849,6 +2872,22 @@ mod acceptance {
             let puts = puts.lock().unwrap();
             assert!(put_count(&puts) > 0);
             assert_put_kinds(&puts, "the clean sweep and the calls behind it");
+            for verb in [
+                "bind",
+                "dispatch",
+                "reconcile",
+                "reconcile_task",
+                "record_receipt",
+            ] {
+                let traced = puts_of(&puts, verb);
+                let traced = traced
+                    .iter()
+                    .filter(|kinds| kinds.contains(&RecordKind::TraceEntry));
+                assert!(
+                    traced.count() > 0,
+                    "the clean sweep sees {verb} apply a commit that puts a TraceEntry"
+                );
+            }
             assert_eq!(
                 puts_of(&puts, "begin_run"),
                 [[RecordKind::TraceEntry]],

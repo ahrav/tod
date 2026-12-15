@@ -1,6 +1,7 @@
 use tod_core::ports::record_store::{Expect, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{Event, EventId, Key, Serves, Task, TaskId, Wait};
 
+use crate::entries::{self, Place};
 use crate::gate::expect_of;
 use crate::tasks::completes;
 use crate::{Kernel, KernelError, Plan};
@@ -47,7 +48,7 @@ impl Kernel {
                 {
                     return Ok(Plan::Done((None, false)));
                 }
-                if rows.len() + 2 > TRANSACTION_BOUND {
+                if rows.len() + 3 > TRANSACTION_BOUND {
                     rows.push((Key::Event(event), Some(version)));
                     if !self.unchanged(&rows)? {
                         return Ok(Plan::Retry);
@@ -62,9 +63,16 @@ impl Kernel {
                     .first()
                     .map_or(Serves::Goal, |&subject| Serves::Finding(subject));
                 let id = self.mint(TaskId::mint)?;
-                let mut new = Task::new(id, serves, stored.scope, stored.compartment, self.now()?);
+                let (scope, compartment, at) = (stored.scope, stored.compartment, self.now()?);
+                let mut new = Task::new(id, serves, scope, compartment, at);
                 new.exposed = true;
                 transaction = transaction.put(Record::Task(new), Expect::Absent);
+                let place = Place {
+                    task: id,
+                    scope,
+                    compartment,
+                };
+                transaction = entries::put_first(transaction, place, event, at);
                 id
             };
             stored.task = Some(task);

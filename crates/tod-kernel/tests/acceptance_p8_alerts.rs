@@ -2409,14 +2409,14 @@ mod acceptance {
             let mut stream = Stream::new(tod_seed(), "chain_depth_limits_hold");
             let payloads = [0, 1, 2].map(|n| format!("deep {n} {}", stream.draw()));
             let short = format!("short {}", stream.draw());
-            let held = stream.index(62);
+            let held = stream.index(61);
             // The mark's leaf occupies `chain[60]`, so `stream.index(60)` selects an ancestor.
             let ancestor = stream.index(60);
             let grown = format!("grown {}", stream.draw());
             let cancelled = format!("cancelled {}", stream.draw());
             let landed = format!("landed {}", stream.draw());
-            // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
-            for (depth, binds) in [(60, true), (61, false)] {
+            // `chain(n)` contains `n + 1` scopes, including the root.
+            for (depth, binds) in [(59, true), (60, false)] {
                 let world = World::new();
                 let chain = world.chain(depth);
                 let leaf = *chain.last().unwrap();
@@ -2425,10 +2425,10 @@ mod acceptance {
                 let attempts = world.store.commit_attempts().len();
                 let bound = world.kernel().bind(event);
                 if binds {
-                    let task = bound.unwrap().expect("a task over 61 scopes");
+                    let task = bound.unwrap().expect("a task over 60 scopes");
                     assert_eq!(world.event_row(event).0.task, Some(task));
                 } else {
-                    assert_eq!(bound, Err(KernelError::TooLarge), "62 scopes");
+                    assert_eq!(bound, Err(KernelError::TooLarge), "61 scopes");
                     assert_eq!(support::snapshot(world.observer()), before);
                     assert_eq!(world.draws(), draws, "the refused bind draws nothing");
                     world.pause(ScopeId::STORE);
@@ -2446,7 +2446,7 @@ mod acceptance {
                     assert_eq!(
                         world.store.commit_attempts().len(),
                         attempts,
-                        "a bind over 62 scopes tries no commit, refused for its size or paused"
+                        "a bind over 61 scopes tries no commit, refused for its size or paused"
                     );
                 }
             }
@@ -2521,7 +2521,7 @@ mod acceptance {
                 (leaf, Box::new(peer_put(&world.rig, Record::Scope(short))))
             }
             let world = World::new();
-            let (leaf, shorten) = shortened(&world, 61);
+            let (leaf, shorten) = shortened(&world, 60);
             let event = world.event_in(leaf, "shortened");
             world.store.after_get(Key::Scope(leaf), shorten);
             let bound = world.kernel().bind(event);
@@ -2531,7 +2531,7 @@ mod acceptance {
             assert_eq!(world.store.commit_attempts(), vec![Ok(())]);
 
             let world = World::new();
-            let leaf = *world.chain(61).last().unwrap();
+            let leaf = *world.chain(60).last().unwrap();
             let event = world.event_in(leaf, "bound by a peer");
             let task = world.task_in(leaf);
             let (mut bound, _) = world.event_row(event);
@@ -2555,7 +2555,7 @@ mod acceptance {
 
             // A store pause after bind reads the store row takes precedence over the 62-scope size error.
             let world = World::new();
-            let leaf = *world.chain(61).last().unwrap();
+            let leaf = *world.chain(60).last().unwrap();
             let event = world.event_in(leaf, "paused behind the store's read");
             let pause = world.pause_hook(ScopeId::STORE);
             world.store.after_get(Key::Scope(leaf), pause);
