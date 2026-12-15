@@ -106,31 +106,32 @@ These landed sentences are read with the batch and keep their words:
   step that failed (Q22); a clause in the kinds' own text waits for a recorded ruling.
 
 Read with these: the open log grows to the frames of its largest batch and keeps that length until the
-compartment's last connection closes, since the store sets no `journal_size_limit`. In bytes, a batch's log
-holds about the sum of its new payloads, with 24 bytes of frame header for each 1,024-byte page and the tree's
-pages, so a batch of 30 payloads holds up to 30 times the log and the write lock of one put, and a full
-filesystem in the middle of a batch quarantines the handle with none of the batch stored. The engine's automatic
-checkpoint behind a batch's commit copies the whole batch inside the call, its result unobserved as before:
-where the log holds the engine's threshold of frames after the commit, no reader's snapshot stops the pass short,
-and the connection keeps the engine's own log hook. The handle's lock is held through the batch, and the file's
-write lock from `BEGIN IMMEDIATE` through `COMMIT`; the probes and the first-use syncs run ahead of the write
-lock. After a kill a whole batch can stand unreferenced, which the published specification of
-issue 53 admits for one payload ("a payload may stand unreferenced after a put").
+compartment's last connection closes, since the store sets no `journal_size_limit`. In bytes, a batch's log holds
+about the sum of its new payloads, with 24 bytes of frame header for each 1,024-byte page and the tree's pages, so
+a batch of 30 payloads holds up to 30 times the log and the write lock of one put. A full filesystem in the middle
+of a batch quarantines the handle: a failed write stores none of the batch, and a failed `COMMIT` answers
+`OutcomeUnknown`, all or none. The engine's automatic checkpoint behind a batch's commit copies the whole batch
+inside the call, its result unobserved as before, where the log holds the engine's threshold of frames after the
+commit, no reader's snapshot stops the pass short, no other connection holds the checkpoint lock, and the
+connection keeps the engine's own log hook. The handle's lock is held through the batch, and the file's write lock
+from `BEGIN IMMEDIATE` through `COMMIT` or the failed step's rollback; the first probes and the first-use syncs
+run ahead of the write lock. After a kill a whole batch can stand unreferenced, which the published specification
+of issue 53 admits for one payload ("a payload may stand unreferenced after a put").
 
 ## The limits of its evidence
 
-A kill case reads the files back on the same running kernel, whose page cache keeps every write the killed
-process made, so it cannot tell a synced commit from an unsynced one. The sync of each commit is shown by the
-trace below, by the read-back of the store's sync level behind a batch, and by the review of the changed lines.
-A trace shows which sync calls were made, on which file and in which order, for the workload the bench runs; it
-does not show that the storage made the bytes durable. No check observes: a power loss; a missing sync; a kill
-inside the engine's commit, a checkpoint or the build of a file; a put that fails under the default body;
-another writer between a batch's probe and its write lock, where a row that writer removes stays absent behind
-the batch's `Ok`, as behind a put's repeat; a busy lock, the page cap, a failed second probe of a later row and a
-failed sync met by a batch of several rows, and that a first batch of stored payloads in the mode with no sync
-makes no sync of the log, all of which `put`'s cases hold only while the write path is shared; a plan narrowed behind a refused arrival; that an empty batch makes no call on a sound
-handle; that a wiring hands the kernel a store whose batch reaches the override, which the trace's 88 payload
-commits show for the bench's wiring alone.
+A kill case reads the files back on the same running kernel, whose page cache keeps every write the killed process
+made, so it cannot tell a synced commit from an unsynced one. The sync of each commit is shown by the trace below,
+by the read-back of the store's sync level behind a batch, and by the review of the changed lines. A trace shows
+which sync calls were made, on which file and in which order, for the workload the bench runs; it does not show
+that the storage made the bytes durable. No check observes: a power loss; a missing sync; a kill inside the
+engine's commit, a checkpoint or the build of a file; a put that fails under the default body; another writer
+between a batch's probe and its write lock, where a row that writer removes stays absent behind the batch's `Ok`,
+as behind a put's repeat; a busy lock, the page cap, a failed second probe of a later row and a failed sync met by
+a batch of several rows, and that a first batch of stored payloads in the mode with no sync makes no sync of the
+log, all of which `put`'s cases hold only while the write path is shared; a plan narrowed behind a refused
+arrival; that an empty batch makes no call on a sound handle; that a wiring hands the kernel a store whose batch
+reaches the override, which the trace's 88 payload commits show for the bench's wiring alone.
 
 ## The span's syncs at the base and at the head
 
@@ -167,7 +168,11 @@ counts of the derived limit are those of `140dd3a`.
 ## The burst pair's readings and the terms that remain
 
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
-`burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. READINGS
+`burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. Five alternating runs of
+each bench at the base and at the head's code, on an aarch64 host that is not of the hardware class, read at the
+median: `burst_intake` 531.64 events/s at the base and 2,296.10 at the head, a distance of 452 and then 105 from
+its limit; `oldest_pending_age` 3.546 s and 0.820 s, a distance of 443 and then 102.5. The measure gate's run on
+the hardware class is the acceptance. Close would be 216,436 events/s or more and 0.0088 s or less.
 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of

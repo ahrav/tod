@@ -109,14 +109,14 @@
 //! root; the frames a batch larger than the connection's page cache writes into the log ahead of its commit carry
 //! no commit mark, and that one sync covers them. Each failure takes the class, the quarantine and the fault of a
 //! put's step, and a failed step rolls the transaction back, so no row of a failed batch is stored by a later
-//! commit. After `OutcomeUnknown` no live handle sees the batch, and a later recovery of the file may apply all of
-//! it with no sync of its own, as after a put's. A row that another connection removes between a batch's probe and
-//! its write lock stays absent behind the batch's `Ok`, as behind a put's repeat. The sentences above on the order
-//! for callers, on a handle's first-use syncs, on the quarantine and on a repeat hold for a batch that holds a
-//! payload, taken as a whole. The handle's lock is held through the batch, and the file's write lock from `BEGIN
-//! IMMEDIATE` through `COMMIT`; the open log grows to the frames of its largest batch and keeps that length until
-//! the compartment's last connection closes. After a kill a whole batch can stand unreferenced where a put leaves
-//! one payload.
+//! commit. After `OutcomeUnknown` from a failed sync inside `COMMIT` no live handle sees the batch, and a later
+//! recovery of the file may apply all of it with no sync of its own, as after a put's. A row that another
+//! connection removes between a batch's probe and its write lock stays absent behind the batch's `Ok`, as behind a
+//! put's repeat. The sentences above on the order for callers, on a handle's first-use syncs, on the quarantine and
+//! on a repeat hold for a batch that holds a payload, taken as a whole. The handle's lock is held through the
+//! batch, and the file's write lock from `BEGIN IMMEDIATE` through `COMMIT`; the open log grows to the frames of
+//! its largest batch and keeps that length until the compartment's last connection closes. After a kill a whole
+//! batch can stand unreferenced where a put leaves one payload.
 //!
 //! # Errors and the quarantine
 //!

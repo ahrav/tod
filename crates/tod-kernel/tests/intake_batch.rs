@@ -1,5 +1,5 @@
 //! `intake` stores a chunk's pending payloads by one `put_batch` call ahead of its record commit, and a failed
-//! or short batch fails the call with nothing stored. See
+//! batch, or one that answers another count of hashes, fails the call with nothing stored. See
 //! `docs/decisions/226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`.
 
 mod support;
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::entropy::Entropy;
-use tod_core::ports::record_store::{InMemoryRecordStore, RecordStore};
+use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordStore};
 use tod_core::records::{CompartmentId, ContentHash, Key, SourceId, Timestamp, WorkerId};
 use tod_kernel::{Kernel, KernelError};
 
@@ -132,8 +132,21 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
     let (rig, kernel, batches, _) = fixture();
     let home = CompartmentId::of(rig.scope);
     push(&rig, &["a", "b", "a", "c"]);
-    let outcome = kernel.intake(&rig.source, 8).expect("the chunk commits");
+    let outcome = kernel
+        .intake(&rig.source, 4)
+        .expect("the one chunk commits");
     assert_eq!((outcome.stored.len(), outcome.duplicates), (3, 1));
+    let Record::SourceCursor(cursor) = rig
+        .row(&Key::SourceCursor(rig.source.clone()))
+        .into_record()
+    else {
+        panic!("a cursor under the cursor's key");
+    };
+    assert_eq!(
+        cursor.checked_at,
+        Some(rig.at()),
+        "the chunk's check is dated by the store's reading ahead of the lookups"
+    );
     let payloads = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
     assert_eq!(
         *locked(&batches.calls),
@@ -165,7 +178,7 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
 }
 
 #[test]
-fn a_failed_or_short_batch_fails_the_call_and_stores_nothing() {
+fn a_failed_or_miscounted_batch_fails_the_call_and_stores_nothing() {
     let failed = [
         PortErrorKind::Unavailable,
         PortErrorKind::Refused,
