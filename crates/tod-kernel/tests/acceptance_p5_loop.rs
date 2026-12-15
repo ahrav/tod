@@ -59,6 +59,10 @@ impl Fixture {
     /// `skew` offsets the worker's initial clock from `START` in milliseconds. `extra` names sources that the
     /// fixture registers beside the rig's.
     fn new(limits: RunLimits, skew: i64, extra: &[&str]) -> Self {
+        Self::over(Arc::new(InMemoryRunner::default()), limits, skew, extra)
+    }
+
+    fn over(runner: Arc<InMemoryRunner>, limits: RunLimits, skew: i64, extra: &[&str]) -> Self {
         let rig = Rig::new();
         let mut sources = vec![rig.source.clone()];
         for name in extra {
@@ -96,15 +100,18 @@ impl Fixture {
             puts: Mutex::new(vec![]),
         });
         ports.blob_store = blobs.clone();
-        let runner = Arc::new(InMemoryRunner::default());
         let logged = Arc::new(Logged {
             inner: runner.clone(),
             submits: Mutex::new(vec![]),
+            submitted: Mutex::new(vec![]),
+            submit_errors: Mutex::new(vec![]),
+            stop_errors: Mutex::new(vec![]),
             polls: AtomicUsize::new(0),
             asked: Mutex::new(vec![]),
             answers: Mutex::new(vec![]),
             fail_poll: Mutex::new(None),
             stops: Mutex::new(vec![]),
+            stop_tasks: Mutex::new(vec![]),
             on_submit: Mutex::new(None),
             panic_stop: AtomicBool::new(false),
         });
@@ -237,13 +244,26 @@ impl Fixture {
 struct Logged {
     inner: Arc<InMemoryRunner>,
     submits: Mutex<Vec<(CorrelationId, TaskId)>>,
+    submitted: Mutex<Vec<Result<Submitted, PortErrorKind>>>,
+    submit_errors: Mutex<Vec<PortErrorKind>>,
+    stop_errors: Mutex<Vec<PortErrorKind>>,
     polls: AtomicUsize,
     asked: Mutex<Vec<RunRequest>>,
     answers: Mutex<Vec<(CorrelationId, u64)>>,
     fail_poll: Mutex<Option<PortErrorKind>>,
     stops: Mutex<Vec<CorrelationId>>,
+    stop_tasks: Mutex<Vec<TaskId>>,
     on_submit: Mutex<Option<Hook>>,
     panic_stop: AtomicBool,
+}
+
+impl Logged {
+    fn named(&self, run: CorrelationId, task: TaskId) {
+        assert!(
+            locked(&self.submits).contains(&(run, task)),
+            "a poll, an answer and a stop name the task of the worker's submit under the id"
+        );
+    }
 }
 
 impl Runner for Logged {
@@ -252,33 +272,47 @@ impl Runner for Logged {
             hook();
         }
         locked(&self.submits).push((run, task));
-        self.inner.submit(run, task)
+        let submitted = self.inner.submit(run, task);
+        locked(&self.submitted).push(submitted.as_ref().copied().map_err(PortError::kind));
+        submitted.inspect_err(|error| locked(&self.submit_errors).push(error.kind()))
     }
 
-    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+    fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
+        self.named(run, task);
         self.polls.fetch_add(1, Ordering::SeqCst);
         if let Some(kind) = locked(&self.fail_poll).take() {
             return Err(PortError::new(kind, "an armed poll failure"));
         }
-        let polled = self.inner.poll(run);
+        let polled = self.inner.poll(run, task);
         if let Ok(RunPoll::Asked { request, .. }) = &polled {
             locked(&self.asked).push(request.clone());
         }
         polled
     }
 
-    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+    fn answer(
+        &self,
+        run: CorrelationId,
+        task: TaskId,
+        seq: u64,
+        reply: RunReply,
+    ) -> Result<(), PortError> {
+        self.named(run, task);
         locked(&self.answers).push((run, seq));
-        self.inner.answer(run, seq, reply)
+        self.inner.answer(run, task, seq, reply)
     }
 
-    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+    fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         locked(&self.stops).push(run);
+        locked(&self.stop_tasks).push(task);
+        self.named(run, task);
         assert!(
             !self.panic_stop.load(Ordering::SeqCst),
             "an armed stop panic"
         );
-        self.inner.stop(run)
+        self.inner
+            .stop(run, task)
+            .inspect_err(|error| locked(&self.stop_errors).push(error.kind()))
     }
 }
 
@@ -3062,7 +3096,7 @@ mod acceptance {
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             fx.play(seed, |_| Role::once(vec![Step::Hang]));
-            fx.task("stop-panics");
+            let task = fx.task("stop-panics");
             fx.start();
             fx.logged.panic_stop.store(true, Ordering::SeqCst);
             let run = fx.run();
@@ -3073,6 +3107,11 @@ mod acceptance {
             }));
             assert!(caught.is_err(), "the outer panic is caught");
             assert_eq!(*locked(&fx.logged.stops), [run], "the drop tried one stop");
+            assert_eq!(
+                *locked(&fx.logged.stop_tasks),
+                [task],
+                "the stop of the unwind names the task of the worker's lease"
+            );
             assert_eq!(fx.runner.log(run), [], "the panicking stop reached no run");
         }
 
@@ -3711,6 +3750,93 @@ mod acceptance {
         }
 
         #[test]
+        fn another_tasks_run_is_refused_after_an_unknown_submit() {
+            let seed = tod_seed();
+            let label = "another_tasks_run_is_refused_after_an_unknown_submit";
+            let page = Stream::new(seed, label).between(4, 16);
+            let asker = |_| Role::looping(vec![Step::Ask(RunRequest::WakeContext)]);
+            let mut first = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let owner = first.task("shared");
+            first.play(seed, asker);
+            first.start();
+            turn(first.did(), RequestKind::WakeContext);
+            let run = first.run();
+
+            let runner = first.runner.clone();
+            let mut second = Fixture::over(runner, limits(200, LONG, page), 0, &[]);
+            let later = Timestamp::from_millis(START + 1);
+            second.rig.ports.clock().set(later);
+            let other = second.task("shared");
+            assert_ne!(other, owner, "a task bound 1 ms later has another id");
+            assert_eq!(second.did(), PassKind::Claimed);
+            let before = first.runner.log(run);
+            let unknown = PortErrorKind::OutcomeUnknown;
+            second.runner.fail_next(FailedCall::SubmitDropped, unknown);
+            assert_eq!(
+                second.did(),
+                PassKind::Quiet,
+                "the submit's outcome is unknown"
+            );
+            let commits = second.counted();
+            assert_eq!(
+                second.did(),
+                PassKind::Ended(EndCause::NotStarted),
+                "the runner refuses the repeat under the first task's run id"
+            );
+            assert_eq!(
+                *locked(&second.logged.submit_errors),
+                [PortErrorKind::OutcomeUnknown, PortErrorKind::Refused],
+                "the runner drops the first submit and refuses the retry"
+            );
+            assert_eq!(
+                *locked(&second.logged.stop_errors),
+                [PortErrorKind::Refused],
+                "the runner refuses the second task's stop"
+            );
+            assert_eq!(
+                commits.load(Ordering::SeqCst),
+                0,
+                "the refused repeat writes nothing to the second worker's store"
+            );
+            assert_eq!(
+                second.submits(),
+                [(run, other); 2],
+                "the second worker mints the first's run id, and each submit names its own task"
+            );
+            assert_eq!(
+                second.polls(),
+                0,
+                "the second worker enters no running phase"
+            );
+            assert_eq!(
+                *locked(&second.logged.stops),
+                [run],
+                "the end of the wake stops the id once"
+            );
+            assert_eq!(
+                first.runner.log(run),
+                before,
+                "the runner refused the stop, and nothing changed under the id"
+            );
+            turn(first.did(), RequestKind::WakeContext);
+            let answered = first
+                .runner
+                .log(run)
+                .into_iter()
+                .find_map(|event| match event {
+                    RunEvent::Answered(2, reply) => Some(reply),
+                    _ => None,
+                });
+            let Some(RunReply::WakeContext(context)) = answered else {
+                panic!("request 2 of the first task's run is answered with the wake context");
+            };
+            assert_eq!(
+                context.task.id, owner,
+                "request 2 is answered with the first task's wake context"
+            );
+        }
+
+        #[test]
         fn duplicate_first_submit_ends_the_wake() {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "duplicate_first_submit_ends_the_wake");
@@ -3736,8 +3862,7 @@ mod acceptance {
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
                 let task = fx.task("collide");
                 fx.play(seed, asker);
-                let other = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
-                assert_eq!(fx.runner.submit(minted, other), Ok(Submitted::New));
+                assert_eq!(fx.runner.submit(minted, task), Ok(Submitted::New));
                 assert_eq!(fx.did(), PassKind::Claimed);
                 if let Some(kind) = failed {
                     fx.runner.fail_next(FailedCall::SubmitDropped, kind);
@@ -3757,6 +3882,11 @@ mod acceptance {
                     fx.submits(),
                     [(minted, task)],
                     "the wake submits the seeded id once"
+                );
+                assert_eq!(
+                    *locked(&fx.logged.submitted),
+                    [failed.map_or(Ok(Submitted::Duplicate), Err)],
+                    "the seeded run answers the wake's submit Duplicate, or the armed failure answers it"
                 );
                 assert_eq!(
                     *locked(&before),
