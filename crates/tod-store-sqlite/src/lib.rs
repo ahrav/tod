@@ -189,6 +189,12 @@ impl SqliteStore {
             .map_err(OpenError::io("set the store file's mode"))?;
         file.sync_all()
             .map_err(OpenError::io("sync the store file"))?;
+        #[cfg(test)]
+        tests::record_file(
+            dir,
+            path.clone(),
+            file.metadata().expect("stat the created file"),
+        );
         drop(file);
         let connection = open_file(&path)?;
         set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
