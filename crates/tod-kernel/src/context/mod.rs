@@ -2,9 +2,11 @@
 //! state names. The first committed checkpoint of a run stands, and a later call returns its id.
 
 use tod_core::ports::sandbox::Presence;
-use tod_core::records::{CorrelationId, Cost, OperationState, RunId, TraceId, WaitState};
+use tod_core::records::{
+    CorrelationId, Cost, Key, Note, OperationState, RunId, TraceId, Wait, WaitState,
+};
 use tod_core::trace::{TraceContext, TraceError, TraceLabel, run_entry_id};
-use tod_core::verbs::{Lease, WakeContext};
+use tod_core::verbs::{CallKind, Lease, WakeContext, call_note_id};
 
 use crate::trace::{Written, kind_only};
 use crate::{Kernel, KernelError};
@@ -42,7 +44,8 @@ impl Kernel {
         let placed = &wake.task;
         let context = TraceContext::new(placed.id, run, zero, placed.scope, placed.compartment);
         let refused = KernelError::Trace(TraceError::PromptTooLarge);
-        let bytes = checkpoint(&mut wake, jobs).ok_or(refused)?;
+        let jobs = self.checkpoint_jobs(&wake, jobs)?;
+        let bytes = checkpoint(&mut wake, &jobs).ok_or(refused)?;
         drop(wake);
         let kind = TraceLabel::Checkpoint.kind();
         let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
@@ -54,6 +57,34 @@ impl Kernel {
             return Err(KernelError::Contended);
         }
         Ok(id)
+    }
+
+    fn checkpoint_jobs(
+        &self,
+        wake: &WakeContext,
+        jobs: &[(CorrelationId, Presence)],
+    ) -> Result<Vec<(CorrelationId, Presence)>, KernelError> {
+        let open = wake
+            .waits
+            .partition_point(|wait| wait.state == WaitState::Open);
+        let open = &wake.waits[..open];
+        let mut kept = Vec::with_capacity(jobs.len());
+        for &(id, presence) in jobs {
+            let keep = match open.binary_search_by_key(&id, |wait| wait.correlation_id) {
+                Ok(at) => {
+                    let wait = &open[at];
+                    let note = call_note_id(CallKind::Tool, id, wait.created_at);
+                    let note = note.map(|id| self.load::<Note>(&Key::Note(id)));
+                    let note = note.transpose()?.flatten();
+                    note.is_some_and(|(note, _)| note.compartment == wait.compartment)
+                }
+                Err(_) => self.load::<Wait>(&Key::Wait(id))?.is_none(),
+            };
+            if keep {
+                kept.push((id, presence));
+            }
+        }
+        Ok(kept)
     }
 }
 

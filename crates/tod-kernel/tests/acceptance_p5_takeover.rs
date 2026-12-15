@@ -22,12 +22,14 @@ use tod_core::ports::sandbox::{
 use tod_core::records::{
     Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
     EventId, EventStatus, InstructionVersion, Key, ModelVersion, Operation, OperationId,
-    OperationState, PayloadRef, Receipt, ScopeId, Serves, SourceId, Spend, Task, TaskId, TaskState,
-    Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
+    OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceId, Spend, Task, TaskId,
+    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{TraceLabel, run_entry_id};
-use tod_core::verbs::{ModelPolicy, Step as Committed, StepEnd, ToolRequest};
+use tod_core::verbs::{
+    CallKind, ModelPolicy, Step as Committed, StepEnd, ToolRequest, call_note_id,
+};
 use tod_kernel::{
     DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker,
 };
@@ -1462,6 +1464,16 @@ fn one_page(listed: &[Key], from: usize) -> RunReply {
         keys: listed[from..].to_vec(),
         more: false,
     }
+}
+
+fn job_lines(world: &World, task: TaskId) -> Vec<String> {
+    let checkpoints = payloads(world, task, TraceLabel::Checkpoint);
+    let [checkpoint] = &checkpoints[..] else {
+        panic!("the task holds one checkpoint: {}", checkpoints.len());
+    };
+    let text = std::str::from_utf8(checkpoint).expect("a checkpoint is text");
+    let jobs = text.lines().filter(|line| line.starts_with("job "));
+    jobs.map(str::to_owned).collect()
 }
 
 fn holds(reply: &RunReply, key: &Key) -> bool {
@@ -3593,6 +3605,120 @@ mod acceptance {
                     sandbox.probes().len(),
                     probed + 1,
                     "a read under the revoked grant probes nothing"
+                );
+            }
+        }
+
+        #[test]
+        fn checkpoint_renders_a_job_probe_for_an_open_wait_of_the_task_alone() {
+            let seed = tod_seed();
+            let name = "checkpoint_renders_a_job_probe_for_an_open_wait_of_the_task_alone";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let states = [Presence::Unknown, Presence::Gone, Presence::Live];
+            let drawn: [Presence; 6] = std::array::from_fn(|_| states[draws.index(3)]);
+            let first = draws.index(6);
+
+            let world = World::new();
+            let rig = &world.rig;
+            let task = world.task("probed");
+            let (kernel, _, _) = world.second();
+            let lease = kernel.claim(task).unwrap();
+            let [kept, settled, noted] =
+                [(); 3].map(|()| kernel.run_tool(&lease, input.clone()).unwrap());
+            let theirs = foreign_job(&world, world.task("beside"), &input, b"");
+            let stray = rig.correlation();
+            let mut wait = rig.wait(settled);
+            wait.state = WaitState::Completed;
+            rig.put(Record::Wait(wait));
+            let created = rig.wait(noted).created_at;
+            let note = call_note_id(CallKind::Tool, noted, created).expect("a tool note's id");
+            let Record::Note(mut note) = rig.row(&Key::Note(note)).into_record() else {
+                panic!("a note under a note key");
+            };
+            note.compartment = CompartmentId::of(ScopeId::mint(rig.at(), 77).unwrap());
+            rig.put(Record::Note(note));
+            let Record::Wait(mut bare) = padded_wait(&world, &rig.task(task).0, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            bare.state = WaitState::Open;
+            let unnoted = bare.correlation_id;
+            rig.put(Record::Wait(bare));
+            assert_eq!(
+                [kept, noted, unnoted].map(|job| (rig.wait(job).task, rig.wait(job).state)),
+                [(task, WaitState::Open); 3],
+                "three of the task's waits stand open"
+            );
+            assert_ne!(rig.wait(theirs).task, task, "a job of another task");
+            let ids = [kept, settled, noted, unnoted, theirs, stray];
+            let mut probes: Vec<(CorrelationId, Presence)> = ids.into_iter().zip(drawn).collect();
+            probes.rotate_left(first);
+            let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+            kernel.begin_run(&lease, run, &probes).unwrap();
+            let mut want = Vec::new();
+            for state in states {
+                let rendered = probes
+                    .iter()
+                    .filter(|(id, probe)| *probe == state && [kept, stray].contains(id));
+                want.extend(rendered.map(|(id, _)| format!("job {id} {state:?}")));
+            }
+            assert_eq!(
+                job_lines(&world, task),
+                want,
+                "the checkpoint holds the probe of the task's open wait with its tool note and the \
+                 probe that names no stored wait; the probes of a settled wait, of a wait whose \
+                 note stands in another compartment, of a wait with no tool note and of another \
+                 task's wait stay out"
+            );
+
+            for change in [None, Some(WaitState::Cancelled), Some(WaitState::Open)] {
+                let mut world = World::new();
+                let sandbox = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(sandbox.clone());
+                let task = world.task("probed");
+                let (holder, _, _) = world.second();
+                let lease = holder.claim(task).unwrap();
+                let job = holder.run_tool(&lease, input.clone()).unwrap();
+                world.at(lease.expires_at.as_millis() + 1);
+                let beside = world.task("beside");
+                let (peer, _, _) = world.second();
+                peer.claim(beside).unwrap();
+                let fired = Arc::new(AtomicBool::new(false));
+                if let Some(state) = change {
+                    let mut wait = world.rig.wait(job);
+                    wait.state = state;
+                    if state == WaitState::Open {
+                        wait.task = beside;
+                    }
+                    let (write, flag) = (peer_put(&world.rig, Record::Wait(wait)), fired.clone());
+                    sandbox.arm(job, move || {
+                        write();
+                        flag.store(true, Ordering::SeqCst);
+                    });
+                }
+                let mut hand = world.plain(64);
+                hand.play_with(reader(vec![]));
+                hand.start();
+                assert_eq!(
+                    sandbox.probes(),
+                    [(ResourceHandle::Job(job), Presence::Live)],
+                    "{change:?}: the waking pass probes the task's job once, and it is live"
+                );
+                assert_eq!(
+                    fired.load(Ordering::SeqCst),
+                    change.is_some(),
+                    "{change:?}: the wait's write ran inside that probe"
+                );
+                let want: Vec<String> = match change {
+                    None => vec![format!("job {job} Live")],
+                    Some(_) => vec![],
+                };
+                assert_eq!(
+                    job_lines(&world, task),
+                    want,
+                    "{change:?}: the run's checkpoint holds the probe of a wait the task holds open \
+                     at the checkpoint's own read, and of no wait that was settled or moved to \
+                     another task inside the probe"
                 );
             }
         }
