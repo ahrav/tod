@@ -34,9 +34,13 @@ limit" below holds for a level 1 row. The count of kinds on this change's base i
 ## The rules of the first raise
 
 - **A level for each kind, from one rising sequence.** `RecordKind::level` gives each kind its level: 2 for `Event`
-  and `TraceEntry`, 1 for every other kind, each of which keeps its level 1 shape and every stored byte. The store's
-  form level, `tod_core::records::FORM_LEVEL`, is the highest level of any kind, computed over `RecordKind::ALL`, and
-  the next raise of any kind takes 3. A dense count for each kind would let an older binary open a store whose raised
+  and `TraceEntry`, 1 for every other kind, each of which keeps its level 1 shape and every stored byte. The level 1
+  form of `Task` is the form that landed with ticket 174
+  (`174-one-stored-bit-on-the-task-turns-a-park-behind-a-settlement.md`), changed in place ahead of the first
+  deployment, and the first raise of the task record's level follows the first store that outlives a test run. The
+  store's form level, `tod_core::records::FORM_LEVEL`, is the highest level of any kind, computed over
+  `RecordKind::ALL`, and the next raise of any kind takes 3. A dense count for each kind would let an older binary
+  open a store whose raised
   rows it cannot read. Until the end event below a new kind enters at level 1; the level of the first kind added
   after it is the decision panel's (Q15). The match in `RecordKind::level` names every kind, so a new kind takes its
   level in the commit that adds it. A compile-time assertion beside `FORM_LEVEL` holds `Event` and `TraceEntry` at
