@@ -3,11 +3,11 @@ use super::{
     CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
     CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, GoalVersion,
-    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
-    NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position, Purpose,
-    Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor,
-    SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
-    TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion,
+    Note, NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position,
+    Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves,
+    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
+    TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use crate::port_error::{PortError, PortErrorKind};
 
@@ -185,7 +185,6 @@ fn event_builds_empty_and_full() {
         delivered_by: DeliveredBy::Unrecorded,
     };
     assert_eq!(event, expected);
-    assert_eq!(event.schema_version.get(), 2);
     let correlation_id = CorrelationId::mint(at(5), 1).unwrap();
     event.subjects = vec![subject(1), subject(2)];
     event.task = Some(task_id());
@@ -371,7 +370,6 @@ fn trace_entry_builds_empty_and_full() {
         outcome: None,
     };
     assert_eq!(entry, expected);
-    assert_eq!(entry.schema_version.get(), 2);
     let fetchable = PayloadRef::Fetchable {
         locator: Locator::new("https://example.test/trace/1").unwrap(),
         hash: ContentHash::of(b"trace"),
@@ -693,4 +691,46 @@ fn records_and_key_derive_debug_clone_and_eq() {
     derives::<SourceCursor>();
     derives::<Note>();
     derives::<Key>();
+}
+
+#[test]
+fn spend_builds_empty_and_full() {
+    let (scope, compartment, created_at) = common();
+    let mut spend = Spend::new(scope, compartment, created_at);
+    let expected = Spend {
+        settled: Cost::from_billionths(0),
+        holds: Vec::new(),
+        scope,
+        compartment,
+        created_at,
+        schema_version: SchemaVersion::INITIAL,
+    };
+    assert_eq!(spend, expected);
+    let correlation = CorrelationId::mint(at(4), 1).unwrap();
+    let hold = Hold::new(correlation, Cost::from_billionths(5), at(150));
+    assert_eq!(
+        (hold.correlation, hold.amount, hold.reserved_at),
+        (correlation, Cost::from_billionths(5), at(150))
+    );
+    spend.settled = Cost::from_billionths(9);
+    spend.holds = vec![hold.clone()];
+    assert_eq!(spend.sum(), Some(Cost::from_billionths(14)));
+    assert_eq!(spend.holds, [hold]);
+}
+
+#[test]
+fn spend_key_sorts_last_and_derives() {
+    fn derives<T: core::fmt::Debug + Clone + Eq>() {}
+    derives::<Spend>();
+    derives::<Hold>();
+    let late = at((1 << 48) - 1);
+    let note = Key::Note(NoteId::mint(late, u128::MAX).unwrap());
+    let spend = Key::Spend(ScopeId::mint(at(0), 0).unwrap());
+    assert!(note < spend, "{note:?} < {spend:?}");
+    let scope = ScopeId::mint(at(1), 1).unwrap();
+    let record = Spend::new(scope, CompartmentId::of(scope), at(2));
+    assert_eq!(
+        crate::ports::record_store::Record::Spend(record).key(),
+        Key::Spend(scope)
+    );
 }

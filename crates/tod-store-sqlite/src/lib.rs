@@ -12,10 +12,10 @@
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
-//! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body uses a
-//! form above its kind's level. With a valid key, a body above its kind's level returns `Refused` and leaves the
-//! handle usable. `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an
-//! external writer up to the engine's own size limit before the adapter refuses it.
+//! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body is above
+//! its kind's level. With a valid key, a body above its kind's level returns `Refused` and leaves the handle usable.
+//! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
+//! up to the engine's own size limit before the adapter refuses it.
 //! See "SQLite record store" and "Tasks, ledger and gate" in `docs/decisions/` for the storage contracts.
 #![forbid(unsafe_code)]
 
@@ -70,6 +70,7 @@ const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
 const HOLD_LOG: &str = "set the close checkpoint";
+const CHUNK: &str = "clear the store file's chunk size";
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
@@ -236,7 +237,8 @@ impl SqliteStore {
     /// owner's write bit of the main file and of each engine file, and the main file's access. A store whose
     /// log or index is read-only for a cause the owner bit does not show (an immutable attribute, a read-only
     /// mount) opens, since the engine opens such a file read-only, and the engine refuses the handle's first
-    /// write.
+    /// write. If a pending layout step or form-level raise requires a write, `open` fails when the engine refuses
+    /// the write.
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
@@ -346,9 +348,6 @@ impl SqliteStore {
     /// validation under the write lock acquired by `BEGIN IMMEDIATE`, runs the pending steps, raises the form level
     /// with one statement and validates again before its `COMMIT`.
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
-    /// An error from the migration's `COMMIT` can come after the new layout or form level became durable, and the
-    /// caller reopens
-    /// the store to learn its layout.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
     /// After `synchronous=FULL` reads back, refusal uses the same empty-log cleanup as `open` if the caller's
@@ -372,6 +371,8 @@ impl SqliteStore {
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable:
     /// a store whose log or index is read-only for a cause the owner bit does not show (an immutable attribute, a
     /// read-only mount) opens, and the engine refuses the handle's first write.
+    /// If a pending layout step or form-level raise requires a write, `from_connection` fails when the engine
+    /// refuses the write.
     /// A recovery that the caller ran before adoption stands. The caller hands over a connection with no
     /// authorizer of its own, as the record store's transaction unit states it: an authorizer that ignores the
     /// schema reset keeps a schema cached in repair mode. The journal-mode check judges the mode the engine
@@ -433,8 +434,14 @@ impl SqliteStore {
             _ => Err(ErrorKind::NotFound.into()),
         };
         let mut full = false;
-        let checked =
-            admit(&connection, &mut full).and_then(|main| validate(&connection, steps, &main));
+        let checked = admit(&connection, &mut full).and_then(|main| {
+            if !main.as_os_str().is_empty() {
+                connection
+                    .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
+                    .map_err(OpenError::engine(CHUNK))?;
+            }
+            validate(&connection, steps, &main)
+        });
         Self::settle(connection, clock, keep, full, None, checked)
             .map(|store| store.synced(held, sync))
     }
@@ -563,7 +570,7 @@ fn validate(
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
-    if !settled(current, steps, meta) {
+    if !up_to_date(current, steps, meta) {
         (meta, schema) = migrate(connection, steps, main)?;
     }
     Ok((meta, schema))
@@ -654,7 +661,7 @@ fn migrate(
         PENDING_STEPS,
         |guard| {
             let (current, meta, schema) = check(guard, steps, main)?;
-            if settled(current, steps, meta) {
+            if up_to_date(current, steps, meta) {
                 return Ok((meta, schema));
             }
             if current < steps.len() {
@@ -674,14 +681,14 @@ fn migrate(
             // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
             // The steps' pages stand in the cache, so the length check reads no whole file here.
             match check(guard, steps, Path::new(""))? {
-                (current, meta, schema) if settled(current, steps, meta) => Ok((meta, schema)),
+                (current, meta, schema) if up_to_date(current, steps, meta) => Ok((meta, schema)),
                 _ => Err(OpenError::setting(PENDING_STEPS)),
             }
         },
     )
 }
 
-fn settled(current: usize, steps: &[&str], meta: Meta) -> bool {
+fn up_to_date(current: usize, steps: &[&str], meta: Meta) -> bool {
     current == steps.len() && meta.level == layout::FORM_LEVEL
 }
 

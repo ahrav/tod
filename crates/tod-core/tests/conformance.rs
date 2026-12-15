@@ -1622,6 +1622,7 @@ mod conformance {
                 RecordKind::Claim,
                 RecordKind::SourceCursor,
                 RecordKind::Note,
+                RecordKind::Spend,
             ];
             assert_eq!(RecordKind::ALL, kinds, "ALL lists every kind in key order");
             assert!(

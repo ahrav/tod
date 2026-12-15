@@ -1,6 +1,3 @@
-//! The stored form of a record: a body for each of the eleven kinds, the kind codes, the key bytes and the
-//! delivery bytes. `docs/decisions/` records the rules under "Stored form".
-//!
 //! A stored body starts with the record's `schema_version` as a varint tag, followed by the `postcard` encoding
 //! of the record's struct.
 
@@ -34,6 +31,20 @@ pub const FORM_LEVEL: SchemaVersion = {
         at += 1;
     }
     highest
+};
+
+const _: () = {
+    let mut at = 0;
+    while at < RecordKind::ALL.len() {
+        let kind = RecordKind::ALL[at];
+        let raised = matches!(kind, RecordKind::Event | RecordKind::TraceEntry);
+        assert!(
+            kind.level().get() == if raised { 2 } else { 1 },
+            "decode reads a tag below a kind's level through the level 1 copies of Event and TraceEntry \
+             alone, and a raise of any kind takes FORM_LEVEL plus one"
+        );
+        at += 1;
+    }
 };
 
 /// The failures of `encode`, `decode` and `Key::from_bytes`.
@@ -244,13 +255,13 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
         Record::Claim(r) => body(RecordKind::Claim, r.schema_version, r, output),
         Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r, output),
         Record::Note(r) => body(RecordKind::Note, r.schema_version, r, output),
+        Record::Spend(r) => body(RecordKind::Spend, r.schema_version, r, output),
     }
 }
 
 /// The record of `kind` that `bytes` hold, read as the shape of `kind`.
 ///
-/// `kind` alone selects the shape, and a body holds no kind code, so bytes written for one kind may decode as
-/// another; a store reads `kind` from its row and compares the decoded record's key with the row's key. For a
+/// For a
 /// body at the kind's level, the record is the one value whose `encode` gives `bytes`. For an `Event` or
 /// `TraceEntry` with a tag below `kind.level()`, `decode` returns a record with `schema_version` set to
 /// `kind.level()`. The refusals, in the order `decode` makes
@@ -300,6 +311,7 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         RecordKind::Claim => Record::Claim(whole(rest)?),
         RecordKind::SourceCursor => Record::SourceCursor(whole(rest)?),
         RecordKind::Note => Record::Note(whole(rest)?),
+        RecordKind::Spend => Record::Spend(whole(rest)?),
     };
     match encode(&record) {
         Ok(again) if again == bytes => Ok(record),
@@ -328,7 +340,8 @@ impl RecordKind {
             | Self::Link
             | Self::Claim
             | Self::SourceCursor
-            | Self::Note => SchemaVersion::INITIAL,
+            | Self::Note
+            | Self::Spend => SchemaVersion::INITIAL,
         }
     }
 
@@ -348,6 +361,7 @@ impl RecordKind {
             Self::Claim => 9,
             Self::SourceCursor => 10,
             Self::Note => 11,
+            Self::Spend => 12,
         }
     }
 }
@@ -369,6 +383,7 @@ impl Key {
             Self::Claim(id) => id.to_bytes().to_vec(),
             Self::SourceCursor(source) => source.as_str().as_bytes().to_vec(),
             Self::Note(id) => id.to_bytes().to_vec(),
+            Self::Spend(id) => id.to_bytes().to_vec(),
         }
     }
 
@@ -394,6 +409,7 @@ impl Key {
                 Self::SourceCursor(SourceId::new(text).map_err(|_| refused)?)
             }
             RecordKind::Note => Self::Note(NoteId::from_bytes(id()?)),
+            RecordKind::Spend => Self::Spend(ScopeId::from_bytes(id()?)),
         })
     }
 }

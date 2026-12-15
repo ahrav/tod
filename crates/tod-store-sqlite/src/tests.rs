@@ -29,6 +29,10 @@ const THIRD_STEP: &str = "CREATE INDEX later_id ON later (id);";
 const IGNORING_STEP: &str =
     "CREATE TRIGGER meta_kept BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;";
 
+const LEVEL_KEEPING_STEP: &str =
+    "CREATE TRIGGER meta_level_kept BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(IGNORE); END;";
+
 const DEFERRED_VIOLATION: &str = "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
 CREATE TABLE child (parent INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) STRICT;
 INSERT INTO child SELECT kind FROM record;";
@@ -625,37 +629,153 @@ fn the_raise_runs_inside_the_migration_s_write_transaction() {
         .expect("install the trace");
     let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
     let seen = statements.lock().expect("the trace").clone();
-    let raises: Vec<usize> = (0..seen.len())
-        .filter(|&at| seen[at].starts_with("UPDATE main.meta SET form_level"))
-        .collect();
-    let [raise] = raises[..] else {
-        panic!("one raise among {seen:#?}");
-    };
-    let begin = seen[..raise]
-        .iter()
-        .rposition(|sql| sql == "BEGIN IMMEDIATE")
-        .unwrap_or_else(|| panic!("a write transaction begins before the raise: {seen:#?}"));
-    let commit = raise
-        + seen[raise..]
-            .iter()
-            .position(|sql| sql == "COMMIT")
-            .unwrap_or_else(|| panic!("a commit follows the raise: {seen:#?}"));
-    let reads_meta = |sql: &String| sql.contains("FROM main.meta");
     assert!(
-        !seen[begin..raise].iter().any(|sql| sql == "COMMIT"),
-        "the raise stands in the transaction that begins at {begin}: {seen:#?}"
+        raise_in_one_transaction(&seen),
+        "one raise, with the meta row read before and after it, stands in one write transaction: {seen:#?}"
     );
+    let planted = [
+        "BEGIN IMMEDIATE",
+        "SELECT layout, form_level FROM main.meta WHERE id = 1",
+        "ROLLBACK;",
+        layout::RAISE,
+        "/* again */ BEGIN;",
+        "SELECT layout, form_level FROM main.meta WHERE id = 1",
+        "COMMIT",
+    ]
+    .map(String::from);
     assert!(
-        seen[begin..raise].iter().any(reads_meta),
-        "the checks under the write lock read the meta row before the raise: {seen:#?}"
-    );
-    assert!(
-        seen[raise..commit].iter().any(reads_meta),
-        "the checks read the meta row again before the commit: {seen:#?}"
+        !raise_in_one_transaction(&planted),
+        "a raise between a rollback and a second begin stands outside the checked transaction"
     );
     drop(store);
     assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
     remove(&dir);
+}
+
+fn leading_keyword(sql: &str) -> String {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if let Some(line) = rest.strip_prefix("--") {
+            rest = line.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            rest = block.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            break;
+        }
+    }
+    rest.chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn raise_in_one_transaction(seen: &[String]) -> bool {
+    let raises: Vec<usize> = (0..seen.len())
+        .filter(|&at| seen[at].starts_with("UPDATE main.meta SET form_level"))
+        .collect();
+    let [raise] = raises[..] else {
+        return false;
+    };
+    let Some(begin) = seen[..raise]
+        .iter()
+        .rposition(|sql| leading_keyword(sql) == "BEGIN" && sql.contains("IMMEDIATE"))
+    else {
+        return false;
+    };
+    let Some(after) = seen[raise..]
+        .iter()
+        .position(|sql| leading_keyword(sql) == "COMMIT")
+    else {
+        return false;
+    };
+    let commit = raise + after;
+    let reads_meta = |sql: &String| sql.contains("FROM main.meta");
+    let controls = |sql: &String| {
+        ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
+            .contains(&leading_keyword(sql).as_str())
+    };
+    !seen[begin + 1..commit].iter().any(controls)
+        && seen[begin..raise].iter().any(reads_meta)
+        && seen[raise..commit].iter().any(reads_meta)
+}
+
+#[test]
+fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
+    let (dir, held) = store_with_rows("level-kept");
+    let steps = after_steps(&[LEVEL_KEEPING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let ignored = connect(&dir)
+        .execute(layout::RAISE, [layout::FORM_LEVEL])
+        .expect("an ignored raise");
+    assert_eq!(ignored, 0, "the step's trigger keeps the level");
+    assert_eq!(state(&connect(&dir)), before);
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(OpenError::setting(PENDING_STEPS)),
+        "the last check refuses a store left below this binary's level"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a kept level"),
+        OpenError::setting(PENDING_STEPS)
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
+    remove(&dir);
+}
+
+#[test]
+fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
+    for close_checkpoint in [false, true] {
+        let dir = fresh(&format!("chunked-raise-{close_checkpoint}"));
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        connect(&dir)
+            .execute_batch("UPDATE meta SET form_level = 1")
+            .expect("lower the form level");
+        let connection = connect(&dir);
+        let page: i64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("read the page size");
+        let mut chunk = i32::try_from(page).expect("a page size fits an i32") + 1;
+        connection
+            .file_control(
+                Some(rusqlite::MAIN_DB),
+                rusqlite::FileControl::ChunkSize(&mut chunk),
+            )
+            .expect("set a chunk size");
+        connection
+            .execute_batch("PRAGMA wal_autocheckpoint = 1")
+            .expect("checkpoint at every frame");
+        connection
+            .set_db_config(
+                DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                !close_checkpoint,
+            )
+            .expect("set the close checkpoint");
+        let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+        drop(store);
+        let len = fs::metadata(dir.join(FILE_NAME))
+            .expect("read the main file's length")
+            .len();
+        assert_eq!(
+            len % u64::try_from(page).expect("a positive page size"),
+            0,
+            "close checkpoint {close_checkpoint}: the main file holds whole pages"
+        );
+        drop(SqliteStore::open(&dir, clock()).expect("a plain open"));
+        assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+        remove(&dir);
+    }
 }
 
 /// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it
@@ -2171,8 +2291,6 @@ mod adapter {
         }
     }
 
-    /// A task body whose tag is above the binary's level is `Refused` by a read, which quarantines nothing, and
-    /// is damage to a fence, which quarantines the handle at the guard and applies nothing.
     #[test]
     fn a_newer_task_body_under_a_fence_is_damage() {
         let owner = task(1);

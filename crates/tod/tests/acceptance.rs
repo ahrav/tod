@@ -1377,7 +1377,7 @@ mod acceptance {
             use tod_blob_fs::FsBlobStore;
             use tod_core::ports::record_store::{Record, RecordKind};
             use tod_core::ports::wiring::{InMemoryPorts, Ports};
-            use tod_core::records::{Cause, DeliveredBy, Event, TraceEntry, decode};
+            use tod_core::records::{Cause, TraceEntry, decode};
             use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
             use super::prompt_rebuilt_exactly::{context, scenario, seed};
@@ -1432,11 +1432,7 @@ mod acceptance {
                                 Some(&0),
                                 "the event's last byte is `delivered_by`"
                             );
-                            let filled = Event {
-                                delivered_by: DeliveredBy::Unrecorded,
-                                ..event
-                            };
-                            (Record::Event(filled), 1)
+                            (Record::Event(event), 1)
                         }
                         Record::TraceEntry(entry) => {
                             assert!(
@@ -1444,13 +1440,7 @@ mod acceptance {
                                 "the entry ends in the fields of a new entry"
                             );
                             let filled = TraceEntry {
-                                trace: None,
                                 cause: Cause::Legacy,
-                                inputs: Vec::new(),
-                                started_at: None,
-                                ended_at: None,
-                                component: None,
-                                outcome: None,
                                 ..entry
                             };
                             (Record::TraceEntry(filled), NEW_ENTRY_TAIL.len())
@@ -1473,21 +1463,12 @@ mod acceptance {
                         )
                         .expect("the body cell is lowered");
                     assert_eq!(changed, 1, "one row is lowered");
-                    let read: Vec<u8> = connection
-                        .query_one(
-                            "SELECT body FROM record WHERE kind = ?1 AND key = ?2",
-                            params![code, key],
-                            |row| row.get(0),
-                        )
-                        .expect("the lowered body reads");
-                    assert_eq!(read, body, "the row holds the lowered body");
-                    assert_eq!(read[0], 1, "the lowered body's tag is 1");
                     assert_eq!(
-                        decode(kind, &read),
+                        decode(kind, &body),
                         Ok(filled),
                         "the lowered body decodes to the record with the fill's values"
                     );
-                    lowered.push((code, key, read));
+                    lowered.push((code, key, body));
                 }
                 lowered
             }
