@@ -887,6 +887,28 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
 }
 
 #[test]
+fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("long-journal-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join("s".repeat(252));
+    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    let code = fs::symlink_metadata(super::sidecar(&main, "-journal"))
+        .expect_err("a journal name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    assert_eq!(
+        super::preflight(&main),
+        Err(OpenError::Failed {
+            step: "refuse a rollback journal beside the store file",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
+    fs::remove_file(&main).expect("remove the long name");
+    remove(&dir);
+}
+
+#[test]
 fn attachment_lookup_error_is_not_an_absent_database() {
     let err = String::from_utf8(vec![255]).unwrap_err().utf8_error();
     assert_eq!(
