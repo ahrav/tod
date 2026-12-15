@@ -157,7 +157,7 @@ pub struct Worker {
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
-    held: Cell<Option<CorrelationId>>,
+    held: Cell<Option<(CorrelationId, TaskId)>>,
 }
 
 impl fmt::Debug for Worker {
@@ -171,11 +171,8 @@ impl fmt::Debug for Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Some(run) = self.held.take() {
-            let stop = || drop(self.runner.stop(run));
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(stop)) {
-                std::mem::forget(payload);
-            }
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.stop())) {
+            std::mem::forget(payload);
         }
     }
 }
@@ -239,8 +236,8 @@ impl Worker {
     }
 
     fn stop(&self) {
-        if let Some(run) = self.held.take() {
-            drop(self.runner.stop(run));
+        if let Some((run, task)) = self.held.take() {
+            drop(self.runner.stop(run, task));
         }
     }
 
@@ -326,7 +323,7 @@ impl Worker {
                 (run, rule, 0)
             }
         };
-        self.held.set(Some(run));
+        self.held.set(Some((run, lease.task)));
         match self.runner.submit(run, lease.task).map_err(|e| e.kind()) {
             Ok(Submitted::Duplicate) | Err(PortErrorKind::Unavailable | PortErrorKind::Refused)
                 if first =>
@@ -372,7 +369,11 @@ impl Worker {
         run: CorrelationId,
         rule: &mut relay::Rule,
     ) -> Result<PassKind, EndCause> {
-        let (seq, request) = match self.runner.poll(run).map_err(|error| error.kind()) {
+        let (seq, request) = match self
+            .runner
+            .poll(run, lease.task)
+            .map_err(|error| error.kind())
+        {
             Ok(RunPoll::Asked { seq, request }) => (seq, request),
             Ok(RunPoll::Ended(_)) | Err(PortErrorKind::Refused) => {
                 return Err(EndCause::PeerGone);
@@ -383,7 +384,7 @@ impl Worker {
             return Err(EndCause::TurnCap);
         }
         let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request, rule)?;
-        let answered = self.runner.answer(run, seq, reply);
+        let answered = self.runner.answer(run, lease.task, seq, reply);
         if let Some(cause @ (EndCause::Parked | EndCause::Finished)) = then {
             return Err(cause);
         }
