@@ -73,8 +73,9 @@ impl Fixture {
         let admitted = stream.between(2, count as u64 - 1) as usize;
         let mut needed: BTreeSet<usize> = (0..len).filter(|_| stream.chance()).collect();
         let kept = stream.index(per);
+        let never = (kept + 1 + stream.index(per - 1)) % per;
         needed.insert(kept);
-        needed.remove(&((kept + 1 + stream.index(per - 1)) % per));
+        needed.remove(&never);
         let reached = &slices[stream.between(1, admitted as u64 - 1) as usize];
         needed.insert(reached.start + stream.index(reached.len()));
         let beyond = &slices[stream.between(admitted as u64, count as u64 - 1) as usize];
@@ -132,9 +133,10 @@ impl Fixture {
         slice.clone().map(flag).collect()
     }
 
-    fn quote(&self, model: &dyn ModelAccess, slice: &Range<usize>) -> Cost {
+    fn quote(&self, slice: &Range<usize>) -> Cost {
         let prompt = self.prompt(slice.clone()).len() as u64;
-        model.quote(&self.model, prompt, slice.len() as u32)
+        let stand_in = InMemoryModelAccess::new(self.seed);
+        stand_in.quote(&self.model, prompt, slice.len() as u32)
     }
 
     fn assert_shape(&self) {
@@ -150,10 +152,9 @@ impl Fixture {
                 "a slice's prompt stays within the limit"
             );
         }
-        let stand_in = InMemoryModelAccess::new(self.seed);
         let mut spend = 0;
         let admits = self.slices.iter().take_while(|slice| {
-            spend += self.quote(&stand_in, slice).billionths();
+            spend += self.quote(slice).billionths();
             spend <= self.cap.billionths()
         });
         let admits = admits.count();
@@ -202,8 +203,16 @@ impl Memory for Remembering {
 }
 
 struct Flagging {
-    stand_in: Arc<InMemoryModelAccess>,
+    stand_in: InMemoryModelAccess,
     limit: usize,
+}
+
+impl Flagging {
+    fn over(fixture: &Fixture) -> Self {
+        let stand_in = InMemoryModelAccess::new(fixture.seed);
+        let limit = fixture.limit;
+        Self { stand_in, limit }
+    }
 }
 
 impl ModelAccess for Flagging {
@@ -256,20 +265,21 @@ fn data<'a>(request: &ModelRequest<'a>) -> &'a [u8] {
 
 #[derive(Debug, PartialEq)]
 struct Stores {
-    scans: [Vec<Versioned>; 4],
+    scans: [(RecordKind, Vec<Versioned>); 4],
     puts: usize,
     remembered: Vec<ClaimId>,
+    recalled: Vec<Claim>,
 }
 
 struct World {
     records: InMemoryRecordStore,
     blobs: Arc<BlobLog>,
     memory: Remembering,
-    stand_in: Arc<InMemoryModelAccess>,
     model: Flagging,
     runner: InMemoryRunner,
     addresses: Vec<ContentHash>,
     compartment: CompartmentId,
+    subject: SubjectId,
 }
 
 impl World {
@@ -301,20 +311,15 @@ impl World {
         memory
             .remember(&standing)
             .expect("the standing claim is kept");
-        let stand_in = Arc::new(InMemoryModelAccess::new(fixture.seed));
-        let model = Flagging {
-            stand_in: stand_in.clone(),
-            limit: fixture.limit,
-        };
         Self {
             records,
             blobs,
             memory,
-            stand_in,
-            model,
+            model: Flagging::over(fixture),
             runner: InMemoryRunner::default(),
             addresses,
             compartment,
+            subject,
         }
     }
 
@@ -325,10 +330,13 @@ impl World {
             RecordKind::Link,
             RecordKind::Note,
         ];
+        let scan = |kind| (kind, self.records.scan(kind).expect("a scan answers"));
+        let recalled = self.memory.recall(self.compartment, self.subject);
         Stores {
-            scans: kinds.map(|kind| self.records.scan(kind).expect("a scan answers")),
+            scans: kinds.map(scan),
             puts: self.blobs.stored().len(),
             remembered: locked(&self.memory.remembered).clone(),
+            recalled: recalled.expect("the recall answers"),
         }
     }
 
@@ -412,10 +420,10 @@ impl Host<'_> {
         let RunRequest::ModelCall(bytes) = request else {
             return invalid;
         };
-        let position = |chunk: &[u8]| u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
         if bytes.len() != 16 {
             return invalid;
         }
+        let position = |chunk: &[u8]| u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
         let (start, end) = (position(&bytes[..8]), position(&bytes[8..]));
         let Some(addresses) = self.world.addresses.get(start..end) else {
             return invalid;
@@ -449,7 +457,10 @@ impl Host<'_> {
             Ok(answer) => (answer.cost, RunReply::Model(answer.output)),
             Err(error) => (error.fault().charge(quote), invalid),
         };
-        self.spent = Cost::from_billionths(self.spent.billionths() + charge.billionths());
+        self.spent = self
+            .spent
+            .checked_add(charge)
+            .expect("the run's spend fits");
         reply
     }
 }
@@ -489,6 +500,7 @@ fn arm(fixture: &Fixture, plan: &[Range<usize>]) -> Arm {
     host.serve();
     let spent = host.spent;
     let prompts = world
+        .model
         .stand_in
         .calls()
         .into_iter()
@@ -528,7 +540,7 @@ mod acceptance {
         fn recursive_inference_finds_more_evidence() {
             let fixture = Fixture::drawn(tod_seed());
             fixture.assert_shape();
-            let world = World::new(&fixture);
+            let model = Flagging::over(&fixture);
             let whole = fixture.prompt(0..fixture.items.len());
             let breakpoints = [INSTRUCTION.len() as u64];
             let request = ModelRequest {
@@ -538,10 +550,8 @@ mod acceptance {
                 instructions: &fixture.instructions,
                 max_output: fixture.items.len() as u32,
             };
-            let quote = world
-                .model
-                .quote(&fixture.model, whole.len() as u64, request.max_output);
-            let refused = world.model.call(fixture.run, &request);
+            let quote = model.quote(&fixture.model, whole.len() as u64, request.max_output);
+            let refused = model.call(fixture.run, &request);
             let fault = refused.expect_err("one call on the whole history").fault();
             assert_eq!(
                 fault,
@@ -554,7 +564,7 @@ mod acceptance {
                 "the refusal charges nothing"
             );
             assert_eq!(
-                world.stand_in.calls(),
+                model.stand_in.calls(),
                 vec![],
                 "the refused call reaches no stand-in"
             );
@@ -607,9 +617,7 @@ mod acceptance {
                 every.found.len() > one.found.len(),
                 "the recursive run finds more"
             );
-            let full = fixture
-                .quote(world.stand_in.as_ref(), &slices[0])
-                .billionths();
+            let full = fixture.quote(&slices[0]).billionths();
             assert_eq!(
                 one.spent.billionths(),
                 full,
@@ -646,6 +654,8 @@ mod acceptance {
                     arm.before.remembered, standing,
                     "the wrapper logs the standing claim"
                 );
+                let recalled: Vec<ClaimId> = arm.before.recalled.iter().map(|c| c.id).collect();
+                assert_eq!(recalled, standing, "the memory recalls the standing claim");
             }
         }
     }
