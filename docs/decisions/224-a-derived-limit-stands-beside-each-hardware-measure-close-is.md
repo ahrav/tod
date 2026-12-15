@@ -24,10 +24,11 @@ it. A budget still only tightens, and a derived limit is no budget.
 - The *hardware class* is an aarch64 host with 64 processors and 123 GiB of memory and one general-purpose
   solid-state network block volume of 200 GiB with 3,000 provisioned operations a second and 125 MiB/s (131,072,000
   bytes a second), under XFS with 4,096-byte blocks. Every derived limit of this area is taken against that class.
-- A *reading* is a bench target's printed value with its commit, its count of runs and the hardware class. A *rung*
-  is a row of the ladder table of the specification #213, and an entry cites it by its number; the table stands in
-  that specification alone. A *term* of a subject is cited by the id the specification gives it: B1 to B8 for the
-  burst pair, RT1 to RT6 for recovery, F1 to F8 for the footprint pair.
+- A *reading* is a printed value of a bench target, or of the ladder's program for a rung or a measured form, with
+  its commit, its count of runs and the hardware class. A *rung* is a row of the ladder table of the
+  specification #213, and an entry cites it by its number; the table stands in that specification alone. A *term*
+  of a subject is cited by the id the specification gives it: B1 to B8 for the burst pair, RT1 to RT6 for
+  recovery, F1 to F8 for the footprint pair.
 - The words *derived limit* name this rule's limit alone. The build plan's *measured limit*, in the entry condition
   of its sealed segments, is another figure, and no derived limit stands in for it.
 
@@ -44,7 +45,7 @@ it. A budget still only tightens, and a derived limit is no budget.
   reading enters it. The *best measured implementation* is a reading and never a limit.
 - **The distance** is the derived limit over the reading for a rate, and the reading over the derived limit for a
   time or a size. A measure reads **close** within 10 percent: a rate at 90 percent of its derived limit or more, a
-  time or a size at 1.1 times its derived limit or less. The threshold is the ruling `ask:close-threshold`.
+  time or a size at 1.1 times its derived limit or less. The ruling `ask:close-threshold` set the threshold.
 - **A term** is one part of the distance, with the rung of the ladder that shows it. It reads `owed` where a change
   of the workspace's code, settings or adapter layout removes it and keeps the correctness statements, and also
   where that change waits for a ruling. It reads `infeasible` only where no rung of its layer does better and no

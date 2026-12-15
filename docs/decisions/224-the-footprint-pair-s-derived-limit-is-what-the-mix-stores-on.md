@@ -20,9 +20,9 @@ payloads hold 307,200,000 bytes, the constant `DISTINCT_BYTES` of `crates/tod/sr
 allocated bytes of every file under the two store directories, and `bytes_per_event` is that sum over 100,000.
 
 The bytes of event and cursor bodies are those of the records' stored form, as counted at `140dd3a`; no file holds
-them as constants. Tickets #190 and #206 have since landed on the default branch, and each lengthens every stored
-event, #206 by 7 bytes, so a landing of either changes the event bodies' bytes, the limit's sum and the stair's sum
-below.
+them as constants. Tickets #190 and #206 have since landed on the default branch. Each lengthens every stored
+event, #206 by 7 bytes, so at the default branch the event bodies hold more bytes than this entry counts, and each
+figure of this entry that rests on them differs, the limit's sum and the stair's sum below among them.
 
 ## The three bounds
 

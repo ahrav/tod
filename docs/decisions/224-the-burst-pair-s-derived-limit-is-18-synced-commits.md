@@ -34,8 +34,9 @@ writes 29,090,312 bytes, of which 1,046,464 must reach stable storage:
 The first figure is the payload bytes, the second the event bodies' bytes and the third the cursor bodies' bytes.
 The payload bytes are those of the workload that the burst driver builds at seed 0, and the bodies' bytes are those
 of the records' stored form, each as counted at `140dd3a`; no file holds them as constants. Tickets #190 and #206
-have since landed on the default branch, and each lengthens every stored event, #206 by 7 bytes, so a landing of
-either changes the bodies' bytes and the sums of this entry that hold them. The count of synced commits stays.
+have since landed on the default branch. Each lengthens every stored event, #206 by 7 bytes, so at the default
+branch the event bodies hold more bytes than this entry counts, and each figure of this entry that rests on them
+differs. The count of synced commits stays.
 
 ## The limit and the stair
 
@@ -48,10 +49,10 @@ commit and one acknowledgement a chunk, and no ruling admits that change.
 **The stair beside the limit is 184 synced commits.** The build plan's "Every trigger is stored before it is
 acknowledged" asks nothing of the acknowledgement's own durability, and #53 has "an acknowledgement lost to a kill
 is made again", so the spool's acknowledgement may commit with no sync of its own; that step is ruled, and its
-ticket follows PR2 of the specification. The stair above it, 272, is the published durable points of #53 word for
-word, "(3) It puts the payload of each new delivery id in the blob store, synced. (4) It commits the chunk's new
-events with the cursor": a batch put gives a chunk's new payloads one blob transaction and one sync, which PR2 of
-the specification builds. The span's 2,104 synced commits stand where every port stands as it does.
+ticket follows PR2 of the specification. The stair above it, 272, is admitted by the published durable points of
+#53, word for word, "(3) It puts the payload of each new delivery id in the blob store, synced. (4) It commits the
+chunk's new events with the cursor": a batch put gives a chunk's new payloads one blob transaction and one sync,
+which PR2 of the specification builds. The span's 2,104 synced commits are admitted by every port as it stands.
 
 ## The three bounds
 
