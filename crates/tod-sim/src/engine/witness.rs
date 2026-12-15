@@ -64,14 +64,19 @@ pub(crate) fn defines(
         return None;
     }
     let version = |key: &Key| stored(key).map(|row| row.version());
+    let home = match stored(&Key::Task(lease.task)).map(Versioned::into_record) {
+        Some(Record::Task(held)) => held.compartment,
+        _ => return None,
+    };
     let operation = |put: &OperationPut| {
         let row = stored(&Key::Operation(put.id));
         let expected = put.expect.holds(row.as_ref().map(Versioned::version));
         let held = match row.as_ref().map(Versioned::record) {
+            Some(Record::Operation(held)) if held.compartment != home => return None,
             Some(Record::Operation(held)) => Some((held.state, held.task)),
             _ => None,
         };
-        (put.task == lease.task && expected).then_some(held)
+        (put.task == lease.task && put.compartment == home && expected).then_some(held)
     };
     let defining = match verb {
         Verb::RegisterWait(id) => {
@@ -81,12 +86,14 @@ pub(crate) fn defines(
                 let pending = match row.as_ref().map(Versioned::record) {
                     Some(Record::Event(held)) => {
                         held.status == EventStatus::Pending
+                            && held.compartment == home
                             && held.correlation_id == Some(*id)
                             && held.task.is_none_or(|bound| bound == lease.task)
                     }
                     _ => false,
                 };
-                put.wait == *id && put.task == lease.task && expected && pending
+                let named = put.wait == *id && put.task == lease.task && put.compartment == home;
+                named && expected && pending
             };
             let creates = |put: &WaitPut| {
                 let state = match put.state {
@@ -94,7 +101,8 @@ pub(crate) fn defines(
                     WaitState::Completed => call.completions.iter().any(consumes),
                     WaitState::TimedOut | WaitState::Cancelled => false,
                 };
-                put.id == *id && put.task == lease.task && state && put.expect.holds(None)
+                let named = put.id == *id && put.task == lease.task && put.compartment == home;
+                named && state && put.expect.holds(None)
             };
             let absent = stored(&Key::Wait(*id)).is_none();
             (call.waits.iter().any(creates) && absent).then_some(FencedVerb::RegisterWait)

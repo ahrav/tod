@@ -767,8 +767,8 @@ pub(crate) mod tests {
     use tod_core::ports::record_store::{Expect, Record, Versioned};
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
-        FencingToken, Operation, OperationId, OperationState, ScopeId, Serves, SourceId, TaskId,
-        Timestamp, Trigger, Wait, WaitState,
+        FencingToken, Operation, OperationId, OperationState, ScopeId, Serves, SourceId, Task,
+        TaskId, Timestamp, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{LEASE_TERM_MS, Lease, Settlement};
 
@@ -970,9 +970,11 @@ pub(crate) mod tests {
         to: DestinationId,
         expect: Expect,
     ) -> OperationPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
         OperationPut {
             id: operation(),
             task,
+            compartment: CompartmentId::of(scope),
             state,
             destination: to,
             expect,
@@ -981,9 +983,11 @@ pub(crate) mod tests {
 
     /// A put that creates the wait `id` as `Open` for `task()`.
     fn created(id: CorrelationId) -> WaitPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
         WaitPut {
             id,
             task: task(),
+            compartment: CompartmentId::of(scope),
             state: WaitState::Open,
             expect: Expect::Absent,
         }
@@ -1047,6 +1051,9 @@ pub(crate) mod tests {
             let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
             let compartment = CompartmentId::of(scope);
             let record = match (key, &self.verb) {
+                (Key::Task(id), _) if *id == task() => {
+                    Record::Task(Task::new(*id, Serves::Goal, scope, compartment, at(1)))
+                }
                 (Key::Operation(id), Some(Verb::Dispatch(_))) if self.from_intended => {
                     let payload = ContentHash::of(b"payload");
                     let (task, to) = (task(), tracker());
