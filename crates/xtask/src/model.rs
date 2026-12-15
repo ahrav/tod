@@ -2,13 +2,26 @@
 //! of the pinned Apalache distribution and of the server's port, decision 7's command and its reader.
 
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::formal::{Verdict, decide, no_pin, pin, text};
 use crate::lanes::{Lane, MODEL, Tool};
+
+/// Rejects oversized models before allocation and bounds the read if the file grows after the size check.
+pub(crate) fn read_model(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
+    const LIMIT: u64 = 1 << 20;
+    let too_large = std::io::ErrorKind::FileTooLarge;
+    if size > LIMIT {
+        return Err(too_large.into());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut reader = std::fs::File::open(path)?.take(LIMIT + 1);
+    let count = reader.read_to_end(&mut bytes)? as u64;
+    (count <= LIMIT).then_some(bytes).ok_or(too_large.into())
+}
 
 /// A run's scratch directory, open to its owner alone, with `tmp` inside for `TMPDIR` and `.apalache.json`,
 /// an empty Apalache configuration. `Scratch` keeps the Quint home that `quint_home` resolved at creation.
@@ -275,11 +288,11 @@ pub fn model_cause(root: &Path) -> Option<String> {
     let path = root.join(MODEL);
     let below = std::fs::canonicalize(root)
         .is_ok_and(|real| std::fs::canonicalize(&path).is_ok_and(|file| file == real.join(MODEL)));
-    let small = |m: std::fs::Metadata| m.is_file() && m.len() <= 1 << 20;
-    let regular = below && std::fs::symlink_metadata(&path).is_ok_and(small);
-    let Some(model) = regular
-        .then(|| std::fs::read_to_string(&path).ok())
-        .flatten()
+    let Some(model) = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| below && m.is_file())
+        .and_then(|m| read_model(&path, m.len()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
     else {
         return Some(format!(
             "model {MODEL}: no regular text file below the root"

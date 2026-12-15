@@ -10,10 +10,7 @@ use tod_core::records::ContentHash;
 use crate::formal::{Verdict, prefix};
 use crate::lanes::{LANES, Lane, PROOFS, Tool};
 
-/// The digest record, from the root.
 pub const RECORD: &str = "verification/digests.json";
-
-/// The subject list of the Kani lanes, from the root.
 pub const SUBJECTS: &str = "verification/kani/subjects.json";
 
 /// The value of a file of a lane's set whose name stands in the tree and holds no regular file it can read.
@@ -56,17 +53,19 @@ fn absent(path: &Path, error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err()
 }
 
-/// The bytes of a regular file, read whole through a link; a name that holds another type, a named pipe among
-/// them, is refused unopened with `InvalidInput`, for a path that stays in place while the check runs.
+/// Reads regular files through symlinks. For a stable path, the metadata check rejects other file types
+/// before opening them. The model's size limit also applies if the file grows during the read.
 pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-    if std::fs::metadata(path)?.is_file() {
-        std::fs::read(path)
-    } else {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
         Err(std::io::ErrorKind::InvalidInput.into())
+    } else if path.ends_with(crate::lanes::MODEL) {
+        crate::model::read_model(path, meta.len())
+    } else {
+        std::fs::read(path)
     }
 }
 
-/// The lowercase hex of the content hash of `bytes`: 64 digits, two a byte.
 fn content_hex(bytes: &[u8]) -> String {
     let hash = ContentHash::of(bytes);
     hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
@@ -78,7 +77,6 @@ fn line((lane, key, value): &Entry) -> String {
     format!("[{lane:?}, {key:?}, {value:?}]")
 }
 
-/// The record's text: `[`, one entry a line with a comma behind each but the last, `]` and one line feed.
 pub fn render(entries: &[Entry]) -> String {
     let lines: Vec<String> = entries.iter().map(line).collect();
     format!("[\n{}\n]\n", lines.join(",\n"))
@@ -89,7 +87,8 @@ pub fn render(entries: &[Entry]) -> String {
 /// another value, an entry the rendering lacks, or a line that stales the file, as one with an invalid byte.
 pub fn stale(rendered: &[Entry], record: Option<&[u8]>) -> Vec<String> {
     let unread = |at: usize| rendered[at].2 == UNREADABLE;
-    if record == Some(render(rendered).as_bytes()) && !(0..rendered.len()).any(unread) {
+    let same_bytes = record == Some(render(rendered).as_bytes());
+    if same_bytes && !(0..rendered.len()).any(unread) {
         return Vec::new();
     }
     let ours: Vec<String> = rendered.iter().map(line).collect();
@@ -113,10 +112,10 @@ pub fn stale(rendered: &[Entry], record: Option<&[u8]>) -> Vec<String> {
     }
     // An entry is current where the record holds its line, no other value for its key, and its file was read. A
     // lane's claim stands ahead of its paths: a claim not current gives its lane's one line, and no path line.
-    let current = |at: usize| held[at] && !changed[at] && !unread(at);
+    let matches = |at: usize| held[at] && !changed[at];
     let (mut lines, mut stale_claims) = (Vec::new(), Vec::new());
     for (at, (lane, key, _)) in rendered.iter().enumerate() {
-        if current(at) {
+        if matches(at) && !unread(at) {
             continue;
         }
         if key == "claim" {
@@ -132,8 +131,7 @@ pub fn stale(rendered: &[Entry], record: Option<&[u8]>) -> Vec<String> {
         .iter()
         .filter(|(lane, _)| !stale_claims.contains(lane));
     lines.extend(shown.map(|(lane, key)| format!("formal: digest stale: {lane}: {key}")));
-    // So do bytes that differ where every entry is current, as another order or one entry twice.
-    if odd || lines.is_empty() {
+    if odd || (!same_bytes && extra.is_empty() && (0..rendered.len()).all(matches)) {
         lines.push(format!("formal: digest stale: {RECORD}"));
     }
     lines
@@ -169,8 +167,6 @@ impl Refusal {
     }
 }
 
-/// The first refusal of `--record` in this order: renderings that differ, lanes other than the table's (by their
-/// claim prefixes) or not one `pass` each, a file that reads `unreadable`; `None` admits the write.
 pub fn write_cause(
     lanes: &[Lane],
     verdicts: &[Verdict],
@@ -220,8 +216,6 @@ pub fn compare(root: &Path, before: &[Entry]) -> Records {
     }
 }
 
-/// A `--record` run's lines: the subject list's stale lines, which leave the write as it is, then the line of the
-/// write that `write_cause` admits over `before` and `after`.
 pub fn record(
     root: &Path,
     lanes: &[Lane],
@@ -254,7 +248,6 @@ pub fn record(
     }
 }
 
-/// This run's staging name, `.digests.json.<process id>-<nanoseconds since the epoch>`.
 fn stage() -> String {
     let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos());
     format!(".digests.json.{}-{nanos}", std::process::id())
@@ -585,6 +578,20 @@ mod tests {
             entries[15]
                 .2
                 .starts_with("formal: model quint-tlc exhaustive-within-bounds [2 workers")
+        );
+        assert!(
+            entries[15]
+                .2
+                .ends_with("; i2 i3 i6; 5690695 distinct states] quint 0.35.0 apalache 0.63.0: ")
+        );
+        let project = PROJECT_TEXT.replace("quint 0.35.0", "quint 0.36.0");
+        let repinned = super::entries(&formal::pins(&project), &root);
+        let mut expected = entries.clone();
+        expected[15].2 = expected[15].2.replace("quint 0.35.0", "quint 0.36.0");
+        assert_eq!(repinned, expected);
+        assert_eq!(
+            stale(&repinned, Some(render(&entries).as_bytes())),
+            ["formal: digest stale: model"]
         );
         for (lane, key, value) in &entries {
             assert!(plain(lane) && plain(key) && plain(value), "{lane} {key}");
@@ -943,6 +950,19 @@ mod tests {
     }
 
     #[test]
+    fn model_digest_accepts_one_mib_and_refuses_one_byte_more() {
+        let mut tree = Tree::new("model-size");
+        let mut bytes = vec![0; 1 << 20];
+        tree.write(MODEL, &bytes);
+        assert_eq!(tree.value("model", MODEL), content_hex(&bytes));
+        bytes.push(0);
+        tree.write(MODEL, &bytes);
+        tree.write(MACHINES, &bytes);
+        assert_eq!(tree.value("model", MODEL), UNREADABLE);
+        assert_eq!(tree.value("kani-i2", MACHINES), content_hex(&bytes));
+    }
+
+    #[test]
     fn a_files_digest_is_the_hash_of_its_bytes_and_a_changed_byte_stales_its_lanes() {
         let mut tree = Tree::new("bytes");
         tree.write(MACHINES, "abc");
@@ -1037,7 +1057,34 @@ mod tests {
             Verdict::Unrun("kani absent".into())
         });
         assert_eq!(row, (2, Vec::new()));
+        tree.write(SUBJECTS, "old\n");
+        let args = ["formal", "--row", "i3-wait-settles-once"].map(str::to_owned);
+        let (lanes, mode) = formal::select(&args).unwrap();
+        let mut called = Vec::new();
+        let row = formal::run(lanes, mode, &tree.root, PINS, |lane| {
+            called.push(lane.name);
+            Verdict::Pass
+        });
+        assert_eq!(called, ["kani-i3"]);
+        assert_eq!(row, (0, Vec::new()));
+        assert_eq!(tree.bytes(SUBJECTS), b"old\n");
         assert_eq!(tree.bytes(RECORD), current.as_bytes());
+    }
+
+    #[test]
+    fn a_full_run_reads_the_saved_record_after_the_final_lane() {
+        let mut tree = Tree::new("full-last");
+        let current = render(&tree.entries());
+        tree.write(RECORD, &current);
+        let changed = current.strip_suffix('\n').unwrap();
+        let ran = run(&tree, Mode::Full, |place| {
+            if place == LANES.len() - 1 {
+                std::fs::write(tree.path(RECORD), changed).unwrap();
+            }
+            Verdict::Pass
+        });
+        assert_eq!(ran, (1, vec![file_line()]));
+        assert_eq!(tree.bytes(RECORD), changed.as_bytes());
     }
 
     #[test]
@@ -1241,16 +1288,14 @@ mod tests {
             format!("formal: digest stale: kani-i3: {MACHINES}"),
         ];
         // A record that holds `absent`, or `unreadable` itself, never reads current for a file it never read.
-        for (record, also) in [
-            (&absent, None),
-            (&render(&entries), None),
-            (&render(&entries), Some(file_line())),
+        let unreadable = render(&entries);
+        for (text, also) in [
+            (absent.as_str(), None),
+            (&unreadable, None),
+            (&format!("{unreadable}\n"), Some(file_line())),
+            (unreadable.strip_suffix('\n').unwrap(), Some(file_line())),
         ] {
-            let text = match also {
-                Some(_) => record.replace("\n]\n", "\n]\n\n"),
-                None => record.clone(),
-            };
-            tree.write(RECORD, &text);
+            tree.write(RECORD, text);
             let mut wanted = stale_lines.clone();
             wanted.extend(also);
             assert_eq!(run(&tree, Mode::Full, |_| Verdict::Pass), (1, wanted));
