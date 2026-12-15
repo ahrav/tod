@@ -793,6 +793,48 @@ fn open_refuses_an_engine_file_with_a_second_link() {
     case.remove();
 }
 
+/// When `open` succeeds on a store at form level 1, it commits the change to level 2 before returning a
+/// handle. `open` returns `NotRegularFile` for such a store whose log shares its inode with a file outside
+/// the store directory. The linked file keeps its bytes, the store file keeps level 1, and both directories
+/// keep their entries.
+#[test]
+fn open_refuses_a_level_1_store_whose_log_has_a_second_link() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link-level-1",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let file = dir.join(FILE_NAME);
+    Connection::open(&file)
+        .and_then(|connection| connection.execute_batch("UPDATE meta SET form_level = 1"))
+        .expect("lower the form level");
+    assert_eq!(
+        layout_of(&file),
+        (pinned_schema(), 2, (1, 2, 1, 0)),
+        "the fixture stands at form level 1"
+    );
+    let bytes = vec![0x5a_u8; 8192];
+    let outside = case.store("outside");
+    owner_store(&outside, &bytes);
+    let linked = outside.join(FILE_NAME);
+    fs::hard_link(&linked, dir.join(format!("{FILE_NAME}-wal"))).expect("link the log's name");
+    let links = fs::metadata(&linked).expect("read the linked file").nlink();
+    assert_eq!(links, 2, "the fixture's count of links");
+    let before = [&dir, &outside].map(|at| identities(at));
+    let opened = SqliteStore::open(&dir, clock());
+    let found = fs::read(&linked).expect("read the linked file");
+    assert!(
+        found == bytes,
+        "the linked file changed, to {} bytes",
+        found.len()
+    );
+    assert_eq!(opened.expect_err("a linked log"), OpenError::NotRegularFile);
+    assert_eq!([&dir, &outside].map(|at| identities(at)), before);
+    case.remove();
+}
+
 #[test]
 fn open_admits_a_store_file_with_a_second_link() {
     let mut case = scratch::Scratch::new(
