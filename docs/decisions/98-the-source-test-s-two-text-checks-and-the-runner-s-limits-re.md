@@ -15,10 +15,11 @@ source test's description wider or narrower than its code in places, and the fol
 which builds on the runner.
 
 **Two text checks.** The crate's tests read `crates/tod-core/src/proofs.rs` as text and compile nothing, in two
-checks that stand apart. The first, the helper `enrolled_harness`, finds one harness: its attribute run is the
-consecutive lines that start with `#[` above the header line `fn <name>() {`; the scan skips one blank line
-between the run and the header and stops at a second blank line or at a comment line, so an attribute above
-either stands outside the run. The body is a textual slice: it ends at the first literal line feed, closing
+checks that stand apart, beside the literal scan of the next paragraph but one. The first, the helper
+`enrolled_harness`, finds one harness: its attribute run is the consecutive lines that start with `#[` above the
+header line `fn <name>() {`; the scan skips one blank line between the run and the header and stops at a second
+blank line or at a comment line, and a line that starts with `#` after its indent and stands between the
+previous item's closing line and the header outside the run is refused. The body is a textual slice: it ends at the first literal line feed, closing
 brace, line feed after the header line, or at once where the header line is followed directly by a line that is
 a closing brace (an empty body). The helper requires one header, exactly one proof attribute in the run, at most
 one run line that is exactly `#[kani::unwind(<n>)]` for digits `n`, and the name once in the file; it refuses
@@ -28,23 +29,35 @@ row's text bounded to the row from its id line to the next row's start, and each
 object of the row (`mutant.expect`, `statement.text`), with an object or member that stands twice refused: the
 cover count; the unwind setting, the digits of the run's unwind line, or no loop where the run holds none; the
 number of assumptions; each row's mutant message, as the quoted message, once in the body; and each row's fixed
-statement block once, line by line with the lines trimmed, where an empty block is refused. One test-only reader
+statement block once, line by line with the lines trimmed, where an empty block is refused and the text's
+escapes are decoded only as `\n`, `\"`, `\\` and `\/`, the ledger's own, with any other refused. The counts read the
+spellings `kani::cover!(` and `kani::assume(`; a `cover` or an `assume` in the body apart from such a spelling
+(a parenthesized callee, a comment between the name and its parentheses, a string) is refused, and an alias or
+a macro that expands to either stays unread. The readers take the ledger's canonical layout, which the contract
+file holds: an object at the row's indent of three spaces and a member at four; a key in another spelling or
+indent stands outside them. The witness test reads each Kani row's `witness.expect` the same way and compares
+the whole value with the lane's pinned cover sentence. One test-only reader
 gives each ledger row's text and requires one `kind` line a row and no id twice.
 
-**Controls.** Each check of the oracle refuses its own change of the `kani-i2` harness: a cover removed, a
-third assumption, the unwind setting 76 in place of 75, the state row's message twice on its line, the same
-message in a one-line assertion, and a line of the identity row's fixed block changed. A ledger whose identity
-row holds its statement, or its statement and its mutant, under another key fails the oracle on that row, where
-a reader of the ledger's tail would have read the state row's text; so does a row whose `expect` or `text`
-member moved to a later sibling object, two mutant or two statement objects, and an empty statement text. The
+**Controls.** These checks of the oracle each refuse their own change of the `kani-i2` harness: a cover removed,
+a third assumption, the unwind setting 76 in place of 75, the state row's message twice on its line, the same
+message in a one-line assertion, a line of the identity row's fixed block changed, and an assumption or a cover
+spelled apart from its call. A ledger whose identity row holds its statement, or its statement and its mutant,
+under another key fails the oracle on that row, where a reader of the ledger's tail would have read the state
+row's text; so does a row whose `expect` or `text` member moved to a later sibling object, two mutant or two
+statement objects, two `expect` or two `text` members in one object, an empty statement text, an escape the
+ledger does not use, and a mutant message the body lacks. The
 helper refuses, each by its own line: the proof attribute moved to a shadow at the file's end or directly above
 another function, inside a block comment, twice in the run, and a forbidden attribute (`#[should_panic]`) or a
-configuration (`#[cfg(any())]`) on a run line of its own; an unwind line followed by a configuration, a
+configuration (`#[cfg(any())]`) on a run line of its own; an attribute above a comment line, above two blank
+lines or behind an indent, beside a proof attribute in the run; an unwind line followed by a configuration, a
 comment's end or a line comment, an unwind attribute with no digits or with other text, and two unwind lines;
 the proof attribute above two blank lines or a comment line; two headers; a body with no closing brace; and the
 name a second time elsewhere in the file.
 
-**What the two checks leave open.** These layouts pass both text checks; at run time a layout that hides the
+**What the two checks leave open.** These layouts pass both text checks; the literal scan below refuses a `/*`
+outside a string, so it refuses the two block-comment layouts in the list, and the rest pass it too. At run
+time a layout that hides the
 enrolled function from the compiler leaves the prover's filter no harness, which rule 6 reads as an incomplete
 run, unless another compiled proof's qualified path holds the name:
 
@@ -76,10 +89,11 @@ them.
 
 **Limits restored.** Every assertion and cover message of the harness file stands on one line with no control
 character, and a unit test scans the file's string literals for it. The file holds no backslash, character
-literal, block comment or raw string, so the scan refuses whole each escape that can spell a line break or a
-control character (`\n`, `\r`, `\t`, `\0`, and any `\x` or `\u{` escape) and the raw-string opener `r#`;
-outside a string and a line comment it refuses a `'` and a `/*`, whose text it does not read; inside a string
-it refuses a line feed, an escaped line feed, any other control character, and a string still open at the end.
+literal, block comment or raw string, so the scan refuses every backslash, naming each escape that can spell a
+line break or a control character (`\n`, `\r`, `\t`, `\0`, and any `\x` or `\u{` escape), and the raw-string
+opener `r#`; a hashless raw string then reads as a cooked one. Outside a string and a line comment it refuses a
+`'` and a `/*`, whose text it does not read; inside a string it refuses a line feed, any other control
+character, and a string still open at the end.
 The reader matches a failed check's message on one line, and the launcher answers 2 for a control character in
 a FAIL detail. The scan reads the harness file's source alone: a message that a macro builds or that the code
 the harnesses call prints stands outside it. A check that is unreachable in called code, outside a function of the harness file, passes rule 10 by its
@@ -101,5 +115,8 @@ through `formal::plain`, the guard of the manifests' read: a readable UTF-8 regu
 symlink-free path below the canonical root, the path given relative, of plain components alone. A pin file
 behind a link, a directory in its place, or one under a linked directory gives no pin, and so
 `UNRUN no pin for <tool>` on each lane. Every mode, `--line` among them, reads the pin file through one call,
-`formal::project`, in `main`; the guard's test calls that function on a temporary tree for each case, and that
-`main` calls it for every mode rests on the code, since the build-time root admits no second root.
+`formal::project`, in `main`, and a `--record` run reads it a second time through the same call behind its last
+lane. The guard's test calls that function on a temporary tree for each case; that each read goes through it
+rests on the code, since the build-time root admits no second root. The guard reads a path that stays in place
+while it runs: it checks the path by name and then opens it by name, so a link or a special file put there
+between the two is outside what it refuses, as the runner's rule of an unchanged checkout states.

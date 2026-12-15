@@ -14,7 +14,8 @@ December: pass, hold, hold) named one change, which the two holding seats share 
 hands the form check the runner's standard output as the runner wrote it. The text below is the fifth text with
 that change, the landed text.
 
-**The form check.** `cargo xtask formal --line <lane>` reads its standard input whole and ends with status 0,
+**The form check.** `cargo xtask formal --line <lane>` reads its standard input, at most 1 MiB (1,048,576 bytes,
+eight times the longest line the launcher can hand it), and ends with status 0,
 printing the verdict word `pass`, `FAIL` or `UNRUN` on standard output, only where the input is valid UTF-8 and
 exactly one line with its line feed, with no control character in the line: the lane's claim prefix as the
 runner renders it from the lane table and the pins, followed by `pass`, `FAIL`, `FAIL <detail>` or
@@ -22,7 +23,10 @@ runner renders it from the lane table and the pins, followed by `pass`, `FAIL`, 
 since rule 2 gives a prefix that names a tool unpinned `UNRUN` first. A bare `FAIL`, which the runner never
 renders (its FAIL line holds the space behind the word), is taken at status 1 as the fourth text took it, so a
 retained case keeps its answer. Any other input, and a lane that the table does not hold, ends with one line on
-standard error and status 2, and so does a failed write of the word. The check's status 0 says that the line is
+standard error and status 2: for an input, the line names the first rule it breaks in a fixed text that echoes
+none of its bytes (not UTF-8, no final line feed, a control character or a second line, another claim prefix,
+another verdict, pass or FAIL behind an unpinned tool, an input over the limit, a failed read). A failed write
+of the word ends 2 with a line of its own, `formal: the verdict word of the lane <lane> not written`. The check's status 0 says that the line is
 in form, whatever its verdict, and nothing on whether the lane passed. The check compares bytes, so the
 caller's locale has no part in it. The command line's selector parses `--line` beside `--row` and `--record`,
 behind the checkout's refusal; the check reads the pin file through the one call that every mode uses, and
@@ -38,7 +42,12 @@ keeps the rule above. The launcher of `97-one-runner-cargo-xtask-formal.md` call
 names a lane for: `--row <row id>`, then `--line <lane>`. The pin-value rule of
 `97-read-verdicts-only-from-complete-text-results.md` becomes: a pin entry whose version holds a control
 character, a NUL among them, supplies no pin, so the versions field of a lane's line holds no control character
-from the pin file.
+from the pin file (the digest record's entry narrows it to printable ASCII with no quote and no backslash), and
+a tool name that two entries hold supplies no pin, whatever their versions. The host sentences of
+`98-the-model-s-lane-runs-decision-7-s-check-in-a-scratch-direct.md` (an `UNRUN` line and status 2 where no lane
+failed) and of `97-the-runner-reads-its-pins-from-the-project-file-and-probes-e.md` (`UNRUN kani absent` on
+each lane and status 2) hold for a `--row` run; a full or `--record` run gives 1 first where a lane fails, a
+record line reads stale or a file changed during the run.
 
 **The text.** The landed text keeps the fourth text's first twelve lines. Line 13 keeps the runner's captured
 output whole as `raw`, with the capture's sentinel removed and nothing else, and strips one final line feed from
@@ -52,7 +61,8 @@ word=$(printf '%s' "$raw" | cargo xtask formal --line "$lane") || exit 2
 case "$status $word" in '0 pass') exit 0 ;; '1 FAIL') exit 1 ;; *) exit 2 ;; esac
 ```
 
-No byte is added to or taken from the runner's standard output between the first call and the second. The text
+No byte is added to or taken from the shell's capture of the runner's standard output between the first call
+and the second; the capture itself drops a byte 0, as "What it leaves" states. The text
 holds 17 lines, inside the bound `sh_max_lines` of `languages.toml`, and stays POSIX sh. Its sha256 moves from
 `d0e6814f65f0f6ea2c901cfb18338ecae17cb9eb3beaf6893f67e600f36c5c4e`, the fourth text, to
 `b1569620d85345b66bd6086836a8671ebdacb182db864ca8c875f3771aaeee88`, the landed text. The fifth text as first

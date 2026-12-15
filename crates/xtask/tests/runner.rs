@@ -536,7 +536,7 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
         ),
         (
             &["formal", "--line", "kani-i3"],
-            "formal: no line of the lane kani-i3 in the runner's form\n",
+            "formal: no line of the lane kani-i3 in the runner's form: no final line feed\n",
         ),
     ] {
         let command = || {
@@ -558,18 +558,13 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
             assert_eq!(output.status.code(), Some(2), "{args:?}, {shown}");
             assert!(output.stdout.is_empty(), "{args:?}, {shown}");
         };
-        let read_only = fs::File::open(root().join("Cargo.toml")).unwrap();
-        refused_into(read_only.into(), "a read-only file");
-        let full = fs::OpenOptions::new().write(true).open("/dev/full");
-        assert!(
-            full.is_ok() || !cfg!(target_os = "linux"),
-            "/dev/full opens on Linux"
-        );
-        if let Ok(full) = full {
+        // The read end of a pipe is a descriptor open for reading alone; once it is gone, the write end has no
+        // reader.
+        let (reader, writer) = std::io::pipe().unwrap();
+        refused_into(reader.into(), "the read end of a pipe");
+        if let Some(full) = dev_full() {
             refused_into(full.into(), "/dev/full");
         }
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
         refused_into(writer.into(), "a pipe with no reader");
     }
     assert_eq!(record_bytes(), record);
@@ -1252,6 +1247,16 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
     }
 }
 
+/// `/dev/full`, which opens on Linux, where the case requires it, and may open elsewhere.
+fn dev_full() -> Option<fs::File> {
+    let full = fs::OpenOptions::new().write(true).open("/dev/full");
+    assert!(
+        full.is_ok() || !cfg!(target_os = "linux"),
+        "/dev/full opens on Linux"
+    );
+    full.ok()
+}
+
 /// The checkout's digest record as it stands, or `None` where the tree holds no entry at its name. Its type is
 /// read first, so the case fails on a name that holds no regular file and never opens it.
 fn record_bytes() -> Option<Vec<u8>> {
@@ -1421,7 +1426,9 @@ fn the_line_check_judges_its_standard_input_and_starts_no_tool() {
         drop(stdin);
         child.wait_with_output().unwrap()
     };
-    let refusal = |lane: &str| format!("formal: no line of the lane {lane} in the runner's form\n");
+    let refusal = |lane: &str, cause: &str| {
+        format!("formal: no line of the lane {lane} in the runner's form: {cause}\n")
+    };
     for (lane, input, word) in [
         ("kani-i3", format!("{PREFIX}pass\n"), "pass\n"),
         ("kani-i3", format!("{PREFIX}FAIL \"x\"\n"), "FAIL\n"),
@@ -1433,33 +1440,48 @@ fn the_line_check_judges_its_standard_input_and_starts_no_tool() {
         assert!(output.stderr.is_empty(), "{input}: {output:?}");
         assert_eq!(output.status.code(), Some(0), "{input}");
     }
-    for (lane, input) in [
-        ("kani-i3", format!("{PREFIX}pass")),
-        ("kani-i3", format!("{MODEL_PREFIX}pass\n")),
-        ("model", format!("{MODEL_PREFIX}pass\n\n")),
-        ("kani-i3", String::new()),
+    for (lane, input, cause) in [
+        ("kani-i3", format!("{PREFIX}pass"), "no final line feed"),
+        (
+            "kani-i3",
+            format!("{MODEL_PREFIX}pass\n"),
+            "another claim prefix",
+        ),
+        (
+            "model",
+            format!("{MODEL_PREFIX}pass\n\n"),
+            "a control character or a second line",
+        ),
+        ("kani-i3", String::new(), "no final line feed"),
+        ("kani-i3", format!("{PREFIX}passed\n"), "another verdict"),
     ] {
         let output = check(lane, &input, None);
         assert!(output.stdout.is_empty(), "{input:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            refusal(lane),
+            refusal(lane, cause),
             "{input:?}"
         );
         assert_eq!(output.status.code(), Some(2), "{input:?}");
     }
-    let full = fs::OpenOptions::new().write(true).open("/dev/full");
-    assert!(
-        full.is_ok() || !cfg!(target_os = "linux"),
-        "/dev/full opens on Linux"
-    );
-    if let Ok(full) = full {
-        let output = check("kani-i3", &format!("{PREFIX}pass\n"), Some(full.into()));
+    // A word that standard output does not take ends 2 with its own line, behind a full device where one opens
+    // and behind a pipe whose read end is gone before the child starts.
+    let unwritten = "formal: the verdict word of the lane kani-i3 not written\n";
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let sinks: Vec<Stdio> = dev_full()
+        .map(Stdio::from)
+        .into_iter()
+        .chain([writer.into()])
+        .collect();
+    for sink in sinks {
+        let output = check("kani-i3", &format!("{PREFIX}pass\n"), Some(sink));
         assert_eq!(
             output.status.code(),
             Some(2),
             "a word that standard output does not take"
         );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), unwritten);
     }
     assert!(stand.calls().is_empty() && stand.quint_calls().is_empty());
     assert!(!missing.exists());

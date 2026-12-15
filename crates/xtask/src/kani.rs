@@ -463,10 +463,11 @@ mod tests {
 
     /// The first refusal of a scan that keeps each string literal of the harness file on one line with no
     /// control character, or `None`. The harness file holds no backslash, character literal, block comment or
-    /// raw string, so the scan refuses whole each escape that can spell a line break or a control character
-    /// (`\n`, `\r`, `\t`, `\0`, any `\x` or `\u{` escape) and the raw-string opener `r#`; outside a string
-    /// and a line comment it refuses a `'` and a `/*`, whose text it does not read; inside a string it refuses a
-    /// line feed, an escaped line feed and any other control character, and a string still open at the end. The
+    /// raw string, so the scan refuses every backslash, naming each escape that can spell a line break or a
+    /// control character (`\n`, `\r`, `\t`, `\0`, any `\x` or `\u{` escape), and the raw-string opener
+    /// `r#`; a hashless raw string then reads as a cooked one. Outside a string and a line comment it refuses a
+    /// `'` and a `/*`, whose text it does not read; inside a string it refuses a line feed and any other control
+    /// character, and a string still open at the end. The
     /// reader matches a failed check's message on one line, and the launcher answers 2 for a control character
     /// in a FAIL detail. The scan reads the harness file's source alone: a message that a macro builds or that
     /// called code prints stands outside it.
@@ -475,12 +476,14 @@ mod tests {
         if let Some(spelling) = spellings.iter().find(|s| text.contains(**s)) {
             return Some(format!("the spelling {spelling}"));
         }
+        if text.contains('\\') {
+            return Some("a backslash".to_string());
+        }
         let (mut chars, mut line, mut string) = (text.chars().peekable(), 1, false);
         while let Some(c) = chars.next() {
             let at = |what: &str| Some(format!("{what} on line {line}"));
             match c {
                 '"' => string = !string,
-                '\\' if string && chars.next() == Some('\n') => return at("an escaped line feed"),
                 '\n' if string => return at("a string open at the line feed"),
                 '\n' => line += 1,
                 c if string && c.is_control() => return at("a control character"),
@@ -552,8 +555,12 @@ mod tests {
             Some("a block comment on line 1".to_string())
         );
         let continued = "        assert!(ok, \"i3: settled wait \\\n            refuses\");\n";
-        let escaped = Some("an escaped line feed on line 1".to_string());
-        assert_eq!(message_break(continued), escaped);
+        let backslash = Some("a backslash".to_string());
+        assert_eq!(message_break(continued), backslash);
+        let raw_ended = "        let _ = r\"\\\"; assert!(ok, \"i3: a\n b\"); // \"\n";
+        assert_eq!(message_break(raw_ended), backslash);
+        let raw_tab = "        assert!(ok, r\"i3: a\\\tb\");\n";
+        assert_eq!(message_break(raw_tab), backslash);
         for control in ['\t', '\r', '\u{1b}', '\u{85}'] {
             let held = message.replace("wait ", &format!("wait{control}"));
             let found = Some("a control character on line 1".to_string());

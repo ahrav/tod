@@ -109,43 +109,65 @@ pub fn run(
     pins: &[(&str, &str)],
     lane: impl FnMut(&Lane) -> Verdict,
 ) -> (u8, Vec<String>) {
-    let before = (mode != Mode::Row).then(|| digests::entries(pins, root));
+    let records = matches!(mode, Mode::Full | Mode::Record);
+    let before = records.then(|| digests::entries(pins, root));
     let verdicts: Vec<Verdict> = lanes.iter().map(lane).collect();
     let records = match (mode, before) {
         (Mode::Record, Some(before)) => {
             let after = digests::entries(&self::pins(&project(root)), root);
             digests::record(root, lanes, &verdicts, &before, &after)
         }
-        (_, Some(before)) => digests::compare(root, &before),
-        (_, None) => return (status(&verdicts, false, false), Vec::new()),
+        (Mode::Full, Some(before)) => digests::compare(root, &before),
+        (Mode::Full | Mode::Record | Mode::Row | Mode::Line, _) => {
+            return (status(&verdicts, false, false), Vec::new());
+        }
     };
     let status = status(&verdicts, records.stale, records.unwritten);
     (status, records.lines)
 }
 
 /// The pin file's text, read through the manifests' guard `plain`; empty, so no pin, where that read refuses
-/// it. Every mode reads the pin file through this one call in `main`.
+/// it. Every read of the pin file is a call of `project`: `main` makes one for every mode, and a `--record` run
+/// makes a second behind its last lane, for the rendering the write compares.
 pub fn project(root: &Path) -> String {
     plain(root, PROJECT).unwrap_or_default()
 }
 
-/// `--line <lane>`: reads standard input whole, after the command line's refusals, and prints the verdict word
-/// where it is one line of `lane` in the runner's form, `line_word`, with status 0; else one line on standard
-/// error and status 2.
+/// The most bytes `--line` reads from standard input; the launcher hands it at most 131,072, since its print of
+/// a longer line ends 2 first.
+const LINE_LIMIT: u64 = 1 << 20;
+
+/// `--line <lane>`: reads standard input, after the command line's refusals, and prints the verdict word where
+/// it is one line of `lane` in the runner's form, `line_form`, with status 0; else one line on standard error
+/// that names the cause, and status 2, as for a failed write of the word.
 fn line_check(lane: &Lane, pins: &[(&str, &str)]) -> u8 {
-    let mut input = Vec::new();
-    let read = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
-    match read.ok().and(line_word(lane, pins, &input)) {
-        Some(word) => match writeln!(std::io::stdout(), "{word}") {
-            Ok(()) => 0,
-            Err(_) => 2,
+    let name = lane.name;
+    let form = line_input(std::io::stdin().lock()).and_then(|input| {
+        line_form(lane, pins, &input)
+            .map_err(|cause| format!("no line of the lane {name} in the runner's form: {cause}"))
+    });
+    let refusal = match form {
+        Ok(word) => match writeln!(std::io::stdout(), "{word}") {
+            Ok(()) => return 0,
+            Err(_) => format!("the verdict word of the lane {name} not written"),
         },
-        None => {
-            let name = lane.name;
-            let refusal = format!("formal: no line of the lane {name} in the runner's form");
-            let _ = writeln!(std::io::stderr(), "{refusal}");
-            2
+        Err(refusal) => refusal,
+    };
+    let _ = writeln!(std::io::stderr(), "formal: {refusal}");
+    2
+}
+
+/// At most `LINE_LIMIT` bytes of `reader`, read to its end, or the cause that refuses them: an input over the
+/// limit, which is never judged by a prefix, or a failed read.
+fn line_input(reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    let mut input = Vec::new();
+    let read = std::io::Read::read_to_end(&mut reader.take(LINE_LIMIT + 1), &mut input);
+    match read {
+        Err(error) => Err(format!("standard input not read: {error}")),
+        Ok(_) if input.len() as u64 > LINE_LIMIT => {
+            Err(format!("standard input over {LINE_LIMIT} bytes"))
         }
+        Ok(_) => Ok(input),
     }
 }
 
@@ -153,20 +175,31 @@ fn line_check(lane: &Lane, pins: &[(&str, &str)]) -> u8 {
 /// pins, followed by `pass`, `FAIL`, `FAIL <detail>` or `UNRUN <cause>` with a non-empty cause, and one line
 /// feed, with the input valid UTF-8 and no control character in the line; `pass` and `FAIL` only where each of
 /// the lane's tools has a pin, since rule 2 reads `UNRUN` first. A bare `FAIL`, which `Verdict::text` never
-/// renders, is taken as the launcher's fourth text took it. `None` for any other bytes.
-pub fn line_word(lane: &Lane, pins: &[(&str, &str)], input: &[u8]) -> Option<&'static str> {
-    let line = std::str::from_utf8(input).ok()?.strip_suffix('\n')?;
+/// renders, is taken as the launcher's fourth text took it. Any other bytes give the fixed text of the first
+/// rule they break, which echoes none of them.
+pub fn line_form(
+    lane: &Lane,
+    pins: &[(&str, &str)],
+    input: &[u8],
+) -> Result<&'static str, &'static str> {
+    let text = std::str::from_utf8(input).map_err(|_| "not UTF-8")?;
+    let line = text.strip_suffix('\n').ok_or("no final line feed")?;
     if line.contains(char::is_control) {
-        return None;
+        return Err("a control character or a second line");
     }
-    let verdict = line.strip_prefix(&prefix(lane, pins))?;
-    let pinned = no_pin(lane.tools, pins).is_none();
-    match verdict.split_once(' ') {
-        None if pinned && verdict == "pass" => Some("pass"),
-        None if pinned && verdict == "FAIL" => Some("FAIL"),
-        Some(("FAIL", _)) if pinned => Some("FAIL"),
-        Some(("UNRUN", cause)) if !cause.is_empty() => Some("UNRUN"),
-        _ => None,
+    let verdict = line
+        .strip_prefix(&prefix(lane, pins))
+        .ok_or("another claim prefix")?;
+    let word = match verdict.split_once(' ') {
+        None if verdict == "pass" => "pass",
+        None if verdict == "FAIL" => "FAIL",
+        Some(("FAIL", _)) => "FAIL",
+        Some(("UNRUN", cause)) if !cause.is_empty() => return Ok("UNRUN"),
+        _ => return Err("another verdict"),
+    };
+    match no_pin(lane.tools, pins) {
+        Some(_) => Err("pass or FAIL behind an unpinned tool"),
+        None => Ok(word),
     }
 }
 
@@ -244,13 +277,23 @@ pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
 
 /// The pins: the lines behind the line `tools:` while each starts `  - `, each split at its first space
 /// into a name and a version; a version that is empty or not `digests::plain` (printable ASCII with no quote
-/// and no backslash) gives no pin, so a lane's line holds no control character from the pin file.
+/// and no backslash) gives no pin, so a lane's line holds no control character from the pin file. A name that
+/// two entries hold gives no pin, whatever their versions, so no entry stands in for another.
 pub fn pins(project: &str) -> Vec<(&str, &str)> {
-    project
+    let entries: Vec<&str> = project
         .lines()
         .skip_while(|line| *line != "tools:")
         .skip(1)
         .map_while(|line| line.strip_prefix("  - "))
+        .collect();
+    fn name(entry: &str) -> &str {
+        entry.split_once(' ').map_or(entry, |(name, _)| name)
+    }
+    let once = |entry: &str| entries.iter().filter(|e| name(e) == name(entry)).count() == 1;
+    entries
+        .iter()
+        .copied()
+        .filter(|entry| once(entry))
         .filter_map(|pin| pin.split_once(' '))
         .filter(|(_, version)| !version.is_empty() && digests::plain(version))
         .collect()
@@ -278,8 +321,8 @@ enum Place {
     Run,
 }
 
-/// Rules 3 and 4 over the version lines of `place`, `None` where the probe did not start or ended nonzero. A
-/// missing line reads `<tool> absent` in the probe and `<tool> absent from the command's standard output` in a
+/// Rules 3 and 4 over the version lines of `probe`, the standard output of `place`, which is `None` where the
+/// probe did not start or ended nonzero and then reads as a stream with no version line. A missing line reads `<tool> absent` in the probe and `<tool> absent from the command's standard output` in a
 /// run, since only the worker's setup was measured to print the version lines at a harness run's head. A tool
 /// with no pin reads `no pin for <tool>`, which rule 2 decides first on every lane.
 fn probe_cause(
@@ -410,6 +453,14 @@ mod tests {
         probe_cause(&["kani", "cbmc"], PINS, probe, Place::Probe)
     }
 
+    fn line_word(lane: &Lane, pins: &[(&str, &str)], input: &[u8]) -> Option<&'static str> {
+        line_form(lane, pins, input).ok()
+    }
+
+    fn words(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
     #[test]
     fn a_pass_prints_the_four_lane_lines() {
         let lines: Vec<String> = LANES
@@ -460,6 +511,7 @@ mod tests {
                 format!("{prefix}FAIL x\ry\n"),
                 format!("{prefix}FAIL x\u{1}y\n"),
                 format!("{prefix}FAIL x\ty\n"),
+                format!("{prefix}FAIL x\u{85}y\n"),
                 format!(" {prefix}pass\n"),
                 format!("{}pass\n", super::prefix(other, PINS)),
                 format!("{off_pin}pass\n"),
@@ -468,9 +520,27 @@ mod tests {
             }
             let invalid = [prefix.as_bytes(), b"FAIL \xff\n"].concat();
             assert_eq!(line_word(lane, PINS, &invalid), None);
+            // Each refusal names the first rule its bytes break, in a fixed text.
+            for (input, cause) in [
+                (invalid, "not UTF-8"),
+                (format!("{prefix}pass").into_bytes(), "no final line feed"),
+                (
+                    format!("{prefix}FAIL x\ty\n").into_bytes(),
+                    "a control character or a second line",
+                ),
+                (
+                    format!("{prefix}pass\n\n").into_bytes(),
+                    "a control character or a second line",
+                ),
+                (
+                    format!("{off_pin}pass\n").into_bytes(),
+                    "another claim prefix",
+                ),
+                (format!("{prefix}passed\n").into_bytes(), "another verdict"),
+            ] {
+                assert_eq!(line_form(lane, PINS, &input), Err(cause), "{input:?}");
+            }
         }
-        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(main(&words(&["formal", "--line", "kani-i9"])), 2);
         assert_eq!(
             select(&words(&["formal", "--line"])).err(),
             Some(USAGE.to_string())
@@ -518,13 +588,21 @@ mod tests {
             }
             let unpinned = lane.tools[1];
             let partial: Vec<_> = PINS.iter().copied().filter(|p| p.0 != unpinned).collect();
-            for pins in [&[][..], &partial] {
+            let first: Vec<_> = PINS
+                .iter()
+                .copied()
+                .filter(|p| p.0 != lane.tools[0])
+                .collect();
+            for pins in [&[][..], &partial, &first] {
                 let unrun = Verdict::Unrun(no_pin(lane.tools, pins).unwrap());
                 assert_eq!(rendered(pins, &unrun).0, Some("UNRUN"), "{pins:?}");
                 for verdict in [Verdict::Pass, Verdict::Fail("\"a\"".into())] {
                     let (found, line) = rendered(pins, &verdict);
                     assert_eq!(found, None, "{line:?}");
                 }
+                let bare = prefix(lane, pins) + "FAIL\n";
+                let unpinned = Err("pass or FAIL behind an unpinned tool");
+                assert_eq!(line_form(lane, pins, bare.as_bytes()), unpinned, "{bare:?}");
             }
             let own: Vec<_> = PINS
                 .iter()
@@ -701,7 +779,6 @@ mod tests {
 
     #[test]
     fn a_refused_command_line_and_a_row_no_lane_judges_give_their_one_line() {
-        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let no_lane = |id: &str| Err(format!("formal: no lane judges the row {id}"));
         for id in ["model-code-link", "", "-x"] {
             assert_eq!(
@@ -729,10 +806,6 @@ mod tests {
                 ),
                 "{args:?}"
             );
-            // A form with `--record` runs through `main` in the binary tests alone, where no tool passes.
-            if !args.contains(&"--record") {
-                assert_eq!(main(&words(args)), 2, "{args:?}");
-            }
         }
         for (id, shown) in [
             ("a\nformal: kani-i3 x: pass", "a\\nformal: kani-i3 x: pass"),
@@ -741,7 +814,6 @@ mod tests {
         ] {
             let refusal = select(&words(&["formal", "--row", id])).err().unwrap();
             assert_eq!(refusal, format!("formal: no lane judges the row {shown}"));
-            assert_eq!(main(&words(&["formal", "--row", id])), 2);
         }
         let row = select(&words(&["formal", "--row", "i2-operation-state"])).unwrap();
         assert_eq!(
@@ -850,28 +922,55 @@ mod tests {
             };
             for id in lane.rows {
                 let text = ledger_row(ledger, id).unwrap();
-                assert_eq!(text.matches("\"witness\"").count(), 1, "{id}");
-                let witness = &text[text.find("\"witness\"").unwrap()..];
-                let expect =
-                    format!("\"expect\": \"{covers} of {covers} cover properties satisfied\"");
-                assert!(
-                    witness[..witness.find('}').unwrap()].contains(&expect),
-                    "{id}"
-                );
+                let expect = witness_expect(text, id);
+                let sentence = format!("{covers} of {covers} cover properties satisfied");
+                assert_eq!(expect, Ok(sentence), "{id}");
             }
         }
+        // The witness's `expect` is its own member, read whole: a second one, or a longer value, is refused.
+        let id = "i3-wait-settles-once";
+        let text = ledger_row(ledger, id).unwrap();
+        let witness = object(text, id, "witness").unwrap();
+        let line = &witness[witness.find("\n    \"expect\": \"").unwrap()..];
+        let doubled = text.replacen(witness, &format!("{witness},{line}"), 1);
+        assert_eq!(
+            witness_expect(&doubled, id),
+            Err(format!("{id}: 2 expect members"))
+        );
+        let longer = text.replacen(
+            "7 of 7 cover properties satisfied\"",
+            "7 of 7 cover properties satisfied, or\"",
+            1,
+        );
+        assert_ne!(
+            witness_expect(&longer, id),
+            Ok("7 of 7 cover properties satisfied".to_string())
+        );
+    }
+
+    /// The whole string value of the row's `witness.expect`, read through `object` and `member`.
+    fn witness_expect(row: &str, id: &str) -> Result<String, String> {
+        let expect = member(object(row, id, "witness")?, id, "expect")?;
+        let value = expect
+            .strip_suffix('"')
+            .filter(|value| !value.contains('"'));
+        value
+            .map(str::to_string)
+            .ok_or_else(|| format!("{id}: an expect with another end"))
     }
 
     /// Finds the function `harness` in `proofs`, read as text, and gives its attribute run and body, or the
     /// refusals it found. The attribute run is the consecutive lines that start with `#[` above the header line
     /// `fn <harness>() {`. The scan skips one blank line between the run and the header and stops at a second
-    /// blank line or at a comment line, so an attribute above either stands outside the run. The body is a
+    /// blank line or at a comment line; a line that starts with `#` after its indent and stands between the
+    /// previous item's closing line `}` and the header outside the run is refused. The body is a
     /// textual slice that ends at the first `\n}\n` after the header line, or at once where the header line is
     /// followed directly by a closing-brace line (an empty body). The helper requires one header, exactly one
     /// proof attribute in the run, at most one run line that is exactly `#[kani::unwind(<n>)]` for digits `n`,
     /// and the name once in `proofs`. It refuses any other run line whole, such as a configuration, a comment's
-    /// end or text behind an unwind attribute on its line, and a proof line apart from the run or inside a block
-    /// comment. A whole item hidden inside a block comment or behind a disabled configuration passes the helper;
+    /// end or text behind an unwind attribute on its line; a proof line that a block comment or a moved line
+    /// keeps out of the run leaves the run with no proof attribute, which is refused. A whole item hidden inside
+    /// a block comment or behind a disabled configuration passes the helper;
     /// at run time the prover's filter then matches no harness, which rule 6 reads as an incomplete run, unless
     /// another proof's qualified path holds the name.
     fn enrolled_harness<'a>(
@@ -898,8 +997,23 @@ mod tests {
             .take_while(|line| line.starts_with("#["))
             .collect();
         run.reverse();
+        let lines: Vec<&str> = before.lines().collect();
+        let gap = &lines[lines
+            .iter()
+            .rposition(|line| *line == "}")
+            .map_or(0, |n| n + 1)..];
+        let hashes = gap
+            .iter()
+            .filter(|line| line.trim_start().starts_with('#'))
+            .count();
         let proof = concat!("#[kani", "::proof]");
         let mut refusals = Vec::new();
+        if hashes != run.len() {
+            let outside = hashes - run.len();
+            refusals.push(format!(
+                "{harness}: {outside} attribute lines outside the run"
+            ));
+        }
         for line in &run {
             if *line != proof && unwind_of(line).is_none() {
                 refusals.push(format!("{harness}: the attribute {line}"));
@@ -960,7 +1074,9 @@ mod tests {
     /// the lane and to its ledger rows, each row's text bounded to the row and each field to its own object. It
     /// checks the cover count, the unwind setting of the run's unwind line, the number of assumptions, each
     /// row's mutant message as the quoted message, once in the body, and each row's fixed statement block once,
-    /// line by line with the lines trimmed.
+    /// line by line with the lines trimmed. Its counts read the spellings `kani::cover!(` and `kani::assume(`;
+    /// a `cover` or an `assume` in the body that stands apart from such a spelling, in a parenthesized callee,
+    /// behind a comment or in a string, is refused, and an alias or a macro that expands to either is unread.
     fn harness_text_cause(proofs: &str, ledger: &str, lane: &Lane) -> Result<(), String> {
         let Tool::Kani {
             harness, covers, ..
@@ -971,6 +1087,11 @@ mod tests {
         let (run, body) = enrolled_harness(proofs, harness).map_err(|r| r.join("; "))?;
         if body.matches("kani::cover!(").count() != covers as usize {
             return Err(format!("{harness}: the cover count"));
+        }
+        if body.matches("cover").count() != body.matches("kani::cover!(").count()
+            || body.matches("assume").count() != body.matches("kani::assume(").count()
+        {
+            return Err(format!("{harness}: a cover or an assumption spelled apart"));
         }
         let unwind = run.iter().find_map(|line| unwind_of(line));
         let loops = unwind.map_or("no loop".to_string(), |n| format!("unwind {n}"));
@@ -998,9 +1119,10 @@ mod tests {
             loop {
                 match json.next().ok_or_else(|| format!("{id}: an open text"))? {
                     '"' => break,
-                    '\\' => block.push(match json.next().unwrap_or('\\') {
-                        'n' => '\n',
-                        escaped => escaped,
+                    '\\' => block.push(match json.next() {
+                        Some('n') => '\n',
+                        Some(escaped @ ('"' | '\\' | '/')) => escaped,
+                        _ => return Err(format!("{id}: an escape the ledger does not use")),
                     }),
                     plain => block.push(plain),
                 }
@@ -1085,6 +1207,18 @@ mod tests {
             in_row(&identity.replacen(statement, &empty, 1)),
             no("an empty text")
         );
+        let twice = |members: &str, line: &str| {
+            let tail = &members[members.find(line).unwrap()..];
+            identity.replacen(members, &format!("{members},{tail}"), 1)
+        };
+        assert_eq!(in_row(&twice(mutant, expect)), no("2 expect members"));
+        assert_eq!(in_row(&twice(statement, text)), no("2 text members"));
+        let tab = statement.replacen("let [", "le\\t [", 1);
+        let escaped = no("an escape the ledger does not use");
+        assert_eq!(in_row(&identity.replacen(statement, &tab, 1)), escaped);
+        let lost = mutant.replacen("i2: distinct", "i2: lost", 1);
+        let missing = no("the message in kani_i2_operation_identity");
+        assert_eq!(in_row(&identity.replacen(mutant, &lost, 1)), missing);
         let header = "\nfn kani_i2_operation_identity() {\n";
         let (above, body) = proofs.split_once(header).unwrap();
         let state = ledger_row(ledger, "i2-operation-state").unwrap();
@@ -1122,6 +1256,18 @@ mod tests {
             (
                 body.replacen(first.trim(), &format!("{} // changed", first.trim()), 1),
                 format!("i2-operation-identity: the fixed block in {harness}"),
+            ),
+            (
+                format!("    (kani::assume)(true);\n{body}"),
+                format!("{harness}: a cover or an assumption spelled apart"),
+            ),
+            (
+                format!("    kani::assume // note\n    (true);\n{body}"),
+                format!("{harness}: a cover or an assumption spelled apart"),
+            ),
+            (
+                format!("    kani::cover !(true, \"i2: x\");\n{body}"),
+                format!("{harness}: a cover or an assumption spelled apart"),
             ),
         ] {
             let text = format!("{above}{header}{changed}");
@@ -1162,10 +1308,11 @@ mod tests {
             let named = format!("{before}{start}{after}\n// {harness}\n");
             let none = format!("{harness}: 0 proof attributes");
             let twice = format!("{harness}: the name 2 times");
+            let outside = format!("{harness}: 1 attribute lines outside the run");
             for (text, refusals) in [
                 (appended, vec![none.clone(), twice.clone()]),
                 (directly_above, vec![none.clone(), twice.clone()]),
-                (commented, vec![none]),
+                (commented, vec![outside, none]),
                 (doubled, vec![format!("{harness}: 2 proof attributes")]),
                 (
                     forbidden,
@@ -1212,11 +1359,27 @@ mod tests {
         assert_eq!(enrolled_harness(&twice, "h").err(), unwinds);
         let one_blank = format!("{proof}\n\nfn h() {{\n    work();\n}}\n");
         assert!(enrolled_harness(&one_blank, "h").is_ok());
-        let none = Some(vec!["h: 0 proof attributes".to_string()]);
+        let outside = |n: usize| format!("h: {n} attribute lines outside the run");
+        let none = Some(vec![outside(1), "h: 0 proof attributes".to_string()]);
         let two_blanks = format!("{proof}\n\n\nfn h() {{\n    work();\n}}\n");
         assert_eq!(enrolled_harness(&two_blanks, "h").err(), none);
         let commented = format!("{proof}\n// note\nfn h() {{\n    work();\n}}\n");
         assert_eq!(enrolled_harness(&commented, "h").err(), none);
+        // An attribute above a comment line, above two blank lines or behind an indent stands outside the run
+        // and is refused, beside a proof attribute in the run; the attributes of an item above do not count.
+        for (above_run, n) in [
+            ("#[kani::unwind(3)]\n// note\n", 1),
+            ("#[kani::unwind(3)]\n\n\n", 1),
+            ("    #[kani::solver(cadical)]\n", 1),
+            ("#[kani::solver(cadical)]\n#[cfg(any())]\n/// a\n", 2),
+        ] {
+            let text = format!("{above_run}{proof}\nfn h() {{\n    work();\n}}\n");
+            let refusal = Some(vec![outside(n)]);
+            assert_eq!(enrolled_harness(&text, "h").err(), refusal, "{above_run:?}");
+        }
+        let below_item =
+            format!("{proof}\n#[kani::unwind(3)]\nfn g() {{\n}}\n{proof}\nfn h() {{\n}}\n");
+        assert!(enrolled_harness(&below_item, "h").is_ok());
         // A block comment that closes at the end of an unwind line leaves that line out of the exact form.
         let closed_on_unwind =
             format!("/*\n{proof}\n#[kani::unwind(75)] */\nfn h() {{\n    work();\n}}\n");
@@ -1271,8 +1434,12 @@ mod tests {
 
     /// Lists each regular file under `dir` by each entry's own file type: the walk enters a plain directory,
     /// lists a regular file and ends at any other entry, a link or a special file, with that entry's path,
-    /// unfollowed. The walk reads a tree that no other process changes while it runs.
+    /// unfollowed; `dir` itself must be a plain directory, and a link there ends the walk with its path. The
+    /// walk reads a tree that no other process changes while it runs.
     fn regular_files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), PathBuf> {
+        if !std::fs::symlink_metadata(dir).unwrap().is_dir() {
+            return Err(dir.to_path_buf());
+        }
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let kind = entry.file_type().unwrap();
@@ -1301,6 +1468,9 @@ mod tests {
         assert_eq!(found, std::slice::from_ref(&file));
         std::os::unix::fs::symlink(&sub, &link).unwrap();
         assert_eq!(regular_files(&dir, &mut Vec::new()), Err(link.clone()));
+        let mut behind = Vec::new();
+        assert_eq!(regular_files(&link, &mut behind), Err(link.clone()));
+        assert!(behind.is_empty());
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&sub).unwrap();
@@ -1553,12 +1723,48 @@ mod tests {
             let line = prefix(lane, &cbmc);
             assert!(!line.contains(char::is_control), "{line:?}");
         }
+        // A name that two entries hold gives no pin, in either order and where one version is no pin itself.
+        for (a, b) in [
+            ("0.68.0", "0.69.0"),
+            ("0.69.0", "0.68.0"),
+            ("0.68.0\t", "0.68.0"),
+            ("0.68.0", "0.68.0\t"),
+        ] {
+            let project = format!("tools:\n  - kani {a}\n  - cbmc 6.11.0\n  - kani {b}\n");
+            let held = pins(&project);
+            assert_eq!(held, [("cbmc", "6.11.0")], "{a:?} {b:?}");
+            assert_eq!(
+                no_pin(lane.tools, &held),
+                Some("no pin for kani".to_string())
+            );
+            let line = prefix(lane, &held) + "pass\n";
+            assert_eq!(line_word(lane, &held, line.as_bytes()), None);
+        }
+        assert_eq!(pins("tools:\n  - kani\n  - kani 0.68.0\n"), []);
     }
 
-    /// The pin file goes through `plain`, the guard of the manifests' read: `project`, the one read of the pin
-    /// file in `main` for every mode, gives the text of a regular file below the root, and an empty text, so no
-    /// pin, for a link, a directory, a linked directory on the path; `plain` refuses a path that is not
-    /// relative and plain, the canonical path of a file outside the root among them.
+    /// The form check reads at most `LINE_LIMIT` bytes and refuses a longer input whole.
+    #[test]
+    fn the_line_check_reads_at_most_its_limit_and_refuses_a_longer_input() {
+        use std::io::Read;
+        let at = line_input(std::io::repeat(b'a').take(LINE_LIMIT)).map(|input| input.len());
+        assert_eq!(at, Ok(LINE_LIMIT as usize));
+        let over = line_input(std::io::repeat(b'a').take(LINE_LIMIT + 1));
+        assert_eq!(over, Err(format!("standard input over {LINE_LIMIT} bytes")));
+        let endless = line_input(std::io::repeat(b'a'));
+        assert_eq!(
+            endless,
+            Err(format!("standard input over {LINE_LIMIT} bytes"))
+        );
+        let line = prefix(&LANES[1], PINS) + "pass\n";
+        assert_eq!(line_input(line.as_bytes()), Ok(line.clone().into_bytes()));
+    }
+
+    /// The pin file goes through `plain`, the guard of the manifests' read: `project`, which every read of the
+    /// pin file calls, gives the text of a regular file below the root, and an empty text, so no pin, for a
+    /// link, a directory, a linked directory on the path; `plain` refuses a path that is not relative and plain,
+    /// the canonical path of a file outside the root among them. The test calls the helper; that each mode
+    /// reads the pin file through it rests on the code.
     #[cfg(unix)]
     #[test]
     fn the_pin_file_is_read_only_as_a_plain_file_below_the_root() {
@@ -1570,9 +1776,7 @@ mod tests {
         std::fs::create_dir(dir.join("verification")).unwrap();
         let (real, pinned) = (dir.join("real.yaml"), "tools:\n  - kani 0.67.9\n");
         std::fs::write(&real, pinned).unwrap();
-        let outside = std::env::temp_dir().join(format!("{name}.yaml"));
-        std::fs::write(&outside, pinned).unwrap();
-        let outside = outside.canonicalize().unwrap();
+        let outside = real.canonicalize().unwrap();
         symlink(&real, dir.join(PROJECT)).unwrap();
         assert_eq!(project(&dir), "", "a link");
         std::fs::remove_file(dir.join(PROJECT)).unwrap();
@@ -1583,13 +1787,16 @@ mod tests {
         assert_eq!(project(&dir), pinned);
         assert_eq!(pins(&project(&dir)), [("kani", "0.67.9")]);
         assert_eq!(plain(&dir, "real.yaml").as_deref(), Some(pinned));
-        for path in [
-            outside.to_str().unwrap(),
-            "verification/../real.yaml",
-            "./real.yaml",
-        ] {
+        for path in ["verification/../real.yaml", "./real.yaml"] {
             assert_eq!(plain(&dir, path), None, "{path}");
         }
+        // The canonical path of a regular file outside the root that `plain` is given.
+        let inner = dir.join("verification");
+        assert_eq!(
+            plain(&inner, outside.to_str().unwrap()),
+            None,
+            "an absolute path"
+        );
         let other = dir.join("other");
         std::fs::rename(dir.join("verification"), &other).unwrap();
         symlink(&other, dir.join("verification")).unwrap();
@@ -1599,7 +1806,6 @@ mod tests {
         std::fs::remove_file(dir.join("verification")).unwrap();
         std::fs::remove_file(&real).unwrap();
         std::fs::remove_dir(&dir).unwrap();
-        std::fs::remove_file(&outside).unwrap();
     }
 
     #[test]

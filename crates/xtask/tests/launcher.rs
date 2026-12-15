@@ -391,7 +391,12 @@ fn the_launcher_answers_1_or_0_only_for_the_one_line_of_the_requested_rows_lane(
         layout.stand_in_cwd().is_some(),
         "the runner started for model-code-link"
     );
-    let a = layout.dir.join("a");
+    assert_eq!(
+        layout.line_call(),
+        None,
+        "a row with no lane ends before the check"
+    );
+    let a = fs::canonicalize(layout.dir.join("a")).unwrap();
     let model_call = Some((a, "4\nxtask\nformal\n--line\nmodel\n".to_string()));
     for row in ["model-i2", "model-i3", "model-i6"] {
         assert_eq!(run(row, MODEL_PASS, 0), Some(0), "{row}");
@@ -399,6 +404,26 @@ fn the_launcher_answers_1_or_0_only_for_the_one_line_of_the_requested_rows_lane(
         assert_eq!(run(row, PASS, 0), Some(2), "{row}");
     }
     assert_eq!(run("model-code-link", MODEL_PASS, 0), Some(2));
+    assert_eq!(
+        layout.line_call(),
+        None,
+        "a row with no lane ends before the check"
+    );
+    // The model lane's FAIL line, with the model reader's detail for a violation: 1 at status 1, 2 at 0.
+    let model_fail = MODEL_PASS.replace(": pass", ": FAIL violation of q_inv");
+    for shell in [&[][..], &["-e"][..]] {
+        for row in ["model-i2", "model-i3", "model-i6"] {
+            for (status, expected) in [(1, 1), (0, 2)] {
+                let run = layout.run(shell, &layout.dir, script, &[row], &model_fail, status);
+                let shown = format!("sh {shell:?}, {row}, runner status {status}");
+                assert_eq!(run.status.code(), Some(expected), "{shown}");
+                assert_eq!(
+                    String::from_utf8(run.stdout).unwrap(),
+                    format!("{model_fail}\n")
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -460,11 +485,12 @@ fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_la
     let script = layout.dir.join("a/verification/judges/formal.sh");
     let script = script.to_str().unwrap();
     let i3 = "i3-wait-settles-once";
+    let a = fs::canonicalize(layout.dir.join("a")).unwrap();
     for shell in [&[][..], &["-e"][..]] {
         let run = |row: &str, line: &str, status: i32| {
             let run = layout.run(shell, &layout.dir, script, &[row], line, status);
             let shown = format!("sh {shell:?}, {row}, runner status {status}, line {line:?}");
-            assert_eq!(layout.stand_in_cwd(), Some(layout.dir.join("a")), "{shown}");
+            assert_eq!(layout.stand_in_cwd(), Some(a.clone()), "{shown}");
             let stdout = String::from_utf8(run.stdout).unwrap();
             assert_eq!(stdout, runner_output(line), "{shown}");
             (run.status.code(), shown)
