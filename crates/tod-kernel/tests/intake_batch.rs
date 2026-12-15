@@ -4,10 +4,12 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{InMemoryRecordStore, RecordStore};
 use tod_core::records::{CompartmentId, ContentHash, Key, SourceId, WorkerId};
 use tod_kernel::{Kernel, KernelError};
@@ -21,6 +23,8 @@ enum Answer {
     Fail,
     /// The double stores every payload and answers one hash short.
     Short,
+    /// The double stores every payload and answers one hash more.
+    Long,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,17 +76,38 @@ impl BlobStore for Batches {
             .iter()
             .map(|bytes| self.inner.put(compartment, bytes))
             .collect::<Result<Vec<_>, _>>()?;
-        if answer == Answer::Short {
-            hashes.pop();
+        match answer {
+            Answer::Short => drop(hashes.pop()),
+            Answer::Long => hashes.push(ContentHash::of(b"a hash of no payload")),
+            Answer::Sound | Answer::Fail => {}
         }
         Ok(hashes)
     }
 }
 
-/// The rig, a further worker's kernel whose blob store is the double, and the double.
-fn fixture() -> (Rig, Kernel, Arc<Batches>) {
+/// The kernel's entropy, which counts its draws: each event id's mint draws once.
+struct Draws {
+    inner: Arc<dyn Entropy>,
+    drawn: AtomicUsize,
+}
+
+impl Entropy for Draws {
+    fn next_u128(&self) -> u128 {
+        self.drawn.fetch_add(1, Ordering::SeqCst);
+        self.inner.next_u128()
+    }
+}
+
+/// The rig, a further worker's kernel whose blob store is the double and whose entropy counts its draws, the
+/// double and the count.
+fn fixture() -> (Rig, Kernel, Arc<Batches>, Arc<Draws>) {
     let rig = Rig::new();
     let (mut ports, _) = rig.worker_ports();
+    let draws = Arc::new(Draws {
+        inner: ports.entropy.clone(),
+        drawn: AtomicUsize::new(0),
+    });
+    ports.entropy = draws.clone();
     let batches = Arc::new(Batches {
         inner: ports.blob_store.clone(),
         records: rig.worker_store(),
@@ -92,7 +117,7 @@ fn fixture() -> (Rig, Kernel, Arc<Batches>) {
     });
     ports.blob_store = batches.clone();
     let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
-    (rig, kernel, batches)
+    (rig, kernel, batches, draws)
 }
 
 fn push(rig: &Rig, keys: &[&str]) {
@@ -103,7 +128,7 @@ fn push(rig: &Rig, keys: &[&str]) {
 
 #[test]
 fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
-    let (rig, kernel, batches) = fixture();
+    let (rig, kernel, batches, _) = fixture();
     let home = CompartmentId::of(rig.scope);
     push(&rig, &["a", "b", "a", "c"]);
     let outcome = kernel.intake(&rig.source, 8).expect("the chunk commits");
@@ -135,8 +160,8 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
 
 #[test]
 fn a_failed_or_short_batch_fails_the_call_and_stores_nothing() {
-    for answer in [Answer::Fail, Answer::Short] {
-        let (rig, kernel, batches) = fixture();
+    for answer in [Answer::Fail, Answer::Short, Answer::Long] {
+        let (rig, kernel, batches, draws) = fixture();
         let cursor = Key::SourceCursor(rig.source.clone());
         let before = rig.row(&cursor);
         let acked = rig.ports.intake().acked(&rig.source);
@@ -148,6 +173,11 @@ fn a_failed_or_short_batch_fails_the_call_and_stores_nothing() {
             "{answer:?}: the call fails"
         );
         assert_eq!(locked(&batches.calls).len(), 1, "{answer:?}: one batch");
+        assert_eq!(
+            draws.drawn.load(Ordering::SeqCst),
+            0,
+            "{answer:?}: the failed batch draws no event id"
+        );
         assert_eq!(
             kernel.pending_events(&rig.source),
             Ok(Vec::new()),

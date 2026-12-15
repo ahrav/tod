@@ -2935,10 +2935,13 @@ mod batch {
         (dir, root)
     }
 
-    /// `adopted` hands `store` a connection on `at`'s file whose commit hook counts each commit and, where
-    /// `refuse` is set, turns it into a rollback; it returns the count.
+    /// `adopted` hands `store` a connection on `at`'s file with no busy timeout, whose commit hook counts each
+    /// commit and, where `refuse` is set, turns it into a rollback; it returns the count.
     fn adopted(store: &FsBlobStore, at: CompartmentId, refuse: bool) -> Arc<AtomicUsize> {
         let mut connection = open_file(&store.path(at)).expect("open the file");
+        connection
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("set no busy timeout");
         let commits = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&commits);
         connection
@@ -3012,11 +3015,19 @@ mod batch {
                 level,
                 "{durability:?}: the sync level reads back as the mode's"
             );
+            let writer = open_file(&store.path(at)).expect("open a second writer");
+            writer
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("hold the write lock");
             assert_eq!(
                 store.put_batch(at, &batch),
                 Ok(hashes(&batch)),
-                "{durability:?}"
+                "{durability:?}: a batch of stored payloads takes no write lock"
             );
+            writer
+                .execute_batch("ROLLBACK")
+                .expect("release the write lock");
+            drop(writer);
             for bytes in &batch {
                 assert_eq!(
                     store.get(at, &ContentHash::of(bytes)),
