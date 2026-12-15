@@ -25,6 +25,8 @@ pub struct Ran {
     pub repeated: usize,
     /// Applied commits handed to the commit record.
     pub recorded: usize,
+    /// The count includes calls to `Hooked::now` that return `Err`.
+    pub now: usize,
 }
 
 /// The function a hooked store calls with each transaction after that commit applied.
@@ -41,6 +43,7 @@ pub struct Hooked {
     after_get: Mutex<Vec<(Key, Hook)>>,
     get_fault: Mutex<Option<(Key, PortErrorKind)>>,
     gets: Mutex<Vec<Key>>,
+    lookups: Mutex<Vec<DeliveryId>>,
     clock_reads: Mutex<usize>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
@@ -76,6 +79,7 @@ impl Hooked {
             after_get: Mutex::new(vec![]),
             get_fault: Mutex::new(None),
             gets: Mutex::new(vec![]),
+            lookups: Mutex::new(vec![]),
             clock_reads: Mutex::new(0),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
@@ -162,6 +166,11 @@ impl Hooked {
     /// The key of each read through this handle, in the order of the reads.
     pub fn gets(&self) -> Vec<Key> {
         locked(&self.gets).clone()
+    }
+
+    /// `event_by_delivery` records each `DeliveryId` before `read_hook` can return an error.
+    pub fn lookups(&self) -> Vec<DeliveryId> {
+        locked(&self.lookups).clone()
     }
 
     /// `clock_reads` includes calls that return `PortError`.
@@ -258,6 +267,7 @@ impl RecordStore for Hooked {
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
+        locked(&self.ran).now += 1;
         *locked(&self.clock_reads) += 1;
         self.inner.now()
     }
@@ -288,6 +298,7 @@ impl RecordStore for Hooked {
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        locked(&self.lookups).push(delivery.clone());
         self.read_hook()?;
         self.read_done(self.inner.event_by_delivery(delivery))
     }
