@@ -1,4 +1,5 @@
 //! Under one cap, a run that reads one slice a call finds more needed items than a run of the first slice.
+//! A single-call run whose prompt exceeds the per-call limit finds zero needed items and spends zero budget.
 //! `Reader`, `Host`, `Flagging` and `Remembering` are this file's scripted doubles over in-memory adapters.
 //! `Host` calls the model port directly.
 //!
@@ -176,6 +177,10 @@ impl Fixture {
         let reached = self.needed_in(&self.slices[..self.admitted]).len();
         assert!(first >= 1, "the first slice holds a needed item");
         assert!(
+            first < self.slices[0].len(),
+            "the first slice holds an item that is not needed"
+        );
+        assert!(
             first < reached,
             "the cap reaches a needed item past the first slice"
         );
@@ -226,10 +231,12 @@ mod remembering {
 }
 
 /// `Flagging` spends each correlation id at its first `call`, ahead of every other check.
+/// `quoted` includes the quote for the call the cap denies.
 struct Flagging {
     stand_in: InMemoryModelAccess,
     limit: usize,
     attempted: Mutex<BTreeSet<CorrelationId>>,
+    quoted: Mutex<Vec<(u64, u32)>>,
 }
 
 impl Flagging {
@@ -237,10 +244,12 @@ impl Flagging {
         let stand_in = InMemoryModelAccess::new(fixture.seed);
         let limit = fixture.limit;
         let attempted = Mutex::default();
+        let quoted = Mutex::default();
         Self {
             stand_in,
             limit,
             attempted,
+            quoted,
         }
     }
 }
@@ -251,6 +260,7 @@ impl ModelAccess for Flagging {
     }
 
     fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        locked(&self.quoted).push((prompt_len, max_output));
         self.stand_in.quote(model, prompt_len, max_output)
     }
 
@@ -506,6 +516,7 @@ struct Arm {
     spent: Cost,
     log: Vec<RunEvent>,
     sent: Vec<(Vec<u8>, Vec<u64>)>,
+    quoted: Vec<(u64, u32)>,
     scope: Scope,
     before: Stores,
     after: Stores,
@@ -546,6 +557,7 @@ fn arm(fixture: &Fixture, plan: &[Range<usize>]) -> Arm {
         spent,
         log: world.runner.log(fixture.run),
         sent,
+        quoted: locked(&world.model.quoted).clone(),
         scope: world.scope_row(fixture.scope),
         before,
         after: world.stores(),
@@ -647,11 +659,39 @@ mod acceptance {
                 prompts, fitted,
                 "each repeat under a spent id reaches no stand-in"
             );
+            let padding = vec![b'.'; fixture.limit + 1 - INSTRUCTION.len()];
+            let padded = [INSTRUCTION, &padding].concat();
+            let [edge, beyond] = [2, 3].map(|draw| CorrelationId::mint(AT, draw).unwrap());
+            let at_limit = ModelRequest {
+                prompt: &padded[..fixture.limit],
+                max_output: 1,
+                ..request
+            };
+            assert!(
+                model.call(edge, &at_limit).is_ok(),
+                "a prompt of the limit's length answers"
+            );
+            let past_limit = ModelRequest {
+                prompt: &padded,
+                max_output: 1,
+                ..request
+            };
+            let refused = model.call(beyond, &past_limit);
+            let fault = refused
+                .expect_err("a prompt one byte past the limit")
+                .fault();
+            assert_eq!(
+                fault,
+                ModelFault::TooLong,
+                "a prompt one byte past the limit is too long"
+            );
 
             let slices = &fixture.slices;
             let reach = &slices[..fixture.admitted];
+            let long = 0..slices[0].end + 1;
             let one = arm(&fixture, &slices[..1]);
             let every = arm(&fixture, slices);
+            let past = arm(&fixture, std::slice::from_ref(&long));
 
             let sent = |slices: &[Range<usize>]| -> Vec<(Vec<u8>, Vec<u64>)> {
                 let instruction = vec![INSTRUCTION.len() as u64];
@@ -675,6 +715,53 @@ mod acceptance {
             assert_eq!(
                 every.log, log,
                 "the recursive run asks a slice a call until the cap denies"
+            );
+            let quoted = |slices: &[Range<usize>]| -> Vec<(u64, u32)> {
+                let call = |slice: &Range<usize>| {
+                    let prompt = fixture.prompt(slice.clone()).len() as u64;
+                    (prompt, slice.len() as u32)
+                };
+                slices.iter().map(call).collect()
+            };
+            assert_eq!(
+                one.quoted,
+                quoted(&slices[..1]),
+                "the host quotes the one call at its prompt's length and its slice's count"
+            );
+            assert_eq!(
+                every.quoted,
+                quoted(&slices[..=fixture.admitted]),
+                "the host quotes each call it is asked, the denied one too"
+            );
+
+            assert!(
+                fixture.prompt(long.clone()).len() > fixture.limit,
+                "a prompt of one item past a slice passes the limit"
+            );
+            assert!(
+                fixture.quote(&long) <= fixture.cap,
+                "the cap admits the quote of a call one item past a slice"
+            );
+            assert_eq!(
+                past.quoted,
+                quoted(std::slice::from_ref(&long)),
+                "the host quotes the call past the limit"
+            );
+            assert_eq!(
+                past.sent,
+                vec![],
+                "a call past the limit reaches no stand-in"
+            );
+            let log = expected_log(&fixture, &[], Some(RunRefusal::Invalid));
+            assert_eq!(
+                past.log, log,
+                "the host answers the model's refusal as invalid, and the run exits"
+            );
+            assert!(past.found.is_empty(), "a refused call finds nothing");
+            assert_eq!(
+                past.spent,
+                Cost::from_billionths(0),
+                "a call refused as too long charges nothing"
             );
 
             let first = fixture.needed_in(&slices[..1]);
@@ -713,12 +800,16 @@ mod acceptance {
             }
             assert_eq!(one.scope, every.scope, "both worlds hold equal scope rows");
             assert_eq!(
+                one.scope, past.scope,
+                "the third world holds the same scope row"
+            );
+            assert_eq!(
                 one.scope.budget.cap(),
                 fixture.cap,
                 "the scope row's budget is the cap"
             );
 
-            for arm in [&one, &every] {
+            for arm in [&one, &every, &past] {
                 assert_eq!(
                     arm.after, arm.before,
                     "the stores read after the run as before it"

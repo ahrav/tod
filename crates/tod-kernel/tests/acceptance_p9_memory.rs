@@ -1,4 +1,5 @@
 //! After a change of a fact behind `Memory`, the run answers with the current fact alone.
+//! While both facts are `Verified`, the run answers with both statements.
 //! In each full recall after the change, only the earlier fact satisfies `superseded`.
 //! `answer`, `change` and `Rotating` are this file's scripted doubles over the in-memory `Memory` adapter.
 
@@ -188,6 +189,15 @@ mod acceptance {
             let orders = [Ordering::Less, Ordering::Equal, Ordering::Greater];
             for (facts, order) in scenarios.iter().zip(orders) {
                 let [e1, e2, e3] = facts.sources.map(EvidenceRef::Event);
+                assert!(
+                    e1 != e2 && e2 != e3 && e1 != e3,
+                    "each source differs from the other two"
+                );
+                let stated = &facts.statements;
+                assert!(
+                    (0..4).all(|fact| !stated[..fact].contains(&stated[fact])),
+                    "each fact has a statement of its own"
+                );
                 let earlier = facts.claim(EARLIER, ClaimState::Verified, vec![e1]);
                 let current = facts.claim(CURRENT, ClaimState::Verified, vec![e2]);
                 assert_eq!(
@@ -212,6 +222,20 @@ mod acceptance {
                     before, first,
                     "before the change the run answers with the earlier fact"
                 );
+
+                let unmarked = Rotating::default();
+                for fact in [&earlier, &current] {
+                    unmarked.remember(fact).expect("a fact is kept");
+                }
+                for by in 0..2 {
+                    *locked(&unmarked.by) = by;
+                    let answered = answer(&unmarked, compartment, subject);
+                    let both = [EARLIER, CURRENT].map(|fact| &facts.statements[fact]);
+                    assert!(
+                        answered.len() == 2 && both.iter().all(|fact| answered.contains(fact)),
+                        "over two `Verified` facts the run answers with both statements"
+                    );
+                }
 
                 change(&memory, &earlier, &current);
                 let marked = Claim {
