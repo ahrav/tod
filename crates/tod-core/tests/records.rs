@@ -68,6 +68,15 @@ mod records {
         ),
     ];
 
+    const LATER_FIELDS: [(&str, &str); 2] = [
+        ("Event", "delivered_by: DeliveredBy"),
+        (
+            "TraceEntry",
+            "trace: Option<TraceId>; cause: Cause; inputs: Vec<Key>; started_at: Option<Timestamp>; \
+             ended_at: Option<Timestamp>; component: Option<Component>; outcome: Option<Outcome>",
+        ),
+    ];
+
     fn core_sources() -> Vec<(PathBuf, String)> {
         fn walk(dir: &Path, found: &mut Vec<(PathBuf, String)>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -138,9 +147,14 @@ mod records {
             let head = format!("#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
             let start = source.find(&head).expect("derive line above a plain head") + head.len();
             let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+            let later = LATER_FIELDS
+                .iter()
+                .filter(|(of, _)| *of == name)
+                .flat_map(|(_, fields)| fields.split("; "));
             let expected: Vec<String> = own
                 .split("; ")
                 .chain(common.split("; "))
+                .chain(later)
                 .map(|field| format!("    pub {field},"))
                 .collect();
             assert_eq!(body.lines().collect::<Vec<_>>(), expected, "{name}");

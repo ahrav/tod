@@ -397,9 +397,9 @@ mod mix {
             PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
         };
         use tod_core::records::{
-            CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
-            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError,
-            Timestamp,
+            CompartmentId, ConnectionId, ContentHash, CorrelationId, DeliveredBy, DeliveryId,
+            DeliveryKey, Event, EventId, EventKind, Key, ScopeId, SourceCursor, SourceId,
+            SubjectId, TaskId, TextError, Timestamp,
         };
         use tod_store_sqlite::{OpenError, Phase, SqliteStore};
 
@@ -1992,7 +1992,7 @@ mod mix {
                 root.join(RECORDS).join(tod_store_sqlite::FILE_NAME),
                 OpenFlags::SQLITE_OPEN_READ_WRITE,
             )
-            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 2"))
+            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 3"))
             .expect("a peer moves the meta row");
             let at = Timestamp::from_millis(START);
             let scope = ScopeId::mint(at, 1).expect("a scope");
@@ -2049,6 +2049,7 @@ mod mix {
             let subject = |s: u64| SubjectId::mint(at, draw(504 + s)).expect("a subject");
             let source = |s: u64| SourceId::new(&format!("mix-source-{s}")).expect("a source");
             let mix = &mix::events(0)[..count];
+            let intake = ConnectionId::new("intake").expect("a label");
             let mut events = Vec::new();
             let mut cursors = BTreeMap::new();
             for (i, event) in (0_u64..).zip(mix) {
@@ -2070,6 +2071,7 @@ mod mix {
                 );
                 record.subjects = vec![subject(event.subject)];
                 record.task = Some(task(event.task));
+                record.delivered_by = DeliveredBy::Connection(intake.clone());
                 record.correlation_id = event.correlated.then(|| {
                     CorrelationId::mint(time, draw(2_505 + 2 * i)).expect("a correlation id")
                 });
