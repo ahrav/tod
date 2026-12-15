@@ -26,13 +26,15 @@ const ROOT_MANIFEST: &str = "Cargo.toml";
 const CORE_MANIFEST: &str = "crates/tod-core/Cargo.toml";
 
 /// Rule 1 requires both manifests to be readable UTF-8 regular files reached by symlink-free paths below
-/// canonical `root`.
+/// canonical `root`; the core's manifest is read only where the root manifest was.
 pub fn table(root: &Path) -> Option<String> {
-    match (plain(root, ROOT_MANIFEST), plain(root, CORE_MANIFEST)) {
-        (Some(root_text), Some(core_text)) => table_cause(&root_text, &core_text),
-        (None, _) => Some(format!("kani table: {ROOT_MANIFEST} unreadable")),
-        (_, None) => Some(format!("kani table: {CORE_MANIFEST} unreadable")),
-    }
+    let Some(root_text) = plain(root, ROOT_MANIFEST) else {
+        return Some(format!("kani table: {ROOT_MANIFEST} unreadable"));
+    };
+    let Some(core_text) = plain(root, CORE_MANIFEST) else {
+        return Some(format!("kani table: {CORE_MANIFEST} unreadable"));
+    };
+    table_cause(&root_text, &core_text)
 }
 
 /// Decision 2's text rule over the two manifests: the cause of rule 1 at the first line that breaks it.
