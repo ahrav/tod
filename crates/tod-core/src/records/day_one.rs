@@ -88,8 +88,9 @@ pub struct Event {
 /// `lease_holder` is the worker that holds the lease and `lease_expires_at` the store's time after which
 /// another worker may claim; the two are set together (see [`Task::is_well_formed`]). `fencing_token` rises
 /// with each grant of the lease, so a commit under an older token applies nothing. `exposed` is true once the
-/// task took in untrusted content: `bind` made it from an event, or `read` served it an event or a claim with
-/// `untrusted_origin` set. `read_private` is true once `read` served it a row whose compartment differs from the
+/// task received untrusted content or committed a tool call that may return untrusted content: `bind` created
+/// the task from an event, `read` served it an event or a claim with `untrusted_origin` set, or `run_tool`
+/// committed its call. `read_private` is true once `read` served it a row whose compartment differs from the
 /// task's own. Both start false, and no kernel commit lowers either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {

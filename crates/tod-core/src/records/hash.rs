@@ -19,9 +19,38 @@ impl ContentHash {
     }
 }
 
+/// The content hash of bytes given in pieces: `finish` equals `ContentHash::of` of the pieces joined in the
+/// order given, and no joined copy is made.
+#[derive(Debug, Clone, Default)]
+pub struct ContentHasher(blake3::Hasher);
+
+impl ContentHasher {
+    /// Adds `bytes` behind the pieces given so far.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The hash of every piece given, in order.
+    #[must_use]
+    pub fn finish(&self) -> ContentHash {
+        ContentHash(*self.0.finalize().as_bytes())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ContentHash;
+    use super::{ContentHash, ContentHasher};
+
+    #[test]
+    fn pieces_hash_as_their_join() {
+        let pieces: [&[u8]; 4] = [b"rules ", b"", b"checkpoint\n", b"\xff append"];
+        let mut hasher = ContentHasher::default();
+        for piece in pieces {
+            hasher.update(piece);
+        }
+        assert_eq!(hasher.finish(), ContentHash::of(&pieces.concat()));
+        assert_eq!(ContentHasher::default().finish(), ContentHash::of(b""));
+    }
 
     /// BLAKE3 of the empty input, from the official test vectors (input length 0).
     const EMPTY: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";

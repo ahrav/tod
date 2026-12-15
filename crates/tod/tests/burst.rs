@@ -912,7 +912,7 @@ mod burst {
         /// `burst::remove` reports the failing path's `Place` in `Unremoved`.
         const RECORD_FILE: Place = Place::Named(4);
         const LAYOUT_FILE: Place = Place::Named(5);
-        const SPOOL_DIR: Place = Place::Named(6);
+        const SPOOL_DIR: Place = Place::Named(7);
 
         const PREFIX_STORED: usize = 54;
         const PREFIX_REPEATED: usize = 10;
@@ -930,6 +930,7 @@ mod burst {
             let mut files = vec![spool.join(base)];
             files
                 .extend(["-wal", "-shm", "-journal"].map(|end| spool.join(format!("{base}{end}"))));
+            files.push(spool.join(tod_intake_spool::LOCK_FILE));
             scratch
                 .remove(&files, &[spool])
                 .expect("the spool's names are removed");
@@ -1716,6 +1717,7 @@ mod burst {
             let stores = dir.join("stores");
             let listed = [
                 dir.join("spool").join(tod_intake_spool::FILE_NAME),
+                dir.join("spool").join(tod_intake_spool::LOCK_FILE),
                 stores.join("records").join(tod_store_sqlite::FILE_NAME),
                 stores.join("blobs").join("LAYOUT"),
             ];
@@ -1827,6 +1829,7 @@ mod burst {
             let stores = dir.join("stores");
             let listed = [
                 dir.join("spool").join(tod_intake_spool::FILE_NAME),
+                dir.join("spool").join(tod_intake_spool::LOCK_FILE),
                 stores.join("records").join(tod_store_sqlite::FILE_NAME),
                 stores.join("blobs").join("LAYOUT"),
             ];
@@ -2216,7 +2219,7 @@ mod burst {
                 (Place::Stores, "Stores"),
                 (RECORD_FILE, "Named(4)"),
                 (LAYOUT_FILE, "Named(5)"),
-                (SPOOL_DIR, "Named(6)"),
+                (SPOOL_DIR, "Named(7)"),
             ];
             let kinds = [
                 ErrorKind::NotADirectory,
@@ -2256,6 +2259,8 @@ mod burst {
             let binary = std::env::current_exe().expect("the test binary");
             let mut again = Command::new(binary);
             again.args([BENCH_CASE, "--exact", "--quiet"]);
+            // libtest's 60 s notice needs 2+ threads, and --nocapture sends print-macro lines to the pipes.
+            again.args(["--nocapture", "--test-threads=1"]);
             again.env(BENCH_ROOT, root);
             again.output().expect("the test binary runs again")
         }
