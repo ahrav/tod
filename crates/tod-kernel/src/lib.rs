@@ -1,17 +1,18 @@
 //! Tod's kernel: the verbs over the core's called ports.
 //!
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
-//! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
-//! batches, `read` commits the facts its served record owes the reader's task row before it returns the record,
-//! and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
+//! `intake` commits each chunk separately and records read failures and arrival refusals on the source cursor,
+//! `cancel_task` commits the task and then its waits in batches, `read` commits the facts its served record owes
+//! the reader's task row before it returns the record, and `dispatch` commits its mark before the destination
+//! call and the outcome after it; an error in one phase keeps the commits of the phases before it.
+//! `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
 //! what the verb's first commit stored.
 //! On `Conflict`, or where the rows a verb read changed under it, the verb plans that transaction again from fresh reads.
 //! `ATTEMPTS` counts every plan of one transaction.
 //! A failure the verb cannot store as an outcome ends it with an error.
 //! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
-//! `intake` stores a failed read and returns every chunk it knows was committed.
+//! `intake` returns every chunk it knows was committed.
 //!
 //! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
 //! Lease loss aborts that commit.
@@ -32,15 +33,17 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp, Wait,
-    WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
+    TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
+mod context;
 mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod model;
 mod operator;
 mod queue;
 mod router;
@@ -109,10 +112,10 @@ pub enum KernelError {
     PayloadMissing,
     /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
     /// each counted row of a finish, holds; a submitted commit exceeds `TRANSACTION_BOUND` or holds a body past
-    /// `MAX_BODY_LEN`; or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is
-    /// bound to it.
+    /// `MAX_BODY_LEN`; or intake refused an arrival too large to store or to bind and stored that refusal on the
+    /// source's cursor.
     TooLarge,
-    /// Other handles changed the records the call read on each of its attempts.
+    /// The call exhausted its plan attempts. Conflicts, changed reads, and narrowing an intake prefix count.
     Contended,
     /// A time, fencing token, spend total, or required record version exceeds its representable range.
     /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
@@ -214,7 +217,8 @@ pub(crate) fn advances<T: Ord>(after: Option<&T>, next: &T) -> Result<(), Kernel
 }
 
 /// What one attempt of a verb decided: a result that needs no write, a transaction to commit first, or a
-/// fresh attempt because the rows it read changed under it.
+/// fresh attempt because the rows it read changed under it or, in `intake`, because the chunk's read narrows to
+/// the arrivals ahead of a refused one.
 enum Plan<T> {
     Done(T),
     Commit(Transaction, T),
@@ -251,7 +255,8 @@ stored!(
     Link,
     Claim,
     Note,
-    Spend
+    Spend,
+    TraceEntry
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -466,7 +471,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from six trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from seven trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -476,6 +481,7 @@ mod tests {
             entropy: held.entropy,
             intake: held.intake,
             destination: held.destination,
+            model_access: held.model_access,
         };
         Kernel::new(
             wired,
@@ -618,5 +624,20 @@ mod tests {
             Ok(None),
             "the refused payload is absent from the task's compartment"
         );
+    }
+
+    #[test]
+    fn each_source_state_has_its_word() {
+        use crate::SourceState::{Busy, Paused, Quiet, Stale, Unreadable};
+        for state in [Quiet, Busy, Stale, Unreadable, Paused] {
+            let word = match state {
+                Quiet => "quiet",
+                Busy => "busy",
+                Stale => "stale",
+                Unreadable => "unreadable",
+                Paused => "paused",
+            };
+            assert_eq!(state.as_str(), word);
+        }
     }
 }

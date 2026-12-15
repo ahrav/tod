@@ -10,6 +10,7 @@ use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::destination::InMemoryDestination;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::{Batch, COMMIT_BOUND, Intake};
+use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
     Transaction, Versioned,
@@ -260,5 +261,6 @@ pub fn ports(
             seam: seam(),
         }),
         destination: Arc::new(InMemoryDestination::new()),
+        model_access: Arc::new(InMemoryModelAccess::default()),
     }
 }
