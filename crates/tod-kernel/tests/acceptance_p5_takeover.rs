@@ -273,6 +273,13 @@ impl Hand {
             .unwrap_or_else(|| panic!("no answer to request {seq}"))
     }
 
+    fn last(&self) -> Option<RunReply> {
+        self.log().into_iter().rev().find_map(|event| match event {
+            RunEvent::Answered(_, reply) => Some(reply),
+            _ => None,
+        })
+    }
+
     fn stops(&self) -> usize {
         let log = self.log();
         log.iter()
@@ -1457,6 +1464,20 @@ fn one_page(listed: &[Key], from: usize) -> RunReply {
     }
 }
 
+fn holds(reply: &RunReply, key: &Key) -> bool {
+    match reply {
+        RunReply::WakeContext(context) => {
+            let operations = context.operations.iter().map(|row| Key::Operation(row.id));
+            let waits = context.waits.iter();
+            let waits = waits.map(|row| Key::Wait(row.correlation_id));
+            operations.chain(waits).any(|held| held == *key)
+        }
+        RunReply::Record(record) => record.key() == *key,
+        RunReply::RowKeys { keys, .. } => keys.contains(key),
+        _ => false,
+    }
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
@@ -2219,7 +2240,12 @@ mod acceptance {
                 let wait = script::wait_at(seed, place, Timestamp::from_millis(START + LONG));
                 asks.push(Ask::Fixed(RunRequest::RegisterWait(wait)));
             }
-            asks.extend([context.clone(), context.clone(), context.clone()]);
+            asks.extend([
+                context.clone(),
+                context.clone(),
+                context.clone(),
+                context.clone(),
+            ]);
             let (mut hand, store) = paged_hand(&world, 64);
             hand.play_with(reader(asks));
             assert_eq!(hand.did(), PassKind::Claimed);
@@ -2333,6 +2359,18 @@ mod acceptance {
             );
             let busy = RunReply::Refused(RunRefusal::Busy);
             assert_eq!(hand.answered(grown + 3), busy);
+            let mut first_over = waits[handed - 1].clone();
+            first_over.compartment = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            world.rig.put(Record::Wait(first_over));
+            assert_eq!(
+                turn(hand.did(), RequestKind::WakeContext).refused,
+                Some(KernelError::Denied(DenialKind::Read)),
+                "the first row over the bound, stored in another compartment behind the run's start, \
+                 is refused ahead of its length"
+            );
+            let denied = RunReply::Refused(RunRefusal::Denied);
+            assert_eq!(hand.answered(grown + 4), denied);
+            world.rig.put(Record::Wait(waits[handed - 1].clone()));
             hand.store.repeat_pages();
             let repeated = turn(hand.did(), RequestKind::WakeContext);
             assert_eq!(hand.store.ran().repeated, 1, "one page came back again");
@@ -2342,12 +2380,25 @@ mod acceptance {
                 "a page whose first key stands at or before the last key read ends the read"
             );
             let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
-            assert_eq!(hand.answered(grown + 4), unknown);
+            assert_eq!(hand.answered(grown + 5), unknown);
 
             let world = World::new();
             let task = world.task("small");
+            let (placed, _) = world.rig.task(task);
+            let Record::Wait(mut apart) = padded_wait(&world, &placed, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            let outside = Key::Wait(apart.correlation_id);
+            let read = Ask::Fixed(RunRequest::Read(outside.clone()));
+            let asks = vec![
+                context.clone(),
+                context.clone(),
+                read,
+                context.clone(),
+                context,
+            ];
             let (mut hand, store) = paged_hand(&world, 64);
-            hand.play_with(reader(vec![context]));
+            hand.play_with(reader(asks));
             hand.start();
             let (row, _) = world.rig.task(task);
             for n in 0..effects {
@@ -2371,6 +2422,62 @@ mod acceptance {
                 store.pages(),
                 verb,
                 "a small context is read by one full-limit page for each part, as the verb reads it"
+            );
+            let home = apart.compartment;
+            apart.compartment = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            world.rig.put(Record::Wait(apart.clone()));
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(
+                whole.waits.len(),
+                grown + 1,
+                "the verb's context holds the wait apart, for begin_run to refuse"
+            );
+            let refused = Some(KernelError::Denied(DenialKind::Read));
+            let denied = RunReply::Refused(RunRefusal::Denied);
+            for (kind, seq) in [(RequestKind::WakeContext, 2), (RequestKind::Read, 3)] {
+                assert_eq!(
+                    turn(hand.did(), kind).refused,
+                    refused,
+                    "a {kind:?} request behind the run's start, a wait of the task stored in another \
+                     compartment"
+                );
+                assert_eq!(
+                    hand.answered(seq),
+                    denied,
+                    "the answer to the {kind:?} request"
+                );
+            }
+            let scope = world.rig.scope;
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the read"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a wait apart read beside a scope that moved under the read is no answer on the grant"
+            );
+            assert_eq!(hand.answered(4), RunReply::Refused(RunRefusal::Busy));
+            for event in hand.log() {
+                assert!(
+                    !matches!(&event, RunEvent::Answered(_, reply) if holds(reply, &outside)),
+                    "no reply holds the wait apart: {event:?}"
+                );
+            }
+            apart.compartment = home;
+            world.rig.put(Record::Wait(apart));
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(whole.waits.len(), grown + 1);
+            assert_eq!(
+                hand.answered(5),
+                RunReply::WakeContext(whole),
+                "the wait stored in the task's compartment again is a row of the run's context"
             );
         }
 
@@ -2491,7 +2598,14 @@ mod acceptance {
                 operations.push(operation.key());
                 world.rig.put(operation);
             }
-            let unlisted = confirmed_operation(&world, &row, effects).key();
+            let apart = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            let Record::Operation(mut elsewhere) = confirmed_operation(&world, &row, effects)
+            else {
+                unreachable!("a confirmed operation is an operation");
+            };
+            elsewhere.compartment = apart;
+            let unlisted = Key::Operation(elsewhere.id);
+            let operation_apart = Record::Operation(elsewhere);
             let short = stored_len(&padded_wait(&world, &row, 0));
             let count = (MAX_FRAME_BODY_LEN - sum) / short + extra;
             let mut waits = Vec::new();
@@ -2500,6 +2614,12 @@ mod acceptance {
                 waits.push(wait.key());
                 world.rig.put(wait);
             }
+            let Record::Wait(mut elsewhere) = padded_wait(&world, &row, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            elsewhere.compartment = apart;
+            let unread = Key::Wait(elsewhere.correlation_id);
+            let wait_apart = Record::Wait(elsewhere);
             assert!(
                 sum + count * short > MAX_FRAME_BODY_LEN,
                 "the rows pass the bound"
@@ -2563,7 +2683,7 @@ mod acceptance {
             ];
             let apart_from = operations.iter().filter(|key| **key < unlisted).count() + 1;
             let position = RunRequest::RowKeys {
-                after: Some(unlisted),
+                after: Some(unlisted.clone()),
             };
             let no_page = [
                 Key::Task(other),
@@ -2579,6 +2699,17 @@ mod acceptance {
                     .map(|key| RunRequest::RowKeys { after: Some(key) }),
             );
             then.extend([RunRequest::WakeContext, RunRequest::RowKeys { after: None }]);
+            let last_wait = listed.len() - events.len() - 1;
+            then.extend([
+                RunRequest::RowKeys { after: None },
+                RunRequest::RowKeys { after: None },
+                behind(0),
+                RunRequest::WakeContext,
+                RunRequest::Read(unlisted.clone()),
+                RunRequest::RowKeys { after: None },
+                behind(last_wait - 1),
+                RunRequest::Read(unread.clone()),
+            ]);
             let asked = then.clone();
             hand.play_with(move |_| {
                 Box::new(Pager {
@@ -2752,15 +2883,76 @@ mod acceptance {
             );
             assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, refused);
             assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, refused);
-            let last = hand.log().into_iter().rev().find_map(|event| match event {
-                RunEvent::Answered(_, reply) => Some(reply),
-                _ => None,
-            });
             assert_eq!(
-                last,
-                Some(denied),
+                hand.last(),
+                Some(denied.clone()),
                 "the task past the bound is denied its keys behind the narrowed scope"
             );
+            let granted = world.rig.scope_record(scope, None, &[scope]);
+            world.rig.put(Record::Scope(granted));
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.last(),
+                Some(page_of(0)),
+                "the first page is served again once the scope reads the task's compartment"
+            );
+            world.rig.put(operation_apart);
+            let legs = [
+                (RequestKind::RowKeys, "the first page"),
+                (RequestKind::RowKeys, "the page behind the task's key"),
+                (RequestKind::WakeContext, "the context"),
+                (RequestKind::Read, "the read of that operation"),
+            ];
+            for (kind, what) in legs {
+                assert_eq!(
+                    turn(hand.did(), kind).refused,
+                    refused,
+                    "{what} behind the run's start, an operation of the task stored in another \
+                     compartment"
+                );
+                assert_eq!(hand.last(), Some(denied.clone()), "the answer to {what}");
+            }
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::RowKeys);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the page"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "an operation apart read beside a scope that moved under the page is no answer on \
+                 the grant"
+            );
+            assert_eq!(hand.last(), Some(RunReply::Refused(RunRefusal::Busy)));
+            world.rig.put(wait_apart);
+            let legs = [
+                (
+                    RequestKind::RowKeys,
+                    "the page behind the last wait but one",
+                ),
+                (RequestKind::Read, "the read of that wait"),
+            ];
+            for (kind, what) in legs {
+                assert_eq!(
+                    turn(hand.did(), kind).refused,
+                    refused,
+                    "{what} behind the run's start, a wait of the task stored in another compartment"
+                );
+                assert_eq!(hand.last(), Some(denied.clone()), "the answer to {what}");
+            }
+            for event in hand.log() {
+                let RunEvent::Answered(seq, reply) = event else {
+                    continue;
+                };
+                assert!(
+                    !holds(&reply, &unlisted) && !holds(&reply, &unread),
+                    "reply {seq} holds a row of the other compartment"
+                );
+            }
         }
 
         /// The test expects `Some(Contended)` when the scope's row moves into the page behind the cursor.

@@ -83,6 +83,9 @@ impl Kernel {
     /// rows are read under the read check of `wake_context`, in key order, and the walk ends at the first row
     /// that brings the sum past `bound`: the pending events and every later row stay unread. Either answer
     /// follows the version check of the task and its scope chain, which returns `Contended` on a change.
+    /// `wake_context_within` returns `Denied(Read)` at an operation or a wait whose compartment differs from
+    /// the task's. The compartment check precedes the length check for that row. If `unchanged(&rows)` returns
+    /// `false`, `wake_context_within` returns `Contended` instead.
     pub(crate) fn wake_context_within(
         &self,
         task: TaskId,
@@ -90,28 +93,35 @@ impl Kernel {
     ) -> Result<Option<WakeContext>, KernelError> {
         let mut rows = Vec::new();
         let (task, chain) = self.readable_wake_task(task, &mut rows)?;
-        match self.rows_within(&task, bound)? {
-            Some((operations, waits)) => self
-                .context_of(task, chain, &rows, operations, waits)
-                .map(Some),
-            None if self.unchanged(&rows)? => Ok(None),
-            None => Err(KernelError::Contended),
+        let parts = self.rows_within(&task, bound);
+        if matches!(parts, Ok(None) | Err(DENIED)) && !self.unchanged(&rows)? {
+            return Err(KernelError::Contended);
         }
+        let Some((operations, waits)) = parts? else {
+            return Ok(None);
+        };
+        self.context_of(task, chain, &rows, operations, waits)
+            .map(Some)
     }
 
     /// The operations and waits of the context of `task`, each in key order, or `None` at the first row whose
     /// stored body is longer than what `bound` leaves behind the task's row and the rows before it.
+    /// `rows_within` returns `Denied(Read)` when it encounters an operation or wait outside the task's
+    /// compartment.
     fn rows_within(&self, task: &Task, bound: usize) -> Result<Option<Parts>, KernelError> {
         let room = Cell::new(bound);
         if !take(&room, stored_len(&Record::Task(task.clone()))) {
             return Ok(None);
         }
+        let home = task.compartment;
         let entry = IndexEntry::OperationTask(task.id);
-        let Some(operations) = self.part_within(&entry, &room, run_view)? else {
+        let view = |row: Operation| (row.compartment == home).then(|| run_view(row));
+        let Some(operations) = self.part_within(&entry, &room, view)? else {
             return Ok(None);
         };
         let entry = IndexEntry::WaitTask(task.id);
-        let waits = self.part_within(&entry, &room, |row: Wait| row)?;
+        let view = |row: Wait| (row.compartment == home).then_some(row);
+        let waits = self.part_within(&entry, &room, view)?;
         Ok(waits.map(|waits| (operations, waits)))
     }
 
@@ -119,17 +129,18 @@ impl Kernel {
         &self,
         entry: &IndexEntry,
         room: &Cell<usize>,
-        view: impl Fn(T) -> T,
+        view: impl Fn(T) -> Option<T>,
     ) -> Result<Option<Vec<T>>, KernelError> {
         let mut kept = Vec::new();
         let limit = || page_within(room.get());
         let whole = self.walk(entry, None, limit, |row| {
             let len = stored_len(row.record());
             let (record, _) = unpack::<T>(row)?;
+            let record = view(record).ok_or(DENIED)?;
             if !take(room, len) {
                 return Ok(false);
             }
-            kept.push(view(record));
+            kept.push(record);
             Ok(true)
         })?;
         Ok(whole.then_some(kept))
@@ -161,29 +172,42 @@ impl Kernel {
             Some(_) => return Ok(None),
         };
         let mut keys = Vec::from_iter((from == 0).then_some(own));
+        let listed = self.keys_behind(&task, (from, after), (&mut keys, limit));
+        if matches!(listed, Ok(()) | Err(DENIED)) && !self.unchanged(&rows)? {
+            return Err(KernelError::Contended);
+        }
+        listed?;
+        let more = keys.len() > limit;
+        keys.truncate(limit);
+        Ok(Some((keys, more)))
+    }
+
+    /// `keys_behind` returns `Denied(Read)` when it encounters an operation or wait outside the task's
+    /// compartment.
+    fn keys_behind(
+        &self,
+        task: &Task,
+        (from, after): (u8, Option<&Key>),
+        (keys, limit): (&mut Vec<Key>, usize),
+    ) -> Result<(), KernelError> {
+        let home = task.compartment;
         let behind = |part| after.filter(|_| part == from).cloned();
         if from <= 1 {
             let entry = IndexEntry::OperationTask(task.id);
-            self.keys_of(&entry, behind(1), (&mut keys, limit), |row: Operation| {
-                Key::Operation(row.id)
+            self.keys_of(&entry, behind(1), (keys, limit), |row: Operation| {
+                (row.compartment == home).then_some(Key::Operation(row.id))
             })?;
         }
         if from <= 2 {
             let entry = IndexEntry::WaitTask(task.id);
-            self.keys_of(&entry, behind(2), (&mut keys, limit), |row: Wait| {
-                Key::Wait(row.correlation_id)
+            self.keys_of(&entry, behind(2), (keys, limit), |row: Wait| {
+                (row.compartment == home).then_some(Key::Wait(row.correlation_id))
             })?;
         }
         let entry = IndexEntry::PendingEventTask(task.id);
-        self.keys_of(&entry, behind(3), (&mut keys, limit), |row: Event| {
-            Key::Event(row.id)
-        })?;
-        let more = keys.len() > limit;
-        keys.truncate(limit);
-        if !self.unchanged(&rows)? {
-            return Err(KernelError::Contended);
-        }
-        Ok(Some((keys, more)))
+        self.keys_of(&entry, behind(3), (keys, limit), |row: Event| {
+            Some(Key::Event(row.id))
+        })
     }
 
     /// Adds to `keys` the key that `key` gives for each row under `entry` behind `after`, in key order, until
@@ -193,7 +217,7 @@ impl Kernel {
         entry: &IndexEntry,
         after: Option<Key>,
         (keys, limit): (&mut Vec<Key>, usize),
-        key: impl Fn(T) -> Key,
+        key: impl Fn(T) -> Option<Key>,
     ) -> Result<(), KernelError> {
         if keys.len() > limit {
             return Ok(());
@@ -201,7 +225,7 @@ impl Kernel {
         let full = || PageLimit::MAX;
         let listed = self.walk(entry, after, full, |row| {
             let (record, _) = unpack::<T>(row)?;
-            keys.push(key(record));
+            keys.push(key(record).ok_or(DENIED)?);
             Ok(keys.len() <= limit)
         });
         listed.map(drop)
