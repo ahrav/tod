@@ -822,6 +822,7 @@ mod invariant {
             CycleFirst,
             Orphan,
             DanglingInput,
+            FailedUnderReceiptLabel,
         }
 
         const ALL: &[usize] = &[0, 1, 2, 3, 4];
@@ -829,7 +830,7 @@ mod invariant {
         const ERRORS: &[usize] = &[0, 1];
         const SECOND_TASK: &[usize] = &[1, 4];
 
-        const ROWS: [(Defect, &[usize], usize, &str); 17] = [
+        const ROWS: [(Defect, &[usize], usize, &str); 18] = [
             (Defect::NoEntry, ALL, 1, NO_ENTRY),
             (Defect::OtherTask, ALL, 1, NO_ENTRY),
             (Defect::OtherOperation, ALL, 1, NO_ENTRY),
@@ -847,6 +848,7 @@ mod invariant {
             (Defect::CycleFirst, ALL, 2, CYCLE),
             (Defect::Orphan, ALL, 1, NO_CAUSE),
             (Defect::DanglingInput, ALL, 1, DANGLING),
+            (Defect::FailedUnderReceiptLabel, ERRORS, 1, OTHER_TASK),
         ];
 
         fn failed() -> Outcome {
@@ -942,7 +944,12 @@ mod invariant {
                         let absent = EventId::mint(fx.at(), fx.draw()).expect(MINTED);
                         absent_input = Some(Key::Event(absent));
                     }
-                    Some(Defect::SecondWithoutCause | Defect::Orphan) | None => {}
+                    Some(
+                        Defect::SecondWithoutCause
+                        | Defect::Orphan
+                        | Defect::FailedUnderReceiptLabel,
+                    )
+                    | None => {}
                 }
                 let (op, task_key) = (Key::Operation(operation), Key::Task(task));
                 let mut inputs = match fact.class {
@@ -977,6 +984,16 @@ mod invariant {
                     let entry = planted(fx, orphan, task, FIRST_KIND, Cause::Unrecorded, inputs);
                     plant.ids.push(commit(fx, entry));
                     plant.orphan = Some(orphan);
+                }
+                if defect == Some(Defect::FailedUnderReceiptLabel) {
+                    let second = fx.trace_id();
+                    let other = played.started_by(played.other(task));
+                    let inputs = vec![Key::Operation(fact.operation)];
+                    let cause = Cause::By(Key::Event(other));
+                    let mut entry = planted(fx, second, task, RECEIPT, cause, inputs);
+                    entry.outcome = Some(failed());
+                    plant.ids.push(commit(fx, entry));
+                    plant.second = Some(second);
                 }
             }
             plant

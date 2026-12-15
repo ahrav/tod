@@ -84,7 +84,7 @@ the event the fact's task was bound from and behind it the entry that stands for
 fact's task key beside the operation's key, before it for a receipt and after it for an error; the check gives no
 line. The same case plants the whole paths three more times, each time with the entry of one receipt holding no
 outcome, and the check gives no line: W5 takes a receipt's entry with no outcome or with `Completed`.
-`each_planted_defect_is_named` plants one of seventeen defects for one fact at a time and asserts the count of
+`each_planted_defect_is_named` plants one of eighteen defects for one fact at a time and asserts the count of
 lines and the reason of the first line. Rows 1 to 12 are the ticket's table. In row 12 the entry with no cause sorts
 before the whole path's entry for the first, third and fifth fact and after it for the second and fourth. Rows 13 to
 15 give the planted first entry a cause that names an absent event, the fact's stored task, or the entry itself, so
@@ -92,7 +92,10 @@ the reasons of `Dangling`, `NoRootKind` and `Cycle` each stand in the fact's lin
 Row 16 plants the whole paths and one more entry of the fact's task that names the fact's operation in `inputs`,
 holds the kind `planted-step`, no outcome and no cause, and stands for no fact; the check gives its one line. Row 17
 adds to the `inputs` of the entry that stands for the fact the key of an absent event; the check gives the fact's one
-line with the reason of `Dangling`, so a check that starts its walk behind the standing entry fails the row.
+line with the reason of `Dangling`, so a check that starts its walk behind the standing entry fails the row. Row 18
+plants, for an error, the whole paths and one more entry of the fact's task that names the fact's operation, holds
+the label `receipt` and a failed outcome, and is caused by the other task's event; it stands for the error under any
+kind label, and the check gives its one line, "an event of another task".
 
 The check reads one snapshot after call 19. It shows which entries stand for each fact and where every path ends; the
 writer's duties on which call writes an entry, in which commit, and in what order the first send's mark and the
