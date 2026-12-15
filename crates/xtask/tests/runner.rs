@@ -1625,6 +1625,31 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
             &["formal", "--line", "kani-i9\nx"],
             "formal: no lane named kani-i9\\nx\n",
         ),
+        (&["formal", "extra"], USAGE_LINE),
+        (&["lint"], USAGE_LINE),
+        (&["formal", "--rows", "i3-wait-settles-once"], USAGE_LINE),
+        (&["lint", "--row", "i3-wait-settles-once"], USAGE_LINE),
+        (
+            &["formal", "--row", ""],
+            "formal: no lane judges the row \n",
+        ),
+        (
+            &["formal", "--row", "-x"],
+            "formal: no lane judges the row -x\n",
+        ),
+        // The refusal prints a row id in the language's debug escapes, so each id stays on the one line.
+        (
+            &["formal", "--row", "a\nformal: kani-i3 x: pass"],
+            "formal: no lane judges the row a\\nformal: kani-i3 x: pass\n",
+        ),
+        (
+            &["formal", "--row", "a\rb"],
+            "formal: no lane judges the row a\\rb\n",
+        ),
+        (
+            &["formal", "--row", "q\"b\\c"],
+            "formal: no lane judges the row q\\\"b\\\\c\n",
+        ),
     ] {
         let record = record_bytes();
         // A failing probe leaves a lane unpassed, so a run past the refusal writes no record either.
