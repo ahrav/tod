@@ -49,10 +49,11 @@ longer stand before the work it guards.
 - **Physical lower bound:** 384 device writes one after another and 384 x 393 = 150,912 bytes. No time is derivable
   from it.
 - **Derived limit:** 3,000 items/s. 384 operations at 3,000 a second take 384 / 3,000 = 0.128 s, for 384 items. The
-  bytes take 1.2 ms at 131,072,000 bytes a second, and the driver over the in-memory store takes 0.062 s (rung 5),
-  so neither binds. At the stair the same arithmetic gives 384 x 3,000 / 768 = 1,500 items/s.
-- **Best measured implementation:** a reading, 356.3 items/s at rung 6; the bench reads 362.33 items/s. No form
-  with fewer syncs was run on the hardware class.
+  bytes take 1.2 ms at 131,072,000 bytes a second. Rung 5 places the in-memory driver below the 0.128 s operation
+  bound as well. At the stair the same arithmetic gives 384 x 3,000 / 768 = 1,500 items/s.
+- **Best measured implementation:** the SQLite driver at 768 synced commits. The bench and rung 6 measured the
+  same implementation: their medians were 362.33 and 356.3 items/s, respectively. No form with fewer syncs was
+  run on the hardware class.
 
 ## The readings
 

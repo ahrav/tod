@@ -27,7 +27,7 @@ record commit. `burst_intake` is 1,920 over the span, and `oldest_pending_age` i
 From the code and a system-call trace at `ee1c63a`, and the same at `140dd3a`, the span makes 1,920 blob puts, 96
 record commits and 88 acknowledgements that write, each one synced transaction: 2,104 synced commits. It makes
 2,184 `fsync` calls: those 2,104, 24 for 8 checkpoints and 56 for the first use of the four compartment files. It
-writes 29,090,312 bytes, of which 1,046,464 must reach stable storage:
+writes 29,090,312 bytes, including 1,046,464 bytes of payloads and record bodies across the 96 chunks:
 
 733,504 + 305,280 + 7,680 = 1,046,464
 
@@ -56,18 +56,23 @@ which PR2 of the specification builds. The span's 2,104 synced commits are admit
 
 ## The three bounds
 
-- **Physical lower bound:** 18 device writes and 1,046,464 bytes, and for the age the same less the first call's
-  payload write. No time is derivable from it: against the host's ceiling to network volumes, 2,500 MB/s, the bytes
-  take 0.42 ms, so the volume's provisioning binds.
-- **Derived limit:** 240,484 events/s and 0.008 s. 18 operations at 3,000 a second take 6.0 ms, and 1,046,464 bytes
-  at 131,072,000 bytes a second take 7.98 ms; the longer one binds, so 1,920 x 131,072,000 / 1,046,464 = 240,484.
-  The age covers 17 of the operations and 1,036,358 of the bytes, the span less the first call's 26 payloads of
-  10,106 bytes: 7.91 ms, which the store's millisecond clock reads as 0.008 s. The verbs over in-memory adapters
-  take 5.9 ms (rung 5), so the processor does not bind. Two conditions stand beside the count: a call reads its
-  deliveries ahead of its first record commit, and the four compartment files are durable before the span. The same
+- **Physical lower bound:** in the 18-write model the payloads and events account for 1,038,784 bytes, plus the
+  nine final cursor bodies, one per call. A call can commit its final cursor with its events before acknowledging;
+  the other 87 cursor versions in the trace need no durable write. For age, exclude the first call's payload write.
+  Even the full traced body count takes only 0.42 ms at the host's 2,500 MB/s ceiling to network volumes.
+- **Derived limit:** specification #213 uses the traced 7,680 cursor bytes in its provisioned-rate calculation.
+  Its figures of 240,484 events/s and 0.008 s are conditional on that byte count; the published total does not
+  give the encoded size of the nine final cursors separately. The 18 operations at 3,000 a second take 6.0 ms.
+  At 131,072,000 bytes a second, 1,046,464 bytes take 7.98 ms, so throughput binds:
+  1,920 x 131,072,000 / 1,046,464 = 240,484.
+  In that calculation the age covers 17 operations and 1,036,358 bytes after subtracting the first call's 26
+  payloads (10,106 bytes). The modeled 7.91 ms rounds to 0.008 s. The bench truncates each timestamp to whole
+  milliseconds before subtracting: the same interval can read 7 or 8 ms. At rung 5 the in-memory path takes less
+  than the volume time. The model assumes each call reads its deliveries before its first record commit and all
+  four compartment files are durable before the span. The same
   arithmetic gives 1,920 x 3,000 / 184 = 31,304 events/s at the stair of 184, where the 184 operations bind, and
   21,176 events/s at 272.
-- **Best measured implementation:** a reading, 2,105 events/s and 0.890 s, of a measured form at 272 synced commits
+- **Best measured implementation:** among forms with the spool on disk, the fastest was the form at 272 synced commits
   that syncs each written blob log once before the chunk's record commit. It is evidence of the size of term B1 and
   no design.
 
@@ -84,7 +89,8 @@ Each reading stood on a host of the hardware class.
 
 ## The distance
 
-240,484 / 533.91 = 450 for `burst_intake`, and 3.529 / 0.008 = 441 for `oldest_pending_age`. Close would be 216,436
-events/s or more and 0.0088 s or less. Against the derived limit both measures read `owed`; the stair of 184 judges
+Using the specification's byte count, 240,484 / 533.91 = 450 for `burst_intake`, and 3.529 / 0.008 = 441 for
+`oldest_pending_age`. Close would be 216,436 events/s or more and 0.0088 s or less.
+Against the derived limit both measures read `owed`; the stair of 184 judges
 no word. The distance opens at the rungs of terms B1 and B2, rungs 6 and 3: one synced transaction a payload, and a
 sync that grows a log file.
