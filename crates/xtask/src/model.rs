@@ -452,6 +452,12 @@ mod tests {
         builder
     }
 
+    fn owner_only(dir: &Path) {
+        private(false).create(dir).unwrap();
+        let mode = std::fs::metadata(dir).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+    }
+
     fn remove_named(base: &Path, files: &[&str], dirs: &[&str]) {
         for file in files {
             std::fs::remove_file(base.join(file)).unwrap();
@@ -809,7 +815,7 @@ mod tests {
     #[test]
     fn refused_pins_and_tools_start_no_probe() {
         let dir = fresh("probes");
-        std::fs::create_dir(&dir).unwrap();
+        owner_only(&dir);
         let calls = dir.join("calls");
         let script = "#!/bin/sh\nprintf '%s\\n' \"$0 $*\" >> \"$STAND_CALLS\"\n";
         for name in ["quint", "ss"] {
@@ -945,7 +951,7 @@ mod tests {
     fn an_entry_the_run_did_not_make_keeps_its_directory_and_the_root() {
         let path = fresh("held");
         let scratch = Scratch::new(path.clone()).unwrap();
-        std::fs::create_dir(path.join("tmp/left")).unwrap();
+        owner_only(&path.join("tmp/left"));
         std::fs::write(path.join("tmp/left/file"), "kept").unwrap();
         drop(scratch);
         let kept = std::fs::read_to_string(path.join("tmp/left/file")).unwrap();
@@ -995,7 +1001,7 @@ mod tests {
         assert_eq!(failed.map(|e| e.kind()), Some(ErrorKind::NotFound));
         assert!(!path.exists());
         let spaced = fresh("sp ace");
-        std::fs::create_dir(&spaced).unwrap();
+        owner_only(&spaced);
         let refused = Scratch::new(spaced.join("inner"))
             .err()
             .map(|e| e.to_string());
@@ -1009,8 +1015,8 @@ mod tests {
         let scratch = Scratch::new(path.clone()).unwrap();
         let moved = fresh("moved");
         std::fs::rename(&path, &moved).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        std::fs::create_dir(path.join("tmp")).unwrap();
+        owner_only(&path);
+        owner_only(&path.join("tmp"));
         std::fs::write(path.join(".apalache.json"), "kept").unwrap();
         drop(scratch);
         let kept = std::fs::read_to_string(path.join(".apalache.json")).unwrap();
@@ -1019,7 +1025,7 @@ mod tests {
         let renamed = fresh("child");
         let scratch = Scratch::new(renamed.clone()).unwrap();
         std::fs::rename(renamed.join("tmp"), moved.join("child-tmp")).unwrap();
-        std::fs::create_dir(renamed.join("tmp")).unwrap();
+        owner_only(&renamed.join("tmp"));
         drop(scratch);
         assert!(renamed.join("tmp").is_dir(), "a replaced child stays");
         assert!(!renamed.join(".apalache.json").exists());
@@ -1065,8 +1071,10 @@ mod tests {
         ] {
             assert_eq!(foreign(mode, owner, mine), refused, "{mode:o} {owner}");
         }
-        let open = fresh("open");
-        std::fs::create_dir(&open).unwrap();
+        let outer = fresh("open");
+        owner_only(&outer);
+        let open = outer.join("open");
+        owner_only(&open);
         let set = |mode| std::fs::set_permissions(&open, PermissionsExt::from_mode(mode)).unwrap();
         for mode in [0o777, 0o770] {
             set(mode);
@@ -1082,7 +1090,7 @@ mod tests {
         let scratch = Scratch::new(open.join("inner")).unwrap();
         drop(scratch);
         assert!(!open.join("inner").exists());
-        std::fs::remove_dir(&open).unwrap();
+        remove_named(&outer, &[], &["open"]);
     }
 
     /// The parent test runs this test in a child process to capture stderr from `Scratch::drop`.
@@ -1140,7 +1148,7 @@ mod tests {
                 .is_none()
         );
         let taken = fresh("taken");
-        std::fs::create_dir(&taken).unwrap();
+        owner_only(&taken);
         std::fs::write(taken.join("sentinel"), "kept").unwrap();
         let mut names = 0;
         let refused = Scratch::of(crate::lanes::LANES, || {
