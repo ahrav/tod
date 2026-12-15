@@ -53,7 +53,11 @@ that holds connection rows and reads no row of the kind, since no kind of that b
 level 1 refuses the store by its `meta` row, as it refuses any store at level 2. `Key` is a stored type: a note's
 `sources` and a trace entry's `cause` and `inputs` hold keys, so the new variant widens what those fields accept, and a
 binary of form level 2 built before the kind reads a note or a trace entry that cites a connection as damage
-(`InvalidValue`). No writer of this change puts such a key in a note or a trace entry. After the end event, what a new
+(`InvalidValue`). No writer of this change puts such a key in a note or a trace entry. A connection starts no causal
+path: `starts_a_path` in `crates/tod-core/src/predicates/path.rs`, the rule of
+`191-the-walk-of-a-trace-entry-s-causal-path-and-the-failing-case.md` that lists every `RecordKind`, answers `false`
+for `Connection` as for `Spend` and the ten other kinds beside `Event`, so `causal_root` answers `NoRootKind` at an
+entry whose cause names a stored connection. After the end event, what a new
 variant of `Key` costs the kinds that hold keys is the decision panel's answer to the specification's question Q15.
 This entry decides that a new state of `ConnectionState` after that event raises `Connection`'s level, since the event
 ends clause (c) and a reader would otherwise take the new state's body as damage. This entry records no deployment.
