@@ -2603,6 +2603,11 @@ mod acceptance {
                             "the peer's id stands under the pushed key"
                         );
                         assert_eq!(world.event(ids[0]).created_at, before);
+                        assert_eq!(
+                            world.event(ids[0]).delivered_by,
+                            stamp(),
+                            "the peer's row names the connection intake"
+                        );
                         let past = IntakeOutcome::new(vec![], 0, end);
                         assert_eq!(got, Ok(past), "the call reads past the head");
                         let conflict = Err(CommitError::Conflict(Key::SourceCursor(ci.clone())));
