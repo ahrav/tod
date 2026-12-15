@@ -1287,7 +1287,7 @@ mod tests {
         let (tracker, other) = (operation_id(2, TRACKER), operation_id(2, MAIL));
         let lease = Concern::Key(Key::Task(task_id(2)));
         let expected = [Violation::new("i6_c", "I6.c, I6.d", lease)];
-        let changes: [(&str, &Edit<'_>); 16] = [
+        let changes: [(&str, &Edit<'_>); 18] = [
             ("its entry put again", &|before, after| {
                 before.put(entry(1, 2, &[tracker]));
                 after.put(entry(1, 2, &[tracker]));
@@ -1362,6 +1362,14 @@ mod tests {
             ("its entry beside its task", &|_, after| {
                 after.put(entry(1, 2, &[tracker]));
                 after.edit_task(2, |_| {});
+            }),
+            ("its entry beside a new event", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.event(1, ("alpha", "a1"), EventStatus::Handled, Some(2), None);
+            }),
+            ("its entry beside a new cursor", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.cursor("alpha", 1, None, None);
             }),
         ];
         for (case, change) in changes {
