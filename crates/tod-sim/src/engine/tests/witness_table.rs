@@ -1761,9 +1761,6 @@ fn a_defining_put_defines_where_the_store_holds_every_other_guard_of_its_commit(
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Each form runs one of three proposals of the lease's task against a store. A form that defines nothing
-/// differs from its proposal's control in one stored value: the compartment of the stored record the proposal
-/// rests on, or the presence of the row of the lease's task.
 #[test]
 fn a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing() {
     use tod_core::ports::record_store::Versioned;
