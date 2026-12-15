@@ -14,6 +14,8 @@ pub enum AlertKind {
     OldWork,
     /// The store's pause.
     Pause,
+    /// The scope denies a reservation that would exceed its cap.
+    Budget,
 }
 
 impl AlertKind {
@@ -24,6 +26,7 @@ impl AlertKind {
             Self::StaleIntake => 1,
             Self::OldWork => 2,
             Self::Pause => 3,
+            Self::Budget => 4,
         }
     }
 
@@ -34,13 +37,15 @@ impl AlertKind {
             Self::StaleIntake => "tod alert v1: stale intake",
             Self::OldWork => "tod alert v1: old work",
             Self::Pause => "tod alert v1: pause",
+            Self::Budget => "tod alert v1: budget",
         }
     }
 }
 
 /// One onset of an alert's condition. A stale-intake and an old-work alert are about a source's cursor; a pause
 /// is about the store's scope, and `expected` is the store version that the pause's commit expects of that
-/// scope's record, 0 where the record is absent.
+/// scope's record, 0 where the record is absent. For a budget alert, `version` is the store version of the scope
+/// row that the refusing plan read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Alert {
     StaleIntake {
@@ -56,6 +61,11 @@ pub enum Alert {
         onset: Timestamp,
         expected: u64,
     },
+    Budget {
+        scope: ScopeId,
+        onset: Timestamp,
+        version: u64,
+    },
 }
 
 impl Alert {
@@ -65,6 +75,7 @@ impl Alert {
             Self::StaleIntake { .. } => AlertKind::StaleIntake,
             Self::OldWork { .. } => AlertKind::OldWork,
             Self::Pause { .. } => AlertKind::Pause,
+            Self::Budget { .. } => AlertKind::Budget,
         }
     }
 
@@ -75,17 +86,18 @@ impl Alert {
             Self::StaleIntake { source, .. } | Self::OldWork { source, .. } => {
                 Key::SourceCursor(source.clone())
             }
-            Self::Pause { scope, .. } => Key::Scope(*scope),
+            Self::Pause { scope, .. } | Self::Budget { scope, .. } => Key::Scope(*scope),
         }
     }
 
-    /// The store's time at which the condition began.
+    /// The scope's creation time for a budget alert, or the start of the condition for other kinds.
     #[must_use]
     pub const fn onset(&self) -> Timestamp {
         match self {
             Self::StaleIntake { onset, .. }
             | Self::OldWork { onset, .. }
-            | Self::Pause { onset, .. } => *onset,
+            | Self::Pause { onset, .. }
+            | Self::Budget { onset, .. } => *onset,
         }
     }
 
@@ -98,7 +110,8 @@ impl Alert {
     /// The alert's note id: `NoteId::mint(onset, draw)`, `None` where the onset passes 2^48 - 1 ms. The draw is
     /// the first 16 bytes, as a big-endian number, of the BLAKE3 digest of the version byte and then each field
     /// as its length in 8 little-endian bytes and its bytes: the kind's code; the subject's record kind code
-    /// followed by its key bytes; and for a pause the expected store version in 8 little-endian bytes. The onset
+    /// followed by its key bytes; and for a pause the expected store version, for a budget alert the observed
+    /// store version, in 8 little-endian bytes. The onset
     /// stands in the id's time and stays out of the digest, so every evaluation of one episode gives one id.
     #[must_use]
     pub fn id(&self) -> Option<NoteId> {
@@ -113,8 +126,10 @@ impl Alert {
         let mut keyed = vec![subject.kind().code()];
         keyed.extend_from_slice(&subject.to_bytes());
         field(&keyed);
-        if let Self::Pause { expected, .. } = self {
-            field(&expected.to_le_bytes());
+        match self {
+            Self::Pause { expected, .. } => field(&expected.to_le_bytes()),
+            Self::Budget { version, .. } => field(&version.to_le_bytes()),
+            Self::StaleIntake { .. } | Self::OldWork { .. } => {}
         }
         let digest = hasher.finalize();
         let mut head = [0; 16];

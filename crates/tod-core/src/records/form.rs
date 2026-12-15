@@ -1,6 +1,3 @@
-//! The stored form of a record: a body for each of the eleven kinds, the kind codes, the key bytes and the
-//! delivery bytes. `docs/decisions/` records the rules under "Stored form".
-//!
 //! A stored body starts with the record's `schema_version` as a varint tag, followed by the `postcard` encoding
 //! of the record's struct. The form level is `SchemaVersion::INITIAL`, the version every record constructor
 //! stamps. `encode` writes `SchemaVersion::INITIAL` as the tag, and `decode` requires that tag.
@@ -231,6 +228,7 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
         Record::Claim(r) => body(RecordKind::Claim, r.schema_version, r, output),
         Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r, output),
         Record::Note(r) => body(RecordKind::Note, r.schema_version, r, output),
+        Record::Spend(r) => body(RecordKind::Spend, r.schema_version, r, output),
     }
 }
 
@@ -279,6 +277,7 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         RecordKind::Claim => Record::Claim(whole(rest)?),
         RecordKind::SourceCursor => Record::SourceCursor(whole(rest)?),
         RecordKind::Note => Record::Note(whole(rest)?),
+        RecordKind::Spend => Record::Spend(whole(rest)?),
     };
     match encode(&record) {
         Ok(again) if again == bytes => Ok(record),
@@ -311,6 +310,7 @@ impl RecordKind {
             Self::Claim => 9,
             Self::SourceCursor => 10,
             Self::Note => 11,
+            Self::Spend => 12,
         }
     }
 }
@@ -332,6 +332,7 @@ impl Key {
             Self::Claim(id) => id.to_bytes().to_vec(),
             Self::SourceCursor(source) => source.as_str().as_bytes().to_vec(),
             Self::Note(id) => id.to_bytes().to_vec(),
+            Self::Spend(id) => id.to_bytes().to_vec(),
         }
     }
 
@@ -357,6 +358,7 @@ impl Key {
                 Self::SourceCursor(SourceId::new(text).map_err(|_| refused)?)
             }
             RecordKind::Note => Self::Note(NoteId::from_bytes(id()?)),
+            RecordKind::Spend => Self::Spend(ScopeId::from_bytes(id()?)),
         })
     }
 }
