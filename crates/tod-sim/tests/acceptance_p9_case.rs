@@ -1,3 +1,10 @@
+#[path = "support/eval_world.rs"]
+#[allow(
+    dead_code,
+    reason = "each test binary that mounts the world uses a part of it"
+)]
+mod eval_world;
+
 mod examples {
     use tod_sim::eval::case::{Case, CaseId, Label, Split, Verdict};
 
@@ -225,6 +232,199 @@ mod acceptance {
                 for (row, (case, expected)) in rows.into_iter().enumerate() {
                     assert_eq!(answer(pin(&case)), expected, "row {row}");
                 }
+            }
+        }
+
+        mod recorder {
+            use tod_core::ports::record_store::{RecordKind, RecordStore};
+            use tod_core::records::{
+                ContentHash, EventId, EventStatus, TaskId, TaskState, Timestamp,
+            };
+            use tod_sim::eval::case::{Case, CaseId, Label, Pin, Split, pin, read, render};
+            use tod_sim::eval::recorder::{RecordError, record};
+            use tod_sim::seed::read_seed;
+
+            use crate::eval_world::{Blobs, Fault, World};
+            use crate::examples::{H1, H3, P1, P2, P3, P4};
+
+            fn seed() -> u64 {
+                read_seed().expect("TOD_SEED reads as a seed")
+            }
+
+            fn recorded(world: &World, blobs: &Blobs, task: TaskId) -> Result<Case, RecordError> {
+                let id = CaseId::new("atlas-0003").expect("a valid id");
+                let store = world.ports.record_store();
+                record(store, blobs, task, id, Split::Dev, Label::Distinct, "atlas")
+            }
+
+            #[track_caller]
+            fn pinned(case: &Case) -> Vec<Vec<u8>> {
+                match pin(case) {
+                    Pin::Replayable(pinned) => pinned.inputs().to_vec(),
+                    other => panic!("{other:?} where the recorded case is replayable"),
+                }
+            }
+
+            #[track_caller]
+            fn one(events: &[EventId]) -> EventId {
+                let [event] = events[..] else {
+                    panic!("{} events where one stands", events.len());
+                };
+                event
+            }
+
+            fn two_handled(world: &World, first: &[u8], second: &[u8]) -> (TaskId, [EventId; 2]) {
+                let goal = one(&world.intake(vec![World::arrival("goal-1", first)]));
+                let task = world.bind(goal);
+                world.ports.record_store().advance(1_000);
+                let next =
+                    one(&world.intake(vec![World::arrival("step-1", second).with_task(task)]));
+                world.finish(task, vec![goal, next]);
+                (task, [goal, next])
+            }
+
+            #[test]
+            fn the_case_holds_exactly_the_handled_events_of_its_task() {
+                let world = World::new(seed());
+                let goal = one(&world.intake(vec![World::arrival("goal-1", P1)]));
+                let task = world.bind(goal);
+                world.ports.record_store().advance(1_000);
+                let next = one(&world.intake(vec![World::arrival("step-1", P3).with_task(task)]));
+                let other_goal = one(&world.intake(vec![World::arrival("goal-2", P2)]));
+                let other = world.bind(other_goal);
+                world.finish(other, vec![other_goal]);
+                world.finish(task, vec![goal, next]);
+                let late = one(&world.intake(vec![World::arrival("late-1", P4).with_task(task)]));
+                let late = world.event(late);
+                assert_eq!(late.task, Some(task), "the late arrival names the task");
+                assert_eq!(
+                    late.status,
+                    EventStatus::Pending,
+                    "the late arrival stays pending"
+                );
+                assert_eq!(world.event(other_goal).status, EventStatus::Handled);
+                assert_eq!(world.event(other_goal).task, Some(other));
+                let case = recorded(&world, &world.blobs(Fault::None), task).expect("a case");
+                assert_eq!(pinned(&case), [P1, P3]);
+            }
+
+            #[test]
+            fn the_recorder_refuses_each_task_by_its_reason() {
+                let world = World::new(seed());
+                let blobs = world.blobs(Fault::None);
+                let pending = world.bind(one(&world.intake(vec![World::arrival("goal-1", P1)])));
+                let refused = recorded(&world, &blobs, pending);
+                assert_eq!(refused, Err(RecordError::NotDone(TaskState::Pending)));
+                let absent =
+                    TaskId::mint(Timestamp::from_millis(7), 7).expect("a time inside the id range");
+                assert_eq!(recorded(&world, &blobs, absent), Err(RecordError::NoTask));
+                let empty = world.bind(one(&world.intake(vec![World::arrival("goal-2", P3)])));
+                world.finish(empty, Vec::new());
+                assert_eq!(
+                    recorded(&world, &blobs, empty),
+                    Err(RecordError::NoHandledEvent)
+                );
+            }
+
+            #[test]
+            fn inputs_of_two_intake_calls_stand_in_arrival_order() {
+                assert!(
+                    ContentHash::of(P3) > ContentHash::of(P1),
+                    "the addresses oppose the arrivals"
+                );
+                let world = World::new(seed());
+                let (task, [first, second]) = two_handled(&world, P3, P1);
+                assert!(world.event(first).created_at < world.event(second).created_at);
+                let case = recorded(&world, &world.blobs(Fault::None), task).expect("a case");
+                assert_eq!(pinned(&case), [P3, P1]);
+            }
+
+            fn one_call(seed: u64, pair: [&[u8]; 2]) -> Vec<Vec<u8>> {
+                let world = World::new(seed);
+                let goal = one(&world.intake(vec![World::arrival("goal-1", P2)]));
+                let task = world.bind(goal);
+                world.ports.record_store().advance(1_000);
+                let first = World::arrival("step-1", pair[0]).with_task(task);
+                let second = World::arrival("step-2", pair[1]).with_task(task);
+                let events = world.intake(vec![first, second]);
+                let [one_time, other_time] =
+                    [events[0], events[1]].map(|event| world.event(event).created_at);
+                assert_eq!(one_time, other_time, "one intake call stamps one time");
+                assert!(world.event(goal).created_at < one_time);
+                let mut handled = events;
+                handled.insert(0, goal);
+                world.finish(task, handled);
+                pinned(&recorded(&world, &world.blobs(Fault::None), task).expect("a case"))
+            }
+
+            #[test]
+            fn inputs_of_one_intake_call_stand_in_address_order_in_both_worlds() {
+                assert!(
+                    ContentHash::of(P1) < ContentHash::of(P3),
+                    "the address order of the pair"
+                );
+                let seed = seed();
+                for pair in [[P1, P3], [P3, P1]] {
+                    assert_eq!(
+                        one_call(seed, pair),
+                        [P2, P1, P3],
+                        "the pair arrives as {pair:?}"
+                    );
+                }
+            }
+
+            #[test]
+            fn two_arrivals_of_equal_payload_give_two_equal_inputs() {
+                assert_eq!(one_call(seed(), [P1, P1]), [P2, P1, P1]);
+            }
+
+            #[test]
+            fn the_recorder_writes_nothing_and_its_case_reads_back() {
+                let world = World::new(seed());
+                let (task, _) = two_handled(&world, P1, P3);
+                let handle = world.ports.record_store().worker();
+                let scans = || RecordKind::ALL.map(|kind| handle.scan(kind).expect("a scan"));
+                let (commits, before) = (handle.commits(), scans());
+                let blobs = world.blobs(Fault::None);
+                let id = CaseId::new("atlas-0003").expect("a valid id");
+                let case = record(
+                    &handle,
+                    &blobs,
+                    task,
+                    id,
+                    Split::Dev,
+                    Label::Distinct,
+                    "atlas",
+                );
+                let case = case.expect("a case");
+                assert_eq!(
+                    (handle.commits(), scans()),
+                    (commits, before),
+                    "the store is unchanged"
+                );
+                assert_eq!(blobs.puts(), 0, "the recorder puts no blob");
+                assert_eq!(case.verdict(), None);
+                assert!(
+                    render(&case).starts_with(r#"{"did":{},"#),
+                    "the recorded did is {{}}"
+                );
+                assert_eq!(case.addresses().collect::<Vec<_>>(), [H1, H3]);
+                assert_eq!(pinned(&case), [P1, P3]);
+                assert_eq!(read(&render(&case)), Ok(case));
+            }
+
+            #[test]
+            fn a_missing_blob_expires_its_input_and_other_bytes_end_the_call() {
+                let world = World::new(seed());
+                let (task, _) = two_handled(&world, P1, P3);
+                let missing = world.blobs(Fault::Missing(ContentHash::of(P3)));
+                let case = recorded(&world, &missing, task).expect("a case");
+                assert_eq!(pin(&case), Pin::Unreplayable(vec![H3.to_owned()]));
+                let other = world.blobs(Fault::Other(ContentHash::of(P3)));
+                assert_eq!(
+                    recorded(&world, &other, task),
+                    Err(RecordError::Changed(H3.to_owned()))
+                );
             }
         }
     }

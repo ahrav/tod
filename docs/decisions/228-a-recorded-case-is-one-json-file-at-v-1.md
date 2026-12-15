@@ -79,5 +79,34 @@ state is computed at each call and stored nowhere. The pinned value, `Pinned`, i
 test receives of a case: it holds the inputs' bytes in order and no reference to the case, and it has no public
 constructor, field, default or conversion; its read of the bytes, `Pinned::inputs`, is `pub`.
 
+**The recorder (D5).** `recorder::record` takes the record store and blob store ports, a task id, and the
+case's id, split, label and project, which its caller gives. It reads the task row, the events bound to the task
+whose status is `Handled`, and their payload blobs, and it writes nothing. It refuses, each by its own reason, a
+task id with no row, a task that is not `Done`, and a finished task with no handled event. Each input's address
+is the event's `payload_hash` as the record holds it, never a hash of the bytes read, so wrong bytes cannot
+certify themselves. An absent blob gives an input with no bytes; bytes that hash to another address end the
+call with that address, or with the adapter's own refusal where the adapter checks, as the local blob store
+does. The inputs stand in the order of the events' `created_at` and then of the address; the order reads no
+event key and no scan order, since an event's id takes its time from the worker's clock and its low bits from
+a draw. The recorder records no verdict, since no stored record states one before the triage agent, so a
+recorded case's `did` is `{}`.
+
+The recorder's limits, for which the module's documentation names this entry:
+
+- No record holds the claims and notes a run read, so a case holds none of them.
+- A task's runs may have stored trace entries of the model call path, their blobs and charges on the scope's
+  spend row. The recorder reads none of them, nor any of the six kinds of trace entry (`checkpoint`, `input`,
+  `request`, `output`, `late-output` and `fault`), so a case holds no instruction text, model version,
+  appended bytes, answer or cost, and it does not say whether its run called a model.
+- An event the run saw and never handled is left out. A completion offered to a wait already settled is
+  `Handled` and kept, and so is a `Handled` event in a compartment the task's scope chain cannot read.
+- A case is what the stores hold at the call: a completion offered to a settled wait of the task after the
+  finish is stored `Handled` and bound to the task, so it becomes an input of a later recording.
+- The new events of one intake chunk share one `created_at`, a reading of the record store's clock, and no
+  record holds the order of two arrivals inside it, so those stand in address order, and the first input is
+  not always the event that made the task.
+- Two events of equal payload give two equal inputs.
+- The reads of the task row, the events and the blobs are not one snapshot.
+
 **A change of the form.** The form at `"v": 1` is closed: a change of its keys takes another `v`, and a reader
 of that form judges it by its own `v`.
