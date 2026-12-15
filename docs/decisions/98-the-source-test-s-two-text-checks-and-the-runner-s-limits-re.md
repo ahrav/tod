@@ -94,8 +94,12 @@ line break or a control character (`\n`, `\r`, `\t`, `\0`, and any `\x` or `\u{`
 opener `r#`; a hashless raw string then reads as a cooked one. Outside a string and a line comment it refuses a
 `'` and a `/*`, whose text it does not read; inside a string it refuses a line feed, any other control
 character, and a string still open at the end.
-The reader matches a failed check's message on one line, and the launcher answers 2 for a control character in
-a FAIL detail. The scan reads the harness file's source alone: a message that a macro builds or that the code
+The reader matches a failed check's message on one line. The scan holds each message of the harness file to one
+line with no control character, so a detail from the harness file prints as the message's own bytes; the runner
+escapes a control character of any other detail
+(`98-the-runner-prints-a-fail-detail-with-its-control-characters.md`), and the launcher answers 2 for a raw
+control character in a line that another program printed. The scan reads the harness file's source alone: a
+message that a macro builds or that the code
 the harnesses call prints stands outside it. A check that is unreachable in called code, outside a function of the harness file, passes rule 10 by its
 rule. The runner reads each tool's version line from the run's own standard output as well as from the probe's,
 because the pinned Kani printed the probe's two version lines at the start of every run on the worker's setup;

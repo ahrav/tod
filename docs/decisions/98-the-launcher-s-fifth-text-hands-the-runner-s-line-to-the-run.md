@@ -94,9 +94,12 @@ and hands it, behind `xtask`, to the built runner unchanged, so the test reads t
 ran under this host's `sh`, which is bash; `dash` and `busybox` as `sh` are not measured on this text.
 
 **What it leaves.** The check holds the line to the form the runner prints; it does not hold the line to what
-the lane's tool did, which the runner's reader decides. A failed check whose message holds a control character
-(a tab, a carriage return, an escape or U+0085) gives the runner's `FAIL "..."` line with that character at
-status 1, and the launcher answers 2, no verdict, where the fourth text answered 1: the safe side. The source
+the lane's tool did, which the runner's reader decides. The runner prints no control character in a FAIL
+detail: a failed check whose text holds one (a tab, a carriage return, an escape or U+0085) gives the runner's
+`FAIL "..."` line with that character escaped, as
+`98-the-runner-prints-a-fail-detail-with-its-control-characters.md` states, and the launcher answers 1 at
+status 1. A FAIL line with a raw control character in its detail, which another program printed, answers 2, no
+verdict, where the fourth text answered 1, and that answer stands. The source
 test of the harness file refuses such a character, raw or escaped, in the file's string literals; a message of
 called code or of the tool itself stands outside that test. `env printf` takes the line as one argument, so on
 this host's Linux kernel a line of 131,072 bytes or more answers 2 with nothing on standard output. The shell's
