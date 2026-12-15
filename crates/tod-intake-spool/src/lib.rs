@@ -336,8 +336,9 @@ impl IntakeSpool {
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
     /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. Files of zero
-    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, a rollback journal, or a log that is no
-    /// regular file, yields `Failed`.
+    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
+    /// journal exists, the log has an irregular file type, or the log or its index is a regular file with more
+    /// than one hard link.
     /// Admission checks the application id, layout and base in one read transaction, and the connection the
     /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
@@ -1208,7 +1209,11 @@ fn entry(path: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<fs::Metadata, O
 }
 
 fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
-    match fs::symlink_metadata(path) {
+    #[cfg(not(test))]
+    use fs::symlink_metadata;
+    #[cfg(test)]
+    use tests::symlink_metadata;
+    match symlink_metadata(path) {
         Ok(found) => Ok(Some(found)),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
@@ -1218,8 +1223,10 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 }
 
 /// `sound` reads the entries at `path` by name and returns the lengths of `spool.db` and its log, 0 for an
-/// absent log. A file of zero or one byte is `ApplicationId { found: 0 }`, and a rollback journal, or a log that
-/// is no regular file, is `Failed` with its step and code 0.
+/// absent log. If `spool.db` has length 0 or 1 byte, `sound` returns `ApplicationId { found: 0 }`. For a
+/// rollback journal, a log of irregular file type, and a log or its index that is a regular file with more than
+/// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
+/// the log and its index.
 fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
     let length = entry(path, fs::Metadata::is_file)?.len();
     if length <= 1 {
@@ -1229,11 +1236,22 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
         let step = "find the spool file without a rollback journal";
         return Err(OpenError::Failed { step, code: 0 });
     }
+    let index = optional_metadata(&sidecar(path, "-shm"))?;
+    if index.is_some_and(|index| index.is_file() && has_second_link(&index)) {
+        return Err(OpenError::Failed { step: LOG, code: 0 });
+    }
     match optional_metadata(&sidecar(path, "-wal"))? {
         None => Ok((length, 0)),
-        Some(log) if log.is_file() => Ok((length, log.len())),
+        Some(log) if log.is_file() && !has_second_link(&log) => Ok((length, log.len())),
         Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
     }
+}
+
+/// A metadata read of the log or the index can report zero hard links when it races the engine's unlink at
+/// another connection's last close.
+fn has_second_link(entry: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    entry.nlink() > 1
 }
 
 /// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which
