@@ -135,6 +135,9 @@ impl Kernel {
     /// destination stores its own bytes.
     /// For `owner`, `plan_effect` requires the scope row's compartment to match the task's before it puts the
     /// payload and returns `Unavailable` on a mismatch.
+    /// `plan_effect` requires `1 + SEND_VERSIONS` version increments within `max_version`: one for the payload
+    /// put and `SEND_VERSIONS` for the send. It counts them from version 0 for an absent row and from the
+    /// stored version for a replacement.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -148,9 +151,11 @@ impl Kernel {
             return Ok(None);
         }
         let max = self.ports.record_store.max_version();
-        if let Some((_, Expect::Version(version))) = &current
-            && !has_version_room(*version, 1 + SEND_VERSIONS, max)
-        {
+        let version = match &current {
+            Some((_, Expect::Version(version))) => *version,
+            _ => 0,
+        };
+        if !has_version_room(version, 1 + SEND_VERSIONS, max) {
             return Err(KernelError::OutOfRange);
         }
         // The id derives from the destination and the compartment. A stored row under it that names another

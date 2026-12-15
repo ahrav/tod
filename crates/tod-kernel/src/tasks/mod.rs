@@ -28,7 +28,8 @@ pub(crate) enum Reach<'a> {
 /// One row of a read that asks for the first match alone.
 const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
-/// The store versions a replaced intent needs above its stored one: its own put and the three of a send.
+/// `plan_effect` requires four version increments within `max_version`: one for the payload put and three for
+/// the send.
 const REPLACEMENT_VERSIONS: u64 = 4;
 
 /// The step checks every intent before `plan_effect` stores the first payload. `max` is the record store's
@@ -41,6 +42,7 @@ fn puts_intent(current: Option<&(Operation, Expect)>, max: u64) -> Result<bool, 
         {
             Err(KernelError::OutOfRange)
         }
+        None if !has_version_room(0, REPLACEMENT_VERSIONS, max) => Err(KernelError::OutOfRange),
         _ => Ok(true),
     }
 }
