@@ -50,7 +50,7 @@ pub fn record(
         return Err(RecordError::NotDone(row.state));
     }
     let scanned = store.scan(RecordKind::Event).map_err(RecordError::Port)?;
-    let mut events: Vec<Event> = scanned
+    let events: Vec<Event> = scanned
         .into_iter()
         .filter_map(|row| match row.into_record() {
             Record::Event(event)
@@ -64,19 +64,21 @@ pub fn record(
     if events.is_empty() {
         return Err(RecordError::NoHandledEvent);
     }
-    events.sort_by_key(|event| (event.created_at, event.payload_hash));
-    let mut inputs = Vec::with_capacity(events.len());
+    let mut held = Vec::with_capacity(events.len());
     for event in events {
-        let held = blobs.get(event.compartment, &event.payload_hash);
-        let bytes = held.map_err(RecordError::Port)?;
-        let address = hex(event.payload_hash.as_bytes());
+        let bytes = blobs.get(event.compartment, &event.payload_hash);
+        let bytes = bytes.map_err(RecordError::Port)?;
         if bytes
             .as_ref()
             .is_some_and(|bytes| ContentHash::of(bytes) != event.payload_hash)
         {
-            return Err(RecordError::Changed(address));
+            return Err(RecordError::Changed(hex(event.payload_hash.as_bytes())));
         }
-        inputs.push((address, bytes));
+        held.push((event.created_at, event.payload_hash, bytes));
     }
-    Case::new(id, split, label, project, inputs, None).map_err(RecordError::Case)
+    held.sort();
+    let inputs = held
+        .into_iter()
+        .map(|(_, hash, bytes)| (hex(hash.as_bytes()), bytes));
+    Case::new(id, split, label, project, inputs.collect(), None).map_err(RecordError::Case)
 }

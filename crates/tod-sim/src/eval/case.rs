@@ -184,14 +184,15 @@ pub fn read(file: &str) -> Result<Case, Refusal> {
     if top.get("v").and_then(Value::as_u64) != Some(1) {
         return Err(Refusal::Version);
     }
-    let top = object(&value, "case", &KEYS)?;
+    closed(top, &KEYS)?;
     let id = CaseId::new(text(field(top, "id")?, "id")?)?;
     let split = word(field(top, "split")?, "split", Split::of)?;
     let label = word(field(top, "label")?, "label", Label::of)?;
     let project = text(field(top, "project")?, "project")?;
-    let listed = field(top, "inputs")?.as_array();
-    let inputs = listed.ok_or(Refusal::Value("inputs"))?.iter().map(input);
-    let inputs = inputs.collect::<Result<Vec<_>, _>>()?;
+    let listed = field(top, "inputs")?
+        .as_array()
+        .ok_or(Refusal::Value("inputs"))?;
+    let inputs = listed.iter().map(input).collect::<Result<Vec<_>, _>>()?;
     let did = object(field(top, "did")?, "did", &DID_KEYS)?;
     let verdict = did
         .get("verdict")
@@ -205,9 +206,14 @@ fn object<'a>(
     keys: &[&str],
 ) -> Result<&'a Map<String, Value>, Refusal> {
     let map = value.as_object().ok_or(Refusal::Object(part))?;
+    closed(map, keys)?;
+    Ok(map)
+}
+
+fn closed(map: &Map<String, Value>, keys: &[&str]) -> Result<(), Refusal> {
     match map.keys().find(|key| !keys.contains(&key.as_str())) {
         Some(key) => Err(Refusal::Unknown(key.clone())),
-        None => Ok(map),
+        None => Ok(()),
     }
 }
 
@@ -256,10 +262,7 @@ fn name_holds(text: &str) -> bool {
 }
 
 fn address_holds(address: &str) -> bool {
-    address.len() == 64
-        && address
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    unhex(address).is_some_and(|bytes| bytes.len() == 32)
 }
 
 #[must_use]
@@ -267,17 +270,14 @@ pub fn render(case: &Case) -> String {
     let inputs = case.inputs.iter().map(|input| {
         let mut object = Map::new();
         object.insert("address".to_owned(), Value::from(input.address.as_str()));
-        match &input.bytes {
-            Some(bytes) if bytes.is_ascii() => {
-                let text = bytes
-                    .iter()
-                    .map(|&byte| char::from(byte))
-                    .collect::<String>();
-                object.insert("text".to_owned(), Value::from(text))
-            }
-            Some(bytes) => object.insert("hex".to_owned(), Value::from(hex(bytes))),
-            None => None,
-        };
+        if let Some(bytes) = &input.bytes {
+            let (key, value) = if bytes.is_ascii() {
+                ("text", bytes.iter().map(|&byte| char::from(byte)).collect())
+            } else {
+                ("hex", hex(bytes))
+            };
+            object.insert(key.to_owned(), Value::from(value));
+        }
         Value::Object(object)
     });
     let mut did = Map::new();
@@ -285,13 +285,13 @@ pub fn render(case: &Case) -> String {
         did.insert("verdict".to_owned(), Value::from(verdict.word()));
     }
     let mut object = Map::new();
-    object.insert("v".to_owned(), Value::from(1));
+    object.insert("did".to_owned(), Value::Object(did));
     object.insert("id".to_owned(), Value::from(case.id.as_str()));
-    object.insert("split".to_owned(), Value::from(case.split.word()));
+    object.insert("inputs".to_owned(), Value::Array(inputs.collect()));
     object.insert("label".to_owned(), Value::from(case.label.word()));
     object.insert("project".to_owned(), Value::from(case.project.as_str()));
-    object.insert("inputs".to_owned(), Value::Array(inputs.collect()));
-    object.insert("did".to_owned(), Value::Object(did));
+    object.insert("split".to_owned(), Value::from(case.split.word()));
+    object.insert("v".to_owned(), Value::from(1));
     Value::Object(object).to_string()
 }
 
@@ -410,52 +410,44 @@ mod tests {
         CaseId::new(text).expect("a valid id")
     }
 
-    fn inputs(list: &[(&str, Option<&[u8]>)]) -> Vec<(String, Option<Vec<u8>>)> {
-        let owned = |(address, bytes): &(&str, Option<&[u8]>)| {
-            ((*address).to_owned(), bytes.map(<[u8]>::to_vec))
-        };
-        list.iter().map(owned).collect()
+    type About = (&'static str, Split, Label, &'static str);
+
+    const ABOUT_A: About = ("atlas-0001", Split::Dev, Label::Distinct, "atlas");
+    const ABOUT_B: About = ("cedar-0007", Split::Holdout, Label::Duplicate, "cedar");
+    const ABOUT_C: About = ("atlas-0002", Split::Dev, Label::Quiet, "atlas");
+
+    fn build(
+        about: About,
+        listed: &[(&str, Option<&[u8]>)],
+        verdict: Option<Verdict>,
+    ) -> Result<Case, Refusal> {
+        let (name, split, label, project) = about;
+        let listed = listed
+            .iter()
+            .map(|(address, bytes)| ((*address).to_owned(), bytes.map(<[u8]>::to_vec)));
+        Case::new(id(name), split, label, project, listed.collect(), verdict)
     }
 
     fn example_a() -> Case {
-        let listed = inputs(&[(H1, Some(P1)), (H2, Some(P2))]);
-        let verdict = Some(Verdict::New);
-        Case::new(
-            id("atlas-0001"),
-            Split::Dev,
-            Label::Distinct,
-            "atlas",
-            listed,
-            verdict,
+        build(
+            ABOUT_A,
+            &[(H1, Some(P1)), (H2, Some(P2))],
+            Some(Verdict::New),
         )
         .expect("A")
     }
 
     fn example_b() -> Case {
-        let listed = inputs(&[(H3, Some(P3)), (H4, None)]);
-        let verdict = Some(Verdict::Repeat);
-        let case = Case::new(
-            id("cedar-0007"),
-            Split::Holdout,
-            Label::Duplicate,
-            "cedar",
-            listed,
-            verdict,
-        );
-        case.expect("B")
+        build(
+            ABOUT_B,
+            &[(H3, Some(P3)), (H4, None)],
+            Some(Verdict::Repeat),
+        )
+        .expect("B")
     }
 
     fn example_c() -> Case {
-        let listed = inputs(&[(H0, Some(&[]))]);
-        Case::new(
-            id("atlas-0002"),
-            Split::Dev,
-            Label::Quiet,
-            "atlas",
-            listed,
-            None,
-        )
-        .expect("C")
+        build(ABOUT_C, &[(H0, Some(&[]))], None).expect("C")
     }
 
     #[track_caller]
@@ -647,13 +639,9 @@ mod tests {
 
     #[test]
     fn the_writer_gives_the_written_forms_and_each_case_reads_back() {
-        let h4 = inputs(&[(H3, Some(P3)), (H4, Some(P4))]);
-        let h4 = Case::new(
-            id("cedar-0007"),
-            Split::Holdout,
-            Label::Duplicate,
-            "cedar",
-            h4,
+        let h4 = build(
+            ABOUT_B,
+            &[(H3, Some(P3)), (H4, Some(P4))],
             Some(Verdict::Repeat),
         );
         let h4 = h4.expect("B with its second input's bytes");
@@ -662,24 +650,20 @@ mod tests {
             r#"{{"address":"{H4}","text":"caf\u00e9 build \ud83d\ude00"}}"#
         ));
         let escaped = read(&escaped).expect("the escaped text under H4");
-        let six = inputs(&[(H0, Some(b"a\n\"\\\t\0"))]);
-        let six = Case::new(
-            id("atlas-0002"),
-            Split::Dev,
-            Label::Quiet,
-            "atlas",
-            six,
-            None,
-        )
-        .expect("six bytes");
-        let six_written = r#"{"did":{},"id":"atlas-0002","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":"a\n\"\\\t\u0000"}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
-        for (case, written) in [
+        let controls: &[u8] = b"a\n\"\\\t\0\x08\x0c\r\x1f\x7f";
+        let controls = build(ABOUT_C, &[(H0, Some(controls))], None).expect("the control bytes");
+        let controls_written = format!(
+            r#"{{"did":{{}},"id":"atlas-0002","inputs":[{{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":"a\n\"\\\t\u0000\b\f\r\u001f{}"}}],"label":"quiet","project":"atlas","split":"dev","v":1}}"#,
+            '\x7f'
+        );
+        let rows = [
             (example_a(), A),
             (example_b(), B),
             (example_c(), C),
             (h4, h4_written),
-            (six, six_written),
-        ] {
+            (controls, controls_written.as_str()),
+        ];
+        for (case, written) in rows {
             assert_eq!(render(&case), written);
             assert_eq!(read(&render(&case)), Ok(case));
         }
@@ -705,64 +689,49 @@ mod tests {
             let set = CaseSet::new(cases).expect("two ids");
             assert_eq!(super::hex(set.digest().as_bytes()), digest);
         }
-        let first = Case::new(
-            id("a"),
-            Split::Dev,
-            Label::Quiet,
-            "atlas",
-            inputs(&[(H0, Some(&[]))]),
-            None,
-        );
-        let second = inputs(&[(H0, Some(&[]))]);
-        let second = Case::new(
-            id("a-b"),
-            Split::Dev,
-            Label::Quiet,
-            "atlas",
-            second,
+        let empty = &[(H0, Some(&[][..]))];
+        let a = build(("a", Split::Dev, Label::Quiet, "atlas"), empty, None).expect("a");
+        let a_b = build(
+            ("a-b", Split::Dev, Label::Quiet, "atlas"),
+            empty,
             Some(Verdict::Quiet),
-        );
-        let first_written = r#"{"did":{},"id":"a","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":""}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
-        let second_written = r#"{"did":{"verdict":"quiet"},"id":"a-b","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":""}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
-        let mut hasher = ContentHasher::default();
-        for piece in [first_written, "\n", second_written, "\n"] {
-            hasher.update(piece.as_bytes());
-        }
-        let cases = vec![second.expect("a-b"), first.expect("a")];
-        assert_eq!(
-            CaseSet::new(cases).map(|set| set.digest()),
-            Ok(hasher.finish())
-        );
+        )
+        .expect("a-b");
+        let a0 = build(("a0", Split::Dev, Label::Quiet, "atlas"), empty, None).expect("a0");
+        let a_written = r#"{"did":{},"id":"a","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":""}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
+        let a_b_written = r#"{"did":{"verdict":"quiet"},"id":"a-b","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":""}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
+        let a0_written = r#"{"did":{},"id":"a0","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":""}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
+        let hashed = |pieces: &[&str]| {
+            let mut hasher = ContentHasher::default();
+            pieces
+                .iter()
+                .for_each(|piece| hasher.update(piece.as_bytes()));
+            hasher.finish()
+        };
+        let set = CaseSet::new(vec![a_b.clone(), a]).map(|set| set.digest());
+        assert_eq!(set, Ok(hashed(&[a_written, "\n", a_b_written, "\n"])));
+        let set = CaseSet::new(vec![a0, a_b]).map(|set| set.digest());
+        assert_eq!(set, Ok(hashed(&[a_b_written, "\n", a0_written, "\n"])));
     }
 
     #[test]
     fn every_case_value_keeps_the_rules_of_the_file() {
-        let build = |listed: Vec<(String, Option<Vec<u8>>)>| {
-            Case::new(
-                id("atlas-0001"),
-                Split::Dev,
-                Label::Distinct,
-                "atlas",
-                listed,
-                None,
-            )
-        };
-        assert_eq!(build(Vec::new()), Err(Refusal::Value("inputs")));
+        assert_eq!(build(ABOUT_A, &[], None), Err(Refusal::Value("inputs")));
         assert_eq!(CaseId::new("memory"), Err(Refusal::Value("id")));
-        assert_eq!(
-            build(inputs(&[(&H1[..63], Some(P1))])),
-            Err(Refusal::Value("address"))
+        let short = build(ABOUT_A, &[(&H1[..63], Some(P1))], None);
+        assert_eq!(short, Err(Refusal::Value("address")));
+        let changed = build(
+            ABOUT_A,
+            &[(H1, Some(b"build 42 of atlas failed: test login_times_out"))],
+            None,
         );
-        let changed = build(inputs(&[(
-            H1,
-            Some(b"build 42 of atlas failed: test login_times_out"),
-        )]));
         assert_eq!(
             changed.map(|case| pin(&case)),
             Ok(Pin::Refused(H1.to_owned()))
         );
         assert_eq!(CaseSet::new(Vec::new()), Err(SetRefusal::Empty));
-        let twice = CaseSet::new(vec![example_a(), example_a()]);
+        let other = build(ABOUT_A, &[(H1, Some(P1))], None).expect("another case of id atlas-0001");
+        let twice = CaseSet::new(vec![example_a(), other]);
         assert_eq!(twice, Err(SetRefusal::Twice(id("atlas-0001"))));
     }
 }

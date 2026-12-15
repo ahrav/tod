@@ -6,7 +6,7 @@
 mod eval_world;
 
 mod examples {
-    use tod_sim::eval::case::{Case, CaseId, Label, Split, Verdict};
+    use tod_sim::eval::case::{Case, CaseId, Label, Pin, Split, Verdict};
 
     pub const H0: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
     pub const H1: &str = "16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c";
@@ -93,6 +93,13 @@ mod examples {
         )
     }
 
+    pub fn answer(pin: Pin) -> Result<Vec<Vec<u8>>, Pin> {
+        match pin {
+            Pin::Replayable(pinned) => Ok(pinned.inputs().to_vec()),
+            other => Err(other),
+        }
+    }
+
     pub fn example_c() -> Case {
         case(
             "atlas-0002",
@@ -106,30 +113,28 @@ mod examples {
 mod acceptance {
     mod p9 {
         mod case_file {
-            use tod_sim::eval::case::{Pin, pin, read};
+            use tod_sim::eval::case::{Pin, pin, read, render};
 
             use crate::examples::{
-                A_BY_HAND, A_REWRITTEN, A_WRITTEN, B_BY_HAND, B_REWRITTEN, B_WRITTEN, H0, H4, P1,
-                P2, P4, example_a, example_b,
+                A_BY_HAND, A_REWRITTEN, A_WRITTEN, B_BY_HAND, B_REWRITTEN, B_WRITTEN, H2, H4, P1,
+                P2, P4, answer, example_a, example_b,
             };
-
-            #[track_caller]
-            fn pinned(answer: Pin) -> Vec<Vec<u8>> {
-                match answer {
-                    Pin::Replayable(pinned) => pinned.inputs().to_vec(),
-                    other => panic!("{other:?} where the case is replayable"),
-                }
-            }
 
             #[test]
             fn a_and_b_read_to_equal_cases_in_three_spellings_with_literal_pins() {
                 for text in [A_BY_HAND, A_WRITTEN, A_REWRITTEN] {
                     let case = read(text).expect("a spelling of A");
+                    assert_eq!(render(&case), A_WRITTEN, "{text}");
                     assert_eq!(case, example_a(), "{text}");
-                    assert_eq!(pinned(pin(&case)), [P1, P2], "{text}");
+                    assert_eq!(
+                        answer(pin(&case)),
+                        Ok(vec![P1.to_vec(), P2.to_vec()]),
+                        "{text}"
+                    );
                 }
                 for text in [B_BY_HAND, B_WRITTEN, B_REWRITTEN] {
                     let case = read(text).expect("a spelling of B");
+                    assert_eq!(render(&case), B_WRITTEN, "{text}");
                     assert_eq!(case, example_b(), "{text}");
                     assert_eq!(pin(&case), Pin::Unreplayable(vec![H4.to_owned()]), "{text}");
                 }
@@ -138,10 +143,10 @@ mod acceptance {
             #[test]
             fn a_text_spelled_with_escapes_pins_its_decoded_bytes() {
                 let text = format!(
-                    r#"{{"did": {{}}, "id": "cedar-0008", "inputs": [{{"address": "{H4}", "text": "caf\u00e9 build \ud83d\ude00"}}, {{"address": "{H0}", "hex": ""}}], "label": "quiet", "project": "cedar", "split": "dev", "v": 1}}"#
+                    r#"{{"did": {{}}, "id": "cedar-0008", "inputs": [{{"address": "{H4}", "text": "caf\u00e9 build \ud83d\ude00"}}, {{"address": "{H2}", "hex": "ff006275696c64"}}], "label": "quiet", "project": "cedar", "split": "dev", "v": 1}}"#
                 );
                 let case = read(&text).expect("the escaped text under H4");
-                assert_eq!(pinned(pin(&case)), [P4, &[]]);
+                assert_eq!(answer(pin(&case)), Ok(vec![P4.to_vec(), P2.to_vec()]));
             }
         }
 
@@ -149,35 +154,8 @@ mod acceptance {
             use tod_sim::eval::case::{Label, Pin, Split, Verdict, pin};
 
             use crate::examples::{
-                H0, H1, H2, H3, H4, P1, P2, case, example_a, example_b, example_c,
+                H1, H2, H3, H4, P1, P2, answer, case, example_a, example_b, example_c,
             };
-
-            const A_ABOUT: (Split, Label, &str) = (Split::Dev, Label::Distinct, "atlas");
-            const B_ABOUT: (Split, Label, &str) = (Split::Holdout, Label::Duplicate, "cedar");
-
-            #[derive(Debug, PartialEq, Eq)]
-            enum Answer {
-                Replayable(Vec<Vec<u8>>),
-                Refused(&'static str),
-                Unreplayable(Vec<&'static str>),
-            }
-
-            fn answer(pin: Pin) -> Answer {
-                match pin {
-                    Pin::Replayable(pinned) => Answer::Replayable(pinned.inputs().to_vec()),
-                    Pin::Refused(address) => Answer::Refused(literal(&address)),
-                    Pin::Unreplayable(expired) => Answer::Unreplayable(
-                        expired.iter().map(|address| literal(address)).collect(),
-                    ),
-                }
-            }
-
-            fn literal(address: &str) -> &'static str {
-                let known = [H0, H1, H2, H3, H4]
-                    .into_iter()
-                    .find(|known| *known == address);
-                known.unwrap_or_else(|| panic!("{address:?} is none of the five addresses"))
-            }
 
             #[test]
             fn the_pin_check_answers_each_of_seven_rows_by_precedence() {
@@ -185,34 +163,22 @@ mod acceptance {
                 let p2_changed: &[u8] = &[0xff, 0x00, 0x62, 0x75, 0x69, 0x6c, 0x65];
                 let p3_changed: &[u8] = b"nightly run of cedar: test export_csv failed";
                 let a = |listed: &[(&str, Option<&[u8]>)]| {
-                    case("atlas-0001", A_ABOUT, listed, Some(Verdict::New))
+                    let about = (Split::Dev, Label::Distinct, "atlas");
+                    case("atlas-0001", about, listed, Some(Verdict::New))
                 };
                 let b = |listed: &[(&str, Option<&[u8]>)]| {
-                    case("cedar-0007", B_ABOUT, listed, Some(Verdict::Repeat))
+                    let about = (Split::Holdout, Label::Duplicate, "cedar");
+                    case("cedar-0007", about, listed, Some(Verdict::Repeat))
                 };
+                let refused = |address: &str| Err(Pin::Refused(address.to_owned()));
                 let rows = [
-                    (
-                        example_a(),
-                        Answer::Replayable(vec![P1.to_vec(), P2.to_vec()]),
-                    ),
-                    (
-                        a(&[(H1, Some(p1_changed)), (H2, Some(P2))]),
-                        Answer::Refused(H1),
-                    ),
-                    (
-                        a(&[(H1, Some(P1)), (H2, Some(p2_changed))]),
-                        Answer::Refused(H2),
-                    ),
-                    (example_b(), Answer::Unreplayable(vec![H4])),
-                    (
-                        b(&[(H3, Some(p3_changed)), (H4, None)]),
-                        Answer::Refused(H3),
-                    ),
-                    (
-                        b(&[(H4, None), (H1, Some(p1_changed))]),
-                        Answer::Refused(H1),
-                    ),
-                    (example_c(), Answer::Replayable(vec![Vec::new()])),
+                    (example_a(), Ok(vec![P1.to_vec(), P2.to_vec()])),
+                    (a(&[(H1, Some(p1_changed)), (H2, Some(P2))]), refused(H1)),
+                    (a(&[(H1, Some(P1)), (H2, Some(p2_changed))]), refused(H2)),
+                    (example_b(), Err(Pin::Unreplayable(vec![H4.to_owned()]))),
+                    (b(&[(H3, Some(p3_changed)), (H4, None)]), refused(H3)),
+                    (b(&[(H4, None), (H1, Some(p1_changed))]), refused(H1)),
+                    (example_c(), Ok(vec![Vec::new()])),
                 ];
                 for (row, (case, expected)) in rows.into_iter().enumerate() {
                     assert_eq!(answer(pin(&case)), expected, "row {row}");
@@ -230,24 +196,28 @@ mod acceptance {
             use tod_sim::seed::read_seed;
 
             use crate::eval_world::{Blobs, Fault, World};
-            use crate::examples::{H1, H3, P1, P2, P3, P4};
+            use crate::examples::{H1, H3, P1, P2, P3, P4, answer};
 
             fn seed() -> u64 {
                 read_seed().expect("TOD_SEED reads as a seed")
             }
 
-            fn recorded(world: &World, blobs: &Blobs, task: TaskId) -> Result<Case, RecordError> {
+            fn recorded(
+                store: &dyn RecordStore,
+                blobs: &Blobs,
+                task: TaskId,
+            ) -> Result<Case, RecordError> {
                 let id = CaseId::new("atlas-0003").expect("a valid id");
-                let store = world.ports.record_store();
                 record(store, blobs, task, id, Split::Dev, Label::Distinct, "atlas")
             }
 
             #[track_caller]
-            fn pinned(case: &Case) -> Vec<Vec<u8>> {
-                match pin(case) {
-                    Pin::Replayable(pinned) => pinned.inputs().to_vec(),
-                    other => panic!("{other:?} where the recorded case is replayable"),
-                }
+            fn pinned(world: &World, task: TaskId) -> Vec<Vec<u8>> {
+                let case = recorded(world.ports.record_store(), &world.blobs(Fault::None), task);
+                let answer = answer(pin(&case.expect("a case")));
+                answer.unwrap_or_else(|other| {
+                    panic!("{other:?} where the recorded case is replayable")
+                })
             }
 
             #[track_caller]
@@ -289,24 +259,23 @@ mod acceptance {
                 );
                 assert_eq!(world.event(other_goal).status, EventStatus::Handled);
                 assert_eq!(world.event(other_goal).task, Some(other));
-                let case = recorded(&world, &world.blobs(Fault::None), task).expect("a case");
-                assert_eq!(pinned(&case), [P1, P3]);
+                assert_eq!(pinned(&world, task), [P1, P3]);
             }
 
             #[test]
             fn the_recorder_refuses_each_task_by_its_reason() {
                 let world = World::new(seed());
-                let blobs = world.blobs(Fault::None);
+                let (store, blobs) = (world.ports.record_store(), world.blobs(Fault::None));
                 let pending = world.bind(one(&world.intake(vec![World::arrival("goal-1", P1)])));
-                let refused = recorded(&world, &blobs, pending);
+                let refused = recorded(store, &blobs, pending);
                 assert_eq!(refused, Err(RecordError::NotDone(TaskState::Pending)));
                 let absent =
                     TaskId::mint(Timestamp::from_millis(7), 7).expect("a time inside the id range");
-                assert_eq!(recorded(&world, &blobs, absent), Err(RecordError::NoTask));
+                assert_eq!(recorded(store, &blobs, absent), Err(RecordError::NoTask));
                 let empty = world.bind(one(&world.intake(vec![World::arrival("goal-2", P3)])));
                 world.finish(empty, Vec::new());
                 assert_eq!(
-                    recorded(&world, &blobs, empty),
+                    recorded(store, &blobs, empty),
                     Err(RecordError::NoHandledEvent)
                 );
             }
@@ -320,11 +289,10 @@ mod acceptance {
                 let world = World::new(seed());
                 let (task, [first, second]) = two_handled(&world, P3, P1);
                 assert!(world.event(first).created_at < world.event(second).created_at);
-                let case = recorded(&world, &world.blobs(Fault::None), task).expect("a case");
-                assert_eq!(pinned(&case), [P3, P1]);
+                assert_eq!(pinned(&world, task), [P3, P1]);
             }
 
-            fn one_call(seed: u64, pair: [&[u8]; 2]) -> Vec<Vec<u8>> {
+            fn one_call(seed: u64, pair: [&[u8]; 2]) -> (Vec<Vec<u8>>, Vec<EventId>) {
                 let world = World::new(seed);
                 let goal = one(&world.intake(vec![World::arrival("goal-1", P2)]));
                 let task = world.bind(goal);
@@ -332,14 +300,15 @@ mod acceptance {
                 let first = World::arrival("step-1", pair[0]).with_task(task);
                 let second = World::arrival("step-2", pair[1]).with_task(task);
                 let events = world.intake(vec![first, second]);
-                let [one_time, other_time] =
-                    [events[0], events[1]].map(|event| world.event(event).created_at);
-                assert_eq!(one_time, other_time, "one intake call stamps one time");
-                assert!(world.event(goal).created_at < one_time);
-                let mut handled = events;
-                handled.insert(0, goal);
+                let times: Vec<_> = events
+                    .iter()
+                    .map(|&event| world.event(event).created_at)
+                    .collect();
+                assert_eq!(times[0], times[1], "one intake call stamps one time");
+                assert!(world.event(goal).created_at < times[0]);
+                let handled = [vec![goal], events.clone()].concat();
                 world.finish(task, handled);
-                pinned(&recorded(&world, &world.blobs(Fault::None), task).expect("a case"))
+                (pinned(&world, task), events)
             }
 
             #[test]
@@ -349,18 +318,19 @@ mod acceptance {
                     "the address order of the pair"
                 );
                 let seed = seed();
-                for pair in [[P1, P3], [P3, P1]] {
-                    assert_eq!(
-                        one_call(seed, pair),
-                        [P2, P1, P3],
-                        "the pair arrives as {pair:?}"
-                    );
-                }
+                let (first, first_ids) = one_call(seed, [P1, P3]);
+                let (swapped, swapped_ids) = one_call(seed, [P3, P1]);
+                assert_eq!(
+                    first_ids, swapped_ids,
+                    "the two worlds mint equal event ids"
+                );
+                assert_eq!(first, [P2, P1, P3], "the pair arrives as P1, P3");
+                assert_eq!(swapped, [P2, P1, P3], "the pair arrives as P3, P1");
             }
 
             #[test]
             fn two_arrivals_of_equal_payload_give_two_equal_inputs() {
-                assert_eq!(one_call(seed(), [P1, P1]), [P2, P1, P1]);
+                assert_eq!(one_call(seed(), [P1, P1]).0, [P2, P1, P1]);
             }
 
             #[test]
@@ -371,17 +341,7 @@ mod acceptance {
                 let scans = || RecordKind::ALL.map(|kind| handle.scan(kind).expect("a scan"));
                 let (commits, before) = (handle.commits(), scans());
                 let blobs = world.blobs(Fault::None);
-                let id = CaseId::new("atlas-0003").expect("a valid id");
-                let case = record(
-                    &handle,
-                    &blobs,
-                    task,
-                    id,
-                    Split::Dev,
-                    Label::Distinct,
-                    "atlas",
-                );
-                let case = case.expect("a case");
+                let case = recorded(&handle, &blobs, task).expect("a case");
                 assert_eq!(
                     (handle.commits(), scans()),
                     (commits, before),
@@ -394,7 +354,7 @@ mod acceptance {
                     "the recorded did is {{}}"
                 );
                 assert_eq!(case.addresses().collect::<Vec<_>>(), [H1, H3]);
-                assert_eq!(pinned(&case), [P1, P3]);
+                assert_eq!(answer(pin(&case)), Ok(vec![P1.to_vec(), P3.to_vec()]));
                 assert_eq!(read(&render(&case)), Ok(case));
             }
 
@@ -402,12 +362,14 @@ mod acceptance {
             fn a_missing_blob_expires_its_input_and_other_bytes_end_the_call() {
                 let world = World::new(seed());
                 let (task, _) = two_handled(&world, P1, P3);
+                let store = world.ports.record_store();
                 let missing = world.blobs(Fault::Missing(ContentHash::of(P3)));
-                let case = recorded(&world, &missing, task).expect("a case");
+                let case = recorded(store, &missing, task).expect("a case");
+                assert_eq!(case.addresses().collect::<Vec<_>>(), [H1, H3]);
                 assert_eq!(pin(&case), Pin::Unreplayable(vec![H3.to_owned()]));
                 let other = world.blobs(Fault::Other(ContentHash::of(P3)));
                 assert_eq!(
-                    recorded(&world, &other, task),
+                    recorded(store, &other, task),
                     Err(RecordError::Changed(H3.to_owned()))
                 );
             }
