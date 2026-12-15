@@ -41,16 +41,19 @@ since its bound is `u64::MAX`.
 
 What the rule covers and what it leaves. A budget reserves the versions of the call's own commits, as the entry of
 ticket 11 says; a writer outside the kernel's verbs that moves the row between the judgment and the settlement can
-still take one. A new intent is put under `Absent` with no room judgment and stands at version 1; on a store whose
-bound is below 4 the send check refuses its send with `OutOfRange` before any mark, so no write goes out. The outcome
+still take one. A new intent is judged as a row at version 0 with the replacement's four, by
+`82-an-absent-row-is-judged-as-version-0-and-an-unchanged-retry.md`: on a store whose bound is below 4
+`request_effect` and a continuing or parking step answer `OutOfRange` and store nothing; the same entry exempts a
+request that would store an `Intended` row's own bytes again. The outcome
 put, `record_receipt` and `reconcile` judge no room: they write under the version they read, inside the room the mark
 reserved. Each send attempt still takes one version, so a row near the bound can end `Dispatched` with fewer than
 three left and need a cancel of its task. The two statements of the replacement's four, `REPLACEMENT_VERSIONS` in
 `tasks/mod.rs` and `1 + SEND_VERSIONS` in `ledger/mod.rs`, stay two constants behind the one function.
 
 The cases stand in `crates/tod-kernel/tests/verbs.rs`, over `NoScan::capped` of the test support, a wrapper that
-states a bound and answers `Conflict` to a commit with a put past it. Each runs at the bounds 8, `i64::MAX` and
-`u64::MAX - 1`, with the operation's row planted by the store's fixture route.
+states a bound and answers `Conflict` to a commit with a put past it. The first four run at the bounds 8,
+`i64::MAX` and `u64::MAX - 1`, with the operation's row planted by the store's fixture route; the fifth runs on one
+store capped at 4, with its row at the version 1 of the intent's own put.
 `a_replacement_judges_its_version_room_by_the_bound_the_store_states` replaces through `request_effect`, a continuing
 step and a parking step: at four below the bound the replacement is stored and sent, and an `Unknown` outcome's
 receipt lands on the bound; at three below it is refused with nothing written, no payload put and no destination

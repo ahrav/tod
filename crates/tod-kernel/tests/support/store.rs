@@ -1,5 +1,5 @@
 //! Two record stores over a worker's in-memory handle: the hooked store, which runs a case's hooks inside
-//! its calls and records each applied commit, and a wrapper that forwards every read and commit and states a
+//! its calls and records each applied commit, and a wrapper that states a
 //! largest version, the handle's or a lower one. `scan` panics on both, so a kernel verb that scans fails its
 //! case; a returned error would read as `Unavailable`.
 
@@ -407,10 +407,12 @@ impl RecordStore for Hooked {
 
 /// A store over a worker's handle whose `scan` panics and which forwards every other read unchanged. It states
 /// `bound` as its largest version. Under a bound below the handle's, a commit that holds a put past the bound
-/// answers `Conflict` on that put's key and leaves the handle unreached; every other commit is forwarded.
+/// answers `Conflict` on that put's key and leaves the handle unreached; every other commit is forwarded. It
+/// logs the result of each commit attempt.
 pub struct NoScan {
     inner: InMemoryRecordStore,
     bound: u64,
+    commits: Mutex<Vec<Result<(), CommitError>>>,
 }
 
 impl NoScan {
@@ -424,12 +426,18 @@ impl NoScan {
         Arc::new(Self {
             inner: records,
             bound,
+            commits: Mutex::new(vec![]),
         })
     }
 
     /// The worker's handle the store forwards to.
     pub fn records(&self) -> &InMemoryRecordStore {
         &self.inner
+    }
+
+    /// The result of each commit attempt through this store, forwarded or answered at the bound, in order.
+    pub fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
+        locked(&self.commits).clone()
     }
 }
 
@@ -498,11 +506,13 @@ impl RecordStore for NoScan {
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let past = |put: &&Put| put.expect().next().is_none_or(|next| next > self.bound);
-        match transaction.puts().iter().find(past) {
+        let reply = match transaction.puts().iter().find(past) {
             Some(put) if self.bound < self.inner.max_version() => {
                 Err(CommitError::Conflict(put.key()))
             }
             _ => self.inner.commit(transaction),
-        }
+        };
+        locked(&self.commits).push(reply.clone());
+        reply
     }
 }

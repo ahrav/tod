@@ -35,6 +35,10 @@ check behind the task's put stays in the code and is the finish's.
 ticket 82 had it, the 13 cases of ticket 172 that drive a park or a continuing step over the bound fail; with the
 join they pass, among them `a_step_over_the_bound_with_nothing_moved_answers_before_its_commit`, which counts the
 reads of the task row, and `a_step_over_the_bound_finds_a_completion_past_a_page_again`, which counts the pages of the
-repeated lookups. With the count removed, ticket 82's `step_past_the_transaction_bound_stores_no_payload` fails. No
-case counts the blob store's puts in a step over the bound whose row moved; the code returns ahead of `plan_effect`
-on both paths.
+repeated lookups. With the count removed, ticket 82's `step_past_the_transaction_bound_stores_no_payload` fails.
+Four cases count the blob store's puts in a step over the bound whose row moved: the stepping handle's blob log
+holds none in `a_step_over_the_bound_whose_row_moves_in_each_plan_is_contended`,
+`a_park_over_the_bound_whose_witness_settled_plans_again` and
+`a_step_over_the_bound_with_a_rebound_event_plans_again`, and in
+`a_step_over_the_bound_beside_a_dispatched_operation_plans_again` it holds the 62 payloads of the plan that fits
+alone; the code returns ahead of `plan_effect` on both paths.

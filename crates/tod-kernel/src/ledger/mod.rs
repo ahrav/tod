@@ -3,8 +3,8 @@ use tod_core::message::{self, is_owner_bound};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    ContentHash, CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Scope,
+    ScopeId, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
@@ -66,7 +66,7 @@ fn delivery_outcome(
 
 impl Kernel {
     /// Creates the operation `Intended` in a fenced commit, or returns the id the same action already has.
-    /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
+    /// A new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again. A request
     /// to `owner` stores the envelope, and `payload_hash` names it. Where this call plans a new or replacement
@@ -77,6 +77,12 @@ impl Kernel {
     /// compartments for envelope storage and returns `Unavailable` on a mismatch.
     ///
     /// If the stored operation's compartment differs from the task's, `request_effect` returns `WrongTask`.
+    ///
+    /// If an `Intended` row has fewer than `1 + SEND_VERSIONS` versions left and `repeats` matches the request
+    /// to the row, `request_effect` returns the row's id without a commit when both task reads yield the same
+    /// version. For a stored operation row, `request_effect` returns `OutOfRange` from `plan_effect` only when
+    /// the task row and the operation row match the versions the plan read; if either version changed,
+    /// `request_effect` plans again from new reads.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -97,8 +103,18 @@ impl Kernel {
             if task.state != TaskState::Running {
                 return Err(KernelError::IllegalTransition);
             }
-            let Some((operation, expect)) = self.plan_effect(&task, &request, current)? else {
-                return Ok(Plan::Done(id));
+            let held = current.as_ref().map(|(_, expect)| *expect);
+            let planned = self.plan_effect(&task, &request, current);
+            if let (Err(KernelError::OutOfRange), Some(Expect::Version(held))) = (&planned, held)
+                && !self.unchanged(&[
+                    (Key::Task(task.id), Some(version)),
+                    (Key::Operation(id), Some(held)),
+                ])?
+            {
+                return Ok(Plan::Retry);
+            }
+            let Some((operation, expect)) = planned? else {
+                return self.answer_under(task.id, version, Ok(id));
             };
             let transaction = Transaction::new()
                 .put(Record::Task(task), Expect::Version(version))
@@ -135,6 +151,10 @@ impl Kernel {
     /// destination stores its own bytes.
     /// For `owner`, `plan_effect` requires the scope row's compartment to match the task's before it puts the
     /// payload and returns `Unavailable` on a mismatch.
+    /// `plan_effect` requires `1 + SEND_VERSIONS` version increments within `max_version`: one for the payload
+    /// put and `SEND_VERSIONS` for the send. It counts them from version 0 for an absent row and from the
+    /// stored version for a replacement. With fewer left on a stored row, `plan_effect` returns `None` for a
+    /// request that `repeats` matches and `OutOfRange` for any other request.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -148,10 +168,15 @@ impl Kernel {
             return Ok(None);
         }
         let max = self.ports.record_store.max_version();
-        if let Some((_, Expect::Version(version))) = &current
-            && !has_version_room(*version, 1 + SEND_VERSIONS, max)
-        {
-            return Err(KernelError::OutOfRange);
+        let version = match &current {
+            Some((_, Expect::Version(version))) => *version,
+            _ => 0,
+        };
+        if !has_version_room(version, 1 + SEND_VERSIONS, max) {
+            return match &current {
+                Some((held, _)) if self.repeats(task, request, held)? => Ok(None),
+                _ => Err(KernelError::OutOfRange),
+            };
         }
         // The id derives from the destination and the compartment. A stored row under it that names another
         // side of `owner`, or an owner row of another compartment, is one no verb writes, and the wrap or the
@@ -197,6 +222,31 @@ impl Kernel {
             }
         };
         Ok(Some(put))
+    }
+
+    /// When fewer than `1 + SEND_VERSIONS` versions remain, a matching `held` operation lets `plan_effect`
+    /// return `Ok(None)`. For an `owner` request, `repeats` hashes the envelope it builds. `repeats` returns
+    /// `false` for a `held` operation of another task, scope or destination before it reads the scope row.
+    fn repeats(
+        &self,
+        task: &Task,
+        request: &EffectRequest,
+        held: &Operation,
+    ) -> Result<bool, KernelError> {
+        let same = (held.task, held.scope, &held.destination)
+            == (task.id, task.scope, &request.destination);
+        if !same {
+            return Ok(false);
+        }
+        let names = |bytes: &[u8]| held.payload_hash == ContentHash::of(bytes);
+        if !is_owner_bound(&request.destination) {
+            return Ok(names(&request.payload));
+        }
+        let Some((scope, _)) = self.load::<Scope>(&Key::Scope(task.scope))? else {
+            return Ok(false);
+        };
+        let envelope = message::envelope(task.id, task.scope, &scope.name, &request.payload);
+        Ok(scope.compartment == task.compartment && names(&envelope))
     }
 
     /// Refuses a cancelled task before the fence is consulted. Then it checks the fence and the operation's
