@@ -27,7 +27,7 @@ pub use connection::{Connection, ConnectionState};
 pub use day_one::{Claim, Event, Link, Operation, Scope, Subject, Task, TraceEntry, Wait};
 pub(crate) use form::Bounded;
 pub use form::{FORM_LEVEL, FormError, MAX_BODY_LEN, decode, encode};
-pub use hash::ContentHash;
+pub use hash::{ContentHash, ContentHasher};
 pub use ids::{
     ClaimId, CompartmentId, CorrelationId, EventId, IdTextError, LinkId, NoteId, RunId, ScopeId,
     SubjectId, TaskId, TraceId, WorkerId,

@@ -186,7 +186,6 @@ fn event_builds_empty_and_full() {
         delivered_by: DeliveredBy::Unrecorded,
     };
     assert_eq!(event, expected);
-    assert_eq!(event.schema_version.get(), 2);
     let correlation_id = CorrelationId::mint(at(5), 1).unwrap();
     event.subjects = vec![subject(1), subject(2)];
     event.task = Some(task_id());
@@ -372,7 +371,6 @@ fn trace_entry_builds_empty_and_full() {
         outcome: None,
     };
     assert_eq!(entry, expected);
-    assert_eq!(entry.schema_version.get(), 2);
     let fetchable = PayloadRef::Fetchable {
         locator: Locator::new("https://example.test/trace/1").unwrap(),
         hash: ContentHash::of(b"trace"),

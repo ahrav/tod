@@ -1,10 +1,11 @@
 //! The kernel verbs take and return these types; `LEASE_TERM_MS` and `NOTE_CHAIN_DEPTH` bound a claim and a read.
 //! Lease expiry and wait deadlines use the record store's clock.
 
+use crate::ports::model_access::{ModelRecovery, StopReason};
 use crate::records::{
-    CancelRule, CorrelationId, DestinationId, EffectKind, EventId, FencingToken, GoalVersion,
-    IntakeFailure, Key, Operation, Position, ScopeId, Statement, Task, TaskId, Timestamp, Trigger,
-    Wait, WaitState,
+    CancelRule, CorrelationId, Cost, DestinationId, EffectKind, EventId, FencingToken, GoalVersion,
+    InstructionVersion, IntakeFailure, Key, ModelVersion, Operation, Position, ScopeId, Statement,
+    Task, TaskId, Timestamp, Trigger, Wait, WaitState,
 };
 
 /// The length of a lease, in milliseconds of the record store's clock.
@@ -30,6 +31,52 @@ impl Lease {
             expires_at,
         }
     }
+}
+
+/// The host's policy for a run's model turns. `instructions` names the policy as a whole, so a changed
+/// `instruction_text` or `max_output` is a changed version. The instruction text is the request's part before
+/// its first breakpoint, and a run supplies none of these values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPolicy {
+    pub model: ModelVersion,
+    pub instructions: InstructionVersion,
+    pub instruction_text: Vec<u8>,
+    /// The output limit in the model adapter's unit.
+    pub max_output: u32,
+}
+
+impl ModelPolicy {
+    #[must_use]
+    pub fn new(
+        model: ModelVersion,
+        instructions: InstructionVersion,
+        instruction_text: Vec<u8>,
+        max_output: u32,
+    ) -> Self {
+        Self {
+            model,
+            instructions,
+            instruction_text,
+            max_output,
+        }
+    }
+}
+
+/// What one model turn of `Kernel::model_call` came to. `charge` is what the turn settled against its hold, or
+/// the hold's amount where the settle failed. `OverLimit` is a quote above the caller's limit, with nothing
+/// written and nothing sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelOutcome {
+    Answered {
+        output: Vec<u8>,
+        stop: StopReason,
+        charge: Cost,
+    },
+    Faulted {
+        recovery: ModelRecovery,
+        charge: Cost,
+    },
+    OverLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,8 +269,13 @@ pub enum Denial {
         scope: ScopeId,
         allowed: Vec<DestinationId>,
     },
-    /// A scope of the task's chain is absent or ill-formed, or the walk meets a scope twice.
+    /// The read returns `Chain` if the walk encounters a missing or malformed scope, revisits a scope, or
+    /// reaches [`ScopeId::STORE`]. A hold or a pause of the store's scope takes precedence over `Chain`.
     Chain,
+    /// If the store's scope row has the store's record shape and a `paused_at` time, `scope` is
+    /// [`ScopeId::STORE`]. Otherwise `scope` is the first scope of the task's resolved chain, from the task's own
+    /// scope toward the root, with a `paused_at` time.
+    Paused { scope: ScopeId },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]

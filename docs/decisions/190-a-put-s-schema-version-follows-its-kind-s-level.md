@@ -11,8 +11,9 @@ transaction is one SQL transaction" (`37-one-contract-transaction-is-one-sql-tra
 put whose record's `schema_version` "is not `SchemaVersion::INITIAL`", or is "other than" it, as `Invalid`. The rest
 of each entry stands.
 
-A put is `Invalid` where its record's `schema_version` differs from its kind's level, `RecordKind::level`: 2 for
-`Event` and `TraceEntry`, 1 for every other kind. The level is what the record constructors stamp. Both adapters judge
+On an available handle, a put is `Invalid` where its record's `schema_version` differs from its kind's level,
+`RecordKind::level`: 2 for `Event` and `TraceEntry`, 1 for every other kind; a stopped in-memory handle and a
+quarantined SQLite handle answer `Unavailable` first, as the port states. The level is what the record constructors stamp. Both adapters judge
 it through the serializer `encode` runs (`Record::validate_body` in memory, `encode` in the SQLite store), so neither
 holds a comparison of its own, and each applies nothing of a transaction that holds such a put. The suite's helper that
 changes a record before those puts leaves `schema_version` at the kind's level.
@@ -26,6 +27,7 @@ that rule, with the text "is invalid, also beside a guard", and at no earlier ru
 The full fixtures of `Event` and `TraceEntry` set every new field and read back equal on both adapters. Neighbouring
 fields of one type hold different values, so a store that moves a value between them changes the record: `started_at`
 and `ended_at` hold `u64::MAX - 1` and `u64::MAX` milliseconds, the component's name and version are different labels
-at the label bound, and `cause` and the two `inputs` are three keys of two kinds (a trace entry cause, an event input and
-a second trace entry input). The event's `delivered_by` names a connection label at the label bound, and the trace
+at the label bound, and `cause` and the two `inputs` are three keys of two kinds (a trace entry cause, then as inputs a
+second trace entry and an event, in descending `Key` order, so a store that sorts the list changes the record). The
+event's `delivered_by` names a connection label at the label bound, and the trace
 entry's outcome is `Failed` with the class `InternalFault` and a code at the label bound.

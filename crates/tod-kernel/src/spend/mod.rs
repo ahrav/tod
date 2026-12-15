@@ -3,8 +3,8 @@
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Admit, Alert, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle, Spend, Task,
-    TaskState,
+    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle,
+    Spend, Task, TaskState,
 };
 use tod_core::verbs::Lease;
 
@@ -34,11 +34,28 @@ impl Kernel {
         correlation: CorrelationId,
         amount: Cost,
     ) -> Result<(), KernelError> {
+        self.reserve_placed(lease, correlation, amount, None)
+            .map(|_| ())
+    }
+
+    /// `reserve_spend`, with each plan's first read of the task also checked against `quoted`, the scope and
+    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It
+    /// returns the scope whose spend row took the hold.
+    pub(crate) fn reserve_placed(
+        &self,
+        lease: &Lease,
+        correlation: CorrelationId,
+        amount: Cost,
+        quoted: Option<(ScopeId, CompartmentId)>,
+    ) -> Result<ScopeId, KernelError> {
         self.attempt(|| {
             let task_key = Key::Task(lease.task);
             let held = self.fetch::<Task>(task_key.clone())?;
-            let vt = held.1;
+            let (vt, compartment) = (held.1, held.0.compartment);
             let scope_id = self.reservation_scope(lease, held)?;
+            if quoted.is_some_and(|quoted| quoted != (scope_id, compartment)) {
+                return Err(KernelError::Contended);
+            }
             let scope_key = Key::Scope(scope_id);
             let (scope, vs) = self.fetch::<Scope>(scope_key.clone())?;
             let placed = match scope_id {
@@ -88,7 +105,7 @@ impl Kernel {
                             return Ok(Plan::Retry);
                         }
                         let put = fenced.put(Record::Spend(grown), expect);
-                        return Ok(Plan::Commit(put, Ok(())));
+                        return Ok(Plan::Commit(put, Ok(scope_id)));
                     }
                     KernelError::OutOfRange
                 }
@@ -144,16 +161,27 @@ impl Kernel {
         correlation: CorrelationId,
         charge: Cost,
     ) -> Result<(), KernelError> {
+        self.settle_applied(scope, correlation, charge).map(|_| ())
+    }
+
+    /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
+    /// matching hold is missing.
+    pub(crate) fn settle_applied(
+        &self,
+        scope: ScopeId,
+        correlation: CorrelationId,
+        charge: Cost,
+    ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
-                return Ok(Plan::Done(()));
+                return Ok(Plan::Done(false));
             };
             match row.settle(correlation, charge) {
-                Settle::NoHold => Ok(Plan::Done(())),
+                Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
                     let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
-                    Ok(Plan::Commit(put, ()))
+                    Ok(Plan::Commit(put, true))
                 }
             }
         })

@@ -160,6 +160,16 @@ fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Entry)> {
     entries
 }
 
+/// When `SqliteStore::open` rejects an engine file with a second link, each entry of `dir` retains its inode
+/// number and link count.
+fn identities(dir: &Path) -> Vec<(std::ffi::OsString, (u64, u64), Entry)> {
+    let numbered = |(name, entry): (std::ffi::OsString, Entry)| {
+        let found = fs::symlink_metadata(dir.join(&name)).expect("stat an entry");
+        (name, (found.ino(), found.nlink()), entry)
+    };
+    listing(dir).into_iter().map(numbered).collect()
+}
+
 fn store_alone(bytes: &[u8]) -> Vec<(std::ffi::OsString, Entry)> {
     vec![
         (".".into(), Entry::Directory(0o700)),
@@ -703,6 +713,383 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     remove(&parent);
 }
 
+/// `open` refuses a store whose log, index or journal shares its inode with a file outside the store directory,
+/// and the linked file keeps its bytes and the store directory its entries.
+#[test]
+fn open_refuses_an_engine_file_with_a_second_link() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let rows = [
+        ("log", "-wal", 0o600, 0o600, 8192, None),
+        ("index", "-shm", 0o600, 0o600, 8192, None),
+        ("journal", "-journal", 0o600, 0o600, 8192, None),
+        ("grouped_log", "-wal", 0o600, 0o640, 8192, None),
+        ("grouped_store", "-wal", 0o640, 0o600, 8192, None),
+        ("grouped_both", "-wal", 0o640, 0o640, 8192, None),
+        ("empty_log", "-wal", 0o600, 0o600, 0, None),
+        ("empty_index", "-shm", 0o600, 0o600, 0, None),
+        ("empty_journal", "-journal", 0o600, 0o600, 0, None),
+        (
+            "log_beside_an_index",
+            "-wal",
+            0o600,
+            0o600,
+            8192,
+            Some("-shm"),
+        ),
+        (
+            "index_beside_a_log",
+            "-shm",
+            0o600,
+            0o600,
+            8192,
+            Some("-wal"),
+        ),
+    ];
+    let three_names = ("three_names", "-wal", 0o600, 0o600, 8192, None);
+    let grouped_directory = ("grouped_directory", "-wal", 0o600, 0o600, 8192, None);
+    let rows = rows
+        .map(|row| (row, 2, 0o700))
+        .into_iter()
+        .chain([(three_names, 3, 0o700), (grouped_directory, 2, 0o750)]);
+    for ((name, suffix, store_mode, mode, length, beside), names, dir_mode) in rows {
+        let bytes = vec![0x5a_u8; length];
+        let dir = case.store(name);
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(dir_mode))
+            .expect("set the store directory's mode");
+        fs::set_permissions(dir.join(FILE_NAME), fs::Permissions::from_mode(store_mode))
+            .expect("set the store file's mode");
+        if let Some(beside) = beside {
+            let single = dir.join(format!("{FILE_NAME}{beside}"));
+            File::create_new(&single).expect("make the engine file with one name");
+            fs::set_permissions(&single, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        }
+        let outside = case.store(&format!("{name}_outside"));
+        owner_store(&outside, &bytes);
+        let linked = outside.join(FILE_NAME);
+        fs::set_permissions(&linked, fs::Permissions::from_mode(mode)).expect("set the mode");
+        fs::hard_link(&linked, dir.join(format!("{FILE_NAME}{suffix}")))
+            .expect("link the engine file's name");
+        if names == 3 {
+            fs::hard_link(&linked, outside.join(format!("{FILE_NAME}-wal"))).expect("a third name");
+        }
+        let links = fs::metadata(&linked).expect("read the linked file").nlink();
+        assert_eq!(links, names, "{name}: the fixture's count of links");
+        let before = [&dir, &outside].map(|at| identities(at));
+        let opened = SqliteStore::open(&dir, clock());
+        let found = fs::read(&linked).expect("read the linked file");
+        assert!(
+            found == bytes,
+            "{name}: the linked file changed, to {} bytes",
+            found.len()
+        );
+        assert_eq!(opened.expect_err(name), OpenError::NotRegularFile, "{name}");
+        assert_eq!([&dir, &outside].map(|at| identities(at)), before, "{name}");
+    }
+    case.remove();
+}
+
+/// When `open` succeeds on a store at form level 1, it commits the change to level 2 before returning a
+/// handle. `open` returns `NotRegularFile` for such a store whose log shares its inode with a file outside
+/// the store directory. The linked file keeps its bytes, the store file keeps level 1, and both directories
+/// keep their entries.
+#[test]
+fn open_refuses_a_level_1_store_whose_log_has_a_second_link() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link-level-1",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let file = dir.join(FILE_NAME);
+    Connection::open(&file)
+        .and_then(|connection| connection.execute_batch("UPDATE meta SET form_level = 1"))
+        .expect("lower the form level");
+    assert_eq!(
+        layout_of(&file),
+        (pinned_schema(), 2, (1, 2, 1, 0)),
+        "the fixture stands at form level 1"
+    );
+    let bytes = vec![0x5a_u8; 8192];
+    let outside = case.store("outside");
+    owner_store(&outside, &bytes);
+    let linked = outside.join(FILE_NAME);
+    fs::hard_link(&linked, dir.join(format!("{FILE_NAME}-wal"))).expect("link the log's name");
+    let links = fs::metadata(&linked).expect("read the linked file").nlink();
+    assert_eq!(links, 2, "the fixture's count of links");
+    let before = [&dir, &outside].map(|at| identities(at));
+    let opened = SqliteStore::open(&dir, clock());
+    let found = fs::read(&linked).expect("read the linked file");
+    assert!(
+        found == bytes,
+        "the linked file changed, to {} bytes",
+        found.len()
+    );
+    assert_eq!(opened.expect_err("a linked log"), OpenError::NotRegularFile);
+    assert_eq!([&dir, &outside].map(|at| identities(at)), before);
+    case.remove();
+}
+
+#[test]
+fn open_admits_a_store_file_with_a_second_link() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link-main",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let file = dir.join(FILE_NAME);
+    let outside = case.store("outside");
+    fs::create_dir(&outside).expect("make the second name's directory");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    fs::hard_link(&file, outside.join(FILE_NAME)).expect("a second name");
+    let links = fs::metadata(&file).expect("read the store file").nlink();
+    assert_eq!(links, 2, "the fixture's count of links");
+    drop(SqliteStore::open(&dir, clock()).expect("open"));
+    case.remove();
+}
+
+const COVERED_CHILD: &str = "TOD_STORE_FILE_COVERED_CHILD";
+/// The parent passes its `/proc/self/ns/mnt` link target in `COVERED_PARENT`.
+const COVERED_PARENT: &str = "TOD_STORE_FILE_COVERED_PARENT";
+/// The child prefixes handoff-rejection panics with `HANDOFF`.
+const HANDOFF: &str = "refused handoff";
+const COVERED_CASE: &str =
+    "open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name";
+/// With these flags, `unshare` runs a command as the root of a new user namespace with its own mount
+/// namespace.
+const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+const NO_USER_NAMESPACE: &str = "TOD_TEST_NO_USER_NAMESPACE";
+
+/// The process keeps a descriptor for `covered` while mounting `mounted` over `covered`. The kernel's lookup
+/// of the descriptor's path then reaches the covered directory, and the path's text names the mounted one.
+/// `open` and `create` through the descriptor's path return `NotRegularFile`, and the stores of both
+/// directories keep their entries and bytes.
+fn refused_through_a_covered_directory(case: &Path) {
+    use std::os::fd::AsRawFd;
+
+    let (covered, mounted) = (case.join("covered"), case.join("mounted"));
+    let held = File::open(&covered).expect("hold the covered directory");
+    let bound = Command::new("mount")
+        .arg("--bind")
+        .args([&mounted, &covered])
+        .status()
+        .expect("run mount");
+    assert!(
+        bound.success(),
+        "mount the other directory over the held one"
+    );
+    let through = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+    let inode = |path: &Path| fs::metadata(path).expect("stat a directory").ino();
+    let canonical = fs::canonicalize(through.join("store")).expect("the canonical path");
+    assert_eq!(inode(&canonical), inode(&mounted.join("store")));
+    assert_ne!(
+        inode(&through.join("store")),
+        inode(&canonical),
+        "the descriptor's path and its canonical path name two directories"
+    );
+    let stores = [
+        through.join("store"),
+        through.join("linked"),
+        through.join("piped"),
+        covered.join("store"),
+        covered.join("linked"),
+        covered.join("made"),
+    ];
+    let before = stores.each_ref().map(|dir| listing(dir));
+    let pipes = || ["piped", "pipe_made"].map(|name| entry(&covered.join(name)));
+    let fifo = Entry::Other(0o010_000);
+    assert_eq!(pipes(), [fifo.clone(), fifo.clone()]);
+    let refusals = [
+        SqliteStore::open(&through.join("store"), clock()).map(drop),
+        SqliteStore::open(&through.join("linked"), clock()).map(drop),
+        SqliteStore::create(&through.join("made"), clock()).map(drop),
+        SqliteStore::create(&through.join("lone"), clock()).map(drop),
+        SqliteStore::open(&through.join("made"), clock()).map(drop),
+        SqliteStore::open(&through.join("piped"), clock()).map(drop),
+        SqliteStore::create(&through.join("pipe_made"), clock()).map(drop),
+    ];
+    assert_eq!(
+        refusals,
+        [(); 7].map(|()| Err(OpenError::NotRegularFile)),
+        "open where the mounted store is sound and where its log is linked, create at a name the mounted \
+         directory holds and at one it lacks, open where the mounted store file is empty, and open and \
+         create where the mounted directory holds a FIFO with no writer at the name"
+    );
+    assert_eq!(stores.each_ref().map(|dir| listing(dir)), before);
+    assert_eq!(pipes(), [fifo.clone(), fifo]);
+    assert!(!covered.join("lone").exists());
+    for made in ["made", "lone", "pipe_made"] {
+        assert_eq!(
+            listing(&through.join(made)),
+            [(".".into(), Entry::Directory(0o700))],
+            "create made the directory {made} under the covered one and nothing in it"
+        );
+    }
+    File::create_new(case.join("refused")).expect("mark the end of the child's assertions");
+}
+
+fn mount_namespace() -> Option<std::ffi::OsString> {
+    let link = fs::read_link("/proc/self/ns/mnt").ok();
+    link.map(PathBuf::into_os_string)
+}
+
+/// The child accepts `named` only if its canonical path lies strictly beneath the canonical scratch root and
+/// the child's mount namespace differs from the parent's. The child panics on any other handoff before its
+/// first open and before the mount.
+fn covered_case(named: &std::ffi::OsStr) -> PathBuf {
+    let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the scratch root");
+    let resolved = fs::canonicalize(named).ok();
+    let beneath = resolved.filter(|case| *case != root && case.starts_with(&root));
+    let (own, parent) = (mount_namespace(), std::env::var_os(COVERED_PARENT));
+    match beneath {
+        Some(case) if own.is_some() && parent.is_some() && own != parent => case,
+        _ => panic!(
+            "{HANDOFF}: the case directory {named:?} beneath {root:?}, in the mount namespace {own:?} beside \
+             the parent's {parent:?}"
+        ),
+    }
+}
+
+/// `open` and `create` refuse a store directory whose canonical path names a different directory than the
+/// caller's path. The case runs itself again as the root of a user namespace, where it mounts one directory
+/// over another. If the host gives the unprivileged process no such namespace, the case fails with the cause.
+/// On hosts with a known user-namespace or mount restriction, operators can set
+/// `TOD_TEST_NO_USER_NAMESPACE=1` to waive the refusal checks if namespace setup fails; the case then prints
+/// the cause.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the refusal runs in a Linux user namespace with a mount"
+)]
+fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
+    use scratch::Scratch;
+
+    if let Some(case) = std::env::var_os(COVERED_CHILD) {
+        refused_through_a_covered_directory(&covered_case(&case));
+        return;
+    }
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-covered");
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    case.store("source");
+    let log = committed_log(case.path());
+    let main = fs::read(case.path().join("source").join(FILE_NAME)).expect("read the store");
+    // Closing a store folds its retained log. A listing that still holds the log shows a store that no call
+    // opened.
+    let twin = case.store("twin");
+    store_beside_log(&twin, &main, 0, &log);
+    let before = listing(&twin);
+    let opened = SqliteStore::open(&twin, lagging()).expect("a store beside its log opens");
+    assert_eq!(opened.now().expect("a reading").as_millis(), 7);
+    drop(opened);
+    assert_ne!(
+        listing(&twin),
+        before,
+        "an open and its close change the listing"
+    );
+    // Each group pairs a store's parent directory with the paths of `store`, `made`, and `lone` under that
+    // parent.
+    let [covered, mounted] = ["covered", "mounted"].map(|name| {
+        let above = case.made_dir(Scratch::CASE, name);
+        fs::create_dir(case.dir_path(above)).expect("make a directory above a store");
+        fs::set_permissions(case.dir_path(above), fs::Permissions::from_mode(0o700))
+            .expect("set 0700");
+        let inside = ["store", "made", "lone", "linked"].map(|store| case.store_in(above, store));
+        (case.dir_path(above), inside, above)
+    });
+    store_beside_log(&covered.1[0], &main, 0, &log);
+    owner_store(&mounted.1[0], &main);
+    owner_store(&mounted.1[1], &[]);
+    owner_store(&covered.1[3], &main);
+    owner_store(&mounted.1[3], &main);
+    let [piped, pipe_made] = ["piped", "pipe_made"].map(|name| {
+        case.fifo(mounted.2, name);
+        case.store_in(covered.2, name)
+    });
+    owner_store(&piped, &main);
+    let outside = case.store("outside");
+    owner_store(&outside, &[0x5a; 8192]);
+    fs::hard_link(
+        outside.join(FILE_NAME),
+        mounted.1[3].join(format!("{FILE_NAME}-wal")),
+    )
+    .expect("link the log's name of the mounted store");
+    assert_eq!(
+        SqliteStore::open(&mounted.1[3], clock()).map(drop),
+        Err(OpenError::NotRegularFile),
+        "the mounted store with the linked log is one that the checks refuse"
+    );
+    let stores = [
+        &covered.1[0],
+        &covered.1[3],
+        &piped,
+        &mounted.1[0],
+        &mounted.1[1],
+        &mounted.1[3],
+        &outside,
+    ];
+    let before = stores.map(|dir| listing(dir));
+    let in_namespace = |command: &mut Command| {
+        let run = command.stdout(Stdio::null()).output();
+        run.map_err(|error| error.to_string()).and_then(|child| {
+            let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+            child.status.success().then_some(()).ok_or(stderr)
+        })
+    };
+    let launch = |mut command: Command, named: &Path, parent: Option<std::ffi::OsString>| {
+        command
+            .args(["--exact", COVERED_CASE, "--test-threads", "1"])
+            .arg("--nocapture")
+            .env(COVERED_CHILD, named)
+            .env_remove(COVERED_PARENT);
+        if let Some(parent) = parent {
+            command.env(COVERED_PARENT, parent);
+        }
+        in_namespace(&mut command)
+    };
+    let binary = std::env::current_exe().expect("the test binary's path");
+    let scratch_root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (named, parent) in [(case.path(), mount_namespace()), (scratch_root, None)] {
+        let refused = launch(Command::new(&binary), named, parent).expect_err("a refused handoff");
+        assert!(refused.contains(HANDOFF), "{named:?}: {refused}");
+    }
+    assert!(!case.path().join("refused").exists());
+    assert_eq!(stores.map(|dir| listing(dir)), before);
+    let mut probe = Command::new("unshare");
+    probe.args(NAMESPACE).args(["mount", "--bind"]);
+    match in_namespace(probe.args([&mounted.0, &covered.0])) {
+        Ok(()) => {
+            let mut child = Command::new("unshare");
+            child.args(NAMESPACE).arg(&binary);
+            let child = launch(child, case.path(), mount_namespace());
+            assert_eq!(child, Ok(()), "the case in the namespace");
+            case.planted("refused");
+            assert_eq!(stores.map(|dir| listing(dir)), before);
+            for made in covered.1[1..3].iter().chain([&pipe_made]) {
+                assert_eq!(listing(made), [(".".into(), Entry::Directory(0o700))]);
+            }
+            assert!(!mounted.1[2].exists());
+        }
+        Err(cause) => {
+            let waived = std::env::var_os(NO_USER_NAMESPACE).is_some_and(|set| set == "1");
+            assert!(
+                waived,
+                "{COVERED_CASE}: `unshare` gave no namespace with a mount, so no refusal can run: {}\n\
+                 set {NO_USER_NAMESPACE}=1 on a host that is known to give no such namespace",
+                cause.trim_end()
+            );
+            eprintln!("{COVERED_CASE}: no namespace with a mount, so no refusal ran: {cause}");
+        }
+    }
+    case.remove();
+}
+
 #[test]
 fn a_store_file_of_0_or_1_byte_keeps_the_engine_files_beside_it() {
     let parent = fresh("tiny");
@@ -1136,6 +1523,65 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
     assert_eq!(store.now().expect("read the clock").as_millis(), 777);
     drop(store);
     case.remove();
+}
+
+fn meta_rows(path: &Path) -> Vec<(i64, i64, i64, i64)> {
+    let connection = Connection::open(path).expect("open a reader");
+    let mut statement = connection
+        .prepare("SELECT id, layout, form_level, clock_mark FROM meta ORDER BY id")
+        .expect("prepare");
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query");
+    rows.collect::<Result<_, _>>().expect("read the meta rows")
+}
+
+fn a_second_meta_row_is_refused(case: &str, enter: fn(&Path) -> Result<SqliteStore, OpenError>) {
+    let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case);
+    case.store("base");
+    let base = base_store(case.path());
+    for (level, second) in [(1, 0), (1, 2), (2, 0), (2, 2)] {
+        let name = format!("level_{level}_row_{second}");
+        let dir = case.store(&name);
+        owner_store(&dir, &base);
+        let file = dir.join(FILE_NAME);
+        let edit = |sql: &str| {
+            Connection::open(&file)
+                .and_then(|connection| connection.execute_batch(sql))
+                .expect("edit the meta table");
+        };
+        edit(&format!(
+            "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = {level};
+             INSERT INTO meta (id, layout, form_level, clock_mark) VALUES ({second}, 2, {level}, 0);"
+        ));
+        let mut planted = vec![(1, 2, level, 0), (second, 2, level, 0)];
+        planted.sort_unstable();
+        assert_eq!(meta_rows(&file), planted, "{name}: the fixture's two rows");
+        let before = listing(&dir);
+        assert_eq!(enter(&dir).expect_err(&name), OpenError::Meta, "{name}");
+        assert_eq!(listing(&dir), before, "{name}");
+        edit(&format!("DELETE FROM meta WHERE id = {second}"));
+        drop(enter(&dir).expect(&name));
+        assert_eq!(meta_rows(&file), [(1, 2, 2, 0)], "{name}: the one row");
+    }
+    case.remove();
+}
+
+#[test]
+fn open_refuses_a_meta_table_with_a_second_row() {
+    a_second_meta_row_is_refused("store-file-meta-second-row-open", |dir| {
+        SqliteStore::open(dir, clock())
+    });
+}
+
+#[test]
+fn from_connection_refuses_a_meta_table_with_a_second_row() {
+    a_second_meta_row_is_refused("store-file-meta-second-row-adopted", |dir| {
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open the copy");
+        SqliteStore::from_connection(connection, clock())
+    });
 }
 
 fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {

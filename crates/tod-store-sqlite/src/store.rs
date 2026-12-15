@@ -217,7 +217,6 @@ pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
     found.class() == ErrorClass::Busy && idle
 }
 
-/// A read refuses a body version newer than the binary supports; stored-row damage quarantines the handle.
 enum Bad {
     Refused(PortError),
     Damaged,
@@ -414,8 +413,8 @@ enum Wanted<'a> {
 }
 
 /// The reader classifies a malformed key as damage at any body level. With a valid key, the reader refuses a
-/// body above its kind's level and reports the stored level and its kind's level. A decoded record must match
-/// the key and the selected entry, and its row version must be positive.
+/// body above its kind's level and reports the stored level and the kind's level. A decoded record
+/// must match the key and the selected entry, and its row version must be positive.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
     let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
     let (Ok(ValueRef::Blob(key)), Ok(ValueRef::Integer(version)), Ok(ValueRef::Blob(body))) = cells

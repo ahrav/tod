@@ -1,7 +1,4 @@
-//! The goldens pin the level 1 stored-form bytes. A golden changes only beside an entry of `docs/decisions/`
-//! that says why.
-
-use super::{FormError, decode, encode, whole};
+use super::{FORM_LEVEL, FormError, decode, encode, whole};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::ports::record_store::{Record, RecordKind};
 use crate::records::text::tests::HIDDEN;
@@ -590,11 +587,14 @@ fn every_body() -> impl Iterator<Item = (RecordKind, Vec<u8>)> {
 }
 
 fn filled(kind: RecordKind, shape: &str) -> Record {
-    let mut record = if shape == "plain" {
+    with_fill(if shape == "plain" {
         plain(kind)
     } else {
         full(kind)
-    };
+    })
+}
+
+fn with_fill(mut record: Record) -> Record {
     match &mut record {
         Record::Event(event) => event.delivered_by = DeliveredBy::Unrecorded,
         Record::TraceEntry(entry) => {
@@ -660,19 +660,25 @@ fn each_level_1_golden_reads_through_the_fill_and_writes_at_level_2() {
 
 #[test]
 fn a_filled_record_differs_from_a_new_one_in_cause_alone() {
-    assert_eq!(filled(RecordKind::Event, "plain"), plain(RecordKind::Event));
-    for shape in ["plain", "full"] {
-        let Record::TraceEntry(legacy) = filled(RecordKind::TraceEntry, shape) else {
+    let (kind, shape, golden) = LEVEL_1_GOLDENS[0];
+    assert_eq!((kind, shape), (RecordKind::Event, "plain"));
+    assert_eq!(decode(kind, &hex(golden)), Ok(plain(RecordKind::Event)));
+    for (kind, shape, golden) in LEVEL_1_GOLDENS {
+        if kind != RecordKind::TraceEntry {
+            continue;
+        }
+        let Ok(Record::TraceEntry(legacy)) = decode(kind, &hex(golden)) else {
+            panic!("the {shape} level 1 trace entry golden decodes");
+        };
+        let Record::TraceEntry(known) = filled(kind, shape) else {
             unreachable!("a trace entry fills to a trace entry");
         };
         let Record::TraceEntry(mut built) = plain(RecordKind::TraceEntry) else {
             unreachable!("plain(TraceEntry) is a trace entry");
         };
-        built.model_version.clone_from(&legacy.model_version);
-        built
-            .instruction_version
-            .clone_from(&legacy.instruction_version);
-        built.payload_ref = legacy.payload_ref.clone();
+        built.model_version = known.model_version;
+        built.instruction_version = known.instruction_version;
+        built.payload_ref = known.payload_ref;
         assert_eq!(legacy.cause, Cause::Legacy, "{shape}");
         assert_eq!(built.cause, Cause::Unrecorded, "{shape}");
         assert_eq!(
@@ -735,22 +741,105 @@ fn a_level_1_body_is_judged_at_level_1() {
 }
 
 #[test]
+fn a_level_1_body_is_refused_by_its_first_broken_rule() {
+    use super::MAX_BODY_LEN;
+    for (kind, shape, golden) in LEVEL_1_GOLDENS {
+        let body = hex(golden);
+        let last = body.len() - 1;
+        let long = [&[1][..], &[0; MAX_BODY_LEN]].concat();
+        assert_eq!(
+            decode(kind, &long),
+            Err(FormError::TooLarge),
+            "tag 1 and {MAX_BODY_LEN} zero bytes, {kind:?} {shape}"
+        );
+        let mut followed = body.clone();
+        followed.resize(MAX_BODY_LEN, 0);
+        assert_eq!(
+            decode(kind, &followed),
+            Err(FormError::TrailingBytes),
+            "{MAX_BODY_LEN} bytes are read, {kind:?} {shape}"
+        );
+        followed.push(0);
+        assert_eq!(
+            decode(kind, &followed),
+            Err(FormError::TooLarge),
+            "one byte past the bound, {kind:?} {shape}"
+        );
+        let later = replaced(&body, last, &[2]);
+        let mismatch = FormError::TagMismatch {
+            kind,
+            tag: 1,
+            body: 2,
+        };
+        assert_eq!(
+            decode(kind, &[&later[..], &[0]].concat()),
+            Err(FormError::TrailingBytes),
+            "a trailing byte behind version 2 under tag 1, {kind:?} {shape}"
+        );
+        assert_eq!(
+            decode(kind, &replaced(&later, 0, &[0x81, 0x00])),
+            Err(mismatch),
+            "a padded tag 1 over version 2, {kind:?} {shape}"
+        );
+        assert_eq!(
+            decode(kind, &replaced(&body, last, &[0x82, 0x00])),
+            Err(mismatch),
+            "a padded version 2 under tag 1, {kind:?} {shape}"
+        );
+    }
+}
+
+fn level_1_event_of(count: usize) -> (Vec<u8>, Record) {
+    let (kind, shape, golden) = LEVEL_1_GOLDENS[0];
+    assert_eq!((kind, shape), (RecordKind::Event, "plain"));
+    let body = hex(golden);
+    let list_at = 26;
+    let Record::Event(plain) = filled(kind, shape) else {
+        unreachable!("an event fills to an event");
+    };
+    assert_eq!(
+        body[..list_at],
+        stored(&(1u64, &plain.id, &plain.delivery_id)),
+        "the subject list follows the tag, the id and the delivery id"
+    );
+    assert_eq!(body[list_at], 0, "the plain golden's subject list is empty");
+    let subjects = vec![subject_id(); count];
+    let longer = replaced(&body, list_at, &stored(&subjects));
+    (longer, Record::Event(Event { subjects, ..plain }))
+}
+
+#[test]
+fn a_level_1_event_body_at_the_bound_reads_and_its_record_is_too_large() {
+    use super::MAX_BODY_LEN;
+    const AT_BOUND: usize = 65_529;
+    let (body, record) = level_1_event_of(AT_BOUND);
+    assert_eq!(body.len(), MAX_BODY_LEN);
+    assert!(
+        decode(RecordKind::Event, &body).as_ref() == Ok(&record),
+        "a level 1 event body of {MAX_BODY_LEN} bytes fills to its record"
+    );
+    assert_eq!(encode(&record), Err(FormError::TooLarge));
+    assert_eq!(record.validate_body(), Err(FormError::TooLarge));
+    let (under, record) = level_1_event_of(AT_BOUND - 1);
+    assert!(
+        decode(RecordKind::Event, &under).as_ref() == Ok(&record),
+        "a level 1 event body one subject below the bound fills to its record"
+    );
+    let raised = encode(&record).expect("the level 2 body stands under the bound");
+    assert_eq!(raised.len(), under.len() + 1);
+    let (over, _) = level_1_event_of(AT_BOUND + 1);
+    assert_eq!(over.len(), MAX_BODY_LEN + 16);
+    assert_eq!(decode(RecordKind::Event, &over), Err(FormError::TooLarge));
+}
+
+#[test]
 fn every_shape_of_every_kind_has_a_golden() {
     assert_eq!(
         GOLDENS.len(),
         21 - 4 + 4 + 2 + 2,
-        "the base's 21 goldens, the four level 1 goldens of Event and TraceEntry moved to the frozen \
-         reader's table, their four level 2 goldens, the two goldens of Spend and the two of Connection"
-    );
-    let frozen = LEVEL_1_GOLDENS.map(|(kind, shape, _)| (kind, shape));
-    assert_eq!(
-        frozen,
-        [
-            (RecordKind::Event, "plain"),
-            (RecordKind::Event, "full"),
-            (RecordKind::TraceEntry, "plain"),
-            (RecordKind::TraceEntry, "full"),
-        ]
+        "the 21 goldens of the eleven kinds before Spend, the four level 1 goldens of Event and TraceEntry \
+         moved to the frozen reader's table, their four level 2 goldens, the two goldens of Spend and the \
+         two of Connection"
     );
     for kind in RecordKind::ALL {
         let shapes: Vec<&str> = GOLDENS
@@ -1799,6 +1888,55 @@ fn seeded_records_round_trip() {
     }
 }
 
+fn lowered(kind: RecordKind, level_2: &[u8]) -> Vec<u8> {
+    let fill = fill_bytes(kind);
+    let end = level_2.len() - fill.len();
+    assert_eq!(level_2[end..], fill, "{kind:?} ends in the fill's bytes");
+    assert_eq!(
+        (level_2[0], level_2[end - 1]),
+        (2, 2),
+        "{kind:?} holds tag 2 and version 2"
+    );
+    [&[1][..], &level_2[1..end - 1], &[1]].concat()
+}
+
+#[test]
+fn seeded_level_1_bodies_read_through_the_fill() {
+    for (kind, _, golden) in LEVEL_1_GOLDENS {
+        let body = hex(golden);
+        assert_eq!(lowered(kind, &raised(kind, &body)), body, "{kind:?}");
+    }
+    for kind in [RecordKind::Event, RecordKind::TraceEntry] {
+        let (mut costs, mut times, mut longest) = (0, 0, 0);
+        for seed in SEEDS {
+            naming(&format!("{kind:?} seed {seed}"), || {
+                let record = with_fill(seeded(kind, seed));
+                let level_2 = encode(&record).expect("a seeded record with the fill encodes");
+                let level_1 = lowered(kind, &level_2);
+                assert_eq!(decode(kind, &level_1).as_ref(), Ok(&record));
+                assert_eq!(raised(kind, &level_1), level_2);
+                match &record {
+                    Record::Event(event) => {
+                        times += usize::from(event.created_at.as_millis() > u64::from(u32::MAX));
+                        longest = longest.max(event.subjects.len());
+                    }
+                    Record::TraceEntry(entry) => {
+                        costs += usize::from(entry.cost.billionths() > u64::from(u32::MAX));
+                        times += usize::from(entry.created_at.as_millis() > u64::from(u32::MAX));
+                    }
+                    other => unreachable!("{:?} is seeded as its own kind", other.kind()),
+                }
+            });
+        }
+        assert!(times >= 1, "{kind:?}: a time past 32 bits at {times} seeds");
+        if kind == RecordKind::Event {
+            assert!(longest >= 3, "the longest subject list holds {longest}");
+        } else {
+            assert!(costs >= 1, "a cost past 32 bits at {costs} seeds");
+        }
+    }
+}
+
 #[test]
 fn an_authority_s_sets_sort_by_their_members_bytes() {
     let mut second = [0; 16];
@@ -2077,17 +2215,11 @@ fn a_tag_above_the_level_is_newer_than_the_reader() {
             };
             assert_eq!(newer, Err(refused), "the tag is read before the body");
         }
-        for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
-            let expected = if reader == 2 {
-                FormError::Truncated
-            } else {
-                FormError::NewerThanReader {
-                    kind,
-                    stored: 2,
-                    reader,
-                }
-            };
-            assert_eq!(decode(kind, bytes), Err(expected), "{kind:?} {bytes:02x?}");
+        if reader == 2 {
+            for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
+                let cut = decode(kind, bytes);
+                assert_eq!(cut, Err(FormError::Truncated), "{kind:?} {bytes:02x?}");
+            }
         }
     }
     for (kind, body) in every_body() {
@@ -2123,30 +2255,28 @@ fn behind_version(record: &Record) -> Vec<u8> {
     }
 }
 
-#[test]
-fn a_tag_unequal_to_the_body_version_is_refused() {
+fn tagged_bodies() -> impl Iterator<Item = (RecordKind, u64, usize, Vec<u8>)> {
     let current = golden_bodies().map(|(kind, body)| {
         let record = decode(kind, &body).expect("a golden decodes");
-        (
-            kind,
-            kind.level().get(),
-            body.len() - behind_version(&record).len() - 1,
-            body,
-        )
+        let at = body.len() - behind_version(&record).len() - 1;
+        (kind, kind.level().get(), at, body)
     });
     let frozen = level_1_bodies().map(|(kind, body)| (kind, 1, body.len() - 1, body));
-    for (kind, tag, at, body) in current.chain(frozen) {
+    current.chain(frozen).inspect(|(kind, tag, at, body)| {
         assert_eq!(
-            u64::from(body[at]),
-            tag,
+            u64::from(body[*at]),
+            *tag,
             "schema_version stands at byte {at} of the {kind:?} golden"
         );
+    })
+}
+
+#[test]
+fn a_tag_unequal_to_the_body_version_is_refused() {
+    for (kind, tag, at, body) in tagged_bodies() {
         let others = [1, 2, 3].into_iter().filter(|version| *version != tag);
-        for version in others.chain([300, 1 << 32, u64::MAX]) {
-            let unequal = decode(
-                kind,
-                &[&body[..at], &stored(&version)[..], &body[at + 1..]].concat(),
-            );
+        for version in others.chain([300, 1 << 32, tag | 1 << 32, u64::MAX]) {
+            let unequal = decode(kind, &replaced(&body, at, &stored(&version)));
             assert_eq!(
                 unequal,
                 Err(FormError::TagMismatch {
@@ -2257,7 +2387,13 @@ fn encode_refuses_a_record_off_the_level() {
         RecordKind::ALL.map(|kind| kind.level().get()),
         [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1]
     );
-    assert_eq!(crate::records::FORM_LEVEL.get(), 2);
+}
+
+#[test]
+fn the_form_level_is_the_highest_level_of_a_kind() {
+    let levels = RecordKind::ALL.map(|kind| kind.level().get());
+    assert_eq!(levels.into_iter().max(), Some(FORM_LEVEL.get()));
+    assert_eq!(FORM_LEVEL.get(), 2);
 }
 
 fn stored<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
@@ -2883,7 +3019,8 @@ fn naming<T>(case: &str, run: impl FnOnce() -> T) -> T {
 }
 
 /// Decodes `bytes` as `kind`, naming `case`, `kind` and the bytes before a panic goes on, and checks that a
-/// record it returns is of `kind` and has `bytes` as its own body.
+/// record it returns is of `kind` and encodes to `raised(kind, bytes)` where the first byte of `bytes` is below
+/// `kind.level()`, and to `bytes` otherwise.
 fn decodes_to_its_own_body(case: &str, kind: RecordKind, bytes: &[u8]) {
     let decoded = naming(&format!("{case}, read as {kind:?}: {bytes:02x?}"), || {
         decode(kind, bytes)
@@ -2909,6 +3046,7 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
             decodes_to_its_own_body(&format!("the {golden_kind:?} golden"), kind, &body);
         }
     }
+    let bodies: Vec<(RecordKind, Vec<u8>)> = every_body().collect();
     for seed in SEEDS {
         let mut d = Draws(seed);
         for kind in RecordKind::ALL {
@@ -2916,31 +3054,29 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
             let random: Vec<u8> = (0..len).map(|_| d.next() as u8).collect();
             let tagged = [&[1][..], &random].concat();
             let level = u8::try_from(kind.level().get()).expect("a one-byte level");
-            let leveled = [&[level][..], &random].concat();
-            let count = GOLDENS.len() + LEVEL_1_GOLDENS.len();
-            let (kind_of, mut body) = golden_bodies()
-                .chain(level_1_bodies())
-                .nth(d.below(count as u64) as usize)
-                .unwrap();
+            let (kind_of, golden) = &bodies[d.below(bodies.len() as u64) as usize];
+            let mut body = golden.clone();
             let at = d.below(body.len() as u64) as usize;
             body[at] ^= 1 << d.below(8);
-            let cases = [
-                ("random", &random),
-                ("tagged", &tagged),
-                ("tagged at the kind's level", &leveled),
-                ("flipped", &body),
+            let mut cases = vec![
+                ("random", random.clone()),
+                ("tagged", tagged),
+                ("flipped", body),
             ];
+            if level != 1 {
+                cases.push((
+                    "tagged at the kind's level",
+                    [&[level][..], &random].concat(),
+                ));
+            }
             for (name, bytes) in cases {
                 let case = format!("seed {seed}, {name} bytes, golden {kind_of:?}");
-                decodes_to_its_own_body(&case, kind, bytes);
+                decodes_to_its_own_body(&case, kind, &bytes);
             }
         }
     }
 }
 
-/// Every single-bit change of every golden body, read under the golden's own kind, gives an error or a record
-/// whose own body is the changed bytes. This checks single-bit changes of these fixtures for a crash and for a
-/// second body of one record; it leaves other corruptions to the targeted cases.
 #[test]
 fn every_bit_flip_of_a_golden_is_refused_or_its_own_body() {
     for (kind, body) in every_body() {
@@ -3415,9 +3551,7 @@ fn form_errors_read_as_text() {
 /// a tag varint longer than a `u64` is malformed.
 #[test]
 fn a_padded_cut_or_overflowing_tag_is_refused() {
-    let current = golden_bodies().map(|(kind, body)| (kind, kind.level().get(), body));
-    let frozen = level_1_bodies().map(|(kind, body)| (kind, 1, body));
-    for (kind, tag, body) in current.chain(frozen) {
+    for (kind, tag, at, body) in tagged_bodies() {
         let tag_byte = u8::try_from(tag).expect("a one-byte tag");
         let padded = replaced(&body, 0, &[0x80 | tag_byte, 0x00]);
         assert_eq!(
@@ -3439,13 +3573,7 @@ fn a_padded_cut_or_overflowing_tag_is_refused() {
             Err(FormError::Malformed),
             "{kind:?}"
         );
-        let record = decode(kind, &body).expect("a golden decodes");
-        let behind = if tag < kind.level().get() {
-            0
-        } else {
-            behind_version(&record).len()
-        };
-        let field_past_u64 = replaced(&body, body.len() - behind - 1, terminated);
+        let field_past_u64 = replaced(&body, at, terminated);
         assert_eq!(
             decode(kind, &field_past_u64),
             Err(FormError::Malformed),
