@@ -2028,6 +2028,10 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
         } else {
             (full, plain)
         };
+        assert!(
+            higher.key() > lower.key(),
+            "the first commit of a {kind:?} holds the higher key of its pair"
+        );
         pairs.push((kind, higher, lower));
     }
     pairs.sort_by_key(|(_, higher, _)| Reverse(higher.key()));
