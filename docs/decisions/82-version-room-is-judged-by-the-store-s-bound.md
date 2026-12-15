@@ -41,8 +41,10 @@ since its bound is `u64::MAX`.
 
 What the rule covers and what it leaves. A budget reserves the versions of the call's own commits, as the entry of
 ticket 11 says; a writer outside the kernel's verbs that moves the row between the judgment and the settlement can
-still take one. A new intent is put under `Absent` with no room judgment and stands at version 1; on a store whose
-bound is below 4 the send check refuses its send with `OutOfRange` before any mark, so no write goes out. The outcome
+still take one. A new intent is judged as a row at version 0 with the replacement's four, by
+`82-an-absent-row-is-judged-as-version-0-and-an-unchanged-retry.md`: on a store whose bound is below 4
+`request_effect` and a continuing or parking step answer `OutOfRange` and store nothing; the same entry exempts a
+request that would store an `Intended` row's own bytes again. The outcome
 put, `record_receipt` and `reconcile` judge no room: they write under the version they read, inside the room the mark
 reserved. Each send attempt still takes one version, so a row near the bound can end `Dispatched` with fewer than
 three left and need a cancel of its task. The two statements of the replacement's four, `REPLACEMENT_VERSIONS` in
