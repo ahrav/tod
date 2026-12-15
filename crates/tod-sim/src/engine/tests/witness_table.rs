@@ -1528,7 +1528,7 @@ fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant() {
 #[test]
 fn a_completed_creation_defines_where_its_event_put_consumes_the_stored_pending_completion() {
     use tod_core::ports::record_store::Versioned;
-    use tod_core::records::{CompartmentId, ContentHash, EventKind, ScopeId};
+    use tod_core::records::{CompartmentId, ContentHash, EventKind, ScopeId, Serves};
 
     use crate::faults::FencedVerb;
     let at = super::super::STORE_START;
@@ -1536,6 +1536,7 @@ fn a_completed_creation_defines_where_its_event_put_consumes_the_stored_pending_
     let compartment = CompartmentId::of(scope);
     let task = TaskId::mint(at, 2).expect("an id");
     let lease = Lease::new(task, FencingToken::new(3).expect("a token"), at);
+    let leased = Record::Task(Task::new(task, Serves::Goal, scope, compartment, at));
     let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
     let mut wait = Wait::new(
         correlation(),
@@ -1561,6 +1562,9 @@ fn a_completed_creation_defines_where_its_event_put_consumes_the_stored_pending_
             .put(Record::Wait(wait.clone()), Expect::Absent)
             .put(Record::Event(put.clone()), expect);
         let held = |key: &Key| {
+            if *key == Key::Task(task) {
+                return Some(Versioned::new(leased.clone(), 1));
+            }
             let (event, version) = stored.filter(|(event, _)| *key == Key::Event(event.id))?;
             Some(Versioned::new(Record::Event(event.clone()), version))
         };
@@ -1752,6 +1756,114 @@ fn a_defining_put_defines_where_the_store_holds_every_other_guard_of_its_commit(
         let answer = defines(guard);
         if answer != defining.then_some(FencedVerb::RegisterWait) {
             failures.push(format!("{name}: {answer:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each form runs one of three proposals of the lease's task against a store. A form that defines nothing
+/// differs from its proposal's control in one stored value: the compartment of the stored record the proposal
+/// rests on, or the presence of the row of the lease's task.
+#[test]
+fn a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing() {
+    use tod_core::ports::record_store::Versioned;
+    use tod_core::records::{CompartmentId, ContentHash, EventKind, Operation, ScopeId, Serves};
+
+    use crate::faults::FencedVerb;
+    let at = super::super::STORE_START;
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let elsewhere = ScopeId::mint(at, 6).expect("an id");
+    let (home, away) = (CompartmentId::of(scope), CompartmentId::of(elsewhere));
+    let task = TaskId::mint(at, 2).expect("an id");
+    let lease = Lease::new(task, FencingToken::new(3).expect("a token"), at);
+    let leased = || Record::Task(Task::new(task, Serves::Goal, scope, home, at));
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(correlation(), task, trigger, at, rule, scope, home, at);
+    wait.state = WaitState::Completed;
+    let completion = |compartment: CompartmentId| {
+        let delivery = DeliveryId::new(source(0), DeliveryKey::new("c0").expect("a valid key"));
+        let kind = EventKind::new("reply").expect("a valid label");
+        let (id, hash) = (EventId::mint(at, 4).expect("an id"), ContentHash::of(b"c0"));
+        let mut pending = Event::new(id, delivery, kind, hash, scope, compartment, at);
+        pending.correlation_id = Some(correlation());
+        pending
+    };
+    let mut consumed = completion(home);
+    (consumed.status, consumed.task) = (EventStatus::Handled, Some(task));
+    let kind = EffectKind::new("send").expect("a label");
+    let id = OperationId::derive(home, task, Serves::Goal, &kind, &to(0));
+    let intent = |compartment: CompartmentId| {
+        let hash = ContentHash::of(b"x");
+        Operation::new(id, task, hash, to(0), scope, compartment, at)
+    };
+    let mut sent = intent(home);
+    sent.state = OperationState::Dispatched;
+    let fenced = || Transaction::new().fence(task, lease.token);
+    let registers = fenced()
+        .put(Record::Wait(wait), Expect::Absent)
+        .put(Record::Event(consumed), Expect::Version(7));
+    let requests = fenced().put(Record::Operation(intent(home)), Expect::Version(7));
+    let sends = fenced().put(Record::Operation(sent), Expect::Version(7));
+    let defines = |verb: &Verb, proposal: &Transaction, rows: &[Record]| {
+        let held = |key: &Key| {
+            let row = rows.iter().find(|row| row.key() == *key)?;
+            Some(Versioned::new(row.clone(), 7))
+        };
+        witness::defines(verb, &lease, &Call::commit(proposal), &held)
+    };
+    let pending = |compartment| Record::Event(completion(compartment));
+    let intended = |compartment| Record::Operation(intent(compartment));
+    let (register, request) = (
+        Verb::RegisterWait(correlation()),
+        Verb::RequestEffect(to(0)),
+    );
+    let dispatch = Verb::Dispatch(id);
+    let proposals = [
+        (
+            "register_wait",
+            &register,
+            &registers,
+            pending(home),
+            pending(away),
+            FencedVerb::RegisterWait,
+        ),
+        (
+            "request_effect",
+            &request,
+            &requests,
+            intended(home),
+            intended(away),
+            FencedVerb::RequestEffect,
+        ),
+        (
+            "dispatch",
+            &dispatch,
+            &sends,
+            intended(home),
+            intended(away),
+            FencedVerb::Dispatch,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, verb, proposal, kept, moved, fenced) in proposals {
+        let forms = [
+            (
+                "the stored record in the task's compartment",
+                vec![leased(), kept.clone()],
+                Some(fenced),
+            ),
+            (
+                "the stored record in another compartment",
+                vec![leased(), moved],
+                None,
+            ),
+            ("no row of the lease's task", vec![kept], None),
+        ];
+        for (form, rows, defining) in forms {
+            let answer = defines(verb, proposal, &rows);
+            if answer != defining {
+                failures.push(format!("{name}, {form}: {answer:?}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
