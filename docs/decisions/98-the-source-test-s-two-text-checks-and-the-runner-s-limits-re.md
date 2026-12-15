@@ -94,7 +94,9 @@ checkout rule of the launcher's second text, that the runner judges the checkout
 `97-run-the-prover-in-the-checkout-that-built-the-runner.md`.
 
 **The pin file's read.** This paragraph adds to the pin-file sentences of
-`97-the-runner-reads-its-pins-from-the-project-file-and-probes-e.md`. `verification/project.yaml` is read
+`97-the-runner-reads-its-pins-from-the-project-file-and-probes-e.md`, and replaces the clause of
+`98-the-digest-record-holds-each-lane-s-claim-prefix-and-the-has.md` that reads the project file "through the same
+reader as the lanes' files": `--record`'s second rendering takes its pins through the same `formal::project`. `verification/project.yaml` is read
 through `formal::plain`, the guard of the manifests' read: a readable UTF-8 regular file reached by a
 symlink-free path below the canonical root, the path given relative, of plain components alone. A pin file
 behind a link, a directory in its place, or one under a linked directory gives no pin, and so

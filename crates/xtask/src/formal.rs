@@ -60,46 +60,48 @@ pub fn main(args: &[String]) -> u8 {
     };
     let project = project(root);
     let pins = pins(&project);
+    let pins = &pins;
     if mode == Mode::Line {
-        return line_check(&lanes[0], &pins);
+        return line_check(&lanes[0], pins);
     }
-    let scratch = match Scratch::of(lanes) {
+    let scratch = match Scratch::of(lanes, Scratch::name) {
         Ok(scratch) => scratch,
         Err(refusal) => {
             let _ = writeln!(std::io::stderr(), "{refusal}");
             return 2;
         }
     };
-    let (status, lines) = run(lanes, mode, root, &pins, |lane| {
-        let (verdict, output) = match (&lane.tool, &scratch) {
+    // The closure owns the scratch directory, so `run` removes it behind the last lane, before the records.
+    let (status, lines) = run(lanes, mode, root, pins, move |lane| {
+        let (verdict, run) = match (&lane.tool, &scratch) {
+            (Tool::Kani { .. }, _) => run_lane(lane, root, pins),
             (Tool::Model { states }, Some(scratch)) => {
-                model::run(lane, root, &pins, scratch, *states)
+                model::run(lane, root, pins, scratch, *states)
             }
-            _ => run_lane(lane, root, &pins),
+            (Tool::Model { .. }, None) => (Verdict::Unrun("no scratch directory".into()), None),
         };
         // A closed standard output or standard error leaves the verdicts and the status as they are.
-        let line = prefix(lane, &pins) + &verdict.text();
+        let line = prefix(lane, pins) + &verdict.text();
         let _ = writeln!(std::io::stdout(), "{line}");
         if verdict != Verdict::Pass
-            && let Some(output) = &output
+            && let Some(run) = &run
         {
             let mut err = std::io::stderr().lock();
             let _ = err
-                .write_all(&output.stdout)
-                .and_then(|()| err.write_all(&output.stderr));
+                .write_all(&run.stdout)
+                .and_then(|()| err.write_all(&run.stderr));
         }
         verdict
     });
-    drop(scratch);
     for line in &lines {
         let _ = writeln!(std::io::stdout(), "{line}");
     }
     status
 }
 
-/// In `Mode::Full` and `Mode::Record`, `run` renders the entries before the first lane and reads the records
-/// after the last. In `Mode::Row`, `run` derives the status solely from the lanes' verdicts and returns an
-/// empty line list.
+/// `run` gives each lane to `lane`, drops `lane` behind the last, and returns the status and the records' lines.
+/// `pins` are the project file's as read at the start. Full and record modes render the entries before the first
+/// lane; full compares the record with them, and record renders again and writes where `write_cause` admits.
 pub fn run(
     lanes: &[Lane],
     mode: Mode,
@@ -110,7 +112,10 @@ pub fn run(
     let before = (mode != Mode::Row).then(|| digests::entries(pins, root));
     let verdicts: Vec<Verdict> = lanes.iter().map(lane).collect();
     let records = match (mode, before) {
-        (Mode::Record, Some(before)) => digests::record(root, &verdicts, &before),
+        (Mode::Record, Some(before)) => {
+            let after = digests::entries(&self::pins(&project(root)), root);
+            digests::record(root, lanes, &verdicts, &before, &after)
+        }
         (_, Some(before)) => digests::compare(root, &before),
         (_, None) => return (status(&verdicts, false, false), Vec::new()),
     };
@@ -184,6 +189,8 @@ pub fn select(args: &[String]) -> Result<(&'static [Lane], Mode), String> {
     }
 }
 
+/// 1 where a lane is `FAIL` or a record line is `stale`, else 2 where a lane is `UNRUN` or the record is
+/// `unwritten`, else 0.
 pub fn status(verdicts: &[Verdict], stale: bool, unwritten: bool) -> u8 {
     if stale || verdicts.iter().any(|v| matches!(v, Verdict::Fail(_))) {
         1
@@ -236,8 +243,8 @@ pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
 }
 
 /// The pins: the lines behind the line `tools:` while each starts `  - `, each split at its first space
-/// into a name and a version; a version that is empty or holds a control character, a byte 0 among them, gives
-/// no pin, so a lane's line holds no control character from the pin file.
+/// into a name and a version; a version that is empty or not `digests::plain` (printable ASCII with no quote
+/// and no backslash) gives no pin, so a lane's line holds no control character from the pin file.
 pub fn pins(project: &str) -> Vec<(&str, &str)> {
     project
         .lines()
@@ -245,10 +252,11 @@ pub fn pins(project: &str) -> Vec<(&str, &str)> {
         .skip(1)
         .map_while(|line| line.strip_prefix("  - "))
         .filter_map(|pin| pin.split_once(' '))
-        .filter(|(_, version)| !version.is_empty() && !version.contains(char::is_control))
+        .filter(|(_, version)| !version.is_empty() && digests::plain(version))
         .collect()
 }
 
+/// `pin` returns the version of the first pin line that names `tool`.
 pub fn pin<'a>(pins: &[(&str, &'a str)], tool: &str) -> Option<&'a str> {
     pins.iter()
         .find(|(name, _)| *name == tool)
@@ -305,14 +313,13 @@ fn probe_cause(
     })
 }
 
-/// One lane: the rules before its command, then its command and the tool's reader. The captured run comes
-/// back where the command started.
+/// `run_lane` returns the captured Kani output alongside its verdict.
 fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option<Output>) {
     let Tool::Kani {
         harness, covers, ..
     } = lane.tool
     else {
-        return (Verdict::Unrun("no scratch directory".into()), None);
+        return (Verdict::Unrun("no Kani lane".into()), None);
     };
     if let Some(cause) = kani::table(root).or_else(|| no_pin(lane.tools, pins)) {
         return (Verdict::Unrun(cause), None);
@@ -331,20 +338,32 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
     (read(lane, pins, &run), Some(run))
 }
 
-/// The verdict of one captured run: both streams decoded strictly, standard output first, then the tool's
-/// reader, and rules 3 and 4 over the run's own standard output behind a `pass` or `FAIL`.
+/// When `kani::verdict` yields a pass or failure, `read` checks the same run's standard output with
+/// `probe_cause`. A reported cause takes precedence over the Kani verdict.
 pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
     let Tool::Kani { covers, .. } = lane.tool else {
         return Verdict::Unrun("no Kani lane".into());
     };
+    let judge = |out: &str, err: &str| kani::verdict(covers, run.status.code(), out, err);
+    decide(run, judge, |out| {
+        probe_cause(lane.tools, pins, Some(out), Place::Run)
+    })
+}
+
+/// `decide` calls `judge` only when both streams decode successfully. If both fail to decode, `decide`
+/// returns the standard output error as `Verdict::Unrun`. If `judge` returns a pass or failure and
+/// `version(out)` returns `Some(cause)`, `decide` returns `Verdict::Unrun(cause)`.
+pub fn decide(
+    run: &Output,
+    judge: impl FnOnce(&str, &str) -> Verdict,
+    version: impl FnOnce(&str) -> Option<String>,
+) -> Verdict {
     let out = text(&run.stdout, "command's standard output");
     let err = text(&run.stderr, "command's standard error");
     match (out, err) {
-        (Ok(out), Ok(err)) => match kani::verdict(covers, run.status.code(), out, err) {
+        (Ok(out), Ok(err)) => match judge(out, err) {
             Verdict::Unrun(cause) => Verdict::Unrun(cause),
-            decided => {
-                probe_cause(lane.tools, pins, Some(out), Place::Run).map_or(decided, Verdict::Unrun)
-            }
+            decided => version(out).map_or(decided, Verdict::Unrun),
         },
         (Err(cause), _) | (_, Err(cause)) => Verdict::Unrun(cause),
     }
@@ -710,7 +729,10 @@ mod tests {
                 ),
                 "{args:?}"
             );
-            assert_eq!(main(&words(args)), 2, "{args:?}");
+            // A form with `--record` runs through `main` in the binary tests alone, where no tool passes.
+            if !args.contains(&"--record") {
+                assert_eq!(main(&words(args)), 2, "{args:?}");
+            }
         }
         for (id, shown) in [
             ("a\nformal: kani-i3 x: pass", "a\\nformal: kani-i3 x: pass"),
@@ -1505,6 +1527,25 @@ mod tests {
         assert!(!line.contains('\0'), "{line:?}");
         let end = "; 7 covers] kani unpinned cbmc 6.11.0: UNRUN no pin for kani";
         assert!(line.ends_with(end), "{line}");
+        let cbmc = pins("tools:\n  - kani 0.68.0\n  - cbmc 6.11.0\0\n");
+        assert_eq!(
+            no_pin(lane.tools, &cbmc),
+            Some("no pin for cbmc".to_string())
+        );
+        assert!(!prefix(lane, &cbmc).contains('\0'));
+        // A version that is not plain is no pin either, so a claim prefix never holds such a character.
+        for odd in [
+            "0.68\u{1b}.0",
+            "0.68\".0",
+            "0.68\\.0",
+            "0.68\t.0",
+            "0.68.\u{e9}",
+            "0.68\u{202e}",
+        ] {
+            let project = format!("tools:\n  - kani {odd}\n  - cbmc 6.11.0\n");
+            assert_eq!(pins(&project), [("cbmc", "6.11.0")], "{odd:?}");
+        }
+        assert_eq!(pins("tools:\n  - kani 0.68.0 x\n"), [("kani", "0.68.0 x")]);
         for control in ["\0", "\t", "\u{1}", "\u{85}"] {
             let project = format!("tools:\n  - kani 0.68.0\n  - cbmc 6.11.0{control}\n");
             let cbmc = pins(&project);

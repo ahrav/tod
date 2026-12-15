@@ -1,8 +1,11 @@
 # The receipt row, four more witnesses and whole stored states in the model's directed runs
 Area: Formal evidence
 
-Ticket 98 changes `quint/tod_kernel.qnt` in four places that the lead's plan entries name, and no fixed line of
-the ledger rows `model-i2`, `model-i3` and `model-i6`.
+Ticket 98 changes `quint/tod_kernel.qnt` in three places that the lead's plan entries name, and no fixed line
+of the ledger rows `model-i2`, `model-i3` and `model-i6`; the lead's answer to this ticket's request
+`98-first-pr-split` (its first item) puts these corrections in the ticket's first pull request, although the
+issue's scope lists no change of the model. The fourth item below records the task edge, which keeps its
+bytes.
 
 - **The receipt row.** `recordReceipt` builds the next operation map once and hands `receiptObserved` the state of
   the row it stores, as `outcome` hands `outcomeObserved` its stored row ("The uncertainty history observes the
@@ -23,21 +26,31 @@ the ledger rows `model-i2`, `model-i3` and `model-i6`.
   conjunct shuts one out of the last step (no expiry, both alive, the send still marked, and `recordReceipt` on
   a cancelled task logs a late receipt), so `reconcile` is the last step.
 - **The directed runs of `module main`.** `stores(...)` reads the stored state whole (the task row, the wait and
-  its version, the operation rows and the held writes), and each run that puts a row ends with it, so a change
-  of a field that the run's other expectations leave unnamed fails the run. Each expectation of a run stands on
+  its version, the operation rows and the held writes). Each of the fifteen runs that end on an expectation
+  and put a row ends with it, so a change of a field that the run's other expectations leave unnamed fails the
+  run, and three of them read it again right after a refused or conflicting step: the refused read again of
+  `settleRaceEqualPicksTest`, the refused outcome of `droppedAdmitsRetryTest` and the park conflict of
+  `taskVersionConflictsTest`. The thirty-seven runs that end on a disabled step (`.fail()`) show that step
+  disabled; of them `lostKeepsWriteTest` alone reads the store, and the rest read no whole store. Each expectation of a run stands on
   a line of its own. The comments that the last model commit of the model's ticket removed to hold 150 lines
   stand again (why directed run 3, the claim race, is not written; the heading of the nine further refused
   steps and the three read-backs), and the heading of the thirty-three runs from the starts `held` and
   `sending` names all of them and the two that start from `init`. `receiptBeforeCancelTest` is new: a receipt
-  before the cancel logs no late receipt. `module main` holds 203 lines of its bound of 220 (the lead's ruling
-  for this ticket), and the model with its header 405 of its 500.
+  before the cancel logs no late receipt. `module main` holds 206 lines of its bound of 220 (the lead's ruling
+  for this ticket), which replaces the bound of 150 lines that "Each check of the model has a witness and a
+  control, and eight more runs pin what no check rejected" sets, and the model with its header 405 of its 500.
 - **The task edge stays.** `taskEdge` is a fixed line of row `model-i6`, and by the lead's answer to this
   ticket's request no ticket changes a row's statement without a panel round. It admits `Running` to `Done` for
   any value of `opened`, where `machines::task` admits that edge only with no open wait since ticket 58. No path
   of the model reaches the wider edge: `canReadClaim` asks for `Running`, `cancelTask` for `Cancelled`, `park`
   for `Waiting` with `opened` equal to `wait == "Open"`, and `finish`, the one caller that asks for `Done`,
   stands behind its own guard `wait != "Open"` and passes `false`. `finishBesideOpenWaitTest` shows `finish`
-  disabled beside an open wait. The gap goes to the lead's list for the next panel on the statements.
+  disabled beside an open wait. The gap goes to the lead's list for the next panel on the statements. So the
+  comparison of the three edge functions with `crates/tod-core/src/machines.rs` over all 91 pairs that "Each
+  check of the model has a witness and a control, and eight more runs pin what no check rejected" records held
+  for the core before ticket 58; since ticket 58 the task edges agree on 90 of the 91 pairs, all but `Running`
+  to `Done` beside an open wait, and the model's header line that `taskEdge` follows `machines.rs` stands with
+  that exception.
 
 **The checks, before and after.** Every run was made on the aarch64 worker under Quint 0.35.0, Apalache 0.63.0
 and Java 21, one `quint verify` at a time, each `quint` command in a new scratch directory with `TMPDIR` inside
@@ -50,7 +63,7 @@ of this ticket goes through `quint compile`. Before is the model of the base, bl
 |---|---|---|
 | `quint typecheck` | status 0 | status 0 |
 | `quint test --main main` | 52 passing | 53 passing |
-| decision 7's check | status 0; 28670429 states generated, 5690695 distinct, 0 left on queue, depth 34 | the same four figures, status 0 |
+| decision 7's check | status 0; 28670429 states generated, 5690695 distinct, 0 left on queue, depth 34; TLC's estimates of a fingerprint collision 7.1E-6 (calculated) and 2.3E-6 (actual fingerprints) | the same four figures, status 0; estimates 7.1E-6 and 1.0E-6 |
 | the sixteen witnesses of the sheets, each `--invariant "not(<name>)"` | each `[violation]`, status 1 | each `[violation]`, status 1 |
 | `wRenewed`, `wParked`, `wFinished`, `wReconciled` | not in the model | each `[violation]`, status 1 |
 | each of the four with its action removed from `step` | not in the model | each complete, `[ok]`, status 0: 4563133, 3538221, 4854767 and 5680451 distinct states |
@@ -65,9 +78,10 @@ result keeps the label, instance, count, depth and assumption of "The model is c
 instance".
 
 **Where each model revision stands.** The model's file changed in these commits before this ticket, each
-counted as lines of `module tod_kernel` and of `module main` changed: `9a23e734` adds the model;
-`81ba659c` (50 and 14) makes two witnesses show their schedules; `2375445f` (7 and 0) rewraps the header;
-`807d27f4` (66 and 72) changes the mark's path and the directed runs after the review; `aff99a99` (10 and 0)
+counted as the added and removed lines of the commit's `git diff` against its parent, split at the line
+`module main {`, for `module tod_kernel` and for `module main`: `9a23e734` adds the model; `81ba659c` (46 and
+14) makes two witnesses show their schedules; `2375445f` (7 and 0) rewraps the header;
+`807d27f4` (62 and 72) changes the mark's path and the directed runs after the review; `aff99a99` (10 and 0)
 draws the confirmation's pick from the workers' ids; `307015c3` (0 and 21) and `6593a980` (0 and 40) add
 directed runs; `f1716f8c` (16 and 6) has the outcome read the stored row. A result recorded at a commit is a
 result of that commit's model blob alone.
@@ -75,5 +89,27 @@ result of that commit's model blob alone.
 **The rerun rule.** A ticket that changes `quint/tod_kernel.qnt` runs, before its change and after it, the type
 check, the directed runs, decision 7's check, every witness with each witness's control where it has one, and
 every wrong variant against each conjunct and row it is owed against, as the table above does. From this ticket
-on it also runs `cargo xtask formal` and `cargo xtask formal --record` at a head that holds its change, so the
-model's lane passes there and the record holds the model's new digest; an updated digest alone is no rerun.
+on it also runs `cargo xtask formal` at a head that holds its change, so the model's lane passes there, and
+from the landing of the digest record (the second pull request of this ticket) `cargo xtask formal --record`,
+so the record holds the model's new digest; an updated digest alone is no rerun.
+
+**The review round's change and its rerun.** The pull request's first review round added the three whole-store
+reads after a refused or conflicting step named above, gave `confirmNeedsWriteTest` the row id `ROW`, and
+called the last three runs three read-backs; `module tod_kernel` keeps its bytes. Each read was shown to fail
+where its step writes what it may not, by `quint test --main main` on a copy with one step changed to put the
+task with a new version tag: a refused `settleRead` (at the pull request's earlier model blob `e05fd814d7b2`
+all 53 runs passed; at blob `a8d729c8382f` `settleRaceEqualPicksTest` fails), a conflicting `settleCommit`
+beside a `Waiting` task (53 passed; `taskVersionConflictsTest` fails), and a refused `outcome` (both fail, at
+`droppedAdmitsRetryTest`). The receipt row's observation has its own wrong-write control: a copy whose
+`recordReceipt` stores `Failed` and keeps the rest, checked by `quint verify ... --invariant "not(wLateReceipt)"`
+in the loopback namespace. On the base's blob `5932c3f47d01`, whose observer reads a literal `Confirmed`, the
+witness is reached, `[violation]` at depth 11, status 1; on blobs `e05fd814d7b2` and `a8d729c8382f` the search completes with no
+violation, 34909093 states generated and 6986683 distinct, status 0, so the observation follows the row the
+receipt stores.
+
+The whole check ran again on blob `a8d729c8382f` under the same pins and namespace: `quint typecheck` status
+0; `quint test --main main` 53 passing; decision 7's check status 0 with 28670429 states generated, 5690695
+distinct, 0 left on queue, depth 34, and TLC's collision estimates 7.1E-6 (calculated) and 1.5E-6 (actual
+fingerprints); the twenty witnesses each `[violation]`, status 1; the four controls each complete with 4563133,
+3538221, 4854767 and 5680451 distinct states, status 0; and the sixteen red runs of the ten wrong variants each
+`[violation]`, status 1. The distinct-state count that the lane pins holds on this blob.
