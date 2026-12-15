@@ -20,7 +20,7 @@ use crate::report::{Failure, FailureId, Oracle, Report};
 use crate::roles::fixture::send_request;
 use crate::roles::{Did, Role, attempt, classify, fenced};
 use crate::scenarios::{Push, Scenario};
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, Phase, SlotContext};
 use crate::world::testing::to;
 
 /// When a worker takes a part of its work: at every lease, under the first lease its role claimed, or never.
@@ -1001,15 +1001,17 @@ enum End {
     AtI1c,
 }
 
-/// With `Oracle::Off`, `fired` returning `Some(1)` for episode 1 and `None` for episode 4 indicates that the task
-/// falls outside the cancellation plan.
+/// Episode 1 fires and episode 4 stays idle, so the task reads as not planned for cancellation. `AtEndWork`
+/// checks firing in the oracle-on report; `AtI1c` checks firing in the report from `unjudged`.
 fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8]) -> Scenario) {
     for episode in [1, 4] {
         let (episodes, seed) = aimed(episode);
-        let unjudged = run(scenario(episodes), CASE, seed, Oracle::Off);
-        let expected = (episode == 1).then_some(1);
-        assert_eq!(fired(&unjudged), expected, "{name}, episode {episode}");
         let report = run(scenario(episodes), CASE, seed, Oracle::On);
+        let at = format!("{name}, episode {episode}");
+        let episodic = (end == End::AtI1c).then(|| unjudged(scenario(episodes), seed, &at));
+        let expected = (episode == 1).then_some(1);
+        let read = episodic.as_ref().unwrap_or(&report);
+        assert_eq!(fired(read), expected, "{name}, episode {episode}");
         let at_end_work = |failure: &Failure| matches!(&failure.id, FailureId::End { name, .. } if name == "end_work");
         let ended = match report.failure.as_ref() {
             None => Some(End::Passes),
@@ -1024,6 +1026,32 @@ fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8])
             report.failure
         );
     }
+}
+
+/// A `deliver` counts where the fault plan answers it: under a `dispatch`, in the fault phase and inside its
+/// bound.
+fn unjudged(scenario: Scenario, seed: u64, at: &str) -> Report {
+    let (mut hooks, cell) = super::run_handle();
+    let delivers = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&delivers);
+    hooks.grant = Some(Box::new(move |slot, call: &Call, _| {
+        let Some(run) = hold(&cell, "run").upgrade() else {
+            return;
+        };
+        let core = run.core();
+        let dispatch = core.flights.get(&slot);
+        let dispatch = dispatch.is_some_and(|flight| matches!(flight.mark.verb, Verb::Dispatch(_)));
+        let spent = core.spent[0].saturating_add(core.silent[0]);
+        let answered = core.phase == Phase::Fault && spent <= crate::engine::FAULT_BOUND;
+        if call.method == Method::Deliver && dispatch && answered {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
+    let (report, _) = execute(scenario, CASE, seed, Oracle::Off, hooks);
+    passed(&report);
+    let delivers = delivers.load(Ordering::Relaxed);
+    assert!(delivers > 0, "{at}: a deliver that the fault plan answers");
+    report
 }
 
 #[test]

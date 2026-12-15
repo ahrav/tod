@@ -422,6 +422,13 @@ pub(super) mod fixture {
             self.put(Record::Event(event));
         }
 
+        pub fn redeliver(&mut self, n: u128) {
+            self.edit_event(n, |event| {
+                event.payload_hash = ContentHash::of(b"another payload");
+                event.compartment = CompartmentId::of(ScopeId::mint(IDS_AT, 9).expect(IN_RANGE));
+            });
+        }
+
         pub fn wait(&mut self, n: u128, task: u128, deadline: u64, state: WaitState) {
             let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
             let (id, task) = (correlation(n), task_id(task));

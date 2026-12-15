@@ -787,10 +787,7 @@ mod tests {
 
     #[test]
     fn a_later_planned_row_of_a_blocked_task_is_accepted() {
-        let mut plan = expected();
-        plan.tasks[3]
-            .rows
-            .push(row("r7", RowKind::Effect(destination(MAIL))));
+        let plan = later_plan();
         for state in [OperationState::Intended, OperationState::Dispatched] {
             let fixture = later_row(state);
             let tally = check_end(&fixture.snapshot(), &plan);
@@ -806,10 +803,7 @@ mod tests {
 
     #[test]
     fn a_task_is_blocked_behind_a_later_rows_unknown_operation() {
-        let mut plan = expected();
-        plan.tasks[3]
-            .rows
-            .push(row("r7", RowKind::Effect(destination(MAIL))));
+        let plan = later_plan();
         let mut fixture = later_row(OperationState::Unknown);
         fixture.send(4, MAIL);
         fixture.edit_operation(4, TRACKER, |operation| {
@@ -831,6 +825,15 @@ mod tests {
         fixture
     }
 
+    /// `plan.tasks[3]` corresponds to stored task 4.
+    fn later_plan() -> ExpectedWork {
+        let mut plan = expected();
+        plan.tasks[3]
+            .rows
+            .push(row("r7", RowKind::Effect(destination(MAIL))));
+        plan
+    }
+
     #[test]
     fn a_planned_row_whose_delivery_has_two_events_has_no_event_in_either_key_order() {
         let r2 = Concern::Delivery(delivery("alpha", "r2"));
@@ -839,29 +842,46 @@ mod tests {
             ("r1", 2, "I6.i", Concern::Planned(0)),
             ("r2", 1, "I6.g", r2),
         ] {
-            for (id, status, bound, correlated) in [0, 10]
+            for (id, status, bound, correlated, differs) in [0, 10]
                 .into_iter()
                 .flat_map(|id| statuses.map(|status| (id, status)))
                 .flat_map(|(id, status)| [None, Some(planned), Some(5)].map(|to| (id, status, to)))
                 .flat_map(|(id, status, to)| {
                     [None, Some(4)].map(|correlated| (id, status, to, correlated))
                 })
+                .flat_map(|(id, status, to, correlated)| {
+                    [false, true].map(|differs| (id, status, to, correlated, differs))
+                })
             {
                 let case = format!(
-                    "{key}: event {id}, {status:?}, bound to {bound:?}, correlation {correlated:?}"
+                    "{key}: event {id}, {status:?}, bound to {bound:?}, correlation {correlated:?}, \
+                     another payload {differs}"
                 );
                 let mut fixture = final_state();
                 fixture.task(5, TaskState::Running, 1);
                 fixture.event(id, ("alpha", key), status, bound, correlated);
+                if differs {
+                    fixture.redeliver(id);
+                }
                 let last = fixture.snapshot();
+                let carried = last
+                    .events()
+                    .filter(|event| event.delivery_id == delivery("alpha", key));
+                let hashes: std::collections::BTreeSet<_> =
+                    carried.map(|event| event.payload_hash).collect();
+                assert_eq!(hashes.len(), 1 + usize::from(differs), "{case}");
                 let ended = Violation::new("end_work", clause, concern.clone());
                 assert_eq!(end_work(&last, &expected()).violations, [ended], "{case}");
                 let twice = Concern::Delivery(delivery("alpha", key));
                 let twice = Violation::new("i1_c", "I1.c", twice);
-                assert_eq!(i1_c(&last).violations, [twice], "{case}");
+                assert_eq!(
+                    i1_c(&last).violations,
+                    std::slice::from_ref(&twice),
+                    "{case}"
+                );
                 assert!(end_intake(&last).is_clean(), "{case}");
                 if correlated.is_none() {
-                    assert_only(&check_state(&last), "I1.c");
+                    assert_eq!(check_state(&last).violations, [twice], "{case}");
                 }
             }
         }
@@ -869,10 +889,7 @@ mod tests {
 
     #[test]
     fn a_blocked_task_whose_first_row_has_two_events_exempts_no_operation() {
-        let mut plan = expected();
-        plan.tasks[3]
-            .rows
-            .push(row("r7", RowKind::Effect(destination(MAIL))));
+        let plan = later_plan();
         let open = Concern::Key(Key::Operation(operation_id(4, MAIL)));
         let statuses = [EventStatus::Pending, EventStatus::Handled];
         for (id, status, bound) in [0, 11]
@@ -880,21 +897,20 @@ mod tests {
             .flat_map(|id| statuses.map(|status| (id, status)))
             .flat_map(|(id, status)| [None, Some(4)].map(|bound| (id, status, bound)))
         {
+            let case = format!("event {id}, {status:?}, bound to {bound:?}");
             let mut fixture = later_row(OperationState::Intended);
             fixture.event(id, ("alpha", "r6"), status, bound, None);
             let tally = end_operations(&fixture.snapshot(), &plan);
-            assert_violation(&tally, "end_operations", "I2.m", &open);
+            let stuck = Violation::new("end_operations", "I2.m", open.clone());
+            assert_eq!(tally.violations, [stuck], "{case}");
             let exempt = tally.accepted_count("operation_of_blocked_task");
-            assert_eq!(exempt, 0, "event {id}, {status:?}, bound to {bound:?}");
+            assert_eq!(exempt, 0, "{case}");
         }
     }
 
     #[test]
     fn an_open_operation_beside_no_planned_blocker_fails_i2_m() {
-        let mut plan = expected();
-        plan.tasks[3]
-            .rows
-            .push(row("r7", RowKind::Effect(destination(MAIL))));
+        let plan = later_plan();
         let mut written = later_row(OperationState::Intended);
         written.write(4, TRACKER, TRACKER);
         let mut unplanned = final_state();

@@ -24,7 +24,9 @@ its binding and its correlation id. `check_state` runs `i1_a`, `i1_b`, `i1_c` an
 results in that order, so the engine judges the rule on the fixture's first snapshot and at every change, and
 the first snapshot that holds a second event of one delivery reports `I1.c`. It is the run's failure id where
 the run holds no earlier failure and `i1_a` and `i1_b` report nothing on that snapshot. No end condition gains
-a check, since every applied commit of a slot takes a snapshot.
+a check, since every applied commit of a slot takes a snapshot. A record that a test puts through the host's
+store handle, outside a slot's call, is judged with the next change that the engine judges; a put behind the
+last such change reaches the end conditions alone.
 
 | Function | Kind | Clause and condition | Premise counted |
 |---|---|---|---|
@@ -32,7 +34,9 @@ a check, since every applied commit of a slot takes a snapshot.
 
 The rule holds on the reference kernel for three reasons. `intake` is the kernel's one verb that stores a new
 event, and it looks for a stored event by the arrival's delivery id alone, whatever the arrival's correlation
-id; a completion is an arrival with a correlation id and takes the same path. Each commit that stores new
+id; a completion is an arrival with a correlation id and takes the same path. Within one read, `intake` plans
+only the first arrival of each delivery key and skips each later arrival of that key, so one commit stores one
+event for a key that the read holds twice. Each commit that stores new
 events of a source puts that source's cursor under the version read ahead of those lookups, so two intakes of
 one source cannot both commit new events from one read. No verb removes an event or changes its delivery id.
 
@@ -41,8 +45,9 @@ event carries no correlation id. Two or more events of the delivery give the row
 and whatever the second carries. A first row with no event gives the plan entry no task, so `end_work` reports
 I6.i at the plan's ordinal, as for a plan entry with no stored task. A later row of a `Done` task with no event
 is not closed, so `end_work` reports I6.g for the row's delivery. `end_operations` reads the blocked tasks
-through the same match, so it exempts no operation of a task whose first row has two events, and I2.m stands for
-its `Intended` and `Dispatched` operations unless the task is `Cancelled`. A row with two operations keeps its
+through the same match: a plan entry whose first row has two events matches no task and adds no exemption, so
+I2.m stands for the `Intended` and `Dispatched` operations of its stored task unless the task is `Cancelled` or
+another plan entry matches the task as blocked. A row with two operations keeps its
 rule: the first in key order, with I2.c reported. The role core already resolves a row this way, by its entry's
 words "two events give the row no event and the plan no task". That entry's clause "a second event of one
 delivery is a defect of the router that no end condition names" stays true: a state function, `i1_c`, now names
@@ -59,12 +64,15 @@ each delivery id with the fact whether one event carries it.
 second, unbound event of the planned delivery through the host's store handle once the first is bound, with an
 id on either side of the first in key order. The next applied commit of a slot takes the first snapshot that
 holds both events, and the run fails there with exactly the failure id `I1.c` in both key orders and at both
-episodes' seeds. That run reaches no dispatch, so neither episode can fire in it. The case's assertions on the
-two episodes keep their expected values (episode 1 fires and episode 4 does not, in both key orders, so the
-engine reads the task as not planned for cancellation), and the helper that the case shares with two other cases
-reads them from a run of the same scenario and seed with the oracle off. That run takes the same steps as the run
-under the oracle up to its failure and then goes on to the dispatch; the engine's reading of the plan reads the
-store and no result of the oracle (C6). The other way stores the second event from inside the dispatch, between
+episodes' seeds. That run reaches no dispatch, so neither episode can fire in it. The case's assertion on the
+two episodes keeps its expected values (episode 1 fires and episode 4 does not, in both key orders, so the
+engine reads the task as not planned for cancellation). For this case the helper that it shares with two other
+cases reads the episodes from a run of the same scenario and seed with the oracle off. That run ends with no
+failure, and the helper counts in it a `deliver` of a `dispatch` that the fault plan answers in the fault phase
+inside its bound, where episode 4 reads its trigger. It takes the same steps as the run under the oracle up to
+that run's failure and then goes on to the dispatch; the engine's reading of the plan reads the store and no
+result of the oracle (C6). The helper's other two cases end at `end_work`, after every step, and read the
+episodes from the run under the oracle. The other way stores the second event from inside the dispatch, between
 its mark and its `deliver`, so that an episode fires under the oracle ahead of the next snapshot; it needs a hook
 inside a verb for one case, and this entry does not take it. The helper gains the end `AtI1c`, and its other two
 cases keep their ends and their assertions.
@@ -75,12 +83,15 @@ evaluation entry and rejected by exactly `I1.c`. The case now holds sixteen edit
 edits in `crates/tod-sim/tests/replay.rs` reads 16. The coverage check of
 `acceptance::p10::every_word_at_once_passes_the_whole_oracle` requires a premise of `i1_c`, as of `i1_a` and
 `i1_b`, and the unit case of that check's list follows.
+`30-the-effect-row-case-the-two-acceptance-cases-and-their-witne.md` records that the all-words case passes with
+every state and step function evaluated; its list of required premises now holds `i1_c` beside the others.
 
 **Counts in earlier entries.** `28-the-oracle-after-each-change.md` and
 `28-the-oracle-switch-and-the-cost-of-a-snapshot.md` name three state functions for a change; a change now runs
 four. `30-the-effect-row-case-the-two-acceptance-cases-and-their-witne.md` names an edit for each of fifteen
 functions; the case now holds sixteen edits. The doc comment of `engine::evaluate` counts the state functions as
-the code runs them.
+the code runs them. Decision 14's timing in the second of the entries of #28 was taken with three state
+functions, and this entry takes no new timing.
 
 **Choices.**
 
@@ -97,10 +108,11 @@ the code runs them.
   32 against 33, and the changed map leaves the module three lines shorter afterwards. The changed map is taken
   on the second count, and it leaves no value that depends on key order for a later caller.
 
-**What stays outside.** A repeat of a delivery whose event is bound, `Handled` or correlated: the rig's workloads
-repeat a delivery only while its event is `Pending`, unbound and without a correlation id, so a kernel whose
-lookup misses such an event stores no second event in any listed case. The rule judges such a state wherever a
-workload reaches it, and that workload is a later ticket's. The planted break of the ticket fails seeds that
+**What stays outside.** A repeat of a delivery whose stored event is bound, `Handled` or correlated. The rig's
+listed workloads repeat a delivery inside one read, or across reads while its stored event is `Pending`, unbound
+and without a correlation id, so a kernel whose lookup misses a bound, `Handled` or correlated event stores no
+second event in any listed case. The rule judges a second event of such a repeat wherever a workload reaches it,
+and that workload is a later ticket's. The planted break of the ticket fails seeds that
 `sim/seeds.txt` holds already, so the seed list gains no line. The premise rows of the witness sweeps name no
 row for `i1_c`. The other clauses that the specification leaves without a predicate (I1.d, I1.g, I1.h and those
 of invariants 2, 3, 5 and 6) wait for their own evidence.

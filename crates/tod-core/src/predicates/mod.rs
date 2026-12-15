@@ -6,7 +6,8 @@
 //! id, and a count of the instances whose premise held, keyed by the function's name. An end condition also
 //! counts the accepted states that the contract leaves open. `docs/decisions/` states each function's clause
 //! under "The oracle's predicates and end conditions" and "The end conditions, and how a row and a task are
-//! found". `i1_c` reports one I1.c violation per delivery with two or more events.
+//! found". `i1_c` reports one I1.c violation per delivery with two or more events. Its decision file is
+//! `docs/decisions/210-the-oracle-names-a-second-event-of-one-delivery-under-i1-c.md`.
 
 mod end;
 mod snapshot;
