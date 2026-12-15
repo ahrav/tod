@@ -1310,10 +1310,17 @@ mod acceptance {
                     id
                 });
             let second = world.take_in("b");
-            let reads = world.store.clock_reads();
+            let (reads, gets) = (world.store.clock_reads(), world.store.gets().len());
             let b = world.kernel().bind(second).unwrap().expect("a task for b");
             let rule = "the creating bind reads the store's clock once";
             assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
+            let read = world.store.gets();
+            let rows = read[gets..]
+                .iter()
+                .filter(|key| !matches!(key, Key::Scope(_)));
+            let rows: Vec<&Key> = rows.collect();
+            let rule = "the creating bind reads the event once and beside it scope rows alone";
+            assert_eq!(rows, [&Key::Event(second)], "{rule}");
             let c = world.leased("c");
             let request = world.effect("cancelled", &payloads[3]);
             let cancelled = world.kernel().request_effect(&c, request).unwrap();
@@ -1382,10 +1389,14 @@ mod acceptance {
             let receipt = write.expect("the held write").receipt().clone();
             let confirmed = Ok(OperationState::Confirmed);
             let (reads, draws) = (world.store.clock_reads(), world.draws());
+            let gets = world.store.gets().len();
             let given = world.kernel().record_receipt(receipted, receipt.clone());
             assert_eq!(given, confirmed);
             let rule = "the receipt's outcome commit reads the store's clock once";
             assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
+            let rule = "the receipt's outcome commit reads the operation's row and no other record";
+            let read = [Key::Operation(receipted)];
+            assert_eq!(world.store.gets()[gets..], read, "{rule}");
             assert_eq!(world.operation(receipted).0, OperationState::Confirmed);
             let (reads, before) = (
                 world.store.clock_reads(),
