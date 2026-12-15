@@ -3616,22 +3616,31 @@ mod one_path {
                 fault.map(|fault| (fault.phase(), fault.class(), fault.code())),
                 store.get(&subject(1).key()).map(|found| found.is_some()),
                 store.now().is_ok(),
-                privileged || store.commit(put) == Err(CommitError::Unavailable),
+                store.commit(put),
             )
         });
         let lone = SqliteStore::open(&empty, clock()).map(drop);
         owner_only(&checked, 0o700);
         owner_only(&empty, 0o700);
         let fault = (!privileged).then_some((Phase::DirectorySync, ErrorClass::Io, 13));
+        let committed = if privileged {
+            Ok(())
+        } else {
+            Err(CommitError::Unavailable)
+        };
         assert_eq!(
             (sound, lone),
             (
-                Ok((fault, Ok(true), true, true)),
+                Ok((fault, Ok(true), true, committed)),
                 Err(OpenError::NotRegularFile)
             ),
             "a sound store's fault, its record, its clock and its commit; then a directory with no store file"
         );
-        assert!(store_and_log(&checked) == before, "the store changed");
+        assert_eq!(
+            store_and_log(&checked) == before,
+            !privileged,
+            "the store's bytes change with a committed record alone"
+        );
         case.remove();
     }
 }
