@@ -444,12 +444,14 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
         "formal: built in {:?}, run in \"/elsewhere/crates/xtask\"\n",
         env!("CARGO_MANIFEST_DIR")
     );
+    let record = record_bytes();
     for args in [
         &["formal", "--row", "i3-wait-settles-once"][..],
         &["formal"],
         &["formal", "--record"],
     ] {
-        let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
+        // A failing probe leaves a lane unpassed, so a run past the refusal writes no record either.
+        let mut command = stand.bare(("", 1), (PASS, "", 0));
         let output = command
             .args(args)
             .env("CARGO_MANIFEST_DIR", "/elsewhere/crates/xtask")
@@ -460,6 +462,7 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stand.calls().is_empty(), "{args:?}");
     }
+    assert_eq!(record_bytes(), record);
     let odd = "/else\"where\n\\x/crates/xtask";
     let output = stand
         .bare((PROBE, 0), (PASS, "", 0))
@@ -485,6 +488,7 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
 
 #[test]
 fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
+    let record = record_bytes();
     for (args, refusal) in [
         (
             &["formal", "--record", "--row", "i6-fencing"][..],
@@ -497,9 +501,11 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     ] {
         let command = || {
             let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+            // An empty `PATH` starts no tool, so a run past the refusal writes no record either.
             command
                 .args(args)
-                .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"));
+                .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"))
+                .env("PATH", "");
             command
         };
         let output = command().output().unwrap();
@@ -526,12 +532,13 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
     }
+    assert_eq!(record_bytes(), record);
 }
 
 /// A full run's standard output holds the lane lines `lanes`, then the digest record's lines. These compare the
 /// checkout's own record, so they read current or stale by the tree, and the status follows them: `lane_status`
 /// beside `formal: digests current`, 1 beside stale lines. This is a smoke check of a full run's shape: the
-/// ordinary tests take no part in the record's currency, and the unit tests of `digests::lines` hold the record
+/// ordinary tests take no part in the record's currency, and the unit tests of `formal::run` hold the record
 /// lines, their order and their status over a temporary tree.
 fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
     let out = String::from_utf8_lossy(&output.stdout);
@@ -894,13 +901,21 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
             "formal: no lane judges the row model-code-link\n",
         ),
     ] {
-        let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
+        let record = record_bytes();
+        // A failing probe leaves a lane unpassed, so a run past the refusal writes no record either.
+        let mut command = stand.bare(("", 1), (PASS, "", 0));
         let output = command.args(args).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stderr), refusal, "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stand.calls().is_empty(), "{args:?}");
+        assert_eq!(record_bytes(), record, "{args:?}");
     }
+}
+
+/// The checkout's digest record as it stands, or `None` where it cannot be read.
+fn record_bytes() -> Option<Vec<u8>> {
+    fs::read(root().join("verification/digests.json")).ok()
 }
 
 /// The stand-in that writes each stream with `%b`, so a case's text names a byte by its octal escape: `\0377`
