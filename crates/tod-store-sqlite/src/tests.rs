@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,6 +28,14 @@ const THIRD_STEP: &str = "CREATE INDEX later_id ON later (id);";
 
 const IGNORING_STEP: &str =
     "CREATE TRIGGER meta_kept BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;";
+
+const LEVEL_KEEPING_STEP: &str =
+    "CREATE TRIGGER meta_level_kept BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(IGNORE); END;";
+
+const LEVEL_REFUSING_STEP: &str =
+    "CREATE TRIGGER meta_level_refused BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(ABORT, 'the level stays'); END;";
 
 const DEFERRED_VIOLATION: &str = "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
 CREATE TABLE child (parent INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) STRICT;
@@ -94,9 +102,42 @@ fn clock() -> HostClock {
     Arc::new(system_clock)
 }
 
+type Made = (PathBuf, PathBuf, (u64, u64));
+
+/// Each `MADE` entry stores `dir` as supplied, `FILE_NAME` under the canonicalized `dir`, and the device and
+/// inode of that file.
+static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+
+fn identity(path: &std::path::Path) -> (u64, u64) {
+    let found = fs::symlink_metadata(path).expect("read the store file's metadata");
+    (found.dev(), found.ino())
+}
+
+pub(super) fn record_file(dir: &std::path::Path, path: PathBuf, file: fs::Metadata) {
+    MADE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dir.to_owned(), path, (file.dev(), file.ino())));
+}
+
 fn connect(dir: &std::path::Path) -> Connection {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open the store file")
+    let recorded = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(named, ..)| named == dir)
+        .map(|(_, path, found)| (path.clone(), *found));
+    let (path, found) = recorded.expect("a recorded store file");
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(&path, flags).expect("open the store file");
+    assert_eq!(
+        identity(&path),
+        found,
+        "the store file's name holds the file the case made"
+    );
+    connection
 }
 
 type Row = (i64, Vec<u8>, i64, Vec<u8>);
@@ -157,7 +198,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (3, (1, 3, 1, MARK)));
+    assert_eq!((user_version, meta), (3, (1, 3, 2, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -184,6 +225,11 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
         .expect("make the store directory");
     let file = dir.join(FILE_NAME);
     let connection = Connection::open(&file).expect("create the store file");
+    record_file(
+        &dir,
+        fs::canonicalize(&file).expect("resolve the store file"),
+        fs::symlink_metadata(&file).expect("stat the store file"),
+    );
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("set 0600");
     connection
         .execute_batch("PRAGMA journal_mode = WAL")
@@ -237,7 +283,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 2, 1, MARK));
+    assert_eq!(before.2, (1, 2, 2, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 2");
@@ -555,7 +601,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (4, (1, 4, 1, MARK)));
+    assert_eq!((moved.1, moved.2), (4, (1, 4, 2, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -566,7 +612,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((4, 1)),
+        Ok((4, 2)),
         "the store already at layout 4 needs no step"
     );
     assert_eq!(
@@ -583,8 +629,234 @@ fn migrate_judges_the_store_under_the_write_lock() {
         unchanged,
         "the data version follows another connection's commit"
     );
+    stale
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let lowered = data_version();
+    let raised =
+        migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
+    assert_eq!(
+        raised,
+        Ok((4, 2)),
+        "a store lowered to level 1 with no pending step is raised"
+    );
+    assert_eq!(state(&connect(&dir)).2, (1, 4, 2, MARK + 1));
+    assert_ne!(data_version(), lowered, "the raise commits");
     drop((stale, writer));
     remove(&dir);
+}
+
+#[test]
+fn the_raise_runs_inside_the_migration_s_write_transaction() {
+    let dir = fresh("raise-in-the-migration");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let mut connection = connect(&dir);
+    let statements = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let traced = Arc::clone(&statements);
+    connection
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+                if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                    traced
+                        .lock()
+                        .expect("the trace")
+                        .push(sql.trim().to_owned());
+                }
+            }),
+        )
+        .expect("install the trace");
+    let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+    let seen = statements.lock().expect("the trace").clone();
+    assert!(
+        raise_in_one_transaction(&seen),
+        "one raise, with the meta row read before and after it, stands in one write transaction: {seen:#?}"
+    );
+    let planted = [
+        "BEGIN IMMEDIATE",
+        "SELECT layout, form_level FROM main.meta WHERE id = 1",
+        "ROLLBACK;",
+        layout::RAISE,
+        "/* again */ BEGIN;",
+        "SELECT layout, form_level FROM main.meta WHERE id = 1",
+        "COMMIT",
+    ]
+    .map(String::from);
+    assert!(
+        !raise_in_one_transaction(&planted),
+        "a raise between a rollback and a second begin stands outside the checked transaction"
+    );
+    drop(store);
+    assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+    remove(&dir);
+}
+
+fn leading_keyword(sql: &str) -> String {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if let Some(line) = rest.strip_prefix("--") {
+            rest = line.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            rest = block.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            break;
+        }
+    }
+    rest.chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn raise_in_one_transaction(seen: &[String]) -> bool {
+    let raises: Vec<usize> = (0..seen.len())
+        .filter(|&at| seen[at].starts_with("UPDATE main.meta SET form_level"))
+        .collect();
+    let [raise] = raises[..] else {
+        return false;
+    };
+    let Some(begin) = seen[..raise]
+        .iter()
+        .rposition(|sql| leading_keyword(sql) == "BEGIN" && sql.contains("IMMEDIATE"))
+    else {
+        return false;
+    };
+    let Some(after) = seen[raise..]
+        .iter()
+        .position(|sql| leading_keyword(sql) == "COMMIT")
+    else {
+        return false;
+    };
+    let commit = raise + after;
+    let reads_meta = |sql: &String| sql.contains("FROM main.meta");
+    let controls = |sql: &String| {
+        ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
+            .contains(&leading_keyword(sql).as_str())
+    };
+    !seen[begin + 1..commit].iter().any(controls)
+        && seen[begin..raise].iter().any(reads_meta)
+        && seen[raise..commit].iter().any(reads_meta)
+}
+
+#[test]
+fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
+    let (dir, held) = store_with_rows("level-kept");
+    let steps = after_steps(&[LEVEL_KEEPING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let ignored = connect(&dir)
+        .execute(layout::RAISE, [layout::FORM_LEVEL])
+        .expect("an ignored raise");
+    assert_eq!(ignored, 0, "the step's trigger keeps the level");
+    assert_eq!(state(&connect(&dir)), before);
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(OpenError::setting(PENDING_STEPS)),
+        "the last check refuses a store left below this binary's level"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a kept level"),
+        OpenError::setting(PENDING_STEPS)
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
+    remove(&dir);
+}
+
+#[test]
+fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
+    let (dir, held) = store_with_rows("level-refused");
+    let steps = after_steps(&[LEVEL_REFUSING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let refused = OpenError::Failed {
+        step: PENDING_STEPS,
+        class: ErrorClass::Other,
+        code: rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
+    };
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(refused.clone()),
+        "the raise's own engine error carries the step text"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a refused raise"),
+        refused
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
+    remove(&dir);
+}
+
+#[test]
+fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
+    for close_checkpoint in [false, true] {
+        let dir = fresh(&format!("chunked-raise-{close_checkpoint}"));
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        connect(&dir)
+            .execute_batch("UPDATE meta SET form_level = 1")
+            .expect("lower the form level");
+        let connection = connect(&dir);
+        let page: i64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("read the page size");
+        let mut chunk = i32::try_from(page).expect("a page size fits an i32") + 1;
+        connection
+            .file_control(
+                Some(rusqlite::MAIN_DB),
+                rusqlite::FileControl::ChunkSize(&mut chunk),
+            )
+            .expect("set a chunk size");
+        connection
+            .execute_batch("PRAGMA wal_autocheckpoint = 1")
+            .expect("checkpoint at every frame");
+        connection
+            .set_db_config(
+                DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                !close_checkpoint,
+            )
+            .expect("set the close checkpoint");
+        let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+        assert_eq!(
+            state(&connect(&dir)).2.2,
+            2,
+            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 2"
+        );
+        drop(store);
+        let len = fs::metadata(dir.join(FILE_NAME))
+            .expect("read the main file's length")
+            .len();
+        assert_eq!(
+            len % u64::try_from(page).expect("a positive page size"),
+            0,
+            "close checkpoint {close_checkpoint}: the main file holds whole pages"
+        );
+        drop(SqliteStore::open(&dir, clock()).expect("a plain open"));
+        assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+        remove(&dir);
+    }
 }
 
 /// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it
@@ -658,6 +930,28 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
 }
 
 #[test]
+fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("long-journal-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join("s".repeat(252));
+    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    let code = fs::symlink_metadata(super::sidecar(&main, "-journal"))
+        .expect_err("a journal name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    assert_eq!(
+        super::preflight(&main),
+        Err(OpenError::Failed {
+            step: "refuse a rollback journal beside the store file",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
+    fs::remove_file(&main).expect("remove the long name");
+    remove(&dir);
+}
+
+#[test]
 fn attachment_lookup_error_is_not_an_absent_database() {
     let err = String::from_utf8(vec![255]).unwrap_err().utf8_error();
     assert_eq!(
@@ -724,7 +1018,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 2, 1, 0),
+        (1, 2, 2, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -1004,7 +1298,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     let edits = [
         "DELETE FROM meta",
         "UPDATE meta SET layout = 3",
-        "UPDATE meta SET form_level = 2",
+        "UPDATE meta SET form_level = 3",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
     ];
@@ -2100,8 +2394,6 @@ mod adapter {
         }
     }
 
-    /// A task body whose tag is above the binary's level is `Refused` by a read, which quarantines nothing, and
-    /// is damage to a fence, which quarantines the handle at the guard and applies nothing.
     #[test]
     fn a_newer_task_body_under_a_fence_is_damage() {
         let owner = task(1);

@@ -417,6 +417,13 @@ fn lost_ack_counts_the_durable_event_once() {
     };
     assert_eq!(event.status, EventStatus::Pending);
     assert!(event.task.is_some(), "the stored event is bound");
+    assert_eq!(
+        event.delivered_by,
+        tod_core::records::DeliveredBy::Connection(
+            tod_core::records::ConnectionId::new("intake").unwrap()
+        ),
+        "the event the worker's take-in stored holds the stamp"
+    );
     assert_eq!(worker.take_in().stored, 0);
     assert_eq!(
         rig.observer().scan(RecordKind::Event).unwrap(),

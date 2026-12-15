@@ -34,10 +34,10 @@ mod acceptance {
         };
         use tod_core::ports::wiring::{InMemoryPorts, Ports};
         use tod_core::records::{
-            Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-            DeliveryKey, Event, EventId, EventKind, EventStatus, IntakeFailure, Key, Locator,
-            MAX_BODY_LEN, Position, Scope, ScopeId, Serves, SourceCursor, SourceId, SubjectId,
-            Task, TaskId, Timestamp, WorkerId, encode,
+            Authority, Budget, CompartmentId, ConnectionId, ContentHash, CorrelationId, Cost,
+            DeliveredBy, DeliveryId, DeliveryKey, Event, EventId, EventKind, EventStatus,
+            IntakeFailure, Key, Locator, MAX_BODY_LEN, Position, Scope, ScopeId, Serves,
+            SourceCursor, SourceId, SubjectId, Task, TaskId, Timestamp, WorkerId, encode,
         };
         use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
         use tod_kernel::{Kernel, KernelError};
@@ -696,6 +696,17 @@ mod acceptance {
             IntakeFailure::new(at, PortError::new(PortErrorKind::Refused, detail))
         }
 
+        fn stamp() -> DeliveredBy {
+            DeliveredBy::Connection(ConnectionId::new("intake").unwrap())
+        }
+
+        #[track_caller]
+        fn assert_stamped(world: &World) {
+            for event in world.events() {
+                assert_eq!(event.delivered_by, stamp(), "{:?}", event.id);
+            }
+        }
+
         /// `WIDER` is the first store time with a four-byte varint.
         const WIDER: u64 = 1 << 21;
 
@@ -714,6 +725,7 @@ mod acceptance {
                 let mut event = Event::new(id, delivery, kind, payload, scope, compartment, at);
                 event.subjects = subjects.to_vec();
                 event.task = Some(TaskId::mint(at, 0).unwrap());
+                event.delivered_by = stamp();
                 encode(&Record::Event(event)).unwrap().len()
             };
             // The subject count's varint takes two bytes more than the empty list's.
@@ -741,6 +753,7 @@ mod acceptance {
             event.subjects = arrival.subjects().to_vec();
             event.task = Some(arrival.task().unwrap_or(TaskId::mint(at, 0).unwrap()));
             event.correlation_id = arrival.correlation_id();
+            event.delivered_by = stamp();
             encode(&Record::Event(event)).is_ok()
         }
 
@@ -1022,6 +1035,7 @@ mod acceptance {
                     named, committed,
                     "the outcomes name each committed event once"
                 );
+                assert_stamped(&world);
             });
         }
 
@@ -1516,6 +1530,7 @@ mod acceptance {
                         expected.subjects.clone_from(subjects);
                         expected.correlation_id = *correlation;
                         expected.task = *task;
+                        expected.delivered_by = stamp();
                         assert_eq!(world.event(*id), expected, "the whole event");
                     }
                     let mut stored = outcome.stored.clone();
@@ -1537,6 +1552,7 @@ mod acceptance {
                         "each source's event under the shared key holds its own bytes"
                     );
                     assert_eq!(world.events().len(), count + 1);
+                    assert_stamped(&world);
                     assert_eq!(
                         world.acked(&peer),
                         peer_acked,
@@ -2089,6 +2105,7 @@ mod acceptance {
                     Ok(suffix.clone()),
                     "the source holds the refused delivery and each one behind it"
                 );
+                assert_stamped(&world);
                 let events = world.events();
 
                 world.advance(gap);
@@ -2253,6 +2270,7 @@ mod acceptance {
                 cursor.last_failure = Some(refusal(at));
                 assert_eq!(world.cursor(&ci), cursor, "the refusal behind the repeat");
                 assert_eq!(world.acked(&ci), twice);
+                assert_stamped(&world);
 
                 let mut cursor = world.cursor(&cd);
                 let commits = world.commits();
@@ -2585,6 +2603,11 @@ mod acceptance {
                             "the peer's id stands under the pushed key"
                         );
                         assert_eq!(world.event(ids[0]).created_at, before);
+                        assert_eq!(
+                            world.event(ids[0]).delivered_by,
+                            stamp(),
+                            "the peer's row names the connection intake"
+                        );
                         let past = IntakeOutcome::new(vec![], 0, end);
                         assert_eq!(got, Ok(past), "the call reads past the head");
                         let conflict = Err(CommitError::Conflict(Key::SourceCursor(ci.clone())));
@@ -2679,6 +2702,7 @@ mod acceptance {
                 cursor.last_failure = Some(refusal(wider));
                 assert_eq!(world.cursor(&ci), cursor, "the refusal behind the prefix");
                 assert_eq!(world.acked(&ci), ahead_end);
+                assert_stamped(&world);
                 world.intake.forget_calls();
                 assert_eq!(kernel.intake(&ci, COMMIT), Err(KernelError::TooLarge));
                 assert_eq!(world.intake.calls(), [read_of(&ci, ahead_end)]);
@@ -2724,6 +2748,7 @@ mod acceptance {
                     "the refusal of the arrival ahead"
                 );
                 assert_eq!(world.events().len(), 1, "one event");
+                assert_stamped(&world);
             });
         }
 
@@ -2903,6 +2928,7 @@ mod acceptance {
                 assert_eq!(world.intake.calls(), calls);
                 let stored = world.cursor(&ci).last_failure;
                 assert_eq!(stored, Some(refusal(world.now())), "the refusal behind it");
+                assert_stamped(&world);
             });
         }
 
@@ -2931,6 +2957,7 @@ mod acceptance {
                 );
                 assert_eq!(world.intake.faults(), 1, "the acknowledgement was lost");
                 assert_eq!(world.positions(&ci), [kth, Position::START]);
+                assert_stamped(&world);
 
                 world.intake.forget_calls();
                 let again = world.kernel.intake(&ci, 2 * COMMIT);
@@ -3166,6 +3193,7 @@ mod acceptance {
                         "the retried plan returns the id stored under the pushed key"
                     );
                     assert_eq!(world.event(got.stored[0]).created_at, before);
+                    assert_stamped(&world);
                     assert_eq!(world.positions(&ci), [end; 2]);
                     assert_eq!(world.cursor(&ci).last_failure, Some(refusal(world.now())));
                 },
@@ -3220,6 +3248,7 @@ mod acceptance {
                             .iter()
                             .all(|id| world.event(*id).created_at == before)
                     );
+                    assert_stamped(&world);
                     let mut calls = vec![
                         read_of(&ci, Position::START),
                         read_at(&ci, Position::START, 2),

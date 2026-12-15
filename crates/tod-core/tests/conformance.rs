@@ -2334,7 +2334,7 @@ mod conformance {
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{Arc, Mutex, PoisonError};
 
-        use tod_core::port_error::PortErrorKind;
+        use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::runner::{
             FailedCall, InMemoryRunner, PeerMove, RunEnd, RunEvent, RunPoll, Runner, ScriptedPeer,
             Submitted, SuiteScript, conformance, conformance_polls,
@@ -2384,8 +2384,9 @@ mod conformance {
         fn in_memory() {
             let runner = InMemoryRunner::default();
             let tasks = [1, 2].map(task);
+            let swapped = [tasks[1], tasks[0]];
             conformance(&runner, tasks, 1);
-            conformance(&runner, tasks, 2);
+            conformance(&runner, swapped, 2);
             let fresh = InMemoryRunner::default();
             conformance(&fresh, tasks, 1);
             assert_eq!(
@@ -2399,16 +2400,16 @@ mod conformance {
                 "the second value accepts its own five runs"
             );
 
-            for run in [3, 4] {
-                conformance_polls(
-                    &runner,
-                    &|script| arm(&runner, script),
-                    &|| {},
-                    1,
-                    tasks[0],
-                    run,
-                );
+            let made = Arc::new(AtomicU32::new(0));
+            let arm_counted = |script| count_into(&runner, script, &made);
+            for (run, tasks) in [(3, tasks), (4, swapped)] {
+                conformance_polls(&runner, &arm_counted, &|| {}, 1, tasks, run);
             }
+            assert_eq!(
+                made.load(Ordering::SeqCst),
+                10,
+                "each fresh submit of the poll suite makes one peer, and a refused or repeated one makes none"
+            );
 
             submit_dropped_accepts_nothing();
             submit_applied_accepts_the_run_once();
@@ -2418,10 +2419,8 @@ mod conformance {
             a_stopped_run_refuses_every_answer();
             an_exit_logs_one_end_and_runs_keep_their_order();
             a_panicking_factory_or_peer_leaves_its_run_idle();
-
-            fn arm(runner: &InMemoryRunner, script: SuiteScript) {
-                runner.on_submit(Box::new(move |_| peer(script)));
-            }
+            a_call_for_another_task_is_refused_in_each_state_of_a_run();
+            a_dropped_submission_binds_its_id_to_no_task();
 
             fn peer(script: SuiteScript) -> Box<dyn ScriptedPeer> {
                 match script {
@@ -2436,6 +2435,36 @@ mod conformance {
 
             fn task(draw: u128) -> TaskId {
                 TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+            }
+
+            #[derive(Default)]
+            struct Host(InMemoryRunner);
+
+            impl std::ops::Deref for Host {
+                type Target = InMemoryRunner;
+
+                fn deref(&self) -> &InMemoryRunner {
+                    &self.0
+                }
+            }
+
+            impl Host {
+                fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+                    self.0.poll(run, task(1))
+                }
+
+                fn answer(
+                    &self,
+                    run: CorrelationId,
+                    seq: u64,
+                    reply: RunReply,
+                ) -> Result<(), PortError> {
+                    self.0.answer(run, task(1), seq, reply)
+                }
+
+                fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+                    self.0.stop(run, task(1))
+                }
             }
 
             /// The 9 ms timestamp distinguishes these run ids from suite ids minted at 0 ms.
@@ -2454,12 +2483,16 @@ mod conformance {
             /// The cases read the returned count to check that a repeated submission keeps one peer for its id.
             fn counting(runner: &InMemoryRunner, script: SuiteScript) -> Arc<AtomicU32> {
                 let made = Arc::new(AtomicU32::new(0));
-                let counter = Arc::clone(&made);
+                count_into(runner, script, &made);
+                made
+            }
+
+            fn count_into(runner: &InMemoryRunner, script: SuiteScript, made: &Arc<AtomicU32>) {
+                let counter = Arc::clone(made);
                 runner.on_submit(Box::new(move |_| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     peer(script)
                 }));
-                made
             }
 
             fn submit_dropped_accepts_nothing() {
@@ -2469,7 +2502,7 @@ mod conformance {
                     PortErrorKind::OutcomeUnknown,
                 ];
                 for (draw, kind) in (1..).zip(kinds) {
-                    let runner = InMemoryRunner::default();
+                    let runner = Host::default();
                     let made = counting(&runner, SuiteScript::AskThenHang);
                     let run = run_id(draw);
                     runner.fail_next(FailedCall::SubmitDropped, kind);
@@ -2527,7 +2560,7 @@ mod conformance {
             }
 
             fn submit_applied_accepts_the_run_once() {
-                let runner = InMemoryRunner::default();
+                let runner = Host::default();
                 let made = counting(&runner, SuiteScript::Echo { asks: 1 });
                 let run = run_id(4);
                 runner.fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
@@ -2563,6 +2596,11 @@ mod conformance {
                     Ok(Submitted::Duplicate),
                     "a Duplicate applies nothing and leaves the failure armed"
                 );
+                assert_eq!(
+                    runner.submit(run, task(2)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "a refused submit for another task applies nothing and leaves the failure armed"
+                );
                 let (higher, lower) = (run_id(8), run_id(7));
                 assert_eq!(
                     runner.submit(higher, task(1)).map_err(|error| error.kind()),
@@ -2590,8 +2628,29 @@ mod conformance {
                 for (ended, cause) in [(lower, RunEnd::Exited), (higher, RunEnd::Stopped)] {
                     let end = RunPoll::Ended(cause);
                     assert_eq!(runner.poll(ended), Ok(end.clone()), "the run ended");
+                    let log = runner.log(ended);
                     assert_eq!(
-                        runner.submit(ended, task(2)),
+                        runner.submit(ended, task(2)).map_err(|error| error.kind()),
+                        Err(PortErrorKind::Refused),
+                        "a submit for another task of a run that ended as {cause:?} is Refused"
+                    );
+                    assert_eq!(
+                        runner.log(ended),
+                        log,
+                        "the refused submit leaves the log of a run that ended as {cause:?} as it was"
+                    );
+                    assert_eq!(
+                        runner.0.stop(ended, task(2)).map_err(|error| error.kind()),
+                        Err(PortErrorKind::Refused),
+                        "a stop for another task of a run that ended as {cause:?} is Refused"
+                    );
+                    assert_eq!(
+                        runner.log(ended),
+                        log,
+                        "the refused stop leaves the log of a run that ended as {cause:?} as it was"
+                    );
+                    assert_eq!(
+                        runner.submit(ended, task(1)),
                         Ok(Submitted::Duplicate),
                         "a repeated submit of an ended run is Duplicate"
                     );
@@ -2639,8 +2698,8 @@ mod conformance {
             }
 
             /// A runner whose every run plays a `Recorder` of `asks` requests, and the replies it received.
-            fn recording(asks: usize) -> (InMemoryRunner, Arc<Mutex<Vec<RunReply>>>) {
-                let runner = InMemoryRunner::default();
+            fn recording(asks: usize) -> (Host, Arc<Mutex<Vec<RunReply>>>) {
+                let runner = Host::default();
                 let received = Arc::new(Mutex::new(Vec::new()));
                 let shared = Arc::clone(&received);
                 runner.on_submit(Box::new(move |_| {
@@ -2731,6 +2790,14 @@ mod conformance {
                     "the peer asks request 2"
                 );
                 runner.fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+                assert_eq!(
+                    runner
+                        .0
+                        .answer(run, task(2), 2, other.clone())
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "an answer for another task than the run's leaves the failure armed"
+                );
                 assert_eq!(
                     runner.answer(run, 1, other.clone()),
                     Ok(()),
@@ -2866,8 +2933,8 @@ mod conformance {
             }
 
             fn an_exit_logs_one_end_and_runs_keep_their_order() {
-                let runner = InMemoryRunner::default();
-                arm(&runner, SuiteScript::Echo { asks: 1 });
+                let runner = Host::default();
+                runner.on_submit(Box::new(|_| peer(SuiteScript::Echo { asks: 1 })));
                 let (run, lower) = (run_id(16), run_id(15));
                 let reply = RunReply::Correlation(run_id(17));
                 assert_eq!(
@@ -2933,7 +3000,7 @@ mod conformance {
 
             fn a_panicking_factory_or_peer_leaves_its_run_idle() {
                 let stopped = RunPoll::Ended(RunEnd::Stopped);
-                let runner = InMemoryRunner::default();
+                let runner = Host::default();
                 runner.on_submit(Box::new(|_| panic!("the factory panics")));
                 let run = run_id(18);
                 let message = panic_of(|| {
@@ -2955,7 +3022,7 @@ mod conformance {
                     "one stop and one end"
                 );
 
-                let runner = InMemoryRunner::default();
+                let runner = Host::default();
                 runner.on_submit(Box::new(|_| Box::new(PanicsOnReply)));
                 let run = run_id(19);
                 let reply = RunReply::Correlation(run_id(20));
@@ -2996,6 +3063,123 @@ mod conformance {
                         RunEvent::Ended(RunEnd::Stopped),
                     ],
                     "one delivery, one stop and one end"
+                );
+            }
+
+            fn a_call_for_another_task_is_refused_in_each_state_of_a_run() {
+                type Call<'a> = (&'a str, &'a dyn Fn() -> Result<(), PortError>);
+                let (runner, replies) = recording(3);
+                let run = run_id(27);
+                let (reply, late) = (
+                    RunReply::Correlation(run_id(28)),
+                    RunReply::Correlation(run_id(29)),
+                );
+                let twin =
+                    TaskId::mint(Timestamp::from_millis(6), 1).expect("a time inside the id range");
+                let refused_for_another = |state: &str| {
+                    for another in [task(2), twin] {
+                        let calls: [Call; 4] = [
+                            ("poll", &|| runner.0.poll(run, another).map(drop)),
+                            ("answer", &|| runner.0.answer(run, another, 1, late.clone())),
+                            ("stop", &|| runner.0.stop(run, another)),
+                            ("submit", &|| runner.submit(run, another).map(drop)),
+                        ];
+                        let log = runner.log(run);
+                        for (call, make) in calls {
+                            assert_eq!(
+                                make().map_err(|error| error.kind()),
+                                Err(PortErrorKind::Refused),
+                                "a {call} for another task of a run that {state} is Refused"
+                            );
+                            assert_eq!(
+                                runner.log(run),
+                                log,
+                                "the refused {call} leaves the log of a run that {state} as it was"
+                            );
+                        }
+                    }
+                };
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "a fresh id"
+                );
+                refused_for_another("asks ahead of its first hand-over");
+                assert_eq!(
+                    runner
+                        .answer(run, 1, late.clone())
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "no poll for the run's task handed request 1 over"
+                );
+                for seq in 1..=3_u8 {
+                    let asked = RunPoll::Asked {
+                        seq: u64::from(seq),
+                        request: recorded_request(usize::from(seq)),
+                    };
+                    assert_eq!(
+                        runner.poll(run),
+                        Ok(asked),
+                        "the hand-over of request {seq}"
+                    );
+                    assert_eq!(
+                        runner.answer(run, u64::from(seq), reply.clone()),
+                        Ok(()),
+                        "answer {seq}"
+                    );
+                }
+                let idle = "lives with no request";
+                assert_eq!(runner.poll(run), Ok(RunPoll::Idle), "the run {idle}");
+                refused_for_another(idle);
+                assert_eq!(runner.poll(run), Ok(RunPoll::Idle), "the run lives on");
+                assert_eq!(runner.stop(run), Ok(()), "stop on the live run is Ok");
+                let stopped = RunPoll::Ended(RunEnd::Stopped);
+                assert_eq!(runner.poll(run), Ok(stopped.clone()), "the run stopped");
+                refused_for_another("ended as Stopped");
+                assert_eq!(runner.poll(run), Ok(stopped), "the first cause stays");
+                assert_eq!(
+                    received(&replies),
+                    vec![reply.clone(); 3],
+                    "the peer received the three replies of the run's task"
+                );
+                let mut log = Vec::new();
+                for seq in 1..=3 {
+                    log.push(RunEvent::Asked(seq));
+                    log.push(RunEvent::Answered(seq, reply.clone()));
+                }
+                log.extend([RunEvent::Stopped, RunEvent::Ended(RunEnd::Stopped)]);
+                assert_eq!(
+                    runner.log(run),
+                    log,
+                    "a hand-over and a delivery for each request, one stop and one end"
+                );
+            }
+
+            fn a_dropped_submission_binds_its_id_to_no_task() {
+                let runner = Host::default();
+                let made = counting(&runner, SuiteScript::AskThenHang);
+                let run = run_id(30);
+                runner.fail_next(FailedCall::SubmitDropped, PortErrorKind::OutcomeUnknown);
+                assert_eq!(
+                    runner.submit(run, task(1)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::OutcomeUnknown),
+                    "the dropped submission returns the armed kind"
+                );
+                assert_eq!(
+                    runner.submit(run, task(2)),
+                    Ok(Submitted::New),
+                    "the dropped submission accepted nothing, so the id is new to another task"
+                );
+                assert_eq!(made.load(Ordering::SeqCst), 1, "one peer for the id");
+                assert_eq!(
+                    runner.submit(run, task(1)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "the run belongs to the task of its accepted submit"
+                );
+                assert_eq!(
+                    runner.0.poll(run, task(2)),
+                    Ok(first_request()),
+                    "the run's task polls its request"
                 );
             }
         }

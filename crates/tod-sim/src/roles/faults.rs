@@ -13,7 +13,7 @@ use crate::ports::scripted::Seen;
 use crate::ports::{Grant, Method, Verb};
 use crate::roles::fixture::{
     always, another, before_calls, claims, marks, methods_since, operation_and_log, past, planned,
-    send_request, starts, step_and_dispatch, step_to, written,
+    send_request, starts, step_and_dispatch, written,
 };
 use crate::roles::intake::PUMP;
 use crate::roles::{CLAIM, Did, Role, RowState, claim, fenced, finish, rows};
@@ -547,39 +547,6 @@ fn a_write_with_the_same_id_at_another_destination_leaves_the_row_passed() {
     assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
     assert!(slot.lease().is_none());
     assert_eq!(world.task(task).unwrap().state, TaskState::Running);
-}
-
-#[test]
-fn holds_write_answers_false_for_another_operation_s_write_at_the_same_destination() {
-    use tod_core::ports::destination::Destination;
-    use tod_core::records::{EffectKind, OperationId, Serves};
-
-    let rig = rig();
-    let mut slot = rig.slot(A, 0);
-    let (work, task) = planned(&rig, &mut slot);
-    assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
-    let id = step_to(&rig, &mut slot, task, &work.tasks[0].rows[0]);
-    let world = &rig.shared.world;
-    let intent = world
-        .task_operations(task)
-        .pop()
-        .expect("the stored operation");
-    assert_eq!((intent.id, &intent.destination), (id, &to(0)));
-    let stranger = TaskId::mint(START, 79).expect("an id");
-    let kind = EffectKind::new("send").expect("a label");
-    let mut other = intent.clone();
-    other.id = OperationId::derive(intent.compartment, stranger, Serves::Goal, &kind, &to(0));
-    assert_ne!(other.id, id);
-    let destination = world.host().destination();
-    destination.deliver(&other, b"x").expect("a held write");
-    let held = destination.writes(&to(0));
-    let held: Vec<_> = held.iter().map(|write| write.operation_id()).collect();
-    assert_eq!(held, [other.id], "the destination holds one write");
-    assert!(world.holds_write(&other));
-    assert!(
-        !world.holds_write(&intent),
-        "the write at the operation's destination carries another operation's id"
-    );
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::{Check, Concern, RecordDiff, Snapshot, Tally};
-use crate::ports::record_store::Record;
+use crate::ports::record_store::{Record, Versioned};
 use crate::records::{
     FencingToken, Key, Operation, OperationState, Serves, Task, TaskId, TaskState, WaitState,
 };
@@ -107,8 +107,12 @@ fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Opera
 
 /// I6.c and I6.d check that `before` stores `task` with the caller's `token`. A token mismatch reports
 /// `I6.c, I6.d` alone; with a matching token, a `Cancelled` task reports I6.h. The delivery exemption applies
-/// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` with no
-/// receipt to `Confirmed`, `Failed` or `Unknown`, with every field other than its state and receipt unchanged.
+/// when every condition below holds, where `diff` is `RecordDiff::between(before, after)`. `diff` contains
+/// exactly one operation key and each remaining key identifies a new trace entry that
+/// names the operation: `before` lacks the key, and `after` holds the entry with the operation's task as its
+/// `task` and the operation's key among its `inputs`. The operation belongs to `task` and moves from
+/// `Dispatched` or `Unknown` with no receipt to `Confirmed`, `Failed` or `Unknown`, with every field other than
+/// its state and receipt unchanged.
 /// The later operation holds a receipt exactly where its state is `Confirmed`. The exemption also asks the
 /// destination's evidence in `before`: its log holds a send of the operation's id, for `Confirmed` it holds
 /// the operation's write with the later receipt, and for `Failed` it holds no write of the operation. This
@@ -136,17 +140,31 @@ fn answers_a_delivery(
     task: TaskId,
 ) -> bool {
     use OperationState::{Confirmed, Dispatched, Failed, Unknown};
-    let [Key::Operation(id)] = diff.keys() else {
+    let keys = diff.keys();
+    let Some(operation @ Key::Operation(id)) =
+        keys.iter().find(|key| matches!(key, Key::Operation(_)))
+    else {
         return false;
     };
     let (Some(earlier), Some(later)) = (before.operation(*id), after.operation(*id)) else {
         return false;
+    };
+    let own_new_entry = |key: &Key| match after.records().get(key).map(Versioned::record) {
+        Some(Record::TraceEntry(entry)) => {
+            !before.records().contains_key(key)
+                && entry.task == earlier.task
+                && entry.inputs.contains(operation)
+        }
+        _ => false,
     };
     let mut answered = earlier.clone();
     (answered.state, answered.receipt) = (later.state, later.receipt.clone());
     let log = before.destinations().get(&earlier.destination);
     let kept = before.held_write(earlier).map(|write| &write.receipt);
     earlier.task == task
+        && keys
+            .iter()
+            .all(|key| key == operation || own_new_entry(key))
         && log.is_some_and(|log| log.sends.contains(id))
         && (later.state == Unknown || kept == later.receipt.as_ref())
         && matches!(earlier.state, Dispatched | Unknown)
@@ -164,11 +182,16 @@ mod tests {
         Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, at, correlation,
         destination, functions, operation_id, receipt, task_id, token,
     };
-    use super::super::{Concern, Snapshot, Tally};
+    use super::super::{Concern, Snapshot, Tally, Violation};
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
+    use crate::ports::record_store::Record;
     use crate::records::{
-        CompartmentId, ContentHash, EventStatus, Key, OperationId, OperationState, ScopeId, Serves,
-        SubjectId, Task, TaskState, WaitState, WorkerId,
+        Authority, Budget, Cause, Claim, ClaimId, CompartmentId, Component, ComponentName,
+        ComponentVersion, ContentHash, Cost, EventStatus, FaultClass, FaultCode,
+        InstructionVersion, Key, Link, LinkId, LinkKind, ModelVersion, Note, NoteId, OperationId,
+        OperationState, Origin, Outcome, PayloadRef, RunId, Scope, ScopeId, Serves, Spend,
+        Statement, Subject, SubjectId, SubjectKind, Task, TaskState, TraceEntry, TraceId,
+        TraceKind, WaitState, WorkerId,
     };
 
     fn history() -> Vec<Fixture> {
@@ -1144,6 +1167,357 @@ mod tests {
             assert!(tally.is_clean(), "case {case}: {tally:?}");
             assert_eq!(tally.premise_count("i6_c"), 0, "case {case}");
         }
+    }
+
+    fn entry(n: u128, task: u128, names: &[OperationId]) -> Record {
+        let scope = ScopeId::mint(at(1), 1).expect("a millisecond inside the id range");
+        let mut entry = TraceEntry::new(
+            TraceId::mint(at(1), n).expect("a millisecond inside the id range"),
+            task_id(task),
+            RunId::mint(at(1), 1).expect("a millisecond inside the id range"),
+            TraceKind::new("receipt").expect("a valid label"),
+            PayloadRef::Stored(ContentHash::of(b"trace")),
+            Cost::from_billionths(0),
+            scope,
+            CompartmentId::of(scope),
+            at(1),
+        );
+        entry.inputs = names.iter().copied().map(Key::Operation).collect();
+        Record::TraceEntry(entry)
+    }
+
+    fn error(n: u128, names: &[OperationId]) -> Record {
+        let Record::TraceEntry(mut error) = entry(n, 2, names) else {
+            unreachable!("the builder makes a trace entry")
+        };
+        error.kind = TraceKind::new("error").expect("a valid label");
+        error.cause = Cause::By(Key::Task(task_id(2)));
+        error.inputs.insert(0, Key::Task(task_id(2)));
+        let code = FaultCode::new("lost-response").expect("a short code");
+        error.outcome = Some(Outcome::failed(FaultClass::UnknownOutcome, code));
+        let scope = ScopeId::mint(at(2), 2).expect("a millisecond inside the id range");
+        (error.scope, error.compartment) = (scope, CompartmentId::of(scope));
+        error.run = RunId::mint(at(2), 2).expect("a millisecond inside the id range");
+        error.payload_ref = PayloadRef::Stored(ContentHash::of(b"error"));
+        error.cost = Cost::from_billionths(1);
+        (error.created_at, error.started_at, error.ended_at) = (at(2), Some(at(2)), Some(at(3)));
+        error.trace = Some(error.id);
+        error.model_version = Some(ModelVersion::new("model-7").expect("a short version"));
+        error.instruction_version = Some(InstructionVersion::new("v3").expect("a short version"));
+        let name = ComponentName::new("kernel").expect("a short name");
+        let version = ComponentVersion::new("0.1.0").expect("a short version");
+        error.component = Some(Component::new(name, version));
+        Record::TraceEntry(error)
+    }
+
+    fn answer(state: &mut Fixture, outcome: OperationState) {
+        state.edit_operation(2, TRACKER, |operation| {
+            (operation.state, operation.receipt) = (outcome, None);
+        });
+    }
+
+    fn unwrite(state: &mut Fixture) {
+        let log = state.held.get_mut(&destination(TRACKER));
+        log.expect("the history logs the tracker").0.clear();
+    }
+
+    fn dispatch(before: &mut Fixture, after: &mut Fixture, task: u128, to: &str) {
+        for state in [before, after] {
+            state.operation(task, to, OperationState::Dispatched, None);
+            state.send(task, to);
+            state.write(task, to, to);
+        }
+    }
+
+    fn kinds_the_fixture_leaves_out() -> [Record; 6] {
+        let minted = "a millisecond inside the id range";
+        let (scope, made) = (ScopeId::mint(at(1), 3).expect(minted), at(1));
+        let within = CompartmentId::of(scope);
+        let run = RunId::mint(made, 1).expect(minted);
+        let subject = SubjectId::mint(made, 1).expect(minted);
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        let finding = SubjectKind::new("finding").expect("a valid label");
+        let caused = LinkKind::new("caused_by").expect("a valid label");
+        let said = Statement::new("The login test fails.").expect("a short statement");
+        let link = LinkId::mint(made, 1).expect(minted);
+        let claim = ClaimId::mint(made, 1).expect(minted);
+        let note = NoteId::mint(made, 1).expect(minted);
+        let (body, from) = (ContentHash::of(b"note"), Origin::Extractor);
+        [
+            Record::Scope(Scope::new(scope, Authority::empty(), budget, within, made)),
+            Record::Subject(Subject::new(subject, finding, scope, within, made)),
+            Record::Link(Link::new(
+                link, subject, subject, caused, from, scope, within, made,
+            )),
+            Record::Claim(Claim::new(
+                claim, subject, said, run, false, scope, within, made,
+            )),
+            Record::Note(Note::new(note, body, scope, within, made)),
+            Record::Spend(Spend::new(scope, within, made)),
+        ]
+    }
+
+    type Edit<'a> = dyn Fn(&mut Fixture, &mut Fixture) + 'a;
+
+    fn late_outcome(change: &Edit<'_>) -> Tally {
+        let states = history();
+        let (mut before, mut after) = (states[3].clone(), states[4].clone());
+        change(&mut before, &mut after);
+        i6_c(&before.snapshot(), &after.snapshot(), task_id(2), token(1))
+    }
+
+    #[test]
+    fn a_late_outcome_beside_new_entries_of_its_task_that_name_it_is_exempt_from_i6_c() {
+        let (tracker, mail) = (operation_id(2, TRACKER), operation_id(1, MAIL));
+        let answers: [(&str, &Edit<'_>); 8] = [
+            ("a receipt with two new entries", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(error(2, &[tracker]));
+            }),
+            ("a receipt with three entries", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(2, 2, &[mail, tracker]));
+                after.put(entry(3, 2, &[tracker, mail]));
+            }),
+            ("a receipt beside an older entry", &|before, after| {
+                before.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(2, 2, &[tracker]));
+            }),
+            ("a receipt with forty entries", &|_, after| {
+                for n in 1..=40 {
+                    after.put(entry(n, 2, &[mail, tracker, mail]));
+                }
+            }),
+            ("a receipt beside a new entry at version 2", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("a mail receipt beside its entry", &|before, after| {
+                after.clone_from(before);
+                dispatch(before, after, 2, MAIL);
+                confirm(after, 2, MAIL);
+                after.put(entry(1, 2, &[operation_id(2, MAIL)]));
+            }),
+            ("a lost reply", &|_, after| {
+                answer(after, OperationState::Unknown);
+                after.put(error(1, &[tracker]));
+            }),
+            ("a refusal", &|before, after| {
+                unwrite(before);
+                answer(after, OperationState::Failed);
+                after.put(error(1, &[tracker]));
+            }),
+        ];
+        for (case, change) in answers {
+            let tally = late_outcome(change);
+            assert!(tally.is_clean(), "{case}: {tally:?}");
+            assert_eq!(tally.premises["i6_c"], 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_late_outcome_beside_any_other_change_is_judged_by_i6_c() {
+        let (tracker, other) = (operation_id(2, TRACKER), operation_id(2, MAIL));
+        let lease = Concern::Key(Key::Task(task_id(2)));
+        let expected = [Violation::new("i6_c", "I6.c, I6.d", lease)];
+        let changes: [(&str, &Edit<'_>); 20] = [
+            (
+                "a lone entry naming the other operation",
+                &|before, after| {
+                    dispatch(before, after, 2, MAIL);
+                    after.put(entry(1, 2, &[other]));
+                },
+            ),
+            ("its entry beside a mismatched receipt", &|_, after| {
+                after.edit_operation(2, TRACKER, |operation| {
+                    operation.receipt = Some(receipt("other"));
+                });
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("its entry put again", &|before, after| {
+                before.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("another task's entry", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(2, 1, &[tracker]));
+            }),
+            ("an entry that names none", &|_, after| {
+                after.put(entry(1, 2, &[]));
+            }),
+            ("its entry dropped", &|before, _| {
+                before.put(entry(1, 2, &[tracker]));
+            }),
+            ("an entry of another operation", &|before, after| {
+                before.operation(2, MAIL, OperationState::Dispatched, None);
+                after.operation(2, MAIL, OperationState::Dispatched, None);
+                after.put(entry(1, 2, &[other]));
+                after.put(entry(2, 2, &[tracker]));
+            }),
+            ("its entry beside a wait", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.edit_wait(3, |_| {});
+            }),
+            ("its entry beside a second outcome", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                confirm(after, 1, MAIL);
+            }),
+            ("its entry alone", &|before, after| {
+                after.clone_from(before);
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("its entry beside an unheld receipt", &|before, after| {
+                unwrite(before);
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("its entry beside other bytes", &|_, after| {
+                after.edit_operation(2, TRACKER, |operation| {
+                    operation.payload_hash = ContentHash::of(b"other bytes");
+                });
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("its entry beside an earlier receipt", &|before, after| {
+                before.edit_operation(2, TRACKER, |operation| {
+                    operation.receipt = Some(receipt(TRACKER));
+                });
+                after.clone_from(before);
+                confirm(after, 2, TRACKER);
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("its entry rewritten", &|before, after| {
+                before.put(entry(1, 2, &[]));
+                after.put(entry(1, 2, &[]));
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("its entry beside a new mail operation", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.operation(2, MAIL, OperationState::Intended, None);
+            }),
+            ("a mail outcome beside a new tracker", &|before, after| {
+                dispatch(before, after, 2, MAIL);
+                before.remove(&Key::Operation(tracker));
+                confirm(after, 2, MAIL);
+                after.put(entry(1, 2, &[other]));
+            }),
+            ("an entry of two outcomes of its task", &|before, after| {
+                dispatch(before, after, 2, MAIL);
+                confirm(after, 2, MAIL);
+                after.put(entry(1, 2, &[tracker, other]));
+            }),
+            ("its entry beside its task", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.edit_task(2, |_| {});
+            }),
+            ("its entry beside a new event", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.event(1, ("alpha", "a1"), EventStatus::Handled, Some(2), None);
+            }),
+            ("its entry beside a new cursor", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.cursor("alpha", 1, None, None);
+            }),
+        ];
+        for (case, change) in changes {
+            let tally = late_outcome(change);
+            assert_eq!(tally.violations, expected, "{case}");
+            assert_eq!(tally.premise_count("i6_c"), 1, "{case}");
+        }
+        for other in kinds_the_fixture_leaves_out() {
+            let case = format!("its entry beside a new {:?}", other.kind());
+            let tally = late_outcome(&|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(other.clone());
+            });
+            assert_eq!(tally.violations, expected, "{case}");
+            assert_eq!(tally.premise_count("i6_c"), 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn i6_c_holds_over_every_operation_change_lease_and_entry_beside_it() {
+        let (states, tracker) = (history(), operation_id(2, TRACKER));
+        let others: [(&str, &Edit<'_>); 4] = [
+            ("another task's entry", &|_, after| {
+                after.put(entry(1, 1, &[tracker]));
+            }),
+            ("an entry that names its task alone", &|_, after| {
+                after.put(error(1, &[]));
+            }),
+            ("its entry put again", &|before, after| {
+                before.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("its entry dropped", &|before, _| {
+                before.put(entry(1, 2, &[tracker]));
+            }),
+        ];
+        let leases = [
+            (2, 1, Some("I6.c, I6.d")),
+            (2, 2, Some("I6.h")),
+            (1, 0, Some("I6.c, I6.d")),
+            (1, 1, None),
+        ];
+        let mut exempt = 0;
+        for (earlier, later) in OPERATION_STATES
+            .into_iter()
+            .flat_map(|earlier| OPERATION_STATES.map(move |later| (earlier, later)))
+        {
+            for bits in 0..8 {
+                let [kept, sent, held] = [1, 2, 4].map(|bit| bits & bit != 0);
+                let mut before = states[3].clone();
+                before.edit_operation(2, TRACKER, |operation| operation.state = earlier);
+                let log = before.held.get_mut(&destination(TRACKER));
+                let (writes, sends) = log.expect("the history logs the tracker");
+                if !held {
+                    writes.clear();
+                }
+                if !sent {
+                    sends.clear();
+                }
+                let mut alone = before.clone();
+                alone.edit_operation(2, TRACKER, |operation| {
+                    operation.state = later;
+                    operation.receipt = kept.then(|| receipt(TRACKER));
+                });
+                let mut beside = alone.clone();
+                beside.put(entry(1, 2, &[tracker]));
+                let refused = others.map(|(other, change)| {
+                    let (mut before, mut after) = (before.clone(), alone.clone());
+                    change(&mut before, &mut after);
+                    (other, before.snapshot(), after.snapshot())
+                });
+                let (before, alone, beside) =
+                    (before.snapshot(), alone.snapshot(), beside.snapshot());
+                for (task, fencing, clause) in leases {
+                    let case = (earlier, later, kept, sent, held, task, fencing);
+                    let (task, fencing) = (task_id(task), token(fencing));
+                    let concern = Concern::Key(Key::Task(task));
+                    let fence: Vec<_> = clause
+                        .map(|clause| Violation::new("i6_c", clause, concern))
+                        .into_iter()
+                        .collect();
+                    let judged = i6_c(&before, &alone, task, fencing);
+                    let exempted = judged.premises["i6_c"] == 0;
+                    let expected = if exempted { Vec::new() } else { fence.clone() };
+                    assert_eq!(judged.violations, expected, "{case:?}");
+                    assert_eq!(i6_c(&before, &beside, task, fencing), judged, "{case:?}");
+                    for (other, before, after) in &refused {
+                        let tally = i6_c(before, after, task, fencing);
+                        assert_eq!(tally.violations, fence, "{case:?} beside {other}");
+                        assert_eq!(tally.premises["i6_c"], 1, "{case:?} beside {other}");
+                    }
+                    exempt += u32::from(exempted);
+                }
+            }
+        }
+        assert_eq!(
+            exempt, 12,
+            "under each of task 2's two tokens: a receipt and a refusal from each of two states, and a \
+             lost reply with and without a held write"
+        );
     }
 
     #[test]
