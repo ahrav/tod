@@ -19,7 +19,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STAND_IN: &str = "#!/bin/sh\n\
@@ -449,6 +449,7 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
         &["formal", "--row", "i3-wait-settles-once"][..],
         &["formal"],
         &["formal", "--record"],
+        &["formal", "--line", "kani-i3"],
     ] {
         // A failing probe leaves a lane unpassed, so a run past the refusal writes no record either.
         let mut command = stand.bare(("", 1), (PASS, "", 0));
@@ -498,6 +499,14 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
             &["formal", "--row", "model-code-link"],
             "formal: no lane judges the row model-code-link\n",
         ),
+        (
+            &["formal", "--line", "kani-i9"],
+            "formal: no lane named kani-i9\n",
+        ),
+        (
+            &["formal", "--line", "kani-i3"],
+            "formal: no line of the lane kani-i3 in the runner's form\n",
+        ),
     ] {
         let command = || {
             let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
@@ -512,25 +521,24 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
         assert_eq!(String::from_utf8_lossy(&output.stderr), refusal, "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let refused_into = |sink: Stdio, shown: &str| {
+            let output = command().stderr(sink).output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{args:?}, {shown}");
+            assert!(output.stdout.is_empty(), "{args:?}, {shown}");
+        };
         let read_only = fs::File::open(root().join("Cargo.toml")).unwrap();
-        let output = command().stderr(read_only).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
+        refused_into(read_only.into(), "a read-only file");
         let full = fs::OpenOptions::new().write(true).open("/dev/full");
         assert!(
             full.is_ok() || !cfg!(target_os = "linux"),
             "/dev/full opens on Linux"
         );
         if let Ok(full) = full {
-            let output = command().stderr(full).output().unwrap();
-            assert_eq!(output.status.code(), Some(2), "{args:?}");
-            assert!(output.stdout.is_empty(), "{args:?}");
+            refused_into(full.into(), "/dev/full");
         }
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let output = command().stderr(writer).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
+        refused_into(writer.into(), "a pipe with no reader");
     }
     assert_eq!(record_bytes(), record);
 }
@@ -610,52 +618,52 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
     assert_each_call_ran_at_the_root_with_the_childs_environment(&stand);
     assert_model_calls(&stand);
 
-    let stand = Stand::new("all-one-fails");
-    let short = I6_PASS.replace("6 of 6", "5 of 6");
-    let output = stand
-        .bare((PROBE, 0), (PASS, "", 0))
-        .arg("formal")
-        .env("STAND_OUT_I6", &short)
-        .output()
-        .unwrap();
-    let fail = format!("{I6_PREFIX}FAIL covers 5 of 6, pinned 6\n");
-    let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{fail}{MODEL_PREFIX}pass\n");
-    assert_full_run(&output, &lines, 1);
-    let replay = format!("{PROBE}{short}");
-    assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
-    assert_eq!(stand.calls(), calls);
-
-    // The first lane fails ahead of three passing lanes, and the second reads UNRUN ahead of two: each run
-    // goes on to its last lane, with its six calls of cargo and the model's three.
-    let stand = Stand::new("all-first-fails");
-    let short = I2_PASS.replace("8 of 8", "7 of 8");
-    let output = stand
-        .bare((PROBE, 0), (PASS, "", 0))
-        .arg("formal")
-        .env("STAND_OUT_I2", &short)
-        .output()
-        .unwrap();
-    let fail = format!("{I2_PREFIX}FAIL covers 7 of 8, pinned 8\n");
-    let lines = format!("{fail}{PREFIX}pass\n{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
-    assert_full_run(&output, &lines, 1);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!("{PROBE}{short}")
+    // Each run with a lane that does not pass goes on to its last lane, with its six calls of cargo and the
+    // model's three: the third lane failing, the first failing ahead of three passing lanes, and the second
+    // reading UNRUN, its harness's standard output empty, ahead of two.
+    let (i6_short, i2_short) = (
+        I6_PASS.replace("6 of 6", "5 of 6"),
+        I2_PASS.replace("8 of 8", "7 of 8"),
     );
-    assert_eq!(stand.calls(), calls);
-    assert_model_calls(&stand);
-    let stand = Stand::new("all-second-unrun");
-    let output = stand
-        .bare((PROBE, 0), ("", "", 0))
-        .arg("formal")
-        .output()
-        .unwrap();
-    let unrun = format!("{PREFIX}UNRUN no complete run, exit 0\n");
-    let lines = format!("{I2_PREFIX}pass\n{unrun}{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
-    assert_full_run(&output, &lines, 2);
-    assert_eq!(String::from_utf8_lossy(&output.stderr), PROBE);
-    assert_eq!(stand.calls(), calls);
-    assert_model_calls(&stand);
+    let i6_fail = format!("{I6_PREFIX}FAIL covers 5 of 6, pinned 6\n");
+    let i2_fail = format!("{I2_PREFIX}FAIL covers 7 of 8, pinned 8\n");
+    let i3_unrun = format!("{PREFIX}UNRUN no complete run, exit 0\n");
+    let (i2, i3) = (format!("{I2_PREFIX}pass\n"), format!("{PREFIX}pass\n"));
+    let (i6, model) = (
+        format!("{I6_PREFIX}pass\n"),
+        format!("{MODEL_PREFIX}pass\n"),
+    );
+    for (name, (variable, out), lanes, lane_status, replay) in [
+        (
+            "all-one-fails",
+            ("STAND_OUT_I6", &*i6_short),
+            [&*i2, &i3, &i6_fail, &model].concat(),
+            1,
+            format!("{PROBE}{i6_short}"),
+        ),
+        (
+            "all-first-fails",
+            ("STAND_OUT_I2", &*i2_short),
+            [&*i2_fail, &i3, &i6, &model].concat(),
+            1,
+            format!("{PROBE}{i2_short}"),
+        ),
+        (
+            "all-second-unrun",
+            ("STAND_OUT", ""),
+            [&*i2, &i3_unrun, &i6, &model].concat(),
+            2,
+            PROBE.to_string(),
+        ),
+    ] {
+        let stand = Stand::new(name);
+        let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
+        let output = command.arg("formal").env(variable, out).output().unwrap();
+        assert_full_run(&output, &lanes, lane_status);
+        assert_eq!(String::from_utf8_lossy(&output.stderr), replay, "{name}");
+        assert_eq!(stand.calls(), calls, "{name}");
+        assert_model_calls(&stand);
+    }
 
     for (row, prefix, call) in [
         ("i2-operation-identity", I2_PREFIX, I2_CALL),
@@ -900,6 +908,12 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
             &["formal", "--row", "model-code-link"],
             "formal: no lane judges the row model-code-link\n",
         ),
+        (&["formal", "--line"], USAGE_LINE),
+        (&["formal", "--line", "kani-i3", "x"], USAGE_LINE),
+        (
+            &["formal", "--line", "kani-i9\nx"],
+            "formal: no lane named kani-i9\\nx\n",
+        ),
     ] {
         let record = record_bytes();
         // A failing probe leaves a lane unpassed, so a run past the refusal writes no record either.
@@ -1029,4 +1043,71 @@ fn a_stream_that_holds_a_nul_byte_is_unrun_and_names_the_stream() {
     ] {
         assert_unrun_naming_the_stream(case);
     }
+}
+
+/// `--line <lane>` reads the line on standard input and prints its verdict word with status 0, or refuses it with
+/// one line on standard error and status 2; it starts no tool, makes no scratch directory, even for the model's
+/// lane, and reads no record. A failed write of the word ends 2.
+#[test]
+fn the_line_check_judges_its_standard_input_and_starts_no_tool() {
+    let stand = Stand::new("line");
+    let missing = stand.dir.join("tmp/missing");
+    let record = record_bytes();
+    let check = |lane: &str, input: &str, sink: Option<Stdio>| {
+        let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
+        command
+            .args(["formal", "--line", lane])
+            .env("TMPDIR", &missing)
+            .stdin(Stdio::piped())
+            .stdout(sink.unwrap_or_else(Stdio::piped))
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, input.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    };
+    let refusal = |lane: &str| format!("formal: no line of the lane {lane} in the runner's form\n");
+    for (lane, input, word) in [
+        ("kani-i3", format!("{PREFIX}pass\n"), "pass\n"),
+        ("kani-i3", format!("{PREFIX}FAIL \"x\"\n"), "FAIL\n"),
+        ("kani-i3", format!("{PREFIX}UNRUN kani absent\n"), "UNRUN\n"),
+        ("model", format!("{MODEL_PREFIX}pass\n"), "pass\n"),
+    ] {
+        let output = check(lane, &input, None);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), word, "{input}");
+        assert!(output.stderr.is_empty(), "{input}: {output:?}");
+        assert_eq!(output.status.code(), Some(0), "{input}");
+    }
+    for (lane, input) in [
+        ("kani-i3", format!("{PREFIX}pass")),
+        ("kani-i3", format!("{MODEL_PREFIX}pass\n")),
+        ("model", format!("{MODEL_PREFIX}pass\n\n")),
+        ("kani-i3", String::new()),
+    ] {
+        let output = check(lane, &input, None);
+        assert!(output.stdout.is_empty(), "{input:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            refusal(lane),
+            "{input:?}"
+        );
+        assert_eq!(output.status.code(), Some(2), "{input:?}");
+    }
+    let full = fs::OpenOptions::new().write(true).open("/dev/full");
+    assert!(
+        full.is_ok() || !cfg!(target_os = "linux"),
+        "/dev/full opens on Linux"
+    );
+    if let Ok(full) = full {
+        let output = check("kani-i3", &format!("{PREFIX}pass\n"), Some(full.into()));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "a word that standard output does not take"
+        );
+    }
+    assert!(stand.calls().is_empty() && stand.quint_calls().is_empty());
+    assert!(!missing.exists());
+    assert_eq!(record_bytes(), record);
 }

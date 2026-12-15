@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::formal::Verdict;
+use crate::formal::{Verdict, plain};
 
 /// The probe of a Kani lane's tools, run as `cargo kani --version` at the root.
 pub const PROBE: [&str; 2] = ["kani", "--version"];
@@ -24,14 +24,6 @@ pub fn version_line_start(tool: &str) -> Option<&'static str> {
 
 const ROOT_MANIFEST: &str = "Cargo.toml";
 const CORE_MANIFEST: &str = "crates/tod-core/Cargo.toml";
-
-/// The text of `path` below the canonical `root` where it is a readable UTF-8 regular file reached by a
-/// symlink-free path; the manifests and the pin file are read through it.
-pub fn plain(root: &Path, path: &str) -> Option<String> {
-    let file = root.canonicalize().ok()?.join(path);
-    let plain = file.canonicalize().ok()? == file && file.metadata().ok()?.is_file();
-    plain.then(|| std::fs::read_to_string(&file).ok()).flatten()
-}
 
 /// Rule 1 requires both manifests to be readable UTF-8 regular files reached by symlink-free paths below
 /// canonical `root`.
@@ -469,20 +461,38 @@ mod tests {
     const ROOT: &str = include_str!("../../../Cargo.toml");
     const CORE: &str = include_str!("../../tod-core/Cargo.toml");
 
-    /// The first escape that can spell a line break inside a literal (`\n`, `\r`, any `\x` or `\u{` escape, a
-    /// raw string), or a line whose quotes do not pair: a harness message must stand on one line, since the
-    /// reader matches a failed check's message on one line. The harness file holds no `\x` or `\u{` escape, so
-    /// the check refuses each of them whole, with no decoding.
+    /// The first refusal of a scan that keeps each string literal of the harness file on one line with no
+    /// control character, or `None`. The harness file holds no backslash, character literal, block comment or
+    /// raw string, so the scan refuses whole each escape that can spell a line break or a control character
+    /// (`\n`, `\r`, `\t`, `\0`, any `\x` or `\u{` escape) and the raw-string opener `r#`; outside a string
+    /// and a line comment it refuses a `'` and a `/*`, whose text it does not read; inside a string it refuses a
+    /// line feed, an escaped line feed and any other control character, and a string still open at the end. The
+    /// reader matches a failed check's message on one line, and the launcher answers 2 for a control character
+    /// in a FAIL detail. The scan reads the harness file's source alone: a message that a macro builds or that
+    /// called code prints stands outside it.
     fn message_break(text: &str) -> Option<String> {
-        let spellings = ["\\n", "\\r", "\\x", "\\u{", "r#\""];
+        let spellings = ["\\n", "\\r", "\\t", "\\0", "\\x", "\\u{", "r#"];
         if let Some(spelling) = spellings.iter().find(|s| text.contains(**s)) {
             return Some(format!("the spelling {spelling}"));
         }
-        let pairs = |line: &str| {
-            (line.matches('"').count() - line.matches("\\\"").count()).is_multiple_of(2)
-        };
-        let (n, _) = text.lines().enumerate().find(|(_, line)| !pairs(line))?;
-        Some(format!("line {}", n + 1))
+        let (mut chars, mut line, mut string) = (text.chars().peekable(), 1, false);
+        while let Some(c) = chars.next() {
+            let at = |what: &str| Some(format!("{what} on line {line}"));
+            match c {
+                '"' => string = !string,
+                '\\' if string && chars.next() == Some('\n') => return at("an escaped line feed"),
+                '\n' if string => return at("a string open at the line feed"),
+                '\n' => line += 1,
+                c if string && c.is_control() => return at("a control character"),
+                '/' if !string && chars.peek() == Some(&'/') => {
+                    while chars.next_if(|next| *next != '\n').is_some() {}
+                }
+                '/' if !string && chars.peek() == Some(&'*') => return at("a block comment"),
+                '\'' if !string => return at("a character quote"),
+                _ => {}
+            }
+        }
+        string.then(|| format!("a string open at the end, line {line}"))
     }
 
     #[test]
@@ -491,9 +501,17 @@ mod tests {
         assert_eq!(message_break(proofs), None);
         let message = "        assert!(ok, \"i3: settled wait refuses every move\");\n";
         assert_eq!(message_break(message), None);
+        let indented = "\tassert!(ok, \"i3: settled wait refuses every move\"); // it's \"x\n";
+        assert_eq!(
+            message_break(indented),
+            None,
+            "a tab and quotes outside a string"
+        );
         for (escape, spelling) in [
             ("\\n", "\\n"),
             ("\\r", "\\r"),
+            ("\\t", "\\t"),
+            ("\\0", "\\0"),
             ("\\x0a", "\\x"),
             ("\\x0D", "\\x"),
             ("\\u{a}", "\\u{"),
@@ -510,38 +528,40 @@ mod tests {
                 "{broken}"
             );
         }
-        let raw = message.replace("\"i3", "r#\"i3");
-        assert_eq!(message_break(&raw), Some("the spelling r#\"".to_string()));
+        let raw = Some("the spelling r#".to_string());
+        for opener in ["r#\"", "r##\""] {
+            let one = message.replace("\"i3", &format!("{opener}i3"));
+            assert_eq!(message_break(&one), raw, "{one}");
+        }
+        let two_hashes = "        assert!(ok, r##\"i3: \"a\"\n            refuses \"b\" \"##);\n";
+        assert_eq!(message_break(two_hashes), raw);
         let open = "        assert!(ok, \"i3: settled wait\n            refuses every move\");\n";
-        assert_eq!(message_break(open), Some("line 1".to_string()));
-    }
-
-    /// The pin file goes through the manifests' guard: a regular file below the root, reached by no link.
-    #[cfg(unix)]
-    #[test]
-    fn the_pin_file_is_read_only_as_a_plain_file_below_the_root() {
-        use std::os::unix::fs::symlink;
-        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("kani-plain-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(dir.join("verification")).unwrap();
-        let project = "verification/project.yaml";
-        std::fs::write(dir.join("real.yaml"), "tools:\n  - kani 0.68.0\n").unwrap();
-        symlink(dir.join("real.yaml"), dir.join(project)).unwrap();
-        assert_eq!(plain(&dir, project), None, "a link");
-        std::fs::remove_file(dir.join(project)).unwrap();
-        std::fs::create_dir(dir.join(project)).unwrap();
-        assert_eq!(plain(&dir, project), None, "a directory");
-        std::fs::remove_dir(dir.join(project)).unwrap();
-        std::fs::write(dir.join(project), "tools:\n  - kani 0.68.0\n").unwrap();
+        let at_feed = |line: u32| Some(format!("a string open at the line feed on line {line}"));
+        assert_eq!(message_break(open), at_feed(1));
         assert_eq!(
-            plain(&dir, project).as_deref(),
-            Some("tools:\n  - kani 0.68.0\n")
+            message_break(&format!("\n{}", open.replace("\"i3", "r\"i3"))),
+            at_feed(2)
         );
-        let other = dir.join("other");
-        std::fs::rename(dir.join("verification"), &other).unwrap();
-        symlink(&other, dir.join("verification")).unwrap();
-        assert_eq!(plain(&dir, project), None, "a linked directory on the path");
-        std::fs::remove_dir_all(&dir).unwrap();
+        let balanced = "        assert!(c == '\"', \"i3: settled wait\n\n            refuses every move\"); // \"\n";
+        let quote = Some("a character quote on line 1".to_string());
+        assert_eq!(message_break(balanced), quote);
+        let commented =
+            "        assert!(ok, /* \" */ \"i3: settled wait\n            refuses\"); // \"\n";
+        assert_eq!(
+            message_break(commented),
+            Some("a block comment on line 1".to_string())
+        );
+        let continued = "        assert!(ok, \"i3: settled wait \\\n            refuses\");\n";
+        let escaped = Some("an escaped line feed on line 1".to_string());
+        assert_eq!(message_break(continued), escaped);
+        for control in ['\t', '\r', '\u{1b}', '\u{85}'] {
+            let held = message.replace("wait ", &format!("wait{control}"));
+            let found = Some("a control character on line 1".to_string());
+            assert_eq!(message_break(&held), found, "{control:?}");
+        }
+        let unclosed = "        assert!(ok, \"i3: settled wait";
+        let end = Some("a string open at the end, line 1".to_string());
+        assert_eq!(message_break(unclosed), end);
     }
 
     #[test]
@@ -862,11 +882,11 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("CBMC appears"))
             .unwrap();
+        let memory = unrun("CBMC appears to have run out of memory");
         for line in ["CBMC appears to have run out of memory. Rerun.", marker] {
             let err = format!("{line}\n");
             assert_eq!(verdict(7, Some(0), PASS, &err), Verdict::Pass, "{line}");
             let out = format!("{line}\n{PASS}");
-            let memory = unrun("CBMC appears to have run out of memory");
             assert_eq!(verdict(7, Some(0), &out, ""), memory, "{line}");
         }
         let listed = "Failed Checks: \"i3: settled wait refuses every move\"\n";
@@ -880,11 +900,10 @@ mod tests {
             fail("\"i3: settled wait refuses every move\"")
         );
         // Rule 10's exact block on standard error beside a passing standard output decides nothing, as the
-        // exact memory line there does in the loop above. On standard output beside a listed failed check at exit 1, the memory
-        // line is rule 5 and comes before rule 7.
+        // exact memory line there does in the loop above. On standard output beside a listed failed check at
+        // exit 1, the memory line is rule 5 and comes before rule 7.
         assert_eq!(verdict(7, Some(0), PASS, UNREACHABLE), Verdict::Pass);
         let killed_beside_listed = format!("{marker}\n{FAILED_CHECK}");
-        let memory = unrun("CBMC appears to have run out of memory");
         assert_eq!(verdict(7, Some(1), &killed_beside_listed, ""), memory);
     }
 

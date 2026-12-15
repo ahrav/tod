@@ -4,7 +4,7 @@
 //! status of the enrollment specification's decision 10. `--line` is the launcher's form check of one line.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::{Command, Output};
 
 use crate::digests;
@@ -13,9 +13,6 @@ use crate::lanes::{LANES, Lane, Tool};
 use crate::model::{self, Scratch};
 
 const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record | --line <lane>]";
-
-/// What follows the cause of a version line missing from a run's own standard output.
-const RUN_OUTPUT: &str = " from the command's standard output";
 
 /// The project file whose `tools` lines hold the pins, from the root.
 pub const PROJECT: &str = "verification/project.yaml";
@@ -39,24 +36,21 @@ impl Verdict {
     }
 }
 
-/// What a command line asks: every lane with the records compared, one row's lane alone, or every lane with
-/// the digest record written behind a full pass.
+/// What a command line asks: every lane with the records compared, one row's lane alone, every lane with the
+/// digest record written behind a full pass, or the form check of one line of one lane, which runs no lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Full,
     Row,
     Record,
+    Line,
 }
 
 /// `main` returns 2 before any lane where the root check, the command line or the scratch setup fails, and
-/// otherwise the status that `run` returns.
+/// otherwise the status that `run` returns. `--line <lane>` runs no lane: it ends 0 with the verdict word on
+/// standard output where standard input is one line of the lane in the runner's form, whatever its verdict, so
+/// its 0 does not say that the lane passed, and 2 for any other input or a failed write of the word.
 pub fn main(args: &[String]) -> u8 {
-    if let [formal, flag, name] = args
-        && formal == "formal"
-        && flag == "--line"
-    {
-        return line_check(name);
-    }
     let (lanes, mode, root) = match root().and_then(|dir| select(args).map(|(l, m)| (l, m, dir))) {
         Ok(selected) => selected,
         Err(refusal) => {
@@ -66,6 +60,9 @@ pub fn main(args: &[String]) -> u8 {
     };
     let project = project(root);
     let pins = pins(&project);
+    if mode == Mode::Line {
+        return line_check(&lanes[0], &pins);
+    }
     let scratch = match Scratch::of(lanes) {
         Ok(scratch) => scratch,
         Err(refusal) => {
@@ -121,52 +118,48 @@ pub fn run(
     (status, records.lines)
 }
 
-/// The pin file's text, read through the manifests' guard `kani::plain`; empty where that read refuses it.
+/// The pin file's text, read through the manifests' guard `plain`; empty, so no pin, where that read refuses
+/// it. Every mode reads the pin file through this one call in `main`.
 pub fn project(root: &Path) -> String {
-    kani::plain(root, PROJECT).unwrap_or_default()
+    plain(root, PROJECT).unwrap_or_default()
 }
 
-/// `--line <lane>`: reads standard input whole and prints the verdict word where it is one line of the lane
-/// `name` in the runner's form, `line_word`, with status 0; else one line on standard error and status 2.
-fn line_check(name: &str) -> u8 {
-    let refuse = |line: String| {
-        let _ = writeln!(std::io::stderr(), "{line}");
-        2
-    };
-    let root = match root() {
-        Ok(root) => root,
-        Err(refusal) => return refuse(refusal),
-    };
-    let Some(lane) = LANES.iter().find(|lane| lane.name == name) else {
-        return refuse(format!("formal: no lane named {}", name.escape_debug()));
-    };
-    let project = project(root);
+/// `--line <lane>`: reads standard input whole, after the command line's refusals, and prints the verdict word
+/// where it is one line of `lane` in the runner's form, `line_word`, with status 0; else one line on standard
+/// error and status 2.
+fn line_check(lane: &Lane, pins: &[(&str, &str)]) -> u8 {
     let mut input = Vec::new();
     let read = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
-    match read.ok().and(line_word(lane, &pins(&project), &input)) {
+    match read.ok().and(line_word(lane, pins, &input)) {
         Some(word) => match writeln!(std::io::stdout(), "{word}") {
             Ok(()) => 0,
             Err(_) => 2,
         },
-        None => refuse(format!(
-            "formal: no line of the lane {name} in the runner's form"
-        )),
+        None => {
+            let name = lane.name;
+            let refusal = format!("formal: no line of the lane {name} in the runner's form");
+            let _ = writeln!(std::io::stderr(), "{refusal}");
+            2
+        }
     }
 }
 
 /// The verdict word of `input` where it is exactly the lane's claim prefix, rendered from the table and the
-/// pins, followed by `pass`, `FAIL`, `FAIL <detail>` or `UNRUN <cause>`, and one line feed, with no control
-/// character in the verdict's text and the input valid UTF-8; `None` for any other bytes.
+/// pins, followed by `pass`, `FAIL`, `FAIL <detail>` or `UNRUN <cause>` with a non-empty cause, and one line
+/// feed, with the input valid UTF-8 and no control character in the line; `pass` and `FAIL` only where each of
+/// the lane's tools has a pin, since rule 2 reads `UNRUN` first. A bare `FAIL`, which `Verdict::text` never
+/// renders, is taken as the launcher's fourth text took it. `None` for any other bytes.
 pub fn line_word(lane: &Lane, pins: &[(&str, &str)], input: &[u8]) -> Option<&'static str> {
     let line = std::str::from_utf8(input).ok()?.strip_suffix('\n')?;
-    let verdict = line.strip_prefix(&prefix(lane, pins))?;
-    if verdict.chars().any(char::is_control) {
+    if line.contains(char::is_control) {
         return None;
     }
+    let verdict = line.strip_prefix(&prefix(lane, pins))?;
+    let pinned = no_pin(lane.tools, pins).is_none();
     match verdict.split_once(' ') {
-        None if verdict == "pass" => Some("pass"),
-        None if verdict == "FAIL" => Some("FAIL"),
-        Some(("FAIL", _)) => Some("FAIL"),
+        None if pinned && verdict == "pass" => Some("pass"),
+        None if pinned && verdict == "FAIL" => Some("FAIL"),
+        Some(("FAIL", _)) if pinned => Some("FAIL"),
         Some(("UNRUN", cause)) if !cause.is_empty() => Some("UNRUN"),
         _ => None,
     }
@@ -181,6 +174,11 @@ pub fn select(args: &[String]) -> Result<(&'static [Lane], Mode), String> {
             let lane = LANES.iter().find(|lane| lane.rows.contains(&id.as_str()));
             lane.map(|lane| (std::slice::from_ref(lane), Mode::Row))
                 .ok_or_else(|| format!("formal: no lane judges the row {}", id.escape_debug()))
+        }
+        [formal, flag, name] if formal == "formal" && flag == "--line" => {
+            let lane = LANES.iter().find(|lane| lane.name == name);
+            lane.map(|lane| (std::slice::from_ref(lane), Mode::Line))
+                .ok_or_else(|| format!("formal: no lane named {}", name.escape_debug()))
         }
         _ => Err(USAGE.to_string()),
     }
@@ -206,6 +204,17 @@ fn root() -> Result<&'static Path, String> {
     }
 }
 
+/// The text of `path`, a relative path of plain components, below the canonical `root` where it is a readable
+/// UTF-8 regular file reached by a symlink-free path; the manifests and the pin file are read through it.
+pub fn plain(root: &Path, path: &str) -> Option<String> {
+    let relative = Path::new(path)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    let file = root.canonicalize().ok()?.join(path);
+    let plain = relative && file.canonicalize().ok()? == file && file.metadata().ok()?.is_file();
+    plain.then(|| std::fs::read_to_string(&file).ok()).flatten()
+}
+
 /// The claim prefix of a lane's line, rendered from the table and the pins and ending with `: `.
 pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
     let versions: Vec<String> = lane
@@ -227,7 +236,8 @@ pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
 }
 
 /// The pins: the lines behind the line `tools:` while each starts `  - `, each split at its first space
-/// into a name and a version; a version that is empty or holds a byte 0 gives no pin.
+/// into a name and a version; a version that is empty or holds a control character, a byte 0 among them, gives
+/// no pin, so a lane's line holds no control character from the pin file.
 pub fn pins(project: &str) -> Vec<(&str, &str)> {
     project
         .lines()
@@ -235,7 +245,7 @@ pub fn pins(project: &str) -> Vec<(&str, &str)> {
         .skip(1)
         .map_while(|line| line.strip_prefix("  - "))
         .filter_map(|pin| pin.split_once(' '))
-        .filter(|(_, version)| !version.is_empty() && !version.contains('\0'))
+        .filter(|(_, version)| !version.is_empty() && !version.contains(char::is_control))
         .collect()
 }
 
@@ -253,22 +263,32 @@ pub fn no_pin(tools: &[&str], pins: &[(&str, &str)]) -> Option<String> {
         .map(|tool| format!("no pin for {tool}"))
 }
 
-/// Rules 3 and 4 over the probe's standard output, `None` where the probe did not start or ended nonzero.
-/// `place` follows the cause of a missing version line: empty for the probe, and the stream's name for a run's
-/// own standard output, since only the worker's setup was measured to print the version lines at a harness
-/// run's head. A tool with no pin reads `no pin for <tool>`, which rule 2 decides first on every lane.
-pub fn probe_cause(
+/// The stream whose version lines rules 3 and 4 read: the probe's standard output, or a run's own.
+#[derive(Clone, Copy)]
+enum Place {
+    Probe,
+    Run,
+}
+
+/// Rules 3 and 4 over the version lines of `place`, `None` where the probe did not start or ended nonzero. A
+/// missing line reads `<tool> absent` in the probe and `<tool> absent from the command's standard output` in a
+/// run, since only the worker's setup was measured to print the version lines at a harness run's head. A tool
+/// with no pin reads `no pin for <tool>`, which rule 2 decides first on every lane.
+fn probe_cause(
     tools: &[&str],
     pins: &[(&str, &str)],
     probe: Option<&str>,
-    place: &str,
+    place: Place,
 ) -> Option<String> {
     let version_line = |tool: &str| {
         let start = kani::version_line_start(tool)?;
         probe?.lines().find(|line| line.starts_with(start))
     };
     if let Some(tool) = tools.iter().find(|tool| version_line(tool).is_none()) {
-        return Some(format!("{tool} absent{place}"));
+        return Some(match place {
+            Place::Probe => format!("{tool} absent"),
+            Place::Run => format!("{tool} absent from the command's standard output"),
+        });
     }
     tools.iter().find_map(|tool| {
         let line = version_line(tool)?;
@@ -301,7 +321,7 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
     let probe = probe
         .as_ref()
         .map(|run| text(&run.stdout, "probe's standard output"));
-    let rules_3_and_4 = |probe| probe_cause(lane.tools, pins, probe, "");
+    let rules_3_and_4 = |probe| probe_cause(lane.tools, pins, probe, Place::Probe);
     if let Some(cause) = probe.transpose().map_or_else(Some, rules_3_and_4) {
         return (Verdict::Unrun(cause), None);
     }
@@ -323,7 +343,7 @@ pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
         (Ok(out), Ok(err)) => match kani::verdict(covers, run.status.code(), out, err) {
             Verdict::Unrun(cause) => Verdict::Unrun(cause),
             decided => {
-                probe_cause(lane.tools, pins, Some(out), RUN_OUTPUT).map_or(decided, Verdict::Unrun)
+                probe_cause(lane.tools, pins, Some(out), Place::Run).map_or(decided, Verdict::Unrun)
             }
         },
         (Err(cause), _) | (_, Err(cause)) => Verdict::Unrun(cause),
@@ -357,6 +377,7 @@ fn cargo(root: &Path, args: &[&str]) -> Option<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const PINS: &[(&str, &str)] = &[
         ("kani", "0.68.0"),
@@ -367,7 +388,7 @@ mod tests {
     const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
 
     fn cause(probe: Option<&str>) -> Option<String> {
-        probe_cause(&["kani", "cbmc"], PINS, probe, "")
+        probe_cause(&["kani", "cbmc"], PINS, probe, Place::Probe)
     }
 
     #[test]
@@ -419,6 +440,7 @@ mod tests {
                 format!("{prefix}fail x\n"),
                 format!("{prefix}FAIL x\ry\n"),
                 format!("{prefix}FAIL x\u{1}y\n"),
+                format!("{prefix}FAIL x\ty\n"),
                 format!(" {prefix}pass\n"),
                 format!("{}pass\n", super::prefix(other, PINS)),
                 format!("{off_pin}pass\n"),
@@ -434,6 +456,74 @@ mod tests {
             select(&words(&["formal", "--line"])).err(),
             Some(USAGE.to_string())
         );
+        for lane in LANES {
+            let (lanes, mode) = select(&words(&["formal", "--line", lane.name])).unwrap();
+            assert_eq!(
+                lanes.iter().map(|l| l.name).collect::<Vec<_>>(),
+                [lane.name]
+            );
+            assert_eq!(mode, Mode::Line);
+        }
+        for (name, shown) in [
+            ("kani-i9\nformal: x", "kani-i9\\nformal: x"),
+            ("i3-wait-settles-once", "i3-wait-settles-once"),
+            ("", ""),
+        ] {
+            let refusal = select(&words(&["formal", "--line", name])).err();
+            assert_eq!(refusal, Some(format!("formal: no lane named {shown}")));
+        }
+    }
+
+    /// Each verdict the runner renders behind a lane's prefix, from the same pins, is a line the check takes with
+    /// the verdict's word, and `pass` or `FAIL` behind a prefix that names a tool unpinned is none: rule 2 gives
+    /// that prefix `UNRUN` alone. A FAIL whose detail holds a control character is a line the runner prints for
+    /// a failed check whose message holds one, and the check refuses it, so the launcher answers 2, no verdict.
+    #[test]
+    fn the_line_check_takes_each_line_the_runner_renders_and_no_pass_or_fail_behind_an_unpinned_tool()
+     {
+        for lane in LANES {
+            let rendered = |pins: &[(&str, &str)], verdict: &Verdict| {
+                let line = prefix(lane, pins) + &verdict.text() + "\n";
+                (line_word(lane, pins, line.as_bytes()), line)
+            };
+            for (verdict, word) in [
+                (Verdict::Pass, Some("pass")),
+                (Verdict::Fail(String::new()), Some("FAIL")),
+                (Verdict::Fail("\"a\"; \"b\"".into()), Some("FAIL")),
+                (Verdict::Unrun("kani absent".into()), Some("UNRUN")),
+                (Verdict::Fail("\"a\tb\"".into()), None),
+                (Verdict::Fail("\"a\rb\"".into()), None),
+            ] {
+                let (found, line) = rendered(PINS, &verdict);
+                assert_eq!(found, word, "{line:?}");
+            }
+            let unpinned = lane.tools[1];
+            let partial: Vec<_> = PINS.iter().copied().filter(|p| p.0 != unpinned).collect();
+            for pins in [&[][..], &partial] {
+                let unrun = Verdict::Unrun(no_pin(lane.tools, pins).unwrap());
+                assert_eq!(rendered(pins, &unrun).0, Some("UNRUN"), "{pins:?}");
+                for verdict in [Verdict::Pass, Verdict::Fail("\"a\"".into())] {
+                    let (found, line) = rendered(pins, &verdict);
+                    assert_eq!(found, None, "{line:?}");
+                }
+            }
+            let own: Vec<_> = PINS
+                .iter()
+                .copied()
+                .filter(|p| lane.tools.contains(&p.0))
+                .collect();
+            assert_eq!(
+                rendered(&own, &Verdict::Pass).0,
+                Some("pass"),
+                "{}",
+                lane.name
+            );
+            let tabbed: Vec<_> = own
+                .iter()
+                .map(|(t, v)| (*t, if *t == unpinned { "6.11.0\t" } else { *v }))
+                .collect();
+            assert_eq!(rendered(&tabbed, &Verdict::Pass).0, None, "{}", lane.name);
+        }
     }
 
     #[test]
@@ -557,13 +647,13 @@ mod tests {
         );
         assert_eq!(no_pin(&["kani", "cbmc"], PINS), None);
         let only_kani = [("kani", "0.68.0")];
-        let cbmc = probe_cause(&["kani", "cbmc"], &only_kani, Some(PROBE), "");
+        let cbmc = probe_cause(&["kani", "cbmc"], &only_kani, Some(PROBE), Place::Probe);
         assert_eq!(cbmc, Some("no pin for cbmc".to_string()));
         let run = probe_cause(
             &["kani", "cbmc"],
             PINS,
             Some("Kani Rust Verifier 0.68.0\n"),
-            RUN_OUTPUT,
+            Place::Run,
         );
         let absent = "cbmc absent from the command's standard output";
         assert_eq!(run, Some(absent.to_string()));
@@ -658,7 +748,8 @@ mod tests {
     }
 
     /// The rows of the ledger as text: each row from its id line to the next row's start or the rows' end, so a
-    /// reader of one row reads no other. Each row holds exactly one `kind` line, which the caller's filters read.
+    /// reader of one row reads no other. Each row holds exactly one `kind` line, which the caller's filters read,
+    /// and no two rows share an id.
     fn ledger_rows(ledger: &str) -> Vec<(&str, &str)> {
         let rows = ledger.split_once("\"rows\": [").unwrap().1;
         let rows = rows.split_once("\n ],\n").unwrap().0;
@@ -670,7 +761,24 @@ mod tests {
             assert_eq!(kinds, 1, "one kind line in {text}");
             (id.split('"').next().unwrap(), text)
         };
-        fragments.into_iter().map(row).collect()
+        let rows: Vec<(&str, &str)> = fragments.into_iter().map(row).collect();
+        for (n, (id, _)) in rows.iter().enumerate() {
+            assert!(
+                rows[..n].iter().all(|(other, _)| other != id),
+                "the row id {id} twice"
+            );
+        }
+        rows
+    }
+
+    /// A row of another kind under a harness row's id is refused by the reader, which would give the first.
+    #[test]
+    #[should_panic(expected = "the row id i6-fencing twice")]
+    fn the_ledger_reader_refuses_two_rows_with_one_id() {
+        let ledger = include_str!("../../../verification/ledger.json");
+        let doubled = ledger.replacen("\"id\": \"model-code-link\"", "\"id\": \"i6-fencing\"", 1);
+        assert_ne!(doubled, ledger);
+        ledger_rows(&doubled);
     }
 
     /// A row with a second `kind` line is refused by the reader, whose filters read that line.
@@ -699,15 +807,10 @@ mod tests {
     fn each_row_has_one_lane_and_each_lane_pins_its_rows_cover_count() {
         let ledger = include_str!("../../../verification/ledger.json");
         let rows = ledger_rows(ledger);
-        let of_kind = |kind: &str| -> Vec<(&str, &str)> {
-            let line = format!("\n   \"kind\": \"{kind}\"");
-            rows.iter()
-                .copied()
-                .filter(|(_, text)| text.contains(&line))
-                .collect()
-        };
         for (kind, model) in [("harness", false), ("model", true)] {
-            let mut ids: Vec<&str> = of_kind(kind).iter().map(|(id, _)| *id).collect();
+            let line = format!("\n   \"kind\": \"{kind}\"");
+            let of_kind = rows.iter().filter(|(_, text)| text.contains(&line));
+            let mut ids: Vec<&str> = of_kind.map(|(id, _)| *id).collect();
             let lanes = LANES
                 .iter()
                 .filter(|l| matches!(l.tool, Tool::Model { .. }) == model);
@@ -737,20 +840,18 @@ mod tests {
         }
     }
 
-    /// Reads `proofs` as text and returns the attribute run and body of the function `harness`, or its
-    /// refusals. The attribute run is the consecutive lines above the header line `fn <harness>() {` that start
-    /// with `#[`; one blank line between the run and the header is passed over and two end it, so an attribute
-    /// above two blank lines or a comment line over the run is unread. The body is a textual slice: it ends at
-    /// the first literal line feed, closing brace, line feed after the header line, or at once where the header
-    /// line is followed directly by a line that is a closing brace (an empty body). The helper requires one
-    /// header, exactly one proof attribute in the run with only lines that start `#[kani::unwind(` beside it,
-    /// and the name once in `proofs`. A configuration on a run line of its own is refused; one behind the
-    /// unwind prefix on the same line is accepted, since the line starts with that prefix. A proof line moved
-    /// apart from the run, or inside a block comment that closes on a line of its own, is refused; a block
-    /// comment that closes at the end of an unwind line keeps the commented proof line in the run and is
-    /// accepted. Hiding the whole item (inside a block comment, or behind a disabled configuration above a
-    /// blank or comment line) is accepted, and so is a proof in another file in every hiding layout: the
-    /// runner's rule 8 judges what the prover's filter matched at run time.
+    /// Finds the function `harness` in `proofs`, read as text, and gives its attribute run and body, or the
+    /// refusals it found. The attribute run is the consecutive lines that start with `#[` above the header line
+    /// `fn <harness>() {`. The scan skips one blank line between the run and the header and stops at a second
+    /// blank line or at a comment line, so an attribute above either stands outside the run. The body is a
+    /// textual slice that ends at the first `\n}\n` after the header line, or at once where the header line is
+    /// followed directly by a closing-brace line (an empty body). The helper requires one header, exactly one
+    /// proof attribute in the run, at most one run line that is exactly `#[kani::unwind(<n>)]` for digits `n`,
+    /// and the name once in `proofs`. It refuses any other run line whole, such as a configuration, a comment's
+    /// end or text behind an unwind attribute on its line, and a proof line apart from the run or inside a block
+    /// comment. A whole item hidden inside a block comment or behind a disabled configuration passes the helper;
+    /// at run time the prover's filter then matches no harness, which rule 6 reads as an incomplete run, unless
+    /// another proof's qualified path holds the name.
     fn enrolled_harness<'a>(
         proofs: &'a str,
         harness: &str,
@@ -778,13 +879,17 @@ mod tests {
         let proof = concat!("#[kani", "::proof]");
         let mut refusals = Vec::new();
         for line in &run {
-            if *line != proof && !line.starts_with("#[kani::unwind(") {
+            if *line != proof && unwind_of(line).is_none() {
                 refusals.push(format!("{harness}: the attribute {line}"));
             }
         }
         let proofs_in_run = run.iter().filter(|line| **line == proof).count();
         if proofs_in_run != 1 {
             refusals.push(format!("{harness}: {proofs_in_run} proof attributes"));
+        }
+        let unwinds = run.iter().filter_map(|line| unwind_of(line)).count();
+        if unwinds > 1 {
+            refusals.push(format!("{harness}: {unwinds} unwind attributes"));
         }
         let named = proofs.matches(harness).count();
         if named != 1 {
@@ -797,12 +902,43 @@ mod tests {
         }
     }
 
+    fn unwind_of(line: &str) -> Option<&str> {
+        let n = line.strip_prefix("#[kani::unwind(")?.strip_suffix(")]")?;
+        (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(n)
+    }
+
+    /// Locates the members of `key` in `row` by the opening `\n   "<key>": {` and the next closing `\n   }`,
+    /// the indent of a row's own objects, so a reader of one object reads no sibling. `Err` where the opening
+    /// occurs no time or more than once, or the object has no closing line.
+    fn object<'a>(row: &'a str, id: &str, key: &str) -> Result<&'a str, String> {
+        let header = format!("\n   \"{key}\": {{");
+        match row.matches(&header).count() {
+            0 => Err(format!("{id}: no {key}")),
+            1 => {
+                let members = row.split_once(&header).unwrap().1;
+                let members = members.split_once("\n   }").map(|(members, _)| members);
+                members.ok_or_else(|| format!("{id}: an open {key}"))
+            }
+            n => Err(format!("{id}: {n} {key} objects")),
+        }
+    }
+
+    /// Locates the text of the member `name` in `members` by its opening `\n    "<name>": "`, to the end of
+    /// `members`. `Err` where the opening occurs no time or more than once.
+    fn member<'a>(members: &'a str, id: &str, name: &str) -> Result<&'a str, String> {
+        let line = format!("\n    \"{name}\": \"");
+        match members.matches(&line).count() {
+            0 => Err(format!("{id}: no {name}")),
+            1 => Ok(members.split_once(&line).unwrap().1),
+            n => Err(format!("{id}: {n} {name} members")),
+        }
+    }
+
     /// The source oracle of one Kani lane: its harness in `proofs`, read as text by `enrolled_harness`, held to
-    /// the lane and to its ledger rows, each row's text bounded to the row. It checks the cover count, the
-    /// unwind setting of the first run line that starts `#[kani::unwind(` (the raw text between that prefix and
-    /// a final `)]`), the number of assumptions, each row's mutant message as a text match of the quoted message
-    /// followed by a line feed, once in the body, and each row's fixed statement block once, line by line with
-    /// the lines trimmed.
+    /// the lane and to its ledger rows, each row's text bounded to the row and each field to its own object. It
+    /// checks the cover count, the unwind setting of the run's unwind line, the number of assumptions, each
+    /// row's mutant message as the quoted message, once in the body, and each row's fixed statement block once,
+    /// line by line with the lines trimmed.
     fn harness_text_cause(proofs: &str, ledger: &str, lane: &Lane) -> Result<(), String> {
         let Tool::Kani {
             harness, covers, ..
@@ -814,9 +950,7 @@ mod tests {
         if body.matches("kani::cover!(").count() != covers as usize {
             return Err(format!("{harness}: the cover count"));
         }
-        let unwind = run
-            .iter()
-            .find_map(|line| line.strip_prefix("#[kani::unwind(")?.strip_suffix(")]"));
+        let unwind = run.iter().find_map(|line| unwind_of(line));
         let loops = unwind.map_or("no loop".to_string(), |n| format!("unwind {n}"));
         let assumptions = match body.matches("kani::assume(").count() {
             0 => "no assumption".to_string(),
@@ -832,23 +966,13 @@ mod tests {
         let held: Vec<&str> = body.lines().map(str::trim).collect();
         for id in lane.rows {
             let row = ledger_row(ledger, id).ok_or_else(|| format!("{id}: no row"))?;
-            let field = |key: &str| {
-                row.split_once(&format!("\n   \"{key}\": {{"))
-                    .map(|(_, rest)| rest)
-            };
-            let mutant = field("mutant").ok_or_else(|| format!("{id}: no mutant"))?;
-            let expect = mutant
-                .split_once("\"expect\": \"")
-                .ok_or_else(|| format!("{id}: no expect"))?;
-            let message = format!("\"{}\"\n", expect.1.split('"').next().unwrap());
+            let expect = member(object(row, id, "mutant")?, id, "expect")?;
+            let message = format!("\"{}\"", expect.split('"').next().unwrap());
             if body.matches(&message).count() != 1 {
                 return Err(format!("{id}: the message in {harness}"));
             }
-            let statement = field("statement").ok_or_else(|| format!("{id}: no statement"))?;
-            let text = statement
-                .split_once("\"text\": \"")
-                .ok_or_else(|| format!("{id}: no text"))?;
-            let (mut json, mut block) = (text.1.chars(), String::new());
+            let text = member(object(row, id, "statement")?, id, "text")?;
+            let (mut json, mut block) = (text.chars(), String::new());
             loop {
                 match json.next().ok_or_else(|| format!("{id}: an open text"))? {
                     '"' => break,
@@ -859,6 +983,9 @@ mod tests {
                     plain => block.push(plain),
                 }
             }
+            if block.trim().is_empty() {
+                return Err(format!("{id}: an empty text"));
+            }
             let fixed: Vec<&str> = block.lines().map(str::trim).collect();
             let places = held.windows(fixed.len()).filter(|lines| *lines == fixed);
             if places.count() != 1 {
@@ -868,8 +995,7 @@ mod tests {
         Ok(())
     }
 
-    /// The source oracle holds at the head, and a ledger whose identity row lacks its statement and its mutant
-    /// fails it on that row, where a reader of the ledger's tail would read the state row's text.
+    /// The source oracle holds at the head, and each of its checks refuses its own change.
     #[test]
     fn each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
@@ -882,62 +1008,78 @@ mod tests {
                 lane.name
             );
         }
-        // Each check of the oracle refuses its own change, and the row's text is bounded: a ledger whose
-        // identity row lacks its statement, or its statement and its mutant, fails on that row, where a reader
-        // of the ledger's tail would read the state row's text.
-        let kani_i2 = LANES.iter().find(|l| l.name == "kani-i2").unwrap();
-        let identity = ledger_row(ledger, "i2-operation-identity").unwrap();
-        let cut = |keys: &[&str]| {
-            let (mut kept, mut skipping) = (String::new(), false);
-            for line in identity.split_inclusive('\n') {
-                if keys
-                    .iter()
-                    .any(|key| line.starts_with(&format!("   \"{key}\": {{")))
-                {
-                    skipping = true;
-                } else if !skipping {
-                    kept.push_str(line);
-                }
-                if skipping && (line == "   },\n" || line == "   }\n") {
-                    skipping = false;
-                }
-            }
-            assert!(
-                keys.iter().all(|key| !kept.contains(&format!("\"{key}\""))),
-                "{kept}"
-            );
-            ledger.replacen(identity, &kept, 1)
+        // The row's text is bounded to the row and each field to its object: a ledger whose identity row has
+        // its statement, or its statement and its mutant, under another key, or a field that moved to a later
+        // sibling, fails on that row, where a reader of the ledger's or the row's tail would read another text.
+        let (kani_i2, id) = (&LANES[0], "i2-operation-identity");
+        let identity = ledger_row(ledger, id).unwrap();
+        let in_row = |changed: &str| {
+            assert_ne!(changed, identity);
+            harness_text_cause(proofs, &ledger.replacen(identity, changed, 1), kani_i2)
         };
-        for (keys, cause) in [
-            (&["statement"][..], "i2-operation-identity: no statement"),
-            (&["statement", "mutant"], "i2-operation-identity: no mutant"),
-        ] {
-            let lacking = cut(keys);
-            let found = harness_text_cause(proofs, &lacking, kani_i2);
-            assert_eq!(found, Err(cause.to_string()), "{keys:?}");
-        }
+        let renamed = |keys: &[&str]| {
+            let mut changed = identity.to_string();
+            for key in keys {
+                let header = format!("\n   \"{key}\": {{");
+                assert_eq!(changed.matches(&header).count(), 1, "{key}");
+                changed = changed.replacen(&header, &format!("\n   \"{key}_cut\": {{"), 1);
+            }
+            changed
+        };
+        let no = |what: &str| Err(format!("{id}: {what}"));
+        assert_eq!(in_row(&renamed(&["statement"])), no("no statement"));
+        assert_eq!(in_row(&renamed(&["statement", "mutant"])), no("no mutant"));
+        let (mutant, statement) = (
+            object(identity, id, "mutant"),
+            object(identity, id, "statement"),
+        );
+        let (mutant, statement) = (mutant.unwrap(), statement.unwrap());
+        // The member moves under another name, and its line stands in a later sibling object.
+        let moved = |members: &str, line: &str, renamed: &str, before: &str| {
+            let tail = &members[members.find(line).unwrap()..];
+            let later = format!("\n   \"later\": {{{tail}\n   }},\n   \"{before}\":");
+            let changed = identity.replacen(&format!("\n   \"{before}\":"), &later, 1);
+            changed.replacen(members, &members.replacen(line, renamed, 1), 1)
+        };
+        let (expect, text) = ("\n    \"expect\": \"", "\n    \"text\": \"");
+        let away = moved(mutant, expect, "\n    \"outcome\": \"", "oracle");
+        assert_eq!(in_row(&away), no("no expect"));
+        let away = moved(statement, text, "\n    \"body\": \"", "judge");
+        assert_eq!(in_row(&away), no("no text"));
+        let doubled = |key: &str, members: &str| {
+            let header = format!("\n   \"{key}\": {{");
+            identity.replacen(&header, &format!("{header}{members}\n   }},{header}"), 1)
+        };
+        assert_eq!(in_row(&doubled("mutant", mutant)), no("2 mutant objects"));
+        assert_eq!(
+            in_row(&doubled("statement", statement)),
+            no("2 statement objects")
+        );
+        let empty = format!(
+            "{}\"",
+            &statement[..statement.find(text).unwrap() + text.len()]
+        );
+        assert_eq!(
+            in_row(&identity.replacen(statement, &empty, 1)),
+            no("an empty text")
+        );
         let header = "\nfn kani_i2_operation_identity() {\n";
         let (above, body) = proofs.split_once(header).unwrap();
         let state = ledger_row(ledger, "i2-operation-state").unwrap();
-        let expect = state.split_once("\"mutant\"").unwrap().1;
-        let message = expect
-            .split_once("\"expect\": \"")
-            .unwrap()
-            .1
-            .split('"')
-            .next()
-            .unwrap();
+        let state_mutant = object(state, "i2-operation-state", "mutant").unwrap();
+        let expect = member(state_mutant, "i2-operation-state", "expect").unwrap();
+        let message = expect.split('"').next().unwrap();
         let message_line = body
             .lines()
             .find(|l| l.contains(&format!("\"{message}\"")))
             .unwrap();
-        let statement = identity.split_once("\"statement\": {").unwrap().1;
-        let text = statement.split_once("\"text\": \"").unwrap().1;
-        let first = text
+        let first = member(statement, id, "text")
+            .unwrap()
             .split("\\n")
             .find(|l| !l.contains('"') && !l.trim().is_empty())
             .unwrap();
         let harness = "kani_i2_operation_identity";
+        let one_line = format!("    assert!(true, \"{message}\");\n");
         for (changed, cause) in [
             (
                 body.replacen("kani::cover!(", "kani::cover_none!(", 1),
@@ -952,6 +1094,10 @@ mod tests {
                 format!("i2-operation-state: the message in {harness}"),
             ),
             (
+                format!("{one_line}{body}"),
+                format!("i2-operation-state: the message in {harness}"),
+            ),
+            (
                 body.replacen(first.trim(), &format!("{} // changed", first.trim()), 1),
                 format!("i2-operation-identity: the fixed block in {harness}"),
             ),
@@ -963,6 +1109,12 @@ mod tests {
                 "{cause}"
             );
         }
+        let unwind = "\n#[kani::unwind(75)]";
+        assert_eq!(above.matches(unwind).count(), 1);
+        let unwound = above.replacen(unwind, "\n#[kani::unwind(76)]", 1);
+        let text = format!("{unwound}{header}{body}");
+        let bounds = format!("{harness}: the bounds text , unwind 76, 2 assumptions");
+        assert_eq!(harness_text_cause(&text, ledger, kani_i2), Err(bounds));
     }
 
     #[test]
@@ -1018,10 +1170,24 @@ mod tests {
             enrolled_harness(&open, "h").err(),
             Some(vec!["h: no closing brace".to_string()])
         );
-        let unwound =
-            format!("{proof}\n#[kani::unwind(3)] #[cfg(any())]\nfn h() {{\n    work();\n}}\n");
+        let unwound = format!("{proof}\n#[kani::unwind(3)]\nfn h() {{\n    work();\n}}\n");
         let (run, _) = enrolled_harness(&unwound, "h").unwrap();
-        assert_eq!(run[1], "#[kani::unwind(3)] #[cfg(any())]");
+        assert_eq!(run[1], "#[kani::unwind(3)]");
+        for line in [
+            "#[kani::unwind(3)] #[cfg(any())]",
+            "#[kani::unwind(75)] */",
+            "#[kani::unwind(75)] // note",
+            "#[kani::unwind()]",
+            "#[kani::unwind(x)]",
+            "#[kani::unwind(3 )]",
+        ] {
+            let text = format!("{proof}\n{line}\nfn h() {{\n    work();\n}}\n");
+            let refusal = Some(vec![format!("h: the attribute {line}")]);
+            assert_eq!(enrolled_harness(&text, "h").err(), refusal, "{line}");
+        }
+        let twice = format!("{proof}\n#[kani::unwind(3)]\n#[kani::unwind(3)]\nfn h() {{\n}}\n");
+        let unwinds = Some(vec!["h: 2 unwind attributes".to_string()]);
+        assert_eq!(enrolled_harness(&twice, "h").err(), unwinds);
         let one_blank = format!("{proof}\n\nfn h() {{\n    work();\n}}\n");
         assert!(enrolled_harness(&one_blank, "h").is_ok());
         let none = Some(vec!["h: 0 proof attributes".to_string()]);
@@ -1029,11 +1195,11 @@ mod tests {
         assert_eq!(enrolled_harness(&two_blanks, "h").err(), none);
         let commented = format!("{proof}\n// note\nfn h() {{\n    work();\n}}\n");
         assert_eq!(enrolled_harness(&commented, "h").err(), none);
-        // A known limit, stated in the decision entry: a block comment that closes at the end of an unwind
-        // line keeps the commented proof line in the run.
+        // A block comment that closes at the end of an unwind line leaves that line out of the exact form.
         let closed_on_unwind =
-            format!("/*\n{proof}\n#[kani::unwind(3)] */\nfn h() {{\n    work();\n}}\n");
-        assert!(enrolled_harness(&closed_on_unwind, "h").is_ok());
+            format!("/*\n{proof}\n#[kani::unwind(75)] */\nfn h() {{\n    work();\n}}\n");
+        let refusal = Some(vec!["h: the attribute #[kani::unwind(75)] */".to_string()]);
+        assert_eq!(enrolled_harness(&closed_on_unwind, "h").err(), refusal);
     }
 
     #[test]
@@ -1081,26 +1247,54 @@ mod tests {
         assert!(holds_proof_attribute(concat!("#[kani", "::proof]")));
     }
 
-    #[test]
-    fn no_file_of_the_runner_or_under_verification_holds_the_proof_attributes_text() {
-        /// Each regular file under `dir`, by each entry's own file type: a plain directory is entered, a link
-        /// is neither entered nor read.
-        fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let entry = entry.unwrap();
-                let kind = entry.file_type().unwrap();
-                if kind.is_dir() {
-                    files(&entry.path(), found);
-                } else if kind.is_file() {
-                    found.push(entry.path());
-                }
+    /// Lists each regular file under `dir` by each entry's own file type: the walk enters a plain directory,
+    /// lists a regular file and ends at any other entry, a link or a special file, with that entry's path,
+    /// unfollowed. The walk reads a tree that no other process changes while it runs.
+    fn regular_files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), PathBuf> {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                regular_files(&entry.path(), found)?;
+            } else if kind.is_file() {
+                found.push(entry.path());
+            } else {
+                return Err(entry.path());
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_artifact_walk_lists_regular_files_and_ends_at_a_link_with_its_path() {
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("formal-walk-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (sub, file, link) = (dir.join("sub"), dir.join("sub/a.rs"), dir.join("sub/link"));
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let mut found = Vec::new();
+        assert_eq!(regular_files(&dir, &mut found), Ok(()));
+        assert_eq!(found, std::slice::from_ref(&file));
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        assert_eq!(regular_files(&dir, &mut Vec::new()), Err(link.clone()));
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_file_of_the_runner_or_under_verification_holds_the_proof_attributes_text() {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let root = crate_dir.parent().and_then(Path::parent).unwrap();
         let (mut found, mut sources) = (Vec::new(), 0);
         for dir in [crate_dir, &root.join("verification"), &root.join(".cargo")] {
-            files(dir, &mut found);
+            let walked = regular_files(dir, &mut found);
+            walked.unwrap_or_else(|path| {
+                panic!("{} is no directory or regular file", path.display())
+            });
         }
         for path in &found {
             let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
@@ -1311,12 +1505,60 @@ mod tests {
         assert!(!line.contains('\0'), "{line:?}");
         let end = "; 7 covers] kani unpinned cbmc 6.11.0: UNRUN no pin for kani";
         assert!(line.ends_with(end), "{line}");
-        let cbmc = pins("tools:\n  - kani 0.68.0\n  - cbmc 6.11.0\0\n");
-        assert_eq!(
-            no_pin(lane.tools, &cbmc),
-            Some("no pin for cbmc".to_string())
-        );
-        assert!(!prefix(lane, &cbmc).contains('\0'));
+        for control in ["\0", "\t", "\u{1}", "\u{85}"] {
+            let project = format!("tools:\n  - kani 0.68.0\n  - cbmc 6.11.0{control}\n");
+            let cbmc = pins(&project);
+            assert_eq!(cbmc, [("kani", "0.68.0")], "{control:?}");
+            let line = prefix(lane, &cbmc);
+            assert!(!line.contains(char::is_control), "{line:?}");
+        }
+    }
+
+    /// The pin file goes through `plain`, the guard of the manifests' read: `project`, the one read of the pin
+    /// file in `main` for every mode, gives the text of a regular file below the root, and an empty text, so no
+    /// pin, for a link, a directory, a linked directory on the path; `plain` refuses a path that is not
+    /// relative and plain, the canonical path of a file outside the root among them.
+    #[cfg(unix)]
+    #[test]
+    fn the_pin_file_is_read_only_as_a_plain_file_below_the_root() {
+        use std::os::unix::fs::symlink;
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let name = format!("formal-plain-{}-{nanos}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("verification")).unwrap();
+        let (real, pinned) = (dir.join("real.yaml"), "tools:\n  - kani 0.67.9\n");
+        std::fs::write(&real, pinned).unwrap();
+        let outside = std::env::temp_dir().join(format!("{name}.yaml"));
+        std::fs::write(&outside, pinned).unwrap();
+        let outside = outside.canonicalize().unwrap();
+        symlink(&real, dir.join(PROJECT)).unwrap();
+        assert_eq!(project(&dir), "", "a link");
+        std::fs::remove_file(dir.join(PROJECT)).unwrap();
+        std::fs::create_dir(dir.join(PROJECT)).unwrap();
+        assert_eq!(project(&dir), "", "a directory");
+        std::fs::remove_dir(dir.join(PROJECT)).unwrap();
+        std::fs::write(dir.join(PROJECT), pinned).unwrap();
+        assert_eq!(project(&dir), pinned);
+        assert_eq!(pins(&project(&dir)), [("kani", "0.67.9")]);
+        assert_eq!(plain(&dir, "real.yaml").as_deref(), Some(pinned));
+        for path in [
+            outside.to_str().unwrap(),
+            "verification/../real.yaml",
+            "./real.yaml",
+        ] {
+            assert_eq!(plain(&dir, path), None, "{path}");
+        }
+        let other = dir.join("other");
+        std::fs::rename(dir.join("verification"), &other).unwrap();
+        symlink(&other, dir.join("verification")).unwrap();
+        assert_eq!(project(&dir), "", "a linked directory on the path");
+        std::fs::remove_file(other.join("project.yaml")).unwrap();
+        std::fs::remove_dir(&other).unwrap();
+        std::fs::remove_file(dir.join("verification")).unwrap();
+        std::fs::remove_file(&real).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_file(&outside).unwrap();
     }
 
     #[test]
