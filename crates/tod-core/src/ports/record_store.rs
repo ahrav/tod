@@ -1173,6 +1173,7 @@ impl Mint {
                     task.state = TaskState::Running;
                     task.fencing_token = token(u64::MAX);
                     (task.exposed, task.read_private) = (true, true);
+                    task.woken = true;
                 }
                 Record::Task(task)
             }
@@ -1521,15 +1522,19 @@ fn touched(record: &Record) -> Record {
 fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
     match record.clone() {
         Record::Task(task) => [
-            (TaskState::Waiting, (true, false)),
-            (TaskState::Done, (false, true)),
-            (TaskState::Cancelled, (task.exposed, task.read_private)),
+            (TaskState::Waiting, (true, false, !task.woken)),
+            (TaskState::Done, (false, true, task.woken)),
+            (
+                TaskState::Cancelled,
+                (task.exposed, task.read_private, task.woken),
+            ),
         ]
-        .map(|(state, (exposed, read_private))| {
+        .map(|(state, (exposed, read_private, woken))| {
             Record::Task(Task {
                 state,
                 exposed,
                 read_private,
+                woken,
                 ..task.clone()
             })
         })
@@ -2177,6 +2182,17 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             let flips = [
                 Task {
                     exposed: !last.exposed,
+                    ..last.clone()
+                },
+                Task {
+                    exposed: !last.exposed,
+                    read_private: !last.read_private,
+                    ..last.clone()
+                },
+                Task {
+                    exposed: !last.exposed,
+                    read_private: !last.read_private,
+                    woken: !last.woken,
                     ..last.clone()
                 },
                 Task {
@@ -6849,6 +6865,8 @@ mod tests {
         SizesOnlyInserts,
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
+        TaskKeepsItsBitBesideItsState,
+        TaskWritesItsBitAloneOnce,
         ConnectionLoses(Lost),
         DisputedClaimKeptAsVerified,
         KeepsTheLow63BitsOf(Wide),
@@ -6875,6 +6893,7 @@ mod tests {
         State,
         Exposed,
         ReadPrivate,
+        Woken,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6985,6 +7004,9 @@ mod tests {
         stale: Mutex<BTreeMap<Key, Vec<IndexEntry>>>,
         /// The index entries of each put of a refused commit, which `WithKeepsARefusedEntry` matches on.
         refused: Mutex<Vec<(Key, Vec<IndexEntry>)>>,
+        /// `flipped` tracks task keys whose successful commit changed `woken` while preserving `state`, `exposed`,
+        /// and `read_private`.
+        flipped: Mutex<Vec<Key>>,
         /// The `Source` rows the faults that keep a row's version hold, by key.
         sources: Mutex<BTreeMap<Key, Versioned>>,
         /// Whether the handle has refused a commit with `Unavailable`.
@@ -7012,6 +7034,7 @@ mod tests {
                 stray: None,
                 stale: Mutex::new(BTreeMap::new()),
                 refused: Mutex::new(Vec::new()),
+                flipped: Mutex::new(Vec::new()),
                 sources: Mutex::new(BTreeMap::new()),
                 stopped: Mutex::new(false),
                 peer: None,
@@ -7538,6 +7561,7 @@ mod tests {
                                 Kept::State => task.state = old.state,
                                 Kept::Exposed => task.exposed = old.exposed,
                                 Kept::ReadPrivate => task.read_private = old.read_private,
+                                Kept::Woken => task.woken = old.woken,
                             }
                         }
                         put
@@ -7588,6 +7612,51 @@ mod tests {
                         guards,
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
+                }
+                Fault::TaskKeepsItsBitBesideItsState => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                            && task.state == old.state
+                        {
+                            task.woken = old.woken;
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::TaskWritesItsBitAloneOnce => {
+                    let mut flipped = self.flipped.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut first = Vec::new();
+                    let mut keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let key = put.key();
+                        let old = held(&key).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                            && (task.state, task.exposed, task.read_private)
+                                == (old.state, old.exposed, old.read_private)
+                            && task.woken != old.woken
+                        {
+                            if flipped.contains(&key) {
+                                task.woken = old.woken;
+                            } else {
+                                first.push(key);
+                            }
+                        }
+                        put
+                    };
+                    let kept = puts.iter().map(&mut keeping).collect::<Vec<_>>();
+                    let outcome = commit(guards, &kept);
+                    if outcome.is_ok() {
+                        flipped.extend(first);
+                    }
+                    Some(outcome)
                 }
                 Fault::KeepsTheLow63BitsOf(wide) => {
                     let low = |millis: u64| millis & (u64::MAX >> 1);
@@ -8852,6 +8921,27 @@ mod tests {
     #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
     fn the_first_suite_catches_a_task_that_keeps_its_facts_beside_its_state() {
         run_first_faulty(Fault::TaskKeepsItsFactsBesideItsState);
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the state it was put in")]
+    fn the_first_suite_catches_a_task_that_keeps_its_first_woken() {
+        run_first_faulty(Fault::TaskKeepsItsFirst(Kept::Woken));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
+    fn the_first_suite_catches_a_task_that_keeps_its_bit_beside_its_state() {
+        run_first_faulty(Fault::TaskKeepsItsBitBesideItsState);
+    }
+
+    /// For each task key, `Fault::TaskWritesItsBitAloneOnce` permits the first successfully committed change to
+    /// `woken` that preserves `state`, `exposed`, and `read_private`, and stores the held `woken` in each later
+    /// such put.
+    #[test]
+    #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
+    fn the_first_suite_catches_a_task_whose_bit_a_put_changes_alone_once() {
+        run_first_faulty(Fault::TaskWritesItsBitAloneOnce);
     }
 
     #[test]

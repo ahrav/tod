@@ -2278,6 +2278,34 @@ fn a_repeated_registration_checks_its_lease_again_after_a_peer_raises_the_token(
 }
 
 #[test]
+fn registration_returns_the_wait_completed_by_a_concurrent_finish() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    rig.take_in(arrival("complete").with_correlation_id(correlation));
+    let request = wait_on(correlation, START + 50);
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let (finisher, held, wait) = (rig.other_worker(), lease.clone(), request.clone());
+    store.before_commit(move || {
+        let finish = Step::new(vec![], vec![wait], vec![], StepEnd::Finish);
+        assert_eq!(finisher.commit_step(&held, finish), Ok(()));
+    });
+
+    assert_eq!(
+        kernel.register_wait(&lease, request),
+        Ok(WaitState::Completed)
+    );
+    assert_eq!(store.ran().before_commit, 1);
+    assert_eq!(
+        store.commit_attempts(),
+        [Err(CommitError::Conflict(Key::Task(lease.task)))]
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
+    assert_eq!(rig.wait(correlation).state, WaitState::Completed);
+}
+
+#[test]
 fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
     for intent in [false, true] {
         let rig = Rig::new();
@@ -3808,8 +3836,8 @@ const NO_SCAN: &str = "no_verb_scans_a_record_kind";
 /// Every serving verb answers over a store whose `scan` panics, beside bystander rows of every kind: intake
 /// with a repeat inside one read and a key stored before it, health, an early completion at registration, a
 /// park behind an `Open` wait of its task, a finish with one `Confirmed` operation and no `Open` wait, and a
-/// cancel of another task. One registration runs over a hooked store whose commit record the case reads, and
-/// two refused calls stand inside the refusal helper.
+/// cancel of another task. One registration runs over a hooked store whose commit record the case reads, with
+/// the task's row and the wait as its puts, and two refused calls stand inside the refusal helper.
 #[test]
 fn no_verb_scans_a_record_kind() {
     let seed = tod_seed();
@@ -3891,8 +3919,8 @@ fn no_verb_scans_a_record_kind() {
     let recorded: Vec<Vec<Key>> = locked(&committed).iter().map(keys_of).collect();
     assert_eq!(
         recorded,
-        vec![vec![Key::Wait(open)]],
-        "{run}: the wait's commit"
+        vec![vec![Key::Task(first.task), Key::Wait(open)]],
+        "{run}: the registration's commit puts its task's row and the wait"
     );
     assert_eq!((hooked.ran().recorded, hooked.records().commits()), (1, 1));
 
