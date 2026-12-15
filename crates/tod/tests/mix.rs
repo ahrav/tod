@@ -2049,6 +2049,7 @@ mod mix {
             let subject = |s: u64| SubjectId::mint(at, draw(504 + s)).expect("a subject");
             let source = |s: u64| SourceId::new(&format!("mix-source-{s}")).expect("a source");
             let mix = &mix::events(0)[..count];
+            let intake = ConnectionId::new("intake").expect("a label");
             let mut events = Vec::new();
             let mut cursors = BTreeMap::new();
             for (i, event) in (0_u64..).zip(mix) {
@@ -2070,8 +2071,7 @@ mod mix {
                 );
                 record.subjects = vec![subject(event.subject)];
                 record.task = Some(task(event.task));
-                let intake = ConnectionId::new("intake").expect("a label");
-                record.delivered_by = DeliveredBy::Connection(intake);
+                record.delivered_by = DeliveredBy::Connection(intake.clone());
                 record.correlation_id = event.correlated.then(|| {
                     CorrelationId::mint(time, draw(2_505 + 2 * i)).expect("a correlation id")
                 });

@@ -1028,12 +1028,8 @@ mod acceptance {
                     named, committed,
                     "the outcomes name each committed event once"
                 );
-                let stamped = world
-                    .events()
-                    .into_iter()
-                    .filter(|e| e.delivered_by == stamp());
-                let every = distinct + 3 + raced.len();
-                assert_eq!(stamped.count(), every, "each event names the connection");
+                let stamped = world.events().iter().all(|e| e.delivered_by == stamp());
+                assert!(stamped, "each event names the connection");
             });
         }
 
@@ -1550,15 +1546,8 @@ mod acceptance {
                         "each source's event under the shared key holds its own bytes"
                     );
                     assert_eq!(world.events().len(), count + 1);
-                    let stamped = world
-                        .events()
-                        .into_iter()
-                        .filter(|e| e.delivered_by == stamp());
-                    assert_eq!(
-                        stamped.count(),
-                        count + 1,
-                        "each event names the connection"
-                    );
+                    let stamped = world.events().iter().all(|e| e.delivered_by == stamp());
+                    assert!(stamped, "each event names the connection");
                     assert_eq!(
                         world.acked(&peer),
                         peer_acked,

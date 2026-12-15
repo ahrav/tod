@@ -3240,8 +3240,7 @@ mod acceptance {
             let refused = (1..=17).find(|&past| !admits(past));
             let past =
                 refused.expect("intake refuses an arrival that passes the body even unbound") - 1;
-            let pinned = "intake admits no arrival whose bound event passes the body";
-            assert_eq!(past, 0, "{pinned}");
+            assert_eq!(past, 0, "intake admits no bound event past the body");
             past
         }
 
@@ -5252,7 +5251,7 @@ mod acceptance {
 
         /// `commit_step` replaces an `Intended` operation's payload with the matching step effect's payload.
         /// For a sent operation, `commit_step` commits the step's mark and leaves the operation row and the
-        /// blob store unchanged.
+        /// blob store unchanged. `commit_step` keeps the event's `delivered_by` value when it marks the event `Handled`.
         fn reworded_ahead(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -5275,10 +5274,15 @@ mod acceptance {
             assert_eq!(sent, Ok(OperationState::Confirmed));
             let confirmed = fx.rig.row(&Key::Operation(operation));
             let second = fx.event("second", Some(lease.task), None);
+            let mut unrecorded = fx.rig.event(second);
+            unrecorded.delivered_by = DeliveredBy::Unrecorded;
+            fx.rig.put(Record::Event(unrecorded));
             let later = fx.effect("comment", "a wording after the send");
             let step = proceed(vec![second], vec![later.clone()]);
             assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
             assert_eq!(fx.rig.event_status(second), EventStatus::Handled);
+            let kept = fx.rig.event(second).delivered_by;
+            assert_eq!(kept, DeliveredBy::Unrecorded, "the step keeps what it read");
             assert_eq!(
                 fx.rig.row(&Key::Operation(operation)),
                 confirmed,

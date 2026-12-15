@@ -18,7 +18,7 @@ pub const INTAKE_CONNECTION: &str = "intake";
 
 #[must_use]
 pub fn intake_connection() -> ConnectionId {
-    ConnectionId::new(INTAKE_CONNECTION).expect("`intake` is a label of the label alphabet")
+    ConnectionId::new(INTAKE_CONNECTION).expect("`INTAKE_CONNECTION` is a label")
 }
 
 enum Unread {
