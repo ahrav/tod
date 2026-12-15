@@ -279,6 +279,7 @@ dependencies = [
  "tod-blob-fs",
  "tod-core",
  "tod-destination-file",
+ "tod-intake-spool",
  "tod-kernel",
  "tod-runner-child",
  "tod-store-sqlite",
@@ -300,6 +301,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tod-core",
  "tod-kernel",
 ]
 
@@ -330,6 +332,7 @@ dependencies = [
 name = "tod-runner-child"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "postcard",
  "tod-core",
  "tod-kernel",

@@ -45,6 +45,16 @@ fn below(state: &mut u64, bound: u64) -> u64 {
     split_mix(state) % bound
 }
 
+/// The row's total by this file's own arithmetic: the settled sum and the amount of each hold.
+fn total(spend: &Spend) -> u64 {
+    let held: u64 = spend
+        .holds
+        .iter()
+        .map(|held| held.amount.billionths())
+        .sum();
+    spend.settled.billionths() + held
+}
+
 #[test]
 fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
     for seed in SEEDS {
@@ -62,7 +72,9 @@ fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
                         spend = grown;
                     }
                     Admit::OverCap => {
-                        let sum = spend.sum().unwrap().billionths();
+                        let sum = total(&spend);
+                        let carried = Some(cost(sum));
+                        assert_eq!(spend.sum(), carried, "seed {seed}: sum of a refusing row");
                         assert!(sum + amount > cap, "seed {seed}: a refused hold fits");
                     }
                     Admit::Held => panic!("seed {seed}: a fresh id is held"),
@@ -74,7 +86,9 @@ fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
                 spend = settled(&spend, draw, charge);
                 assert_eq!(spend.settled.billionths(), before + charge);
             }
-            let sum = spend.sum().unwrap().billionths();
+            let sum = total(&spend);
+            let row = Some(cost(sum));
+            assert_eq!(spend.sum(), row, "seed {seed}: sum of the step's row");
             assert!(
                 sum <= cap,
                 "seed {seed}: the sum {sum} passes the cap {cap}"

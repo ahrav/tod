@@ -31,7 +31,16 @@ lead's rulings for the port's first caller after the review of the port's pull r
    the fail-closed rule that the trait shows, since no caller observes the instruction role: it sends the
    caller's request with no breakpoint, with offsets that rise past the prompt, with offsets that fall inside a
    nonempty prompt, and with offsets that pass the prompt and fall, each under a fresh id it mints from `run` with
-   the draws from `0x8100` up, and each must be answered within its quote and refused by none. The case
+   the draws from `0x8100` up, and each must be answered within its quote and refused by none. The rising probe
+   is `[first, len + 1]`, where `first` is 1 for a nonempty prompt, a positive cut inside it, and 0 for an empty
+   one: an adapter that refuses a cut past the end only behind a nonempty instruction prefix meets it. Two
+   probes stand inside the shape. The fifth is two equal offsets at the prompt's length, `[len, len]`, which is
+   `[0, 0]` for an empty prompt. The kernel sends that form where the checkpoint and the append are empty, so an
+   adapter that refuses equal offsets in shape fails the suite. The sixth, for a nonempty prompt, is `[0, len]`,
+   a first cut at 0 with the whole prompt behind it. The kernel sends that form under an empty instruction text,
+   so an adapter that refuses an empty first part ahead of data fails the suite. The sixth comes last, so the
+   five probes before it keep their draws. An empty prompt takes four shapes: no offsets fall inside it, and its
+   `[0, len]` is the `[0, 0]` of the equal probe. The case
    `conformance::model_access::in_memory_answers_offsets_out_of_shape_within_the_quote` runs it over the stand-in;
    it shows acceptance and pricing of those shapes, and the instruction role stays for the first adapter that
    encodes roles to test.
@@ -40,8 +49,12 @@ lead's rulings for the port's first caller after the review of the port's pull r
    its spent ids with `submit`. The sentence of that entry on the unit test thus reads: an adapter that keys spent
    calls by request, treats every id up to its highest or from its lowest spent id as spent, forgets an id after
    one `Invalid` or shares the ids of `submit` fails a single run. A further unit test runs `conformance_offsets`
-   over four adapters that refuse a request with no breakpoint, with any offsets out of shape, with falling
-   offsets inside the prompt alone, or with rising offsets past the prompt alone, and each fails it at its shape.
+   over six adapters that refuse a request with no breakpoint, with any offsets out of shape, with falling offsets
+   inside the prompt alone, with a cut past the prompt behind a positive first cut inside it alone, with offsets in
+   shape that hold one offset twice alone, or with offsets in shape whose first is 0 ahead of a positive one alone,
+   and each fails it at its shape; the fourth and the sixth pass the suite over an empty prompt, whose rising probe
+   starts at 0 and whose equal probe is `[0, 0]`, and the fifth fails it there at `[0, 0]`. The stand-in and the
+   test's sound adapter pass the suite over both prompts.
 
 The kernel's model path uses the shape control in the case `model_call_is_charged_to_its_task`, where the answer
 comes from another model than the policy asks, one answer is refused and each holds a cached count; the ticket's

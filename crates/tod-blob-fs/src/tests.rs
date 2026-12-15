@@ -1123,6 +1123,68 @@ fn a_teardown_that_meets_an_entry_it_did_not_record_fails_and_leaves_it() {
 }
 
 #[test]
+fn a_teardown_forgets_a_planted_child_when_its_parent_is_planted() {
+    let dir = fresh("a_teardown_forgets_a_planted_child");
+    let parent = dir.owner_dir(dir.join("parent"));
+    let child = parent.join("child");
+    fs::File::create_new(&child).expect("make the child file");
+    dir.planted(&child);
+    fs::remove_file(&child).expect("remove the child file");
+    fs::remove_dir(&parent).expect("remove the empty parent directory");
+    fs::File::create_new(&parent).expect("make a file at the parent's name");
+    dir.planted(&parent);
+
+    let case = dir.to_path_buf();
+    dir.finish();
+    assert!(!case.exists(), "the teardown removed the case's directory");
+}
+
+#[test]
+fn a_teardown_refuses_a_planted_entry_that_left_its_name_or_changed_its_type() {
+    for (link_recorded, replaced) in [(true, true), (false, true), (true, false)] {
+        let dir = fresh("a_teardown_refuses_a_changed_planted_entry");
+        let kept = dir.join("a-kept");
+        fs::File::create_new(&kept).expect("make a recorded file");
+        let (planted, other) = (dir.join("planted"), dir.join("other"));
+        let (link, file) = if link_recorded {
+            (&planted, &other)
+        } else {
+            (&other, &planted)
+        };
+        std::os::unix::fs::symlink(&kept, link).expect("make a link");
+        fs::File::create_new(file).expect("make a regular file");
+        dir.planted(&planted);
+        dir.planted(&kept);
+        let (from, stands) = if replaced {
+            (&other, &planted)
+        } else {
+            (&planted, &other)
+        };
+        fs::rename(from, stands).expect("move one entry to the other's name");
+        let case = dir.to_path_buf();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dir.finish()))
+            .expect_err("the teardown refuses the planted name");
+        let text = failed
+            .downcast_ref::<String>()
+            .expect("a formatted panic message");
+        assert!(
+            text.contains(&format!("{planted:?}")),
+            "the failure names the entry: {text}"
+        );
+        let found = fs::symlink_metadata(stands).expect("the moved entry stands");
+        assert_eq!(
+            found.is_symlink(),
+            link_recorded != replaced,
+            "the moved entry keeps its type"
+        );
+        assert!(kept.is_file(), "the recorded file stands");
+        fs::remove_file(stands).expect("remove the moved entry by name");
+        fs::remove_file(&kept).expect("remove the recorded file by name");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+}
+
+#[test]
 fn a_case_under_a_linked_ancestor_removes_only_what_it_made() {
     let outside = fresh("a_linked_ancestor_outside");
     let elsewhere = outside.owner_dir(outside.join("elsewhere"));
@@ -2199,4 +2261,642 @@ fn a_file_past_the_page_limb_is_refused_at_admission() {
     assert!(len <= SMALL.longest, "the byte limb admits the file");
     refused_at_admission(&root, home, len);
     dir.finish();
+}
+
+/// The root's syncs of `create` and of a compartment's first put, reached through the private bodies with
+/// recording or failing functions, or a socket in place of the kept handle.
+mod directory_sync {
+    use std::cell::RefCell;
+    use std::fs::{self, File};
+    use std::io::{Error, Result};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::ContentHash;
+
+    use super::{compartment, created, fresh, made_store, open};
+    use crate::root::{MARKER, OpenDir};
+    use crate::{Durability, ErrorClass, FsBlobStore, OpenError};
+
+    const PARENT_SYNC: &str = "sync the root's parent";
+    const ROOT_SYNC: &str = "sync the root";
+    const PRIVATE_MARKER: &str = ".new-LAYOUT";
+
+    /// What `open` answers at `root` behind a failed `create`: `NoMarker` where the call stopped at the
+    /// parent's sync, ahead of the marker, and a store where it stopped at the root's, behind the marker's link.
+    fn reopened(root: &Path, failing: usize) {
+        let answer = FsBlobStore::open(root).map(drop);
+        let expected = if failing == 0 {
+            Err(OpenError::NoMarker)
+        } else {
+            Ok(())
+        };
+        assert_eq!(answer, expected, "open takes what the failed create left");
+    }
+
+    fn socket() -> File {
+        let (kept, _peer) = UnixStream::pair().expect("a socket pair");
+        File::from(OwnedFd::from(kept))
+    }
+
+    /// A first put that the root's sync refuses: it returns `Unavailable` with `detail`, quarantines the
+    /// handle at "sync the root" with `class` and `code`, and stores nothing, its hash absent through the same
+    /// handle. The refused `put` leaves `total_changes()` at its baseline on the connection for `at`, with the
+    /// connection outside a transaction.
+    fn refused_first_put(
+        store: &FsBlobStore,
+        at: tod_core::records::CompartmentId,
+        bytes: &[u8],
+        detail: &str,
+        (class, code): (ErrorClass, i32),
+    ) {
+        let before = changes(store, at).map_or(0, |(rows, _)| rows);
+        let refused = store
+            .put(at, bytes)
+            .expect_err("the root's sync refuses the put");
+        assert_eq!(
+            (refused.kind(), refused.detail()),
+            (PortErrorKind::Unavailable, detail)
+        );
+        let fault = store.fault().expect("the refusal quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (ROOT_SYNC, class, code)
+        );
+        assert_eq!(
+            changes(store, at),
+            Some((before, true)),
+            "the refused put left the connection's count of changed rows, which counts a write that was \
+             rolled back, where it stood, and the connection outside a transaction"
+        );
+        assert_eq!(
+            store.get(at, &ContentHash::of(bytes)),
+            Ok(None),
+            "the refused put stored nothing"
+        );
+    }
+
+    /// `total_changes()` counts row changes over the lifetime of the connection for `at`, rolled-back ones
+    /// included; the flag is true outside a transaction. `None` before the handle opens `at`.
+    fn changes(store: &FsBlobStore, at: tod_core::records::CompartmentId) -> Option<(u64, bool)> {
+        let state = store.lock();
+        let connection = &state.open.get(&at)?.connection;
+        Some((connection.total_changes(), connection.is_autocommit()))
+    }
+
+    /// A path that `create` opened, whether the directory it makes and an entry inside it stood then, and the
+    /// descriptor the open returned.
+    type Opened = (PathBuf, bool, bool, i32);
+
+    /// A descriptor that `create` synced, whether the root, `LAYOUT` and `.new-LAYOUT` stood then, and a flag
+    /// that is true when a recorded open has that descriptor number and a lock attempt on its path returns
+    /// `WouldBlock`.
+    type Synced = (i32, bool, bool, bool, bool);
+
+    /// The lock belongs to the open file description and persists until its last descriptor closes.
+    fn open_locked(path: &Path) -> Result<File> {
+        let handle = File::open(path)?;
+        handle.try_lock()?;
+        Ok(handle)
+    }
+
+    fn locked(path: &Path) -> bool {
+        let second = File::open(path).expect("open a second descriptor");
+        matches!(second.try_lock(), Err(fs::TryLockError::WouldBlock))
+    }
+
+    /// Each path that `create` opened at `root`, with whether the root and the marker stood then and the
+    /// descriptor the open returned, the marker standing under either name; each descriptor that `create`
+    /// synced, with the marker's names that stood then; and the kept handle's descriptor.
+    fn recorded_create(root: &Path) -> (Vec<Opened>, Vec<Synced>, (i32, bool)) {
+        let (opened, synced) = (RefCell::new(Vec::<Opened>::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = open_locked(path)?;
+            let marker = [MARKER, PRIVATE_MARKER].map(|name| root.join(name).exists());
+            let found = (root.exists(), marker.contains(&true));
+            let entry = (path.to_path_buf(), found.0, found.1, handle.as_raw_fd());
+            opened.borrow_mut().push(entry);
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            let [public, private] = [MARKER, PRIVATE_MARKER].map(|name| root.join(name).exists());
+            let fd = handle.as_raw_fd();
+            let open = opened.borrow().iter().any(|o| o.3 == fd && locked(&o.0));
+            synced
+                .borrow_mut()
+                .push((fd, root.is_dir(), public, private, open));
+            handle.sync_all()
+        };
+        let store = FsBlobStore::make(root, Durability::Full, &open, &sync).expect("create");
+        let kept = store.root_handle.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let kept = (kept, locked(root));
+        drop(store);
+        (opened.into_inner(), synced.into_inner(), kept)
+    }
+
+    /// SYNC-1 and SYNC-3: for an absent path, `create` opens the parent's handle while the root is absent and
+    /// the root's handle while the marker is absent, syncs the descriptors those opens returned, and keeps the
+    /// root's in the store it returns.
+    mod create_syncs_the_handles_it_opened_before_the_entries {
+        use std::os::unix::fs::symlink;
+
+        use super::{fresh, made_store, recorded_create};
+
+        #[test]
+        fn under_a_parent_directory() {
+            let dir = fresh("create-handles");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[]);
+            let (opened, synced, kept) = recorded_create(&root);
+            dir.made_dir(&root);
+            let fds = opened.iter().map(|entry| entry.3).collect::<Vec<_>>();
+            assert_eq!(
+                opened
+                    .iter()
+                    .map(|(path, root, marker, _)| (path.clone(), *root, *marker))
+                    .collect::<Vec<_>>(),
+                [
+                    (dir.to_path_buf(), false, false),
+                    (root.clone(), true, false)
+                ],
+                "the parent opens before the root is made, the root before the marker is published"
+            );
+            assert_eq!(
+                synced,
+                [
+                    (fds[0], true, false, false, true),
+                    (fds[1], true, true, false, true)
+                ],
+                "each sync takes its own open's descriptor, still open: the parent's once the root stands and \
+                 before any marker name does, the root's once the marker is published under LAYOUT and its \
+                 private name is gone"
+            );
+            assert_eq!(
+                kept,
+                (fds[1], true),
+                "the store keeps the root's handle, still open"
+            );
+            dir.finish();
+        }
+
+        /// A control on the base: `create` passes under a parent that is a link to a directory, and opens the
+        /// parent by the link's path.
+        #[test]
+        fn under_a_parent_that_links_to_a_directory() {
+            let dir = fresh("create-linked-parent");
+            let real = dir.owner_dir(dir.join("real"));
+            made_store(&dir, &real.join("root"), &[]);
+            let link = dir.made_file(dir.join("link"));
+            symlink(&real, &link).expect("link to the directory");
+            let (opened, _, _) = recorded_create(&link.join("root"));
+            dir.made_dir(real.join("root"));
+            assert!(
+                opened.iter().any(|entry| entry.0 == link),
+                "the link's path is among the paths opened: {opened:?}"
+            );
+            dir.finish();
+        }
+    }
+
+    /// SYNC-1 and SYNC-3, a control on the base: the parent's sync and the root's, each failing from its call
+    /// on, and a handle that cannot be opened, each answer `Failed` at that sync's step, and no further sync
+    /// runs.
+    #[test]
+    fn a_failed_sync_stops_create() {
+        let failed = |step, code| OpenError::Failed {
+            step,
+            class: ErrorClass::Io,
+            code,
+        };
+        for (failing, step) in [PARENT_SYNC, ROOT_SYNC].into_iter().enumerate() {
+            let dir = fresh("failed-create-sync");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[]);
+            let calls = RefCell::new(0);
+            let sync = |handle: &File| {
+                *calls.borrow_mut() += 1;
+                if *calls.borrow() > failing {
+                    return Err(Error::from_raw_os_error(5));
+                }
+                handle.sync_all()
+            };
+            let answer = FsBlobStore::make(
+                &root,
+                Durability::Full,
+                &|path: &Path| File::open(path),
+                &sync,
+            );
+            assert_eq!(
+                (answer.map(drop), calls.into_inner()),
+                (Err(failed(step, 5)), failing + 1),
+                "create stops at the sync that failed and runs no further sync"
+            );
+            dir.made_dir(&root);
+            reopened(&root, failing);
+            dir.finish();
+        }
+        for (failing, step) in [PARENT_SYNC, ROOT_SYNC].into_iter().enumerate() {
+            let dir = fresh("failed-create-open");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[]);
+            let calls = RefCell::new(0);
+            let open = |path: &Path| {
+                *calls.borrow_mut() += 1;
+                if *calls.borrow() == failing + 1 {
+                    return Err(Error::from_raw_os_error(13));
+                }
+                File::open(path)
+            };
+            let syncs = RefCell::new(0);
+            let sync = |handle: &File| {
+                *syncs.borrow_mut() += 1;
+                handle.sync_all()
+            };
+            let answer = FsBlobStore::make(&root, Durability::Full, &open, &sync);
+            assert_eq!(
+                (answer.map(drop), root.is_dir(), syncs.into_inner()),
+                (Err(failed(step, 13)), true, failing),
+                "the open's class and code are answered at its sync's step, with the root standing, behind \
+                 the parent's passed sync where the root's open failed"
+            );
+            dir.made_dir(&root);
+            reopened(&root, failing);
+            dir.finish();
+        }
+    }
+
+    /// SYNC-5: the first put into a compartment syncs the handle that `open` took. With a socket in its place,
+    /// a second put into a synced compartment answers the hash, and a first put into another answers the
+    /// system's error at "sync the root" and quarantines the handle.
+    #[test]
+    fn the_first_put_syncs_the_root_handle_that_open_took() {
+        let (synced, other) = (compartment(41), compartment(42));
+        let dir = fresh("first-put-root-handle");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[synced, other]);
+        drop(created(&dir, &root, Durability::Full));
+        let mut store = open(&root);
+        assert_eq!(store.put(synced, b"a"), Ok(ContentHash::of(b"a")));
+        store.root_handle = Ok(socket());
+        assert_eq!(store.put(synced, b"b"), Ok(ContentHash::of(b"b")));
+        let detail = "sync the root failed: I/O error, code 22";
+        refused_first_put(&store, other, b"a", detail, (ErrorClass::Io, 22));
+        drop(store);
+        dir.finish();
+    }
+
+    /// SYNC-5: a store whose root's handle did not open reads, holds no fault before its first put, and that
+    /// put answers the open's fault at "sync the root".
+    #[test]
+    fn a_failed_open_of_the_root_is_answered_at_the_first_put() {
+        let at = compartment(43);
+        let dir = fresh("failed-root-open");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let creator = created(&dir, &root, Durability::Full);
+        assert_eq!(creator.put(at, b"a"), Ok(ContentHash::of(b"a")));
+        drop(creator);
+        let denied: OpenDir<'_> = &|_: &Path| Err(Error::from_raw_os_error(13));
+        let store = FsBlobStore::enter(&root, denied).expect("open records the failed open");
+        assert_eq!(store.fault(), None, "no fault before the first put");
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"a")),
+            Ok(Some(b"a".to_vec()))
+        );
+        let detail = "sync the root failed: I/O error, code 13";
+        refused_first_put(&store, at, b"b", detail, (ErrorClass::Io, 13));
+        drop(store);
+        dir.finish();
+    }
+
+    /// SYNC-5: the first put syncs the very handle that `open`'s function returned: a socket returned there
+    /// answers the socket's error at "sync the root".
+    #[test]
+    fn the_first_put_syncs_the_handle_that_the_open_function_returned() {
+        let at = compartment(46);
+        let dir = fresh("returned-root-handle");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let creator = created(&dir, &root, Durability::Full);
+        assert_eq!(creator.put(at, b"a"), Ok(ContentHash::of(b"a")));
+        drop(creator);
+        let store = FsBlobStore::enter(&root, &|_: &Path| Ok(socket())).expect("open");
+        assert_eq!(store.fault(), None, "no fault before the first put");
+        let detail = "sync the root failed: I/O error, code 22";
+        refused_first_put(&store, at, b"b", detail, (ErrorClass::Io, 22));
+        drop(store);
+        dir.finish();
+    }
+
+    /// The compartment `moved` syncs on the handle, and the one it puts into later.
+    fn pair() -> (
+        tod_core::records::CompartmentId,
+        tod_core::records::CompartmentId,
+    ) {
+        (compartment(44), compartment(45))
+    }
+
+    /// A store whose handle has synced the root for `synced`, and, where `by_get`, opened `target` by a `get`;
+    /// its root is then moved to `away`.
+    fn moved(
+        name: &str,
+        durability: Durability,
+        by_get: bool,
+    ) -> (super::Scratch, PathBuf, FsBlobStore) {
+        let (synced, target) = pair();
+        let dir = fresh(name);
+        let root = dir.join("root");
+        made_store(&dir, &root, &[synced, target]);
+        let creator = created(&dir, &root, durability);
+        assert_eq!(creator.put(synced, b"a"), Ok(ContentHash::of(b"a")));
+        assert_eq!(creator.put(target, b"t"), Ok(ContentHash::of(b"t")));
+        drop(creator);
+        let store = open(&root);
+        assert_eq!(
+            store.put(synced, b"a"),
+            Ok(ContentHash::of(b"a")),
+            "the root is synced"
+        );
+        if by_get {
+            assert_eq!(
+                store.get(target, &ContentHash::of(b"t")),
+                Ok(Some(b"t".to_vec()))
+            );
+        }
+        let away = dir.join("away");
+        made_store(&dir, &away, &[synced, target]);
+        fs::rename(&root, &away).expect("move the root away");
+        dir.made_dir(&away);
+        (dir, root, store)
+    }
+
+    /// SYNC-5: with another directory at the root's path, the first put into `target` answers `Unavailable`
+    /// at "sync the root" with class other and code 0, a put into the synced compartment is refused too, and a
+    /// blob put before still reads. For a compartment not yet open the refused put built its file at the path.
+    fn replaced(durability: Durability, by_get: bool) {
+        let (synced, target) = pair();
+        let (dir, root, store) = moved("replaced-root", durability, by_get);
+        dir.owner_dir(&root);
+        let detail = "sync the root failed: other error, code 0";
+        refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
+        assert_eq!(
+            store.put(synced, b"c").map_err(|error| error.kind()),
+            Err(PortErrorKind::Unavailable)
+        );
+        assert_eq!(
+            store.get(synced, &ContentHash::of(b"c")),
+            Ok(None),
+            "the second refused put stored nothing"
+        );
+        assert_eq!(
+            store.get(synced, &ContentHash::of(b"a")),
+            Ok(Some(b"a".to_vec()))
+        );
+        let built = root.join(crate::hex(target) + ".db");
+        assert_eq!(
+            built.exists(),
+            !by_get,
+            "a compartment not yet open was built at the path"
+        );
+        drop(store);
+        dir.finish();
+    }
+
+    mod a_put_under_a_replaced_root_is_refused {
+        use super::{Durability, replaced};
+
+        #[test]
+        fn full_beside_a_compartment_a_get_opened() {
+            replaced(Durability::Full, true);
+        }
+
+        #[test]
+        fn full_for_a_compartment_not_yet_open() {
+            replaced(Durability::Full, false);
+        }
+
+        #[test]
+        fn nosync_beside_a_compartment_a_get_opened() {
+            replaced(Durability::NoSync, true);
+        }
+
+        #[test]
+        fn nosync_for_a_compartment_not_yet_open() {
+            replaced(Durability::NoSync, false);
+        }
+    }
+
+    /// SYNC-5, a control on the base: with no entry at the root's path, under `NoSync`, the first put into a
+    /// compartment that a `get` opened answers the system's error at "sync the root", as before.
+    #[test]
+    fn a_put_under_a_root_moved_away_answers_the_systems_error() {
+        let (dir, root, store) = moved("moved-root", Durability::NoSync, true);
+        let detail = "sync the root failed: I/O error, code 2";
+        refused_first_put(&store, compartment(45), b"n", detail, (ErrorClass::Io, 2));
+        drop(store);
+        assert!(!root.exists(), "no entry stands at the root's path");
+        dir.finish();
+    }
+
+    /// SYNC-5: with a link at the root's path to the directory the handle holds, the first put into a
+    /// compartment that a `get` opened answers `Unavailable` at "sync the root" with class other and code 0:
+    /// the comparison reads the path's own entry, no link followed.
+    #[test]
+    fn a_put_under_a_link_to_the_moved_root_is_refused() {
+        let (_, target) = pair();
+        let (dir, root, store) = moved("linked-root", Durability::Full, true);
+        std::os::unix::fs::symlink(dir.join("away"), &root).expect("link the root's path");
+        dir.planted(&root);
+        let detail = "sync the root failed: other error, code 0";
+        refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
+        drop(store);
+        dir.finish();
+    }
+
+    /// `posix_rows` returns `TYPE START END` for each row of `table`, a text in the `/proc/locks` format, that is
+    /// a POSIX lock of the process `owner` on the inode `inode` of the device `major:minor`.
+    #[cfg(target_os = "linux")]
+    fn posix_rows(table: &str, owner: u32, (major, minor, inode): (u64, u64, u64)) -> Vec<String> {
+        let (owner, file) = (
+            owner.to_string(),
+            format!("{major:02x}:{minor:02x}:{inode}"),
+        );
+        table
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|row| row.len() == 8 && row[1] == "POSIX" && row[4] == owner && row[5] == file)
+            .map(|row| [row[3], row[6], row[7]].join(" "))
+            .collect()
+    }
+
+    /// `posix_locks` returns `TYPE START END` for each POSIX lock of this process on `path`'s device and inode,
+    /// from two reads of `/proc/locks` in a row that list the same locks, each once. `posix_locks` panics when
+    /// `READS` reads hold no such pair.
+    #[cfg(target_os = "linux")]
+    fn posix_locks(path: &Path) -> Vec<String> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        const READS: usize = 32;
+        let found = fs::metadata(path).expect("read the file's metadata");
+        // `st_dev` holds the major's low 12 bits above the minor's low 8, and the higher bits of both above.
+        let device = found.dev();
+        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff);
+        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0xff);
+        let read = || {
+            let mut file = File::open("/proc/locks").expect("open the system's lock listing");
+            let (mut table, mut buffer) = (Vec::new(), vec![0; 65536]);
+            loop {
+                let count = file.read(&mut buffer).expect("read the lock listing");
+                if count == 0 {
+                    break;
+                }
+                table.extend_from_slice(&buffer[..count]);
+            }
+            let table = String::from_utf8(table).expect("the lock listing is text");
+            posix_rows(&table, std::process::id(), (major, minor, found.ino()))
+        };
+        let mut last = read();
+        for _ in 1..READS {
+            let next = read();
+            let once = (1..next.len()).all(|at| !next[..at].contains(&next[at]));
+            if once && next == last {
+                return next;
+            }
+            last = next;
+        }
+        panic!(
+            "no two of {READS} reads of /proc/locks in a row list the same locks on {path:?}, each once; the \
+             last read lists {last:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_put_refused_under_a_replaced_root_returns_ahead_of_the_logs_sync() {
+        let (_, target) = pair();
+        let (dir, root, store) = moved("replaced-root-log", Durability::Full, true);
+        dir.owner_dir(&root);
+        let log = root.join(crate::hex(target) + ".db-wal");
+        let planted = rusqlite::Connection::open(&log).expect("make a database at the log's name");
+        planted
+            .execute_batch("CREATE TABLE held (id INTEGER PRIMARY KEY); BEGIN IMMEDIATE")
+            .expect("hold the engine's write lock on the planted file");
+        let held = posix_locks(&log);
+        assert!(
+            !held.is_empty(),
+            "/proc/locks lists the engine's POSIX locks on the database planted at the log's name, under the \
+             device and inode numbers of the file's metadata"
+        );
+        let detail = "sync the root failed: other error, code 0";
+        refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
+        assert_eq!(
+            posix_locks(&log),
+            held,
+            "the refused put returned before the log's sync: that sync opens the log by its name and closes \
+             it, and a descriptor of a file that closes releases the process's POSIX locks on the file"
+        );
+        drop(File::open(&log).expect("open the file at the log's name"));
+        assert_eq!(
+            posix_locks(&log),
+            Vec::<String>::new(),
+            "the listing is empty once the case has closed a descriptor of the planted file, so the listing \
+             above shows each such close"
+        );
+        planted
+            .execute_batch("ROLLBACK")
+            .expect("end the planted file's transaction");
+        drop(planted);
+        drop(store);
+        dir.finish();
+    }
+
+    /// `open` opens the root's handle before it reads the marker: a marker rewritten inside the open function
+    /// is the one `open` reads.
+    #[test]
+    fn open_takes_the_root_handle_before_it_reads_the_marker() {
+        let dir = fresh("root-open-before-marker");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[]);
+        drop(created(&dir, &root, Durability::Full));
+        let private = dir.made_file(root.join("rewritten-LAYOUT"));
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            let handle = File::open(path)?;
+            let nosync = "tod-blob-fs\nlayout 1\nhash blake3\ndurability nosync\n";
+            let mut marker = File::create_new(&private)?;
+            std::io::Write::write_all(&mut marker, nosync.as_bytes())?;
+            marker.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            drop(marker);
+            fs::rename(&private, root.join(MARKER))?;
+            Ok(handle)
+        };
+        let store = FsBlobStore::enter(&root, &open).expect("open");
+        assert_eq!(
+            (store.durability(), opens.into_inner()),
+            (Durability::NoSync, 1),
+            "the marker read after the root's open names the rewritten mode"
+        );
+        drop(store);
+        dir.finish();
+    }
+
+    /// `create` opens no handle on a parent that names no directory, and answers the making's own error.
+    #[test]
+    fn create_opens_no_parent_that_names_no_directory() {
+        let dir = fresh("create-file-parent");
+        let file = dir.made_file(dir.join("file"));
+        File::create_new(&file).expect("put a regular file at the parent's name");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer =
+            FsBlobStore::make(&file.join("root"), Durability::Full, &open, &File::sync_all)
+                .map(drop);
+        let failed = OpenError::Failed {
+            step: "make the root",
+            class: ErrorClass::Io,
+            code: 20,
+        };
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (Err(failed), 0),
+            "the making answers and no handle opens"
+        );
+        dir.finish();
+    }
+
+    /// `open` opens the root's handle behind its checks of the root's kind and mode: a regular file at the
+    /// root's path answers `NotDirectory` and a root with a group bit `ModeBits`, each with no open.
+    #[test]
+    fn open_takes_no_root_handle_ahead_of_its_checks() {
+        let dir = fresh("root-checks-before-open");
+        let file = dir.made_file(dir.join("file"));
+        File::create_new(&file).expect("put a regular file at the root's path");
+        let root = dir.owner_dir(dir.join("root"));
+        fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o750))
+            .expect("give the root a group bit");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answers = (
+            FsBlobStore::enter(&file, &open).map(drop),
+            FsBlobStore::enter(&root, &open).map(drop),
+        );
+        assert_eq!(
+            (answers, opens.into_inner()),
+            ((Err(OpenError::NotDirectory), Err(OpenError::ModeBits)), 0),
+            "each check answers ahead of the root's open"
+        );
+        fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("restore the root's mode");
+        dir.finish();
+    }
 }

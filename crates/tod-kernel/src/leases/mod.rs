@@ -97,6 +97,10 @@ impl Kernel {
     }
 
     /// `lease_held`, then `IllegalTransition` for a task that is not `Running`.
+    ///
+    /// The lease read of `renew`, in its order: an absent task is `NotFound`, a cancelled one `TaskCancelled`,
+    /// a stale token `LeaseLost`, a token no claim granted `NotLeased`, and a task that is not `Running`
+    /// `IllegalTransition`. It returns the task with its store version.
     pub(crate) fn running(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
         let (task, version) = self.lease_held(lease)?;
         if task.state != TaskState::Running {

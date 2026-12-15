@@ -9,9 +9,14 @@ description = "Tod's child-process runner: each run's peer is a child process th
 layer = "adapter"
 
 [dependencies]
+libc = { version = "0.2.191", default-features = false }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 tod-core = { path = "../tod-core" }
 
 [dev-dependencies]
 # The wired acceptance cases step the kernel's worker over the child-process runner.
 tod-kernel = { path = "../tod-kernel" }
+
+[[test]]
+name = "status"
+harness = false

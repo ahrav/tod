@@ -46,9 +46,8 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 pub trait RecordStore: Send + Sync {
     /// The layout guarantees it can represent record versions from 1 through this inclusive bound. A wrapper
     /// can forward the underlying store's bound or guarantee a smaller range. Zero denotes an empty range.
-    fn max_version(&self) -> u64 {
-        0
-    }
+    /// An adapter must report its exact maximum version.
+    fn max_version(&self) -> u64;
 
     /// Readings of `now` on one handle form a nondecreasing sequence.
     fn now(&self) -> Result<Timestamp, PortError>;
@@ -388,8 +387,7 @@ impl Transaction {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitError {
-    /// A check or a put found its key in an unexpected state, or a put under `Version(u64::MAX)` found no later
-    /// version to store.
+    /// A check or put found an unexpected key state, or the put needs a successor above [`RecordStore::max_version`].
     Conflict(Key),
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),
@@ -746,6 +744,15 @@ impl InMemoryRecordStore {
     pub fn set(&self, at: Timestamp) {
         let mut state = self.lock();
         state.clock = state.clock.max(at);
+    }
+
+    /// `set_version` sets the version of the row at `key` to `version` and returns `true` when the row exists and
+    /// `version` is at or above the row's version; otherwise it changes nothing and returns `false`.
+    #[cfg(feature = "fixtures")]
+    pub fn set_version(&self, key: &Key, version: u64) -> bool {
+        let mut state = self.lock();
+        let row = state.rows.get_mut(key).filter(|row| row.version <= version);
+        row.map(|row| row.version = version).is_some()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -5858,6 +5865,41 @@ fn due_record_leaves_and_moves(
     );
 }
 
+pub fn conformance_max_version(store: &dyn RecordStore, plant: &dyn Fn(&Key, u64), run: u64) {
+    let bound = store.max_version();
+    let mut mint = Mint::new(store.now().expect("now answers"), run);
+    let first = Record::Subject(mint.subject());
+    let beside = Record::Subject(mint.subject());
+    let key = first.key();
+    let mut top = None;
+    if bound >= 1 {
+        put_new(store, &first);
+        top = Some(first.clone());
+    }
+    if bound >= 2 {
+        plant(&key, bound - 1);
+        let rule = "the fixture route plants the row one under the bound the store states";
+        holds(store, &first, bound - 1, rule);
+        let last = touched(&first);
+        let rule = "the put one under the bound the store states lands";
+        lands(store, put(&last, Expect::Version(bound - 1)), rule);
+        top = Some(last);
+    }
+    let past = match &top {
+        Some(top) => put(&beside, Expect::Absent).put(touched(top), Expect::Version(bound)),
+        None => put_all([&first, &beside]),
+    };
+    let top = top.map(|top| Versioned::new(top, bound));
+    let rule = "the store holds a record at the bound it states";
+    assert_eq!(get(store, &key), top, "{rule}");
+    let rule = "a put that carries a version past the bound the store states conflicts";
+    refused(store, past, CommitError::Conflict(key.clone()), rule);
+    let rule = "a put refused past the bound stores nothing beside it";
+    absent(store, &beside, rule);
+    let rule = "a put refused past the bound leaves the row as it stood";
+    assert_eq!(get(store, &key), top, "{rule}");
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::Any;
@@ -5870,9 +5912,10 @@ mod tests {
         CommitError, DueIndex, EqualRead, Expect, Guard, InMemoryRecordStore, IndexEntry, Key,
         Mint, PAGE_BOUND, PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind,
         RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        correlation_id, equal_read_holds_its_rules, equal_reads, exact_time_reads, filtered_scan,
-        holds, index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it, put_new,
-        read_in_pages, scan, touched, wait_of, waits_of_a_task, with_schema,
+        conformance_max_version, correlation_id, equal_read_holds_its_rules, equal_reads,
+        exact_time_reads, filtered_scan, holds, index_entries, judge, land_paged,
+        leaves_in_the_commit_that_changes_it, put_new, read_in_pages, scan, source_holds_its_rules,
+        source_pages_are_slices, touched, wait_of, waits_of_a_task, with_schema,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
@@ -5889,6 +5932,10 @@ mod tests {
     }
 
     impl RecordStore for Scripted<'_> {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
             let millis = if call < self.drop_at { 1_001 } else { 1_000 };
@@ -6571,6 +6618,15 @@ mod tests {
         /// After the stopped handle's first refused commit, each `Source` query keeps the keys of its first
         /// answer, with each key's current version.
         StoppedFreezesSourceKeysAtItsStop,
+        /// The live handle's `Source` rows keep a key's last-read row across a put that changes the named field
+        /// of its cursor and leaves the other two of position, check and failure as read.
+        SourceLosesAChangeOfOnly(Lone),
+        /// A `Source` page at a limit under the largest holds at most half the page bound's records.
+        /// `run_faulty` gives the fault to the stopped handle.
+        SourceHalvesAPageUnderTheLargestLimit,
+        /// The handle built with a peer returns the row its peer read last for a key whose stored cursor
+        /// differs from that row in the position alone. The peer keeps each `Source` row it reads.
+        StoppedReadsAPositionOnceItsPeerHas,
         WithLeavesOutAKey,
         WithReturnsAnotherVersionOfAKey,
         GetChangesTheBodyOfAKey,
@@ -6606,6 +6662,7 @@ mod tests {
         CheckPassesTheVersionBefore,
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
+        SettledHeldAsADouble,
         ScanStopsAtAThousand,
         RefusesABodyAtTheBound,
         OversizedAppliesTheRest,
@@ -6615,6 +6672,13 @@ mod tests {
         TaskKeepsItsFactsBesideItsState,
         KeepsTheLow63BitsOf(Wide),
         KeepsItsStored(Stood),
+        Bound {
+            states: u64,
+            holds: u64,
+        },
+        LandsOneUnderItsBound,
+        PastTheBoundAppliesTheRest,
+        PastTheBoundStoresItsBody,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6641,7 +6705,30 @@ mod tests {
         PendingAlertAt,
     }
 
-    /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
+    /// `Lone` names the one field of position, check and failure in which two rows of a cursor differ.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lone {
+        Position,
+        Check,
+        Failure,
+    }
+
+    impl Lone {
+        /// Whether `old` and `new` are cursors that differ in this field and agree in the other two.
+        fn alone_changed(self, old: &Record, new: &Record) -> bool {
+            let (Record::SourceCursor(old), Record::SourceCursor(new)) = (old, new) else {
+                return false;
+            };
+            let changed = [
+                old.position != new.position,
+                old.checked_at != new.checked_at,
+                old.last_failure != new.last_failure,
+            ];
+            changed == [Self::Position, Self::Check, Self::Failure].map(|field| field == self)
+        }
+    }
+
+    /// The conformance suites use `Fault` to exercise `RecordStore` contract violations.
     /// The caching faults keep indexed answers by query on their own handle and drop them on that handle's
     /// successful commits.
     struct Faulty<'a> {
@@ -6667,6 +6754,8 @@ mod tests {
         sources: Mutex<BTreeMap<Key, Versioned>>,
         /// Whether the handle has refused a commit with `Unavailable`.
         stopped: Mutex<bool>,
+        /// The handle whose `sources` the fault `StoppedReadsAPositionOnceItsPeerHas` reads.
+        peer: Option<&'a Self>,
     }
 
     impl<'a> Faulty<'a> {
@@ -6690,6 +6779,7 @@ mod tests {
                 refused: Mutex::new(Vec::new()),
                 sources: Mutex::new(BTreeMap::new()),
                 stopped: Mutex::new(false),
+                peer: None,
             }
         }
 
@@ -7004,6 +7094,46 @@ mod tests {
             self.own.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
+        /// When `bound_commit` returns `None`, `commit` passes the transaction to `first_suite_commit`.
+        fn bound_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
+            let top = self.inner.max_version();
+            let conflict = |put: &Put| Some(Err(CommitError::Conflict(put.key())));
+            let mut puts = transaction.puts.iter();
+            match self.fault {
+                Fault::Bound { holds, .. } => {
+                    conflict(puts.find(|put| put.expect.next().is_none_or(|next| next > holds))?)
+                }
+                Fault::LandsOneUnderItsBound => {
+                    let reaching = puts.find(|put| put.expect.next() == Some(top))?;
+                    let outcome = self.inner.commit(transaction.clone());
+                    if outcome.is_ok() {
+                        let mut state = self.inner.lock();
+                        let row = state.rows.get_mut(&reaching.key());
+                        row.expect("the put landed").version = top - 1;
+                    }
+                    Some(outcome)
+                }
+                Fault::PastTheBoundAppliesTheRest => {
+                    let past = puts.find(|put| put.expect.next().is_none())?;
+                    let rest = transaction.puts.iter();
+                    let rest = rest.filter(|put| put.expect.next().is_some());
+                    let rest = Transaction {
+                        guards: Vec::new(),
+                        puts: rest.cloned().collect(),
+                    };
+                    let _ = self.inner.commit(rest);
+                    conflict(past)
+                }
+                Fault::PastTheBoundStoresItsBody => {
+                    let past = puts.find(|put| put.expect.next().is_none())?;
+                    let row = Versioned::new(past.record.clone(), top);
+                    self.inner.lock().rows.insert(past.key(), row);
+                    conflict(past)
+                }
+                _ => None,
+            }
+        }
+
         /// `None` indicates that `first_suite_commit` leaves the transaction unhandled. A `Some` outcome returns from
         /// `commit` ahead of its bookkeeping: the `puts`, `firsts`, `left`, `times`, `dead`, `frozen` and `answers`
         /// logs.
@@ -7148,6 +7278,20 @@ mod tests {
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
                 }
+                Fault::SettledHeldAsADouble => {
+                    let rounding = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Spend(spend) = &mut put.record {
+                            let double = spend.settled.billionths() as f64;
+                            spend.settled = crate::records::Cost::from_billionths(double as u64);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(rounding).collect::<Vec<_>>(),
+                    ))
+                }
                 Fault::TaskKeepsItsFirst(kept) => {
                     let keeping = |put: &Put| {
                         let mut put = put.clone();
@@ -7262,6 +7406,13 @@ mod tests {
     }
 
     impl RecordStore for Faulty<'_> {
+        fn max_version(&self) -> u64 {
+            match self.fault {
+                Fault::Bound { states, .. } => states,
+                _ => self.inner.max_version(),
+            }
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             let now = self.inner.now()?;
             if !matches!(self.fault, Fault::LaggingClock | Fault::LaggingStoppedClock) {
@@ -7638,6 +7789,42 @@ mod tests {
                     };
                     return Ok(rows.into_iter().map(held).collect());
                 }
+                (Fault::SourceLosesAChangeOfOnly(lone), _) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    let mut kept = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                    let held = |row: Versioned| {
+                        let key = row.record().key();
+                        let lost = |old: &Versioned| lone.alone_changed(old.record(), row.record());
+                        if !kept.get(&key).is_some_and(lost) {
+                            kept.insert(key.clone(), row);
+                        }
+                        kept[&key].clone()
+                    };
+                    return Ok(rows.into_iter().map(held).collect());
+                }
+                (Fault::SourceHalvesAPageUnderTheLargestLimit, _)
+                    if *entry == IndexEntry::Source && limit != PageLimit::MAX =>
+                {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    return Ok(rows.into_iter().take(PAGE_BOUND / 2).collect());
+                }
+                (Fault::StoppedReadsAPositionOnceItsPeerHas, _) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    let Some(peer) = self.peer else {
+                        let mut kept = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                        kept.extend(rows.iter().map(|row| (row.record().key(), row.clone())));
+                        return Ok(rows);
+                    };
+                    let kept = peer.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                    let read = |row: Versioned| {
+                        let behind = |old: &&Versioned| {
+                            Lone::Position.alone_changed(old.record(), row.record())
+                        };
+                        let old = kept.get(&row.record().key()).filter(behind).cloned();
+                        old.unwrap_or(row)
+                    };
+                    return Ok(rows.into_iter().map(read).collect());
+                }
                 (Fault::StoppedEndsSourceAtItsFirstPage, Some(_))
                     if *entry == IndexEntry::Source =>
                 {
@@ -7862,6 +8049,9 @@ mod tests {
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            if let Some(outcome) = self.bound_commit(&transaction) {
+                return outcome;
+            }
             if let Some(outcome) = self.first_suite_commit(&transaction) {
                 return outcome;
             }
@@ -8085,8 +8275,17 @@ mod tests {
             | Fault::StoppedKeepsSourceBodies
             | Fault::StoppedEndsSourceAtItsFirstPage
             | Fault::StoppedEndsSourceAtTheLargestLimit
-            | Fault::StoppedFreezesSourceKeysAtItsStop => {
+            | Fault::StoppedFreezesSourceKeysAtItsStop
+            | Fault::SourceHalvesAPageUnderTheLargestLimit => {
                 conformance_indexed(&inner, &worker, &Faulty::new(&stopped, fault), 1);
+            }
+            Fault::StoppedReadsAPositionOnceItsPeerHas => {
+                let live = Faulty::new(&inner, fault);
+                let halted = Faulty {
+                    peer: Some(&live),
+                    ..Faulty::new(&stopped, fault)
+                };
+                conformance_indexed(&live, &worker, &halted, 1);
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
         }
@@ -8102,6 +8301,18 @@ mod tests {
             }
             _ => conformance(&Faulty::new(&inner, fault), &worker, 1),
         }
+    }
+
+    const SIGNED: u64 = i64::MAX as u64;
+
+    fn run_bound_faulty(fault: Fault) {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let plant = |key: &Key, version| {
+            let rule = "the fixture route finds the row the suite stored";
+            assert!(inner.set_version(key, version), "{rule}");
+        };
+        conformance_max_version(&Faulty::new(&inner, fault), &plant, 1);
     }
 
     #[test]
@@ -8247,6 +8458,15 @@ mod tests {
         run_first_faulty(Fault::KeepsADeadlineOfZero);
     }
 
+    /// `Fault::SettledHeldAsADouble` models a store with an `f64` column for `settled`. When `settled` equals
+    /// `u64::MAX - 1`, the `f64` cast rounds it to 2^64. The cast back saturates to `u64::MAX`, changing the
+    /// stored value. A `settled` of `u64::MAX` returns from the two casts unchanged.
+    #[test]
+    #[should_panic(expected = "each Spend landed")]
+    fn the_first_suite_catches_a_settled_sum_held_as_a_double() {
+        run_first_faulty(Fault::SettledHeldAsADouble);
+    }
+
     /// Under `Fault::TaskKeepsItsFirst`, updates to a held task preserve the selected field's first stored value.
     #[test]
     #[should_panic(expected = "a Task keeps the state it was put in")]
@@ -8322,6 +8542,99 @@ mod tests {
     #[should_panic(expected = "a scan returns every row of its kind, past a page of 1,000 rows")]
     fn the_first_suite_catches_a_scan_that_stops_at_a_thousand_rows() {
         run_first_faulty(Fault::ScanStopsAtAThousand);
+    }
+
+    #[test]
+    fn the_version_suite_passes_a_store_that_holds_the_range_it_states() {
+        for bound in [0, 1, 2, 3, SIGNED, u64::MAX] {
+            run_bound_faulty(Fault::Bound {
+                states: bound,
+                holds: bound,
+            });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the put one under the bound the store states lands")]
+    fn the_version_suite_catches_a_bound_above_what_the_store_holds() {
+        run_bound_faulty(Fault::Bound {
+            states: u64::MAX,
+            holds: SIGNED,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the put one under the bound the store states lands")]
+    fn the_version_suite_catches_a_refusal_one_version_under_the_bound() {
+        run_bound_faulty(Fault::Bound {
+            states: u64::MAX,
+            holds: u64::MAX - 1,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a put that carries a version past the bound the store states conflicts"
+    )]
+    fn the_version_suite_catches_a_bound_of_zero_over_a_store_that_commits() {
+        run_bound_faulty(Fault::Bound {
+            states: 0,
+            holds: u64::MAX,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a put that carries a version past the bound the store states conflicts"
+    )]
+    fn the_version_suite_catches_a_put_past_a_bound_under_what_the_store_holds() {
+        run_bound_faulty(Fault::Bound {
+            states: SIGNED,
+            holds: u64::MAX,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the store holds a record at the bound it states")]
+    fn the_version_suite_catches_a_put_that_lands_one_under_the_bound() {
+        run_bound_faulty(Fault::LandsOneUnderItsBound);
+    }
+
+    #[test]
+    #[should_panic(expected = "a put refused past the bound stores nothing beside it")]
+    fn the_version_suite_catches_a_put_stored_beside_the_refused_one() {
+        run_bound_faulty(Fault::PastTheBoundAppliesTheRest);
+    }
+
+    #[test]
+    #[should_panic(expected = "a put refused past the bound leaves the row as it stood")]
+    fn the_version_suite_catches_a_refused_put_that_stores_its_body() {
+        run_bound_faulty(Fault::PastTheBoundStoresItsBody);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the fixture route plants the row one under the bound the store states"
+    )]
+    fn the_version_suite_catches_a_fixture_route_that_plants_nothing() {
+        conformance_max_version(&InMemoryRecordStore::new(), &|_, _| (), 1);
+    }
+
+    #[test]
+    fn set_version_answers_whether_the_row_stands() {
+        let store = InMemoryRecordStore::new();
+        let record = Record::Subject(Mint::new(Timestamp::from_millis(1), 1).subject());
+        let key = record.key();
+        assert!(!store.set_version(&key, 7), "an absent key holds no row");
+        assert_eq!(store.get(&key), Ok(None), "the absent key stays absent");
+        put_new(&store, &record);
+        for version in [7, u64::MAX - 1] {
+            assert!(store.worker().set_version(&key, version));
+            holds(&store, &record, version, "the row reads at the set version");
+        }
+        let rule = "a version under the row's leaves the row as it stands";
+        assert!(!store.set_version(&key, u64::MAX - 2), "{rule}");
+        holds(&store, &record, u64::MAX - 1, rule);
     }
 
     #[test]
@@ -8828,6 +9141,79 @@ mod tests {
     )]
     fn the_second_suite_catches_a_stopped_handle_that_freezes_its_source_keys_at_its_stop() {
         run_faulty(Fault::StoppedFreezesSourceKeysAtItsStop);
+    }
+
+    /// The first of the three puts on the changed cursor moves its position alone.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_a_change_of_its_position_alone() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Position));
+    }
+
+    /// The second of the three puts sets the cursor's check alone.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_a_change_of_its_check_alone() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Check));
+    }
+
+    /// The third of the three puts gives a failure to a cursor that held none, so the row before it and the
+    /// row behind it differ in the failure.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_the_first_failure_of_its_cursor() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Failure));
+    }
+
+    /// The stopped handle's walks take a limit of more than half the page bound and under the largest.
+    #[test]
+    #[should_panic(
+        expected = "Source: the stopped handle pages the cursors as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_cuts_a_source_page_to_half_the_bound() {
+        run_faulty(Fault::SourceHalvesAPageUnderTheLargestLimit);
+    }
+
+    /// The slices rule walks one limit of more than half the page bound and under the largest.
+    #[test]
+    #[should_panic(expected = "Source: each page of 33 equals the same slice of a filter of scan")]
+    fn source_slices_reject_a_page_under_the_largest_limit_cut_to_half_the_bound() {
+        let inner = InMemoryRecordStore::new();
+        let mut mint = Mint::new(Timestamp::from_millis(0), 1);
+        for _ in 0..=PAGE_BOUND / 2 {
+            put_new(&inner, &mint.record(RecordKind::SourceCursor, false));
+        }
+        let expected = scan(&inner, RecordKind::SourceCursor);
+        let store = Faulty::new(&inner, Fault::SourceHalvesAPageUnderTheLargestLimit);
+        source_pages_are_slices(&store, &PagedRead::With(IndexEntry::Source), &expected);
+    }
+
+    /// The stopped handle reads first behind the put that moves the cursor's position.
+    #[test]
+    #[should_panic(
+        expected = "Source: after a put, the stopped handle pages the changed cursor as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_reads_a_position_once_the_live_handle_has() {
+        run_faulty(Fault::StoppedReadsAPositionOnceItsPeerHas);
+    }
+
+    /// The source rule's fixture on a scratch store: four cursors past a full page, a failure on every third,
+    /// one cursor committed between two pages, and one failure set by the last of the three puts.
+    #[test]
+    fn the_source_fixture_stores_the_bound_plus_four_cursors_and_a_failure_on_every_third() {
+        let store = InMemoryRecordStore::new();
+        let (worker, stopped) = (store.worker(), store.worker());
+        stopped.kill_after(0);
+        let mut mint = Mint::new(Timestamp::from_millis(0), 1);
+        source_holds_its_rules(&store, &worker, &stopped, &mut mint);
+        let cursors = scan(&store, RecordKind::SourceCursor);
+        assert_eq!(cursors.len(), PAGE_BOUND + 4 + 1);
+        let failed = |row: &&Versioned| match row.record() {
+            Record::SourceCursor(cursor) => cursor.last_failure.is_some(),
+            _ => false,
+        };
+        let failed = cursors.iter().filter(failed).count();
+        assert_eq!(failed, (PAGE_BOUND + 4).div_ceil(3) + 1);
     }
 
     #[test]

@@ -17,8 +17,9 @@ a peer with signal 9 ends the process that calls it. The support file names no i
 
 Every port call of an acceptance case runs on a helper thread under a hang guard of 20 seconds, and a paced
 wait polls at 1 ms up to 20,000 idle polls, the same span; the guard turns a call that a wrong adapter blocks
-into a failed case and holds no time the case asserts, two orders of magnitude above the grace of every launch
-that a case starts, 200 ms at most. No case makes a file or a directory; every child a case starts is reaped by the end sequence, in a `stop`,
+into a failed case and holds no time the case asserts: it stands two orders of magnitude above the cases' grace
+of 200 ms and one above the 2 s of the three legs of `tests/child.rs` that read a peer's marker behind a refused
+reply, the longest grace that a launch of these cases holds. No case makes a file or a directory; every child a case starts is reaped by the end sequence, in a `stop`,
 the poll or `answer` that first observes an end, the `answer` that refuses a reply, or the drop of its adapter
 value, and the conformance case and `tests/child.rs` read `/proc` for the children of the test
 process; `tests/child.rs` also shows that the poll which observes a peer's exit reaps it with no `stop`. The
@@ -31,3 +32,12 @@ Leg 2 of `peer_ignoring_stop_is_killed_and_reaped` is the case that a stop of a 
 of the runner: its peer has written three requests, reply 2 is blocked in the writer, `stop` returns with the
 peer's process id gone from `/proc`, and the poll behind it returns `Ended(Stopped)`, so no request of that run
 is handed over afterwards. The run's processes are the one child, since the shell's `exec` makes it the peer.
+
+The change of the status read (`83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`) added four
+things to the cases' support: a receipt pipe of the test process, named to the conformance case's peer that asks
+and hangs by a third pair, `TOD_RUNNER_CHILD_RECEIPT`, to which that peer writes the frame of each reply it
+decoded; a fixed marker that a peer whose launch names the pipe for the rest of its input writes there once its
+copy returned at the input's end, and one that the unit cases' relay role writes to its witness pipe the same
+way; a bound of 200,000 status reads at 1 ms on each run that the silence check starts, behind which the check
+kills and collects the run and fails; and the test binary of the status cases, `tests/status.rs`, which runs with
+`harness = false` and starts each role as its own path under std's `Command`, with no adapter.

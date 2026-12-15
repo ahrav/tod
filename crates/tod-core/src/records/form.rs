@@ -1,6 +1,3 @@
-//! The stored form of a record: a body for each of the eleven kinds, the kind codes, the key bytes and the
-//! delivery bytes. `docs/decisions/` records the rules under "Stored form".
-//!
 //! A stored body starts with the record's `schema_version` as a varint tag, followed by the `postcard` encoding
 //! of the record's struct. The form level is `SchemaVersion::INITIAL`, the version every record constructor
 //! stamps. `encode` writes `SchemaVersion::INITIAL` as the tag, and `decode` requires that tag.

@@ -4,8 +4,13 @@ Area: Ports
 This specifies how the drop in `83-the-child-process-runner-s-threads-and-its-end-sequence.md` ends its runs.
 Dropping a `ChildRunner` closes each run and counts each run's grace and deadline from the start of the drop.
 Only runs whose child still needs reaping enter the drop's list, and each of them ends on a scoped thread of its
-own, or on the dropping thread where that thread fails to start. One run's late reap then holds back no other
-run's kill: each kill comes at its own grace's end, and the drop returns inside one end bound. Behind its
+own. One run's late reap then holds back no other run's kill: each kill comes at its own grace's end, and the
+drop returns inside one end bound. Where a run's thread fails to start, that run is ended on the dropping thread
+before the loop starts the next run's thread. A run behind it is then killed at most one end bound late: at
+once when the loop reaches it where its own grace's end has passed by then, and at its own grace's end, counted
+from the drop's start, where it has not. Its deadline still counts from the drop's
+start, so a child that stands there goes to the reaper thread with the kill it is owed, and no child is lost. No
+case drives a failed start of a drop thread. Behind its
 attempt each run hands a child it still holds to the adapter's reaper thread, with the kill where the run counts
 none. The list exists only during drop; live port calls use the run map as before. The unit case
 `the_drop_kills_each_run_at_its_own_grace_end` holds this by the adapter's recorded instants: a first run with

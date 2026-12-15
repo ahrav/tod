@@ -1,24 +1,22 @@
-use std::collections::BTreeSet;
-
 use tod_core::ports::record_store::{
     DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Wait,
+    CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Timestamp, Wait,
 };
 use tod_core::verbs::{IntakeOutcome, SettleOutcome, Settlement};
 
 use super::{TakeIn, Worker};
-use crate::tasks::Reach;
+use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{Contended, NotCorrelated, NotFound, Unavailable, WrongTask};
 
 impl Worker {
-    /// If `records_due` fails, `due_after` retains its position for the next call.
+    /// If the due walk fails, `take_in` preserves the observed completion.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
         let page = self.limits.page;
-        let mut deferred = BTreeSet::new();
+        let mut deferred = Vec::new();
         for (source, scan) in &mut self.sources {
             let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
             let _ = self.kernel.intake_into(source, page.get(), &mut intake);
@@ -33,8 +31,9 @@ impl Worker {
                     .map(|s| s.count().div_ceil(page.get())),
             };
             let entry = IndexEntry::PendingSource(source.clone());
+            let listed = |row: &Record| index_entries(row).contains(&entry).then(|| row.key());
             let rows = match store.records_with(&entry, after, page) {
-                Ok(rows) if in_contract(&rows, &entry, after, page) => rows,
+                Ok(rows) if in_contract(&rows, after, page, listed) => rows,
                 _ => continue,
             };
             *scan = match rows.last() {
@@ -44,49 +43,55 @@ impl Worker {
                 _ => None,
             };
             for row in rows {
-                if let Record::Event(event) = row.record() {
-                    deferred.extend(take_event(&self.kernel, event, &mut done));
+                if let Record::Event(event) = row.into_record()
+                    && take_event(&self.kernel, &event, &mut done).is_some()
+                {
+                    deferred.push(event);
                 }
             }
         }
-        let _ = self.settle_due_page(&deferred, &mut done);
+        let stale = self.completion_after.take_if(|(wait, searched)| {
+            deferrals_for(&deferred, wait).any(|event| event.id <= *searched)
+        });
+        let stale = stale.map(|(wait, _)| wait.correlation_id);
+        let _ = self.settle_due_page(&deferred, stale, &mut done);
         done
     }
 
     fn settle_due_page(
         &mut self,
-        deferred: &BTreeSet<CorrelationId>,
+        deferred: &[Event],
+        stale: Option<CorrelationId>,
         done: &mut TakeIn,
     ) -> Result<(), KernelError> {
         let page = self.limits.page;
-        let store = &self.kernel.ports.record_store;
         let index = DueIndex::OpenWaitDeadline;
-        let rows = store
-            .records_due(index, self.kernel.now()?, self.due_after.as_ref(), page)
-            .map_err(crate::unavailable)?;
+        let rows = due_page(&self.kernel, index, self.due_after.as_ref(), page)?;
         let last = rows.len() < page.get();
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
             let id = wait.correlation_id;
             let mut after = match self.completion_after.take() {
-                Some((held, event)) if held == id => Some(event),
+                Some((held, event)) if held.correlation_id == id => Some(event),
                 _ => None,
             };
-            let skip = deferred.contains(&id);
-            if !(skip && after.is_some()) {
+            let skip = deferrals_for(deferred, &wait).next().is_some();
+            if stale != Some(id) {
                 match self.kernel.completion_of(&wait, Reach::Resume(&mut after)) {
                     Ok(None) if let Some(next) = after => {
-                        self.completion_after = Some((id, next));
+                        self.completion_after = Some((wait, next));
                         return Ok(());
                     }
-                    Ok(hit) if !skip => {
+                    Ok(Some((found, _))) if deferred.iter().any(|event| event.id == found.id) => {}
+                    Ok(hit) => {
                         let result = hit.map(|(e, _)| {
                             settle(&self.kernel, id, Settlement::Completion(e.id), done)
                         });
-                        if matches!(
+                        let unmatched = matches!(
                             result,
                             None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
-                        ) {
+                        );
+                        if unmatched && !skip {
                             let _ = settle(&self.kernel, id, Settlement::Timeout, done);
                         }
                     }
@@ -103,22 +108,53 @@ impl Worker {
     }
 }
 
-/// Take-in skips the entire `records_with` page and preserves the cursor if the page violates the store
-/// contract.
-fn in_contract(
+/// Take-in treats a page as a failed read unless it contains at most `page` rows and `place` yields strictly
+/// increasing positions beyond `after` (when set).
+fn in_contract<T: Ord>(
     rows: &[Versioned],
-    entry: &IndexEntry,
-    after: Option<&Key>,
+    after: Option<&T>,
     page: PageLimit,
+    place: impl Fn(&Record) -> Option<T>,
 ) -> bool {
-    let mut last = after.cloned();
+    let mut last = None;
     rows.len() <= page.get()
         && rows.iter().all(|row| {
-            let key = row.record().key();
-            let rises = crate::advances(last.as_ref(), &key).is_ok();
-            last = Some(key);
-            rises && index_entries(row.record()).contains(entry)
+            let next = place(row.record());
+            let rises = next
+                .as_ref()
+                .is_some_and(|next| crate::advances(last.as_ref().or(after), next).is_ok());
+            last = next;
+            rises
         })
+}
+
+pub(super) fn due_page(
+    kernel: &Kernel,
+    index: DueIndex,
+    after: Option<&(Timestamp, Key)>,
+    page: PageLimit,
+) -> Result<Vec<Versioned>, KernelError> {
+    let through = kernel.now()?;
+    let store = &kernel.ports.record_store;
+    let rows = store
+        .records_due(index, through, after, page)
+        .map_err(crate::unavailable)?;
+    let due = |row: &Record| {
+        let at = index.time_of(row).filter(|at| *at <= through)?;
+        Some((at, row.key()))
+    };
+    if in_contract(&rows, after, page, due) {
+        Ok(rows)
+    } else {
+        Err(Unavailable)
+    }
+}
+
+fn deferrals_for<'a>(deferred: &'a [Event], wait: &'a Wait) -> impl Iterator<Item = &'a Event> {
+    let id = Some(wait.correlation_id);
+    let eligible =
+        move |event: &&Event| event.correlation_id == id && completes(event, wait).is_ok();
+    deferred.iter().filter(eligible)
 }
 
 fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<CorrelationId> {

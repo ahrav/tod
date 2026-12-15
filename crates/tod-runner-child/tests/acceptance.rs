@@ -108,7 +108,7 @@ mod acceptance {
                     peer.write_raw(&frames);
                     let _ = gate.read(&mut [0]);
                     let replies: Vec<u8> =
-                        (0..2).filter_map(|_| peer.read_raw()).flatten().collect();
+                        (0..3).filter_map(|_| peer.read_raw()).flatten().collect();
                     let digest = ContentHash::of(&replies);
                     peer.send(&RunRequest::ModelCall(digest.as_bytes().to_vec()));
                     peer.drain();
@@ -453,14 +453,16 @@ mod acceptance {
                 Ok(()),
                 "answer 3 is accepted"
             );
-            let digest = ContentHash::of(&flood.replies);
+            let mut replies = flood.replies;
+            replies.extend(wire::reply_frame(&RunReply::Stepped).expect("a reply fits one frame"));
+            let digest = ContentHash::of(&replies);
             assert_eq!(
                 host.awaited(run),
                 RunPoll::Asked {
                     seq: 4,
                     request: RunRequest::ModelCall(digest.as_bytes().to_vec()),
                 },
-                "the peer reads reply 1 and the blocked reply 2 whole and in order"
+                "the peer reads reply 1, the blocked reply 2 and reply 3 whole and in order"
             );
             assert_eq!(host.stop(run), Ok(()), "stop on the run is Ok");
             assert!(
@@ -559,4 +561,9 @@ mod acceptance {
             }
         }
     }
+}
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
 }

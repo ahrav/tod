@@ -19,6 +19,7 @@ const DIRECT: &str = "a_launch_runs_its_program_with_no_shell";
 const QUIET: &str = "the_adapter_writes_nothing_on_its_hosts_output";
 const HOST_DONE: i32 = 7;
 const WITNESS: &str = "TOD_RUNNER_CHILD_WITNESS";
+const NO_CASE_LINE: &str = "--quiet";
 /// `SHELL_WORDS` tests whether `Launch` preserves argument boundaries and passes shell metacharacters literally.
 const SHELL_WORDS: [&str; 3] = [
     "",
@@ -34,6 +35,11 @@ fn roles(role: &str, _seed: u64) -> Part {
         "two-requests" => Part::Peer(Box::new(|peer| {
             peer.report();
             peer.checked();
+            match peer.reply() {
+                Some(RunReply::Stepped) => peer.checked(),
+                Some(other) => panic!("reply 2 is the accepted Stepped: {other:?}"),
+                None => (),
+            }
             peer.drain();
         })),
         other => panic!("no role is named {other}"),
@@ -62,6 +68,7 @@ fn a_launch_runs_its_program_with_no_shell() {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut args = vec![OsString::from(DIRECT)];
     args.extend(peer::FLAGS.map(OsString::from));
+    args.push(OsString::from(NO_CASE_LINE));
     args.extend(SHELL_WORDS.map(OsString::from));
     let launch = args
         .iter()
@@ -113,6 +120,7 @@ fn quiet_host() {
         Ok(()),
         "answer 2 is accepted"
     );
+    host.checked(run, 3);
     assert_eq!(host.stop(run), Ok(()), "stop on a live run is Ok");
     assert!(peer::gone(report.pid), "the peer's id is gone from /proc");
     assert_eq!(
@@ -162,4 +170,9 @@ fn the_adapter_writes_nothing_on_its_hosts_output() {
         String::from_utf8_lossy(&host.stdout),
         String::from_utf8_lossy(&control.stdout)
     );
+}
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
 }

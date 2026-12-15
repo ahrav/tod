@@ -11,10 +11,11 @@ use tod_core::records::{CompartmentId, SchemaVersion, ScopeId, Serves, Task, Tim
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::Launch;
 
-use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, run_id};
+use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, ZOMBIE_PACES, run_id};
 
 const CASE: &str = "a_failed_start_leaves_the_id_free";
 const HELPER_LIFE: Duration = Duration::from_secs(30);
+const REFUSAL_GRACE: Duration = Duration::from_secs(2);
 
 struct Ends(PeerMove);
 
@@ -52,6 +53,15 @@ fn roles(role: &str, _seed: u64) -> Part {
             peer.checked();
             peer.drain();
             peer.stall();
+        }),
+        "traced" => own(|peer| {
+            peer.report();
+            peer::stop_traced();
+        }),
+        "traced-at-end" => own(|peer| {
+            peer.report();
+            peer.drain();
+            peer::stop_traced();
         }),
         other => panic!("no role is named {other}"),
     }
@@ -96,6 +106,7 @@ fn refused<T: std::fmt::Debug>(result: &Result<T, tod_core::port_error::PortErro
 #[test]
 fn a_failed_start_leaves_the_id_free() {
     peer::play(roles);
+    let _alone = peer::alone();
     let host = Host::new(
         Launch::new("/nonexistent/tod-runner-child-program")
             .arg("argword")
@@ -173,6 +184,128 @@ fn a_failed_start_leaves_the_id_free() {
     a_refusing_answer_waits_the_grace(&host);
     assert_eq!(peer::children(), Vec::new(), "the refusal reaps the child");
     a_duplicate_starts_no_process(&host);
+    stop_ends_a_traced_peer(&host);
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the stop reaps the traced child"
+    );
+    the_drop_ends_a_traced_peer();
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the drop reaps the traced child"
+    );
+    stop_ends_a_peer_that_replaces_its_image_inside_the_grace(&host);
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the stop reaps the child that replaced its image"
+    );
+    an_exit_ahead_of_the_tracing_stop_names_the_trace_requirement(&host);
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the stop reaps the exited child"
+    );
+}
+
+fn an_exit_ahead_of_the_tracing_stop_names_the_trace_requirement(host: &Host) {
+    host.0
+        .set_launch(peer::launch(CASE, "report-then-exit", 0, GRACE));
+    let run = run_id(13);
+    let pid = host.started(run).pid;
+    let start = Instant::now();
+    let failed = std::panic::catch_unwind(move || peer::await_tracing_stop(pid))
+        .expect_err("the wait for a tracing stop of a peer that exits fails");
+    let waited = start.elapsed();
+    let message = failed
+        .downcast_ref::<String>()
+        .expect("the wait's failure holds its message");
+    assert!(
+        message.contains("exited ahead of a tracing stop") && message.contains("PTRACE_TRACEME"),
+        "the failure names the peer's exit and the trace requirement: {message}"
+    );
+    assert!(
+        waited >= PACE * ZOMBIE_PACES,
+        "the wait holds the exited peer's Z for {ZOMBIE_PACES} paces before it fails: it failed after {waited:?}"
+    );
+    host.checked(run, 2);
+    assert_eq!(
+        host.stop(run),
+        Ok(()),
+        "stop on the exited peer's run is Ok"
+    );
+    assert!(peer::gone(pid), "the stop reaps the exited peer");
+}
+
+/// The peer made the adapter its tracer and stands in a tracing stop, which the adapter's status wait would
+/// report as the child's status. `stop` kills the peer at the grace's end and collects it.
+fn stop_ends_a_traced_peer(host: &Host) {
+    host.0.set_launch(peer::launch(CASE, "traced", 0, GRACE));
+    let run = run_id(11);
+    let report = host.started(run);
+    peer::await_tracing_stop(report.pid);
+    assert_eq!(
+        host.stop(run),
+        Ok(()),
+        "stop on a peer that stands in a tracing stop is Ok: the kill at the grace's end reaps it"
+    );
+    assert!(
+        peer::gone(report.pid),
+        "the traced peer's id is gone from /proc behind the stop"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the run ends as Stopped"
+    );
+}
+
+fn stop_ends_a_peer_that_replaces_its_image_inside_the_grace(host: &Host) {
+    host.0
+        .set_launch(peer::launch(CASE, "traced-at-end", 0, GRACE));
+    let run = run_id(14);
+    let pid = host.started(run).pid;
+    let watch = std::thread::spawn(move || {
+        for _ in 0..IDLE_BOUND {
+            match peer::stat(pid) {
+                Some(('t', _, _)) => return true,
+                None if peer::gone(pid) => return false,
+                _ => std::thread::sleep(PACE),
+            }
+        }
+        false
+    });
+    assert_eq!(
+        host.stop(run),
+        Ok(()),
+        "stop on a traced peer whose image a thread other than its leader replaces at its input's end is Ok: the kill at the grace's end reaps it"
+    );
+    assert!(
+        peer::gone(pid),
+        "the peer's id is gone from the process table behind the stop"
+    );
+    assert!(
+        watch.join().expect("the watch of the peer's entry returns"),
+        "the peer stood in a tracing stop before its id was gone, so its replacement fell inside the stop's grace"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the run ends as Stopped"
+    );
+}
+
+fn the_drop_ends_a_traced_peer() {
+    let host = Host::new(peer::launch(CASE, "traced", 0, GRACE));
+    let report = host.started(run_id(12));
+    peer::await_tracing_stop(report.pid);
+    peer::guarded("the drop", move || drop(host));
+    assert!(
+        peer::gone(report.pid),
+        "the traced peer's id is gone from /proc behind the drop"
+    );
 }
 
 fn census() -> Vec<u32> {
@@ -189,6 +322,7 @@ fn a_duplicate_starts_no_process(host: &Host) {
         matches!(asked, RunPoll::Asked { seq: 2, .. }),
         "request 2 is outstanding"
     );
+    let collected = peer::waited_child_minor_faults();
     assert_eq!(
         census(),
         vec![report.pid],
@@ -203,6 +337,11 @@ fn a_duplicate_starts_no_process(host: &Host) {
         census(),
         vec![report.pid],
         "the duplicate starts no process: the run's peer stays the host's one child, zombies counted"
+    );
+    assert_eq!(
+        peer::waited_child_minor_faults(),
+        collected,
+        "the duplicate starts no process that the host collects ahead of the census: the page faults of the host's collected children stand as before the repeated submit"
     );
     assert_eq!(
         host.poll(run),
@@ -247,8 +386,9 @@ fn ends_reap_their_child(host: &Host) {
         "the peer's own exit behind its checks ends the run as Exited"
     );
 
+    let rest = peer::Rest::new();
     host.0
-        .set_launch(peer::launch(CASE, "report-then-ask", 0, GRACE));
+        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, REFUSAL_GRACE)));
     let run = run_id(4);
     let report = host.started(run);
     assert!(
@@ -270,7 +410,15 @@ fn ends_reap_their_child(host: &Host) {
         "the answer that refuses the reply reaps the child"
     );
     assert_eq!(host.poll(run), Ok(RunPoll::Ended(RunEnd::Broken)));
+    assert_eq!(
+        rest.read(),
+        peer::DRAINED,
+        "a reply past the frame bound reaches the peer in no form: the peer reads no byte between reply 1 and its input's end, and marks that end"
+    );
 
+    let rest = peer::Rest::new();
+    host.0
+        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, REFUSAL_GRACE)));
     let run = run_id(7);
     let report = host.started(run);
     assert!(
@@ -301,6 +449,11 @@ fn ends_reap_their_child(host: &Host) {
         Ok(RunPoll::Ended(RunEnd::Broken)),
         "a reply that fails to encode ends the run as Broken"
     );
+    assert_eq!(
+        rest.read(),
+        peer::DRAINED,
+        "a reply that fails to encode reaches the peer in no form: the peer reads no byte between reply 1 and its input's end, and marks that end"
+    );
 
     host.0.set_launch(peer::launch_line(
         "exec \"$0\" \"$@\" 3>&1 1>&2 0</dev/null",
@@ -329,7 +482,21 @@ fn stop_holds_the_whole_grace(host: &Host) {
     let run = run_id(8);
     let report = host.started(run);
     host.checked(run, 2);
+    let pid = report.pid;
     let start = Instant::now();
+    let watch = std::thread::spawn(move || {
+        loop {
+            let entry = peer::stat(pid);
+            let seen = start.elapsed();
+            if seen > GRACE {
+                return None;
+            }
+            if !matches!(entry, Some((state, _, _)) if state != 'Z' && state != 'X') {
+                return Some(seen);
+            }
+            std::thread::sleep(PACE);
+        }
+    });
     let stopped = host.stop(run);
     let waited = start.elapsed();
     assert_eq!(
@@ -340,6 +507,11 @@ fn stop_holds_the_whole_grace(host: &Host) {
     assert!(
         waited >= GRACE,
         "stop returns no sooner than the grace of {GRACE:?}: it returned after {waited:?}"
+    );
+    assert_eq!(
+        watch.join().expect("the watch of the peer's entry returns"),
+        None,
+        "each read of the peer's entry that ends inside {GRACE:?} of the stop's start finds a live process, so no kill reaches the peer ahead of the grace's end"
     );
     assert!(
         peer::gone(report.pid),
@@ -404,7 +576,9 @@ fn helper_of(poll: RunPoll) -> u32 {
 /// The `answer` that refuses a reply closes the peer's input and waits out the grace before any kill, so the
 /// tidy peer ends its helper before it exits.
 fn a_refusing_answer_waits_the_grace(host: &Host) {
-    host.0.set_launch(peer::launch(CASE, "tidy", 0, GRACE));
+    let rest = peer::Rest::new();
+    host.0
+        .set_launch(rest.named(peer::launch(CASE, "tidy", 0, REFUSAL_GRACE)));
     let run = run_id(10);
     let report = host.started(run);
     let helper = helper_of(host.awaited(run));
@@ -437,4 +611,68 @@ fn a_refusing_answer_waits_the_grace(host: &Host) {
         Ok(RunPoll::Ended(RunEnd::Broken)),
         "the refused reply ends the run as Broken"
     );
+    assert_eq!(
+        rest.read(),
+        peer::DRAINED,
+        "the refused reply 3 reaches the peer in no form: the peer reads no byte between reply 2 and its input's end, and marks that end"
+    );
+}
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
+}
+
+#[test]
+fn the_tracing_wait_paces_on_through_a_dead_line_and_a_failed_read_while_the_entry_stands() {
+    let failed = |number| Err(std::io::Error::from_raw_os_error(number));
+    let dead_line = || Ok(b"7 (sh) X 0 -1 -1 0".to_vec());
+    let mut reads = vec![
+        Ok(b"7 (sh) t 5 7 7 0".to_vec()),
+        Ok(b"7 (sh) Z 0 -1 -1 0".to_vec()),
+        failed(3),
+        failed(2),
+        dead_line(),
+    ];
+    peer::tracing_stop(
+        7,
+        || reads.pop().expect("the wait returns at the read of t"),
+        || true,
+    );
+    assert!(
+        reads.is_empty(),
+        "the wait paces on through an X line, two failed reads and a Z line of process group -1 while the entry stands, and returns at t"
+    );
+
+    for (stands, due) in [(false, 1), (true, ZOMBIE_PACES + 1)] {
+        let mut reads = 0;
+        let wait = std::panic::AssertUnwindSafe(|| {
+            peer::tracing_stop(
+                7,
+                || {
+                    reads += 1;
+                    if reads % 2 == 0 {
+                        dead_line()
+                    } else {
+                        failed(2)
+                    }
+                },
+                || stands,
+            );
+        });
+        let failed = std::panic::catch_unwind(wait)
+            .expect_err("the wait for a tracing stop of a peer that shows no process line fails");
+        let message = failed
+            .downcast_ref::<String>()
+            .expect("the wait's failure holds its message");
+        assert!(
+            message.contains("exited ahead of a tracing stop")
+                && message.contains("PTRACE_TRACEME"),
+            "the failure names the peer's exit and the trace requirement: {message}"
+        );
+        assert_eq!(
+            reads, due,
+            "with the entry standing ({stands}) the wait fails at read {due} of a failed read or an X line"
+        );
+    }
 }

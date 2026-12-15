@@ -2,7 +2,6 @@
 //!
 //! The twelve record types and `Key` have public fields; each record's `new` checks
 //! nothing, and `Scope::is_well_formed` and `Task::is_well_formed` state the two cross-field rules. The
-//! supporting types keep their inner values private and are built through constructors that check them.
 //! `Spend` holds a scope's settled and reserved spend.
 
 mod alert;
@@ -41,6 +40,7 @@ pub use states::{
     CancelRule, ClaimState, EventStatus, OperationState, Origin, ScopeState, TaskState, Trigger,
     WaitState,
 };
+pub(crate) use text::is_hidden;
 pub use text::{
     Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
     EventKind, InstructionVersion, LinkKind, Locator, ModelVersion, Purpose, Receipt, ScopeName,

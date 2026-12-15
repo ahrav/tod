@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::verbs::LEASE_TERM_MS;
 
+use crate::status::{self, State};
+
 /// One end attempt of a run takes at most `END_BOUND`, 10,000 ms, a third of the lease term
 /// `tod_core::verbs::LEASE_TERM_MS`: the launch's grace, then `REAP_BOUND` for the kill and the reap.
 pub(crate) const END_BOUND: Duration = Duration::from_millis(LEASE_TERM_MS / 3);
@@ -22,6 +24,8 @@ const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 const PACE: Duration = Duration::from_millis(1);
 /// The system's error number for a status wait that finds no such child.
 const ECHILD: i32 = 10;
+/// The system's error number for a kill whose target id names no process.
+const ESRCH: i32 = 3;
 
 /// The child runs as the host's user, in the host's working directory and process group. The `exec` closes each
 /// host descriptor marked close-on-exec; any descriptor open in the host without that mark at a
@@ -82,6 +86,8 @@ impl Launch {
     }
 
     pub(crate) fn start(&self) -> Result<(Child, ChildStdin, ChildStdout), PortError> {
+        #[cfg(test)]
+        STARTS.with(|starts| starts.set(starts.get() + 1));
         let malformed = |key: &OsString| key.is_empty() || key.as_bytes().contains(&b'=');
         if self.env.iter().any(|(key, _)| malformed(key)) {
             return Err(PortError::new(
@@ -131,36 +137,40 @@ pub(crate) enum Outcome {
     Late,
     /// The system refused the kill or a status wait, and the child stays with the caller.
     Failed(io::Error),
+    /// `status` returned `Status::Stopped`.
+    Stuck,
 }
 
-/// `end` reads the child's status at `PACE` until it exits or `grace_end` passes, sends the kill where `kill`
-/// holds and the child still stands, then reads the status at `PACE` until `deadline`, which it judges ahead of
-/// each read behind the kill. A status wait that reports no such child sends no kill.
 pub(crate) fn end(
     child: &mut Child,
     grace_end: Instant,
     deadline: Instant,
     kill: bool,
 ) -> (Option<Instant>, Outcome) {
+    #[cfg(test)]
+    let pid = child.id();
+    let ahead = if kill { Kill::Owed } else { Kill::Sent };
     loop {
-        match status(child) {
-            Ok(Some(())) => return (None, Outcome::Reaped),
-            Ok(None) => {}
-            Err(error) => return (None, Outcome::Failed(error)),
+        match status(child, ahead) {
+            Ok(Status::Collected) => return (None, Outcome::Reaped),
+            Ok(Status::Stopped) => return (None, Outcome::Stuck),
+            Ok(Status::Running) | Err(_) => {}
         }
         let now = Instant::now();
+        #[cfg(test)]
+        let now = clock(pid).unwrap_or(now);
         if now >= grace_end {
             break;
         }
         thread::sleep(PACE.min(grace_end - now));
     }
     let killed = if kill {
-        if let Err(error) = child.kill() {
-            return match status(child) {
-                Ok(Some(())) => (None, Outcome::Reaped),
-                Ok(None) => (None, Outcome::Failed(error)),
-                Err(error) => (None, Outcome::Failed(error)),
+        if let Err(error) = self::kill(child) {
+            let outcome = match status(child, Kill::Refused) {
+                Ok(Status::Collected) => Outcome::Reaped,
+                _ => Outcome::Failed(error),
             };
+            return (None, outcome);
         }
         Some(Instant::now())
     } else {
@@ -168,48 +178,338 @@ pub(crate) fn end(
     };
     loop {
         let now = Instant::now();
+        #[cfg(test)]
+        let now = clock(pid).unwrap_or(now);
         if now >= deadline {
             return (killed, Outcome::Late);
         }
-        match status(child) {
-            Ok(Some(())) => return (killed, Outcome::Reaped),
-            Ok(None) => thread::sleep(PACE.min(deadline - now)),
+        match status(child, Kill::Sent) {
+            Ok(Status::Collected) => return (killed, Outcome::Reaped),
+            Ok(Status::Stopped) => return (killed, Outcome::Stuck),
+            Ok(Status::Running) => thread::sleep(PACE.min(deadline - now)),
             Err(error) => return (killed, Outcome::Failed(error)),
         }
     }
 }
 
-/// `Ok` for an exit code or a terminating signal; a stop or continue status of a traced child is an error, since
-/// std keeps that status and sends the child no later signal.
-fn terminal(exited: ExitStatus) -> io::Result<()> {
-    if exited.code().is_some() || exited.signal().is_some() {
-        Ok(())
-    } else {
-        Err(io::Error::other("the child stopped rather than exited"))
+/// `kill` treats `ESRCH` as success because the target process is already gone.
+pub(crate) fn kill(child: &mut Child) -> io::Result<()> {
+    #[cfg(test)]
+    if kill_refused(child.id()) {
+        return Err(io::Error::from_raw_os_error(1));
+    }
+    match child.kill() {
+        Err(error) if error.raw_os_error() != Some(ESRCH) => Err(error),
+        _ => Ok(()),
     }
 }
 
-/// `Some` where the child has exited and is collected, or where no such child stands.
-pub(crate) fn status(child: &mut Child) -> io::Result<Option<()>> {
-    match child.try_wait() {
-        Ok(Some(exited)) => terminal(exited).map(|()| Some(())),
-        Ok(None) => Ok(None),
-        Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Some(())),
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Running,
+    /// The child exited and is collected, or no such child stands.
+    Collected,
+    /// A traced child's stop or continue. std caches this status, returns it from each later wait and skips the
+    /// signal of each later `Child::kill`.
+    Stopped,
+}
+
+fn classify(waited: ExitStatus) -> Status {
+    if waited.code().is_some() || waited.signal().is_some() {
+        Status::Collected
+    } else {
+        Status::Stopped
+    }
+}
+
+/// `Kill` determines how `status` handles a failed state read.
+#[derive(Clone, Copy)]
+pub(crate) enum Kill {
+    Owed,
+    Refused,
+    Sent,
+}
+
+pub(crate) fn status(child: &mut Child, kill: Kill) -> io::Result<Status> {
+    #[cfg(test)]
+    if STOP_READ.with(std::cell::Cell::get) {
+        child.wait()?;
+        return Ok(Status::Stopped);
+    }
+    let read = status::read(child.id());
+    #[cfg(test)]
+    let read = if read_fails(child.id()) {
+        Err(io::Error::from_raw_os_error(1))
+    } else {
+        read
+    };
+    let waited = match read {
+        Ok(State::Running | State::Other) => Ok(None),
+        Ok(State::Exited(_)) => child.try_wait(),
+        Err(error) => match kill {
+            Kill::Owed => Err(error),
+            Kill::Refused => collect(child),
+            Kill::Sent => child.try_wait(),
+        },
+    };
+    match waited {
+        Ok(Some(waited)) => Ok(classify(waited)),
+        Ok(None) => Ok(Status::Running),
+        Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Status::Collected),
         Err(error) => Err(error),
     }
+}
+
+/// `collect` returns `Some(exit)` when it reaps the child and `None` when the child continues running or reports a
+/// traced stop. Direct reaping leaves `child`'s cached status unchanged. After `Some(exit)`, `child.id()` may
+/// identify another process.
+fn collect(child: &Child) -> io::Result<Option<ExitStatus>> {
+    let exit = status::collect(child.id())?.and_then(exit);
+    #[cfg(test)]
+    if let Some(exit) = exit {
+        RAW_EXITS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(child.id(), exit);
+    }
+    Ok(exit)
+}
+
+fn exit(raw: i32) -> Option<ExitStatus> {
+    let waited = ExitStatus::from_raw(raw);
+    (classify(waited) == Status::Collected).then_some(waited)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STOP_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Reaper-refusal tests use `STARTS` to verify that refusal precedes any launch attempt on the calling thread.
+    pub(crate) static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// When `CLOCKS` contains `pid`, `end` uses the stored instant for both the `grace_end` and `deadline` checks.
+#[cfg(test)]
+static CLOCKS: std::sync::Mutex<std::collections::BTreeMap<u32, Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn clock(pid: u32) -> Option<Instant> {
+    let clocks = CLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clocks.get(&pid).copied()
+}
+
+/// `set_clock(pid, None)` returns the end sequence of the child `pid` to the system clock.
+#[cfg(test)]
+pub(crate) fn set_clock(pid: u32, at: Option<Instant>) {
+    let mut clocks = CLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match at {
+        Some(at) => clocks.insert(pid, at),
+        None => clocks.remove(&pid),
+    };
+}
+
+/// While `REFUSED_KILLS` holds a child's id, `kill` simulates a refused kill of that child by returning OS error 1.
+#[cfg(test)]
+static REFUSED_KILLS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// When a refused kill removes a receiver from `HELD_KILLS`, it waits for a message or for all senders to drop.
+#[cfg(test)]
+static HELD_KILLS: std::sync::Mutex<Vec<(u32, std::sync::mpsc::Receiver<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn kill_refused(pid: u32) -> bool {
+    let refused = REFUSED_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&pid);
+    let started = crate::roles::start_time(pid);
+    {
+        let mut kills = KILLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counted = kills.range((pid, 0)..=(pid, u64::MAX)).next_back();
+        let last = counted.map(|((_, started), _)| *started);
+        let started = started.or(last).unwrap_or_default();
+        let (refusals, signals) = kills.entry((pid, started)).or_default();
+        *(if refused { refusals } else { signals }) += 1;
+    }
+    if refused {
+        let held = {
+            let mut held = HELD_KILLS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = held.iter().position(|(id, _)| *id == pid);
+            at.map(|at| held.swap_remove(at).1)
+        };
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+    }
+    refused
+}
+
+/// `KILLS` maps a process id and start time to its refused kills and sent signals. When `start_time(pid)` returns
+/// `None`, `KILLS` attributes the attempt to the greatest recorded start time for `pid`, or to 0 if `pid` has no
+/// entry.
+#[cfg(test)]
+static KILLS: std::sync::Mutex<std::collections::BTreeMap<(u32, u64), (u32, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn kills(own: crate::roles::Identity) -> (u32, u32) {
+    let kills = KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let count = |started| kills.get(&(own.pid(), started)).copied();
+    let (refusals, signals) = count(own.started()).unwrap_or_default();
+    let (free_refusals, free_signals) = count(0).unwrap_or_default();
+    (refusals + free_refusals, signals + free_signals)
+}
+
+#[cfg(test)]
+pub(crate) fn hold_refused_kill(pid: u32) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    HELD_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((pid, held));
+    release
+}
+
+#[cfg(test)]
+pub(crate) fn refuse_kill(pid: u32, refused: bool) {
+    let mut kills = REFUSED_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if refused {
+        kills.insert(pid);
+    } else {
+        kills.remove(&pid);
+    }
+}
+
+/// While `FAILED_READS` holds a child's id, `status` replaces each state read of that child with OS error 1.
+#[cfg(test)]
+static FAILED_READS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+fn read_fails(pid: u32) -> bool {
+    FAILED_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&pid)
+}
+
+/// `fail_reads` adds `pid` to `FAILED_READS`; dropping the returned guard removes it.
+#[cfg(test)]
+pub(crate) fn fail_reads(pid: u32) -> FailedReads {
+    FAILED_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pid);
+    FailedReads(pid)
+}
+
+#[cfg(test)]
+pub(crate) struct FailedReads(u32);
+
+#[cfg(test)]
+impl Drop for FailedReads {
+    fn drop(&mut self) {
+        FAILED_READS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// `RAW_EXITS` preserves directly reaped exit statuses for test assertions.
+#[cfg(test)]
+static RAW_EXITS: std::sync::Mutex<std::collections::BTreeMap<u32, ExitStatus>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn raw_exit(pid: u32) -> Option<ExitStatus> {
+    RAW_EXITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid)
+}
+
+/// `Wait` identifies where `collected` recovered the exit status: `raw_exit` (`Raw`) or `Child::try_wait` (`Std`).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Raw,
+    Std,
+}
+
+/// Tests use `collected` to recover an available exit status after `Status::Collected`.
+#[cfg(test)]
+pub(crate) fn collected(child: &mut Child) -> Option<(Wait, ExitStatus)> {
+    let raw = raw_exit(child.id()).map(|exit| (Wait::Raw, exit));
+    raw.or_else(|| Some((Wait::Std, child.try_wait().ok().flatten()?)))
 }
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt;
-    use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use tod_core::port_error::PortErrorKind;
 
-    use super::{END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, end};
+    use super::{END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, Status, classify, end, exit};
+    use crate::roles;
+    use std::process::ExitStatus;
+
+    const PACE: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_stop_or_continue_status_classifies_as_stopped() {
+        for (raw, expected) in [
+            (0x137f, Status::Stopped),
+            (0x057f, Status::Stopped),
+            (0xffff, Status::Stopped),
+            (0x0009, Status::Collected),
+            (0x0086, Status::Collected),
+            (0x0000, Status::Collected),
+            (0x0100, Status::Collected),
+        ] {
+            assert_eq!(
+                classify(ExitStatus::from_raw(raw)),
+                expected,
+                "the wait status {raw:#06x}: an exit code or a terminating signal alone is a collection"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wait_status_is_an_exit_by_its_code_or_its_terminating_signal_alone() {
+        for (raw, expected) in [
+            (0x137f, None),
+            (0x057f, None),
+            (0xffff, None),
+            (0x0009, Some((None, Some(9)))),
+            (0x0086, Some((None, Some(6)))),
+            (0x0000, Some((Some(0), None))),
+            (0x0100, Some((Some(1), None))),
+        ] {
+            assert_eq!(
+                exit(raw).map(|exit| (exit.code(), exit.signal())),
+                expected,
+                "the wait status {raw:#06x}: a stop or a continue is no exit, and an exit holds its code or its terminating signal"
+            );
+        }
+    }
 
     #[test]
     fn a_launch_refuses_a_grace_one_millisecond_above_the_bound() {
@@ -269,6 +569,14 @@ mod tests {
         );
     }
 
+    struct HeldClock(u32);
+
+    impl Drop for HeldClock {
+        fn drop(&mut self) {
+            super::set_clock(self.0, None);
+        }
+    }
+
     #[test]
     fn end_kills_a_child_alone_where_the_grace_expires() {
         let guard = Duration::from_secs(20);
@@ -279,6 +587,11 @@ mod tests {
             let (mut child, input, _output) =
                 Launch::new("/bin/sh").start().expect("the shell starts");
             let held = hold_input.then_some(input);
+            let clock = HeldClock(child.id());
+            let own = roles::Identity::of(clock.0);
+            if !hold_input {
+                super::set_clock(clock.0, Some(Instant::now()));
+            }
             let (done, result) = mpsc::channel();
             thread::spawn(move || {
                 let grace_end = Instant::now() + grace;
@@ -288,16 +601,12 @@ mod tests {
             let ((killed, outcome), mut child) = result
                 .recv_timeout(guard)
                 .expect("end returns inside the hang guard");
+            drop(clock);
             assert!(
                 matches!(outcome, Outcome::Reaped),
                 "end collects the child inside its deadline"
             );
-            assert!(
-                !Path::new(&format!("/proc/{}", child.id()))
-                    .try_exists()
-                    .expect("the lookup in /proc succeeds"),
-                "end collected the child before returning"
-            );
+            assert!(own.gone(), "end collected the child before returning");
             let status = child
                 .try_wait()
                 .expect("the collected status")
@@ -342,6 +651,207 @@ mod tests {
             status.signal(),
             Some(9),
             "the second call's kill ends the child"
+        );
+        drop(input);
+    }
+
+    #[test]
+    fn end_counts_a_child_that_another_wait_collected_as_reaped_and_sends_no_kill() {
+        let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
+        drop(input);
+        let pid = child.id();
+        let own = roles::Identity::of(pid);
+        let (waited, read, (killed, outcome)) = roles::guarded("the wait and the end", move || {
+            let waited = child.wait();
+            let read = crate::status::read(pid);
+            let now = Instant::now();
+            (waited, read, end(&mut child, now, now + REAP_BOUND, true))
+        });
+        assert!(
+            matches!(&waited, Ok(status) if status.code() == Some(0)),
+            "the case's own wait collects the shell's exit at its input's end: {waited:?}"
+        );
+        assert!(
+            own.gone(),
+            "the case's wait takes the id out of the process table"
+        );
+        assert!(
+            matches!(&read, Err(error) if error.raw_os_error() == Some(super::ECHILD)),
+            "a read of the state of an id that is no child of the host fails with ECHILD: {read:?}"
+        );
+        assert!(
+            matches!(outcome, Outcome::Reaped),
+            "end counts an id that is no child of the host as collected"
+        );
+        assert!(
+            killed.is_none(),
+            "end, with its kill owed, sends no kill to an id that is no child of the host"
+        );
+    }
+
+    #[test]
+    fn end_sends_the_owed_kill_and_collects_the_child_where_every_state_read_fails() {
+        let grace = Duration::from_millis(20);
+        let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
+        let pid = child.id();
+        let own = roles::Identity::of(pid);
+        let failed = super::fail_reads(pid);
+        let clock = HeldClock(pid);
+        let begun = Instant::now();
+        super::set_clock(pid, Some(begun));
+        let grace_end = begun + grace;
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let ended = end(&mut child, grace_end, grace_end + REAP_BOUND, true);
+            let _ = done.send((ended, child));
+        });
+        while Instant::now() < grace_end {
+            thread::sleep(PACE);
+        }
+        super::set_clock(pid, Some(grace_end));
+        let ((killed, outcome), mut child) = result
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("end returns inside the hang guard");
+        drop(clock);
+        assert!(
+            matches!(outcome, Outcome::Reaped),
+            "the attempt, whose clock stands at its grace's end from the kill on, collects the child that runs on, though each read of its state fails"
+        );
+        assert!(
+            killed.is_some_and(|killed| killed >= grace_end),
+            "a failed read inside the grace is no news: the owed kill goes out at the grace's end"
+        );
+        assert!(
+            own.gone(),
+            "the wait behind the kill takes the child out of the process table"
+        );
+        let status = child
+            .try_wait()
+            .expect("the collected status")
+            .expect("the child exited");
+        assert_eq!(
+            (status.code(), status.signal()),
+            (None, Some(9)),
+            "the attempt's kill ended the shell, whose input stays open"
+        );
+        drop((failed, input));
+
+        let grace = Duration::from_millis(200);
+        let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
+        drop(input);
+        let pid = child.id();
+        let own = roles::Identity::of(pid);
+        let failed = super::fail_reads(pid);
+        let clock = HeldClock(pid);
+        let begun = Instant::now();
+        super::set_clock(pid, Some(begun));
+        let grace_end = begun + grace;
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let ended = end(&mut child, grace_end, grace_end + REAP_BOUND, true);
+            let _ = done.send((ended, child));
+        });
+        let mut paces = 0;
+        while !roles::exited(pid) && !own.gone() {
+            paces += 1;
+            assert!(paces < roles::BOUND, "the shell exits at its input's end");
+            thread::sleep(PACE);
+        }
+        while Instant::now() < grace_end {
+            thread::sleep(PACE);
+        }
+        super::set_clock(pid, Some(grace_end));
+        let ((killed, outcome), mut child) = result
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("end returns inside the hang guard");
+        drop(clock);
+        assert!(
+            matches!(outcome, Outcome::Reaped),
+            "the attempt collects the child that exited inside its grace, though each read of its state fails"
+        );
+        assert!(
+            killed.is_some_and(|killed| killed >= grace_end),
+            "while the kill is owed a failed read opens no wait: the attempt, whose clock stood inside its grace until the shell had exited, sends its kill at the grace's end"
+        );
+        assert!(
+            own.gone(),
+            "the wait behind the kill takes the child out of the process table"
+        );
+        let status = child
+            .try_wait()
+            .expect("the collected status")
+            .expect("the child exited");
+        assert_eq!(
+            (status.code(), status.signal()),
+            (Some(0), None),
+            "the wait behind the kill collects the shell's own exit at its input's end"
+        );
+        drop(failed);
+    }
+
+    struct RefusedKill(u32);
+
+    impl Drop for RefusedKill {
+        fn drop(&mut self) {
+            super::refuse_kill(self.0, false);
+        }
+    }
+
+    #[test]
+    fn an_id_under_another_start_time_reads_as_gone_and_starts_its_kill_count_at_zero() {
+        let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
+        let pid = child.id();
+        let own = roles::Identity::of(pid);
+        let other = roles::Identity::at(pid, own.started() + 1);
+        assert!(
+            !own.gone() && other.gone(),
+            "while the shell stands, the process of its id and start time stands and a process of the same id and another start time reads as gone"
+        );
+        super::refuse_kill(pid, true);
+        let refusal = RefusedKill(pid);
+        let refused = super::kill(&mut child);
+        assert!(
+            matches!(&refused, Err(error) if error.raw_os_error() == Some(1)),
+            "the kill of the shell is refused: {refused:?}"
+        );
+        drop(refusal);
+        super::kill(&mut child).expect("the kill behind the lifted refusal goes out");
+        assert_eq!(
+            (super::kills(own), super::kills(other)),
+            ((1, 1), (0, 0)),
+            "the shell counts its refused kill and its signal, and a process of another start time under the same id starts at zero"
+        );
+        let waited = roles::guarded("the wait", move || {
+            child.wait().map(|status| (status, child))
+        });
+        let (status, mut child) = waited.expect("the case collects the shell");
+        assert_eq!(status.signal(), Some(9), "the kill ended the shell");
+        assert!(
+            own.gone(),
+            "the collected shell reads as gone by its id and start time"
+        );
+        super::kill(&mut child).expect("a kill of a collected child's handle is Ok");
+        assert_eq!(
+            super::kills(own),
+            (1, 2),
+            "a kill that goes to the id while no process stands under it shows in the count of the id's collected child"
+        );
+        drop(input);
+    }
+
+    #[test]
+    fn a_watcher_exits_where_its_watched_id_names_a_process_of_another_start_time() {
+        let host = roles::Identity::of(std::process::id());
+        let other = roles::Identity::at(host.pid(), host.started() + 1);
+        let (mut watcher, input, _output) = roles::watching(other, Duration::ZERO)
+            .start()
+            .expect("the watcher starts");
+        let status = roles::guarded("the wait for the watcher", move || watcher.wait());
+        assert_eq!(
+            status.expect("the case collects the watcher").code(),
+            Some(roles::WATCH_CODE),
+            "the watcher exits by itself while the test process stands under the watched id, since the process it watches has another start time; a watcher that exits with {expired} read its watched process as standing at every check",
+            expired = roles::WATCH_EXPIRED
         );
         drop(input);
     }

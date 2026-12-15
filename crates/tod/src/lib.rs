@@ -2,29 +2,24 @@
 //! runs one over the ports it is given, and `render` turns the values into lines; these build without the store
 //! features. `stores` opens the SQLite record store and the local blob store of one root, and `footprint`
 //! measures the fixed event mix of `mix`; both need the two store features.
-//!
-//! Four bench targets report a budget estimate for their measure. `bytes_per_event` and `hot_bytes` report the
-//! storage footprint of the fixed event mix.
 
+pub mod burst;
 pub mod cli;
 pub mod descriptors;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod mix;
 pub mod operator;
+pub mod recovery;
 mod render;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 
 /// Each bench target shares its measure's name.
-pub const BUDGETS: [(&str, f64); 4] = [
-    ("burst_intake", 32.0),
-    ("recovery_throughput", 32.0),
-    ("oldest_pending_age", 60.0),
-    ("cost_per_accepted_report", 15.54),
-];
+pub const BUDGETS: [(&str, f64); 1] = [("cost_per_accepted_report", 15.54)];
 
-/// The measures whose bench targets print a measurement through `measured_line`.
+/// `MEASURED` lists footprint measures whose bench targets print measurements through `measured_line`;
+/// `burst::MEASURES` lists burst measures.
 pub const MEASURED: [&str; 2] = ["bytes_per_event", "hot_bytes"];
 
 /// Returns the grader's line `tod-measure {"measure": "<name>", "value": <budget>}` for the row of `BUDGETS`
@@ -86,36 +81,126 @@ pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
     whole.then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
 }
 
+/// Returns `tod-measure {"measure": "recovery_throughput", "value": <value>}` for a drain whose `claims`,
+/// `contexts`, `steps` and `items` each equal `recovery::ITEMS`, whose `polls` lie from
+/// `ITEMS.div_ceil(PAGE)` to `claims`, both included, and whose value, `items` over `elapsed` in seconds, is
+/// finite and greater than zero. Otherwise it returns `None`. `drained_line` bases its decision solely on the
+/// supplied `recovery::Drained`.
+#[must_use]
+pub fn drained_line(drained: &recovery::Drained) -> Option<String> {
+    let counts = [
+        drained.claims,
+        drained.contexts,
+        drained.steps,
+        drained.items,
+    ];
+    let polls = recovery::ITEMS.div_ceil(recovery::PAGE as u64)..=drained.claims;
+    let whole = counts == [recovery::ITEMS; 4] && polls.contains(&drained.polls);
+    let value = drained.items as f64 / drained.elapsed.as_secs_f64();
+    let measure = recovery::MEASURE;
+    (whole && value.is_finite() && value > 0.0)
+        .then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::time::Duration;
 
-    use super::{BUDGETS, MEASURED, budget_line};
+    use super::recovery::{self, Drained};
+    use super::{BUDGETS, MEASURED, budget_line, burst, drained_line};
 
     #[test]
     fn budget_lines_match_decision_12() {
         let lines = BUDGETS.map(|(name, _)| budget_line(name));
         assert_eq!(
             lines,
-            [
-                r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
-                r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
-                r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
-                r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
-            ]
-            .map(|line| Some(line.to_owned()))
+            [r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#]
+                .map(|line| Some(line.to_owned()))
         );
         for near_miss in [
             "unknown_measure",
             "",
-            "burst",
-            "burst_intakes",
-            "Burst_Intake",
-            "burst-intake",
+            "recovery",
+            "recovery_throughputs",
+            "Recovery_Throughput",
+            "recovery-throughput",
+            "cost",
+            "cost_per_accepted_reports",
+            "Cost_Per_Accepted_Report",
+            "cost-per-accepted-report",
             "bytes_per_event",
             "hot_bytes",
+            "recovery_throughput",
+            "burst_intake",
+            "oldest_pending_age",
         ] {
             assert_eq!(budget_line(near_miss), None, "{near_miss:?} matched a row");
+        }
+
+        let drained = Drained {
+            polls: 6,
+            claims: 384,
+            contexts: 384,
+            steps: 384,
+            items: 384,
+            elapsed: Duration::from_millis(2_500),
+        };
+        assert_eq!(
+            drained_line(&drained).as_deref(),
+            Some(r#"tod-measure {"measure": "recovery_throughput", "value": 153.6}"#)
+        );
+        let short = |change: fn(&mut Drained)| {
+            let mut drained = drained;
+            change(&mut drained);
+            drained_line(&drained)
+        };
+        assert_eq!(short(|d| d.items = 383), None, "an item short");
+        assert_eq!(short(|d| d.claims = 385), None, "a claim beyond the items");
+        assert_eq!(short(|d| d.contexts = 383), None, "a context short");
+        assert_eq!(short(|d| d.steps = 383), None, "a step short");
+        assert_eq!(short(|d| d.polls = 0), None, "no poll");
+        assert_eq!(short(|d| d.polls = 5), None, "a page longer than PAGE");
+        assert_eq!(short(|d| d.polls = 385), None, "more polls than claims");
+        assert_eq!(
+            short(|d| d.elapsed = Duration::ZERO),
+            None,
+            "an infinite value"
+        );
+        let mut max = drained;
+        max.polls = 384;
+        assert!(drained_line(&max).is_some(), "one poll for each claim");
+        let mut slower = drained;
+        slower.elapsed = Duration::from_secs(4);
+        assert_eq!(
+            drained_line(&slower).as_deref(),
+            Some(r#"tod-measure {"measure": "recovery_throughput", "value": 96}"#)
+        );
+    }
+
+    #[test]
+    fn each_burst_bench_main_is_the_one_call() {
+        let main = concat!(
+            "use std::path::Path;\n",
+            "use std::process::ExitCode;\n",
+            "\n",
+            "fn main() -> ExitCode {\n",
+            "    tod::burst::bench(\n",
+            "        env!(\"CARGO_CRATE_NAME\"),\n",
+            "        Path::new(env!(\"CARGO_TARGET_TMPDIR\")),\n",
+            "    )\n",
+            "}\n",
+        );
+        let mains = [
+            ("burst_intake", include_str!("../benches/burst_intake.rs")),
+            (
+                "oldest_pending_age",
+                include_str!("../benches/oldest_pending_age.rs"),
+            ),
+        ];
+        assert_eq!(mains.map(|(name, _)| name), burst::MEASURES);
+        for (name, text) in mains {
+            assert_eq!(text, main, "the bench main of {name}");
         }
     }
 
@@ -150,8 +235,7 @@ mod tests {
             .collect()
     }
 
-    /// The manifest's `[[bench]]` tables name exactly the measures in `BUDGETS` and `MEASURED`, each with
-    /// `harness = false`, and `autobenches = false` makes those tables the whole set of bench targets.
+    /// `autobenches = false` makes the manifest's `[[bench]]` tables the whole set of bench targets.
     #[test]
     fn each_measure_has_a_bench_target() {
         check_manifest(include_str!("../Cargo.toml"));
@@ -168,24 +252,33 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         };
-        let budget = "name = \"burst_intake\"\nharness = false\n";
+        let budget = "name = \"cost_per_accepted_report\"\nharness = false\n";
         let gated = format!("{budget}'required-features' = [\"blob-fs\"]\n");
         let gated = manifest.replacen(budget, &gated, 1);
         assert_ne!(gated, manifest, "the budget bench's table is found");
         let message = refusal(&gated);
         assert!(
-            message.contains("a budget bench target needs no feature: burst_intake"),
+            message.contains("a budget bench target needs no feature: cost_per_accepted_report"),
             "{message}"
         );
         let both = "[\"store-sqlite\", \"blob-fs\"]";
-        let defaults = "[\"store-sqlite\", \"blob-fs\", \"runner-child\"]";
+        let defaults = "[\"store-sqlite\", \"blob-fs\", \"intake-spool\", \"runner-child\"]";
         let literal = manifest
             .replace(both, "['blob-fs', 'store-sqlite']")
-            .replace(defaults, "['blob-fs', 'store-sqlite', 'runner-child']")
+            .replace(
+                defaults,
+                "['blob-fs', 'store-sqlite', 'intake-spool', 'runner-child']",
+            )
             .replace("name = \"hot_bytes\"", "name = 'hot_bytes'");
-        assert_eq!(literal.matches("'store-sqlite'").count(), 3, "{literal}");
+        assert_eq!(literal.matches("'store-sqlite'").count(), 4, "{literal}");
         check_manifest(&literal);
-        let one = literal.replacen("['blob-fs', 'store-sqlite']", "['blob-fs']", 1);
+        let measured =
+            "name = \"bytes_per_event\"\nharness = false\nrequired-features = ['blob-fs'";
+        let one = literal.replacen(
+            &format!("{measured}, 'store-sqlite']"),
+            &format!("{measured}]"),
+            1,
+        );
         assert_ne!(one, literal, "a measured bench's list is found");
         let message = refusal(&one);
         assert!(
@@ -201,14 +294,17 @@ autobenches = false
 [[bench]]
 name = "burst_intake"
 harness = false
+required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "recovery_throughput"
 harness = false
+required-features = ["store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "oldest_pending_age"
 harness = false
+required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "cost_per_accepted_report"
@@ -225,7 +321,7 @@ harness = false
 required-features = ["store-sqlite", "blob-fs"]
 
 [features]
-default = ["store-sqlite", "blob-fs"]
+default = ["store-sqlite", "blob-fs", "intake-spool"]
 "#;
 
     fn refusal(manifest: &str) -> String {
@@ -389,6 +485,19 @@ default = ["store-sqlite", "blob-fs"]
                     required, both,
                     "a measured bench target needs both store features: {name}"
                 );
+            } else if name == recovery::MEASURE {
+                let required = list(required.expect("the drain's bench target needs features"));
+                assert_eq!(
+                    required, both,
+                    "the drain's bench target needs both store features for stores::Scratch: {name}"
+                );
+            } else if burst::MEASURES.contains(&name) {
+                let required = list(required.expect("a burst bench target needs features"));
+                let spool: BTreeSet<&str> = ["intake-spool", "store-sqlite", "blob-fs"].into();
+                assert_eq!(
+                    required, spool,
+                    "a burst bench target needs the spool's feature and both store features: {name}"
+                );
             } else {
                 assert_eq!(
                     required, None,
@@ -397,13 +506,19 @@ default = ["store-sqlite", "blob-fs"]
             }
             benches.push(name);
         }
+        assert!(
+            defaults.contains("intake-spool"),
+            "the default features hold intake-spool"
+        );
         let mut expected: Vec<&str> = BUDGETS.map(|(name, _)| name).to_vec();
         expected.extend(MEASURED);
+        expected.push(recovery::MEASURE);
+        expected.extend(burst::MEASURES);
         benches.sort_unstable();
         expected.sort_unstable();
         assert_eq!(
             benches, expected,
-            "the bench targets differ from the budget table and the measured names"
+            "the bench targets differ from the budget table and the measured names, each once"
         );
     }
 }

@@ -67,6 +67,24 @@ held to a grace end equal to its start and to a kill only where the run counts n
 leaves the child running at its deadline. A caller that a test holds behind an attempt returns that attempt's own
 detail and error number though a second attempt began before it woke. The drop case is the drop file's. The
 refusing `answer` is held to its grace by the tidy peer under request 3, whose helper must be gone behind the
-refusal, and the quiet host role drops its adapter under the hang guard with a live run before it exits, so a
+refusal. The three legs that read a peer's marker behind a refused reply, the two of the report peer and this
+one, start their peers under a grace of 2 s, a quarter of the launch's bound. Under the cases' 200 ms a peer that
+drains later than the grace is killed ahead of its marker, so a correct adapter fails the leg: a peer with a
+planted sleep of 300 ms ahead of its drain failed the first leg under 200 ms and passed all three under 2 s. Each
+of these peers exits at its input's end, so a correct adapter waits none of the 2 s. The checks of the marker
+stay exact: an adapter that kills ahead of the close leaves no marker. The quiet host role
+drops its adapter under the hang guard with a live run before it exits, so a
 line that the drop prints fails the comparison with the silent role. The test peer reads a reply it cannot decode
-as none, so the tidy peer kills and collects its helper before its own check fails.
+as none, so the tidy peer kills and collects its helper before its own check fails. The children of the unit
+cases play their roles from `tests/support/roles.rs`, which `src/lib.rs` includes by path under `cfg(test)`, so
+`src/` holds no role name and no read of the process's environment.
+
+The change of the status read (`83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`) added four
+checks to these cases: the conformance case requires, from the receipt pipe of its peer that asks and hangs and
+ahead of the run's stop, the bytes of the accepted reply's frame, since a stop records its cause first and a wrong
+reply delivered late could pass; the three legs behind a refused reply require exactly the marker of the input's
+end on the pipe that witnesses what the peer read, and the unit cases' two reply cases the bytes due with the
+relay's marker behind them, since a peer killed ahead of its copy leaves the same empty pipe as one that read no
+byte; the silence check bounds each run it starts, so a case that hangs outside its own guards fails the check by
+name; and the status read's cases run in the test binary of the status cases, `tests/status.rs`, which names each
+case that fails.

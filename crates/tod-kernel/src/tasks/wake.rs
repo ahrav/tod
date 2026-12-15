@@ -6,7 +6,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::WakeContext;
 
-use crate::gate::chain_reads;
+use crate::gate::{chain_reads, run_view};
 use crate::{DenialKind, Kernel, KernelError, Stored, advances, unavailable, unpack};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
@@ -70,14 +70,11 @@ impl Kernel {
     pub fn wake_context(&self, task: TaskId) -> Result<WakeContext, KernelError> {
         let mut rows = Vec::new();
         let (task, chain) = self.readable_wake_task(task, &mut rows)?;
-        let operations = self.select_indexed(&IndexEntry::OperationTask(task.id), |row| {
-            let (op, _) = unpack::<Operation>(row)?;
-            Ok((op.compartment == task.compartment).then_some(op))
-        })?;
-        let waits = self.select_indexed(&IndexEntry::WaitTask(task.id), |row| {
-            let (wait, _) = unpack::<Wait>(row)?;
-            Ok((wait.compartment == task.compartment).then_some(wait))
-        })?;
+        let operations: Vec<Operation> = self
+            .holding_as(&IndexEntry::OperationTask(task.id), |(row, _)| {
+                run_view(row)
+            })?;
+        let waits: Vec<Wait> = self.holding_as(&IndexEntry::WaitTask(task.id), |(row, _)| row)?;
         self.context_of(task, chain, &rows, operations, waits)
     }
 
@@ -109,14 +106,12 @@ impl Kernel {
         if !take(&room, stored_len(&Record::Task(task.clone()))) {
             return Ok(None);
         }
-        let home = task.compartment;
         let entry = IndexEntry::OperationTask(task.id);
-        let operations = self.part_within(&entry, &room, |row: &Operation| row.compartment == home);
-        let Some(operations) = operations? else {
+        let Some(operations) = self.part_within(&entry, &room, run_view)? else {
             return Ok(None);
         };
         let entry = IndexEntry::WaitTask(task.id);
-        let waits = self.part_within(&entry, &room, |row: &Wait| row.compartment == home)?;
+        let waits = self.part_within(&entry, &room, |row: Wait| row)?;
         Ok(waits.map(|waits| (operations, waits)))
     }
 
@@ -127,19 +122,17 @@ impl Kernel {
         &self,
         entry: &IndexEntry,
         room: &Cell<usize>,
-        keep: impl Fn(&T) -> bool,
+        view: impl Fn(T) -> T,
     ) -> Result<Option<Vec<T>>, KernelError> {
         let mut kept = Vec::new();
         let limit = || page_within(room.get());
         let whole = self.walk(entry, None, limit, |row| {
             let len = stored_len(row.record());
             let (record, _) = unpack::<T>(row)?;
-            if keep(&record) {
-                if !take(room, len) {
-                    return Ok(false);
-                }
-                kept.push(record);
+            if !take(room, len) {
+                return Ok(false);
             }
+            kept.push(view(record));
             Ok(true)
         })?;
         Ok(whole.then_some(kept))
@@ -172,22 +165,21 @@ impl Kernel {
         };
         let mut keys = Vec::from_iter((from == 0).then_some(own));
         let behind = |part| after.filter(|_| part == from).cloned();
-        let home = task.compartment;
         if from <= 1 {
             let entry = IndexEntry::OperationTask(task.id);
             self.keys_of(&entry, behind(1), (&mut keys, limit), |row: Operation| {
-                (row.compartment == home).then_some(Key::Operation(row.id))
+                Key::Operation(row.id)
             })?;
         }
         if from <= 2 {
             let entry = IndexEntry::WaitTask(task.id);
             self.keys_of(&entry, behind(2), (&mut keys, limit), |row: Wait| {
-                (row.compartment == home).then_some(Key::Wait(row.correlation_id))
+                Key::Wait(row.correlation_id)
             })?;
         }
         let entry = IndexEntry::PendingEventTask(task.id);
         self.keys_of(&entry, behind(3), (&mut keys, limit), |row: Event| {
-            Some(Key::Event(row.id))
+            Key::Event(row.id)
         })?;
         let more = keys.len() > limit;
         keys.truncate(limit);
@@ -204,7 +196,7 @@ impl Kernel {
         entry: &IndexEntry,
         after: Option<Key>,
         (keys, limit): (&mut Vec<Key>, usize),
-        key: impl Fn(T) -> Option<Key>,
+        key: impl Fn(T) -> Key,
     ) -> Result<(), KernelError> {
         if keys.len() > limit {
             return Ok(());
@@ -212,7 +204,7 @@ impl Kernel {
         let full = || PageLimit::MAX;
         let listed = self.walk(entry, after, full, |row| {
             let (record, _) = unpack::<T>(row)?;
-            keys.extend(key(record));
+            keys.push(key(record));
             Ok(keys.len() <= limit)
         });
         listed.map(drop)

@@ -6,15 +6,16 @@
 )]
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsString, c_int, c_long};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, PipeReader, PipeWriter, Read, Write, pipe};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -24,16 +25,40 @@ use tod_core::records::{CorrelationId, TaskId, Timestamp};
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::{ChildRunner, Launch, wire};
 
+#[path = "identity.rs"]
+pub mod identity;
+#[path = "silence.rs"]
+pub mod silence;
+
+static ALONE: Mutex<()> = Mutex::new(());
+
+/// Hold the guard while counting the host's children or their page faults to exclude concurrent `silence::check`
+/// calls from `silent`.
+pub fn alone() -> MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn silent(this: &str) {
+    let _alone = alone();
+    silence::check(this);
+}
+
 pub const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 pub const SEED: &str = "TOD_SEED";
+const REST: &str = "TOD_RUNNER_CHILD_REST";
+const RECEIPT: &str = "TOD_RUNNER_CHILD_RECEIPT";
 pub const HANG_GUARD: Duration = Duration::from_secs(20);
 pub const PACE: Duration = Duration::from_millis(1);
 pub const GRACE: Duration = Duration::from_millis(200);
 /// `IDLE_BOUND` idle polls at `PACE` span `HANG_GUARD`.
 pub const IDLE_BOUND: u32 = 20_000;
+/// `tracing_stop` tolerates up to `ZOMBIE_PACES` consecutive reads of a `Z` line or of no process line while the
+/// entry stands.
+pub const ZOMBIE_PACES: u32 = 200;
 pub const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
 /// `CHECKED` tells `Host::checked` that the peer's checks passed.
 pub const CHECKED: &[u8] = b"the peer's checks passed";
+pub const DRAINED: &[u8] = b"the peer read its input's end";
 
 pub type Hook = Box<dyn FnMut(u64, &[u8])>;
 
@@ -75,6 +100,7 @@ pub fn play(roles: fn(&str, u64) -> Part) {
 pub struct Peer {
     out: File,
     input: io::Stdin,
+    rest: Option<File>,
     fds: Vec<(u32, Vec<u8>)>,
     parent: u32,
 }
@@ -91,9 +117,16 @@ impl Peer {
         if !piped {
             std::process::exit(0);
         }
+        let rest = std::env::var_os(REST).map(|path| {
+            File::options()
+                .write(true)
+                .open(path)
+                .expect("the pipe that the launch names for the rest of the input opens")
+        });
         Self {
             out,
             input: io::stdin(),
+            rest,
             fds,
             parent: std::os::unix::process::parent_id(),
         }
@@ -179,8 +212,19 @@ impl Peer {
         RunRequest::ModelCall(Report::now(self.fds.clone()).encode())
     }
 
+    /// When the launch names a `Rest` pipe, the peer copies its remaining input into that pipe. When the copy
+    /// returns `Ok`, the peer writes `DRAINED` to that pipe.
     pub fn drain(&mut self) {
-        let _ = io::copy(&mut self.input, &mut io::sink());
+        match &mut self.rest {
+            Some(rest) => {
+                if io::copy(&mut self.input, rest).is_ok() {
+                    let _ = rest.write_all(DRAINED);
+                }
+            }
+            None => {
+                let _ = io::copy(&mut self.input, &mut io::sink());
+            }
+        }
     }
 
     /// Reparenting releases the stalled peer on its next parent-id check. A peer whose host died ahead of the
@@ -196,10 +240,33 @@ impl Peer {
     }
 }
 
-pub fn decode_reply(raw: &[u8]) -> RunReply {
-    wire::read_reply(&mut &raw[..])
-        .expect("the host's reply frame decodes")
-        .expect("a whole reply frame")
+unsafe extern "C" {
+    fn ptrace(request: c_int, ...) -> c_long;
+}
+
+const PTRACE_TRACEME: c_int = 0;
+
+/// The parent of this process becomes the calling thread's tracer.
+pub fn trace_me() {
+    let null = std::ptr::null_mut::<u8>();
+    // SAFETY: The kernel ignores the three trailing arguments for `PTRACE_TRACEME`.
+    let traced = unsafe { ptrace(PTRACE_TRACEME, 0, null, null) };
+    assert_eq!(traced, 0, "the peer's parent becomes its tracer");
+}
+
+/// The parent of this process becomes its tracer, and a shell replaces the peer under the same process id. The
+/// kernel stops the traced shell with `SIGTRAP` at its start, and the tracer's wait reports that tracing stop.
+pub fn stop_traced() {
+    trace_me();
+    let error = Command::new("/bin/sh").args(["-c", ":"]).exec();
+    panic!("a shell replaces the traced peer: {error}");
+}
+
+/// `SYS_exit` ends the calling thread; the process's other threads continue.
+pub fn end_thread() -> ! {
+    // SAFETY: `SYS_exit` takes one integer argument, the thread's exit status.
+    unsafe { libc::syscall(libc::SYS_exit, 0) };
+    unreachable!("the system call that ends the thread returns to no caller")
 }
 
 /// `descriptors` pairs each descriptor number in `/proc/self/fd` with its raw link target bytes. It panics if it
@@ -349,7 +416,11 @@ pub fn stat(pid: u32) -> Option<(char, u32, u32)> {
 }
 
 fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32)>> {
-    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+    parse_stat(fs::read(format!("/proc/{pid}/stat")))
+}
+
+fn parse_stat(stat: io::Result<Vec<u8>>) -> io::Result<Option<(char, u32, u32)>> {
+    let stat = match stat {
         Ok(stat) => stat,
         Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return Ok(None),
         Err(error) => return Err(error),
@@ -370,9 +441,47 @@ fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32)>> {
         .expect("a stat line holds a parent");
     let group = fields
         .next()
-        .and_then(|field| field.parse().ok())
+        .and_then(|field| field.parse::<i64>().ok())
         .expect("a stat line holds a process group");
-    Ok(Some((state, parent, group)))
+    // A stat line can report process group `-1`, which falls outside the `u32` range. Such a line and an `X` line
+    // read as no process.
+    match u32::try_from(group) {
+        Ok(group) if state != 'X' => Ok(Some((state, parent, group))),
+        _ => Ok(None),
+    }
+}
+
+#[track_caller]
+pub fn await_tracing_stop(pid: u32) {
+    tracing_stop(pid, || fs::read(format!("/proc/{pid}/stat")), || !gone(pid));
+}
+
+/// `tracing_stop` returns when a read of `stat` holds the state `t` (tracing stop). The peer needs permission to
+/// call `PTRACE_TRACEME`, and the wait's panic names that permission: at a read of no process line where `stands`
+/// returns `false`, and at `ZOMBIE_PACES + 1` consecutive reads of a `Z` line or of no process line. It also
+/// panics after `IDLE_BOUND` unsuccessful reads spaced by `PACE`.
+#[track_caller]
+pub fn tracing_stop(
+    pid: u32,
+    mut stat: impl FnMut() -> io::Result<Vec<u8>>,
+    mut stands: impl FnMut() -> bool,
+) {
+    let mut zombie = 0;
+    for _ in 0..IDLE_BOUND {
+        let read =
+            parse_stat(stat()).unwrap_or_else(|error| panic!("/proc/{pid}/stat reads: {error}"));
+        match read {
+            Some(('t', _, _)) => return,
+            Some(('Z', _, _)) if zombie < ZOMBIE_PACES => zombie += 1,
+            None if zombie < ZOMBIE_PACES && stands() => zombie += 1,
+            Some(('Z', _, _)) | None => panic!(
+                "{pid} exited ahead of a tracing stop: the traced cases need a system that grants the peer PTRACE_TRACEME, which Yama's ptrace_scope 2 or 3, a seccomp filter or an outer tracer refuses"
+            ),
+            Some(_) => zombie = 0,
+        }
+        thread::sleep(PACE);
+    }
+    panic!("{pid} reaches no tracing stop in {IDLE_BOUND} paces");
 }
 
 /// The process group of this process.
@@ -432,12 +541,102 @@ pub fn live_children() -> BTreeSet<u32> {
         .collect()
 }
 
+/// Linux charges `cminflt` to the parent at wait. An exec'd peer contributes faults even when the parent reaps it
+/// before the call that started it returns.
+pub fn waited_child_minor_faults() -> u64 {
+    let stat = fs::read_to_string("/proc/self/stat").expect("the host's stat reads");
+    let (_, fields) = stat.rsplit_once(')').expect("stat encloses the command");
+    fields
+        .split_ascii_whitespace()
+        .nth(8) // Field 11 (cminflt); the suffix starts at field 3 (state).
+        .expect("stat holds cminflt")
+        .parse()
+        .expect("cminflt is a count")
+}
+
 pub fn pipe_max_size() -> usize {
     fs::read_to_string("/proc/sys/fs/pipe-max-size")
         .expect("the pipe bound reads")
         .trim()
         .parse()
         .expect("the pipe bound is a number")
+}
+
+/// A peer whose launch went through `Rest::named` copies the input it drains into this pipe of the test process.
+pub struct Rest {
+    reader: PipeReader,
+    writer: PipeWriter,
+}
+
+impl Rest {
+    pub fn new() -> Self {
+        let (reader, writer) = pipe().expect("a pipe for the rest of a peer's input");
+        Self { reader, writer }
+    }
+
+    pub fn named(&self, launch: Launch) -> Launch {
+        let path = format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.writer.as_raw_fd()
+        );
+        launch.env(REST, path)
+    }
+
+    /// `Rest::read` returns the bytes copied by `Peer::drain` when all pipe writers have closed.
+    pub fn read(self) -> Vec<u8> {
+        let Self { mut reader, writer } = self;
+        drop(writer);
+        guarded("the read of the rest of a peer's input", move || {
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).map(|_| rest)
+        })
+        .expect("the pipe for the rest of a peer's input reads to its end")
+    }
+}
+
+pub struct Receipt {
+    reader: PipeReader,
+    writer: PipeWriter,
+}
+
+impl Receipt {
+    pub fn new() -> Self {
+        let (reader, writer) = pipe().expect("a pipe for a peer's receipts");
+        Self { reader, writer }
+    }
+
+    pub fn named(&self, launch: Launch) -> Launch {
+        let path = format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.writer.as_raw_fd()
+        );
+        launch.env(RECEIPT, path)
+    }
+
+    pub fn hook() -> Hook {
+        let mut receipts = std::env::var_os(RECEIPT).map(|path| {
+            File::options()
+                .write(true)
+                .open(path)
+                .expect("the pipe that the launch names for the peer's receipts opens")
+        });
+        Box::new(move |_, frame| {
+            if let Some(receipts) = &mut receipts {
+                let _ = receipts.write_all(frame);
+            }
+        })
+    }
+
+    pub fn read(self, len: usize) -> io::Result<Vec<u8>> {
+        let Self { mut reader, writer } = self;
+        drop(writer);
+        guarded("the read of a peer's receipt", move || {
+            let mut frame = vec![0; len];
+            reader.read_exact(&mut frame).map(|()| frame)
+        })
+    }
 }
 
 /// Runs `call` on a helper thread and fails the case where it outlasts `HANG_GUARD`.

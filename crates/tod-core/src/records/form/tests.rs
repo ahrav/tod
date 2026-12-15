@@ -4,6 +4,7 @@
 use super::{FormError, decode, encode, whole};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::ports::record_store::{Record, RecordKind};
+use crate::records::text::tests::HIDDEN;
 use crate::records::{
     Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
@@ -839,11 +840,7 @@ struct Draws(u64);
 
 impl Draws {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        crate::ports::entropy::split_mix(&mut self.0)
     }
 
     fn below(&mut self, bound: u64) -> u64 {
@@ -2300,6 +2297,48 @@ fn a_stored_purpose_reads_as_its_type_judges_it() {
     assert_eq!(
         decode(RecordKind::Scope, &one_line),
         Ok(Record::Scope(expected))
+    );
+}
+
+#[test]
+fn a_stored_purpose_refuses_each_bound_of_the_hidden_ranges() {
+    let Record::Scope(plain_scope) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    let listed = |code: u32| {
+        HIDDEN
+            .iter()
+            .any(|&(low, high)| (low..=high).contains(&code))
+    };
+    let mut judged = 0;
+    for &(low, high) in &HIDDEN {
+        let sides = [
+            low.checked_sub(1),
+            Some(low),
+            Some(high),
+            high.checked_add(1),
+        ];
+        for code in sides.into_iter().flatten() {
+            let c = char::from_u32(code).expect("each bound and neighbour is a scalar value");
+            let written = format!("a{c}b");
+            let purpose = [&[1][..], &stored(written.as_str())].concat();
+            let body = plain_scope_with(&[0], &purpose);
+            let want = if listed(code) {
+                Err(FormError::InvalidValue)
+            } else {
+                let mut kept = plain_scope.clone();
+                kept.purpose = Some(text(Purpose::new, &written));
+                Ok(Record::Scope(kept))
+            };
+            let read = decode(RecordKind::Scope, &body);
+            assert_eq!(read, want, "a stored purpose with U+{code:04X}");
+            judged += 1;
+        }
+    }
+    assert_eq!(
+        judged,
+        HIDDEN.len() * 4 - 1,
+        "U+0000 alone has no scalar below it"
     );
 }
 

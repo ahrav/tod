@@ -310,10 +310,10 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     tally
 }
 
-/// Registration must store the new wait settled, for the lease's task and in its compartment, if, at
-/// registration start, a `Pending` event matches the wait's correlation id and the compartment of the lease's
-/// task row in `start`, and is unbound or bound to the lease's task. Where `start` holds no row of that task, an
-/// event of any compartment matches, and the rule judges the stored wait's state and task.
+/// Registration must settle the new wait if, at registration start, a `Pending` event matches the wait's
+/// correlation id and the compartment of the lease's task row in `start`, and is unbound or bound to the lease's
+/// task. Where `start` holds no row of that task, an event of any compartment matches. The settled wait names
+/// the lease's task and stands in the compartment of that task's row, where `start` holds the row.
 /// Each such call counts one premise. `start` is the last snapshot before the slot's start
 /// mark and `after` the snapshot after the call's own commit; the engine picks that commit, the one whose puts
 /// hold the wait's key.

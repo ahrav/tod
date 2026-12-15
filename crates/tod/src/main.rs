@@ -42,9 +42,9 @@ fn main() -> ExitCode {
                     entropy: Arc::new(InMemoryEntropy::new(0)),
                     intake: Arc::new(InMemoryIntake::new()),
                     destination: Arc::new(InMemoryDestination::new()),
-                    model_access: Arc::new(InMemoryModelAccess::default()),
                     sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
                     compute,
+                    model_access: Arc::new(InMemoryModelAccess::default()),
                 };
                 operator::run(&command, &ports, &mut out, &mut err)
             }

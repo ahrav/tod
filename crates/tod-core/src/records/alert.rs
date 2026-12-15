@@ -90,7 +90,7 @@ impl Alert {
         }
     }
 
-    /// The store's time at which the condition began.
+    /// The scope's creation time for a budget alert, or the start of the condition for other kinds.
     #[must_use]
     pub const fn onset(&self) -> Timestamp {
         match self {

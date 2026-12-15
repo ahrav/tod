@@ -9,8 +9,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    CorrelationId, Cost, IntakeFailure, Key, Operation, OperationState, RunId, TaskId, Wait,
-    WaitState,
+    CorrelationId, Cost, IntakeFailure, Key, OperationState, RunId, TaskId, Wait, WaitState,
 };
 use tod_core::run::{
     MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS, RunRefusal, RunReply, RunRequest,
@@ -203,7 +202,7 @@ pub(super) fn relay(
         Err(Refused::Ends(cause)) => return Err(cause),
         Err(Refused::ByRelay(refusal)) => refusal,
         Err(Refused::ByVerb(error)) => {
-            let refusal = map(&error, settling)?;
+            let refusal = map(&error, settling, turn.dispatched)?;
             turn.refused = Some(error);
             refusal
         }
@@ -399,8 +398,9 @@ fn effect_request(
     effect: EffectRequest,
     turn: &mut Turn,
 ) -> Result<RunReply, Refused> {
+    let (task, _) = verb(kernel.leased(lease))?;
     let id = verb(kernel.request_effect(lease, effect))?;
-    let Some((operation, _)) = verb(kernel.load::<Operation>(&Key::Operation(id)))? else {
+    let Some((operation, _)) = verb(kernel.stored_operation(&task, id))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
     match operation.state {
@@ -439,13 +439,18 @@ fn served(record: Record) -> RunReply {
     clippy::wildcard_enum_match_arm,
     clippy::match_wildcard_for_single_variants
 )]
-const fn map(error: &KernelError, settling: bool) -> Result<RunRefusal, EndCause> {
+const fn map(
+    error: &KernelError,
+    settling: bool,
+    dispatched: bool,
+) -> Result<RunRefusal, EndCause> {
     match error {
         KernelError::LeaseLost | KernelError::NotLeased => Err(EndCause::LeaseLost),
         KernelError::TaskCancelled => Err(EndCause::Cancelled),
         KernelError::Unavailable if settling => Err(EndCause::Unsettled),
         KernelError::Denied(_) => Ok(RunRefusal::Denied),
         KernelError::WrongTask => Ok(RunRefusal::WrongTask),
+        KernelError::Contended if dispatched => Ok(RunRefusal::OutcomeUnknown),
         KernelError::Contended => Ok(RunRefusal::Busy),
         KernelError::OutcomeUnknown | KernelError::Unavailable => Ok(RunRefusal::OutcomeUnknown),
         KernelError::NotBuilt
