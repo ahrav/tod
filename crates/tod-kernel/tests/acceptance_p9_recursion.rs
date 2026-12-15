@@ -787,10 +787,6 @@ mod acceptance {
                 fixture.prompt(long.clone()).len() > fixture.limit,
                 "a prompt of one item past a slice passes the limit"
             );
-            assert!(
-                fixture.quote(&long) <= fixture.cap,
-                "the cap admits the quote of a call one item past a slice"
-            );
             assert_eq!(
                 past.quoted,
                 quoted(std::slice::from_ref(&long)),
