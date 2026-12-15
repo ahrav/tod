@@ -2259,6 +2259,8 @@ mod burst {
             let binary = std::env::current_exe().expect("the test binary");
             let mut again = Command::new(binary);
             again.args([BENCH_CASE, "--exact", "--quiet"]);
+            // libtest's 60 s notice needs 2+ threads, and --nocapture sends print-macro lines to the pipes.
+            again.args(["--nocapture", "--test-threads=1"]);
             again.env(BENCH_ROOT, root);
             again.output().expect("the test binary runs again")
         }

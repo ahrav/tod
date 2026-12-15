@@ -1,0 +1,216 @@
+use tod_core::ports::record_store::{
+    DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
+};
+use tod_core::records::{
+    CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Timestamp, Wait,
+};
+use tod_core::verbs::{IntakeOutcome, SettleOutcome, Settlement};
+
+use super::{TakeIn, Worker};
+use crate::tasks::{Reach, completes};
+use crate::{Kernel, KernelError, Plan, unpack};
+use KernelError::{Contended, NotCorrelated, NotFound, Unavailable, WrongTask};
+
+impl Worker {
+    /// If the due walk fails, `take_in` preserves the observed completion.
+    pub fn take_in(&mut self) -> TakeIn {
+        let mut done = TakeIn::default();
+        let page = self.limits.page;
+        let mut deferred = Vec::new();
+        for (source, scan) in &mut self.sources {
+            let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
+            let _ = self.kernel.intake_into(source, page.get(), &mut intake);
+            done.stored += intake.stored.len();
+            let store = &self.kernel.ports.record_store;
+            let after = scan.as_ref().map(|(key, _)| key);
+            let left = match scan.as_ref() {
+                Some((_, left)) if *left > 0 => Some(*left),
+                _ => store
+                    .pending_event_summary(source)
+                    .ok()
+                    .map(|s| s.count().div_ceil(page.get())),
+            };
+            let entry = IndexEntry::PendingSource(source.clone());
+            let listed = |row: &Record| index_entries(row).contains(&entry).then(|| row.key());
+            let rows = match store.records_with(&entry, after, page) {
+                Ok(rows) if in_contract(&rows, after, page, listed) => rows,
+                _ => continue,
+            };
+            *scan = match rows.last() {
+                Some(last) if rows.len() == page.get() && left.is_none_or(|left| left > 1) => {
+                    Some((last.record().key(), left.map_or(0, |left| left - 1)))
+                }
+                _ => None,
+            };
+            for row in rows {
+                if let Record::Event(event) = row.into_record()
+                    && take_event(&self.kernel, &event, &mut done).is_some()
+                {
+                    deferred.push(event);
+                }
+            }
+        }
+        let stale = self.completion_after.take_if(|(wait, searched)| {
+            deferrals_for(&deferred, wait).any(|event| event.id <= *searched)
+        });
+        let stale = stale.map(|(wait, _)| wait.correlation_id);
+        let _ = self.settle_due_page(&deferred, stale, &mut done);
+        done
+    }
+
+    fn settle_due_page(
+        &mut self,
+        deferred: &[Event],
+        stale: Option<CorrelationId>,
+        done: &mut TakeIn,
+    ) -> Result<(), KernelError> {
+        let page = self.limits.page;
+        let index = DueIndex::OpenWaitDeadline;
+        let rows = due_page(&self.kernel, index, self.due_after.as_ref(), page)?;
+        let last = rows.len() < page.get();
+        for row in rows {
+            let (wait, _) = unpack::<Wait>(row)?;
+            let id = wait.correlation_id;
+            let mut after = match self.completion_after.take() {
+                Some((held, event)) if held.correlation_id == id => Some(event),
+                _ => None,
+            };
+            let skip = deferrals_for(deferred, &wait).next().is_some();
+            if stale != Some(id) {
+                match self.kernel.completion_of(&wait, Reach::Resume(&mut after)) {
+                    Ok(None) if let Some(next) = after => {
+                        self.completion_after = Some((wait, next));
+                        return Ok(());
+                    }
+                    Ok(Some((found, _))) if deferred.iter().any(|event| event.id == found.id) => {}
+                    Ok(hit) => {
+                        let result = hit.map(|(e, _)| {
+                            settle(&self.kernel, id, Settlement::Completion(e.id), done)
+                        });
+                        let unmatched = matches!(
+                            result,
+                            None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
+                        );
+                        if unmatched && !skip {
+                            let _ = settle(&self.kernel, id, Settlement::Timeout, done);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.due_after = Some((wait.deadline, Key::Wait(id)));
+        }
+        if last {
+            self.due_after = None;
+            self.completion_after = None;
+        }
+        Ok(())
+    }
+}
+
+/// Take-in treats a page as a failed read unless it contains at most `page` rows and `place` yields strictly
+/// increasing positions beyond `after` (when set).
+fn in_contract<T: Ord>(
+    rows: &[Versioned],
+    after: Option<&T>,
+    page: PageLimit,
+    place: impl Fn(&Record) -> Option<T>,
+) -> bool {
+    let mut last = None;
+    rows.len() <= page.get()
+        && rows.iter().all(|row| {
+            let next = place(row.record());
+            let rises = next
+                .as_ref()
+                .is_some_and(|next| crate::advances(last.as_ref().or(after), next).is_ok());
+            last = next;
+            rises
+        })
+}
+
+pub(super) fn due_page(
+    kernel: &Kernel,
+    index: DueIndex,
+    after: Option<&(Timestamp, Key)>,
+    page: PageLimit,
+) -> Result<Vec<Versioned>, KernelError> {
+    let through = kernel.now()?;
+    let store = &kernel.ports.record_store;
+    let rows = store
+        .records_due(index, through, after, page)
+        .map_err(crate::unavailable)?;
+    let due = |row: &Record| {
+        let at = index.time_of(row).filter(|at| *at <= through)?;
+        Some((at, row.key()))
+    };
+    if in_contract(&rows, after, page, due) {
+        Ok(rows)
+    } else {
+        Err(Unavailable)
+    }
+}
+
+fn deferrals_for<'a>(deferred: &'a [Event], wait: &'a Wait) -> impl Iterator<Item = &'a Event> {
+    let id = Some(wait.correlation_id);
+    let eligible =
+        move |event: &&Event| event.correlation_id == id && completes(event, wait).is_ok();
+    deferred.iter().filter(eligible)
+}
+
+fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<CorrelationId> {
+    if event.correlation_id.is_none() && event.task.is_some() {
+        done.retired += usize::from(retire(kernel, event.id) == Ok(true));
+        return None;
+    }
+    match kernel.bind_event(event.id) {
+        Ok((_, bound)) => done.bound += usize::from(bound),
+        Err(Contended | Unavailable) => return event.correlation_id,
+        Err(_) => return None,
+    }
+    let id = event.correlation_id?;
+    let answer = settle(kernel, id, Settlement::Completion(event.id), done);
+    matches!(answer, Err(Contended | Unavailable)).then_some(id)
+}
+
+fn settle(
+    kernel: &Kernel,
+    id: CorrelationId,
+    settlement: Settlement,
+    done: &mut TakeIn,
+) -> Result<SettleOutcome, KernelError> {
+    if matches!(settlement, Settlement::Completion(_)) {
+        done.offered += 1;
+    }
+    let (answer, bound) = kernel.settle_event(id, settlement)?;
+    done.bound += usize::from(bound);
+    done.settled += usize::from(answer == SettleOutcome::Settled);
+    Ok(answer)
+}
+
+/// `retire` marks a `Pending` bound event `Handled` only when `correlation_id` is `None` and the bound task is
+/// `Cancelled`. Each attempt rereads both rows. The unfenced commit conditions the event update on both
+/// versions.
+fn retire(kernel: &Kernel, event: EventId) -> Result<bool, KernelError> {
+    kernel.attempt(|| {
+        let Some((mut held, version)) = kernel.load::<Event>(&Key::Event(event))? else {
+            return Ok(Plan::Done(false));
+        };
+        let (EventStatus::Pending, Some(task), None) =
+            (held.status, held.task, held.correlation_id)
+        else {
+            return Ok(Plan::Done(false));
+        };
+        let key = Key::Task(task);
+        let Some((owner, task_version)) = kernel.load::<Task>(&key)? else {
+            return Ok(Plan::Done(false));
+        };
+        if owner.state != TaskState::Cancelled || !owner.is_well_formed() {
+            return Ok(Plan::Done(false));
+        }
+        held.status = EventStatus::Handled;
+        let commit = Transaction::new()
+            .put(Record::Event(held), Expect::Version(version))
+            .check(key, Expect::Version(task_version));
+        Ok(Plan::Commit(commit, true))
+    })
+}
