@@ -85,7 +85,9 @@ every mint, the reading of the events' date and the commit; hash `i` goes to pen
 batch's `Ok` the step mints the ids, reads the events' date, judges and builds the commit as before, and the
 acknowledgement follows the commit. The one reading of the store's time ahead of the lookups stays where it was.
 The chunk's step is the port's only caller of the method, and its bound of 30 deliveries a chunk bounds a batch
-at 30 payloads.
+at 30 payloads. The file adapter takes the caller's bound as given: it checks no count, byte total or frame total
+of a batch, so the caller keeps a batch's transaction under the engine's frame limit that "The frame bound stands
+at the engine's Unix index limit" (`67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md`) names.
 
 Callers see three changes. Inside a chunk every payload is put ahead of every event id's mint, so a failed batch
 draws no event id where a failed put had drawn some. A store that answers another count of hashes than payloads
@@ -167,7 +169,8 @@ reaches the override, which the trace's 88 payload commits show for the bench's 
 
 A system-call trace of one run of the burst bench, from the binary that `cargo bench -p tod --bench
 burst_intake --no-run` names, built with cargo started at the root of the commit's tree and `LIBSQLITE3_FLAGS`
-unset, at the base `9479c911` and at the head of this change. The span starts behind the sync of the commit that
+unset, at the base `9479c911` and at `a64d66df`, the last commit of this change whose code lines equal the final
+head's. The span starts behind the sync of the commit that
 stores the cursors and ends ahead of the stores' close, as issue 213 defines it; a commit is a sync of a log
 directly behind a write of frames to that log. Every sync of the bench's process is an `fsync` call at both ends.
 
@@ -186,7 +189,13 @@ directly behind a write of frames to that log. Every sync of the bench's process
 
 At the head each chunk with a new payload takes one payload commit, its record commit follows it, and the
 acknowledgement's sync follows the record commit: no record sync stands ahead of its chunk's payload sync and no
-acknowledgement's sync ahead of its chunk's record sync. The 1,832 payload commits that leave, and the 12 syncs
+acknowledgement's sync ahead of its chunk's record sync. Of the span's 96 record commits, 88 are of the chunks
+that hold deliveries, each behind its chunk's payload commit and ahead of its acknowledgement's sync; the other 8
+are the empty read that ends each of the bench's eight `intake` calls with no bound, a commit of the cursor's
+check with no payload commit, whose acknowledgement leaves the spool's position where it stands and so writes and
+syncs nothing. The call bounded at 30 deliveries ends with no empty read, and the burst holds no chunk of repeats
+alone; the kernel's case `a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit` shows that such a
+chunk makes no blob call. The 1,832 payload commits that leave, and the 12 syncs
 of the blob files' checkpoints that leave the span with them (4 of the files and 8 of their logs), are term
 B1's part under the ruling `ask:c24-batch-put`. Every other row reads the same at both ends. No line of this
 change syncs or sets a sync level: the batch's one sync is the engine's sync of the log at the `COMMIT` of the
@@ -195,18 +204,30 @@ equal those that issue 213 read at `140dd3a`, the commit of the burst pair's der
 base holds the landings of tickets 190 and 206, which lengthen every stored event (206 by 7 bytes), so the byte
 counts of the derived limit are those of `140dd3a`.
 
+Outside the span the two traces read alike, call for call: 2,611 `fsync` calls from the bench's start through the
+sync of the commit that stores the cursors, 2,578 of them the spool log's as the bench fills the spool, and 12
+from the span's end to the process's exit, at the stores' close: the four compartment files and their four logs,
+and one each of the record store's file and log and of the spool's file and log. The 12 checkpoint syncs that
+leave the span stand nowhere else in the trace.
+
 ## The burst pair's readings and the terms that remain
 
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
 `burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. Five alternating runs of
-each bench at the base and at the head's code, on an aarch64 host that is not of the hardware class, read at the
-median: `burst_intake` 531.64 events/s at the base and 2,296.10 at the head, a distance of 452 and then 105 from
-its limit; `oldest_pending_age` 3.546 s and 0.820 s, a distance of 443 and then 102.5. The measure gate's run on
-the hardware class is the acceptance. Close would be 216,436 events/s or more and 0.0088 s or less.
+each bench at the base `9479c911` and at `a64d66df`, on an aarch64 host that is not of the hardware class, are a
+rehearsal: they carry the ratio between base and head on that host, and the limits, derived for the hardware
+class's volume, give them no distance of their own. At the median they read `burst_intake` 532.30 events/s at the
+base and 2,280.90 at the head, 4.29 times, and `oldest_pending_age` 3.546 s and 0.823 s; set against the limits
+as though read on the hardware class, they would stand 452 and then 105 times from the first and 443 and then 103
+times from the second. The measure gate's five runs of each bench on the hardware class give the readings and the
+distances that the acceptance takes. Close would be 216,436 events/s or more and 0.0088 s or less.
 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of
-issue 213's ladder that shows it:
+issue 213's ladder that shows it. In the Size column, the counts of syncs and commits in B2, B4, B5 and B6 are
+this change's trace at `a64d66df`; every time, share and frame count, B2's times per sync and those of B3, B4,
+B5, B7 and B8, is issue 213's reading at `ee1c63a` on the hardware class, taken before the batch, with shares of
+rung 6's span of 3.600 s, and none of them was read behind the batch:
 
 | Term | Rung | Size | What it waits on |
 |---|---|---|---|
