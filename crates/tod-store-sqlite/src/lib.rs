@@ -26,7 +26,7 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -123,6 +123,10 @@ impl SqliteStore {
     /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
+    /// After setting the mode of `dir`, `create` resolves `dir` to its canonical path and uses that
+    /// path to create `store.db`, to open the database, and for cleanup. The engine refuses symbolic links
+    /// during the open.
+    ///
     /// Each sync runs on a handle that `create` opened before it made an entry in that directory: the parent's
     /// before it makes `dir`, where the parent's path, links followed, names a directory, and `dir`'s once its
     /// mode is set and before it creates `store.db`. A directory handle's sync reports each writeback error of
@@ -132,7 +136,9 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// If `dir` exists, `create` returns `PathExists` and leaves the path untouched. If the engine answers
+    /// If `dir` exists, `create` returns `PathExists` and leaves the path untouched. If the canonical path of
+    /// the directory `create` made names a different directory or no entry, `create` returns `NotRegularFile`
+    /// before it creates `store.db`. If the engine answers
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
     /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
@@ -168,7 +174,9 @@ impl SqliteStore {
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the store directory's mode"))?;
         let held = open(dir);
-        let path = dir.join(FILE_NAME);
+        let resolved = resolve(dir)?;
+        same_directory(dir, &resolved)?;
+        let path = resolved.join(FILE_NAME);
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -216,11 +224,16 @@ impl SqliteStore {
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
-    /// or another non-directory entry, or when `dir/store.db` is absent or is
+    /// or another non-directory entry, where the canonical path of `dir` names a different directory, or when
+    /// `dir/store.db` is absent or is
     /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
-    /// journal) exists as no regular file. `open` returns `ModeBits` where `dir`, `store.db` or an engine file
+    /// journal) has an irregular file type or is a regular file with more than one hard link. `open` returns
+    /// `ModeBits` where `dir`, `store.db` or an engine file
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
     /// bytes.
+    ///
+    /// `open` resolves `dir` once and requires `dir` and its canonical path, with links followed, to identify
+    /// directories with matching device and inode numbers.
     ///
     /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
     /// life of the returned handle, and lets processes of this binary alone create or replace entries in
@@ -239,6 +252,11 @@ impl SqliteStore {
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
+    /// If resolving the canonical path of `dir` fails for a cause other than an absent entry, `open` returns
+    /// `Failed` at "resolve the store directory" at once. If a metadata read of the directory comparison fails
+    /// for such a cause, `open` returns the first error from the file checks. If those checks pass, `open`
+    /// returns `Failed` at "resolve the store directory".
+    ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
     /// leaves the judgment of a log's frames to the engine. A killed process can leave part of a page, under a
@@ -248,7 +266,7 @@ impl SqliteStore {
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
     /// a peer commits during close. A separate connection removes the log and index only under an exclusive
-    /// lock on the main file and only when the log is empty. Cleanup uses the original path bytes.
+    /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
@@ -292,6 +310,11 @@ impl SqliteStore {
             }
             _ => return Err(OpenError::NotRegularFile),
         };
+        let (named, dir) = (dir, &resolve(dir)?);
+        let compared = same_directory(named, dir);
+        if compared == Err(OpenError::NotRegularFile) {
+            return Err(OpenError::NotRegularFile);
+        }
         let path = dir.join(FILE_NAME);
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
@@ -300,6 +323,9 @@ impl SqliteStore {
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
+                if has_second_link(&found) {
+                    return Err(OpenError::NotRegularFile);
+                }
                 mode |= found.permissions().mode();
                 protected |= found.permissions().mode() & 0o200 == 0;
                 journal |= suffix == "-journal";
@@ -317,6 +343,7 @@ impl SqliteStore {
         if protected {
             return Err(OpenError::setting(OPEN_FILE));
         }
+        compared?;
         let held = open(dir);
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
@@ -889,7 +916,8 @@ fn writable(connection: &Connection, step: &'static str) -> Result<(), OpenError
 fn open_file(path: &Path) -> Result<Connection, OpenError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let connection =
         Connection::open_with_flags(path, flags).map_err(OpenError::engine(OPEN_FILE))?;
     hold(&connection)?;
@@ -906,6 +934,32 @@ fn absolute(dir: &Path) -> Result<PathBuf, OpenError> {
     std::path::absolute(dir).map_err(OpenError::io("resolve the store directory"))
 }
 
+/// `resolve` returns the canonical path for `dir`, or `NotRegularFile` if the entry is missing.
+fn resolve(dir: &Path) -> Result<PathBuf, OpenError> {
+    fs::canonicalize(dir).map_err(unresolved)
+}
+
+/// Distinct mount views can share a directory's device and inode numbers while exposing different `store.db`
+/// files.
+fn same_directory(named: &Path, resolved: &Path) -> Result<(), OpenError> {
+    let identity = |path: &Path| match fs::metadata(path).map_err(unresolved)? {
+        found if found.is_dir() => Ok((found.dev(), found.ino())),
+        _ => Err(OpenError::NotRegularFile),
+    };
+    if identity(named)? == identity(resolved)? {
+        Ok(())
+    } else {
+        Err(OpenError::NotRegularFile)
+    }
+}
+
+fn unresolved(error: std::io::Error) -> OpenError {
+    if absent(&error) {
+        return OpenError::NotRegularFile;
+    }
+    OpenError::io("resolve the store directory")(error)
+}
+
 fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
     match fs::symlink_metadata(path) {
         Ok(found) if found.is_file() => Ok(Some(found)),
@@ -913,6 +967,12 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(OpenError::io("read a store file's metadata")(error)),
     }
+}
+
+/// A metadata read of an engine file can report zero hard links when it races the engine's unlink at another
+/// connection's last close.
+fn has_second_link(entry: &fs::Metadata) -> bool {
+    entry.nlink() > 1
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no

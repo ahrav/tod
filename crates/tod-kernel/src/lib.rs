@@ -94,11 +94,12 @@ pub enum KernelError {
     /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
     /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
     /// operation names `owner`.
-    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
-    /// scope row differs from the task's.
+    /// Planning a new or replacement intent to `owner` returns `Unavailable`, after the `OutOfRange` check of the
+    /// intent's version room, if the task and its scope row have different compartments.
     Unavailable,
     /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
-    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// through `request_effect` or a continuing or parking step, also returns `NotFound` after the `OutOfRange`
+    /// check of the intent's version room, with the key of the leased
     /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
     /// scope row.
     NotFound(Key),
@@ -126,6 +127,12 @@ pub enum KernelError {
     /// A time, fencing token, spend total, or required record version exceeds its representable range.
     /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
     /// then checks versions.
+    /// A new intent and a payload replacement each need four versions of the operation row within the store's
+    /// `max_version`, counted from 0 for a new intent: one for the intent's put and three for a send. With
+    /// fewer, `request_effect` and a continuing or parking step return `OutOfRange` before any payload put.
+    /// `request_effect` alone returns the stored id when the task, scope, destination, and computed payload
+    /// hash match such an `Intended` row; that answer reserves zero versions, and `dispatch` still requires its
+    /// three.
     OutOfRange,
     /// The task has at most one of `lease_holder` and `lease_expires_at` set.
     NotLeased,

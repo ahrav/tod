@@ -1,5 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -8,7 +8,8 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
-    PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
+    PendingSummary, Put, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+    Versioned,
 };
 use tod_core::ports::runner::{
     FailedCall, InMemoryRunner, PeerMove, RunEnd, RunEvent, RunPoll, Runner, ScriptedPeer,
@@ -76,6 +77,7 @@ impl Fixture {
         let store = Hooked::over(rig.worker_store());
         let clocked = Arc::new(Clocked {
             inner: store.clone(),
+            cap: AtomicU64::new(u64::MAX),
             fail_now: AtomicBool::new(false),
             fail_get: Mutex::new(None),
             fail_summary: AtomicBool::new(false),
@@ -347,6 +349,7 @@ enum Failing {
 
 struct Clocked {
     inner: Arc<Hooked>,
+    cap: AtomicU64,
     fail_now: AtomicBool,
     /// While armed, each `get` of the named rows fails `Unavailable`. With the flag set, the failures start
     /// after the next commit that applies.
@@ -360,7 +363,8 @@ struct Clocked {
 
 impl RecordStore for Clocked {
     fn max_version(&self) -> u64 {
-        self.inner.max_version()
+        let cap = self.cap.load(Ordering::SeqCst);
+        cap.min(self.inner.max_version())
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
@@ -465,6 +469,13 @@ impl RecordStore for Clocked {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let cap = self.max_version();
+        let past = |put: &&Put| put.expect().next().is_none_or(|next| next > cap);
+        if cap < self.inner.max_version()
+            && let Some(put) = transaction.puts().iter().find(past)
+        {
+            return Err(CommitError::Conflict(put.key()));
+        }
         let applied = self.inner.commit(transaction);
         if applied.is_ok()
             && let Some((_, after_commit)) = locked(&self.fail_get).as_mut()
@@ -4069,6 +4080,119 @@ mod acceptance {
             assert_eq!(fx.destination.calls(), vec![], "no lookup and no send");
             assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
             assert_eq!(fx.stops(), 0, "both refusals keep the run");
+        }
+
+        #[test]
+        fn unchanged_effect_asked_again_at_the_stores_bound_is_sent() {
+            let seed = tod_seed();
+            let name = "unchanged_effect_asked_again_at_the_stores_bound_is_sent";
+            let page = Stream::new(seed, name).between(4, 16);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            fx.clocked.cap.store(4, Ordering::SeqCst);
+            let kind = EffectKind::new("send").unwrap();
+            let ask = |bytes: &[u8]| {
+                let effect = EffectRequest::new(kind.clone(), tracker(), bytes.to_vec());
+                Step::Ask(RunRequest::RequestEffect(effect))
+            };
+            let steps = vec![ask(b"send"), ask(b"sent"), ask(b"send"), Step::Hang];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.task("lost-intent-reply");
+            fx.start();
+            let sends = |fx: &Fixture| fx.rig.ports.destination().sends(&tracker());
+
+            fx.store.lose_commit_reply_after(0);
+            let first = turn(fx.did(), RequestKind::RequestEffect);
+            assert_eq!(
+                (first.refused, first.dispatched),
+                (Some(KernelError::Unavailable), false)
+            );
+            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::OutcomeUnknown));
+            let tried = fx.store.commit_attempts();
+            assert_eq!(
+                tried.last(),
+                Some(&Err(CommitError::Unavailable)),
+                "the intent's commit lost its reply"
+            );
+            let rows = fx.rig.observer().scan(RecordKind::Operation).unwrap();
+            let [row] = &rows[..] else {
+                panic!("the intent's commit applied one operation: {rows:?}");
+            };
+            let Record::Operation(intent) = row.record().clone() else {
+                panic!("{row:?} under an operation kind");
+            };
+            assert_eq!(
+                (row.version(), intent.state, intent.payload_hash),
+                (1, OperationState::Intended, ContentHash::of(b"send")),
+                "the intent stands three versions below the bound of 4"
+            );
+            assert_eq!(sends(&fx), vec![], "the lost reply sends nothing");
+
+            let before = snapshot(fx.rig.observer());
+            let (puts, attempts) = (locked(&fx.blobs.puts).len(), tried.len());
+            let changed = turn(fx.did(), RequestKind::RequestEffect);
+            assert_eq!(
+                (changed.refused, changed.dispatched),
+                (Some(KernelError::OutOfRange), false),
+                "one changed byte is a replacement, which needs four versions"
+            );
+            assert_eq!(fx.reply(2), RunReply::Refused(RunRefusal::Invalid));
+            assert_eq!(
+                snapshot(fx.rig.observer()),
+                before,
+                "the refused replacement writes nothing"
+            );
+            assert_eq!(
+                (
+                    locked(&fx.blobs.puts).len(),
+                    fx.store.commit_attempts().len()
+                ),
+                (puts, attempts),
+                "the refused replacement puts no payload and tries no commit"
+            );
+            assert_eq!(fx.destination.calls(), vec![], "no lookup and no send");
+
+            fx.rig.ports.destination().lose_next_response();
+            let again = turn(fx.did(), RequestKind::RequestEffect);
+            assert_eq!(
+                (again.refused, again.dispatched),
+                (None, true),
+                "the same bytes reach dispatch"
+            );
+            assert_eq!(
+                fx.reply(3),
+                RunReply::Effect(intent.id, OperationState::Unknown),
+                "the reply names the stored operation"
+            );
+            assert_eq!(
+                locked(&fx.blobs.puts).len(),
+                puts,
+                "the same bytes put no payload"
+            );
+            assert_eq!(
+                fx.store.commit_attempts()[attempts..],
+                [Ok(()), Ok(())],
+                "the mark and the outcome commit, and no intent"
+            );
+            let sent = ("deliver", intent.id, b"send".to_vec());
+            assert_eq!(fx.destination.calls(), vec![sent], "one send");
+            assert_eq!(sends(&fx), vec![intent.id], "one send");
+            let key = Key::Operation(intent.id);
+            assert_eq!(fx.rig.row(&key).version(), 3);
+
+            let handle = fx.rig.destination.sharing("settling", vec![]);
+            let settling = kernel_of(&fx.rig, fx.clocked.clone(), handle);
+            let writes = fx.rig.ports.destination().writes(&tracker());
+            let receipt = writes[0].receipt().clone();
+            assert_eq!(
+                settling.record_receipt(intent.id, receipt.clone()),
+                Ok(OperationState::Confirmed)
+            );
+            assert_eq!(
+                fx.rig.row(&key).version(),
+                4,
+                "the receipt takes the last version"
+            );
+            assert_eq!(fx.rig.operation(intent.id).receipt, Some(receipt));
         }
     }
 }

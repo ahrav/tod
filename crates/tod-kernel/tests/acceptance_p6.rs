@@ -31,11 +31,25 @@ use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
 
+#[path = "support/p5.rs"]
+#[allow(dead_code, reason = "the spend-cap support serves its own cases too")]
+mod p5;
+
+use p5::budget_note;
 use support::*;
 
 const PUBLISH: KernelError = KernelError::Denied(DenialKind::Publish);
 const READ: KernelError = KernelError::Denied(DenialKind::Read);
 const OVERSIGHT: KernelError = KernelError::Denied(DenialKind::Oversight);
+const BUDGET: KernelError = KernelError::Denied(DenialKind::Budget);
+
+/// Every stored record with its store version, the commit count of the rig kernel's handle and the rig
+/// destination's call log.
+type State = (
+    Vec<tod_core::ports::record_store::Versioned>,
+    u64,
+    Vec<Call>,
+);
 
 /// The rig with its kernel over the hooked store, the case's stream of choices, a second compartment, `far`'s,
 /// that the rig's root scope reads beside its own, and the verb of the sweep's call in progress.
@@ -60,6 +74,19 @@ impl World {
         };
         let reads = [world.home(), world.far()];
         world.put_scope(world.rig.scope, None, &reads, true);
+        world
+    }
+
+    /// `funded` gives the root scope enough budget for a model turn's hold. It commits the cap before
+    /// returning, so tests arm commit recording after setup.
+    fn funded(label: &str) -> Self {
+        let world = Self::new(label);
+        let root = world.rig.row(&Key::Scope(world.rig.scope));
+        let Record::Scope(mut scope) = root.into_record() else {
+            unreachable!("a scope under a scope key")
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(1 << 40));
+        world.rig.put(Record::Scope(scope));
         world
     }
 
@@ -124,15 +151,35 @@ impl World {
         self.rig.put(Record::Scope(scope));
     }
 
-    /// The owner's raise of the root scope's cap through the observer handle, which no commit record of the
-    /// hooked store sees, so `every_verb`'s model turn has room for its hold.
-    fn raise_cap(&self) {
-        let Record::Scope(mut scope) = self.rig.row(&Key::Scope(self.rig.scope)).into_record()
-        else {
-            unreachable!("a scope under a scope key")
+    fn scopes(&self) -> Vec<tod_core::ports::record_store::Versioned> {
+        self.observer().scan(RecordKind::Scope).unwrap()
+    }
+
+    /// A budget refusal commits only the scope's alert note and leaves the destination log unchanged.
+    fn assert_alert_alone(&self, before: &State, after: &State) {
+        let scope = Key::Scope(self.rig.scope);
+        let read = before.0.iter().find(|row| row.record().key() == scope);
+        let version = read.expect("the rig's scope row").version();
+        let Key::Note(id) = budget_note(&self.rig, self.rig.scope, version) else {
+            unreachable!("a note key")
         };
-        scope.budget = Budget::capped_at(Cost::from_billionths(1 << 40));
-        self.rig.put(Record::Scope(scope));
+        let body = ContentHash::of(b"tod alert v1: budget");
+        let now = self.observer().now().unwrap();
+        let mut note = Note::new(id, body, self.rig.scope, self.home(), now);
+        note.sources = vec![scope];
+        let mut rows = after.0.clone();
+        let at = rows
+            .iter()
+            .position(|row| row.record().key() == Key::Note(id));
+        let row = rows.remove(at.expect("the refusal's alert note stands at its derived id"));
+        assert_eq!(
+            (row.record(), row.version()),
+            (&Record::Note(note), 1),
+            "the refusal's commit made the note: the alert's text hash and the scope's key"
+        );
+        assert_eq!(rows, before.0, "the refusal writes its alert's note alone");
+        assert_eq!(after.1, before.1 + 1, "the refusal commits once");
+        assert_eq!(after.2, before.2, "the refusal reaches no destination");
     }
 
     fn task_in(&self, scope: ScopeId, compartment: CompartmentId, facts: (bool, bool)) -> TaskId {
@@ -242,13 +289,7 @@ impl World {
         want
     }
 
-    fn state(
-        &self,
-    ) -> (
-        Vec<tod_core::ports::record_store::Versioned>,
-        u64,
-        Vec<Call>,
-    ) {
+    fn state(&self) -> State {
         let log = self.rig.destination.log();
         (snapshot(self.observer()), self.caller().commits(), log)
     }
@@ -474,10 +515,14 @@ impl Sweep<'_> {
         *locked(&self.world.verb) = None;
         let after = self.world.state();
         let (commits, quiet) = (after.1 - before.1, after == before);
+        let at_the_cap = !quiet && verb == "model_call" && answer.as_ref().err() == Some(&BUDGET);
         assert!(
-            answer.is_ok() || quiet,
+            answer.is_ok() || quiet || at_the_cap,
             "{verb}: a refusal writes nothing, commits nothing and reaches no destination"
         );
+        if at_the_cap {
+            self.world.assert_alert_alone(&before, &after);
+        }
         self.answers.push(Answer {
             verb,
             answer: answer.clone().map(Into::into),
@@ -489,10 +534,9 @@ impl Sweep<'_> {
 }
 
 /// Runs every rig kernel verb under `task`, a `Pending` task in the rig's scope and home compartment, and
-/// returns the answers in call order. Each verb takes its success path where the task's state and facts allow
-/// one, so a held task's sends are refused. `dispatch` runs before `run_tool` exposes the task, and every read
-/// stays in the task's compartment, so a clean task's sends stay admitted. An arrival for the tool call's id and
-/// one for the question's id settle the two waits those verbs open.
+/// returns the answers in call order. `dispatch` runs before `run_tool` exposes the task, and every read stays
+/// in the task's compartment, so a clean task's sends stay admitted. An arrival for the tool call's id and one
+/// for the question's id settle the two waits those verbs open.
 fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let (rig, kernel) = (&world.rig, world.kernel());
     let facts = world.facts(task);
@@ -530,14 +574,25 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let policy = ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 8);
     let no_limit = Cost::from_billionths(u64::MAX);
     let sends = rig.ports.model_access().calls().len();
+    let blobs = rig.blobs.stored().len();
     let outcome = sweep.run("model_call", || {
         kernel.model_call(&lease, run, &policy, b"a turn", no_limit)
     });
-    assert!(
-        matches!(outcome, Ok(ModelOutcome::Answered { .. })),
-        "{outcome:?}"
+    assert_eq!(
+        outcome,
+        Err(BUDGET),
+        "the cap of one billionth has no room for the turn's hold"
     );
-    assert_eq!(rig.ports.model_access().calls().len(), sends + 1);
+    assert_eq!(
+        rig.ports.model_access().calls().len(),
+        sends,
+        "a turn refused at the cap sends nothing"
+    );
+    assert_eq!(
+        rig.blobs.stored()[blobs..],
+        [(world.home(), b"tod alert v1: budget".to_vec())],
+        "a turn refused at the cap puts its alert's text and no other blob"
+    );
     let correlation = rig.correlation();
     let wait = wait_on(correlation, rig.at().as_millis() + 50_000);
     let registered = sweep.run("register_wait", || kernel.register_wait(&lease, wait));
@@ -810,12 +865,13 @@ const PUT_KINDS: [RecordKind; 5] = [
 ];
 
 /// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit.
-const VERB_PUTS: [(&str, RecordKind); 7] = [
+const VERB_PUTS: [(&str, RecordKind); 8] = [
     ("reserve_spend", RecordKind::Spend),
     ("settle_spend", RecordKind::Spend),
     ("begin_run", RecordKind::TraceEntry),
     ("model_call", RecordKind::Spend),
     ("model_call", RecordKind::TraceEntry),
+    ("model_call", RecordKind::Note),
     ("run_tool", RecordKind::Note),
     ("ask_person", RecordKind::Note),
 ];
@@ -826,6 +882,11 @@ type Commit = (Option<&'static str>, Vec<RecordKind>);
 
 fn put_count(commits: &[Commit]) -> usize {
     commits.iter().map(|(_, kinds)| kinds.len()).sum()
+}
+
+fn puts_of(commits: &[Commit], verb: &str) -> Vec<Vec<RecordKind>> {
+    let made = commits.iter().filter(|(by, _)| *by == Some(verb));
+    made.map(|(_, kinds)| kinds.clone()).collect()
 }
 
 /// Each commit puts kinds of `PUT_KINDS`, and the commit of a verb that `VERB_PUTS` names may also put one row
@@ -936,6 +997,7 @@ mod acceptance {
             let (put_kinds, drops) = (kinds.clone(), dropped.clone());
             let mut raised = vec![(held, (true, true))];
             let read = world.commit_reader();
+            let scopes = world.scopes();
             world.store.record_commits(move |transaction| {
                 put_kinds.lock().unwrap().push(read(transaction));
                 for put in transaction.puts() {
@@ -957,7 +1019,6 @@ mod acceptance {
                     }
                 }
             });
-            world.raise_cap();
             let answers = every_verb(&world, held);
             assert!(
                 !lowered.load(Ordering::SeqCst),
@@ -977,6 +1038,16 @@ mod acceptance {
                 swept.len(),
                 "each commit of the held sweep stands in a verb's answer"
             );
+            assert_eq!(
+                puts_of(&swept, "begin_run"),
+                [[RecordKind::TraceEntry]],
+                "the held task's run starts with one commit of its checkpoint"
+            );
+            assert_eq!(
+                puts_of(&swept, "model_call"),
+                [[RecordKind::Note]],
+                "the held task's turn commits its refusal's alert note alone"
+            );
             let dispatches = answers.iter().filter(|answer| answer.verb == "dispatch");
             assert_eq!(dispatches.count(), 4, "the sweep dispatches four times");
             for answer in &answers {
@@ -991,9 +1062,17 @@ mod acceptance {
                     }
                     "claim" | "renew" | "register_wait" | "commit_step" | "request_effect"
                     | "run_tool" | "ask_person" | "reserve_spend" | "settle_spend"
-                    | "begin_run" | "model_call" => {
+                    | "begin_run" => {
                         assert!(answer.answer.is_ok(), "{} succeeds when held", answer.verb);
                         assert!(answer.commits >= 1, "{} commits when held", answer.verb);
+                    }
+                    "model_call" => {
+                        assert_eq!(
+                            answer.answer,
+                            Err(BUDGET),
+                            "a held task's turn is refused at the cap"
+                        );
+                        assert_eq!(answer.commits, 1, "the refusal commits its alert's note");
                     }
                     _ => {}
                 }
@@ -1043,6 +1122,11 @@ mod acceptance {
                 "the held task's park, wake and cancel put rows"
             );
             assert_put_kinds(&parked, "the held task's sweep, park, wake and cancel");
+            assert_eq!(
+                world.scopes(),
+                scopes,
+                "no handle puts a scope row from the record's arming to its last read"
+            );
 
             let seen = world.event_in(&rig.source, EventStatus::Pending, None);
             for (key, facts) in [(&private, (false, true)), (&seen, (true, false))] {
@@ -2612,10 +2696,10 @@ mod acceptance {
             let world = World::new("no_verb_puts_a_scope");
             let puts = Arc::new(Mutex::new(Vec::new()));
             let (kept, read) = (puts.clone(), world.commit_reader());
+            let scopes = world.scopes();
             world
                 .store
                 .record_commits(move |transaction| kept.lock().unwrap().push(read(transaction)));
-            world.raise_cap();
             let swept = world.clean_task();
             let answers = every_verb(&world, swept);
             let swept_commits = puts.lock().unwrap().len();
@@ -2775,6 +2859,19 @@ mod acceptance {
                     assert_eq!(commits, 0, "{verb} commits nothing");
                     continue;
                 }
+                if verb == "model_call" {
+                    let [call] = calls[..] else {
+                        panic!("the sweep calls model_call once")
+                    };
+                    assert_eq!(
+                        call.answer,
+                        Err(BUDGET),
+                        "model_call is refused at the cap of one billionth"
+                    );
+                    assert!(!call.quiet, "the refusal writes its alert's note");
+                    assert_eq!(commits, 1, "the refusal commits once");
+                    continue;
+                }
                 for call in &calls {
                     assert!(call.answer.is_ok(), "{verb} succeeds: {:?}", call.answer);
                 }
@@ -2813,6 +2910,114 @@ mod acceptance {
                     assert!(own.contains(&&RecordKind::Note), "{verb} puts its note");
                 }
             }
+            assert_eq!(
+                puts_of(&puts, "begin_run"),
+                [[RecordKind::TraceEntry]],
+                "the run starts with one commit of its checkpoint"
+            );
+            assert_eq!(
+                puts_of(&puts, "model_call"),
+                [[RecordKind::Note]],
+                "the turn commits its refusal's alert note alone"
+            );
+            assert_eq!(
+                world.scopes(),
+                scopes,
+                "no handle puts a scope row while the record is armed"
+            );
+        }
+
+        #[test]
+        fn a_funded_model_turn_puts_no_scope() {
+            let world = World::funded("a_funded_model_turn_puts_no_scope");
+            let (rig, kernel) = (&world.rig, world.kernel());
+            let puts = Arc::new(Mutex::new(Vec::new()));
+            let (kept, read) = (puts.clone(), world.commit_reader());
+            let scopes = world.scopes();
+            world
+                .store
+                .record_commits(move |transaction| kept.lock().unwrap().push(read(transaction)));
+            let model = ModelVersion::new("model-1").unwrap();
+            let rules = InstructionVersion::new("rules-1").unwrap();
+            let policy = ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 8);
+            let no_limit = Cost::from_billionths(u64::MAX);
+            let mut sweep = Sweep {
+                world: &world,
+                answers: Vec::new(),
+            };
+            for facts in [(false, false), (true, true)] {
+                let task = world.task_in(rig.scope, world.home(), facts);
+                let lease = sweep.run("claim", || kernel.claim(task));
+                let lease = lease.expect("the task is claimable");
+                let run = RunId::mint(rig.at(), u128::from(world.draw())).unwrap();
+                let begun = sweep.run("begin_run", || kernel.begin_run(&lease, run, &[]));
+                let checkpoint = begun.expect("the run begins");
+                let Record::TraceEntry(stored) =
+                    rig.row(&Key::TraceEntry(checkpoint)).into_record()
+                else {
+                    unreachable!("a trace entry under a trace entry key")
+                };
+                assert_eq!(
+                    (stored.task, stored.run),
+                    (task, run),
+                    "begin_run answers the id of the checkpoint it stored"
+                );
+                let sends = rig.ports.model_access().calls().len();
+                let outcome = sweep.run("model_call", || {
+                    kernel.model_call(&lease, run, &policy, b"a turn", no_limit)
+                });
+                assert!(
+                    matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                    "{outcome:?}"
+                );
+                assert_eq!(rig.ports.model_access().calls().len(), sends + 1);
+                assert_eq!(
+                    world.facts(task),
+                    facts,
+                    "the run's start and its turn keep both facts"
+                );
+            }
+            let recorded = world.store.ran().recorded;
+            assert_eq!(
+                recorded as u64,
+                world.caller().commits(),
+                "the record saw every commit of the kernel's handle"
+            );
+            let puts = puts.lock().unwrap();
+            let scoped: Vec<&Commit> = puts
+                .iter()
+                .filter(|(_, kinds)| kinds.contains(&RecordKind::Scope))
+                .collect();
+            assert!(
+                scoped.is_empty(),
+                "no recorded commit puts a Scope: {scoped:?}"
+            );
+            assert_put_kinds(&puts, "the funded turns");
+            assert_eq!(
+                world.scopes(),
+                scopes,
+                "no handle puts a scope row while the record is armed"
+            );
+            for answer in &sweep.answers {
+                let commits = match answer.verb {
+                    "model_call" => 5,
+                    _ => 1,
+                };
+                assert_eq!(answer.commits, commits, "{} commits", answer.verb);
+            }
+            let entry = vec![RecordKind::TraceEntry];
+            assert_eq!(
+                puts_of(&puts, "begin_run"),
+                [entry.clone(), entry.clone()],
+                "each run starts with one commit of its checkpoint"
+            );
+            let spend = vec![RecordKind::Spend];
+            let turn = [&spend, &entry, &entry, &entry, &spend].map(Clone::clone);
+            assert_eq!(
+                puts_of(&puts, "model_call"),
+                [turn.clone(), turn].concat(),
+                "each turn commits five times: a Spend, three times a TraceEntry, a Spend"
+            );
         }
 
         #[test]

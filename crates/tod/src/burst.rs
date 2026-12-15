@@ -616,6 +616,7 @@ mod disk {
         first.extend(ENGINE_SUFFIXES.map(|suffix| spool.join(format!("{base}{suffix}"))));
         first.push(stores.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
         first.push(stores.join(BLOBS).join("LAYOUT"));
+        first.push(spool.join(tod_intake_spool::LOCK_FILE));
         scratch
             .remove(&first, &[spool])
             .and_then(|()| scratch.remove_stores(&stores, &filled.compartments))
