@@ -39,6 +39,10 @@ may hold one, as `recorder.rs` and `replay.rs` do.
 - Check: `cargo deny check` with the campaign's configuration reads `advisories ok, bans ok, licenses ok,
   sources ok`, and `cargo deny check licenses advisories` reads `advisories ok, licenses ok`.
 - The feature `std` stays off, so the reader takes text in memory through `serde_json::from_str`.
+- The features `arbitrary_precision` and `raw_value` stay off as well: under either, `serde_json::Value` turns
+  an object that carries the feature's private marker key into a number or into the value it wraps, which
+  changes what the reader accepts. Feature unification turns a feature on for every crate of a build, so the
+  reader's unit table holds a row for each marker that a build with the feature turns red.
 
 **What this entry replaces, for the rig's case module.**
 

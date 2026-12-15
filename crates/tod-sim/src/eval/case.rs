@@ -180,33 +180,36 @@ impl Case {
 /// `read` returns the [`Refusal`] corresponding to the violated rule.
 pub fn read(file: &str) -> Result<Case, Refusal> {
     let value: Value = serde_json::from_str(file).map_err(|_| Refusal::Json)?;
-    let top = value.as_object().ok_or(Refusal::Object("case"))?;
+    let Value::Object(mut top) = value else {
+        return Err(Refusal::Object("case"));
+    };
     if top.get("v").and_then(Value::as_u64) != Some(1) {
         return Err(Refusal::Version);
     }
-    closed(top, &KEYS)?;
-    let id = CaseId::new(text(field(top, "id")?, "id")?)?;
-    let split = word(field(top, "split")?, "split", Split::of)?;
-    let label = word(field(top, "label")?, "label", Label::of)?;
-    let project = text(field(top, "project")?, "project")?;
-    let listed = field(top, "inputs")?
-        .as_array()
-        .ok_or(Refusal::Value("inputs"))?;
-    let inputs = listed.iter().map(input).collect::<Result<Vec<_>, _>>()?;
-    let did = object(field(top, "did")?, "did", &DID_KEYS)?;
+    closed(&top, &KEYS)?;
+    let id = CaseId::new(&text(&mut top, "id")?)?;
+    let split = word(&mut top, "split", Split::of)?;
+    let label = word(&mut top, "label", Label::of)?;
+    let project = text(&mut top, "project")?;
+    let Value::Array(listed) = take(&mut top, "inputs")? else {
+        return Err(Refusal::Value("inputs"));
+    };
+    let inputs = listed
+        .into_iter()
+        .map(input)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut did = object(take(&mut top, "did")?, "did", &DID_KEYS)?;
     let verdict = did
-        .get("verdict")
-        .map(|value| word(value, "verdict", Verdict::of));
-    Case::new(id, split, label, project, inputs, verdict.transpose()?)
+        .contains_key("verdict")
+        .then(|| word(&mut did, "verdict", Verdict::of));
+    Case::new(id, split, label, &project, inputs, verdict.transpose()?)
 }
 
-fn object<'a>(
-    value: &'a Value,
-    part: &'static str,
-    keys: &[&str],
-) -> Result<&'a Map<String, Value>, Refusal> {
-    let map = value.as_object().ok_or(Refusal::Object(part))?;
-    closed(map, keys)?;
+fn object(value: Value, part: &'static str, keys: &[&str]) -> Result<Map<String, Value>, Refusal> {
+    let Value::Object(map) = value else {
+        return Err(Refusal::Object(part));
+    };
+    closed(&map, keys)?;
     Ok(map)
 }
 
@@ -217,52 +220,64 @@ fn closed(map: &Map<String, Value>, keys: &[&str]) -> Result<(), Refusal> {
     }
 }
 
-fn field<'a>(map: &'a Map<String, Value>, key: &'static str) -> Result<&'a Value, Refusal> {
-    map.get(key).ok_or(Refusal::Missing(key))
+fn take(map: &mut Map<String, Value>, key: &'static str) -> Result<Value, Refusal> {
+    map.remove(key).ok_or(Refusal::Missing(key))
 }
 
-fn text<'a>(value: &'a Value, key: &'static str) -> Result<&'a str, Refusal> {
-    value.as_str().ok_or(Refusal::Value(key))
+fn text(map: &mut Map<String, Value>, key: &'static str) -> Result<String, Refusal> {
+    match take(map, key)? {
+        Value::String(text) => Ok(text),
+        _ => Err(Refusal::Value(key)),
+    }
 }
 
-fn word<T>(value: &Value, key: &'static str, of: fn(&str) -> Option<T>) -> Result<T, Refusal> {
-    of(text(value, key)?).ok_or(Refusal::Value(key))
+fn word<T>(
+    map: &mut Map<String, Value>,
+    key: &'static str,
+    of: fn(&str) -> Option<T>,
+) -> Result<T, Refusal> {
+    of(&text(map, key)?).ok_or(Refusal::Value(key))
 }
 
-fn input(value: &Value) -> Result<(String, Option<Vec<u8>>), Refusal> {
-    let map = object(value, "input", &INPUT_KEYS)?;
-    let address = text(field(map, "address")?, "address")?;
-    let bytes = match (map.get("text"), map.get("hex")) {
-        (Some(_), Some(_)) => return Err(Refusal::Bytes),
-        (Some(value), None) => Some(text(value, "text")?.as_bytes().to_vec()),
-        (None, Some(value)) => Some(unhex(text(value, "hex")?).ok_or(Refusal::Value("hex"))?),
-        (None, None) => None,
+fn input(value: Value) -> Result<(String, Option<Vec<u8>>), Refusal> {
+    let mut map = object(value, "input", &INPUT_KEYS)?;
+    let address = text(&mut map, "address")?;
+    let bytes = match (map.contains_key("text"), map.contains_key("hex")) {
+        (true, true) => return Err(Refusal::Bytes),
+        (true, false) => Some(text(&mut map, "text")?.into_bytes()),
+        (false, true) => Some(unhex(&text(&mut map, "hex")?).ok_or(Refusal::Value("hex"))?),
+        (false, false) => None,
     };
-    Ok((address.to_owned(), bytes))
+    Ok((address, bytes))
 }
 
-fn unhex(digits: &str) -> Option<Vec<u8>> {
-    let digit = |byte: u8| match byte {
+const fn digit(byte: u8) -> Option<u8> {
+    match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
-    };
-    let pairs = digits.as_bytes().chunks(2);
-    pairs
-        .map(|pair| match pair {
-            &[high, low] => Some(digit(high)? << 4 | digit(low)?),
-            _ => None,
-        })
-        .collect()
+    }
 }
 
-fn name_holds(text: &str) -> bool {
+fn unhex(digits: &str) -> Option<Vec<u8>> {
+    let digits = digits.as_bytes();
+    if !digits.len().is_multiple_of(2) || !digits.iter().all(|&byte| digit(byte).is_some()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.as_chunks::<2>().0 {
+        bytes.push(digit(pair[0])? << 4 | digit(pair[1])?);
+    }
+    Some(bytes)
+}
+
+pub(crate) fn name_holds(text: &str) -> bool {
     let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
     (1..=64).contains(&text.len()) && !text.starts_with('-') && text.bytes().all(allowed)
 }
 
 fn address_holds(address: &str) -> bool {
-    unhex(address).is_some_and(|bytes| bytes.len() == 32)
+    address.len() == 64 && address.bytes().all(|byte| digit(byte).is_some())
 }
 
 #[must_use]
@@ -311,7 +326,23 @@ pub enum Pin {
     Unreplayable(Vec<String>),
 }
 
-/// [`pin`] preserves `case.inputs` order in `Pinned`.
+/// [`pin`] preserves `case.inputs` order in `Pinned`. The tuple constructor is private to this module:
+///
+/// ```compile_fail
+/// let pinned = tod_sim::eval::case::Pinned(vec![b"build".to_vec()]);
+/// ```
+///
+/// [`pin`] returns `Pin::Replayable(pinned)` for a replayable case:
+///
+/// ```
+/// use tod_sim::eval::case::{Pin, Pinned, pin, read};
+///
+/// let text = r#"{"did":{},"id":"atlas-0002","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":""}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
+/// let case = read(text).expect("a case");
+/// let Pin::Replayable(pinned) = pin(&case) else { panic!("a replayable case") };
+/// let inputs: &[Vec<u8>] = Pinned::inputs(&pinned);
+/// assert_eq!(inputs, [Vec::<u8>::new()]);
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pinned(Vec<Vec<u8>>);
 
@@ -324,21 +355,21 @@ impl Pinned {
 
 #[must_use]
 pub fn pin(case: &Case) -> Pin {
-    let mut pinned = Vec::with_capacity(case.inputs.len());
+    let mut sound = Vec::with_capacity(case.inputs.len());
     let mut expired = Vec::new();
     for input in &case.inputs {
         match &input.bytes {
             Some(bytes) if hex(ContentHash::of(bytes).as_bytes()) != input.address => {
                 return Pin::Refused(input.address.clone());
             }
-            Some(bytes) => pinned.push(bytes.clone()),
-            None => expired.push(input.address.clone()),
+            Some(bytes) => sound.push(bytes),
+            None => expired.push(input.address.as_str()),
         }
     }
     if expired.is_empty() {
-        Pin::Replayable(Pinned(pinned))
+        Pin::Replayable(Pinned(sound.into_iter().cloned().collect()))
     } else {
-        Pin::Unreplayable(expired)
+        Pin::Unreplayable(expired.into_iter().map(str::to_owned).collect())
     }
 }
 
@@ -353,7 +384,7 @@ pub struct CaseSet(Vec<Case>);
 
 impl CaseSet {
     pub fn new(mut cases: Vec<Case>) -> Result<Self, SetRefusal> {
-        cases.sort_by(|one, other| one.id.cmp(&other.id));
+        cases.sort_unstable_by(|one, other| one.id.cmp(&other.id));
         if let Some(pair) = cases.windows(2).find(|pair| pair[0].id == pair[1].id) {
             return Err(SetRefusal::Twice(pair[0].id.clone()));
         }
@@ -380,13 +411,50 @@ impl CaseSet {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub text: usize,
+    pub inputs: usize,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Oversize {
+    Text,
+    Inputs,
+    Bytes,
+}
+
+impl Limits {
+    pub const fn text(&self, file: &str) -> Result<(), Oversize> {
+        if file.len() > self.text {
+            Err(Oversize::Text)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Repeated entries and entries with `None` each count toward `self.inputs`.
+    pub fn inputs(&self, inputs: &[(String, Option<Vec<u8>>)]) -> Result<(), Oversize> {
+        if inputs.len() > self.inputs {
+            return Err(Oversize::Inputs);
+        }
+        let mut left = self.bytes;
+        for (_, bytes) in inputs {
+            let size = bytes.as_ref().map_or(0, Vec::len);
+            left = left.checked_sub(size).ok_or(Oversize::Bytes)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tod_core::records::ContentHasher;
 
     use super::{
-        Case, CaseId, CaseSet, Label, Pin, Pinned, Refusal, SetRefusal, Split, Verdict, pin, read,
-        render,
+        Case, CaseId, CaseSet, Label, Limits, Oversize, Pin, Pinned, Refusal, SetRefusal, Split,
+        Verdict, pin, read, render,
     };
 
     const H0: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
@@ -456,8 +524,10 @@ mod tests {
         A.replacen(from, to, 1)
     }
 
+    #[track_caller]
     fn with_input(input: &str) -> String {
         let written = format!(r#"{{"address":"{H0}","text":""}}"#);
+        assert_eq!(C.matches(&written).count(), 1, "C holds its input once");
         C.replacen(&written, input, 1)
     }
 
@@ -537,6 +607,82 @@ mod tests {
             ),
             (edit(H1, &H1.to_uppercase()), Refusal::Value("address")),
             (edit(H1, &H1[..63]), Refusal::Value("address")),
+            (edit(H1, &H1[..62]), Refusal::Value("address")),
+            (edit(H1, &format!("{H1}00")), Refusal::Value("address")),
+            (edit(H1, ""), Refusal::Value("address")),
+            (
+                edit(H1, &H1.replacen('1', "g", 1)),
+                Refusal::Value("address"),
+            ),
+            (
+                edit(&format!(r#""address":"{H1}""#), r#""address":7"#),
+                Refusal::Value("address"),
+            ),
+            (
+                edit(r#""id":"atlas-0001""#, r#""id":7"#),
+                Refusal::Value("id"),
+            ),
+            (
+                edit(r#""id":"atlas-0001""#, r#""id":"""#),
+                Refusal::Value("id"),
+            ),
+            (
+                edit(r#""project":"atlas""#, r#""project":7"#),
+                Refusal::Value("project"),
+            ),
+            (
+                edit(r#""project":"atlas""#, r#""project":"""#),
+                Refusal::Value("project"),
+            ),
+            (
+                edit(r#""did":{"verdict":"new"}"#, r#""did":null"#),
+                Refusal::Object("did"),
+            ),
+            (
+                edit(r#""did":{"verdict":"new"}"#, r#""did":[]"#),
+                Refusal::Object("did"),
+            ),
+            (
+                edit(r#""verdict":"new""#, r#""verdict":null"#),
+                Refusal::Value("verdict"),
+            ),
+            (
+                edit(r#""v":1}"#, r#""v":{"$serde_json::private::Number":"1"}}"#),
+                Refusal::Version,
+            ),
+            (
+                edit(
+                    r#""v":1}"#,
+                    r#""v":{"$serde_json::private::RawValue":"1"}}"#,
+                ),
+                Refusal::Version,
+            ),
+            (
+                edit(
+                    r#""label":"distinct""#,
+                    r#""label":1e400,"label":"distinct""#,
+                ),
+                Refusal::Json,
+            ),
+            (edit(r#""v":1}"#, r#""state":1e400,"v":2}"#), Refusal::Json),
+            (
+                edit(
+                    r#""label":"distinct""#,
+                    r#""label":"\ud800","label":"distinct""#,
+                ),
+                Refusal::Json,
+            ),
+            (
+                edit(
+                    r#""label":"distinct""#,
+                    &format!(
+                        r#""label":{}{},"label":"distinct""#,
+                        "[".repeat(129),
+                        "]".repeat(129)
+                    ),
+                ),
+                Refusal::Json,
+            ),
         ];
         for (text, refusal) in rows {
             assert_eq!(read(&text), Err(refusal), "{text}");
@@ -558,6 +704,11 @@ mod tests {
             Ok("memory".to_owned())
         );
         assert_eq!(read(A), Ok(example_a()));
+        let probe = edit(r#""split":"dev""#, r#""split":"probe""#);
+        let probe_written = r#"{"did":{"verdict":"new"},"id":"atlas-0001","inputs":[{"address":"16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c","text":"build 41 of atlas failed: test login_times_out"},{"address":"aea17f7eb5ecf5d920b56499902fcec6b5ef2e92c00a93cd3f1a1e38d87a5383","hex":"ff006275696c64"}],"label":"distinct","project":"atlas","split":"probe","v":1}"#;
+        let probe = read(&probe).expect("A in the split probe");
+        assert_eq!(probe.split(), Split::Probe);
+        assert_eq!(render(&probe), probe_written);
     }
 
     #[test]
@@ -667,7 +818,13 @@ mod tests {
             assert_eq!(render(&case), written);
             assert_eq!(read(&render(&case)), Ok(case));
         }
-        assert_eq!(read(&render(&escaped)), Ok(escaped));
+        assert_eq!(read(&render(&escaped)), Ok(escaped.clone()));
+        let escaped_written = r#"{"did":{},"id":"atlas-0002","inputs":[{"address":"fe7eb1ce8549a9cb781ad47b6940c68ec93ac3a52180995cac709a3fda76b90c","hex":"636166c3a9206275696c6420f09f9880"}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
+        assert_eq!(render(&escaped), escaped_written);
+        let empty_hex = with_input(&format!(r#"{{"address":"{H0}","hex":""}}"#));
+        let empty_hex = read(&empty_hex).expect("C with its bytes under hex");
+        let c_written = r#"{"did":{},"id":"atlas-0002","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":""}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
+        assert_eq!(render(&empty_hex), c_written);
     }
 
     #[test]
@@ -715,11 +872,50 @@ mod tests {
     }
 
     #[test]
+    fn a_set_gives_its_cases_in_the_order_of_the_ids_bytes() {
+        let empty = &[(H0, Some(&[][..]))];
+        let a_b = build(("a-b", Split::Dev, Label::Quiet, "atlas"), empty, None).expect("a-b");
+        let a0 = build(("a0", Split::Dev, Label::Quiet, "atlas"), empty, None).expect("a0");
+        let set = CaseSet::new(vec![a0, a_b]).expect("two ids");
+        let ids: Vec<&str> = set.cases().iter().map(|case| case.id().as_str()).collect();
+        assert_eq!(ids, ["a-b", "a0"]);
+        let one = CaseSet::new(vec![example_c()]).expect("one case");
+        assert_eq!(one.cases(), [example_c()]);
+    }
+
+    #[test]
+    fn the_limits_bound_a_text_and_a_list_of_inputs_at_their_figures() {
+        let limits = Limits {
+            text: A.len(),
+            inputs: 2,
+            bytes: P1.len() + P2.len(),
+        };
+        assert_eq!(limits.text(A), Ok(()));
+        assert_eq!(limits.text(&"{".repeat(A.len() + 1)), Err(Oversize::Text));
+        let two = vec![
+            (H1.to_owned(), Some(P1.to_vec())),
+            (H2.to_owned(), Some(P2.to_vec())),
+        ];
+        assert_eq!(limits.inputs(&two), Ok(()));
+        let three = [two.clone(), vec![(H0.to_owned(), None)]].concat();
+        assert_eq!(limits.inputs(&three), Err(Oversize::Inputs));
+        let tight = Limits {
+            bytes: P1.len() + P2.len() - 1,
+            ..limits
+        };
+        assert_eq!(tight.inputs(&two), Err(Oversize::Bytes));
+    }
+
+    #[test]
     fn every_case_value_keeps_the_rules_of_the_file() {
         assert_eq!(build(ABOUT_A, &[], None), Err(Refusal::Value("inputs")));
         assert_eq!(CaseId::new("memory"), Err(Refusal::Value("id")));
         let short = build(ABOUT_A, &[(&H1[..63], Some(P1))], None);
         assert_eq!(short, Err(Refusal::Value("address")));
+        for address in [&H1[..62], &format!("{H1}00")] {
+            let wrong = build(ABOUT_A, &[(address, None)], None);
+            assert_eq!(wrong, Err(Refusal::Value("address")), "{address}");
+        }
         let changed = build(
             ABOUT_A,
             &[(H1, Some(b"build 42 of atlas failed: test login_times_out"))],
@@ -735,5 +931,7 @@ mod tests {
             let twice = CaseSet::new(vec![example_a(), second]);
             assert_eq!(twice, Err(SetRefusal::Twice(id("atlas-0001"))));
         }
+        let apart = CaseSet::new(vec![example_a(), example_b(), example_a()]);
+        assert_eq!(apart, Err(SetRefusal::Twice(id("atlas-0001"))));
     }
 }

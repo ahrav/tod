@@ -1,16 +1,20 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tod_core::port_error::PortError;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+    RecordStore, Transaction, Versioned,
+};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryKey, Event, EventId, EventKind,
-    Key, Scope, ScopeId, SourceCursor, SourceId, TaskId, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey,
+    Event, EventId, EventKind, Key, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId,
+    Timestamp, WorkerId,
 };
-use tod_core::verbs::{Step, StepEnd};
+use tod_core::verbs::{Step, StepEnd, WaitRequest};
 use tod_kernel::Kernel;
 
 const START: u64 = 1_000_000;
@@ -19,6 +23,7 @@ pub struct World {
     pub ports: InMemoryPorts,
     pub kernel: Kernel,
     source: SourceId,
+    elsewhere: SourceId,
 }
 
 impl World {
@@ -28,16 +33,20 @@ impl World {
         ports.record_store().set(at);
         let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
         let compartment = CompartmentId::of(scope);
-        let authority = Authority::empty().with_read(compartment);
+        let other = CompartmentId::of(ScopeId::mint(at, 3).expect("a time inside the id range"));
+        let authority = Authority::empty().with_read(compartment).with_read(other);
         let budget = Budget::capped_at(Cost::from_billionths(1));
         let source = SourceId::new("ci").expect("a source name");
+        let elsewhere = SourceId::new("ci-elsewhere").expect("a source name");
         let cursor = SourceCursor::new(source.clone(), 10_000, scope, compartment, at);
+        let second = SourceCursor::new(elsewhere.clone(), 10_000, scope, other, at);
         let setup = Transaction::new()
             .put(
                 Record::Scope(Scope::new(scope, authority, budget, compartment, at)),
                 Expect::Absent,
             )
-            .put(Record::SourceCursor(cursor), Expect::Absent);
+            .put(Record::SourceCursor(cursor), Expect::Absent)
+            .put(Record::SourceCursor(second), Expect::Absent);
         assert_eq!(
             ports.record_store().commit(setup),
             Ok(()),
@@ -49,6 +58,7 @@ impl World {
             ports,
             kernel,
             source,
+            elsewhere,
         }
     }
 
@@ -60,13 +70,37 @@ impl World {
 
     #[track_caller]
     pub fn intake(&self, arrivals: Vec<Arrival>) -> Vec<EventId> {
+        self.intake_from(&self.source, arrivals)
+    }
+
+    /// `intake_elsewhere` takes the arrivals through the source whose compartment differs from the task's.
+    #[track_caller]
+    pub fn intake_elsewhere(&self, arrivals: Vec<Arrival>) -> Vec<EventId> {
+        self.intake_from(&self.elsewhere, arrivals)
+    }
+
+    #[track_caller]
+    fn intake_from(&self, source: &SourceId, arrivals: Vec<Arrival>) -> Vec<EventId> {
         let count = arrivals.len();
         for arrival in arrivals {
-            self.ports.intake().push(&self.source, arrival);
+            self.ports.intake().push(source, arrival);
         }
-        let outcome = self.kernel.intake(&self.source, 8).expect("intake answers");
+        let outcome = self.kernel.intake(source, 8).expect("intake answers");
         assert_eq!(outcome.stored.len(), count, "intake stores each arrival");
         outcome.stored
+    }
+
+    /// `delivered` returns the `ci` event for `key`.
+    #[track_caller]
+    pub fn delivered(&self, key: &str) -> Event {
+        let key = DeliveryKey::new(key).expect("a delivery key");
+        let delivery = DeliveryId::new(self.source.clone(), key);
+        let row = self.ports.record_store().event_by_delivery(&delivery);
+        let row = row.expect("a read").expect("a stored event");
+        match row.into_record() {
+            Record::Event(event) => event,
+            other => panic!("{other:?} under an event's delivery"),
+        }
     }
 
     #[track_caller]
@@ -76,47 +110,66 @@ impl World {
     }
 
     #[track_caller]
-    pub fn finish(&self, task: TaskId, handled: Vec<EventId>) {
+    pub fn step(&self, task: TaskId, handled: Vec<EventId>, waits: Vec<WaitRequest>, end: StepEnd) {
         let lease = self.kernel.claim(task).expect("claim answers");
-        let step = Step::new(handled, Vec::new(), Vec::new(), StepEnd::Finish);
+        let step = Step::new(handled, waits, Vec::new(), end);
         self.kernel
             .commit_step(&lease, step)
-            .expect("the finish commits");
+            .expect("the step commits");
+    }
+
+    #[track_caller]
+    pub fn finish(&self, task: TaskId, handled: Vec<EventId>) {
+        self.step(task, handled, Vec::new(), StepEnd::Finish);
     }
 
     #[track_caller]
     pub fn event(&self, id: EventId) -> Event {
-        let row = self
-            .ports
-            .record_store()
-            .get(&Key::Event(id))
-            .expect("a read");
-        match row.expect("a stored event").into_record() {
+        match self.row(&Key::Event(id)) {
             Record::Event(event) => event,
             other => panic!("{other:?} under an event key"),
         }
     }
 
-    pub fn blobs(&self, fault: Fault) -> Blobs {
-        let inner = self.ports.ports().blob_store;
+    #[track_caller]
+    pub fn task(&self, id: TaskId) -> Task {
+        match self.row(&Key::Task(id)) {
+            Record::Task(task) => task,
+            other => panic!("{other:?} under a task key"),
+        }
+    }
+
+    #[track_caller]
+    fn row(&self, key: &Key) -> Record {
+        let row = self.ports.record_store().get(key).expect("a read");
+        row.expect("a stored row").into_record()
+    }
+
+    pub fn blobs(&self, replies: &[(ContentHash, Reply)]) -> Blobs {
         Blobs {
-            inner,
+            inner: self.ports.ports().blob_store,
             puts: AtomicU64::new(0),
-            fault,
+            replies: replies.to_vec(),
         }
     }
 }
 
-pub enum Fault {
-    None,
-    Missing(ContentHash),
-    Other(ContentHash),
+pub fn broken() -> PortError {
+    PortError::new(PortErrorKind::Unavailable, "the read fails")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Reply {
+    Missing,
+    Other,
+    Broken,
+    Forbidden,
 }
 
 pub struct Blobs {
     inner: Arc<dyn BlobStore>,
     puts: AtomicU64,
-    fault: Fault,
+    replies: Vec<(ContentHash, Reply)>,
 }
 
 impl Blobs {
@@ -136,10 +189,128 @@ impl BlobStore for Blobs {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        match self.fault {
-            Fault::Missing(address) if address == *hash => Ok(None),
-            Fault::Other(address) if address == *hash => Ok(Some(b"other bytes".to_vec())),
-            _ => self.inner.get(compartment, hash),
+        let reply = self.replies.iter().find(|(address, _)| address == hash);
+        match reply.map(|&(_, reply)| reply) {
+            Some(Reply::Missing) => Ok(None),
+            Some(Reply::Other) => Ok(Some(b"other bytes".to_vec())),
+            Some(Reply::Broken) => Err(broken()),
+            Some(Reply::Forbidden) => panic!("a read of the blob {hash:?}"),
+            None => self.inner.get(compartment, hash),
         }
+    }
+}
+
+pub enum RowFault {
+    None,
+    Closed,
+    GetFails,
+    ScanFails,
+    Get(Record),
+    ScanAdds(Record),
+}
+
+pub struct Rows<'a> {
+    pub inner: &'a dyn RecordStore,
+    pub fault: RowFault,
+}
+
+impl Rows<'_> {
+    #[track_caller]
+    fn open(&self, read: &str) {
+        let closed = match self.fault {
+            RowFault::Closed => true,
+            RowFault::Get(_) => read != "get",
+            _ => false,
+        };
+        assert!(!closed, "a read of the record store by {read}");
+    }
+}
+
+impl RecordStore for Rows<'_> {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.open("now");
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.open("get");
+        match &self.fault {
+            RowFault::GetFails => Err(broken()),
+            RowFault::Get(record) => Ok(Some(Versioned::new(record.clone(), 1))),
+            _ => self.inner.get(key),
+        }
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.open("scan");
+        match &self.fault {
+            RowFault::ScanFails => Err(broken()),
+            RowFault::ScanAdds(record) => {
+                let mut rows = self.inner.scan(kind)?;
+                rows.push(Versioned::new(record.clone(), 1));
+                Ok(rows)
+            }
+            _ => self.inner.scan(kind),
+        }
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.open("event_by_delivery");
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.open("pending_event_summary");
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.open("pending_events_by_correlation");
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.open("open_waits_of_task");
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.open("records_with");
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.open("records_due");
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.inner.commit(transaction)
     }
 }
