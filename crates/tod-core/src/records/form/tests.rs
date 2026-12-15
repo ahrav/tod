@@ -2935,7 +2935,9 @@ fn decodes_to_its_own_body(case: &str, kind: RecordKind, bytes: &[u8]) {
     if let Ok(record) = decoded {
         assert_eq!(record.kind(), kind, "{case} as {kind:?}");
         let own = if u64::from(bytes[0]) < kind.level().get() {
-            raised(kind, bytes)
+            let own = raised(kind, bytes);
+            assert_eq!(lowered(kind, &own), bytes, "{case} as {kind:?}");
+            own
         } else {
             bytes.to_vec()
         };
