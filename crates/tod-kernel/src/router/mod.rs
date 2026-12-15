@@ -63,7 +63,8 @@ impl Kernel {
                     .first()
                     .map_or(Serves::Goal, |&subject| Serves::Finding(subject));
                 let id = self.mint(TaskId::mint)?;
-                let (scope, compartment, at) = (stored.scope, stored.compartment, self.now()?);
+                let (scope, compartment) = (stored.scope, stored.compartment);
+                let at = self.now()?;
                 let mut new = Task::new(id, serves, scope, compartment, at);
                 new.exposed = true;
                 transaction = transaction.put(Record::Task(new), Expect::Absent);

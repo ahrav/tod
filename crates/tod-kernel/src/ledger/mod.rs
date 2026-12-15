@@ -8,7 +8,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
-use crate::entries::{self, Place, Recorded};
+use crate::entries::{self, Place, Reply};
 use crate::gate::{Admission, admission, expect_of};
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, commit_error, unavailable};
@@ -428,16 +428,14 @@ impl Kernel {
         self.attempt(|| {
             let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
             let own = admitted == Some(version);
-            let (state, error) = match (asked, operation.state) {
-                (Confirmed, Dispatched | Unknown) => (Confirmed, None),
-                (Failed, Dispatched) if own => (Failed, Some(Recorded::Refused)),
-                (Failed, Dispatched) => (Unknown, Some(Recorded::RefusedNotFinal)),
-                (Unknown, Dispatched) => (Unknown, Some(Recorded::NoValidAnswer)),
+            let (state, reply) = match (asked, operation.state) {
+                (Confirmed, Dispatched | Unknown) => (Confirmed, Reply::Receipt),
+                (Failed, Dispatched) if own => (Failed, Reply::Refused),
+                (Failed, Dispatched) => (Unknown, Reply::RefusedNotFinal),
+                (Unknown, Dispatched) => (Unknown, Reply::NoValidAnswer),
                 _ => return Ok(Plan::Done(operation.state)),
             };
-            let Ok(state) = machines::operation(operation.state, state) else {
-                return Ok(Plan::Done(operation.state));
-            };
+            let state = machines::operation(operation.state, state)?;
             let left_open = operation.state == Dispatched && !own;
             let at = self.now()?;
             operation.state = state;
@@ -451,7 +449,7 @@ impl Kernel {
             };
             let put =
                 Transaction::new().put(Record::Operation(operation), Expect::Version(version));
-            let put = entries::put_outcome(put, id, place, left_open, error, at);
+            let put = entries::put_outcome(put, id, place, left_open, reply, at);
             Ok(Plan::Commit(put, state))
         })
     }
@@ -460,6 +458,9 @@ impl Kernel {
     /// takeover. The caller must supply a receipt the destination issued for `operation`. The commit puts the
     /// receipt's trace entry, and a failed reading of the store's clock answers `Unavailable` with the operation
     /// as stored.
+    ///
+    /// The commit writes the open attempt's entry before the receipt's entry if the row read `Dispatched` and
+    /// the call's first mark was absent or no longer matched the operation's version.
     pub fn record_receipt(
         &self,
         operation: OperationId,
@@ -475,6 +476,9 @@ impl Kernel {
     /// Looks the write up and never sends. A held write confirms a `Dispatched` or `Unknown` operation with its
     /// receipt; a lookup that finds none leaves the state as stored. A confirmation's commit puts the receipt's
     /// trace entry, and a failed reading of the store's clock answers `Unavailable` with the operation as stored.
+    ///
+    /// The commit writes the open attempt's entry before the receipt's entry if the row read `Dispatched` and
+    /// the call's first mark was absent or no longer matched the operation's version.
     pub fn reconcile(&self, operation: OperationId) -> Result<OperationState, KernelError> {
         let (stored, _) = self.fetch::<Operation>(Key::Operation(operation))?;
         match stored.state {
@@ -504,6 +508,9 @@ impl Kernel {
     /// `Unavailable` for a failed index read, row read, lookup or reading of the store's clock, and `Contended`
     /// for an outcome commit that conflicts through every attempt. The first error ends the call with earlier
     /// confirmations stored and the later rows as they stand.
+    ///
+    /// [`CommitError::Unavailable`](tod_core::ports::record_store::CommitError::Unavailable) leaves open whether
+    /// the outcome commit applied.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
         let open = self.select_indexed(&IndexEntry::OperationTask(task), |row| {
             let Record::Operation(operation) = row.record() else {

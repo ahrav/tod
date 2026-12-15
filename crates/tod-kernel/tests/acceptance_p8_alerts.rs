@@ -1392,7 +1392,8 @@ mod acceptance {
                 support::snapshot(world.observer()),
             );
             assert_eq!(world.kernel().record_receipt(receipted, receipt), confirmed);
-            let rule = "a receipt the state machine refuses reads no clock and writes nothing";
+            let rule =
+                "a receipt given again over a Confirmed row reads no clock and writes nothing";
             assert_eq!(world.store.clock_reads(), reads, "{rule}");
             assert_eq!(support::snapshot(world.observer()), before, "{rule}");
             assert_eq!(world.draws(), draws, "neither receipt draws");

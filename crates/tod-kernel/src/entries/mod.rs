@@ -2,6 +2,10 @@
 //! includes the receipt or error entry. If the commit settles an attempt left open, it also includes that
 //! attempt's entry. An entry's id derives from its role, its task's id and its operation's id. A verb computes
 //! the key of the task's first entry from the operation's `task` field, and the outcome's entries cite that key.
+//!
+//! `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md` specifies the id framing
+//! and its known answers. `docs/decisions/205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`
+//! specifies the table of recorded errors.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
@@ -10,22 +14,28 @@ use tod_core::records::{
     TraceKind,
 };
 
-/// The version byte that opens the digest input of every id this module derives.
+/// The version byte that opens the digest input of every id this module derives. A stored entry's key follows
+/// from this byte, the role texts and the framing of [`derive`], so a build that changes one of them derives
+/// other keys for the same task and operation.
 const ENCODING: u8 = 1;
 
 /// The role text of a task's host run, the `run` of every entry the verbs write for that task.
 const HOST_RUN: &str = "host-run";
 
+/// The kind label of a task's first entry.
 const BIND: &str = "bind";
+/// The kind label of a receipt's entry.
 const RECEIPT: &str = "receipt";
 /// The kind label of an entry about a send of an operation, from its mark on.
 const SEND: &str = "send";
 
-/// Verbs store at most one entry per role for each pair of a task and an operation.
+/// Verbs store at most one entry per role for each pair of a task and an operation. A role's text is an input
+/// of the entry's id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     /// A task's first entry.
     First,
+    /// An operation that entered `Confirmed` with a receipt.
     Receipt,
     /// An operation that entered `Unknown`.
     Unknown,
@@ -63,13 +73,24 @@ impl Role {
     }
 }
 
-/// Verbs record these errors on operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Recorded {
+enum Recorded {
+    /// A first send's refusal while the call's own mark holds the version read; the commit stores `Failed`.
+    Refused,
+    /// A refusal where the call skipped the first mark or the operation's version advanced after that mark; the
+    /// commit stores `Unknown`.
+    RefusedNotFinal,
+    /// The commit stores `Unknown` for an inconclusive destination answer.
+    NoValidAnswer,
+    LeftOpen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reply {
+    Receipt,
     Refused,
     RefusedNotFinal,
     NoValidAnswer,
-    LeftOpen,
 }
 
 #[deny(
@@ -172,12 +193,17 @@ fn put(
     outcome: Outcome,
     at: Timestamp,
 ) -> Transaction {
-    let (task, scope, compartment) = (place.task, place.scope, place.compartment);
+    let Place {
+        task,
+        scope,
+        compartment,
+    } = place;
     let id = entry_id(role, task, operation);
     let payload = PayloadRef::Stored(ContentHash::of(&[]));
     let cost = Cost::from_billionths(0);
-    let (run, kind) = (host_run(task), kind(role.label()));
-    let mut entry = TraceEntry::new(id, task, run, kind, payload, cost, scope, compartment, at);
+    let run = host_run(task);
+    let label = kind(role.label());
+    let mut entry = TraceEntry::new(id, task, run, label, payload, cost, scope, compartment, at);
     entry.cause = Cause::By(cause);
     entry.inputs = operation.map(Key::Operation).into_iter().collect();
     entry.outcome = Some(outcome);
@@ -194,15 +220,18 @@ pub(crate) fn put_first(
     put(transaction, Role::First, place, None, cause, completed, at)
 }
 
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
 pub(crate) fn put_outcome(
     transaction: Transaction,
     operation: OperationId,
     place: Place,
     left_open: bool,
-    error: Option<Recorded>,
+    reply: Reply,
     at: Timestamp,
 ) -> Transaction {
-    debug_assert_ne!(error, Some(Recorded::LeftOpen), "an answer's row");
     let cause = Key::TraceEntry(entry_id(Role::First, place.task, None));
     let entry = |transaction, role, outcome| {
         let cause = cause.clone();
@@ -222,20 +251,25 @@ pub(crate) fn put_outcome(
     } else {
         transaction
     };
-    match error {
-        None => entry(transaction, Role::Receipt, Outcome::Completed),
-        Some(error) => send(transaction, error),
+    match reply {
+        Reply::Receipt => entry(transaction, Role::Receipt, Outcome::Completed),
+        Reply::Refused => send(transaction, Recorded::Refused),
+        Reply::RefusedNotFinal => send(transaction, Recorded::RefusedNotFinal),
+        Reply::NoValidAnswer => send(transaction, Recorded::NoValidAnswer),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tod_core::ports::record_store::{Record, Transaction};
     use tod_core::records::{
-        CompartmentId, DestinationId, EffectKind, FaultClass, FaultCode, OperationId, Outcome,
-        ScopeId, Serves, TaskId, Timestamp,
+        Cause, CompartmentId, ContentHash, DestinationId, EffectKind, EventId, FaultClass,
+        FaultCode, Key, OperationId, Outcome, ScopeId, Serves, TaskId, Timestamp,
     };
 
-    use super::{BIND, RECEIPT, Recorded, Role, SEND, entry_id, failed, host_run, kind, row};
+    use super::{
+        Place, Recorded, Reply, Role, entry_id, failed, host_run, kind, put_first, put_outcome, row,
+    };
 
     const TABLE: [(Recorded, FaultClass, &str, Role); 4] = [
         (
@@ -264,6 +298,13 @@ mod tests {
         ),
     ];
 
+    /// Each arm of `place` evaluates `slot` in a const block, so an arm whose row is past the end of `TABLE` or
+    /// names another variant fails the build.
+    const fn slot(error: Recorded, at: usize) -> usize {
+        assert!(TABLE[at].0 as u8 == error as u8, "a variant's own row");
+        at
+    }
+
     /// Each new `Recorded` variant requires an explicit arm in `place`.
     #[deny(
         clippy::wildcard_enum_match_arm,
@@ -271,10 +312,10 @@ mod tests {
     )]
     const fn place(error: Recorded) -> usize {
         match error {
-            Recorded::Refused => 0,
-            Recorded::RefusedNotFinal => 1,
-            Recorded::NoValidAnswer => 2,
-            Recorded::LeftOpen => 3,
+            Recorded::Refused => const { slot(Recorded::Refused, 0) },
+            Recorded::RefusedNotFinal => const { slot(Recorded::RefusedNotFinal, 1) },
+            Recorded::NoValidAnswer => const { slot(Recorded::NoValidAnswer, 2) },
+            Recorded::LeftOpen => const { slot(Recorded::LeftOpen, 3) },
         }
     }
 
@@ -299,8 +340,19 @@ mod tests {
             Recorded::LeftOpen,
         ];
         assert_eq!(unknown, three, "three rows hold an unknown outcome");
-        for label in [BIND, RECEIPT, SEND] {
-            assert_eq!(kind(label).as_str(), label, "a kind label");
+        let labels = [
+            (Role::First, "bind"),
+            (Role::Receipt, "receipt"),
+            (Role::Unknown, "send"),
+            (Role::Failed, "send"),
+            (Role::LeftOpen, "send"),
+        ];
+        for (role, label) in labels {
+            assert_eq!(
+                kind(role.label()).as_str(),
+                label,
+                "the kind label of {role:?}"
+            );
         }
     }
 
@@ -329,5 +381,74 @@ mod tests {
             String::from("01a3185c50000bfcf2aae1b8b866141e"),
         );
         assert_eq!(got, want, "the ids of {task} and {operation:?}");
+
+        let frame: [u8; 46] = [
+            0x01, 0x05, 0, 0, 0, 0, 0, 0, 0, b'f', b'i', b'r', b's', b't', 0x10, 0, 0, 0, 0, 0, 0,
+            0, 0x01, 0xa3, 0x18, 0x5c, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7a, 0x5c, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ];
+        let digest = ContentHash::of(&frame);
+        let ids = (&first.to_bytes()[..6], &first.to_bytes()[6..]);
+        let documented = (&task.to_bytes()[..6], &digest.as_bytes()[6..16]);
+        assert_eq!(
+            ids, documented,
+            "the first role's 46 documented input bytes"
+        );
+
+        let place = Place {
+            task,
+            scope,
+            compartment,
+        };
+        let event = EventId::mint(at, 0xe7).expect("an event id inside the range");
+        let outcome =
+            |open, answer| put_outcome(Transaction::new(), operation, place, open, answer, at);
+        let mut puts = vec![put_first(Transaction::new(), place, event, at)];
+        let answers = [
+            Reply::Receipt,
+            Reply::Refused,
+            Reply::RefusedNotFinal,
+            Reply::NoValidAnswer,
+        ];
+        puts.extend(answers.map(|answer| outcome(false, answer)));
+        puts.push(outcome(true, Reply::Receipt));
+        let mut stored: Vec<(String, String, String)> = Vec::new();
+        for put in puts.iter().flat_map(Transaction::puts) {
+            let Record::TraceEntry(entry) = put.record() else {
+                panic!("a writer put {:?}", put.record());
+            };
+            let fact = match &entry.outcome {
+                Some(Outcome::Failed { code, .. }) => String::from(code.as_str()),
+                _ => String::from(entry.kind.as_str()),
+            };
+            let held = (fact, entry.id.to_string(), entry.run.to_string());
+            if !stored.contains(&held) {
+                stored.push(held);
+            }
+            if entry.kind.as_str() != "bind" {
+                let cause = Cause::By(Key::TraceEntry(first));
+                assert_eq!(entry.cause, cause, "{entry:?} cites the first entry");
+            }
+        }
+        stored.sort();
+        let run = "01a3185c50000bfcf2aae1b8b866141e";
+        let mut want: Vec<(String, String, String)> = [
+            ("bind", "01a3185c500093a93fd61d6bdaf3a12b"),
+            ("receipt", "01a3185c50000cc0fd5f46dc2cb18499"),
+            ("destination-refused", "01a3185c5000851cc8f19fa0f07c06d4"),
+            (
+                "destination-refused-not-final",
+                "01a3185c50005ecdcc38cafd5450e997",
+            ),
+            (
+                "destination-no-valid-answer",
+                "01a3185c50005ecdcc38cafd5450e997",
+            ),
+            ("mark-without-outcome", "01a3185c50009a516a56db7a2232ae86"),
+        ]
+        .map(|(fact, id)| (String::from(fact), String::from(id), String::from(run)))
+        .into();
+        want.sort();
+        assert_eq!(stored, want, "the keys and runs the writers put");
     }
 }

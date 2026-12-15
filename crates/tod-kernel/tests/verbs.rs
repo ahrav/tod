@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::Clock;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
+use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Authority, CancelRule, Cause, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
@@ -27,7 +29,7 @@ use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
     Step, StepEnd, WakeContext,
 };
-use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError, RunLimits, Worker};
 
 mod support;
 
@@ -923,6 +925,56 @@ fn a_refusal_stores_failed_only_where_no_other_admitted_send_can_land() {
             (OperationState::Confirmed, Some(writes[0].receipt())),
             "refused first: {refused_first}"
         );
+    }
+}
+
+#[test]
+fn a_late_answer_over_an_unknown_row_stores_nothing_and_reads_no_clock() {
+    for late in [PortErrorKind::Refused, PortErrorKind::OutcomeUnknown] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        let store = Hooked::over(rig.worker_store());
+        let paused = Scripted::over(&rig, vec![late]);
+        let holder = kernel_of(&rig, store.clone(), paused.clone());
+        let successor = kernel_with(&rig, Scripted::over(&rig, vec![]));
+        let (clock, observer) = (rig.ports.record_store().worker(), rig.worker_store());
+        let (task, expiry) = (lease.task, lease.expires_at);
+        let (seen, counted) = (Arc::new(Mutex::new(None)), store.clone());
+        let held = seen.clone();
+        paused.on_deliver(move || {
+            clock.set(Timestamp::from_millis(expiry.as_millis() + 1));
+            let taken = successor.claim(task).unwrap();
+            let lost = successor.dispatch(&taken, operation);
+            assert_eq!(
+                lost,
+                Ok(OperationState::Unknown),
+                "the successor's answer is lost"
+            );
+            let counts = (counted.clock_reads(), counted.commit_attempts().len());
+            *locked(&held) = Some((snapshot(&observer), counts));
+        });
+        rig.ports.destination().lose_next_response();
+        let case = format!("the holder's answer: {late:?}");
+        let answered = holder.dispatch(&lease, operation);
+        assert_eq!(answered, Ok(OperationState::Unknown), "{case}");
+        let ran = (paused.hooks_ran(), paused.faults_ran());
+        assert_eq!(
+            ran,
+            (1, 1),
+            "{case}: the takeover and the holder's answer ran"
+        );
+        let writes = rig.ports.destination().writes(&tracker());
+        assert_eq!(writes.len(), 1, "{case}: the successor's write is held");
+        let (before, counts) = locked(&seen).take().expect("the takeover ran");
+        let rule = "a late answer over an Unknown row reads no clock and commits nothing";
+        assert_eq!(snapshot(rig.observer()), before, "{case}: {rule}");
+        let after = (store.clock_reads(), store.commit_attempts().len());
+        assert_eq!(after, counts, "{case}: {rule}");
+        let want = entry_set(&[
+            "send UnknownOutcome destination-no-valid-answer",
+            "send UnknownOutcome mark-without-outcome",
+        ]);
+        assert_eq!(rig.outcome_entries(operation), want, "{case}");
     }
 }
 
@@ -5214,21 +5266,63 @@ fn a_send_mark_takes_three_store_versions_so_an_unknown_outcome_still_settles() 
 }
 
 #[test]
+fn a_task_the_worker_s_take_in_makes_holds_its_first_entry() {
+    let rig = Rig::new();
+    let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
+    let runner = Arc::new(InMemoryRunner::default());
+    let sources = vec![rig.source.clone()];
+    let ports = rig.worker_ports().0;
+    let mut worker = Worker::new(ports, runner, sources, limits).unwrap();
+    rig.ports.intake().push(&rig.source, arrival("taken"));
+    let took = worker.take_in();
+    assert_eq!(
+        (took.stored, took.bound),
+        (1, 1),
+        "the take-in stores and binds"
+    );
+    let events = rig.observer().scan(RecordKind::Event).unwrap();
+    let [row] = &events[..] else {
+        panic!("one stored event: {events:?}");
+    };
+    let Record::Event(event) = row.record() else {
+        panic!("{row:?} under an event key");
+    };
+    let task = event
+        .task
+        .expect("the take-in bound the event to a new task");
+    let first = rig.entry(task, "bind", &[]);
+    let cause = Cause::By(Key::Event(event.id));
+    assert_eq!(first.cause, cause, "the first entry cites the event");
+}
+
+#[test]
 fn a_first_entry_and_a_failed_entry_hold_the_store_time_and_one_host_run() {
     let rig = Rig::new();
     let (store, clock) = (rig.observer(), rig.ports.clock());
     let bound_at = Timestamp::from_millis(START + 100);
     let failed_at = Timestamp::from_millis(START + 300);
+    let event = rig.take_in(arrival("whole"));
+    let other = rig.take_in(arrival("other"));
+    let taken_at = rig.event(event).created_at;
+    assert_ne!(
+        taken_at, bound_at,
+        "the event's time differs from the bind's"
+    );
     store.set(bound_at);
     clock.set(Timestamp::from_millis(START + 7_000));
-    let event = rig.take_in(arrival("whole"));
     let task = rig.kernel.bind(event).unwrap().expect("a new task");
+    let other = rig.kernel.bind(other).unwrap().expect("a second task");
     let lease = rig.kernel.claim(task).unwrap();
-    let kind = EffectKind::new("comment").unwrap();
-    let effect = EffectRequest::new(kind, tracker(), b"the request's bytes".to_vec());
+    let effect = comment(b"the request's bytes");
     let operation = rig.kernel.request_effect(&lease, effect).unwrap();
     store.set(failed_at);
-    clock.set(Timestamp::from_millis(START + 900));
+    let moved = Timestamp::from_millis(START + 9_000);
+    clock.set(moved);
+    assert_eq!(
+        clock.now(),
+        moved,
+        "the worker's clock moved past the task's mint"
+    );
     rig.destination.fail_next(PortErrorKind::Refused);
     let refused = rig.kernel.dispatch(&lease, operation);
     assert_eq!(refused, Ok(OperationState::Failed));
@@ -5280,8 +5374,6 @@ fn a_first_entry_and_a_failed_entry_hold_the_store_time_and_one_host_run() {
         );
     }
     assert_eq!(first.run, failed.run, "the task's entries share one run");
-    let other = rig.take_in(arrival("other"));
-    let other = rig.kernel.bind(other).unwrap().expect("a second task");
     let run = rig.entry(other, "bind", &[]).run;
     assert_ne!(
         run, first.run,
@@ -5292,10 +5384,7 @@ fn a_first_entry_and_a_failed_entry_hold_the_store_time_and_one_host_run() {
 #[test]
 fn a_model_request_over_a_verb_s_entries_needs_the_blob_of_no_bytes() {
     let rig = Rig::new();
-    let lease = rig.leased_task("payload");
-    let kind = EffectKind::new("comment").unwrap();
-    let effect = EffectRequest::new(kind, tracker(), b"sent bytes".to_vec());
-    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let (lease, operation) = intended_comment(&rig);
     let sent = rig.kernel.dispatch(&lease, operation);
     assert_eq!(sent, Ok(OperationState::Confirmed));
     let first = rig.entry(lease.task, "bind", &[]);
@@ -5311,8 +5400,15 @@ fn a_model_request_over_a_verb_s_entries_needs_the_blob_of_no_bytes() {
     let context = TraceContext::new(lease.task, run, Cost::from_billionths(0), rig.scope, home);
     let parts = vec![EvidenceRef::Trace(first.id), EvidenceRef::Trace(receipt.id)];
     let manifest = Manifest::new(parts, vec![], 0, none).unwrap();
-    let absent = rig.kernel.record_model_request(&context, &manifest);
     let missing = Err(KernelError::Trace(TraceError::MissingPart(0)));
+    let alone = vec![EvidenceRef::Trace(receipt.id)];
+    let alone = Manifest::new(alone, vec![], 0, none).unwrap();
+    let refused = rig.kernel.record_model_request(&context, &alone);
+    assert_eq!(
+        refused, missing,
+        "a receipt's entry alone needs the blob of no bytes"
+    );
+    let absent = rig.kernel.record_model_request(&context, &manifest);
     assert_eq!(absent, missing, "the blob of no bytes is absent");
     assert_eq!(rig.blobs.put(home, b""), Ok(none));
     let request = rig

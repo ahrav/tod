@@ -6,7 +6,9 @@ An outcome's commit that stores `Failed` or `Unknown` on an operation, or settle
 the kernel's private module `entries`, `Recorded`, holds one variant for each row, and one total function, `row`,
 answers each variant's class, code and entry role, matched with no wildcard arm under
 `clippy::wildcard_enum_match_arm` and `clippy::match_wildcard_for_single_variants`, so a new recorded error fails
-the build until it has a row. A second function, `failed`, builds the stored outcome and holds one `expect`,
+the build until it has a row. The answer of an outcome's commit is a second closed enum, `Reply` (a receipt,
+`Refused`, `RefusedNotFinal` and `NoValidAnswer`), so the row of an attempt left open comes from the commit's
+flag alone. A second function, `failed`, builds the stored outcome and holds one `expect`,
 since each code of the table is a valid code label; the unit case
 `entries::tests::each_recorded_error_has_one_row_and_a_code_of_its_own` builds every variant's outcome. This is
 unit U1 and F5 of specification #196.
@@ -38,6 +40,7 @@ row never moves to another class; a finer kind from an adapter adds a row with a
 the older row keeps its text for what remains. A later row is one variant, one arm with a new code, one row of the
 table case and one decision entry that states the commit that writes it.
 
-A returned error that stores nothing (a denial, a lost lease, a destination that answers "unavailable", a lookup
-that finds no write) has no row and no entry, and an alert note takes no row. A failed read stored on a source's
-cursor and a wait settled by its deadline get their rows with the first entry that has no task.
+A call that stores no outcome (a denial, a lost lease, a destination that answers "unavailable") has no row and
+no entry, and neither does a lookup that finds no write, which is an answer that leaves the row as stored; an
+alert note takes no row. A failed read stored on a source's cursor and a wait settled by its deadline get their
+rows with the first entry that has no task.

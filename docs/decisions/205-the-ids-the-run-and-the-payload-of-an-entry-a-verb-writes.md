@@ -21,12 +21,22 @@ The id of an entry a verb writes is `TraceId::mint(t, d)`:
 The roles are a closed set of five, each with its text: a task's first entry `first`, a receipt `receipt`, an
 operation that entered `Unknown` `unknown`, one that entered `Failed` `failed`, and an attempt left open
 `left-open`. A code is no input of an id. Each role's move happens at most once in an operation's life, and an
-operation's task is fixed once it is marked, so one stored fact has one key and no history of the verbs puts a
-key twice. The function is private to the kernel and adds no public name.
+operation's task is fixed once it is marked, so one stored fact has one proposed key and no history of the verbs
+puts one fact's key twice. Two distinct facts propose one key only where the 80 digest bits an id keeps collide
+at the task's millisecond. A run picks the effect kinds of its task's operations, so a search of about 2^40 kinds
+finds, with fair odds, some pair of that task's operations whose entries share a key; it gives no means to reach
+a chosen key of another task faster than the odds of an 80-bit match. The second outcome over such a key ends
+`Contended`, as W8 of the entry on the verbs' commits states for a filled key, for as long as that outcome keeps
+proposing it. The function, `entry_id` over the helper `derive` in the kernel's module `entries`, is private to
+the kernel and adds no public name.
 
-**The host run.** `run` on each such entry is the task's host run, `RunId::mint(t, d)` over the same framing with
-the role text `host-run`, the task id's 16 bytes and an empty third field. Every kernel step of one task holds
-one run value; a model run's id is minted by the host from entropy, so the two never share a value by design.
+**The host run.** `run` on each such entry is the task's host run, `host_run` of the same module: `RunId::mint(t,
+d)` over the same framing with the role text `host-run`, the task id's 16 bytes and an empty third field. Every
+kernel step of one task holds one run value. A model run's id is minted by the host from entropy, and both share
+one `RunId` space: they differ by that minting, and `begin_run` takes the run id its caller gives. The rustdoc of
+`TraceEntry` says that each entry a kernel verb writes uses the task's host run as `run`; a kernel verb there is
+`bind` and an outcome's commit, and the entries of the model path hold their model run. What `payload_ref` and
+`trace` hold on these entries and the payload rule stand in this entry alone, under "The other fields" below.
 
 **Known answers.** For the task id `01a3185c500000000000000000007a5c` (`TaskId::mint` at 1,800,000,000,000 ms
 with the draw `0x7a5c`) and the operation id `OperationId::derive` of the compartment of the scope
@@ -44,13 +54,16 @@ destination `tracker`, the unit case `entries::tests::the_derived_ids_keep_their
 
 The digest input of the `first` role is the 46 bytes `01`, `05 00 00 00 00 00 00 00`, `66 69 72 73 74`
 ("first"), `10 00 00 00 00 00 00 00`, `01 a3 18 5c 50 00 00 00 00 00 00 00 00 00 7a 5c` and
-`00 00 00 00 00 00 00 00`. Each id's first twelve digits are the task id's.
+`00 00 00 00 00 00 00 00`. Each id's first twelve digits are the task id's. The same unit case hashes these 46
+bytes and compares the digest's bytes 6 to 15 with the `first` id's, and it reads the ids and the runs of the
+entries that `put_first` and `put_outcome` put for every answer and for an attempt left open against the table.
 
 **Beside the run entries of the model path.** The core's `trace::run_entry_id` (ticket 80) derives the id of a
 run's entry in the same framing: the version byte `1`, then the label's text, the run id's 16 bytes and the
 position as 8 little-endian bytes, each behind its 8-byte length. Its third field holds 8 bytes; the third field
-here holds 32 bytes or none. So no key of one equals a key of the other, as long as the two version bytes stay
-paired with their framings. The two functions share no code: the core's trace file and the kernel's trace module
+here holds 32 bytes or none. So the two derivations never hash the same bytes, as long as the two version bytes
+stay paired with their framings; their ids share one `TraceId` space and meet only where 80 digest bits collide at
+one millisecond. The two functions share no code: the core's trace file and the kernel's trace module
 keep every line. This answers, for the entries a verb writes, the question that "A model request is a trace
 entry whose payload is a manifest" (`39-a-model-request-is-a-trace-entry-whose-payload-is-a-manifest.md`) left
 open on whether an entry's id is a function of its content: a verb's entry is keyed by its role, its task and

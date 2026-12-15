@@ -947,6 +947,10 @@ mod acceptance {
                 "{rule}"
             );
             assert_eq!((rows(), commits()), (before, committed), "{rule}");
+            for id in absent {
+                let rule = "a Dispatched row with no outcome holds no entry";
+                assert_eq!(world.entries(id), entry_set(&[]), "{rule}: {id:?}");
+            }
             let sent = holder.destination.calls().len();
             world.unreached(&holder, &lease, first);
             let again = [
@@ -981,6 +985,9 @@ mod acceptance {
                 "a lookup, then one send"
             );
             world.assert_confirmed(first);
+            let rule = "a send again that confirms settles the earlier mark";
+            let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+            assert_eq!(world.entries(first), want, "{rule}");
 
             let landed = world.land(found, &found_payload);
             let sent = holder.destination.calls().len();
@@ -995,6 +1002,9 @@ mod acceptance {
             let confirmed = (OperationState::Confirmed, Some(landed));
             let rule = "the found write's receipt confirms the row";
             assert_eq!((stored.state, stored.receipt), confirmed, "{rule}");
+            let rule = "a lookup that finds the write settles the earlier mark";
+            let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+            assert_eq!(world.entries(found), want, "{rule}");
             world.still(&holder, OperationState::Confirmed, || {
                 holder.kernel.dispatch(&lease, found)
             });
@@ -1020,6 +1030,9 @@ mod acceptance {
             let rule = "the reconcile's lookup, then a lookup and one send";
             assert_eq!(successor.destination.calls(), again, "{rule}");
             world.assert_confirmed(second);
+            let rule = "a successor's send again that confirms settles the earlier mark";
+            let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+            assert_eq!(world.entries(second), want, "{rule}");
             assert_eq!(world.writes().len(), 3, "one write for each operation");
             world.checked();
         }
@@ -1210,6 +1223,36 @@ mod acceptance {
             assert_eq!(other.kernel.reconcile(open), contended, "{rule}");
             assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
             let receipted = other.kernel.record_receipt(open, receipt);
+            assert_eq!(receipted, contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+
+            let (alone, _) = world.fresh(&worker, &lease, "alone");
+            assert_eq!(worker.kernel.dispatch(&lease, alone), CONFIRMED);
+            let rule = "a first send confirmed under its own mark holds the receipt's entry alone";
+            assert_eq!(world.entries(alone), entry_set(&[RECEIPT]), "{rule}");
+            let mut reopened = world.rig.operation(alone);
+            let receipt = reopened.receipt.take().expect("the stored receipt");
+            reopened.state = OperationState::Dispatched;
+            world.rig.put(Record::Operation(reopened));
+            let before = snapshot(world.rig.observer());
+            let rule = "an outcome over a filled receipt key ends Contended and stores nothing";
+            assert_eq!(other.kernel.reconcile(alone), contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            let receipted = other.kernel.record_receipt(alone, receipt);
+            assert_eq!(receipted, contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+
+            let mut rewound = world.rig.operation(again);
+            assert_eq!(
+                rewound.receipt, None,
+                "the refused send again holds no receipt"
+            );
+            rewound.state = OperationState::Dispatched;
+            world.rig.put(Record::Operation(rewound));
+            let before = snapshot(world.rig.observer());
+            let rule = "a receipt over a filled left-open key ends Contended and stores nothing";
+            let late = Receipt::new("again-receipt").unwrap();
+            let receipted = other.kernel.record_receipt(again, late);
             assert_eq!(receipted, contended, "{rule}");
             assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
             world.checked();
