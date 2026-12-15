@@ -56,9 +56,10 @@ and the class and code of each error in "Each error a verb records on an operati
 No other verb writes an entry of the causal path: `claim`, `intake`, a step, `request_effect`, the dispatch mark, a registration, a
 settlement and a cancel put none, and a call that commits nothing writes none. No verb gains a commit, an entropy
 draw, a read of a worker's clock, a store read, a scan or a blob put, and no port gains a method, with one
-exception for reads: a stable `bind` of a 61-scope chain, which the base committed after 63 reads, now refuses it
-after reading those rows again ("The bound of `bind`" below). The one port call a verb gains is the store's clock
-reading in each planning pass of an outcome's commit that stores a row of the table.
+exception for reads, which "The exception to R12 for a store read" below states by its cap: a planning pass of
+`bind` that finds a chain of 61 scopes over the transaction bound reads its 63 rows once more. Beside those
+reads, the one port call a verb gains is the store's clock reading in each planning pass of an outcome's commit
+that stores a row of the table.
 
 **The failure a caller sees.** A clock reading that fails in an outcome's pass ends the call `Unavailable` before
 the commit, and that call commits no outcome. An outcome commit that answers `Unavailable` leaves open whether it
@@ -79,7 +80,8 @@ comes before the mint and the store's clock and writes nothing. The dispatch mar
 as before, so both verbs now stop at the same depth. An outcome's commit holds at most three puts and no guard.
 The refusal of a 61-scope chain takes the existing path of an oversized plan, which reads the rows it read again
 before it answers `TooLarge`, as the refusal of a deeper chain did before; on a chain of 61 scopes that path
-replaces the mint, the clock reading and the commit the base spent. The take-in of the worker loop leaves an
+replaces the mint, the clock reading and the commit the base spent, and the reads it adds there are the
+exception that "The exception to R12 for a store read" states. The take-in of the worker loop leaves an
 event of such a chain `Pending` and tries its bind again whenever a later page of its source lists it, as it did
 for an event of a deeper chain, until an ancestor is shortened.
 
@@ -91,6 +93,34 @@ puts (the task, its first entry and the event), and "`bind` one deeper than 61" 
 task still keeps its version, so the claim's first commit applies as that entry states, and the rig's unit case
 `a_claim_commits_over_a_nested_dispatch_that_blocked_its_task` finds the entry by its task, its inputs and its
 failed outcome.
+
+## The exception to R12 for a store read
+
+R12 of specification #196 reads: "No verb gains a commit, an entropy draw, a read of a worker's clock, a store
+read, a scan or a blob put, and no port gains a method." `bind` holds the one exception to its words on a store
+read. The decision panel ruled it (`ask:t205-refusal-path-reread`, 15 December 2026) and stated it by its cap.
+
+A planning pass of `bind` that finds the event's chain over the transaction bound (61 scopes with the three puts
+of a creating `bind`) reads the rows it judged once more by key, at most 63 added point reads for that pass (the
+event, the store's scope and the chain), and refuses only where each row reads at the version it had. Where one
+differs the verb plans again, so a pause, a peer's bind of the event or a changed scope decides the answer as it
+does where a commit checks the rows. Every other pass of every verb keeps R12's read budget, and the record
+store's port gains no method.
+
+The ground is the panel's ruling. The second read gives a refusal the check that a commit gives a `bind` that
+fits: store versions only rise, so equal versions show that the judged rows held their values together at one
+instant, and the record store's port checks a set of versions together inside a commit alone. The cap counts by
+the pass and names no kind of call, since the verb's loop can read again and plan again into a later commit: a
+call that ends in a commit can hold such a pass.
+
+The cost is at most 63 point reads of the record store in a pass that commits nothing, since that pass ends in
+`TooLarge` or in a new plan. A call over a stable, unpaused chain of 61 scopes makes 126 point reads, where the
+base made 63 and committed, and the take-in of the worker loop makes them at each retry of such an event. The
+cost falls on no serving path: a pass of `bind` that commits reads each of its rows once, as on the base, and
+the refusal of a chain of 62 scopes or more read its rows twice on the base as well. The case
+`acceptance::p8::chain_depth_limits_hold` pins both counts through the keys its store logs for each `get`: 126
+point reads where `bind` refuses 61 unpaused scopes, the 63 rows and the same 63 once more, and 62 where it
+commits 60 scopes.
 
 ## The conventions W8 to W16
 
@@ -162,7 +192,8 @@ Each convention binds the writer named with it.
   entry with its level 2 fields as `TraceEntry::new` sets them, `Cause::Unrecorded`, empty `inputs` and no
   `outcome` among them. That sentence now holds for the entries of a run; the entries of the causal path that
   `bind` and an outcome's commit write set `cause`, `inputs` and `outcome` as "What each commit puts" states.
-- The chain depth case `acceptance::p8::chain_depth_limits_hold` pins 60 and 61 scopes for `bind`.
+- The chain depth case `acceptance::p8::chain_depth_limits_hold` pins 60 and 61 scopes for `bind`, and the point
+  reads of its two legs: 62 where `bind` commits 60 scopes and 126 where it refuses 61.
 - The rig's unit case of a claim over a nested dispatch lists three keys: the task, the operation and the
   operation's failed entry.
 - The line of `.config/nextest.toml` that skipped the main case of the test of invariant 11 is removed, as "The
