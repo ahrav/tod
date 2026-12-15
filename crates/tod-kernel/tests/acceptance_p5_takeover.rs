@@ -1628,6 +1628,119 @@ mod acceptance {
             );
         }
 
+        fn one_call_stands(world: &World, task: TaskId, home: CompartmentId, answer: &ModelAnswer) {
+            let calls = world.rig.ports.model_access().calls().len();
+            assert_eq!(calls, 1, "one call was sent");
+            assert_eq!(
+                payloads(world, task, TraceLabel::Output),
+                std::slice::from_ref(&answer.output),
+                "the output stands once"
+            );
+            let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+            let placed = rows.into_iter().filter_map(|row| match row.into_record() {
+                Record::TraceEntry(entry) if entry.kind == TraceLabel::Output.kind() => {
+                    Some((entry.task, entry.scope, entry.compartment))
+                }
+                _ => None,
+            });
+            let placed: Vec<_> = placed.collect();
+            let rule = "the output stands in the placement that built the prompt";
+            assert_eq!(placed, [(task, world.rig.scope, home)], "{rule}");
+            let spend = world.spend().unwrap();
+            assert!(spend.holds.is_empty(), "the hold is settled");
+            assert_eq!(spend.settled, answer.cost, "once, at the answer's cost");
+        }
+
+        #[test]
+        fn model_authority_placement_moved_during_call_withholds_the_answer() {
+            let seed = tod_seed();
+            let name = "model_authority_placement_moved_during_call_withholds_the_answer";
+            let mut draws = Stream::new(seed, name);
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let (mut hand, task) = model_hand(&world, seed, &mut draws, 16);
+            let rig = &world.rig;
+            let before = rig.task(task).0;
+            let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let apart = CompartmentId::of(elsewhere);
+            rig.put(Record::Scope(rig.scope_record(
+                elsewhere,
+                None,
+                &[elsewhere],
+            )));
+            let store = rig.worker_store();
+            let moves = Mutex::new(Some(move || {
+                let row = store
+                    .get(&Key::Task(task))
+                    .unwrap()
+                    .expect("the task's row");
+                let version = row.version();
+                let Record::Task(mut moved) = row.into_record() else {
+                    unreachable!("a task under a task key");
+                };
+                moved.scope = elsewhere;
+                moved.compartment = apart;
+                let expect = tod_core::ports::record_store::Expect::Version(version);
+                let put = Transaction::new().put(Record::Task(moved), expect);
+                assert_eq!(store.commit(put), Ok(()), "the move commits");
+            }));
+            rig.ports
+                .model_access()
+                .on_call(Box::new(move || locked(&moves).take().unwrap()()));
+            let did = turn(hand.did(), RequestKind::ModelCall);
+            let after = rig.task(task).0;
+            assert_eq!(
+                (after.scope, after.compartment),
+                (elsewhere, apart),
+                "the task moved inside the call"
+            );
+            let lease = |task: &Task| (task.fencing_token, task.lease_holder, task.state);
+            assert_eq!(lease(&after), lease(&before), "under the same lease");
+            assert_eq!(did.refused, Some(KernelError::OutcomeUnknown));
+            let withheld = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(1), withheld, "no answer byte reaches the run");
+            one_call_stands(&world, task, before.compartment, &returned.one());
+        }
+
+        #[test]
+        fn model_authority_second_release_conflict_is_an_unknown_outcome() {
+            let seed = tod_seed();
+            let name = "model_authority_second_release_conflict_is_an_unknown_outcome";
+            let mut draws = Stream::new(seed, name);
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let (mut hand, task) = model_hand(&world, seed, &mut draws, 16);
+            let rig = &world.rig;
+            let (id, before) = (rig.scope, rig.task(task).0);
+            let edited = |cap: u64| {
+                let mut scope = rig.scope_record(id, None, &[id]);
+                scope.budget = Budget::capped_at(Cost::from_billionths(cap));
+                peer_put(rig, Record::Scope(scope))
+            };
+            let edits = Mutex::new(Some((edited(ROOMY - 1), edited(ROOMY - 2))));
+            let store = Arc::downgrade(&hand.store);
+            rig.ports.model_access().on_call(Box::new(move || {
+                let (first, second) = locked(&edits).take().unwrap();
+                first();
+                store.upgrade().unwrap().after_get(Key::Scope(id), second);
+            }));
+            let did = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(
+                hand.store.ran().after_get,
+                1,
+                "the second edit landed behind the fresh snapshot's read of the scope"
+            );
+            assert_eq!(did.refused, Some(KernelError::OutcomeUnknown));
+            let withheld = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(
+                hand.answered(1),
+                withheld,
+                "the refusal names no free retry"
+            );
+            assert_eq!(rig.task(task).0, before, "the task stands under its lease");
+            one_call_stands(&world, task, before.compartment, &returned.one());
+        }
+
         #[test]
         fn model_authority_revoked_at_final_observation() {
             let seed = tod_seed();

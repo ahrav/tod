@@ -412,11 +412,18 @@ impl Turn<'_> {
             return Ok(());
         }
         let held = self.kernel.running(self.lease)?;
-        let fresh = self.kernel.admitted(self.lease, held)?.1;
+        if (held.0.scope, held.0.compartment) != (self.task.scope, self.task.compartment) {
+            return Err(KernelError::OutcomeUnknown);
+        }
+        let fresh = match self.kernel.admitted(self.lease, held) {
+            Ok((_, fresh)) => fresh,
+            Err(KernelError::Contended) => return Err(KernelError::OutcomeUnknown),
+            Err(error) => return Err(error),
+        };
         if self.holds(&fresh)? {
             Ok(())
         } else {
-            Err(KernelError::Contended)
+            Err(KernelError::OutcomeUnknown)
         }
     }
 
