@@ -1387,11 +1387,14 @@ mod acceptance {
             let rule = "the receipt's outcome commit reads the store's clock once";
             assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
             assert_eq!(world.operation(receipted).0, OperationState::Confirmed);
-            let (reads, row) = (world.store.clock_reads(), world.operation(receipted));
+            let (reads, before) = (
+                world.store.clock_reads(),
+                support::snapshot(world.observer()),
+            );
             assert_eq!(world.kernel().record_receipt(receipted, receipt), confirmed);
             let rule = "a receipt the state machine refuses reads no clock and writes nothing";
             assert_eq!(world.store.clock_reads(), reads, "{rule}");
-            assert_eq!(world.operation(receipted), row, "{rule}");
+            assert_eq!(support::snapshot(world.observer()), before, "{rule}");
             assert_eq!(world.draws(), draws, "neither receipt draws");
             assert_eq!(world.kernel().reconcile(looked), confirmed);
             assert_eq!(world.kernel().cancel_task(c.task), Ok(()));
@@ -2566,7 +2569,7 @@ mod acceptance {
                 "the bind answers the peer's task and tries no commit"
             );
 
-            // A store pause after bind reads the store row takes precedence over the 62-scope size error.
+            // A store pause after bind reads the store row takes precedence over the 61-scope size error.
             let world = World::new();
             let leaf = *world.chain(60).last().unwrap();
             let event = world.event_in(leaf, "paused behind the store's read");

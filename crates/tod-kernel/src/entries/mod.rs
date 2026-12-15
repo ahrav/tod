@@ -49,6 +49,18 @@ impl Role {
             Self::LeftOpen => "left-open",
         }
     }
+
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
+    const fn label(self) -> &'static str {
+        match self {
+            Self::First => BIND,
+            Self::Receipt => RECEIPT,
+            Self::Unknown | Self::Failed | Self::LeftOpen => SEND,
+        }
+    }
 }
 
 /// Verbs record these errors on operations.
@@ -108,7 +120,16 @@ fn kind(label: &'static str) -> TraceKind {
 /// `derive` reads `task`'s first six bytes as a big-endian millisecond timestamp and the digest's first 16 bytes
 /// as a big-endian `u128`. `ContentHasher` hashes the [`ENCODING`] byte, then three fields, each as its length
 /// in 8 little-endian bytes and its bytes: `role.as_bytes()`, `task.to_bytes()` and `operation`.
-fn derive(role: &str, task: TaskId, operation: &[u8]) -> (Timestamp, u128) {
+///
+/// # Panics
+///
+/// `derive` panics if `mint` returns `None`. The six-byte timestamp fits in 48 bits.
+fn derive<T>(
+    mint: fn(Timestamp, u128) -> Option<T>,
+    role: &str,
+    task: TaskId,
+    operation: &[u8],
+) -> T {
     let task = task.to_bytes();
     let mut hasher = ContentHasher::default();
     hasher.update(&[ENCODING]);
@@ -121,27 +142,18 @@ fn derive(role: &str, task: TaskId, operation: &[u8]) -> (Timestamp, u128) {
     let mut millis = [0; 8];
     millis[2..].copy_from_slice(&task[..6]);
     let at = Timestamp::from_millis(u64::from_be_bytes(millis));
-    (at, u128::from_be_bytes(head))
+    mint(at, u128::from_be_bytes(head)).expect("a task id's time part lies inside the id range")
 }
 
 /// The third hash field contains the operation id's bytes for `Some(id)` and has length zero for `None`, as
 /// used by `put_first`.
-///
-/// # Panics
-///
-/// `entry_id` panics if `TraceId::mint` rejects the time part, which six bytes of milliseconds keep in range.
 fn entry_id(role: Role, task: TaskId, operation: Option<OperationId>) -> TraceId {
     let operation = operation.as_ref().map_or(&[][..], |id| &id.as_bytes()[..]);
-    let (at, draw) = derive(role.text(), task, operation);
-    TraceId::mint(at, draw).expect("a task id's time part lies inside the id range")
+    derive(TraceId::mint, role.text(), task, operation)
 }
 
-/// # Panics
-///
-/// `host_run` panics if `RunId::mint` rejects the time part, which six bytes of milliseconds keep in range.
 fn host_run(task: TaskId) -> RunId {
-    let (at, draw) = derive(HOST_RUN, task, &[]);
-    RunId::mint(at, draw).expect("a task id's time part lies inside the id range")
+    derive(RunId::mint, HOST_RUN, task, &[])
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -151,37 +163,23 @@ pub(crate) struct Place {
     pub(crate) compartment: CompartmentId,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one field of the entry"
-)]
 fn put(
     transaction: Transaction,
-    id: TraceId,
+    role: Role,
     place: Place,
-    label: &'static str,
+    operation: Option<OperationId>,
     cause: Key,
-    inputs: Vec<Key>,
     outcome: Outcome,
     at: Timestamp,
 ) -> Transaction {
     let (task, scope, compartment) = (place.task, place.scope, place.compartment);
+    let id = entry_id(role, task, operation);
     let payload = PayloadRef::Stored(ContentHash::of(&[]));
     let cost = Cost::from_billionths(0);
-    let run = host_run(task);
-    let mut entry = TraceEntry::new(
-        id,
-        task,
-        run,
-        kind(label),
-        payload,
-        cost,
-        scope,
-        compartment,
-        at,
-    );
+    let (run, kind) = (host_run(task), kind(role.label()));
+    let mut entry = TraceEntry::new(id, task, run, kind, payload, cost, scope, compartment, at);
     entry.cause = Cause::By(cause);
-    entry.inputs = inputs;
+    entry.inputs = operation.map(Key::Operation).into_iter().collect();
     entry.outcome = Some(outcome);
     transaction.put(Record::TraceEntry(entry), Expect::Absent)
 }
@@ -192,18 +190,8 @@ pub(crate) fn put_first(
     event: EventId,
     at: Timestamp,
 ) -> Transaction {
-    let id = entry_id(Role::First, place.task, None);
     let (cause, completed) = (Key::Event(event), Outcome::Completed);
-    put(
-        transaction,
-        id,
-        place,
-        BIND,
-        cause,
-        Vec::new(),
-        completed,
-        at,
-    )
+    put(transaction, Role::First, place, None, cause, completed, at)
 }
 
 pub(crate) fn put_outcome(
@@ -214,30 +202,29 @@ pub(crate) fn put_outcome(
     error: Option<Recorded>,
     at: Timestamp,
 ) -> Transaction {
+    debug_assert_ne!(error, Some(Recorded::LeftOpen), "an answer's row");
     let cause = Key::TraceEntry(entry_id(Role::First, place.task, None));
-    let entry = |transaction, role, label, outcome| {
-        let id = entry_id(role, place.task, Some(operation));
-        let inputs = vec![Key::Operation(operation)];
+    let entry = |transaction, role, outcome| {
+        let cause = cause.clone();
         put(
             transaction,
-            id,
+            role,
             place,
-            label,
-            cause.clone(),
-            inputs,
+            Some(operation),
+            cause,
             outcome,
             at,
         )
     };
-    let open = Recorded::LeftOpen;
+    let send = |transaction, error| entry(transaction, row(error).2, failed(error));
     let transaction = if left_open {
-        entry(transaction, row(open).2, SEND, failed(open))
+        send(transaction, Recorded::LeftOpen)
     } else {
         transaction
     };
     match error {
-        None => entry(transaction, Role::Receipt, RECEIPT, Outcome::Completed),
-        Some(error) => entry(transaction, row(error).2, SEND, failed(error)),
+        None => entry(transaction, Role::Receipt, Outcome::Completed),
+        Some(error) => send(transaction, error),
     }
 }
 
@@ -248,7 +235,7 @@ mod tests {
         ScopeId, Serves, TaskId, Timestamp,
     };
 
-    use super::{Recorded, Role, entry_id, failed, host_run, row};
+    use super::{BIND, RECEIPT, Recorded, Role, SEND, entry_id, failed, host_run, kind, row};
 
     const TABLE: [(Recorded, FaultClass, &str, Role); 4] = [
         (
@@ -312,6 +299,9 @@ mod tests {
             Recorded::LeftOpen,
         ];
         assert_eq!(unknown, three, "three rows hold an unknown outcome");
+        for label in [BIND, RECEIPT, SEND] {
+            assert_eq!(kind(label).as_str(), label, "a kind label");
+        }
     }
 
     #[test]

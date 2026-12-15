@@ -210,7 +210,8 @@ impl<S> From<machines::Refused<S>> for KernelError {
     }
 }
 
-/// A failed store read, blob call, intake acknowledgement or destination lookup returns `Unavailable`.
+/// A failed store read, blob call, intake acknowledgement, destination lookup or reading of the store's clock
+/// returns `Unavailable`.
 fn unavailable(_: PortError) -> KernelError {
     KernelError::Unavailable
 }

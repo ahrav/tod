@@ -765,7 +765,7 @@ mod tests {
                 .filter(moved)
                 .collect::<std::collections::BTreeSet<_>>();
             let failed = claimed.records().iter().filter(|(_, row)| {
-                let tod_core::ports::record_store::Record::TraceEntry(entry) = row.record() else {
+                let Record::TraceEntry(entry) = row.record() else {
                     return false;
                 };
                 let outcome = entry.outcome.as_ref();

@@ -436,7 +436,6 @@ impl World {
         assert_refused(observer, caller, &handle.destination, want, call);
     }
 
-    /// `walk` requires `reconcile_task` to preserve the point-read count for `Key::Task(task)` in `handle.store`.
     #[track_caller]
     fn entries(&self, id: OperationId) -> Vec<String> {
         let task = self.rig.operation(id).task;
@@ -463,6 +462,8 @@ impl World {
         self.rig.outcome_entries(id)
     }
 
+    /// `walk` requires `reconcile_task` to preserve the point-read count for `Key::Task(task)` in `handle.store`.
+    #[track_caller]
     fn walk(&self, handle: &Handle, task: TaskId) -> Result<(), KernelError> {
         let key = Key::Task(task);
         let reads = handle.store.reads(&key);

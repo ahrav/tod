@@ -435,6 +435,9 @@ impl Kernel {
                 (Unknown, Dispatched) => (Unknown, Some(Recorded::NoValidAnswer)),
                 _ => return Ok(Plan::Done(operation.state)),
             };
+            let Ok(state) = machines::operation(operation.state, state) else {
+                return Ok(Plan::Done(operation.state));
+            };
             let left_open = operation.state == Dispatched && !own;
             let at = self.now()?;
             operation.state = state;
@@ -499,8 +502,8 @@ impl Kernel {
     /// # Errors
     ///
     /// `Unavailable` for a failed index read, row read, lookup or reading of the store's clock, and `Contended`
-    /// for an outcome commit that conflicts through every attempt. The first error ends the call with earlier confirmations stored and the
-    /// later rows as they stand.
+    /// for an outcome commit that conflicts through every attempt. The first error ends the call with earlier
+    /// confirmations stored and the later rows as they stand.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
         let open = self.select_indexed(&IndexEntry::OperationTask(task), |row| {
             let Record::Operation(operation) = row.record() else {

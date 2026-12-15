@@ -256,6 +256,7 @@ impl Rig {
     }
 
     /// `entry` requires exactly one stored trace entry matching `task`, `kind` and `inputs`.
+    #[track_caller]
     pub fn entry(&self, task: TaskId, kind: &str, inputs: &[Key]) -> TraceEntry {
         let mut found = self.trace_entries();
         found.retain(|entry| {
@@ -272,6 +273,7 @@ impl Rig {
     /// Each trace entry with `operation`'s key among its inputs must belong to the operation's task, hold that
     /// key as its sole input and cite the task's `bind` entry. `outcome_entries` returns sorted
     /// `"<kind> <outcome>"` strings.
+    #[track_caller]
     pub fn outcome_entries(&self, operation: OperationId) -> Vec<String> {
         let key = Key::Operation(operation);
         let task = self.operation(operation).task;

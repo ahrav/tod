@@ -75,7 +75,10 @@ Each convention binds the writer named with it.
   absent-key expectation guards a key that another writer filled: a pass that proposes that key conflicts, and a
   call whose every pass proposes it (an outcome's commit, whose keys derive from the operation's fixed ids) ends
   `Contended` when its passes run out, while a creating `bind` proposes a new key on its next pass, since it mints
-  a new task id on each pass.
+  a new task id on each pass. So an outcome over a row that a put outside the verbs moved back to `Dispatched`
+  after its outcome was stored ends `Contended` wherever an entry it would put already stands. The row then stays
+  `Dispatched`, and each `dispatch` over it can mark it and send again, where without the entries the first such
+  call would have stored the outcome and ended the sends. No verb writes such a put.
 - **W9** (the entry builder). An absent value says that this entry records none, and nothing about whether a step
   is still open. Every entry of this increment holds `Completed` or `Failed` in `outcome`.
 - **W10** (the entry builder). A logical trace is the work that follows from one root record: here one task's work
