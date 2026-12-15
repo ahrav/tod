@@ -214,6 +214,7 @@ fn task_builds_empty_and_full() {
         lease_expires_at: None,
         exposed: false,
         read_private: false,
+        woken: false,
         scope,
         compartment,
         created_at,
