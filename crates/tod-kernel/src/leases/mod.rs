@@ -60,7 +60,7 @@ impl Kernel {
             }
             let unpaused = Transaction::new().check(
                 Key::Scope(ScopeId::STORE),
-                expect_of(store.map(|(_, row)| row)),
+                expect_of(store.map(|row| row.1)),
             );
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
             let state = machines::task(held.state, TaskState::Running, false)?;

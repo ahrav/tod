@@ -245,10 +245,17 @@ impl Fx {
         );
     }
 
+    /// The restart alerts of one `status` reading, which stand behind every other alert.
     fn restart_alerts(&self) -> Vec<StandingAlert> {
         let alerts = self.kernel.status().unwrap().alerts;
         let restarts = |standing: &StandingAlert| standing.alert.kind() == AlertKind::RestartBound;
-        alerts.into_iter().filter(restarts).collect()
+        let first = alerts.iter().position(restarts).unwrap_or(alerts.len());
+        let behind = &alerts[first..];
+        assert!(
+            behind.iter().all(restarts),
+            "restart alerts last: {alerts:?}"
+        );
+        behind.to_vec()
     }
 
     /// A task row of the rig's scope, stored as given: `Running` under another worker's lease that expired one
@@ -432,12 +439,25 @@ mod acceptance {
                 Err(KernelError::Paused),
                 "the pause wins over the note"
             );
-            let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
-            let what = "the note's commit fails on the store's row";
-            assert_eq!(calls.commits, [conflict], "{what}");
+            let store = Key::Scope(ScopeId::STORE);
+            let raced = Calls {
+                gets: vec![store.clone(), Key::Task(task), Key::Note(id), store.clone()],
+                clock_reads: 1,
+                commits: vec![Err(CommitError::Conflict(store))],
+                puts: vec![(before.0.compartment, text())],
+            };
+            assert_eq!(calls, raced, "the note's commit fails on the store's row");
             assert_eq!(fx.note(id), None, "no note stands under the pause");
             assert_eq!(fx.row(task), before, "the task row is equal");
             assert_eq!(fx.store_row().map(|(row, _)| row), Some(paused));
+            fx.resume();
+            let refused = fx.kernel.claim(task);
+            assert_eq!(
+                refused,
+                Err(KernelError::RestartBound),
+                "the stand behind the resume"
+            );
+            assert!(fx.note(id).is_some(), "the stand's note behind the resume");
         }
 
         #[test]
@@ -785,7 +805,9 @@ mod acceptance {
             for (token, count, half, want) in rows {
                 let forged = fx.forged(token, count, half);
                 let id = fx.alert(forged).id().unwrap();
+                let before = fx.row(forged);
                 let answer = fx.kernel.claim(forged);
+                assert_eq!(fx.row(forged), before, "a refusal writes no task row");
                 let row = format!("token {token}, count {count}, half lease {half}");
                 assert_eq!(answer, Err(want.clone()), "{row}");
                 let noted = fx.note(id).is_some();
@@ -887,11 +909,7 @@ mod acceptance {
             let past = last.expires_at.as_millis() + fx.draw(1, 1_000);
             fx.rig.observer().set(Timestamp::from_millis(past));
             let both = vec![standing(expired, true), standing(live, false)];
-            assert_eq!(
-                fx.restart_alerts(),
-                both,
-                "in the index's order, not the ids'"
-            );
+            assert_eq!(fx.restart_alerts(), both, "in the index's order");
             assert_eq!(fx.kernel.cancel_task(expired), Ok(()));
             let listed = vec![standing(live, false)];
             assert_eq!(

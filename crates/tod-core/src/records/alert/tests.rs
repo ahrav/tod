@@ -289,7 +289,8 @@ fn the_frame_is_the_written_bytes() {
     );
 }
 
-/// The restart alert's frame: the version byte, the code, the task's key and the token in little-endian order. A later stand of the task, at a higher token, takes another id.
+/// The restart alert's frame: the version byte, the code, the task's key and the token in little-endian order.
+/// A later stand of the task, at a higher token, takes another id.
 #[test]
 fn a_restart_alert_s_frame_is_the_written_bytes() {
     let task = TaskId::from_bytes([0x5a; 16]);
