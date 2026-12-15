@@ -470,7 +470,9 @@ mod tests {
     /// `r#`; a hashless raw string then reads as a cooked one. Outside a string and a line comment it refuses a
     /// `'` and a `/*`, whose text it does not read; inside a string it refuses a line feed and any other control
     /// character, and a string still open at the end. The
-    /// reader matches a failed check's message on one line, and the launcher answers 2 for a control character
+    /// reader matches a failed check's message on one line. With no control character in a message, a detail
+    /// from the harness file prints as the message's own bytes. `Verdict::text` escapes a control character of
+    /// any other detail. The launcher answers 2 for a line of another program with a raw control character
     /// in a FAIL detail. The scan reads the harness file's source alone: a message that a macro builds or that
     /// called code prints stands outside it.
     fn message_break(text: &str) -> Option<String> {

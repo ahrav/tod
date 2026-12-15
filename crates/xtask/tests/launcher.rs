@@ -7,6 +7,10 @@
 //! apart and hands, behind `xtask`, to the built runner unchanged, so the launcher's form check is the runner's
 //! own; a case can set that call's word and status instead. The cases hold the launcher's answers that the
 //! decision panel's rounds on its text named.
+//!
+//! When `STAND_KANI` is nonempty, the stand-in forwards the row's invocation to `STAND_XTASK` and answers the
+//! `cargo kani` calls of that process: `STAND_PROBE` for `--version`, and `STAND_PROBE` followed by `STAND_KANI`
+//! with the status `STAND_STATUS` for a harness.
 #![cfg(unix)]
 
 use std::fs;
@@ -20,12 +24,16 @@ const STAND_IN: &str = "#!/bin/sh\nif [ \"$1\" = xtask ] && [ \"$3\" = --line ];
 pwd -P > \"$STAND_DIR/line-cwd\"\nprintf '%s\\n' \"$#\" \"$@\" > \"$STAND_DIR/line-args\"\nshift\n\
 [ -z \"$STAND_LINE_STATUS\" ] || { printf '%s\\n' \"$STAND_WORD\"; exit \"$STAND_LINE_STATUS\"; }\n\
 exec \"$STAND_XTASK\" \"$@\"\nfi\n\
+if [ \"$1\" = kani ]; then\n[ \"$2\" != --version ] || { printf '%s' \"$STAND_PROBE\"; exit 0; }\n\
+printf '%s%s' \"$STAND_PROBE\" \"$STAND_KANI\"; exit \"$STAND_STATUS\"\nfi\n\
 pwd -P > \"$STAND_DIR/cwd\"\nprintf '%s\\n' \"$#\" \"$@\" > \"$STAND_DIR/args\"\n\
+[ -z \"$STAND_KANI\" ] || { shift; exec \"$STAND_XTASK\" \"$@\"; }\n\
 [ -z \"$STAND_LINE\" ] || printf '%s%s' \"$STAND_LINE\" \"$STAND_END\"\nprintf '%s' \"$STAND_ERR\" >&2\n\
 exit \"$STAND_STATUS\"\n";
 
 const PASS: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
 kani 0.68.0 cbmc 6.11.0: pass";
+const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
 const FAIL: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
 kani 0.68.0 cbmc 6.11.0: FAIL \"i3: settled wait refuses every move\"";
 const UNRUN: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
@@ -160,6 +168,8 @@ impl Layout {
             .env("STAND_STATUS", status.to_string())
             .env_remove("STAND_LINE_STATUS")
             .env_remove("STAND_WORD")
+            .env_remove("STAND_KANI")
+            .env("STAND_PROBE", PROBE)
             .env("STAND_ERR", "")
             .env("STAND_XTASK", env!("CARGO_BIN_EXE_xtask"))
             .env_remove("CARGO_MANIFEST_DIR");
@@ -598,10 +608,6 @@ fn the_launcher_prints_the_runners_unrun_line_and_passes_its_refusal_through() {
     }
 }
 
-/// Each line here the launcher's fourth text accepted with the status beside it, which was its answer: the
-/// fifth text hands the line to the runner's own form check, which takes the lane's rendered claim prefix whole
-/// and refuses a control character, so each answers 2. The last is a line the runner prints for a failed check
-/// whose message holds a control byte: it answers 2, no verdict, where the fourth text answered 1.
 #[test]
 fn the_fifth_text_refuses_each_form_gap_the_fourth_text_accepted() {
     let layout = Layout::new("gaps");
@@ -746,4 +752,42 @@ fn the_launchers_print_of_the_line_is_the_program_on_path() {
     fs::remove_file(&failing).unwrap();
     let run = layout.run(&[], &layout.dir, script, &["i3-wait-settles-once"], PASS, 0);
     assert_eq!(run.status.code(), Some(0), "the control");
+}
+
+/// The built runner reads a Kani run whose failed check's text holds a tab. Its FAIL line carries the tab as
+/// `\t`, so the launcher answers 1 at the runner's status 1 and prints the escaped line once. Standard error
+/// carries the run's bytes with the raw tab.
+#[test]
+fn the_launcher_answers_1_for_the_runners_fail_line_of_a_failed_check_whose_text_holds_a_tab() {
+    let layout = Layout::new("tabbed");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    let kani = "Failed Checks: \"i3: settled\twait\"\nVERIFICATION:- FAILED\n\
+        Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n";
+    let escaped = PASS.replace(": pass", ": FAIL \"i3: settled\\twait\"\n");
+    assert!(!escaped.contains('\t') && escaped.ends_with("settled\\twait\"\n"));
+    let shells = [&[][..], &["-e"][..]];
+    let runs = shells.map(|shell| {
+        let row = ["i3-wait-settles-once"];
+        let mut command = layout.command(shell, &layout.dir, script, &row, "", 1);
+        let run = command.env("STAND_KANI", kani).output();
+        (
+            run.expect("sh starts"),
+            layout.stand_in_args(),
+            layout.line_call(),
+        )
+    });
+    let codes = runs.each_ref().map(|(run, _, _)| run.status.code());
+    assert_eq!(codes, [Some(1), Some(1)], "under sh and sh -e");
+    let a = fs::canonicalize(layout.dir.join("a")).unwrap();
+    for (shell, (run, args, line_call)) in shells.into_iter().zip(runs) {
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(stdout, escaped, "sh {shell:?}");
+        let stderr = String::from_utf8(run.stderr).unwrap();
+        assert_eq!(stderr, format!("{PROBE}{kani}"), "sh {shell:?}");
+        let row_args = "4\nxtask\nformal\n--row\ni3-wait-settles-once\n";
+        assert_eq!(args.as_deref(), Some(row_args), "sh {shell:?}");
+        let line_args = "4\nxtask\nformal\n--line\nkani-i3\n".to_string();
+        assert_eq!(line_call, Some((a.clone(), line_args)), "sh {shell:?}");
+    }
 }

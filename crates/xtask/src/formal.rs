@@ -26,11 +26,24 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// The text that ends the lane's line.
+    /// `text` returns the lane's line suffix. It escapes each control character in a `FAIL` detail with
+    /// `char::escape_debug` (`\t`, `\r`, `\n`, `\0`, else `\u{..}` with the code point in hexadecimal) and keeps
+    /// every other character byte-for-byte, so the detail stays on one line and satisfies `line_form`'s
+    /// character check.
     pub fn text(&self) -> String {
         match self {
             Verdict::Pass => "pass".to_string(),
-            Verdict::Fail(detail) => format!("FAIL {detail}"),
+            Verdict::Fail(detail) => {
+                let mut text = String::from("FAIL ");
+                for c in detail.chars() {
+                    if c.is_control() {
+                        text.extend(c.escape_debug());
+                    } else {
+                        text.push(c);
+                    }
+                }
+                text
+            }
             Verdict::Unrun(cause) => format!("UNRUN {cause}"),
         }
     }
@@ -563,10 +576,6 @@ mod tests {
         }
     }
 
-    /// Each verdict the runner renders behind a lane's prefix, from the same pins, is a line the check takes with
-    /// the verdict's word, and `pass` or `FAIL` behind a prefix that names a tool unpinned is none: rule 2 gives
-    /// that prefix `UNRUN` alone. A FAIL whose detail holds a control character is a line the runner prints for
-    /// a failed check whose message holds one, and the check refuses it, so the launcher answers 2, no verdict.
     #[test]
     fn the_line_check_takes_each_line_the_runner_renders_and_no_pass_or_fail_behind_an_unpinned_tool()
      {
@@ -580,8 +589,10 @@ mod tests {
                 (Verdict::Fail(String::new()), Some("FAIL")),
                 (Verdict::Fail("\"a\"; \"b\"".into()), Some("FAIL")),
                 (Verdict::Unrun("kani absent".into()), Some("UNRUN")),
-                (Verdict::Fail("\"a\tb\"".into()), None),
-                (Verdict::Fail("\"a\rb\"".into()), None),
+                (Verdict::Fail("\"a\tb\"".into()), Some("FAIL")),
+                (Verdict::Fail("\"a\rb\"".into()), Some("FAIL")),
+                (Verdict::Fail("\"a\u{1b}b\"".into()), Some("FAIL")),
+                (Verdict::Fail("\"a\u{85}b\"".into()), Some("FAIL")),
             ] {
                 let (found, line) = rendered(PINS, &verdict);
                 assert_eq!(found, word, "{line:?}");
@@ -621,6 +632,59 @@ mod tests {
                 .collect();
             assert_eq!(rendered(&tabbed, &Verdict::Pass).0, None, "{}", lane.name);
         }
+    }
+
+    /// `Verdict::text` escapes each control character of a `FAIL` detail in the language's debug form and keeps
+    /// every other character byte-for-byte, including backslashes and quotes. `line_form` returns `FAIL` for
+    /// each rendered line. The `pass` and `UNRUN` texts keep their bytes.
+    #[test]
+    fn a_fail_detail_renders_each_control_character_escaped_and_every_other_character_as_it_stands()
+    {
+        let lane = &LANES[1];
+        let form = |text: &str| {
+            let line = prefix(lane, PINS) + text + "\n";
+            line_form(lane, PINS, line.as_bytes())
+        };
+        let controls = [
+            ('\t', "\\t"),
+            ('\r', "\\r"),
+            ('\u{1b}', "\\u{1b}"),
+            ('\u{85}', "\\u{85}"),
+            ('\n', "\\n"),
+            ('\0', "\\0"),
+            ('\u{1}', "\\u{1}"),
+            ('\u{7f}', "\\u{7f}"),
+            ('\u{9f}', "\\u{9f}"),
+        ];
+        let rendered = |control: char| Verdict::Fail(format!("\"a{control}b\"; \"c\"")).text();
+        let refused: Vec<char> = controls
+            .iter()
+            .map(|(control, _)| *control)
+            .filter(|control| form(&rendered(*control)) != Ok("FAIL"))
+            .collect();
+        assert_eq!(refused, Vec::<char>::new(), "rendered lines out of form");
+        for (control, escaped) in controls {
+            let text = format!("FAIL \"a{escaped}b\"; \"c\"");
+            assert_eq!(rendered(control), text, "{control:?}");
+        }
+        let every: String = (char::MIN..=char::MAX).collect();
+        let text = Verdict::Fail(every.clone()).text();
+        assert!(!text.contains(char::is_control));
+        assert_eq!(form(&text), Ok("FAIL"));
+        let plain: String = every.chars().filter(|c| !c.is_control()).collect();
+        assert_eq!(every.chars().count() - plain.chars().count(), 65);
+        assert_eq!(Verdict::Fail(plain.clone()).text(), format!("FAIL {plain}"));
+        for detail in [
+            "",
+            "\"a\"; \"b\"",
+            "a\\tb \\ 'c' \"\"d\"\" \u{e9}\u{2028}\u{202e}",
+            "covers 6 of 7, pinned 7",
+        ] {
+            let text = Verdict::Fail(detail.to_string()).text();
+            assert_eq!(text, format!("FAIL {detail}"), "{detail:?}");
+        }
+        assert_eq!(Verdict::Pass.text(), "pass");
+        assert_eq!(Verdict::Unrun("a\tb".into()).text(), "UNRUN a\tb");
     }
 
     #[test]
@@ -1664,8 +1728,8 @@ mod tests {
             read_failed(failed(message), "tool's standard error\n"),
             fail
         );
-        let detail = kani::verdict(7, Some(1), &failed(held), "").text();
-        assert_eq!(detail, format!("FAIL \"{held}\""));
+        let detail = kani::verdict(7, Some(1), &failed(held), "");
+        assert_eq!(detail, Verdict::Fail(format!("\"{held}\"")));
         let on_out = unrun("command's standard output holds a NUL byte");
         assert_eq!(read_failed(failed(held), ""), on_out);
         let on_err = unrun("command's standard error holds a NUL byte");
