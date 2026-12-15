@@ -114,10 +114,10 @@ fn the_engines_own_panic_report_prints_both_replay_commands_through_the_binarys_
         },
         ..NESTED_PANIC
     };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let status = cli::run(&[engine], &args("1", case), &mut out, &mut err);
+    let mut out = Vec::new();
+    let status = cli::run(&[engine], &args("1", case), &mut out);
     assert_eq!(status, 1, "seed 1 nests the panic");
-    let text = String::from_utf8(err).unwrap();
+    let text = String::from_utf8(out).unwrap();
     for field in [
         "failure: panic: the nested step's own panic\n".to_owned(),
         format!("replay: TOD_SEED=1 cargo test -p tod-sim -- {case} --exact\n"),
