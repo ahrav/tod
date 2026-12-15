@@ -1,7 +1,3 @@
-#[path = "fixtures/logged_workers.rs"]
-mod logged_workers;
-#[path = "fixtures/read_log.rs"]
-mod read_log;
 mod support;
 
 use std::sync::{Arc, Mutex};
@@ -42,7 +38,7 @@ fn source(rig: &Rig, name: &str) -> SourceId {
 fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
     let rig = Rig::new();
     let side = source(&rig, "z-side");
-    let store = read_log::ReadLog::over(rig.worker_store());
+    let store = Hooked::over(rig.worker_store());
     let visits = Arc::new(Mutex::new(vec![]));
     for src in [&side, &rig.source] {
         for key in ["held-a", "held-b"] {
@@ -58,11 +54,9 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
         }
         let log = visits.clone();
         let src = src.clone();
-        store
-            .hooked
-            .before_get(Key::SourceCursor(src.clone()), move || {
-                locked(&log).push(src)
-            });
+        store.before_get(Key::SourceCursor(src.clone()), move || {
+            locked(&log).push(src)
+        });
     }
     let mut ports = rig.ports.worker().ports();
     ports.record_store = store.clone();
@@ -74,7 +68,7 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
         "each source holds three stored events and binds one, the count of the worker's page"
     );
     assert_eq!(*locked(&visits), [side.clone(), rig.source.clone()]);
-    let mut pages = locked(&store.pages).clone();
+    let mut pages = store.page_reads();
     pages.retain(|(entry, _)| matches!(entry, IndexEntry::PendingSource(_)));
     assert_eq!(
         pages,
@@ -111,6 +105,7 @@ impl RecordStore for KeyFault {
         }
     }
     forward! {
+        fn max_version() -> u64;
         fn now() -> Result<Timestamp, PortError>;
         fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
         fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
@@ -192,6 +187,7 @@ impl RecordStore for BentPages {
         Ok(page)
     }
     forward! {
+        fn max_version() -> u64;
         fn now() -> Result<Timestamp, PortError>;
         fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
         fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
@@ -304,6 +300,7 @@ impl RecordStore for BentDue {
         }
     }
     forward! {
+        fn max_version() -> u64;
         fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
         fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
         fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
@@ -335,7 +332,7 @@ fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
         rig.ports.clock().set(Timestamp::from_millis(START + 6));
         rig.ports.intake().push(&side, arrival("foreign"));
         let foreign = rig.kernel.intake(&side, 1).unwrap().stored[0];
-        let mut ports = rig.logged_ports().0;
+        let mut ports = rig.worker_ports().0;
         let store = Arc::new(BentPages {
             store: ports.record_store.clone(),
             foreign: rig.row(&Key::Event(foreign)),
@@ -388,7 +385,7 @@ fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
 #[test]
 fn lost_ack_counts_the_durable_event_once() {
     let rig = Rig::new();
-    let mut ports = rig.logged_ports().0;
+    let mut ports = rig.worker_ports().0;
     let intake = Arc::new(FailedAck {
         inner: ports.intake.clone(),
         acks: Mutex::default(),
@@ -438,7 +435,7 @@ fn peer_binding_after_page_read_counts_only_for_peer() {
     let rig = Rig::new();
     let event = rig.take_in(arrival("raced"));
     let store = Hooked::over(rig.worker_store());
-    let peer = rig.logged_worker();
+    let peer = rig.other_worker();
     store.before_get(Key::Event(event), move || {
         assert!(peer.bind(event).unwrap().is_some());
     });
@@ -455,15 +452,15 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
     let mut scope = Scope::store(rig.at());
     scope.paused_at = Some(rig.at());
     rig.put(Record::Scope(scope.clone()));
-    let store = read_log::ReadLog::over(rig.worker_store());
+    let store = Hooked::over(rig.worker_store());
     let mut ports = rig.ports.worker().ports();
     ports.record_store = store.clone();
     let mut worker = worker(ports, vec![rig.source.clone()]);
-    store.hooked.fail_next_read(PortErrorKind::Unavailable);
+    store.fail_next_read(PortErrorKind::Unavailable);
     assert_eq!(worker.take_in().bound, 0);
-    assert_eq!(store.hooked.ran().read_faults, 1);
+    assert_eq!(store.ran().read_faults, 1);
     let entry = IndexEntry::PendingSource(rig.source.clone());
-    let mut pages = locked(&store.pages).clone();
+    let mut pages = store.page_reads();
     pages.retain(|(read, _)| *read == entry);
     assert_eq!(
         pages,
@@ -471,7 +468,7 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
         "the pass whose count failed reads its source's page"
     );
     assert_eq!(
-        store.hooked.reads(&Key::Event(first)),
+        store.reads(&Key::Event(first)),
         1,
         "the pass whose count failed offers the page's event to bind"
     );
@@ -505,7 +502,7 @@ fn a_cancelled_task_row_with_half_a_lease_retires_no_event() {
         (task.lease_holder, task.lease_expires_at) = half;
         assert!(!task.is_well_formed(), "{half:?}");
         rig.put(Record::Task(task.clone()));
-        let mut worker = worker(rig.logged_ports().0, vec![rig.source.clone()]);
+        let mut worker = worker(rig.worker_ports().0, vec![rig.source.clone()]);
         let pending = rig.row(&Key::Event(event));
         assert_eq!(worker.take_in().retired, 0, "{half:?}");
         assert_eq!(
@@ -566,12 +563,14 @@ fn hide_completion(
 }
 
 /// The page contains `PageLimit::MAX.get() + 1` rows in ascending key order. Its cursor is `None`, or with
-/// `behind` the last key of the id's full first page.
+/// `behind` the last key of the id's full first page. With `apart` every row is bound to that task, and the
+/// completion sorts behind the page.
 fn long_page(
     rig: &Rig,
     id: CorrelationId,
     completion: EventId,
     behind: bool,
+    apart: Option<TaskId>,
 ) -> (Option<EventId>, Vec<Versioned>) {
     let read = |after| {
         let page = rig
@@ -593,12 +592,28 @@ fn long_page(
         last_of(&first)
     });
     let mut long = read(cursor);
-    long.extend(read(Some(last_of(&long))));
+    let rest = read(Some(last_of(&long)));
+    let Some(apart) = apart else {
+        long.extend(rest);
+        assert_eq!(long.len(), PageLimit::MAX.get() + 1);
+        assert_eq!(
+            long.last().map(|row| row.record().key()),
+            Some(Key::Event(completion)),
+            "the page's one eligible completion stands last"
+        );
+        return (cursor, long);
+    };
+    long.extend(rest.into_iter().take(1));
     assert_eq!(long.len(), PageLimit::MAX.get() + 1);
-    assert_eq!(
-        long.last().map(|row| row.record().key()),
-        Some(Key::Event(completion)),
-        "the page's one eligible completion stands last"
+    let bound_apart =
+        |row: &Versioned| matches!(row.record(), Record::Event(event) if event.task == Some(apart));
+    assert!(
+        long.iter().all(bound_apart),
+        "every row of the page is bound to the other task"
+    );
+    assert!(
+        last_of(&long) < completion,
+        "the wait's completion sorts behind the page"
     );
     (cursor, long)
 }
@@ -663,7 +678,7 @@ fn repeated_completion_fault_leaves_other_work_running() {
             .record_store()
             .set(Timestamp::from_millis(START + 1));
         rig.kernel.cancel_task(cancelled).unwrap();
-        let mut ports = rig.logged_ports().0;
+        let mut ports = rig.worker_ports().0;
         let store = Arc::new(KeyFault {
             store: ports.record_store.clone(),
             blocked: Mutex::default(),
@@ -717,7 +732,7 @@ fn fresh_worker_finishes_a_correlation_walk_before_timing_out() {
             row.task = Some(other);
             rig.put(Record::Event(row));
         }
-        let mut worker = worker(rig.logged_ports().0, vec![]);
+        let mut worker = worker(rig.worker_ports().0, vec![]);
         assert_eq!(worker.take_in().settled, 0);
         assert_eq!(rig.wait(id).state, WaitState::Open);
         assert_eq!(worker.take_in().settled, 1);
@@ -1314,15 +1329,17 @@ fn a_correlation_page_outside_the_ports_contract_offers_nothing() {
 
 #[test]
 fn a_correlation_page_longer_than_its_limit_is_refused() {
-    for behind in [false, true] {
-        let leg = if behind {
-            "behind a full first page"
-        } else {
-            "the first read"
+    for (behind, matched) in [(false, true), (true, true), (true, false)] {
+        let leg = match (behind, matched) {
+            (false, _) => "the first read",
+            (true, true) => "behind a full first page",
+            (true, false) => "behind a full first page, each row bound to another task",
         };
         let rig = Rig::new();
-        let (_, id, completion, _) = hidden_behind(&rig, 1 + usize::from(behind));
-        let (cursor, long) = long_page(&rig, id, completion, behind);
+        let full = 1 + usize::from(behind) + usize::from(!matched);
+        let (_, id, completion, other) = hidden_behind(&rig, full);
+        let apart = (!matched).then_some(other);
+        let (cursor, long) = long_page(&rig, id, completion, behind, apart);
         let mut ports = rig.worker_ports().0;
         let store = bent_due(&mut ports);
         let peer = kernel_of(&rig, store.clone(), rig.destination.clone());
@@ -1375,8 +1392,9 @@ fn a_correlation_page_longer_than_its_limit_is_refused() {
             "the due walk ends",
             "the first page holds no match",
             "the second page holds no match",
+            "the third page holds no match",
         ];
-        for walk in &walks[..2 + usize::from(behind)] {
+        for walk in &walks[..1 + full] {
             assert_eq!(worker.take_in(), TakeIn::default(), "{leg}: {walk}");
         }
         let took = worker.take_in();
@@ -1395,20 +1413,23 @@ enum NewWait {
 #[test]
 fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
     let legs = [
-        (NewWait::Registered, false),
-        (NewWait::Stepped, false),
-        (NewWait::Registered, true),
-        (NewWait::Stepped, true),
+        (NewWait::Registered, false, true),
+        (NewWait::Stepped, false, true),
+        (NewWait::Registered, true, true),
+        (NewWait::Stepped, true, true),
+        (NewWait::Registered, true, false),
+        (NewWait::Stepped, true, false),
     ];
     for leg in legs {
-        let (reach, behind) = leg;
+        let (reach, behind, matched) = leg;
         let rig = Rig::new();
         let lease = rig.leased_task("waiting");
         let other = rig.leased_task("other");
         let id = rig.correlation();
-        let pages = 1 + usize::from(behind);
+        let pages = 1 + usize::from(behind) + usize::from(!matched);
         let (_, completion) = hide_completion(&rig, id, lease.task, other.task, pages);
-        let long = long_page(&rig, id, completion, behind);
+        let apart = (!matched).then_some(other.task);
+        let long = long_page(&rig, id, completion, behind, apart);
         let mut ports = rig.worker_ports().0;
         let store = bent_due(&mut ports);
         let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
@@ -1433,7 +1454,7 @@ fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
         assert_eq!(
             create(),
             Err(KernelError::Unavailable),
-            "{leg:?}: the search refuses the page, and the call completes no wait by its last row"
+            "{leg:?}: the search refuses the page, and the call completes no wait by a row of it or behind it"
         );
         assert!(
             locked(&store.correlated).is_none(),

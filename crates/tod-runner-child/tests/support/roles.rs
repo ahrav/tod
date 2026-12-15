@@ -3,18 +3,23 @@
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tod_core::run::RunRequest;
 
 use crate::child::Launch;
 use crate::wire;
 
+#[path = "identity.rs"]
+mod identity;
+
+pub(crate) use identity::{Identity, start_time};
+
 const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 const WATCHED: &str = "TOD_RUNNER_CHILD_WATCHED";
+const WATCHED_START: &str = "TOD_RUNNER_CHILD_WATCHED_START";
 const GATE: &str = "TOD_RUNNER_CHILD_GATE";
 const WITNESS: &str = "TOD_RUNNER_CHILD_WITNESS";
 /// The iteration limit lets a child exit even if its test fails to clean it up.
@@ -49,9 +54,17 @@ pub(crate) fn player(stalls: bool) -> Command {
     player
 }
 
-/// The child exits once no process stands under `pid`.
-pub(crate) fn watching(pid: u32, grace: Duration) -> Launch {
-    launch("watch", grace).env(WATCHED, pid.to_string())
+/// The child exits once `watched` is gone.
+pub(crate) fn watching(watched: Identity, grace: Duration) -> Launch {
+    launch("watch", grace)
+        .env(WATCHED, watched.pid().to_string())
+        .env(WATCHED_START, watched.started().to_string())
+}
+
+fn watched() -> Option<Identity> {
+    let pid = std::env::var(WATCHED).ok()?.parse().ok()?;
+    let started = std::env::var(WATCHED_START).ok()?.parse().ok()?;
+    Some(Identity::at(pid, started))
 }
 
 /// The path that names this process's descriptor `end` to a child.
@@ -82,6 +95,8 @@ pub(crate) fn asking(witness: &PipeWriter, grace: Duration) -> Launch {
 pub(crate) const ASKED: &[u8] = b"asked";
 pub(crate) const DRAINED: &[u8] = b"the child read its input's end";
 pub(crate) const WATCH_CODE: i32 = 7;
+/// `WATCH_EXPIRED` means every `watched.gone()` check returned false before the `watch` role exited.
+pub(crate) const WATCH_EXPIRED: i32 = 8;
 
 fn send_request() -> io::Result<()> {
     let frame = wire::request_frame(&request()).expect("the request fits one frame");
@@ -133,24 +148,20 @@ fn play() {
         Some("ask") => ask(),
         _ => {}
     }
-    let watched = std::env::var(WATCHED).ok();
+    let watched = watched();
     for _ in 0..LIFE {
         match (role.to_str(), &watched) {
             (Some("sleep" | "ask"), _) => {}
-            (Some("watch"), Some(pid)) => {
-                let entry = format!("/proc/{pid}");
-                if !Path::new(&entry)
-                    .try_exists()
-                    .expect("the lookup in /proc succeeds")
-                {
-                    break;
+            (Some("watch"), Some(watched)) => {
+                if watched.gone() {
+                    std::process::exit(WATCH_CODE);
                 }
             }
             other => panic!("no role is named {other:?}"),
         }
         thread::sleep(PACE);
     }
-    std::process::exit(if role == "watch" { WATCH_CODE } else { 0 });
+    std::process::exit(if role == "watch" { WATCH_EXPIRED } else { 0 });
 }
 
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(20);
@@ -170,8 +181,47 @@ pub(crate) fn guarded<T: Send + 'static>(
         .unwrap_or_else(|error| panic!("{what} returns inside the hang guard: {error}"))
 }
 
+struct HeldClock(u32);
+
+impl Drop for HeldClock {
+    fn drop(&mut self) {
+        crate::child::set_clock(self.0, None);
+    }
+}
+
+/// `call` must begin an end attempt for child `pid`. The child's clock holds the instant of the entry until
+/// `grace_end` returns the attempt's grace end, and holds that grace end until `call` returns.
+#[track_caller]
+pub(crate) fn at_grace_end<T: Send + 'static>(
+    pid: u32,
+    grace_end: impl Fn() -> Option<Instant>,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let clock = HeldClock(pid);
+    crate::child::set_clock(pid, Some(Instant::now()));
+    let (done, result) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(call());
+    });
+    let mut paces = 0;
+    let grace_end = loop {
+        if let Some(grace_end) = grace_end() {
+            break grace_end;
+        }
+        paces += 1;
+        assert!(paces < BOUND, "the call begins an end attempt");
+        thread::sleep(PACE);
+    };
+    crate::child::set_clock(pid, Some(grace_end));
+    let result = result
+        .recv_timeout(HANG_GUARD)
+        .unwrap_or_else(|error| panic!("the call returns inside the hang guard: {error}"));
+    drop(clock);
+    result
+}
+
 pub(crate) fn gone(pid: u32) -> bool {
-    !Path::new(&format!("/proc/{pid}"))
+    !std::path::Path::new(&format!("/proc/{pid}"))
         .try_exists()
         .expect("the lookup in /proc succeeds")
 }
@@ -184,14 +234,14 @@ pub(crate) fn exited(pid: u32) -> bool {
     })
 }
 
-/// Polling ends when `pid` disappears or after `BOUND` paced waits.
 #[track_caller]
-pub(crate) fn await_gone(pid: u32, what: &str) {
+pub(crate) fn await_gone(own: Identity, what: &str) {
     for _ in 0..BOUND {
-        if gone(pid) {
+        if own.gone() {
             return;
         }
         thread::sleep(PACE);
     }
-    panic!("{what}: a process stands under {pid} behind {BOUND} paces");
+    let pid = own.pid();
+    panic!("{what}: the process stands under {pid} behind {BOUND} paces");
 }

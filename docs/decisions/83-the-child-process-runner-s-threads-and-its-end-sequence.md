@@ -16,7 +16,7 @@ passes an absolute path. The `exec` closes every host descriptor marked close-on
 each descriptor it opens; a descriptor that the host process inherited from its own parent without that mark
 reaches the child, so the host closes or marks such descriptors before it starts runs. The adapter starts a
 child through std's `Command` alone, so it has no step between fork and exec that could mark them itself; its
-one `unsafe` block is the status read of
+two `unsafe` blocks are the status read and the collecting wait of
 `83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`. A port error of the crate holds a named reason and, for a failed system call, the
 system's error number, and no program path, argument, environment value or frame byte (decision 18 of issue
 #72).
@@ -73,13 +73,14 @@ its run through the channel. The reaper holds each child it was handed. For an e
 the kill ahead of the entry's first status read. While the system refuses that kill, it sends the kill again at
 each pace and reads the child's state behind each refusal, so a child that
 exits by itself behind a refused kill is collected and its run marked reaped while its state read works, and a
-child that runs on keeps its entry and the owed kill. Where the system refuses that read as well, the exited child
-stays with the reaper, uncollected, as
+child that runs on keeps its entry and the owed kill. Where the system refuses that read as well, one `waitpid`
+call that returns at once and fills no status of std's `Child` collects a child that has exited, and the entry
+leaves with its handle, so the run is marked reaped with no port call and no later kill or wait reaches the id, as
 `83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md` states. It reads the state of every
 other held child at a pace of 1 ms until a read shows its exit and the wait collects it, then marks
 the run reaped. Where the read of a child that owes no kill fails, the wait answers in its place, so a killed
-child whose state the system refuses to report is collected all the same; a child whose read failed while its
-kill is owed, or whose wait failed, keeps its entry for the next pace. An entry whose wait reports a
+child whose state the system refuses to report is collected all the same; a child that runs on while its read
+fails and its kill is owed, or whose wait failed, keeps its entry for the next pace. An entry whose wait reports a
 stop leaves the reaper with the run's final result. The reaper blocks on the channel while it holds no child,
 and it returns once every sender has dropped and it holds no child. Each held entry holds its run, each run holds
 a sender, and the loop holds no call that panics, so the channel stays open while the reaper holds an entry and
@@ -103,7 +104,10 @@ from the drop's start, where it has not. No child is lost: each deadline still
 counts from the drop's start, and a child that stands at its deadline goes to the reaper thread with the kill it
 is owed. No case drives a failed start of a drop thread.
 
-A refused kill ends the attempt at once, with no status wait behind it: `poll` and `stop` answer `Unavailable`
+A refused kill ends the attempt behind one more read of the child's state. Where the child has exited, the attempt
+collects it, by std's wait behind a read of the exit and by the collecting wait of the status module behind a read
+that failed, and the call answers as for any reaped child. Where the child runs on, `poll` and `stop` answer
+`Unavailable`
 with the system's error number and the child stays with the run, and a later call waits no grace and sends the
 kill again, which the system can refuse the same way. A kill that finds no process under the child's id counts
 as sent, and the status wait behind it reports that no such child stands. A refused status wait behind the grace's

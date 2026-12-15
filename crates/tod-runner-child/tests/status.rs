@@ -11,6 +11,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use peer::identity::Identity;
 use peer::{IDLE_BOUND, PACE, Part};
 use status::{Exit, State};
 
@@ -25,7 +26,7 @@ const SKIP: &str = "--skip=";
 
 type Case = (&'static str, fn());
 
-const CASES: [Case; 7] = [
+const CASES: [Case; 10] = [
     (
         "two_filters_select_each_case_that_matches_either",
         two_filters_select_each_case_that_matches_either,
@@ -46,6 +47,18 @@ const CASES: [Case; 7] = [
     (
         "a_leader_that_ended_reads_as_running_while_a_thread_runs_on",
         a_leader_that_ended_reads_as_running_while_a_thread_runs_on,
+    ),
+    (
+        "the_collecting_wait_takes_an_exit_and_frees_the_id",
+        the_collecting_wait_takes_an_exit_and_frees_the_id,
+    ),
+    (
+        "the_collecting_wait_takes_no_status_from_a_process_that_runs",
+        the_collecting_wait_takes_no_status_from_a_process_that_runs,
+    ),
+    (
+        "the_collecting_wait_takes_a_traced_stop_and_leaves_the_process_signalable",
+        the_collecting_wait_takes_a_traced_stop_and_leaves_the_process_signalable,
     ),
     (SILENT, || peer::silent(SILENT)),
 ];
@@ -106,7 +119,7 @@ fn chosen(mut args: impl Iterator<Item = String>) -> (bool, Vec<Case>) {
             "--format" | "--test-threads" | "--color" | "--logfile" | "--shuffle-seed" | "-Z" => {
                 drop(args.next());
             }
-            flag if flag.starts_with('-') => (),
+            flag if flag.len() > 1 && flag.starts_with('-') => (),
             _ => named.push(arg),
         }
     }
@@ -126,11 +139,15 @@ fn chosen(mut args: impl Iterator<Item = String>) -> (bool, Vec<Case>) {
     (list, cases)
 }
 
-struct Kept(Option<Child>);
+struct Kept(Option<Child>, Identity);
 
 impl Kept {
     fn child(&mut self) -> &mut Child {
         self.0.as_mut().expect("the case holds its child")
+    }
+
+    fn own(&self) -> Identity {
+        self.1
     }
 
     fn released(mut self) -> Child {
@@ -155,11 +172,21 @@ fn start(role: &str) -> Kept {
         .stderr(Stdio::null())
         .spawn()
         .expect("the role starts");
-    Kept(Some(child))
+    let own = Identity::of(child.id());
+    Kept(Some(child), own)
 }
 
 fn read(pid: u32) -> io::Result<State> {
     peer::guarded("the status read", move || status::read(pid))
+}
+
+fn collect(pid: u32) -> io::Result<Option<ExitStatus>> {
+    peer::guarded("the collecting wait", move || status::collect(pid))
+        .map(|taken| taken.map(ExitStatus::from_raw))
+}
+
+fn no_such_child(result: &io::Result<Option<ExitStatus>>) -> bool {
+    matches!(result, Err(error) if error.raw_os_error() == Some(ECHILD))
 }
 
 fn names(args: &[&str]) -> (bool, Vec<&'static str>) {
@@ -259,6 +286,13 @@ fn two_filters_select_each_case_that_matches_either() {
         (false, Vec::new()),
         "--list behind -- is a filter that matches no case, so the call is a run of no case"
     );
+    for (args, list) in [(&["-"][..], false), (&["--list", "-"], true)] {
+        assert_eq!(
+            names(args),
+            (list, Vec::new()),
+            "a lone - is a positional filter, which matches no case, so a list ({list}) and a run alike select no name"
+        );
+    }
     let mut list = Command::new(std::env::current_exe().expect("the test binary's path"));
     list.args(["--list", "--format", "terse", "--exact", IDLES, EXITS]);
     let listed = peer::silence::bounded(&mut list, peer::silence::LIFE)
@@ -324,17 +358,18 @@ fn exit_of(pid: u32) -> Exit {
 }
 
 #[track_caller]
-fn collected(mut child: Child) -> ExitStatus {
-    let pid = child.id();
+fn collected(kept: Kept) -> ExitStatus {
+    let own = kept.own();
+    let mut child = kept.released();
     let status =
         peer::guarded("the wait", move || child.wait()).expect("the wait collects the child");
     assert!(
-        matches!(read(pid), Err(error) if error.raw_os_error() == Some(ECHILD)),
+        matches!(read(own.pid()), Err(error) if error.raw_os_error() == Some(ECHILD)),
         "a read of a collected child returns the call's error, ECHILD"
     );
     assert!(
-        peer::gone(pid),
-        "the wait takes the id out of the process table"
+        own.gone(),
+        "the wait takes the child out of the process table"
     );
     status
 }
@@ -352,7 +387,7 @@ fn a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable() {
         Some(State::Exited(Exit::Code)),
         "a second read reports the same exit: the first read left the child waitable"
     );
-    let status = collected(kept.released());
+    let status = collected(kept);
     assert_eq!(
         (status.code(), status.signal()),
         (Some(EXIT_CODE), None),
@@ -374,7 +409,7 @@ fn a_child_that_idles_through_a_grace_reads_as_running() {
     kept.child().kill().expect("the case kills the idle child");
     assert_eq!(exit_of(pid), Exit::Killed, "a killed child reads as killed");
     assert_eq!(
-        collected(kept.released()).signal(),
+        collected(kept).signal(),
         Some(9),
         "the wait behind the reads collects the kill's signal"
     );
@@ -425,7 +460,7 @@ fn a_traced_child_stopped_by_sigstop_reads_as_another_report() {
         "the kill ends the child that the reads left signalable"
     );
     assert_eq!(
-        collected(kept.released()).signal(),
+        collected(kept).signal(),
         Some(9),
         "the wait behind the reads collects the kill's signal"
     );
@@ -457,10 +492,175 @@ fn a_leader_that_ended_reads_as_running_while_a_thread_runs_on() {
         Exit::Code,
         "the child reads as exited once its last thread exits the process"
     );
-    let status = collected(kept.released());
+    let status = collected(kept);
     assert_eq!(
         (status.code(), status.signal()),
         (Some(EXIT_CODE), None),
         "the wait collects the code that the last thread exited with"
+    );
+}
+
+fn the_collecting_wait_takes_an_exit_and_frees_the_id() {
+    let kept = start("exit");
+    let own = kept.own();
+    let child = kept.released();
+    let pid = child.id();
+    assert_eq!(exit_of(pid), Exit::Code, "the role exits by its own code");
+    let taken = collect(pid).expect("the collecting wait of an exited child succeeds");
+    assert_eq!(
+        taken.map(|exit| (exit.code(), exit.signal())),
+        Some((Some(EXIT_CODE), None)),
+        "the collecting wait takes the exit of a child that exited by itself, with its code"
+    );
+    assert!(
+        own.gone(),
+        "the collecting wait takes the child out of the process table"
+    );
+    assert!(
+        no_such_child(&collect(pid)),
+        "a second collecting wait finds no child under the id, ECHILD"
+    );
+    assert!(
+        matches!(read(pid), Err(error) if error.raw_os_error() == Some(ECHILD)),
+        "a read of the collected child's state returns ECHILD"
+    );
+    drop(child);
+
+    let mut kept = start("leader-ends");
+    let own = kept.own();
+    let pid = kept.child().id();
+    let mut paces = 0;
+    while !matches!(peer::stat(pid), Some(('Z', _, _))) {
+        paces += 1;
+        assert!(
+            paces < IDLE_BOUND,
+            "the entry of a process whose first thread ended reads Z"
+        );
+        thread::sleep(PACE);
+    }
+    for _ in 0..GRACE_PACES {
+        assert_eq!(
+            collect(pid).ok(),
+            Some(None),
+            "each of {GRACE_PACES} collecting waits takes no status from a child whose first thread ended while another thread runs on"
+        );
+    }
+    drop(kept.child().stdin.take());
+    assert_eq!(
+        exit_of(pid),
+        Exit::Code,
+        "the child reads as exited once its last thread exits the process"
+    );
+    let child = kept.released();
+    let taken = collect(pid).expect("the collecting wait of an exited child succeeds");
+    assert_eq!(
+        taken.map(|exit| (exit.code(), exit.signal())),
+        Some((Some(EXIT_CODE), None)),
+        "the collecting wait takes the code that the last thread exited with"
+    );
+    assert!(
+        own.gone() && no_such_child(&collect(pid)),
+        "the collecting wait frees the id"
+    );
+    drop(child);
+}
+
+fn the_collecting_wait_takes_no_status_from_a_process_that_runs() {
+    let mut kept = start("idle");
+    let own = kept.own();
+    let pid = kept.child().id();
+    for _ in 0..GRACE_PACES {
+        assert_eq!(
+            collect(pid).ok(),
+            Some(None),
+            "each of {GRACE_PACES} paced collecting waits takes no status from a child that idles"
+        );
+        thread::sleep(PACE);
+    }
+    let above = u32::try_from(libc::pid_t::MAX).expect("the largest pid_t is positive") + 1;
+    for id in [0, above, u32::MAX] {
+        let refused = collect(id);
+        assert!(
+            matches!(&refused, Err(error) if error.kind() == io::ErrorKind::InvalidInput),
+            "the id {id}, which is no positive pid_t, returns InvalidInput: {refused:?}"
+        );
+    }
+    assert_eq!(
+        read(pid).ok(),
+        Some(State::Running),
+        "the child runs on behind the collecting waits"
+    );
+    kept.child().kill().expect("the case kills the idle child");
+    assert_eq!(exit_of(pid), Exit::Killed, "a killed child reads as killed");
+    let child = kept.released();
+    let taken = collect(pid).expect("the collecting wait of a killed child succeeds");
+    assert_eq!(
+        taken.map(|exit| (exit.code(), exit.signal())),
+        Some((None, Some(9))),
+        "the collecting wait takes the kill's signal"
+    );
+    assert!(
+        own.gone() && no_such_child(&collect(pid)),
+        "the collecting wait frees the id"
+    );
+    drop(child);
+}
+
+fn the_collecting_wait_takes_a_traced_stop_and_leaves_the_process_signalable() {
+    let mut kept = start("traced");
+    let pid = kept.child().id();
+    let mut output = kept
+        .child()
+        .stdout
+        .take()
+        .expect("the role's output is piped");
+    let traced = peer::guarded("the read of the role's line", move || {
+        let mut line = [0; 7];
+        output.read_exact(&mut line).map(|()| line)
+    });
+    assert_eq!(
+        traced.expect("the role's output reads").as_slice(),
+        b"traced\n",
+        "the role made this process its tracer"
+    );
+    let stop = peer::guarded("the stop signal's shell", move || {
+        Command::new("/bin/sh")
+            .args(["-c", "kill -STOP \"$1\"", "sh", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+    });
+    assert!(
+        stop.expect("the shell starts").success(),
+        "the shell sends SIGSTOP to the traced child"
+    );
+    peer::await_tracing_stop(pid);
+    let taken = collect(pid).expect("the collecting wait of a stopped child succeeds");
+    assert_eq!(
+        taken.map(|stop| (stop.code(), stop.signal(), stop.stopped_signal())),
+        Some((None, None, Some(libc::SIGSTOP))),
+        "the collecting wait takes the traced child's stop, a status with no exit code and no terminating signal"
+    );
+    assert!(
+        matches!(peer::stat(pid), Some(('t', _, _))),
+        "the child stands in its tracing stop behind the collecting wait"
+    );
+    assert_eq!(
+        collect(pid).ok(),
+        Some(None),
+        "a second collecting wait takes no status: the child reports its stop once"
+    );
+    kept.child()
+        .kill()
+        .expect("the case kills the stopped child");
+    assert_eq!(
+        exit_of(pid),
+        Exit::Killed,
+        "the kill ends the child: the collecting wait left the handle of the standard library with no status, so its kill sends the signal"
+    );
+    assert_eq!(
+        collected(kept).signal(),
+        Some(9),
+        "the wait of the standard library collects the kill's signal"
     );
 }

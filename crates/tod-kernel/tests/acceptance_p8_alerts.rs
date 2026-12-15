@@ -18,11 +18,11 @@ use tod_core::records::{
     Timestamp, WaitState, WorkerId,
 };
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload};
-use tod_core::verbs::{EffectRequest, HealthState, IntakeHealth, Lease, Settlement, Step, StepEnd};
+use tod_core::verbs::{
+    Denial, EffectRequest, HealthState, IntakeHealth, Lease, Settlement, Step, StepEnd,
+};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
-#[path = "fixtures/logged_workers.rs"]
-mod logged_workers;
 mod support;
 
 use support::*;
@@ -1230,6 +1230,8 @@ mod acceptance {
                     assert_eq!(world.operation(operation), before);
                     assert!(calls.is_empty(), "no lookup: {calls:?}");
                     assert_eq!(tried, [], "the denied call tries no commit");
+                    let rule = "a denial behind the recheck attempts no commit";
+                    assert_eq!(world.store.commit_attempts().len(), attempts, "{rule}");
                 }
             }
 
@@ -1520,7 +1522,7 @@ mod acceptance {
             let confirmed = "the held write: Confirmed".to_owned();
             assert!(told.answers.contains(&confirmed), "{:?}", told.answers);
             assert_eq!(told.reads.len(), told.answers.len());
-            // Only a creating bind and the dispatch mark consult the pause state.
+            // A creating `bind`, the `dispatch` mark, and `publish_denial` call `load_store_scope`.
             for (verb, [store, _]) in &told.reads {
                 assert_eq!(*store, 0, "{verb} reads the store's scope row");
             }
@@ -1566,6 +1568,18 @@ mod acceptance {
                     state(&open, held),
                     "{held:?}: the stores differ in the paused scope alone"
                 );
+                let task = paused.task_in(paused.rig.scope);
+                let puts = paused.puts();
+                let read = paused.unwritten("publish_denial", &[], || {
+                    paused.kernel().publish_denial(task, &tracker())
+                });
+                let named = Ok(Some(Denial::Paused { scope: held }));
+                assert_eq!(
+                    read, named,
+                    "{held:?}: publish_denial names the paused scope"
+                );
+                let rule = "publish_denial puts no blob";
+                assert_eq!(paused.puts(), puts, "{held:?}: {rule}");
             }
         }
 
@@ -1578,7 +1592,7 @@ mod acceptance {
                 .map(|_| stream.between(1, STALE_AFTER_MS / 4))
                 .collect();
             let world = World::new();
-            let other = world.rig.logged_worker();
+            let other = world.rig.other_worker();
             let source = world.rig.source.clone();
 
             world
@@ -1677,7 +1691,7 @@ mod acceptance {
             world.good_check();
             world.advance(STALE_AFTER_MS + 1);
             let attempts = world.store.commit_attempts().len();
-            let peer = world.rig.logged_worker();
+            let peer = world.rig.other_worker();
             let hooked = source.clone();
             world.store.before_commit(move || {
                 peer.intake(&hooked, 8).unwrap();
@@ -2089,7 +2103,7 @@ mod acceptance {
             world
                 .observer()
                 .set(Timestamp::from_millis(START + (1 << 49) + step));
-            let peer = world.rig.logged_worker();
+            let peer = world.rig.other_worker();
             let hooked = source.clone();
             world.store.after_get(key, move || {
                 peer.intake(&hooked, 8).unwrap();
@@ -2318,7 +2332,7 @@ mod acceptance {
             let world = World::new();
             let (_, old, onset) = due(&world);
             let attempts = world.store.commit_attempts().len();
-            let peer = world.rig.logged_worker();
+            let peer = world.rig.other_worker();
             let hooked = world.rig.source.clone();
             world.store.before_commit(move || {
                 peer.intake(&hooked, 8).unwrap();

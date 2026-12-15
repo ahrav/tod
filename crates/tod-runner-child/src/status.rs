@@ -1,4 +1,5 @@
-//! One read of a child's state that leaves the child waitable.
+//! Two waits on a child by its process id: a read of its state that leaves the child waitable, and a wait that
+//! collects an exit.
 
 use std::io;
 
@@ -42,6 +43,27 @@ pub(crate) fn read(pid: u32) -> io::Result<State> {
         return Err(io::Error::last_os_error());
     }
     Ok(state_of(signal, code))
+}
+
+/// `collect` makes one nonblocking `waitpid` call for a valid `pid` and returns the wait status the call took, or
+/// `None` when `waitpid` finds no status available. A status with an exit code or a terminating signal means the
+/// call collected the child, so the system may reuse `pid`. Any other status is a traced child's stop. An id
+/// outside the positive `pid_t` range returns `InvalidInput`.
+pub(crate) fn collect(pid: u32) -> io::Result<Option<libc::c_int>> {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut status: libc::c_int = 0;
+    // SAFETY: `waitpid` writes one `c_int` through its second argument, which points at `status`; `status` remains
+    // live and writable throughout the call. `pid` is positive, so it names one process by its id. For an id
+    // outside this process's children, `waitpid` returns `-1` and sets `errno` to `ECHILD`. `WNOHANG` makes the
+    // call return at once.
+    let answer = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+    match answer {
+        0 => Ok(None),
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(Some(status)),
+    }
 }
 
 /// `signal` and `code` come from `si_signo` and `si_code` in the same `waitid` report.

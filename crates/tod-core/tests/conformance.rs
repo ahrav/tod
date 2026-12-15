@@ -1417,8 +1417,35 @@ mod conformance {
                 .into_iter()
                 .map(|sent| sent.breakpoints)
                 .collect();
-            let shapes = [vec![], vec![0, 16], vec![15, 0], vec![16, 0]];
+            let shapes = [
+                vec![],
+                vec![1, 16],
+                vec![15, 0],
+                vec![16, 0],
+                vec![15, 15],
+                vec![0, 15],
+            ];
             assert_eq!(logged, shapes, "the suite sent each shape");
+
+            // A second run over the same adapter is answered, since its ids differ from the first run's.
+            conformance_offsets(&adapter, &request, 2);
+            let ids: Vec<CorrelationId> = adapter
+                .calls()
+                .into_iter()
+                .map(|sent| sent.correlation)
+                .collect();
+            let suite_id = |run: u128, draw: u128| {
+                CorrelationId::mint(Timestamp::from_millis(0), (run << 16) | draw).unwrap()
+            };
+            let draws = [0x8100, 0x8101, 0x8102, 0x8103, 0x8104, 0x8105];
+            let minted: Vec<CorrelationId> = [1, 2]
+                .into_iter()
+                .flat_map(|run| draws.map(|draw| suite_id(run, draw)))
+                .collect();
+            assert_eq!(
+                ids, minted,
+                "each run's ids hold the run above 16 bits of draw"
+            );
         }
 
         #[test]
@@ -1621,12 +1648,12 @@ mod conformance {
         use tod_core::ports::record_store::{
             CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
             PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
-            Versioned, conformance, conformance_indexed,
+            Versioned, conformance, conformance_indexed, conformance_max_version,
         };
         use tod_core::records::{
             Alias, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-            Event, EventId, EventKind, EventStatus, FencingToken, SchemaVersion, ScopeId, SourceId,
-            Subject, SubjectId, SubjectKind, TaskId, Timestamp, Trigger, Wait, WaitState,
+            Event, EventId, EventKind, EventStatus, FencingToken, Key, SchemaVersion, ScopeId,
+            SourceId, Subject, SubjectId, SubjectKind, TaskId, Timestamp, Trigger, Wait, WaitState,
         };
 
         #[test]
@@ -1683,6 +1710,11 @@ mod conformance {
                 assert!(stopped.killed(), "{rule}");
                 conformance_indexed(&store, &other, &stopped, run);
             }
+            let plant = |key: &Key, version| {
+                let rule = "the fixture route finds the row the suite stored";
+                assert!(store.set_version(key, version), "{rule}");
+            };
+            conformance_max_version(&store, &plant, 5);
             assert_eq!(
                 store.now(),
                 Ok(start),

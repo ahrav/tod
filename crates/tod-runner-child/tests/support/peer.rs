@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
@@ -25,6 +25,8 @@ use tod_core::records::{CorrelationId, TaskId, Timestamp};
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::{ChildRunner, Launch, wire};
 
+#[path = "identity.rs"]
+pub mod identity;
 #[path = "silence.rs"]
 pub mod silence;
 
@@ -267,22 +269,33 @@ pub fn end_thread() -> ! {
     unreachable!("the system call that ends the thread returns to no caller")
 }
 
-/// `descriptors` pairs each descriptor number in `/proc/self/fd` with its raw link target bytes. It panics if it
-/// cannot open the directory, read an entry, parse its name as `u32`, or read its link target.
+/// `descriptors` returns descriptor numbers from `/proc/self/fd` with their raw link target bytes. It skips
+/// entries whose link read returns `NotFound`. It panics if it cannot open the directory, read an entry, parse
+/// its name as `u32`, or if a link read fails with an error other than `NotFound`.
 pub fn descriptors() -> Vec<(u32, Vec<u8>)> {
     let entries = fs::read_dir("/proc/self/fd").expect("/proc/self/fd lists");
     entries
-        .map(|entry| {
+        .filter_map(|entry| {
             let entry = entry.expect("each descriptor entry reads");
             let fd = entry
                 .file_name()
                 .to_str()
                 .and_then(|name| name.parse().ok())
                 .expect("each descriptor entry is a number");
-            let target = fs::read_link(entry.path()).expect("each descriptor's link reads");
-            (fd, target.into_os_string().into_vec())
+            listed(fd, fs::read_link(entry.path()))
         })
         .collect()
+}
+
+/// `listed` returns `fd` with the target bytes of `link`, and `None` where the link read returned `NotFound`:
+/// the descriptor can close between directory enumeration and the link read. `listed` panics on any other read
+/// error.
+pub fn listed(fd: u32, link: io::Result<PathBuf>) -> Option<(u32, Vec<u8>)> {
+    match link {
+        Ok(target) => Some((fd, target.into_os_string().into_vec())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => panic!("the link of descriptor {fd} reads: {error}"),
+    }
 }
 
 /// `Report` uses the `postcard` tuple order `(pid, env, args, fds, cwd, group, parent)`.

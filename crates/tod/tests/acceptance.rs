@@ -21,7 +21,7 @@ mod acceptance {
 
             const MAX_PAYLOAD: u64 = 8192;
 
-            fn seed() -> u64 {
+            pub(super) fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
                     Err(std::env::VarError::NotPresent) => 0,
                     Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
@@ -348,7 +348,7 @@ mod acceptance {
             }
 
             /// A context whose compartment is bounded by a scope other than the entry's own scope.
-            fn context(draw: u128) -> TraceContext {
+            pub(super) fn context(draw: u128) -> TraceContext {
                 let mut context = TraceContext::new(
                     TaskId::mint(Timestamp::from_millis(1), draw + 10).expect("time 1 has ids"),
                     RunId::mint(Timestamp::from_millis(1), draw + 20).expect("time 1 has ids"),
@@ -1361,6 +1361,225 @@ mod acceptance {
                 assert_eq!(metadata.mode() & 0o022, 0, "the case's root is private");
                 case.remove_stores(&fresh, &compartments)
                     .expect("the new blob store is removed by name");
+                case.remove_stores(&root, &compartments)
+                    .expect("the stores are removed by name");
+                assert!(!root.exists(), "the case's directory is removed");
+            }
+        }
+
+        #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+        mod level_1_prompt_rebuilt_exactly {
+            use std::os::unix::fs::MetadataExt;
+            use std::path::Path;
+            use std::sync::Arc;
+
+            use rusqlite::{Connection, OpenFlags, params};
+            use tod::stores;
+            use tod_blob_fs::FsBlobStore;
+            use tod_core::ports::record_store::{Record, RecordKind};
+            use tod_core::ports::wiring::{InMemoryPorts, Ports};
+            use tod_core::records::{Cause, TraceEntry, decode};
+            use tod_store_sqlite::{FILE_NAME, SqliteStore};
+
+            use super::prompt_rebuilt_exactly::{context, scenario, seed};
+
+            type Pair = (Arc<SqliteStore>, Arc<FsBlobStore>);
+            type Row = (u8, Vec<u8>, Vec<u8>);
+            /// `Made` stores `(device, inode)` pairs for the record store file first and its directory second.
+            type Made = [(u64, u64); 2];
+
+            const NEW_ENTRY_TAIL: [u8; 7] = [0, 1, 0, 0, 0, 0, 0];
+
+            fn identities(root: &Path) -> Made {
+                let dir = root.join(stores::RECORDS);
+                [dir.join(FILE_NAME), dir].map(|path| {
+                    let found = std::fs::symlink_metadata(&path)
+                        .expect("the record store's directory and file read");
+                    (found.dev(), found.ino())
+                })
+            }
+
+            fn connect(root: &Path, made: Made) -> Connection {
+                // The test resolves symlinks in `root` so SQLite receives the resolved root when opening the store
+                // with `SQLITE_OPEN_NOFOLLOW`.
+                let root = std::fs::canonicalize(root).expect("the case's root resolves");
+                let connection = Connection::open_with_flags(
+                    root.join(stores::RECORDS).join(FILE_NAME),
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
+                .expect("the test's own connection opens the record store's file");
+                assert_eq!(
+                    identities(&root),
+                    made,
+                    "the record store's directory and file are those `stores::create` made"
+                );
+                connection
+            }
+
+            fn rows(connection: &Connection) -> Vec<Row> {
+                let mut statement = connection
+                    .prepare("SELECT kind, key, body FROM record WHERE kind IN (?1, ?2) ORDER BY kind, key")
+                    .expect("the rows' query prepares");
+                let kinds = (RecordKind::Event.code(), RecordKind::TraceEntry.code());
+                statement
+                    .query_map(params![kinds.0, kinds.1], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .and_then(Iterator::collect)
+                    .expect("the rows read")
+            }
+
+            fn form_level(connection: &Connection) -> i64 {
+                connection
+                    .query_one("SELECT form_level FROM meta WHERE id = 1", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("the meta row reads")
+            }
+
+            fn lower(connection: &Connection) -> Vec<Row> {
+                let mut lowered = Vec::new();
+                for (code, key, mut body) in rows(connection) {
+                    let kind = [RecordKind::Event, RecordKind::TraceEntry]
+                        .into_iter()
+                        .find(|kind| kind.code() == code)
+                        .expect("a kind of the two");
+                    assert_eq!(body[0], 2, "the store wrote the body at level 2");
+                    let (filled, cut) = match decode(kind, &body).expect("the level 2 body decodes")
+                    {
+                        Record::Event(event) => {
+                            assert_eq!(
+                                body.last(),
+                                Some(&0),
+                                "the event's last byte is `delivered_by`"
+                            );
+                            (Record::Event(event), 1)
+                        }
+                        Record::TraceEntry(entry) => {
+                            assert!(
+                                body.ends_with(&NEW_ENTRY_TAIL),
+                                "the entry ends in the fields of a new entry"
+                            );
+                            let filled = TraceEntry {
+                                cause: Cause::Legacy,
+                                ..entry
+                            };
+                            (Record::TraceEntry(filled), NEW_ENTRY_TAIL.len())
+                        }
+                        other => panic!("a row of {kind:?} holds {other:?}"),
+                    };
+                    let len = body.len() - cut;
+                    body.truncate(len);
+                    assert_eq!(
+                        body[len - 1],
+                        2,
+                        "the last level 1 byte is `schema_version`"
+                    );
+                    body[0] = 1;
+                    body[len - 1] = 1;
+                    let changed = connection
+                        .execute(
+                            "UPDATE record SET body = ?1 WHERE kind = ?2 AND key = ?3",
+                            params![body, code, key],
+                        )
+                        .expect("the body cell is lowered");
+                    assert_eq!(changed, 1, "one row is lowered");
+                    assert_eq!(
+                        decode(kind, &body),
+                        Ok(filled),
+                        "the lowered body decodes to the record with the fill's values"
+                    );
+                    lowered.push((code, key, body));
+                }
+                lowered
+            }
+
+            fn last_references((records, blobs): Pair) -> Pair {
+                assert_eq!(
+                    Arc::strong_count(&records),
+                    1,
+                    "a record store reference is alive"
+                );
+                assert_eq!(
+                    Arc::strong_count(&blobs),
+                    1,
+                    "a blob store reference is alive"
+                );
+                (records, blobs)
+            }
+
+            #[test]
+            fn on_disk() {
+                let seed = seed();
+                let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let case = format!("level-1-prompt-rebuilt-exactly-on-disk-{seed}");
+                let case = stores::Scratch::new(scratch, &case).expect("a new scratch directory");
+                let root = case.path().to_path_buf();
+                let compartments = [context(1).compartment, context(2).compartment];
+
+                let memory = InMemoryPorts::new(seed);
+                let mut held: Option<Pair> = None;
+                let mut made: Option<Made> = None;
+                let mut lowered: Vec<Row> = Vec::new();
+                let mut opens = 0;
+                scenario(seed, &mut || {
+                    let opened = match held.take() {
+                        None => {
+                            let opened = stores::create(&root).expect("both stores are made");
+                            made = Some(identities(&root));
+                            opened
+                        }
+                        Some(pair) => {
+                            drop(last_references(pair));
+                            let connection = connect(&root, made.expect("the stores were made"));
+                            assert_eq!(form_level(&connection), 2, "the store was made at level 2");
+                            lowered = lower(&connection);
+                            let changed = connection
+                                .execute("UPDATE meta SET form_level = 1 WHERE id = 1", [])
+                                .expect("the meta row is lowered");
+                            assert_eq!(changed, 1, "one meta row is lowered");
+                            connection.close().expect("the test's connection closes");
+                            stores::open(&root).expect("both stores open again")
+                        }
+                    };
+                    opens += 1;
+                    let records = Arc::new(opened.records);
+                    let blobs = Arc::new(opened.blobs);
+                    held = Some((Arc::clone(&records), Arc::clone(&blobs)));
+                    Ports {
+                        record_store: records,
+                        blob_store: blobs,
+                        ..memory.ports()
+                    }
+                });
+                assert_eq!(opens, 2, "the scenario opened the stores twice");
+                drop(last_references(
+                    held.take().expect("the scenario opened the stores"),
+                ));
+
+                let event = RecordKind::Event.code();
+                let events = lowered.iter().filter(|(code, ..)| *code == event).count();
+                let entries = lowered.len() - events;
+                assert!(
+                    events >= 1 && entries >= 1,
+                    "lowered {events} events and {entries} trace entries"
+                );
+                let connection = connect(&root, made.expect("the stores were made"));
+                assert_eq!(
+                    form_level(&connection),
+                    2,
+                    "the second open raised the store"
+                );
+                let after = rows(&connection);
+                assert!(
+                    after.iter().all(|(_, _, body)| body[0] == 1),
+                    "every lowered body keeps tag 1"
+                );
+                assert_eq!(
+                    after, lowered,
+                    "the open and the reads keep every lowered body"
+                );
+                connection.close().expect("the test's connection closes");
                 case.remove_stores(&root, &compartments)
                     .expect("the stores are removed by name");
                 assert!(!root.exists(), "the case's directory is removed");

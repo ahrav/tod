@@ -520,32 +520,36 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
     }
 }
 
-/// For an answerable `request`, the suite checks that `call` answers within the quote for four breakpoint shapes:
-/// empty, rising past the prompt's length, falling within a nonempty prompt, and falling after exceeding the
-/// prompt's length. The suite derives ids from `run` using draws starting at `0x8100`, so a caller over a shared
-/// adapter passes a fresh `run` to each invocation.
+/// For an answerable `request`, the suite checks that `call` answers within the quote for four breakpoint shapes
+/// when the prompt is empty and six otherwise. The suite derives ids from `run` using draws starting at
+/// `0x8100`, so a caller over a shared adapter passes a fresh `run` to each invocation.
 ///
 /// # Panics
 ///
 /// `conformance_offsets` panics at the first such request the adapter refuses or answers above its quote.
 pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, run: u64) {
     let len = request.prompt.len() as u64;
-    let (rising_past, falling, mixed) = ([0, len + 1], [len, 0], [len + 1, 0]);
+    let first = len.min(1);
+    let (rising_past, falling, mixed) = ([first, len + 1], [len, 0], [len + 1, 0]);
+    let (equal, whole) = ([len, len], [0, len]);
     let mut shapes: Vec<&[u64]> = vec![&[], &rising_past];
     if len > 0 {
         shapes.push(&falling);
     }
-    shapes.push(&mixed);
+    shapes.extend([&mixed[..], &equal[..]]);
+    if len > 0 {
+        shapes.push(&whole);
+    }
     let quote = model.quote(request.model, len, request.max_output);
     for (draw, breakpoints) in (0x8100..).zip(shapes) {
         let correlation =
             CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
                 .expect("time 0 lies inside the id range");
-        let unmarked = ModelRequest {
+        let shaped = ModelRequest {
             breakpoints,
             ..*request
         };
-        let answer = model.call(correlation, &unmarked).unwrap_or_else(|error| {
+        let answer = model.call(correlation, &shaped).unwrap_or_else(|error| {
             panic!("a request with offsets {breakpoints:?} is answered, not refused: {error:?}")
         });
         assert!(
@@ -891,6 +895,56 @@ mod tests {
     }
 
     #[test]
+    fn a_shaped_cached_count_within_the_input_stands_as_scripted() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let request = ModelRequest {
+            prompt: b"request",
+            breakpoints: &[3, 7],
+            model: &model,
+            instructions: &instructions,
+            max_output: 64,
+        };
+        let seeded_id = CorrelationId::mint(Timestamp::from_millis(1), 1).unwrap();
+        let seeded = InMemoryModelAccess::new(9)
+            .call(seeded_id, &request)
+            .unwrap();
+        assert_eq!(
+            (seeded.usage.input, seeded.usage.cached),
+            (7, 0),
+            "the seeded answer counts 7 input bytes and no cached one"
+        );
+        let stand_in = InMemoryModelAccess::new(9);
+        for (draw, scripted, counted) in [
+            (2, 0, 0),
+            (3, 1, 1),
+            (4, 3, 3),
+            (5, 6, 6),
+            (6, 7, 7),
+            (7, 8, 7),
+        ] {
+            let correlation = CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap();
+            stand_in.shape_next(AnswerShape {
+                cached: Some(scripted),
+                ..AnswerShape::default()
+            });
+            let shaped = stand_in.call(correlation, &request).unwrap();
+            let usage = Usage {
+                cached: counted,
+                ..seeded.usage
+            };
+            let want = ModelAnswer {
+                usage,
+                ..seeded.clone()
+            };
+            assert_eq!(
+                shaped, want,
+                "a scripted cached count of {scripted} over 7 input bytes counts {counted}"
+            );
+        }
+    }
+
+    #[test]
     fn a_fresh_call_from_the_hook_is_sent_and_runs_the_hook_again() {
         let model = ModelVersion::new("model-1").unwrap();
         let instructions = InstructionVersion::new("instructions-1").unwrap();
@@ -1036,11 +1090,16 @@ mod tests {
         QuoteAlternates,
         SpentAnswersUnknown,
         FirstCostAboveQuote,
+        /// An answer to a request with these breakpoints costs one billionth more than the stand-in's.
+        CostAboveQuoteAt(&'static [u64]),
         SharedHistory,
+        SubmitSpends,
         RefusesUnmarked,
         RefusesIrregular,
         RefusesFalling,
         RefusesPast,
+        RefusesRepeated,
+        RefusesEmptyPrefix,
     }
 
     struct Flawed {
@@ -1054,6 +1113,9 @@ mod tests {
             if self.flaw == Flaw::SharedHistory && !self.seen.lock().unwrap().0.insert(correlation)
             {
                 return Ok(Submitted::Duplicate);
+            }
+            if self.flaw == Flaw::SubmitSpends {
+                self.seen.lock().unwrap().0.insert(correlation);
             }
             Ok(Submitted::New)
         }
@@ -1082,11 +1144,15 @@ mod tests {
                 | Flaw::QuoteAlternates
                 | Flaw::SpentAnswersUnknown
                 | Flaw::FirstCostAboveQuote
+                | Flaw::CostAboveQuoteAt(_)
                 | Flaw::SharedHistory
+                | Flaw::SubmitSpends
                 | Flaw::RefusesUnmarked
                 | Flaw::RefusesIrregular
                 | Flaw::RefusesFalling
-                | Flaw::RefusesPast => ids.contains(&correlation),
+                | Flaw::RefusesPast
+                | Flaw::RefusesRepeated
+                | Flaw::RefusesEmptyPrefix => ids.contains(&correlation),
                 Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
                 Flaw::LowestIdSpent => ids.first().is_some_and(|low| correlation >= *low),
                 Flaw::RequestKeyed => prompts.contains(request.prompt),
@@ -1108,7 +1174,18 @@ mod tests {
                 Flaw::RefusesUnmarked => request.breakpoints.is_empty(),
                 Flaw::RefusesIrregular => !marked,
                 Flaw::RefusesFalling => !sorted && inside,
-                Flaw::RefusesPast => sorted && !inside,
+                Flaw::RefusesPast => {
+                    let first = request.breakpoints.first();
+                    sorted && !inside && first.is_some_and(|&first| 0 < first && first <= len)
+                }
+                Flaw::RefusesRepeated => {
+                    let twice = |pair: &[u64]| pair[0] == pair[1];
+                    marked && request.breakpoints.windows(2).any(twice)
+                }
+                Flaw::RefusesEmptyPrefix => {
+                    let (first, last) = (request.breakpoints.first(), request.breakpoints.last());
+                    marked && first == Some(&0) && last.is_some_and(|&last| last > 0)
+                }
                 _ => false,
             };
             if refused {
@@ -1121,7 +1198,12 @@ mod tests {
             prompts.insert(request.prompt.to_vec());
             *sent += 1;
             let mut answer = InMemoryModelAccess::default().call(correlation, request)?;
-            if self.flaw == Flaw::FirstCostAboveQuote && request.prompt == b"first" {
+            let above = match self.flaw {
+                Flaw::FirstCostAboveQuote => request.prompt == b"first",
+                Flaw::CostAboveQuoteAt(shape) => request.breakpoints == shape,
+                _ => false,
+            };
+            if above {
                 answer.cost = Cost::from_billionths(answer.cost.billionths() + 1);
             }
             Ok(answer)
@@ -1172,6 +1254,7 @@ mod tests {
             (Flaw::SpentAnswersUnknown, "rule 3"),
             (Flaw::FirstCostAboveQuote, "rule 2"),
             (Flaw::SharedHistory, "rule 4"),
+            (Flaw::SubmitSpends, "rule 2"),
         ] {
             for requests in [[&first, &second], [&second, &first]] {
                 let message = failure(flaw, requests);
@@ -1202,9 +1285,11 @@ mod tests {
         conformance_offsets(&InMemoryModelAccess::default(), &request, 1);
         for (flaw, shape) in [
             (Flaw::RefusesUnmarked, "[]"),
-            (Flaw::RefusesIrregular, "[0, 6]"),
+            (Flaw::RefusesIrregular, "[1, 6]"),
             (Flaw::RefusesFalling, "[5, 0]"),
-            (Flaw::RefusesPast, "[0, 6]"),
+            (Flaw::RefusesPast, "[1, 6]"),
+            (Flaw::RefusesRepeated, "[5, 5]"),
+            (Flaw::RefusesEmptyPrefix, "[0, 5]"),
         ] {
             let adapter = flawed(flaw);
             let payload = catch_unwind(AssertUnwindSafe(|| {
@@ -1213,6 +1298,103 @@ mod tests {
             .expect_err("the suite fails an adapter that refuses offsets out of shape");
             let message = payload.downcast::<String>().unwrap();
             assert!(message.contains(shape), "{flaw:?}: {message}");
+        }
+        // With the eight-byte limit the stand-in's cost equals the quote, so one billionth more exceeds it.
+        let adapter = flawed(Flaw::FirstCostAboveQuote);
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            conformance_offsets(&adapter, &request, 1);
+        }))
+        .expect_err(
+            "the suite fails an answer of offsets out of shape that costs more than its quote",
+        );
+        let message = payload.downcast::<String>().unwrap();
+        assert!(message.contains("costs at most its quote"), "{message}");
+        let empty = ModelRequest {
+            prompt: b"",
+            ..request
+        };
+        let shapes: [(&ModelRequest<'_>, &'static [u64]); 10] = [
+            (&request, &[]),
+            (&request, &[1, 6]),
+            (&request, &[5, 0]),
+            (&request, &[6, 0]),
+            (&request, &[5, 5]),
+            (&request, &[0, 5]),
+            (&empty, &[]),
+            (&empty, &[0, 1]),
+            (&empty, &[1, 0]),
+            (&empty, &[0, 0]),
+        ];
+        for (asked, shape) in shapes {
+            let adapter = flawed(Flaw::CostAboveQuoteAt(shape));
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                conformance_offsets(&adapter, asked, 1);
+            }))
+            .expect_err("the suite fails an answer above its quote at one shape alone");
+            let message = payload.downcast::<String>().unwrap();
+            let want = format!("offsets {shape:?} costs at most its quote");
+            assert!(message.contains(&want), "{shape:?}: {message}");
+        }
+        // The suite sends its own shapes in place of the request's offsets, `[2, 5]` here.
+        conformance_offsets(&flawed(Flaw::CostAboveQuoteAt(&[2, 5])), &request, 1);
+        let stand_in = InMemoryModelAccess::default();
+        conformance_offsets(&stand_in, &empty, 1);
+        let logged: Vec<Vec<u64>> = stand_in
+            .calls()
+            .into_iter()
+            .map(|sent| sent.breakpoints)
+            .collect();
+        assert_eq!(
+            logged,
+            [vec![], vec![0, 1], vec![1, 0], vec![0, 0]],
+            "an empty prompt takes four shapes, the rising one from 0"
+        );
+        conformance_offsets(&flawed(Flaw::RefusesPast), &empty, 1);
+        conformance_offsets(&flawed(Flaw::RefusesEmptyPrefix), &empty, 1);
+        conformance_offsets(&flawed(Flaw::Sound), &empty, 1);
+        let adapter = flawed(Flaw::RefusesRepeated);
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            conformance_offsets(&adapter, &empty, 1);
+        }))
+        .expect_err("the suite fails an adapter that refuses equal offsets of an empty prompt");
+        let message = payload.downcast::<String>().unwrap();
+        assert!(message.contains("offsets [0, 0] is answered"), "{message}");
+        let adapter = flawed(Flaw::RefusesRepeated);
+        let draws: [(u128, &[u64]); 6] = [
+            (1, &[]),
+            (2, &[1, 6]),
+            (3, &[5, 0]),
+            (4, &[6, 0]),
+            (5, &[2, 5]),
+            (6, &[2, 2, 5]),
+        ];
+        for (draw, breakpoints) in draws {
+            let id = CorrelationId::mint(Timestamp::from_millis(0), draw).unwrap();
+            let shaped = ModelRequest {
+                breakpoints,
+                ..request
+            };
+            let refused = adapter.call(id, &shaped).is_err();
+            assert_eq!(refused, draw == 6, "{breakpoints:?}");
+        }
+        let adapter = flawed(Flaw::RefusesEmptyPrefix);
+        let draws: [(u128, &[u64]); 7] = [
+            (1, &[]),
+            (2, &[1, 6]),
+            (3, &[5, 0]),
+            (4, &[6, 0]),
+            (5, &[5, 5]),
+            (6, &[0, 0]),
+            (7, &[0, 5]),
+        ];
+        for (draw, breakpoints) in draws {
+            let id = CorrelationId::mint(Timestamp::from_millis(0), draw).unwrap();
+            let shaped = ModelRequest {
+                breakpoints,
+                ..request
+            };
+            let refused = adapter.call(id, &shaped).is_err();
+            assert_eq!(refused, draw == 7, "{breakpoints:?}");
         }
     }
 

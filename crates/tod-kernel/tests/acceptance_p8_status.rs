@@ -16,8 +16,6 @@ use tod_core::records::{
 use tod_core::verbs::{HealthState, IntakeHealth};
 use tod_kernel::{FleetStatus, Kernel, KernelError, SourceState, SourceStatus, StandingAlert};
 
-#[path = "fixtures/read_log.rs"]
-mod read_log;
 mod support;
 
 use support::*;
@@ -164,6 +162,10 @@ impl FailsAt {
 }
 
 impl RecordStore for FailsAt {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.read()?.now()
     }
@@ -273,9 +275,14 @@ mod acceptance {
                 );
                 assert_eq!(good.health.state, idle);
                 let seeded = Position::new(position).unwrap();
-                let mut held = IntakeHealth::new(idle, seeded, usize::try_from(count).unwrap());
-                held.checked_at = Some(world.ago(checked));
-                held.oldest_pending_at = count.checked_sub(1).map(|oldest| world.ago(oldest));
+                let held = IntakeHealth {
+                    state: idle,
+                    position: seeded,
+                    checked_at: Some(world.ago(checked)),
+                    last_failure: None,
+                    pending: usize::try_from(count).unwrap(),
+                    oldest_pending_at: count.checked_sub(1).map(|oldest| world.ago(oldest)),
+                };
                 let rule = "the good source's answer holds each value its fixture seeded";
                 assert_eq!(good.health, held, "{rule}");
                 assert_eq!(bad.health.last_failure, Some(failure));
@@ -542,9 +549,7 @@ mod acceptance {
             assert_eq!(one.state, SourceState::Quiet, "{rule}");
             assert_eq!(status.alerts, Vec::new(), "{rule}");
 
-            let (rig, log) = Rig::over(read_log::ReadLog::over);
-            let hooked = &log.hooked;
-            let clock_reads = || log.clock_reads.load(Ordering::Relaxed);
+            let (rig, hooked) = Rig::over(Hooked::over);
             let at = rig.observer().now().unwrap();
             let paused = Timestamp::from_millis(at.as_millis() + late);
             let mut store = Scope::store(paused);
@@ -559,9 +564,9 @@ mod acceptance {
                 clock.advance(late);
                 put();
             });
-            let reads = clock_reads();
+            let reads = hooked.clock_reads();
             let status = rig.kernel.status().unwrap();
-            let reads = clock_reads() - reads;
+            let reads = hooked.clock_reads() - reads;
             let rule = "a pause committed after the first reading shows with its own, later time";
             assert_eq!(hooked.ran().before_get, 1, "{rule}");
             assert_eq!((status.at, status.paused_at), (at, Some(paused)), "{rule}");
@@ -577,24 +582,24 @@ mod acceptance {
             }
             let rule = "the store's scope is read once for all sources";
             assert_eq!(hooked.reads(&Key::Scope(ScopeId::STORE)), 1, "{rule}");
-            let health = clock_reads();
+            let health = hooked.clock_reads();
             for source in [&rig.source, &second] {
                 assert!(rig.kernel.intake_health(source).is_ok());
             }
-            let health = clock_reads() - health;
+            let health = hooked.clock_reads() - health;
             let rule = "one status call reads the store's clock once, beside the readings of its health answers";
             assert!(health > 0, "{rule}: each health answer reads the clock");
             assert_eq!(reads, health + 1, "{rule}");
 
             let bare = InMemoryPorts::new(7);
-            let log = read_log::ReadLog::over(bare.record_store().worker());
+            let hooked = Hooked::over(bare.record_store().worker());
             let mut ports: Ports = bare.ports();
-            ports.record_store = log.clone();
+            ports.record_store = hooked.clone();
             let worker = WorkerId::mint(Timestamp::from_millis(START), 2).unwrap();
             let status = Kernel::new(ports, worker).status().unwrap();
             let rule = "one status call over a store with no source reads the store's clock once";
             assert_eq!(status.sources, Vec::new(), "{rule}");
-            assert_eq!(log.clock_reads.load(Ordering::Relaxed), 1, "{rule}");
+            assert_eq!(hooked.clock_reads(), 1, "{rule}");
 
             let (rig, hooked) = Rig::over(Hooked::over);
             let at = rig.observer().now().unwrap();

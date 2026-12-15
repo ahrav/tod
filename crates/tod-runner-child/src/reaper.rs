@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use tod_core::port_error::PortError;
 
-use crate::child::{self, Status};
+use crate::child::{self, Kill, Status};
 use crate::pump::Run;
 
 const PACE: Duration = Duration::from_millis(1);
@@ -54,10 +54,11 @@ impl Handed {
         if self.kill && self.signal().is_ok() {
             self.kill = false;
         }
-        let status = child::status(&mut self.child, self.kill);
+        let kill = if self.kill { Kill::Refused } else { Kill::Sent };
+        let status = child::status(&mut self.child, kill);
         #[cfg(test)]
         if matches!(status, Ok(Status::Collected))
-            && let Ok(Some(waited)) = self.child.try_wait()
+            && let Some(waited) = child::collected(&mut self.child)
         {
             let mut collected = COLLECTED.lock().unwrap_or_else(PoisonError::into_inner);
             collected.insert(self.child.id(), waited);
@@ -111,7 +112,7 @@ static UNKILLABLE: AtomicU32 = AtomicU32::new(0);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
-static COLLECTED: Mutex<BTreeMap<u32, ExitStatus>> = Mutex::new(BTreeMap::new());
+static COLLECTED: Mutex<BTreeMap<u32, (child::Wait, ExitStatus)>> = Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
 mod tests {
@@ -122,17 +123,16 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use tod_core::port_error::PortErrorKind;
+    use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
     use super::{COLLECTED, Handed, PACE, REFUSALS, UNKILLABLE};
-    use crate::child::{self, Launch, Status};
+    use crate::child::{self, Launch, Status, Wait};
     use crate::pump::Run;
-    use crate::roles;
+    use crate::roles::{self, Identity};
 
     const FINAL: &str = "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits";
     const OVERRUN: &str = "the killed child outlasted the end bound; the adapter finishes its reap";
-    const PACES: u32 = 200;
 
     struct RefusedKill(u32);
 
@@ -142,25 +142,47 @@ mod tests {
         }
     }
 
-    struct Kept(Handed);
+    struct Kept(Option<Handed>);
+
+    impl Kept {
+        #[track_caller]
+        fn taken(handed: &mpsc::Receiver<Handed>) -> Self {
+            Self(Some(
+                handed
+                    .recv_timeout(roles::HANG_GUARD)
+                    .expect("the run hands its child over"),
+            ))
+        }
+
+        fn entry(&mut self) -> &mut Handed {
+            self.0.as_mut().expect("the case holds the entry")
+        }
+
+        fn released(mut self) -> Handed {
+            self.0.take().expect("the case holds the entry")
+        }
+    }
 
     impl Drop for Kept {
         fn drop(&mut self) {
-            let _ = self.0.child.kill();
-            let _ = self.0.child.wait();
+            if let Some(mut handed) = self.0.take() {
+                let _ = handed.child.kill();
+                let _ = handed.child.wait();
+            }
         }
     }
 
     #[track_caller]
     fn handed_over_exited_under_both_refusals(
         reaper: mpsc::Sender<Handed>,
-    ) -> (Arc<Run>, u32, child::FailedReads, RefusedKill) {
+    ) -> (Arc<Run>, Identity, child::FailedReads, RefusedKill) {
         let launch = Launch::new("/bin/sh")
             .grace(Duration::ZERO)
             .expect("a grace inside the bound");
         let run = roles::guarded("the start", move || Run::start(&launch, reaper))
             .expect("the shell starts");
         let pid = run.pid().expect("the run holds its child");
+        let own = Identity::of(pid);
         let failed = child::fail_reads(pid);
         child::refuse_kill(pid, true);
         let refused = RefusedKill(pid);
@@ -169,23 +191,33 @@ mod tests {
         while !roles::exited(pid) {
             paces += 1;
             assert!(
-                paces < roles::BOUND && !roles::gone(pid),
+                paces < roles::BOUND && !own.gone(),
                 "the shell exits at its input's end and stays waitable"
             );
             thread::sleep(PACE);
         }
         run.abandon();
-        (run, pid, failed, refused)
+        (run, own, failed, refused)
     }
 
     #[track_caller]
-    fn collected_code(pid: u32) -> (Option<i32>, Option<i32>) {
-        let collected = COLLECTED
+    fn collected_code(pid: u32) -> (Wait, Option<i32>, Option<i32>) {
+        let (wait, collected) = COLLECTED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pid)
             .expect("the reaper collected the child's exit status");
-        (collected.code(), collected.signal())
+        (wait, collected.code(), collected.signal())
+    }
+
+    #[track_caller]
+    fn stopped_at_its_grace_end(run: &Arc<Run>, pid: u32) -> Result<(), PortError> {
+        let (traced, ending) = (Arc::clone(run), Arc::clone(run));
+        roles::at_grace_end(
+            pid,
+            move || traced.trace().first().map(|attempt| attempt.grace_end),
+            move || ending.end(RunEnd::Stopped),
+        )
     }
 
     #[track_caller]
@@ -214,6 +246,7 @@ mod tests {
             let run = Run::start(&roles::lingering(Duration::ZERO), reaper.clone())
                 .expect("the shell starts");
             let pid = run.pid().expect("the run holds its child");
+            let own = Identity::of(pid);
             let failed = child::fail_reads(pid);
             run.close(RunEnd::Stopped);
             if owed {
@@ -234,7 +267,7 @@ mod tests {
                 );
             }
             roles::await_gone(
-                pid,
+                own,
                 "the reaper collects the handed child with no port call, though each read of its state fails",
             );
             assert_eq!(
@@ -242,44 +275,25 @@ mod tests {
                 RunPoll::Ended(RunEnd::Stopped),
                 "a poll behind the reaper's collection reads the run's end"
             );
-            let collected = COLLECTED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&pid)
-                .expect("the reaper collected the child's exit status");
             assert_eq!(
-                (collected.code(), collected.signal()),
-                (None, Some(9)),
-                "the kill, the reaper's own where the hand-over owed it ({owed}), ended the child"
+                collected_code(pid),
+                (Wait::Std, None, Some(9)),
+                "the kill, the reaper's own where the hand-over owed it ({owed}), ended the child, and behind the kill the wait of the standard library collected it"
             );
             drop(failed);
         }
     }
 
     #[test]
-    fn an_exited_child_stays_waitable_while_its_kill_and_its_state_read_are_both_refused() {
+    fn an_exited_child_is_collected_while_its_kill_and_its_state_read_are_both_refused() {
         let (hand, handed) = mpsc::channel();
-        let (run, pid, failed, refused) = handed_over_exited_under_both_refusals(hand);
-        let mut late = Kept(
-            handed
-                .recv_timeout(roles::HANG_GUARD)
-                .expect("the run hands its child over"),
-        );
+        let (run, own, failed, refused) = handed_over_exited_under_both_refusals(hand);
+        let pid = own.pid();
+        let mut late = Kept::taken(&handed);
         assert!(
-            late.0.kill,
+            late.entry().kill,
             "a run that sent no kill hands its child over with the kill owed"
         );
-        for pass in 1..=PACES {
-            assert!(
-                !late.0.collect(),
-                "pass {pass}: the entry whose kill and whose state read the system refuses stays with the reaper"
-            );
-            assert!(late.0.kill, "pass {pass}: the refused kill stays owed");
-            assert!(
-                roles::exited(pid),
-                "pass {pass}: while the kill is owed a failed read opens no wait, so the exited shell stays a zombie"
-            );
-        }
         let polled = {
             let run = Arc::clone(&run);
             roles::guarded("a poll", move || run.poll())
@@ -287,22 +301,33 @@ mod tests {
         assert!(
             matches!(&polled, Err(error) if error.kind() == PortErrorKind::Unavailable
                 && error.detail() == OVERRUN),
-            "a poll while both refusals stand reads the unfinished end: {polled:?}"
+            "a poll ahead of the reaper's first pass reads the unfinished end: {polled:?}"
+        );
+        assert!(
+            late.entry().collect(),
+            "the first pass collects the exited child, though the system refuses its kill and its state read"
+        );
+        let entry = late.released();
+        assert!(entry.kill, "the refused kill stays unsent");
+        assert_eq!(
+            child::kills(own),
+            (1, 0),
+            "the pass tried the owed kill once, and no signal went out"
+        );
+        drop(entry);
+        assert!(
+            own.gone(),
+            "the wait behind the refused kill and the failed read takes the child out of the process table"
         );
         drop(refused);
         assert!(
-            late.0.collect(),
-            "once the system permits the kill, the pass behind it collects the child, though its state read still fails"
-        );
-        assert!(!late.0.kill, "that pass sent the owed kill");
-        assert!(
-            roles::gone(pid),
-            "the wait behind the kill takes the child's id out of the process table"
+            own.gone(),
+            "the child stays out of the process table behind the lifted refusal"
         );
         assert_eq!(
             collected_code(pid),
-            (Some(0), None),
-            "the wait collects the shell's own exit at its input's end: the kill reached a child that had exited"
+            (Wait::Raw, Some(0), None),
+            "the collecting wait, which runs behind the refused kill and the failed read, collects the shell's own exit at its input's end"
         );
         let polled = roles::guarded("the poll", move || run.poll());
         assert_eq!(
@@ -310,22 +335,48 @@ mod tests {
             Ok(RunPoll::Ended(RunEnd::Stopped)),
             "a poll behind the collection reads the run's end"
         );
+        assert_eq!(
+            child::kills(own),
+            (1, 0),
+            "the poll behind the lifted refusal sends no signal to the collected child's id"
+        );
         drop(failed);
 
-        let reaper = super::start().expect("the reaper thread starts");
-        let (run, pid, failed, refused) = handed_over_exited_under_both_refusals(reaper);
-        for pace in 1..=PACES {
-            thread::sleep(PACE);
-            assert!(
-                roles::exited(pid),
-                "pace {pace}: the reaper thread makes no wait while both refusals stand, so the exited shell stays a zombie"
-            );
-        }
+        let (hand, handed) = mpsc::channel();
+        let (run, own, failed, refused) = handed_over_exited_under_both_refusals(hand);
+        let pid = own.pid();
+        let mut late = Kept::taken(&handed);
         drop(refused);
-        roles::await_gone(
-            pid,
-            "the reaper thread collects the child once the system permits its kill, with no port call",
+        assert!(
+            late.entry().collect(),
+            "once the system permits the kill, the pass behind it collects the child, though its state read still fails"
         );
+        assert!(!late.entry().kill, "that pass sent the owed kill");
+        assert!(
+            own.gone(),
+            "the wait behind the kill takes the child out of the process table"
+        );
+        assert_eq!(
+            collected_code(pid),
+            (Wait::Std, Some(0), None),
+            "the wait of the standard library, which runs behind a kill that went out, collects the shell's own exit at its input's end: the kill reached a child that had exited"
+        );
+        let polled = roles::guarded("the poll", move || run.poll());
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "a poll behind the collection reads the run's end"
+        );
+        drop((failed, late));
+
+        let reaper = super::start().expect("the reaper thread starts");
+        let (run, own, failed, refused) = handed_over_exited_under_both_refusals(reaper);
+        let pid = own.pid();
+        roles::await_gone(
+            own,
+            "the reaper thread collects the exited child while both refusals stand, with no port call",
+        );
+        drop(refused);
         assert_eq!(
             marked(&run),
             RunPoll::Ended(RunEnd::Stopped),
@@ -333,8 +384,8 @@ mod tests {
         );
         assert_eq!(
             collected_code(pid),
-            (Some(0), None),
-            "the reaper thread collects the shell's own exit"
+            (Wait::Raw, Some(0), None),
+            "the reaper thread collects the shell's own exit by the collecting wait"
         );
         drop(failed);
     }
@@ -345,9 +396,10 @@ mod tests {
         let watched = Run::start(&roles::lingering(Duration::ZERO), reaper.clone())
             .expect("the watched shell starts");
         let watched_pid = watched.pid().expect("the watched run holds its child");
-        let run = Run::start(&roles::watching(watched_pid, Duration::ZERO), reaper)
-            .expect("the watching shell starts");
+        let launch = roles::watching(Identity::of(watched_pid), Duration::ZERO);
+        let run = Run::start(&launch, reaper).expect("the watching shell starts");
         let pid = run.pid().expect("the run holds its child");
+        let own = Identity::of(pid);
         UNKILLABLE.store(pid, Ordering::SeqCst);
         run.close(RunEnd::Stopped);
         run.abandon();
@@ -361,15 +413,16 @@ mod tests {
             thread::sleep(PACE);
         }
         assert!(
-            !roles::gone(pid) && !roles::exited(pid),
+            !own.gone() && !roles::exited(pid),
             "the child whose kill the system refuses runs on in the reaper's hands"
         );
-        let stopped = roles::guarded("the stop of the watched run", move || {
-            watched.end(RunEnd::Stopped)
-        });
-        assert_eq!(stopped, Ok(()), "the watched child is killed and reaped");
+        assert_eq!(
+            stopped_at_its_grace_end(&watched, watched_pid),
+            Ok(()),
+            "the watched child is killed and reaped by an attempt whose clock stands at its grace's end"
+        );
         roles::await_gone(
-            pid,
+            own,
             "the reaper collects the child that exited by itself behind its refused kill, with no port call",
         );
         assert_eq!(
@@ -377,17 +430,91 @@ mod tests {
             RunPoll::Ended(RunEnd::Stopped),
             "a poll behind the reaper's collection reads the run's end"
         );
-        let collected = COLLECTED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&pid)
-            .expect("the reaper collected the child's exit status");
         assert_eq!(
-            (collected.code(), collected.signal()),
-            (Some(roles::WATCH_CODE), None),
-            "the reaper collects the child with the code of its own exit: no signal ended it"
+            collected_code(pid),
+            (Wait::Std, Some(roles::WATCH_CODE), None),
+            "the reaper collects the child with the code of its own exit: no signal ended it, and the wait of the standard library runs behind the read of its exit; a watcher that exits with {expired} read the watched child as standing at every check",
+            expired = roles::WATCH_EXPIRED
         );
         UNKILLABLE.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_child_that_exits_under_both_refusals_is_collected_with_no_port_call() {
+        let reaper = super::start().expect("the reaper thread starts");
+        let watched = Run::start(&roles::lingering(Duration::ZERO), reaper.clone())
+            .expect("the watched shell starts");
+        let watched_pid = watched.pid().expect("the watched run holds its child");
+        let launch = roles::watching(Identity::of(watched_pid), Duration::ZERO);
+        let run = Run::start(&launch, reaper).expect("the watching shell starts");
+        let pid = run.pid().expect("the run holds its child");
+        let own = Identity::of(pid);
+        let failed = child::fail_reads(pid);
+        child::refuse_kill(pid, true);
+        let refused = RefusedKill(pid);
+        run.close(RunEnd::Stopped);
+        run.abandon();
+        let mut paces = 0;
+        while child::kills(own).0 < 2 {
+            paces += 1;
+            assert!(
+                paces < roles::BOUND,
+                "the reaper sends the kill that the hand-over owes at each pace"
+            );
+            thread::sleep(PACE);
+        }
+        assert!(
+            !own.gone() && !roles::exited(pid),
+            "the child whose kill and whose state read the system refuses runs on in the reaper's hands"
+        );
+        assert_eq!(
+            stopped_at_its_grace_end(&watched, watched_pid),
+            Ok(()),
+            "the watched child is killed and reaped by an attempt whose clock stands at its grace's end"
+        );
+        roles::await_gone(
+            own,
+            "the reaper collects the child that exited by itself while both refusals stand, with no port call",
+        );
+        assert_eq!(
+            marked(&run),
+            RunPoll::Ended(RunEnd::Stopped),
+            "a poll behind the reaper's collection reads the run's end"
+        );
+        assert_eq!(
+            collected_code(pid),
+            (Wait::Raw, Some(roles::WATCH_CODE), None),
+            "the reaper collects the child with the code of its own exit by the collecting wait: no signal ended it; a watcher that exits with {expired} read the watched child as standing at every check",
+            expired = roles::WATCH_EXPIRED
+        );
+        let (refusals, signals) = child::kills(own);
+        assert_eq!(
+            signals, 0,
+            "each kill of the child was refused, so no signal went out"
+        );
+        drop(refused);
+        for call in ["stop", "poll"] {
+            let run = Arc::clone(&run);
+            let read = roles::guarded("a later call", move || match call {
+                "poll" => run.poll().map(|_| ()),
+                _ => run.end(RunEnd::Stopped),
+            });
+            assert_eq!(
+                read,
+                Ok(()),
+                "a later {call} reads the end of the run whose child is collected"
+            );
+        }
+        assert_eq!(
+            child::kills(own),
+            (refusals, 0),
+            "no later call sends a signal to the collected child's id, though the system now permits the kill"
+        );
+        assert!(
+            run.trace().is_empty(),
+            "no call made an end attempt: the reaper alone ended the child"
+        );
+        drop(failed);
     }
 
     #[test]
@@ -403,7 +530,7 @@ mod tests {
             late.kill,
             "a run that sent no kill hands its child over with the kill owed"
         );
-        let pid = late.child.id();
+        let own = Identity::of(late.child.id());
         assert!(
             late.settle(Ok(Status::Stopped)),
             "a stop status takes the entry out of the reaper"
@@ -429,7 +556,7 @@ mod tests {
             Some(9),
             "the child ran on unkilled until the case's kill"
         );
-        assert!(roles::gone(pid), "the case collected the child");
+        assert!(own.gone(), "the case collected the child");
     }
 
     #[test]
@@ -475,7 +602,7 @@ mod tests {
                 "a later {call} reads the final result of the stop status: {read:?}"
             );
         }
-        let pid = late.child.id();
+        let own = Identity::of(late.child.id());
         let (status, late) = roles::guarded("the collection", move || {
             let status = late
                 .child
@@ -483,7 +610,7 @@ mod tests {
                 .expect("the case collects the killed child");
             (status, late)
         });
-        assert!(roles::gone(pid), "the case collected the killed child");
+        assert!(own.gone(), "the case collected the killed child");
         assert_eq!(
             status.signal(),
             Some(9),

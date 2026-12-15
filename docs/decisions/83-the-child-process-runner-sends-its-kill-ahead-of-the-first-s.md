@@ -29,11 +29,14 @@ reaper thread sends the kill that a hand-over owes ahead of its first status rea
 system refuses that kill, the reaper sends it again at each pace and makes a status read behind each refusal:
 a child that exits by itself behind a refused kill is collected and its run marked reaped while its state read
 works, a child that runs on
-keeps its entry and the owed kill, and no live child reaches a status wait. Where the system refuses the read as
-well as the kill, the exited child stays uncollected, as the entry on the status read states. A kill that finds no
+keeps its entry and the owed kill, and no live child reaches std's status wait. Where the system refuses the read
+as well as the kill, one `waitpid` call that returns at once and fills no status of std's `Child` collects a child
+that has exited, in the reaper and in an end attempt alike, and the handle is dropped with the collection, as the
+entry on the status read states. A kill that finds no
 process under the child's id (`ESRCH`)
-counts as sent: the status read behind it reports that no such child stands. Any other refused kill ends the
-attempt with no status wait, and the child stays with the run as before.
+counts as sent: the status read behind it reports that no such child stands. Behind any other refused kill the
+attempt makes one more status read, which collects a child that has exited as the reaper's read does, and a child
+that runs on stays with the run as before.
 
 Why a read of the child's state and not the end of the child's output. The reader thread returns at the run's end, so behind a
 `stop` no thread sees the output end, and a reader that read on would hold its thread and its run for as long as
@@ -121,9 +124,13 @@ pieces: a wait status built with `ExitStatusExt::from_raw` for a stop (`0x137f`,
 (`0xffff`) classifies as stopped, and an exit code or a terminating signal as collected; and a stop status
 given to the reaper's entry of a killed child takes the entry out and leaves the final result, which a later
 `poll` and `stop` read. No case drives a stop status out of a real wait, since the kernel of the
-measurement gave none behind a kill and the wait now runs behind a read of the exit or behind the kill.
+measurement gave none behind a kill and the wait now runs behind a read of the exit or behind the kill. Behind a
+kill that the system refuses and a read that fails, the collecting wait runs in its place, where a traced child's
+stop reads as running; the status case
+`the_collecting_wait_takes_a_traced_stop_and_leaves_the_process_signalable` takes such a stop out of that wait
+over a real child.
 
-The cases of a stop from the wait and of the refused kill. Six unit cases hold them. A stop status given to an
+The cases of a stop from the wait and of the refused kill. Eight unit cases hold them. A stop status given to an
 end attempt inside its grace, through a `cfg(test)` flag of the status read that first collects the exited
 shell, ends the attempt with no kill sent and none counted and leaves the final result of a stop, in a run that
 counts no kill and in a run that counts one; a later `poll` and `stop` read it with no new attempt, and no
@@ -132,15 +139,33 @@ A stop status given to a reaper's entry that still owes its kill leaves the same
 and the case's own kill then ends the child. With a `cfg(test)` refusal of the reaper's kill of one child, that
 child runs on behind two refused kills, exits by itself once the run it watches is gone, and leaves `/proc`,
 zombies counted, with no port call; the reaper collected the code of the child's own exit, and a poll then reads
-`Ended(Stopped)`. A second reaper case refuses the kill and fails the read of the child's state together, both
+`Ended(Stopped)`. A second reaper case,
+`an_exited_child_is_collected_while_its_kill_and_its_state_read_are_both_refused`, refuses the kill and fails the
+read of the child's state together, both
 through `cfg(test)` sets of process ids, for a shell that exited at its input's end and was handed over with its
-kill owed. Through 200 passes of the reaper's collection that the case makes itself, and through 200 paces of a
-reaper thread, the entry stays, the kill stays owed and the shell stays a zombie: no wait is made. Once the
-refusal of the kill is lifted, the kill goes out and the wait behind it collects the shell's code 0 while the
-read still fails, the id leaves the process table and a poll reads `Ended(Stopped)`. Two cases drive a refused kill through port calls:
+kill owed. The first pass of the reaper's collection that the case makes itself collects the shell by the
+collecting wait: the kill stays unsent, the id leaves the process table, and behind the lifted refusal the id
+stays gone, the collected code is 0, a poll reads `Ended(Stopped)` and no signal has gone out. Until this change
+the case required a zombie through 200 such passes and through 200 paces of a reaper thread. A second entry,
+handed over the same way, sees the refusal of its kill lifted ahead of its first pass: the kill goes out and the
+wait behind it collects the shell's code 0 while the read still fails, the id leaves the process table and a poll
+reads `Ended(Stopped)`. A reaper thread collects a third such shell while both refusals stand, with no port
+call. `a_child_that_exits_under_both_refusals_is_collected_with_no_port_call` hands the reaper thread a child
+that runs on: it stands through two refused kills, exits by itself once the run it watches is gone and leaves
+the process table with no port call; the reaper collected its own code, a poll reads `Ended(Stopped)`, and a
+later `stop` and `poll` behind the lifted refusal send no signal to its id. Three cases drive a refused kill
+through port calls:
+`a_stop_collects_a_child_that_exited_where_the_system_refuses_its_kill_and_its_state_read`, where a shell exits
+at its input's end while the attempt's clock stands inside its grace and the `stop` then answers `Ok` behind one
+refused kill, with the id gone, the shell's code 0 taken by the collecting wait, one end attempt and no signal
+through a later `stop` and `poll` behind the lifted refusal, and where a child that runs on under both refusals
+stays with its run through a `stop` and a `poll` that answer `Unavailable` until the lifted refusal lets the kill
+out;
 `a_refused_kill_leaves_the_child_with_its_run_until_a_later_call_ends_it`, where `stop`, `poll` and both
 `answer` calls name the system's error number while the kill is refused and a later call ends the child, and
-`a_caller_behind_a_refused_kill_returns_the_attempts_own_error_with_it`. The cases of the status read over four
+`a_caller_behind_a_refused_kill_returns_the_attempts_own_error_with_it`. A table case holds that a wait status
+is an exit by its code or its terminating signal alone. The cases of the status read and of the collecting wait
+over four
 real children stand in `tests/status.rs`, and the entry on the status read states the two unit cases of a read
 that fails every time.
 No case drives a kill that the system itself refuses.

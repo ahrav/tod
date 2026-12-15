@@ -19,9 +19,11 @@ The case `a_step_refuses_a_row_of_another_compartment_behind_a_replacement_out_o
 another compartment at the higher one: a continuing step and a parking step answer `WrongTask` and put no payload, and
 with the second row moved into the task's compartment the same steps answer `OutOfRange`. Then the plan counts the
 entries of its commit: the fence, the put of each new wait, a park's witness check, one put for each intent, one for
-each handled event and the task's put. A count above `TRANSACTION_BOUND` is refused with `TooLarge`, which stands after
-the fence accepts the lease once more, as decision 58 has it. The second pass then calls `plan_effect`, which stores
-each payload and plans the put of its operation.
+each handled event and the task's put. A count above `TRANSACTION_BOUND` is refused with `TooLarge` only where every
+row the commit would check or put stands and each lookup repeats, as ticket 172's rule has it; otherwise the step plans
+again. The `TooLarge` answer stands after the fence accepts the lease once more, as decision 58 has it. The entry
+`82-a-step-over-the-bound-is-judged-by-the-size-rule-before-it-s.md` gives the join with that rule. The second pass
+then calls `plan_effect`, which stores each payload and plans the put of its operation.
 
 So a step that names an effect whose replacement is refused stores no payload of the effects before it, and a step
 whose commit the store would refuse for its count of entries stores no payload. Before this change a relayed step of

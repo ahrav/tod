@@ -18,14 +18,19 @@ mod acceptance {
             InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery,
             ModelRequest, Submitted,
         };
-        use tod_core::ports::record_store::{PageLimit, Record, RecordStore, Versioned};
-        use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
-        use tod_core::ports::sandbox::{COMMAND_V1, Submission};
+        use tod_core::ports::record_store::{
+            CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+            RecordStore, Transaction, Versioned,
+        };
+        use tod_core::ports::runner::{
+            FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer,
+        };
+        use tod_core::ports::sandbox::{COMMAND_V1, Presence, Submission};
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
-            Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, EffectKind,
-            EventId, InstructionVersion, Key, ModelVersion, Statement, TaskId, TaskState,
-            Timestamp, Trigger, Wait, WaitState,
+            Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+            EffectKind, EventId, InstructionVersion, Key, ModelVersion, SourceId, Statement, Task,
+            TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
         };
         use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::verbs::{EffectRequest, ModelPolicy, Question, Step, StepEnd, ToolRequest};
@@ -53,6 +58,128 @@ mod acceptance {
         impl ScriptedPeer for Listed {
             fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
                 self.0.pop_front().map_or(PeerMove::Exit, PeerMove::Ask)
+            }
+        }
+
+        /// Each `JobRead` targets the job named by the peer's latest `Correlation` reply.
+        struct OwnReader {
+            asks: VecDeque<RunRequest>,
+            own: Option<CorrelationId>,
+        }
+
+        impl ScriptedPeer for OwnReader {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                if let Some(RunReply::Correlation(id)) = reply {
+                    self.own = Some(*id);
+                }
+                match self.asks.pop_front() {
+                    Some(RunRequest::JobRead { from, max, .. }) => {
+                        let job = self.own.expect("a call named the run's own job");
+                        PeerMove::Ask(RunRequest::JobRead { job, from, max })
+                    }
+                    Some(other) => PeerMove::Ask(other),
+                    None => PeerMove::Exit,
+                }
+            }
+        }
+
+        struct LostAnswer {
+            inner: Arc<Hooked>,
+            armed: Mutex<Option<CorrelationId>>,
+            lost: AtomicUsize,
+        }
+
+        impl LostAnswer {
+            fn arm(&self, wait: CorrelationId) {
+                *locked(&self.armed) = Some(wait);
+            }
+
+            fn lost(&self) -> usize {
+                self.lost.load(Ordering::SeqCst)
+            }
+        }
+
+        impl RecordStore for LostAnswer {
+            fn max_version(&self) -> u64 {
+                self.inner.max_version()
+            }
+
+            fn now(&self) -> Result<Timestamp, PortError> {
+                self.inner.now()
+            }
+
+            fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+                self.inner.get(key)
+            }
+
+            fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+                self.inner.scan(kind)
+            }
+
+            fn event_by_delivery(
+                &self,
+                delivery: &DeliveryId,
+            ) -> Result<Option<Versioned>, PortError> {
+                self.inner.event_by_delivery(delivery)
+            }
+
+            fn pending_event_summary(
+                &self,
+                source: &SourceId,
+            ) -> Result<PendingSummary, PortError> {
+                self.inner.pending_event_summary(source)
+            }
+
+            fn pending_events_by_correlation(
+                &self,
+                correlation: CorrelationId,
+                after: Option<EventId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner
+                    .pending_events_by_correlation(correlation, after, limit)
+            }
+
+            fn open_waits_of_task(
+                &self,
+                task: TaskId,
+                after: Option<CorrelationId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner.open_waits_of_task(task, after, limit)
+            }
+
+            fn records_with(
+                &self,
+                entry: &IndexEntry,
+                after: Option<&Key>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner.records_with(entry, after, limit)
+            }
+
+            fn records_due(
+                &self,
+                index: DueIndex,
+                through: Timestamp,
+                after: Option<&(Timestamp, Key)>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner.records_due(index, through, after, limit)
+            }
+
+            fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+                let puts_armed = |armed: &mut CorrelationId| {
+                    let key = Key::Wait(*armed);
+                    transaction.puts().iter().any(|put| put.key() == key)
+                };
+                let armed = locked(&self.armed).take_if(puts_armed);
+                let answer = self.inner.commit(transaction);
+                if armed.is_some() && answer.is_ok() {
+                    self.lost.fetch_add(1, Ordering::SeqCst);
+                    return Err(CommitError::Unavailable);
+                }
+                answer
             }
         }
 
@@ -183,6 +310,7 @@ mod acceptance {
             peers: Arc<Mutex<VecDeque<Vec<RunRequest>>>>,
             worker: Worker,
             store: Arc<Hooked>,
+            lost: Arc<LostAnswer>,
             puts: Arc<Puts>,
             kept: Arc<Kept>,
             policy: ModelPolicy,
@@ -221,7 +349,12 @@ mod acceptance {
                 own.clock().set(rig.at());
                 let mut ports = own.ports();
                 let store = Hooked::over(rig.worker_store());
-                ports.record_store = store.clone();
+                let lost = Arc::new(LostAnswer {
+                    inner: store.clone(),
+                    armed: Mutex::new(None),
+                    lost: AtomicUsize::new(0),
+                });
+                ports.record_store = lost.clone();
                 ports.destination = rig.destination.clone();
                 let (spend, held) = (Key::Spend(rig.scope), rig.worker_store());
                 let kept = Arc::new(Kept {
@@ -261,6 +394,7 @@ mod acceptance {
                     peers,
                     worker,
                     store,
+                    lost,
                     puts,
                     kept,
                     policy,
@@ -436,6 +570,33 @@ mod acceptance {
             fn price(&self, len: u64) -> u64 {
                 InMemoryModelAccess::PRICE_IN * len
                     + InMemoryModelAccess::PRICE_OUT * u64::from(self.policy.max_output)
+            }
+
+            #[track_caller]
+            fn sent_under(&mut self, policy: &ModelPolicy, what: &str) -> Vec<u8> {
+                let sent = self.rig.ports.model_access().calls().len();
+                let reply = self.passes(what);
+                assert!(matches!(reply, RunReply::Model(_)), "{what}: {reply:?}");
+                let calls = self.rig.ports.model_access().calls();
+                let [call] = &calls[sent..] else {
+                    panic!("{what}: one call is sent: {:?}", &calls[sent..]);
+                };
+                let text = &policy.instruction_text;
+                assert!(
+                    call.prompt.starts_with(text),
+                    "{what}: the prompt opens with the policy's instruction text"
+                );
+                assert_eq!(
+                    call.breakpoints,
+                    [text.len() as u64, call.prompt.len() as u64],
+                    "{what}: the first breakpoint ends the policy's instruction text"
+                );
+                assert_eq!(
+                    (&call.model, &call.instructions, call.max_output),
+                    (&policy.model, &policy.instructions, policy.max_output),
+                    "{what}: the request names the policy's model, instruction version and output limit"
+                );
+                call.prompt.clone()
             }
 
             fn bytes(&mut self, low: u64, high: u64) -> Vec<u8> {
@@ -730,8 +891,16 @@ mod acceptance {
                 RunReply::Stepped
             );
 
-            let wait = world.plans(&[Key::Wait(second)], "(v): a second wait");
+            let held = world.rig.row(&Key::Task(world.task));
+            let moved = [Key::Wait(second), Key::Task(world.task)];
+            let wait = world.plans(&moved, "(v): a second wait");
             assert_eq!(wait, RunReply::Wait(WaitState::Open));
+            let put = world.rig.row(&Key::Task(world.task));
+            assert_eq!(
+                (put.record(), put.version()),
+                (held.record(), held.version() + 1),
+                "(v): the registration's commit puts the task's row as it stood, once"
+            );
             world.quiet(&format!("{route:?} (v): a second wait adds no budget"));
             world.settle(second, Route::Register);
             world.quiet(&format!(
@@ -1072,6 +1241,268 @@ mod acceptance {
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
         }
 
+        fn open_wait(rig: &Rig, id: CorrelationId, owner: TaskId, placed: &Task) -> Record {
+            let deadline = Timestamp::from_millis(START + LONG);
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            let (scope, home) = (placed.scope, placed.compartment);
+            let wait = Wait::new(id, owner, trigger, deadline, rule, scope, home, rig.at());
+            Record::Wait(wait)
+        }
+
+        fn joined_before_a_refusal(seed: u64) {
+            let mut world = World::new(seed, cost(0));
+            let (absent, foreign) = (world.rig.correlation(), world.rig.correlation());
+            let event = world.rig.take_in(arrival("another goal"));
+            let other = world.rig.kernel.bind(event).unwrap().expect("a new task");
+            let (placed, _) = world.rig.task(other);
+            world
+                .rig
+                .put(open_wait(&world.rig, foreign, other, &placed));
+            let waits = vec![
+                wait_on(absent, START + LONG),
+                wait_on(foreign, START + LONG),
+            ];
+            let step = Step::new(vec![], waits, vec![], StepEnd::Continue);
+            let calls = [world.model_call(), world.model_call()];
+            let [first, second] = calls;
+            world.start(vec![RunRequest::CommitStep(step), first, second]);
+            let before = world.seen();
+            let turn = world.relayed();
+            assert_eq!(
+                turn.refused, None,
+                "the relay refuses the step before its verb"
+            );
+            let wrong = RunReply::Refused(RunRefusal::WrongTask);
+            assert_eq!(
+                world.reply(),
+                wrong,
+                "a step that names another task's wait"
+            );
+            assert_eq!(world.seen(), before, "the refused step commits nothing");
+            world.busy(
+                absent,
+                "the id before the refused one is loaded for the next model call",
+            );
+            let own = open_wait(&world.rig, absent, world.task, &placed);
+            world.rig.put(own);
+            world
+                .quiet("a model call under the wait stored at the joined id, with the budget zero");
+        }
+
+        fn lost_commit_answer(seed: u64, route: Route) {
+            let mut world = World::new(seed, cost(0));
+            let (store, named) = world.store(route);
+            let id = named.expect("a route that names its wait");
+            let call = world.model_call();
+            world.start(vec![store, call]);
+            world.lost.arm(id);
+            let turn = world.relayed();
+            assert_eq!(
+                world.lost.lost(),
+                1,
+                "{route:?}: the commit applied and lost its answer"
+            );
+            assert_eq!(turn.refused, Some(KernelError::Unavailable), "{route:?}");
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(world.reply(), unknown, "{route:?}");
+            let stored = world.rig.wait(id);
+            assert_eq!(
+                (stored.state, stored.task),
+                (WaitState::Open, world.task),
+                "{route:?}: the lost commit stored the run's wait"
+            );
+            world.quiet(&format!(
+                "{route:?}: a model call behind the lost answer, with the budget zero"
+            ));
+        }
+
+        fn tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+            let id: String = job
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let header = format!("<tool_result source=\"job {id}\">\n");
+            [header.as_bytes(), stored, b"\n</tool_result>\n"].concat()
+        }
+
+        fn own_job_read(seed: u64) {
+            let mut world = World::new(seed, cost(u64::MAX));
+            let tool = RunRequest::RunTool(world.tool());
+            let call = world.model_call();
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            let letters = world.bytes(8, 24);
+            let log: Vec<u8> = letters.iter().map(|byte| b'a' + byte % 26).collect();
+            let from = world.draws.between(0, log.len() as u64 - 1);
+            let max = u32::try_from(world.draws.between(1, log.len() as u64)).unwrap();
+            let read = |from, max| RunRequest::JobRead {
+                job: world.rig.correlation(),
+                from,
+                max,
+            };
+            let asks = vec![
+                tool,
+                call,
+                effect.clone(),
+                read(0, 0),
+                read(from, max),
+                effect,
+            ];
+            world.runner.on_submit(Box::new(move |_| {
+                Box::new(OwnReader {
+                    asks: asks.clone().into(),
+                    own: None,
+                })
+            }));
+            world.start(vec![]);
+            let job = world.stored(Route::Tool, None);
+            world.rig.ports.sandbox().append(job, &log);
+            let answer = world.answered("the call under the tool's wait");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            world.quiet("an effect behind the budgeted call");
+            let presence = world.plans(&[], "the probe of the run's own job in read and plan");
+            assert_eq!(presence, RunReply::Presence(Presence::Live));
+            let served = world.plans(&[], "the log of the run's own job in read and plan");
+            let start = usize::try_from(from).unwrap();
+            let end = log.len().min(start + max as usize);
+            let expected = RunReply::JobLog {
+                bytes: tool_result(job, &log[start..end]),
+                next: end as u64,
+            };
+            assert_eq!(served, expected, "the tool result of the stored bytes");
+            world.quiet("an effect behind both reads of the run's own job");
+        }
+
+        /// `Replaced` selects when the worker switches policy and budget during a run.
+        #[derive(Debug, Clone, Copy)]
+        enum Replaced {
+            /// The worker switches after submit returns `OutcomeUnknown` and before the retry.
+            Waking,
+            /// The worker switches between the passes that relay the run's first and second model calls.
+            Running,
+        }
+
+        fn replacement(first: &ModelPolicy) -> ModelPolicy {
+            let model = ModelVersion::new("model-next").unwrap();
+            let rules = InstructionVersion::new("rules-2").unwrap();
+            let text = vec![b's'; first.instruction_text.len() + 1];
+            ModelPolicy::new(model, rules, text, first.max_output + 1)
+        }
+
+        /// The call after the store request tests which budget governs the run's open wait.
+        fn judged(world: &mut World, policy: &ModelPolicy, budget: Cost, what: &str) {
+            if budget == cost(0) {
+                world.quiet(what);
+            } else {
+                world.sent_under(policy, what);
+            }
+        }
+
+        /// The test checks that the active run keeps its wake's policy and budget and that the next wake uses the
+        /// replacements. One budget is zero; the other admits every quote.
+        fn kept_from_the_wake(seed: u64, route: Route, budgets: (Cost, Cost), at: Replaced) {
+            let (first, second) = budgets;
+            let mut world = World::new(seed, first);
+            let old = world.policy.clone();
+            let new = replacement(&old);
+            assert_ne!(
+                (&new.model, &new.instructions, new.max_output),
+                (&old.model, &old.instructions, old.max_output)
+            );
+            assert_ne!(
+                new.instruction_text[0], old.instruction_text[0],
+                "the first byte of a prompt tells the two instruction texts apart"
+            );
+            let calls = [world.model_call(), world.model_call(), world.model_call()];
+            let (store, named) = world.store(route);
+            let [a, b, c] = calls;
+            locked(&world.peers).push_back(vec![a, b, store, c]);
+            assert_eq!(world.worker.pass().did, PassKind::Claimed);
+            if matches!(at, Replaced::Waking) {
+                let unknown = PortErrorKind::OutcomeUnknown;
+                world.runner.fail_next(FailedCall::SubmitDropped, unknown);
+                let prepared = world.worker.pass().did;
+                assert_eq!(prepared, PassKind::Quiet, "{at:?}: an unknown submit");
+                world.worker = world.worker.with_model(new.clone(), second);
+            }
+            assert_eq!(world.worker.pass().did, PassKind::Started, "{at:?}");
+            let what = format!("{route:?}, {at:?}");
+            let opening = world.sent_under(&old, &format!("{what}: the run's first call"));
+            if matches!(at, Replaced::Running) {
+                world.worker = world.worker.with_model(new.clone(), second);
+            }
+            let next = world.sent_under(&old, &format!("{what}: the run's second call"));
+            assert!(
+                next.starts_with(&opening),
+                "{what}: the second request keeps the first whole as its prefix"
+            );
+            world.stored(route, named);
+            let under =
+                format!("{what}: the call under the wait, judged by the budget of the run's wake");
+            judged(&mut world, &old, first, &under);
+            assert_eq!(world.ended(), EndCause::PeerGone);
+
+            world.past_expiry();
+            let calls = [world.model_call(), world.model_call()];
+            let (store, named) = world.store(route);
+            let [d, e] = calls;
+            world.start(vec![d, store, e]);
+            world.sent_under(&new, &format!("{what}: the next run's first call"));
+            world.stored(route, named);
+            let under =
+                format!("{what}: the next run's call under its wait, judged by the new budget");
+            judged(&mut world, &new, second, &under);
+        }
+
+        fn spent_before_the_replacement(seed: u64, route: Route) {
+            let (quotes, charges) = twin(seed, route);
+            let (&[_, q1, q2, _], &[c1, _]) = (&quotes[..], &charges[..]) else {
+                panic!("four quotes and two charges");
+            };
+            assert!(c1 > 0, "the first charge counts in the sum");
+            let budget = c1 + q2 - 1;
+            assert!(q1 <= budget, "the first call fits the budget");
+            let mut world = World::new(seed, cost(budget));
+            let old = world.policy.clone();
+            let new = replacement(&old);
+            let (opening, named) = opening(&mut world, route);
+            world.start(opening);
+            world.sent_under(&old, "the call before the wait");
+            let id = world.stored(route, named);
+            let what = format!("{route:?}: call 1 under the wait and the budget");
+            let answer = world.answered(&what);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            world.worker = world.worker.with_model(new, cost(u64::MAX));
+            world.quiet(&format!(
+                "{route:?}: call 2 passes what call 1 left of the budget of the run's wake"
+            ));
+            world.settle(id, route);
+            world.sent_under(&old, &format!("{route:?}: call 3, once the wait settled"));
+        }
+
+        /// The test replaces the worker's policy and budget after the run's first charged call. It expects
+        /// `Refused(Quiet)` from the second call, whose quote exceeds the wake's remaining budget.
+        #[test]
+        fn a_run_keeps_its_charged_sum_across_a_replacement() {
+            let seed = tod_seed();
+            for route in ROUTES {
+                spent_before_the_replacement(seed, route);
+            }
+        }
+
+        #[test]
+        fn a_run_keeps_the_policy_and_budget_of_its_wake() {
+            let seed = tod_seed();
+            let (none, all) = (cost(0), cost(u64::MAX));
+            for route in ROUTES {
+                for budgets in [(none, all), (all, none)] {
+                    for at in [Replaced::Running, Replaced::Waking] {
+                        kept_from_the_wake(seed, route, budgets, at);
+                    }
+                }
+            }
+        }
+
         #[test]
         fn wait_budget_reads_and_plans_only() {
             let seed = tod_seed();
@@ -1090,6 +1521,29 @@ mod acceptance {
             }
             uncounted(seed);
             read_joins_nothing(seed);
+        }
+
+        /// A step names an absent wait id before another task's wait. The relay refuses the step as
+        /// `WrongTask`, and the next model call loads the absent id.
+        #[test]
+        fn an_absent_wait_before_a_refused_one_stays_joined() {
+            joined_before_a_refusal(tod_seed());
+        }
+
+        /// The store commits a `RegisterWait` or a step that names a wait and returns `Unavailable`. Under a
+        /// zero budget the test expects `Refused(Quiet)` from the run's next model call.
+        #[test]
+        fn a_commit_that_lost_its_answer_leaves_its_wait_joined() {
+            for route in [Route::Register, Route::Step] {
+                lost_commit_answer(tod_seed(), route);
+            }
+        }
+
+        /// After a budgeted model call under its tool's wait, the run probes its own job and reads its log.
+        /// The test expects `Refused(Quiet)` from an effect requested after both reads.
+        #[test]
+        fn a_run_reads_its_own_job_while_it_reads_and_plans() {
+            own_job_read(tod_seed());
         }
     }
 }

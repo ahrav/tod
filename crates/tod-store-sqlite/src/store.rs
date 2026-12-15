@@ -3,8 +3,9 @@
 //! holds the entry the read selected it by. The pending summary uses the index alone to count matching rows and
 //! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE` leaves the handle usable. Any other engine error
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
-//! meets, makes the handle refuse every later commit. A last clock reading above `i64::MAX` makes every later
-//! valid commit on the handle return `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
+//! meets, makes the handle refuse every later commit, as does a failed directory sync at `open` or
+//! `from_connection`. A last clock reading above `i64::MAX` makes every later valid commit on the handle return
+//! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
 
 use rusqlite::types::ValueRef;
@@ -216,7 +217,6 @@ pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
     found.class() == ErrorClass::Busy && idle
 }
 
-/// A read refuses a body version newer than the binary supports; stored-row damage quarantines the handle.
 enum Bad {
     Refused(PortError),
     Damaged,
@@ -224,9 +224,9 @@ enum Bad {
 
 impl SqliteStore {
     /// `fault()` returns the first fault that quarantined the handle. A busy `BEGIN IMMEDIATE` leaves the handle
-    /// usable only if SQLite remains in autocommit mode; any other engine error of a commit, or damage a read
-    /// meets, sets the fault for good. The crate's documentation lists every cause and the reads a quarantined
-    /// handle still answers.
+    /// usable only if SQLite remains in autocommit mode; any other engine error of a commit, damage a read
+    /// meets, or a failed directory sync at `open` or `from_connection` sets the fault for good. The crate's
+    /// documentation lists every cause and the reads a quarantined handle still answers.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
         self.raw().fault
@@ -413,7 +413,7 @@ enum Wanted<'a> {
 }
 
 /// The reader classifies a malformed key as damage at any body level. With a valid key, the reader refuses a
-/// body whose level exceeds the supported level and reports the stored and supported levels. A decoded record
+/// body above its kind's level and reports the stored level and the kind's level. A decoded record
 /// must match the key and the selected entry, and its row version must be positive.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
     let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
@@ -478,8 +478,8 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 
 /// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
-/// task row that `checked` refuses as damage, also a body above the binary's level, since the `meta` row read
-/// in this transaction holds the binary's level.
+/// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
+/// in this transaction holds the binary's form level.
 fn judge(
     connection: &Connection,
     guards: &[Guard],

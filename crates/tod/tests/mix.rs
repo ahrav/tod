@@ -1824,16 +1824,11 @@ mod mix {
                         main();
                     }
                 })*
-                const BUDGET_MAINS: [(&str, fn()); 4] = [$((stringify!($name), $name::run)),*];
+                const BUDGET_MAINS: [(&str, fn()); 1] = [$((stringify!($name), $name::run)),*];
             };
         }
 
-        budget_mains!(
-            burst_intake,
-            recovery_throughput,
-            oldest_pending_age,
-            cost_per_accepted_report
-        );
+        budget_mains!(cost_per_accepted_report);
 
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
@@ -1907,24 +1902,10 @@ mod mix {
 
         #[test]
         fn a_budget_bench_prints_its_one_line() {
-            let lines = [
-                (
-                    "burst_intake",
-                    r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
-                ),
-                (
-                    "recovery_throughput",
-                    r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
-                ),
-                (
-                    "oldest_pending_age",
-                    r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
-                ),
-                (
-                    "cost_per_accepted_report",
-                    r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
-                ),
-            ];
+            let lines = [(
+                "cost_per_accepted_report",
+                r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
+            )];
             let budgets = tod::BUDGETS.map(|(name, _)| name);
             assert_eq!(
                 lines.map(|(name, _)| name),
@@ -2011,7 +1992,7 @@ mod mix {
                 root.join(RECORDS).join(tod_store_sqlite::FILE_NAME),
                 OpenFlags::SQLITE_OPEN_READ_WRITE,
             )
-            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 2"))
+            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 3"))
             .expect("a peer moves the meta row");
             let at = Timestamp::from_millis(START);
             let scope = ScopeId::mint(at, 1).expect("a scope");
@@ -2288,6 +2269,10 @@ mod mix {
         }
 
         impl RecordStore for Watched {
+            fn max_version(&self) -> u64 {
+                self.records.max_version()
+            }
+
             fn now(&self) -> Result<Timestamp, PortError> {
                 let nth = self.log(Call::Now);
                 if self.refuse == Refuse::Now(nth) {

@@ -5,24 +5,26 @@
 //! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
 //! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
 //! write, and `schema_version` is the version of its form. `Task`'s two facts, `exposed` and `read_private`,
-//! stand before the common fields at level 1, which "The rules that keep stored bytes stable" in
-//! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose `Task` layout
-//! predates `exposed` and `read_private`: if the first two `scope` bytes are each 0 or 1, the decoder can read
-//! them as those flags and shift the remaining fields. A field added at a later level stands after
-//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it; the four fields of
-//! `Scope` behind `budget` joined its level 1 shape before the first deployment, as "`Scope` gains four fields in
-//! its level 1 shape" there has it. `Scope`'s `paused_at` stands behind those four at level 1 by the same rule,
-//! so a store whose `Scope` layout predates it is discarded too. Each `new` follows the rule under "What a
-//! record's constructor takes" in `docs/decisions/`.
+//! and its bit `woken` stand before the common fields at level 1, which "The rules that keep stored bytes
+//! stable" in `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose
+//! `Task` layout predates those fields: the decoder reads the first `scope` bytes as the missing flags and
+//! shifts the remaining fields, so an older body reads back as another task or fails to decode. A field added
+//! at a later level stands after `schema_version`, as "The rules that keep stored bytes stable" in
+//! `docs/decisions/` has it; the four fields of `Scope` behind `budget` joined its level 1 shape before the
+//! first deployment, as "`Scope` gains four fields in its level 1 shape" there has it. `Scope`'s `paused_at`
+//! stands behind those four at level 1 by the same rule, so a store whose `Scope` layout predates it is
+//! discarded too. Each `new` follows the rule under "What a record's constructor takes" in `docs/decisions/`.
 
 use super::{
-    Alias, AliasSet, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
-    ContentHash, CorrelationId, Cost, DeliveryId, DestinationId, EventId, EventKind, EventStatus,
-    EvidenceRef, FencingToken, GoalVersion, InstructionVersion, LinkId, LinkKind, ModelVersion,
-    OperationId, OperationState, Origin, PayloadRef, Purpose, Receipt, RunId, SchemaVersion,
-    ScopeId, ScopeName, ScopeState, Serves, Statement, SubjectId, SubjectKind, TaskId, TaskState,
-    Timestamp, TraceId, TraceKind, Trigger, WaitState, WorkerId,
+    Alias, AliasSet, Authority, Budget, CancelRule, Cause, ClaimId, ClaimState, CommitId,
+    CompartmentId, Component, ContentHash, CorrelationId, Cost, DeliveredBy, DeliveryId,
+    DestinationId, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
+    InstructionVersion, Key, LinkId, LinkKind, ModelVersion, OperationId, OperationState, Origin,
+    Outcome, PayloadRef, Purpose, Receipt, RunId, SchemaVersion, ScopeId, ScopeName, ScopeState,
+    Serves, Statement, SubjectId, SubjectKind, TaskId, TaskState, Timestamp, TraceId, TraceKind,
+    Trigger, WaitState, WorkerId,
 };
+use crate::ports::record_store::RecordKind;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// A scope: the bound of a goal, the authority it grants and the budget it may spend, with what it is called
@@ -65,6 +67,10 @@ pub struct Scope {
 /// `delivery_id` is the source and the source's own key, by which a redelivery is recognized. `subjects` are
 /// the subjects the event concerns. `payload_hash` is the hash of the delivered bytes. `task` is the task the
 /// event is bound to, and `correlation_id` the wait correlation the event completes, where it carries one.
+///
+/// `delivered_by` records the event's delivery origin. `DeliveredBy::Unrecorded` leaves open whether a
+/// connection delivered the event. The level 1 body reader and [`Event::new`] set `delivered_by` to
+/// `DeliveredBy::Unrecorded`. `DeliveredBy::Internal` records an internal origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: EventId,
@@ -79,6 +85,7 @@ pub struct Event {
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
     pub schema_version: SchemaVersion,
+    pub delivered_by: DeliveredBy,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -91,7 +98,11 @@ pub struct Event {
 /// task received untrusted content or committed a tool call that may return untrusted content: `bind` created
 /// the task from an event, `read` served it an event or a claim with `untrusted_origin` set, or `run_tool`
 /// committed its call. `read_private` is true once `read` served it a row whose compartment differs from the
-/// task's own. Both start false, and no kernel commit lowers either.
+/// task's own. Both start false, and no kernel commit lowers either. `woken` is true while a wait of the task
+/// settled as the task ran and no park has answered it: `settle_wait` sets it on a `Running` task, and so does a
+/// continuing step that stores a new wait `Completed` beside a completion it does not list. The next park that
+/// commits stores the task `Pending` and clears it. It starts false, every other commit keeps it as read, and it
+/// names no wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -103,6 +114,7 @@ pub struct Task {
     pub lease_expires_at: Option<Timestamp>,
     pub exposed: bool,
     pub read_private: bool,
+    pub woken: bool,
     pub scope: ScopeId,
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
@@ -155,6 +167,34 @@ pub struct Operation {
 /// `run` is the run that took the step and `kind` the step's label. `model_version` and
 /// `instruction_version` name the model and the instructions where the step used them. `payload_ref` points to
 /// the step's bytes and `cost` is what the step spent.
+///
+/// `trace` is the id of the first entry of the logical trace this step belongs to; the entry's own `id` stays its
+/// identity. `cause` is the step's primary cause: `Cause::By` holds the key of the trace entry that caused this
+/// one, or of the stored record the entry's path starts at. `inputs` holds the keys of additional records the
+/// step joined or acted on. `started_at` and `ended_at` use milliseconds. A `None` in `trace`, `started_at`,
+/// `ended_at`, `component` or `outcome`, and an empty `inputs`, each mean that this entry leaves that value
+/// unrecorded.
+///
+/// `Cause::Legacy` marks an entry read from a level 1 body, and only that reader assigns it.
+/// [`TraceEntry::new`] sets `cause` to `Cause::Unrecorded`, the level 2 marker for an unspecified cause. A writer
+/// that records the causal path follows these rules:
+///
+/// - W1. `Cause::Legacy` belongs to the level 1 fill.
+/// - W2. Every entry a verb writes names its primary cause in `cause`: the key of an earlier trace entry, or the
+///   key of the stored record the path starts at.
+/// - W3. Every key in `cause` and `inputs` names a record that is stored when the entry commits, and each
+///   `cause` path visits each entry on that path once.
+/// - W4. A path starts at a stored `Event`.
+/// - W5. For each receipt stored on an operation, an entry has the kind label `receipt` and an `outcome` of
+///   `None` or `Some(Outcome::Completed)`, names that operation in `inputs`, and has the operation's task as its
+///   `task`.
+/// - W6. For each operation that enters `Failed` or `Unknown`, and for each operation that a call left
+///   `Dispatched` and a later call settles, an entry has an `outcome` of `Failed`, names that operation in
+///   `inputs`, and has the operation's task as its `task`. The call that stores the operation's outcome writes
+///   the trace entry; for an attempt left open, the call that settles the attempt writes the trace entry.
+/// - W7. Following `cause` from an entry that stands for a receipt or an error ends at the stored event that
+///   started the operation's task. The terminal event's id matches the id of the event `bind` used to create
+///   the task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEntry {
     pub id: TraceId,
@@ -169,6 +209,13 @@ pub struct TraceEntry {
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
     pub schema_version: SchemaVersion,
+    pub trace: Option<TraceId>,
+    pub cause: Cause,
+    pub inputs: Vec<Key>,
+    pub started_at: Option<Timestamp>,
+    pub ended_at: Option<Timestamp>,
+    pub component: Option<Component>,
+    pub outcome: Option<Outcome>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -252,7 +299,7 @@ impl Scope {
             scope: id,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Scope.level(),
         }
     }
 
@@ -285,7 +332,8 @@ impl Scope {
 }
 
 impl Event {
-    /// Builds a `Pending` event with no subjects, no task and no correlation id.
+    /// Builds a `Pending` event at `RecordKind::Event.level()` with an empty subject list, `None` for the task
+    /// and the correlation id, and `delivered_by` set to `DeliveredBy::Unrecorded`.
     #[must_use]
     pub fn new(
         id: EventId,
@@ -308,7 +356,8 @@ impl Event {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Event.level(),
+            delivered_by: DeliveredBy::Unrecorded,
         }
     }
 }
@@ -333,10 +382,11 @@ impl Task {
             lease_expires_at: None,
             exposed: false,
             read_private: false,
+            woken: false,
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Task.level(),
         }
     }
 
@@ -371,7 +421,7 @@ impl Wait {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Wait.level(),
         }
     }
 }
@@ -398,13 +448,15 @@ impl Operation {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Operation.level(),
         }
     }
 }
 
 impl TraceEntry {
-    /// Builds a trace entry with no model version and no instruction version.
+    /// Builds a trace entry at `RecordKind::TraceEntry.level()` with `None` for the model version and the
+    /// instruction version, `cause` set to `Cause::Unrecorded`, `inputs` empty, and `None` for `trace`,
+    /// `started_at`, `ended_at`, `component` and `outcome`.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
@@ -430,7 +482,14 @@ impl TraceEntry {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::TraceEntry.level(),
+            trace: None,
+            cause: Cause::Unrecorded,
+            inputs: Vec::new(),
+            started_at: None,
+            ended_at: None,
+            component: None,
+            outcome: None,
         }
     }
 }
@@ -452,7 +511,7 @@ impl Subject {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Subject.level(),
         }
     }
 }
@@ -482,7 +541,7 @@ impl Link {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Link.level(),
         }
     }
 }
@@ -512,7 +571,7 @@ impl Claim {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Claim.level(),
         }
     }
 }

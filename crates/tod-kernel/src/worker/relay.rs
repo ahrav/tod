@@ -3,18 +3,20 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::Arc;
 
 use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    self, CorrelationId, Cost, IntakeFailure, Key, OperationState, RunId, TaskId, Wait, WaitState,
+    CorrelationId, Cost, IntakeFailure, Key, OperationState, RunId, TaskId, Wait, WaitState,
 };
 use tod_core::run::{
-    MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest, render_tool_result,
+    MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS, RunRefusal, RunReply, RunRequest,
+    render_tool_result,
 };
 use tod_core::verbs::{
-    EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest, WakeContext,
+    EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest,
 };
 
 use super::{EndCause, RequestKind, Turn};
@@ -33,7 +35,7 @@ enum Refused {
     Ends(EndCause),
 }
 
-/// The host's model policy and wait budget for the runs of one worker.
+/// The host's model policy and wait budget. A run keeps the pair its worker held in the pass that prepared it.
 pub(super) type Policy = (ModelPolicy, Cost);
 
 /// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
@@ -42,6 +44,7 @@ pub(super) type Policy = (ModelPolicy, Cost);
 /// `Open`.
 pub(super) struct Rule {
     run_id: RunId,
+    policy: Option<Arc<Policy>>,
     waits: Vec<Joined>,
     index: BTreeMap<CorrelationId, usize>,
     charged: Cost,
@@ -64,9 +67,10 @@ const fn rest(a: Cost, b: Cost) -> Cost {
 }
 
 impl Rule {
-    pub(super) const fn new(run_id: RunId) -> Self {
+    pub(super) const fn new(run_id: RunId, policy: Option<Arc<Policy>>) -> Self {
         Self {
             run_id,
+            policy,
             waits: Vec::new(),
             index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
@@ -125,7 +129,8 @@ impl Rule {
             | RunRequest::Read(_)
             | RunRequest::RegisterWait(_)
             | RunRequest::ModelCall(_)
-            | RunRequest::JobRead { .. } => false,
+            | RunRequest::JobRead { .. }
+            | RunRequest::RowKeys { .. } => false,
         };
         if !held {
             return Ok(());
@@ -137,7 +142,6 @@ impl Rule {
         }
     }
 
-    /// While a joined wait is `Open`, `call` returns `Ok(Ok(ModelOutcome::OverLimit))` for a zero budget.
     fn call(
         &mut self,
         kernel: &Kernel,
@@ -146,8 +150,9 @@ impl Rule {
         bytes: &[u8],
     ) -> Result<Result<ModelOutcome, KernelError>, RunRefusal> {
         if !self.reload(kernel, lease.task)? {
-            let limit = Cost::from_billionths(u64::MAX);
-            return Ok(kernel.model_call(lease, self.run_id, model, bytes, limit));
+            let limit = Some(Cost::from_billionths(u64::MAX));
+            let (outcome, _) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);
+            return Ok(outcome);
         }
         let limit = (budget.billionths() > 0).then(|| rest(*budget, self.charged));
         let (outcome, charge) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);
@@ -163,7 +168,6 @@ pub(super) fn relay(
     kernel: &Kernel,
     lease: &Lease,
     request: RunRequest,
-    policy: Option<&Policy>,
     rule: &mut Rule,
 ) -> Result<Answer, EndCause> {
     let task = lease.task;
@@ -187,10 +191,11 @@ pub(super) fn relay(
             RunRequest::RequestEffect(effect) => effect_request(kernel, lease, effect, &mut turn),
             RunRequest::RunTool(tool) => joined(rule, kernel.run_tool(lease, tool)),
             RunRequest::AskPerson(question) => joined(rule, kernel.ask_person(lease, question)),
-            RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, policy, rule, &mut then),
+            RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, rule, &mut then),
             RunRequest::JobRead { job, from, max } => {
                 job_read(kernel, lease, (job, from, max), rule)
             }
+            RunRequest::RowKeys { after } => row_keys(kernel, task, after.as_ref()),
         },
     };
     let refusal = match answered {
@@ -256,6 +261,7 @@ const fn kind_of(request: &RunRequest) -> RequestKind {
         RunRequest::AskPerson(_) => RequestKind::AskPerson,
         RunRequest::ModelCall(_) => RequestKind::ModelCall,
         RunRequest::JobRead { .. } => RequestKind::JobRead,
+        RunRequest::RowKeys { .. } => RequestKind::RowKeys,
     }
 }
 
@@ -283,57 +289,50 @@ fn owned(
     Ok(())
 }
 
-/// A context whose stored rows would pass one frame is refused, and the run reads its rows by `read`.
+/// A context whose stored rows would pass one frame is refused. The run pages the keys of those rows by
+/// `RunRequest::RowKeys` and reads each row by `read`.
 fn context(kernel: &Kernel, task: TaskId) -> Result<RunReply, Refused> {
-    let wake = verb(kernel.wake_context(task))?;
-    if fits(&wake) {
-        Ok(RunReply::WakeContext(wake))
-    } else {
-        Err(Refused::ByRelay(RunRefusal::TooLarge))
+    match verb(kernel.wake_context_within(task, MAX_FRAME_BODY_LEN))? {
+        Some(wake) => Ok(RunReply::WakeContext(wake)),
+        None => Err(Refused::ByRelay(RunRefusal::TooLarge)),
     }
 }
 
-/// The sum of the stored bodies of the context's task, operations and waits is at most the frame's bound.
-fn fits(wake: &WakeContext) -> bool {
-    let operations = wake.operations.iter().cloned().map(Record::Operation);
-    let waits = wake.waits.iter().cloned().map(Record::Wait);
-    let rows = std::iter::once(Record::Task(wake.task.clone())).chain(operations.chain(waits));
-    let mut sum = 0_usize;
-    for row in rows {
-        match records::encode(&row) {
-            Ok(body) => sum = sum.saturating_add(body.len()),
-            Err(_) => return false,
-        }
-        if sum > MAX_FRAME_BODY_LEN {
-            return false;
-        }
+/// `row_keys` treats `after` as an exclusive cursor: the reply starts with the next key.
+fn row_keys(kernel: &Kernel, task: TaskId, after: Option<&Key>) -> Result<RunReply, Refused> {
+    match verb(kernel.row_keys(task, after, MAX_ROW_KEYS))? {
+        Some((keys, more)) => Ok(RunReply::RowKeys { keys, more }),
+        None => Err(Refused::ByRelay(RunRefusal::Invalid)),
     }
-    true
 }
 
 fn model(
     kernel: &Kernel,
     lease: &Lease,
     bytes: &[u8],
-    policy: Option<&Policy>,
     rule: &mut Rule,
     then: &mut Option<EndCause>,
 ) -> Result<RunReply, Refused> {
-    let Some(policy) = policy else {
+    let Some(policy) = rule.policy.clone() else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let outcome = rule
-        .call(kernel, lease, policy, bytes)
+        .call(kernel, lease, &policy, bytes)
         .map_err(Refused::ByRelay)?;
     match outcome {
         Ok(ModelOutcome::Answered { output, stop, .. }) => {
-            if stop == StopReason::Refused {
-                *then = Some(EndCause::ModelRefused);
-            }
             // At the frame limit, postcard uses one tag byte and a three-byte length for Model(Vec<u8>).
             const MAX_MODEL_BYTES: usize = MAX_FRAME_BODY_LEN - 4;
             const { assert!(MAX_MODEL_BYTES >= 1 << 14 && MAX_MODEL_BYTES < 1 << 21) };
-            Ok(if output.len() <= MAX_MODEL_BYTES {
+            let fits = output.len() <= MAX_MODEL_BYTES;
+            if stop == StopReason::Refused {
+                *then = Some(if fits {
+                    EndCause::ModelRefused
+                } else {
+                    EndCause::AnswerFailed
+                });
+            }
+            Ok(if fits {
                 RunReply::Model(output)
             } else {
                 RunReply::Refused(RunRefusal::Invalid)

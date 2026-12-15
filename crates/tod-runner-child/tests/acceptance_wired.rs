@@ -25,13 +25,13 @@ mod acceptance {
         };
         use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
         use tod_core::records::{
-            CompartmentId, ContentHash, CorrelationId, OperationId, OperationState, ScopeId,
-            TaskState, WaitState, encode,
+            CompartmentId, ContentHash, CorrelationId, EventStatus, Key, OperationId,
+            OperationState, ScopeId, TaskState, WaitState, encode,
         };
-        use tod_core::run::{RunRefusal, RunReply, RunRequest};
+        use tod_core::run::{MAX_ROW_KEYS, RunRefusal, RunReply, RunRequest};
         use tod_core::trace::TraceLabel;
-        use tod_core::verbs::{Step, StepEnd, ToolRequest};
-        use tod_kernel::{EndCause, KernelError, PassKind};
+        use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest};
+        use tod_kernel::{EndCause, KernelError, PassKind, RequestKind};
         use tod_runner_child::Launch;
 
         use crate::peer::{self, Draws, GRACE, Hook, Part, Peer};
@@ -48,6 +48,11 @@ mod acceptance {
         const WIDE_ROLE: &str = "wide-";
         /// The canary role asks a tool call, a model call and the reporting tool call.
         const CANARY_ROLE: &str = "canary";
+        const PAGED: &str = "child_refused_too_large_pages_its_row_keys_and_reads_a_row";
+        const PAGING_ROLE: &str = "paging";
+        const MIXED: &str = "child_pages_rows_of_other_states_in_key_order";
+        const PAGING_MIXED_ROLE: &str = "paging-mixed";
+        const STRICT: &str = "unarmed_comparison_fails_at_a_lost_peer";
 
         fn roles(role: &str, seed: u64) -> Part {
             match role {
@@ -64,6 +69,11 @@ mod acceptance {
                     });
                     Part::Script(Box::new(CanaryPeer::new(seed, hits, frames)), hook)
                 }
+                PAGING_ROLE => Part::script(PagingPeer::default()),
+                PAGING_MIXED_ROLE => Part::script(PagingPeer {
+                    small: true,
+                    ..PagingPeer::default()
+                }),
                 other => {
                     let wide = other.strip_prefix(WIDE_ROLE);
                     if let Some(waits) = wide.and_then(|count| count.parse().ok()) {
@@ -372,6 +382,43 @@ mod acceptance {
             );
         }
 
+        /// The test expects `finish_all` to panic with `an unarmed wrapped run ended PeerGone`.
+        #[test]
+        fn unarmed_comparison_fails_at_a_lost_peer() {
+            peer::play(roles);
+            let seed = peer::seed();
+            let labels = vec!["task-0".to_owned()];
+            let behind_the_effect = 4;
+            let killed = launch(STRICT, &world::kill_role(behind_the_effect), seed);
+            let mut wired = Wired::new(World::new(seed, &labels), killed);
+            let driven = std::panic::catch_unwind(AssertUnwindSafe(|| wired.finish_all()));
+            let payload = driven.expect_err("the comparison's drive fails at the lost peer");
+            let text = payload.downcast_ref::<String>().map(String::as_str);
+            assert_eq!(
+                text,
+                Some("an unarmed wrapped run ended PeerGone"),
+                "the drive names the end it met"
+            );
+            assert_eq!(
+                wired.starts, 1,
+                "the drive starts no run behind the lost peer"
+            );
+            let (_, task) = wired.world.tasks[0];
+            let row = wired.world.task(task);
+            assert_eq!(
+                row.state,
+                TaskState::Running,
+                "the task stays under its lease"
+            );
+            let expiry = row.lease_expires_at.expect("a leased task").as_millis();
+            assert!(
+                wired.world.now() < expiry,
+                "the store's clock stands before the lease's expiry"
+            );
+            let writes = wired.world.ports.destination().writes(&world::tracker());
+            assert_eq!(writes.len(), 1, "the lost peer's effect stands written");
+        }
+
         struct WidePeer {
             waits: usize,
             asked: u8,
@@ -447,6 +494,299 @@ mod acceptance {
                 "the child read the whole context in one frame, then the refusal too large"
             );
             assert_eq!(wired.world.task(task).state, TaskState::Done);
+        }
+
+        fn keys_hash(keys: &[Key]) -> ContentHash {
+            ContentHash::of(format!("{keys:?}").as_bytes())
+        }
+
+        /// The paging role's script. Refused too large, it pages the keys of its task's rows and reads the row
+        /// of the last wait among them. The effect payload starts with two little-endian `u32` counts (keys, then
+        /// pages), followed by `keys_hash(&self.keys)` in page order and `encode(row)`. The peer finishes with
+        /// the events among the keys marked handled. With `small` set, it pages after a served wake context and
+        /// parks.
+        #[derive(Default)]
+        struct PagingPeer {
+            keys: Vec<Key>,
+            pages: u32,
+            stage: u8,
+            small: bool,
+        }
+
+        impl ScriptedPeer for PagingPeer {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                let stage = self.stage;
+                self.stage += 1;
+                match (stage, reply) {
+                    (0, None) => PeerMove::Ask(RunRequest::WakeContext),
+                    (1, Some(RunReply::Refused(RunRefusal::TooLarge))) if !self.small => {
+                        PeerMove::Ask(RunRequest::RowKeys { after: None })
+                    }
+                    (1, Some(RunReply::WakeContext(_))) if self.small => {
+                        PeerMove::Ask(RunRequest::RowKeys { after: None })
+                    }
+                    (2, Some(RunReply::RowKeys { keys, more })) => {
+                        self.keys.extend(keys.iter().cloned());
+                        self.pages += 1;
+                        if *more {
+                            self.stage = 2;
+                            let after = self.keys.last().cloned();
+                            return PeerMove::Ask(RunRequest::RowKeys { after });
+                        }
+                        let mut newest = self.keys.iter().rev();
+                        let last = newest.find(|key| matches!(key, Key::Wait(_)));
+                        last.map_or(PeerMove::Exit, |key| {
+                            PeerMove::Ask(RunRequest::Read(key.clone()))
+                        })
+                    }
+                    (3, Some(RunReply::Record(row @ Record::Wait(_)))) => {
+                        let count = u32::try_from(self.keys.len()).expect("a count of keys");
+                        let body = encode(row).expect("a served row encodes");
+                        let hash = keys_hash(&self.keys);
+                        let fields = [
+                            &count.to_le_bytes()[..],
+                            &self.pages.to_le_bytes(),
+                            hash.as_bytes(),
+                            &body,
+                        ];
+                        let (kind, tracker) = (world::comment(), world::tracker());
+                        let effect = EffectRequest::new(kind, tracker, fields.concat());
+                        PeerMove::Ask(RunRequest::RequestEffect(effect))
+                    }
+                    (4, Some(RunReply::Effect(_, OperationState::Confirmed))) => {
+                        let events = self.keys.iter().filter_map(|key| match key {
+                            Key::Event(id) => Some(*id),
+                            _ => None,
+                        });
+                        let then = if self.small {
+                            StepEnd::Park
+                        } else {
+                            StepEnd::Finish
+                        };
+                        let step = Step::new(events.collect(), vec![], vec![], then);
+                        PeerMove::Ask(RunRequest::CommitStep(step))
+                    }
+                    _ => PeerMove::Exit,
+                }
+            }
+        }
+
+        /// A real child whose context is one byte past the frame bound receives the refusal too large, pages
+        /// the keys of its task's rows through real frames, reads a stored row by a key of the pages and
+        /// finishes the task with the event of the pages handled.
+        #[test]
+        fn child_refused_too_large_pages_its_row_keys_and_reads_a_row() {
+            peer::play(roles);
+            let seed = peer::seed();
+            let world = World::new(seed, &["paged-task".to_owned()]);
+            let (_, task) = world.tasks[0];
+            let mut wired = Wired::new(world, launch(PAGED, TASK_ROLE, seed));
+            let mut filled = None;
+            wired.drive(|wired, did| match did {
+                PassKind::Claimed => {
+                    let (count, last) = wired.world.fill_frame(task);
+                    wired.world.lengthen(last.clone());
+                    wired.runner.set_launch(launch(PAGED, PAGING_ROLE, seed));
+                    filled = Some((count, last.correlation_id));
+                    false
+                }
+                PassKind::Started => true,
+                other => panic!("the wake starts a run: {other:?}"),
+            });
+            let (waits, longer) = filled.expect("the claim's pass filled the frame");
+            let listed = wired.world.context_keys(task);
+            let events = wired.world.rows(RecordKind::Event);
+            let pending = |row: &&Record| {
+                matches!(row, Record::Event(event)
+                    if event.task == Some(task) && event.status == EventStatus::Pending)
+            };
+            assert_eq!(
+                events.iter().filter(pending).count(),
+                1,
+                "the task's goal event stands pending: {events:?}"
+            );
+            let keys = 1 + 1 + waits + 1;
+            assert_eq!(listed.len(), keys, "the stored rows of the task's context");
+            let pages = keys.div_ceil(MAX_ROW_KEYS);
+            assert!(pages >= 3, "the keys cross in full pages: {keys} keys");
+            let mut turns = Vec::new();
+            let end = wired.drive(|_, did| {
+                if let PassKind::Relayed(turn) = did {
+                    turns.push((turn.request, turn.refused.clone()));
+                }
+                matches!(did, PassKind::Ended(_))
+            });
+            assert_eq!(
+                end,
+                PassKind::Ended(EndCause::Finished),
+                "the child paged its keys, read a row and finished: {turns:?}"
+            );
+            let mut relayed = vec![RequestKind::WakeContext];
+            relayed.extend(std::iter::repeat_n(RequestKind::RowKeys, pages));
+            relayed.extend([RequestKind::Read, RequestKind::RequestEffect]);
+            let relayed: Vec<_> = relayed.into_iter().map(|kind| (kind, None)).collect();
+            assert_eq!(
+                turns, relayed,
+                "the refused context, each page, the read and the effect"
+            );
+            let Some(row @ Record::Wait(_)) = wired.world.row(&Key::Wait(longer)) else {
+                panic!("the lengthened wait stands");
+            };
+            let body = encode(&row).expect("a stored row encodes");
+            let count = u32::try_from(keys).expect("a count of keys");
+            let pages = u32::try_from(pages).expect("a count of pages");
+            let hash = keys_hash(&listed);
+            let fields = [
+                &count.to_le_bytes()[..],
+                &pages.to_le_bytes(),
+                hash.as_bytes(),
+                &body,
+            ];
+            let writes = wired.world.ports.destination().writes(&world::tracker());
+            let [write] = &writes[..] else {
+                panic!("the child's one effect is written: {} writes", writes.len());
+            };
+            assert_eq!(
+                write.payload(),
+                fields.concat(),
+                "the effect carries the count of the keys the child paged, the count of its pages, the \
+                 hash of the keys in the order the child decoded them, which is the stored rows' key \
+                 order part by part, and the stored body of the row it read by the last wait's key"
+            );
+            let events = wired.world.rows(RecordKind::Event);
+            let handled = |row: &&Record| {
+                matches!(row, Record::Event(event)
+                    if event.task == Some(task) && event.status == EventStatus::Handled)
+            };
+            assert_eq!(
+                (
+                    events.iter().filter(handled).count(),
+                    events.iter().filter(pending).count()
+                ),
+                (1, 0),
+                "the finish handled the event whose key the pages listed"
+            );
+            assert_eq!(wired.world.task(task).state, TaskState::Done);
+        }
+
+        /// The fixture includes a handled event to exercise event filtering during paging. The test expects
+        /// the effect payload to carry the hash of the filtered keys in stored row order.
+        #[test]
+        fn child_pages_rows_of_other_states_in_key_order() {
+            peer::play(roles);
+            let seed = peer::seed();
+            let world = World::new(seed, &["mixed-task".to_owned()]);
+            let (_, task) = world.tasks[0];
+            let mut wired = Wired::new(world, launch(MIXED, TASK_ROLE, seed));
+            let mut stored = None;
+            wired.drive(|wired, did| match did {
+                PassKind::Claimed => {
+                    let parts = wired.world.mix(task);
+                    let handled = wired.world.handled_event(task);
+                    wired
+                        .runner
+                        .set_launch(launch(MIXED, PAGING_MIXED_ROLE, seed));
+                    stored = Some((parts, handled));
+                    false
+                }
+                PassKind::Started => true,
+                other => panic!("the wake starts a run: {other:?}"),
+            });
+            let ((operations, waits), handled) = stored.expect("the claim's pass stored the rows");
+            let world = &wired.world;
+            let states = operations.iter().map(|key| match world.row(key) {
+                Some(Record::Operation(operation)) => operation.state,
+                other => panic!("{other:?} under an operation key"),
+            });
+            let states: Vec<_> = states.collect();
+            assert_eq!(
+                states,
+                [OperationState::Confirmed, OperationState::Failed],
+                "in key order the failed operation follows the confirmed one; a context ranks it first"
+            );
+            let states = waits.iter().map(|key| match world.row(key) {
+                Some(Record::Wait(wait)) => wait.state,
+                other => panic!("{other:?} under a wait key"),
+            });
+            let states: Vec<_> = states.collect();
+            assert_eq!(
+                states,
+                [WaitState::Cancelled, WaitState::Open, WaitState::Cancelled],
+                "in key order the open wait stands between the cancelled ones; a context lists it first"
+            );
+            let listed = world.context_keys(task);
+            let rows = [vec![Key::Task(task)], operations, waits.clone()].concat();
+            assert_eq!(
+                listed[..rows.len()],
+                rows[..],
+                "the stored rows, part by part"
+            );
+            let [Key::Event(_)] = &listed[rows.len()..] else {
+                panic!("one pending event stands behind the waits: {listed:?}");
+            };
+            assert!(
+                !listed.contains(&handled),
+                "the handled event is no key of a page"
+            );
+            let mut turns = Vec::new();
+            let end = wired.drive(|_, did| {
+                if let PassKind::Relayed(turn) = did {
+                    turns.push((turn.request, turn.refused.clone()));
+                }
+                matches!(did, PassKind::Ended(_))
+            });
+            assert_eq!(
+                end,
+                PassKind::Ended(EndCause::Parked),
+                "the child paged its keys, read a row and parked: {turns:?}"
+            );
+            let relayed = [
+                RequestKind::WakeContext,
+                RequestKind::RowKeys,
+                RequestKind::Read,
+                RequestKind::RequestEffect,
+            ];
+            let relayed: Vec<_> = relayed.into_iter().map(|kind| (kind, None)).collect();
+            assert_eq!(
+                turns, relayed,
+                "the context, one page, the read and the effect"
+            );
+            let last = waits.last().expect("a stored wait");
+            let Some(row @ Record::Wait(_)) = wired.world.row(last) else {
+                panic!("the last wait stands");
+            };
+            let body = encode(&row).expect("a stored row encodes");
+            let count = u32::try_from(listed.len()).expect("a count of keys");
+            let hash = keys_hash(&listed);
+            let fields = [
+                &count.to_le_bytes()[..],
+                &1_u32.to_le_bytes(),
+                hash.as_bytes(),
+                &body,
+            ];
+            let writes = wired.world.ports.destination().writes(&world::tracker());
+            let [write] = &writes[..] else {
+                panic!("the child's one effect is written: {} writes", writes.len());
+            };
+            assert_eq!(
+                write.payload(),
+                fields.concat(),
+                "the effect carries the count of the keys the child paged, one page, the hash of the \
+                 keys in the order the child decoded them, which is the stored rows' key order part by \
+                 part with the handled event left out, and the stored body of the last wait's row"
+            );
+            let events = wired.world.rows(RecordKind::Event);
+            let of_task = events.iter().filter_map(|row| match row {
+                Record::Event(event) if event.task == Some(task) => Some(event.status),
+                _ => None,
+            });
+            let statuses: Vec<_> = of_task.collect();
+            assert_eq!(
+                statuses,
+                [EventStatus::Handled; 2],
+                "the park handled the one event whose key the page listed"
+            );
+            assert_eq!(wired.world.task(task).state, TaskState::Waiting);
         }
 
         /// The canary of `seed`: a text that both the host and the peer derive from the seed alone.

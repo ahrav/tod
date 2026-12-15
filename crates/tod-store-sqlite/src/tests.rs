@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,6 +29,14 @@ const THIRD_STEP: &str = "CREATE INDEX later_id ON later (id);";
 const IGNORING_STEP: &str =
     "CREATE TRIGGER meta_kept BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;";
 
+const LEVEL_KEEPING_STEP: &str =
+    "CREATE TRIGGER meta_level_kept BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(IGNORE); END;";
+
+const LEVEL_REFUSING_STEP: &str =
+    "CREATE TRIGGER meta_level_refused BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(ABORT, 'the level stays'); END;";
+
 const DEFERRED_VIOLATION: &str = "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
 CREATE TABLE child (parent INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) STRICT;
 INSERT INTO child SELECT kind FROM record;";
@@ -47,14 +55,19 @@ mod scratch;
 static CASES: std::sync::Mutex<Vec<(PathBuf, scratch::Scratch)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Each case's own directory holds one store directory, `store`, which `remove` takes.
-fn fresh(name: &str) -> PathBuf {
+/// The unit tests' directory, under which each case makes its own.
+fn unit_parent() -> PathBuf {
     let parent = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/tod-store-sqlite-unit"
     ));
     fs::create_dir_all(&parent).expect("make the unit tests' directory");
-    let mut case = scratch::Scratch::new(&parent, name);
+    parent
+}
+
+/// Each case's own directory holds one store directory, `store`, which `remove` takes.
+fn fresh(name: &str) -> PathBuf {
+    let mut case = scratch::Scratch::new(&unit_parent(), name);
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let store = case.store("store");
     cases().push((store.clone(), case));
@@ -89,9 +102,42 @@ fn clock() -> HostClock {
     Arc::new(system_clock)
 }
 
+type Made = (PathBuf, PathBuf, (u64, u64));
+
+/// Each `MADE` entry stores `dir` as supplied, `FILE_NAME` under the canonicalized `dir`, and the device and
+/// inode of that file.
+static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+
+fn identity(path: &std::path::Path) -> (u64, u64) {
+    let found = fs::symlink_metadata(path).expect("read the store file's metadata");
+    (found.dev(), found.ino())
+}
+
+pub(super) fn record_file(dir: &std::path::Path, path: PathBuf, file: fs::Metadata) {
+    MADE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dir.to_owned(), path, (file.dev(), file.ino())));
+}
+
 fn connect(dir: &std::path::Path) -> Connection {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open the store file")
+    let recorded = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(named, ..)| named == dir)
+        .map(|(_, path, found)| (path.clone(), *found));
+    let (path, found) = recorded.expect("a recorded store file");
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(&path, flags).expect("open the store file");
+    assert_eq!(
+        identity(&path),
+        found,
+        "the store file's name holds the file the case made"
+    );
+    connection
 }
 
 type Row = (i64, Vec<u8>, i64, Vec<u8>);
@@ -152,7 +198,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (3, (1, 3, 1, MARK)));
+    assert_eq!((user_version, meta), (3, (1, 3, 2, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -179,6 +225,11 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
         .expect("make the store directory");
     let file = dir.join(FILE_NAME);
     let connection = Connection::open(&file).expect("create the store file");
+    record_file(
+        &dir,
+        fs::canonicalize(&file).expect("resolve the store file"),
+        fs::symlink_metadata(&file).expect("stat the store file"),
+    );
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("set 0600");
     connection
         .execute_batch("PRAGMA journal_mode = WAL")
@@ -232,7 +283,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 2, 1, MARK));
+    assert_eq!(before.2, (1, 2, 2, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 2");
@@ -550,7 +601,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (4, (1, 4, 1, MARK)));
+    assert_eq!((moved.1, moved.2), (4, (1, 4, 2, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -561,7 +612,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((4, 1)),
+        Ok((4, 2)),
         "the store already at layout 4 needs no step"
     );
     assert_eq!(
@@ -578,8 +629,234 @@ fn migrate_judges_the_store_under_the_write_lock() {
         unchanged,
         "the data version follows another connection's commit"
     );
+    stale
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let lowered = data_version();
+    let raised =
+        migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
+    assert_eq!(
+        raised,
+        Ok((4, 2)),
+        "a store lowered to level 1 with no pending step is raised"
+    );
+    assert_eq!(state(&connect(&dir)).2, (1, 4, 2, MARK + 1));
+    assert_ne!(data_version(), lowered, "the raise commits");
     drop((stale, writer));
     remove(&dir);
+}
+
+#[test]
+fn the_raise_runs_inside_the_migration_s_write_transaction() {
+    let dir = fresh("raise-in-the-migration");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let mut connection = connect(&dir);
+    let statements = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let traced = Arc::clone(&statements);
+    connection
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+                if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                    traced
+                        .lock()
+                        .expect("the trace")
+                        .push(sql.trim().to_owned());
+                }
+            }),
+        )
+        .expect("install the trace");
+    let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+    let seen = statements.lock().expect("the trace").clone();
+    assert!(
+        raise_in_one_transaction(&seen),
+        "one raise, with the meta row read before and after it, stands in one write transaction: {seen:#?}"
+    );
+    let planted = [
+        "BEGIN IMMEDIATE",
+        "SELECT layout, form_level FROM main.meta WHERE id = 1",
+        "ROLLBACK;",
+        layout::RAISE,
+        "/* again */ BEGIN;",
+        "SELECT layout, form_level FROM main.meta WHERE id = 1",
+        "COMMIT",
+    ]
+    .map(String::from);
+    assert!(
+        !raise_in_one_transaction(&planted),
+        "a raise between a rollback and a second begin stands outside the checked transaction"
+    );
+    drop(store);
+    assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+    remove(&dir);
+}
+
+fn leading_keyword(sql: &str) -> String {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if let Some(line) = rest.strip_prefix("--") {
+            rest = line.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            rest = block.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            break;
+        }
+    }
+    rest.chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn raise_in_one_transaction(seen: &[String]) -> bool {
+    let raises: Vec<usize> = (0..seen.len())
+        .filter(|&at| seen[at].starts_with("UPDATE main.meta SET form_level"))
+        .collect();
+    let [raise] = raises[..] else {
+        return false;
+    };
+    let Some(begin) = seen[..raise]
+        .iter()
+        .rposition(|sql| leading_keyword(sql) == "BEGIN" && sql.contains("IMMEDIATE"))
+    else {
+        return false;
+    };
+    let Some(after) = seen[raise..]
+        .iter()
+        .position(|sql| leading_keyword(sql) == "COMMIT")
+    else {
+        return false;
+    };
+    let commit = raise + after;
+    let reads_meta = |sql: &String| sql.contains("FROM main.meta");
+    let controls = |sql: &String| {
+        ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
+            .contains(&leading_keyword(sql).as_str())
+    };
+    !seen[begin + 1..commit].iter().any(controls)
+        && seen[begin..raise].iter().any(reads_meta)
+        && seen[raise..commit].iter().any(reads_meta)
+}
+
+#[test]
+fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
+    let (dir, held) = store_with_rows("level-kept");
+    let steps = after_steps(&[LEVEL_KEEPING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let ignored = connect(&dir)
+        .execute(layout::RAISE, [layout::FORM_LEVEL])
+        .expect("an ignored raise");
+    assert_eq!(ignored, 0, "the step's trigger keeps the level");
+    assert_eq!(state(&connect(&dir)), before);
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(OpenError::setting(PENDING_STEPS)),
+        "the last check refuses a store left below this binary's level"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a kept level"),
+        OpenError::setting(PENDING_STEPS)
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
+    remove(&dir);
+}
+
+#[test]
+fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
+    let (dir, held) = store_with_rows("level-refused");
+    let steps = after_steps(&[LEVEL_REFUSING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let refused = OpenError::Failed {
+        step: PENDING_STEPS,
+        class: ErrorClass::Other,
+        code: rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
+    };
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(refused.clone()),
+        "the raise's own engine error carries the step text"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a refused raise"),
+        refused
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
+    remove(&dir);
+}
+
+#[test]
+fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
+    for close_checkpoint in [false, true] {
+        let dir = fresh(&format!("chunked-raise-{close_checkpoint}"));
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        connect(&dir)
+            .execute_batch("UPDATE meta SET form_level = 1")
+            .expect("lower the form level");
+        let connection = connect(&dir);
+        let page: i64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("read the page size");
+        let mut chunk = i32::try_from(page).expect("a page size fits an i32") + 1;
+        connection
+            .file_control(
+                Some(rusqlite::MAIN_DB),
+                rusqlite::FileControl::ChunkSize(&mut chunk),
+            )
+            .expect("set a chunk size");
+        connection
+            .execute_batch("PRAGMA wal_autocheckpoint = 1")
+            .expect("checkpoint at every frame");
+        connection
+            .set_db_config(
+                DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                !close_checkpoint,
+            )
+            .expect("set the close checkpoint");
+        let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+        assert_eq!(
+            state(&connect(&dir)).2.2,
+            2,
+            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 2"
+        );
+        drop(store);
+        let len = fs::metadata(dir.join(FILE_NAME))
+            .expect("read the main file's length")
+            .len();
+        assert_eq!(
+            len % u64::try_from(page).expect("a positive page size"),
+            0,
+            "close checkpoint {close_checkpoint}: the main file holds whole pages"
+        );
+        drop(SqliteStore::open(&dir, clock()).expect("a plain open"));
+        assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+        remove(&dir);
+    }
 }
 
 /// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it
@@ -653,6 +930,28 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
 }
 
 #[test]
+fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("long-journal-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join("s".repeat(252));
+    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    let code = fs::symlink_metadata(super::sidecar(&main, "-journal"))
+        .expect_err("a journal name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    assert_eq!(
+        super::preflight(&main),
+        Err(OpenError::Failed {
+            step: "refuse a rollback journal beside the store file",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
+    fs::remove_file(&main).expect("remove the long name");
+    remove(&dir);
+}
+
+#[test]
 fn attachment_lookup_error_is_not_an_absent_database() {
     let err = String::from_utf8(vec![255]).unwrap_err().utf8_error();
     assert_eq!(
@@ -719,7 +1018,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 2, 1, 0),
+        (1, 2, 2, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -999,7 +1298,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     let edits = [
         "DELETE FROM meta",
         "UPDATE meta SET layout = 3",
-        "UPDATE meta SET form_level = 2",
+        "UPDATE meta SET form_level = 3",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
     ];
@@ -2095,8 +2394,6 @@ mod adapter {
         }
     }
 
-    /// A task body whose tag is above the binary's level is `Refused` by a read, which quarantines nothing, and
-    /// is damage to a fence, which quarantines the handle at the guard and applies nothing.
     #[test]
     fn a_newer_task_body_under_a_fence_is_damage() {
         let owner = task(1);
@@ -2578,17 +2875,9 @@ mod teardown {
     use std::time::SystemTime;
 
     use super::scratch::Scratch;
+    use super::unit_parent as parent;
 
     const SENTINEL: &[u8] = b"a store file outside the case";
-
-    fn parent() -> PathBuf {
-        let parent = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tod-store-sqlite-unit"
-        ));
-        fs::create_dir_all(&parent).expect("make the unit tests' directory");
-        parent
-    }
 
     fn message(run: impl FnOnce()) -> String {
         let panic = catch_unwind(AssertUnwindSafe(run)).expect_err("the call fails the case");
@@ -2732,6 +3021,918 @@ mod teardown {
             Scratch::new(&parent(), "../escape");
         });
         assert!(refused.contains("names no single entry"), "{refused}");
+        case.remove();
+    }
+
+    #[test]
+    fn a_planted_entry_that_left_its_name_or_changed_its_type_stops_teardown_before_any_unlink() {
+        for (link_recorded, replaced) in [(true, true), (false, true), (true, false)] {
+            let mut case = Scratch::new(&parent(), "teardown-changed-planted");
+            let root = case.path().to_path_buf();
+            let first = root.join("first");
+            fs::File::create_new(&first).expect("make a regular file");
+            case.planted("first");
+            let (planted, other) = (root.join("planted"), root.join("other"));
+            let (link, file) = if link_recorded {
+                (&planted, &other)
+            } else {
+                (&other, &planted)
+            };
+            symlink(&first, link).expect("make a link");
+            fs::File::create_new(file).expect("make a second regular file");
+            case.planted("planted");
+            let (from, stands) = if replaced {
+                (&other, &planted)
+            } else {
+                (&planted, &other)
+            };
+            fs::rename(from, stands).expect("move one entry to the other's name");
+            let refused = message(move || case.remove());
+            assert!(
+                refused.contains(&planted.display().to_string()),
+                "{refused}"
+            );
+            let found = fs::symlink_metadata(stands).expect("the moved entry stands");
+            assert_eq!(
+                found.is_symlink(),
+                link_recorded != replaced,
+                "the moved entry keeps its type"
+            );
+            assert!(first.is_file(), "the entry planted first stands");
+            fs::remove_file(stands).expect("remove the moved entry");
+            fs::remove_file(&first).expect("remove the first entry");
+            fs::remove_dir(&root).expect("remove the case directory");
+        }
+    }
+}
+
+/// The directory syncs of `create`, `open` and `from_connection`, reached through their private bodies with
+/// recording or failing functions, or a socket in place of a handle.
+mod directory_sync {
+    use std::cell::RefCell;
+    use std::fs::{self, File};
+    use std::io::{Error, Result};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+
+    use super::scratch::Scratch;
+    use super::{clock, connect, fresh, layout, remove, subject};
+    use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
+
+    const DIR_SYNC: &str = "sync the store directory";
+    const PARENT_SYNC: &str = "sync the store directory's parent";
+
+    /// The case's new directory under the unit tests' directory.
+    fn case(name: &str) -> Scratch {
+        Scratch::new(&super::unit_parent(), name)
+    }
+
+    fn socket() -> File {
+        let (kept, _peer) = UnixStream::pair().expect("a socket pair");
+        File::from(OwnedFd::from(kept))
+    }
+
+    /// A path that `create` opened, whether the directory it makes and the first entry inside it stood then,
+    /// and the descriptor the open returned.
+    type Opened = (PathBuf, bool, bool, i32);
+
+    type Synced = (i32, bool, bool, bool);
+
+    /// The lock belongs to the open file description and persists until its last descriptor closes.
+    fn open_locked(path: &Path) -> Result<File> {
+        let handle = File::open(path)?;
+        handle.try_lock()?;
+        Ok(handle)
+    }
+
+    fn locked(path: &Path) -> bool {
+        let second = File::open(path).expect("open a second descriptor");
+        matches!(second.try_lock(), Err(fs::TryLockError::WouldBlock))
+    }
+
+    /// Each path that `create` opened, with whether the store directory and `store.db` stood then and the
+    /// descriptor the open returned, and each descriptor that `create` synced, with whether `store.db` and its
+    /// log stood then. The last sync flag is true when a recorded open has the synced descriptor number and a
+    /// lock attempt on its path returns `WouldBlock`.
+    fn recorded_create(dir: &Path) -> (Vec<Opened>, Vec<Synced>) {
+        let (opened, synced) = (RefCell::new(Vec::<Opened>::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = open_locked(path)?;
+            let found = (dir.exists(), dir.join(FILE_NAME).exists());
+            let entry = (path.to_path_buf(), found.0, found.1, handle.as_raw_fd());
+            opened.borrow_mut().push(entry);
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            let (file, fd) = (dir.join(FILE_NAME), handle.as_raw_fd());
+            let open = opened.borrow().iter().any(|o| o.3 == fd && locked(&o.0));
+            let entry = (fd, file.exists(), log(dir).exists(), open);
+            synced.borrow_mut().push(entry);
+            handle.sync_all()
+        };
+        drop(SqliteStore::make(dir, clock(), &open, &sync).expect("create"));
+        (opened.into_inner(), synced.into_inner())
+    }
+
+    /// SYNC-1 and SYNC-3: `create` opens the parent's handle while the store directory is absent and the
+    /// directory's handle while `store.db` is absent, and syncs the descriptors those opens returned, the
+    /// directory's first.
+    mod create_syncs_the_handles_it_opened_before_the_entries {
+        use std::os::unix::fs::symlink;
+
+        use super::{Scratch, fs, recorded_create};
+
+        #[test]
+        fn under_a_parent_directory() {
+            let mut case = super::case("create-handles");
+            let dir = case.store("store");
+            let (opened, synced) = recorded_create(&dir);
+            let parent = case.path().to_path_buf();
+            let fds = opened.iter().map(|entry| entry.3).collect::<Vec<_>>();
+            assert_eq!(
+                opened
+                    .iter()
+                    .map(|(path, dir, file, _)| (path.clone(), *dir, *file))
+                    .collect::<Vec<_>>(),
+                [(parent, false, false), (dir.clone(), true, false)],
+                "the parent opens before the directory is made, the directory before store.db is made"
+            );
+            assert_eq!(
+                synced,
+                [(fds[1], true, true, true), (fds[0], true, true, true)],
+                "each sync takes its own open's descriptor, still open, with store.db and its log standing"
+            );
+            case.remove();
+        }
+
+        /// A control on the base: `create` passes under a parent that is a link to a directory, and opens the
+        /// parent by the link's path.
+        #[test]
+        fn under_a_parent_that_links_to_a_directory() {
+            let mut case = super::case("create-linked-parent");
+            let real = case.made_dir(Scratch::CASE, "real");
+            fs::create_dir(case.dir_path(real)).expect("make the linked directory");
+            case.store_in(real, "store");
+            let link = case.path().join("link");
+            symlink(case.dir_path(real), &link).expect("link to the directory");
+            case.planted("link");
+            let (opened, _) = recorded_create(&link.join("store"));
+            assert!(
+                opened.iter().any(|entry| entry.0 == link),
+                "the link's path is among the paths opened: {opened:?}"
+            );
+            case.remove();
+        }
+    }
+
+    /// SYNC-1 and SYNC-3, a control on the base: a failed sync, a socket as the directory's handle and a
+    /// handle that cannot be opened each answer `Failed` at that sync's step, and no further sync runs.
+    #[test]
+    fn a_failed_directory_sync_stops_create() {
+        let failed = |step, code| OpenError::Failed {
+            step,
+            class: ErrorClass::Io,
+            code,
+        };
+        for (failing, step) in [DIR_SYNC, PARENT_SYNC].into_iter().enumerate() {
+            let dir = fresh("failed-create-sync");
+            let calls = RefCell::new(0);
+            let sync = |handle: &File| {
+                *calls.borrow_mut() += 1;
+                if *calls.borrow() > failing {
+                    return Err(Error::from_raw_os_error(5));
+                }
+                handle.sync_all()
+            };
+            let answer = SqliteStore::make(&dir, clock(), &|path: &Path| File::open(path), &sync);
+            assert_eq!(
+                (answer.map(drop), calls.into_inner()),
+                (Err(failed(step, 5)), failing + 1),
+                "create stops at the sync that failed and runs no further sync"
+            );
+            assert!(
+                log(&dir).exists(),
+                "the failed create closed with its log kept"
+            );
+            let reopened = SqliteStore::open(&dir, clock()).map(drop);
+            assert_eq!(reopened, Ok(()), "the layout committed ahead of the syncs");
+            remove(&dir);
+        }
+        let dir = fresh("socket-create-sync");
+        let open = |path: &Path| {
+            if path == dir {
+                Ok(socket())
+            } else {
+                File::open(path)
+            }
+        };
+        let answer = SqliteStore::make(&dir, clock(), &open, &File::sync_all).map(drop);
+        assert_eq!(
+            answer,
+            Err(failed(DIR_SYNC, 22)),
+            "a socket answers the system's own error"
+        );
+        assert!(
+            log(&dir).exists(),
+            "the failed create closed with its log kept"
+        );
+        remove(&dir);
+        for parent in [true, false] {
+            let dir = fresh("failed-create-open");
+            let failing = if parent {
+                dir.parent().expect("a parent")
+            } else {
+                &dir
+            };
+            let step = if parent { PARENT_SYNC } else { DIR_SYNC };
+            let open = |path: &Path| {
+                if path == failing {
+                    return Err(Error::from_raw_os_error(13));
+                }
+                File::open(path)
+            };
+            let syncs = RefCell::new(0);
+            let sync = |handle: &File| {
+                *syncs.borrow_mut() += 1;
+                handle.sync_all()
+            };
+            let answer = SqliteStore::make(&dir, clock(), &open, &sync).map(drop);
+            assert_eq!(
+                (answer, dir.is_dir(), syncs.into_inner()),
+                (Err(failed(step, 13)), true, usize::from(parent)),
+                "the open's class and code are answered at its sync's step, with the directory standing, \
+                 behind the directory's passed sync where the parent's open failed"
+            );
+            assert!(
+                log(&dir).exists(),
+                "the failed create closed with its log kept"
+            );
+            let reopened = SqliteStore::open(&dir, clock()).map(drop);
+            assert_eq!(reopened, Ok(()), "the layout committed ahead of the answer");
+            remove(&dir);
+        }
+    }
+
+    /// A store at the current layout with one committed record, closed cleanly, so that no log stands.
+    fn closed_store(name: &str) -> PathBuf {
+        let dir = fresh(name);
+        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let put = Transaction::new().put(subject(1), Expect::Absent);
+        store.commit(put).expect("commit one record");
+        drop(store);
+        assert!(!log(&dir).exists(), "a clean close removes the log");
+        dir
+    }
+
+    fn log(dir: &Path) -> PathBuf {
+        dir.join(format!("{FILE_NAME}-wal"))
+    }
+
+    /// `open`'s body, or the constructor's body over a connection that has run no statement.
+    fn opened(
+        dir: &Path,
+        adopted: bool,
+        open: super::super::OpenDir<'_>,
+        sync: super::super::SyncDir<'_>,
+    ) -> SqliteStore {
+        let store = if adopted {
+            SqliteStore::adopt(connect(dir), clock(), layout::STEPS, open, sync)
+        } else {
+            SqliteStore::enter(dir, clock(), open, sync)
+        };
+        store.expect("the store opens")
+    }
+
+    /// SYNC-4: the log's name is absent when the store directory's handle opens and present, on the same
+    /// descriptor, when it is synced.
+    fn syncs_the_handle_it_opened_before_the_log(adopted: bool) {
+        let dir = closed_store("open-handle");
+        let (opens, syncs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = open_locked(path)?;
+            let canonical = fs::canonicalize(path)?;
+            opens
+                .borrow_mut()
+                .push((canonical, log(&dir).exists(), handle.as_raw_fd()));
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            syncs
+                .borrow_mut()
+                .push((handle.as_raw_fd(), log(&dir).exists(), locked(&dir)));
+            handle.sync_all()
+        };
+        let store = opened(&dir, adopted, &open, &sync);
+        let opens = opens.into_inner();
+        let canonical = fs::canonicalize(&dir).expect("the directory's canonical path");
+        let fd = opens.first().map_or(-1, |entry| entry.2);
+        assert_eq!(
+            opens,
+            [(canonical, false, fd)],
+            "the handle opens before the log"
+        );
+        assert_eq!(
+            syncs.into_inner(),
+            [(fd, true, true)],
+            "that handle, still open, is synced beside the log"
+        );
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        drop(store);
+        remove(&dir);
+    }
+
+    mod open_syncs_the_handle_it_opened_before_the_log {
+        #[test]
+        fn open() {
+            super::syncs_the_handle_it_opened_before_the_log(false);
+        }
+
+        #[test]
+        fn from_connection() {
+            super::syncs_the_handle_it_opened_before_the_log(true);
+        }
+    }
+
+    /// SYNC-4: where the store directory's handle cannot be opened or its sync fails, the call returns a
+    /// handle whose fault names `DirectorySync` with the system error's class and number. The handle serves
+    /// reads, answers a commit `Unavailable` with no statement, and its drop as the last connection removes
+    /// the log, after which a new `open` commits.
+    /// `open_fails` names the failed call, the open or the sync, and `code` the system's error number it plants:
+    /// 13 for an open, 28 (no space) or 5 (an I/O error) for a sync.
+    fn quarantined(adopted: bool, open_fails: bool, code: i32) {
+        let dir = closed_store("open-fault");
+        let (opens, syncs) = (RefCell::new(0), RefCell::new(0));
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            if open_fails {
+                return Err(Error::from_raw_os_error(code));
+            }
+            File::open(path)
+        };
+        let sync = |handle: &File| {
+            *syncs.borrow_mut() += 1;
+            handle.sync_all()?;
+            if *syncs.borrow() > 1 {
+                return Ok(());
+            }
+            Err(Error::from_raw_os_error(code))
+        };
+        let store = opened(&dir, adopted, &open, &sync);
+        let fault = store.fault();
+        let (class, name) = if code == 28 {
+            (ErrorClass::Full, "full")
+        } else {
+            (ErrorClass::Io, "I/O")
+        };
+        let expected = (Phase::DirectorySync, class, code);
+        assert_eq!(
+            fault.map(|fault| (fault.phase(), fault.class(), fault.code())),
+            Some(expected),
+            "the fault names the directory sync"
+        );
+        assert_eq!(
+            fault.map(|fault| fault.to_string()),
+            Some(format!("directory sync failed: {name} error, code {code}")),
+            "the fault's text"
+        );
+        assert_eq!(
+            (opens.into_inner(), syncs.into_inner()),
+            (1, usize::from(!open_fails)),
+            "one open, and one sync where the open passed: a failed open or sync is not tried again"
+        );
+        let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let traced = std::sync::Arc::clone(&statements);
+        store
+            .raw()
+            .connection
+            .as_mut()
+            .expect("a live connection")
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                        traced.lock().expect("the trace").push(sql.to_owned());
+                    }
+                }),
+            )
+            .expect("install the trace");
+        let put = Transaction::new().put(subject(2), Expect::Absent);
+        assert_eq!(store.commit(put), Err(CommitError::Unavailable));
+        assert!(
+            statements.lock().expect("the trace").is_empty(),
+            "the refused commit runs no statement"
+        );
+        assert!(
+            store.get(&subject(1).key()).expect("get").is_some(),
+            "reads answer"
+        );
+        assert!(
+            !statements.lock().expect("the trace").is_empty(),
+            "the trace records the read's statement on the handle's connection"
+        );
+        drop(store);
+        assert!(!log(&dir).exists(), "the handle's close removes the log");
+        let again = SqliteStore::open(&dir, clock()).expect("open again");
+        let put = Transaction::new().put(subject(2), Expect::Absent);
+        assert_eq!(again.commit(put), Ok(()), "a new open commits");
+        drop(again);
+        remove(&dir);
+    }
+
+    mod a_failed_directory_sync_at_open_gives_a_handle_that_serves_reads_and_answers_every_commit_unavailable {
+        #[test]
+        fn open_with_a_sync_that_finds_no_space() {
+            super::quarantined(false, false, 28);
+        }
+
+        #[test]
+        fn open_with_a_sync_that_meets_an_io_error() {
+            super::quarantined(false, false, 5);
+        }
+
+        #[test]
+        fn open_with_a_handle_that_cannot_be_opened() {
+            super::quarantined(false, true, 13);
+        }
+
+        #[test]
+        fn from_connection_with_a_sync_that_finds_no_space() {
+            super::quarantined(true, false, 28);
+        }
+
+        #[test]
+        fn from_connection_with_a_handle_that_cannot_be_opened() {
+            super::quarantined(true, true, 13);
+        }
+    }
+
+    /// SYNC-4: a connection that came to `from_connection` with its close checkpoint held keeps the log at the
+    /// quarantined handle's drop. A handle that `open` made then folds the log at its drop as the last
+    /// connection, and the next `open` commits.
+    #[test]
+    fn a_quarantined_handle_over_a_connection_that_holds_its_close_checkpoint_keeps_the_log() {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+        let dir = closed_store("held-checkpoint-fault");
+        let held = || {
+            let connection = connect(&dir);
+            connection
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the close checkpoint");
+            connection
+        };
+        let open = |path: &Path| File::open(path);
+        let seeded = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &File::sync_all)
+            .expect("the store opens");
+        let put = Transaction::new().put(subject(3), Expect::Absent);
+        assert_eq!(seeded.commit(put), Ok(()), "a record commits into the log");
+        drop(seeded);
+        let framed = || fs::metadata(log(&dir)).map(|found| found.len() > 0);
+        assert_eq!(
+            framed().ok(),
+            Some(true),
+            "the log holds the record's frames"
+        );
+        let sync = |_: &File| Err(Error::from_raw_os_error(5));
+        let store = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &sync)
+            .expect("the store opens");
+        let phase = store.fault().map(|fault| fault.phase());
+        assert_eq!(phase, Some(Phase::DirectorySync));
+        drop(store);
+        assert_eq!(
+            framed().ok(),
+            Some(true),
+            "the held close checkpoint keeps the log with its frames"
+        );
+        drop(SqliteStore::open(&dir, clock()).expect("open"));
+        assert!(
+            !log(&dir).exists(),
+            "a handle that open made folds the log at its drop"
+        );
+        let again = SqliteStore::open(&dir, clock()).expect("open again");
+        assert!(
+            again.get(&subject(3).key()).expect("get").is_some(),
+            "the folded log's record reads"
+        );
+        let put = Transaction::new().put(subject(2), Expect::Absent);
+        assert_eq!(again.commit(put), Ok(()), "a new open commits");
+        drop(again);
+        remove(&dir);
+    }
+
+    /// `from_connection` opens no handle on a parent of the connection's path that names no directory: a
+    /// regular file at the store directory's name is refused by the admission checks, with no open.
+    #[test]
+    fn from_connection_opens_no_parent_that_names_no_directory() {
+        let dir = closed_store("adopt-file-parent");
+        let away = dir.with_file_name("away");
+        let connection = connect(&dir);
+        fs::rename(&dir, &away).expect("move the store directory away");
+        File::create_new(&dir).expect("put a regular file at the directory's name");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &File::sync_all)
+            .map(drop);
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (
+                Err(OpenError::Failed {
+                    step: "read the store file's metadata",
+                    class: ErrorClass::Io,
+                    code: 20,
+                }),
+                0
+            ),
+            "the admission checks refuse the connection and no handle opens"
+        );
+        let file = dir.with_file_name("file");
+        fs::rename(&dir, &file).expect("move the regular file to its own name");
+        fs::rename(&away, &dir).expect("move the store directory back");
+        let mut cases = super::cases();
+        let case = cases.iter_mut().find(|case| case.0 == dir);
+        case.expect("the case that fresh started").1.planted("file");
+        drop(cases);
+        remove(&dir);
+    }
+
+    /// `create` opens no handle on a parent that names no directory, and answers the making's own error.
+    #[test]
+    fn create_opens_no_parent_that_names_no_directory() {
+        let mut case = case("create-file-parent");
+        let file = case.path().join("file");
+        File::create_new(&file).expect("put a regular file at the parent's name");
+        case.planted("file");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer =
+            SqliteStore::make(&file.join("store"), clock(), &open, &File::sync_all).map(drop);
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (
+                Err(OpenError::Failed {
+                    step: "make the store directory",
+                    class: ErrorClass::Io,
+                    code: 20,
+                }),
+                0
+            ),
+            "the making answers and no handle opens"
+        );
+        case.remove();
+    }
+
+    /// A failed directory sync keeps the fault that quarantined the handle first.
+    #[test]
+    fn a_failed_directory_sync_keeps_an_earlier_fault() {
+        let dir = closed_store("earlier-fault");
+        let store = SqliteStore::open(&dir, clock()).expect("open");
+        let earlier = crate::Fault::other(Phase::Commit);
+        store.raw().fault = Some(earlier);
+        let calls = RefCell::new(0);
+        let sync = |_: &File| {
+            *calls.borrow_mut() += 1;
+            Err(Error::from_raw_os_error(5))
+        };
+        let store = store.synced(File::open(&dir), &sync);
+        assert_eq!(
+            (store.fault(), calls.into_inner()),
+            (Some(earlier), 1),
+            "the sync ran and failed, and the earlier fault stays"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// `open` opens the store directory's handle behind its checks by name and mode: a regular file at the
+    /// directory's path answers `NotRegularFile` and a directory with a group bit `ModeBits`, each with no open.
+    #[test]
+    fn open_takes_no_directory_handle_ahead_of_its_checks() {
+        let mut case = case("open-checks-before-handle");
+        let file = case.path().join("file");
+        File::create_new(&file).expect("put a regular file at the directory's path");
+        case.planted("file");
+        let dir = closed_store("open-mode-before-handle");
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o750))
+            .expect("give the directory a group bit");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answers = (
+            SqliteStore::enter(&file, clock(), &open, &File::sync_all).map(drop),
+            SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop),
+        );
+        assert_eq!(
+            (answers, opens.into_inner()),
+            (
+                (Err(OpenError::NotRegularFile), Err(OpenError::ModeBits)),
+                0
+            ),
+            "each check answers ahead of the directory's open"
+        );
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("restore the directory's mode");
+        case.remove();
+        remove(&dir);
+    }
+
+    /// `SqliteStore::enter` returns `OpenError::NotRegularFile` for a multiply linked log, index or journal
+    /// before reaching the directory-open step.
+    #[test]
+    fn open_refuses_a_linked_log_ahead_of_the_directory_handle() {
+        let outside = fresh("open-linked-outside");
+        fs::create_dir(&outside).expect("make the linked file's directory");
+        fs::set_permissions(
+            &outside,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("set 0700");
+        let linked = outside.join(FILE_NAME);
+        fs::write(&linked, [0x5a_u8; 8192]).expect("write the linked file");
+        fs::set_permissions(&linked, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("set 0600");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir = closed_store("open-linked-before-handle");
+            fs::hard_link(&linked, dir.join(format!("{FILE_NAME}{suffix}")))
+                .expect("link the engine file's name");
+            let opens = RefCell::new(0);
+            let open = |path: &Path| {
+                *opens.borrow_mut() += 1;
+                File::open(path)
+            };
+            let answer = SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop);
+            assert_eq!(
+                (answer, opens.into_inner()),
+                (Err(OpenError::NotRegularFile), 0),
+                "{suffix}: the count answers ahead of the directory's open"
+            );
+            remove(&dir);
+        }
+        remove(&outside);
+    }
+}
+
+#[test]
+fn a_second_link_is_two_names_or_more() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fresh("second-link-count");
+    fs::create_dir(&dir).expect("make the directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let names = ["", "-wal", "-shm"].map(|suffix| dir.join(format!("{FILE_NAME}{suffix}")));
+    let held = fs::File::create_new(&names[0]).expect("make the file");
+    let counted = |links: u64| {
+        let found = held.metadata().expect("read the held file");
+        assert_eq!(found.nlink(), links, "the fixture's count of links");
+        super::has_second_link(&found)
+    };
+    assert!(!counted(1));
+    fs::hard_link(&names[0], &names[1]).expect("a second name");
+    assert!(counted(2));
+    fs::hard_link(&names[0], &names[2]).expect("a third name");
+    assert!(counted(3));
+    for name in &names {
+        fs::remove_file(name).expect("remove a name");
+    }
+    assert!(!counted(0));
+    remove(&dir);
+}
+
+mod one_path {
+    use std::cell::Cell;
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+
+    use super::scratch::{Dir, Scratch};
+    use super::{clock, store_and_log, subject};
+    use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
+
+    fn owner_only(path: &Path, mode: u32) {
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .expect("set the mode");
+    }
+
+    fn stored(case: &mut Scratch, name: &str, draw: u128) -> (Dir, PathBuf) {
+        let above = case.made_dir(Scratch::CASE, name);
+        fs::create_dir(case.dir_path(above)).expect("make the directory above the store");
+        owner_only(&case.dir_path(above), 0o700);
+        let dir = case.store_in(above, "store");
+        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let put = Transaction::new().put(subject(draw), Expect::Absent);
+        store.commit(put).expect("commit one record");
+        drop(store);
+        (above, dir)
+    }
+
+    fn fixture(name: &str) -> (Scratch, [PathBuf; 5]) {
+        let mut case = Scratch::new(&super::unit_parent(), name);
+        owner_only(case.path(), 0o700);
+        let (checked_above, checked) = stored(&mut case, "checked", 1);
+        let (other_above, other) = stored(&mut case, "other", 2);
+        let outside = case.store("outside");
+        fs::create_dir(&outside).expect("make the linked file's directory");
+        owner_only(&outside, 0o700);
+        let linked = outside.join(FILE_NAME);
+        fs::write(&linked, [0x5a_u8; 8192]).expect("write the linked file");
+        owner_only(&linked, 0o600);
+        fs::hard_link(&linked, other.join(format!("{FILE_NAME}-wal")))
+            .expect("link the log's name");
+        assert_eq!(
+            SqliteStore::open(&other, clock()).map(drop),
+            Err(OpenError::NotRegularFile),
+            "the other store is one that the checks refuse"
+        );
+        let above = [checked_above, other_above].map(|dir| case.dir_path(dir));
+        let [checked_above, other_above] = above;
+        (case, [checked_above, checked, other_above, other, linked])
+    }
+
+    fn main_file(store: &SqliteStore) -> Option<PathBuf> {
+        let inner = store.raw();
+        inner.connection.as_ref()?.path().map(PathBuf::from)
+    }
+
+    #[test]
+    fn the_comparison_admits_one_directory_and_refuses_two_directories_or_none() {
+        let (mut case, [checked_above, checked, _, other, _]) = fixture("one-path-identity");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let refused = Err(OpenError::NotRegularFile);
+        owner_only(&other, 0o300);
+        let directories = [
+            crate::same_directory(&checked, &checked),
+            crate::same_directory(&link.join("store"), &checked),
+            crate::same_directory(&checked, &other),
+            crate::same_directory(&other, &checked),
+        ];
+        owner_only(&other, 0o700);
+        assert_eq!(
+            directories,
+            [Ok(()), Ok(()), refused.clone(), refused.clone()],
+            "one directory by its path and through a link, then two directories, one of mode 0300"
+        );
+        let file = checked.join(FILE_NAME);
+        let pipe = case.fifo(Scratch::CASE, "pipe");
+        let others = [
+            crate::same_directory(&checked, &checked.join("absent")),
+            crate::same_directory(&checked, &file),
+            crate::same_directory(&file, &file),
+            crate::same_directory(&checked, &pipe),
+        ];
+        assert_eq!(
+            others,
+            [(); 4].map(|()| refused.clone()),
+            "no entry, a regular file, a regular file beside itself, and a FIFO with no writer"
+        );
+        case.remove();
+    }
+
+    /// The hook runs between the checks and the engine's open and points the link above the store at the
+    /// other directory.
+    #[test]
+    fn a_link_above_the_store_that_moves_behind_the_checks_leaves_the_engine_on_the_checked_store()
+    {
+        let (mut case, [checked_above, checked, other_above, other, linked]) =
+            fixture("one-path-moved-link");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let before = (store_and_log(&other), fs::read(&linked).expect("read"));
+        let moved = Cell::new(0);
+        let moves = |path: &Path| {
+            let handle = File::open(path);
+            fs::remove_file(&link).expect("remove the link");
+            symlink(&other_above, &link).expect("point the link at the other directory");
+            moved.set(moved.get() + 1);
+            handle
+        };
+        let store = SqliteStore::enter(&link.join("store"), clock(), &moves, &File::sync_all)
+            .expect("the store the checks read opens");
+        assert_eq!(
+            (moved.get(), fs::read_link(&link).expect("read the link")),
+            (1, other_above),
+            "the hook ran once and left the link at the other directory"
+        );
+        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
+        assert_eq!(
+            main_file(&store),
+            Some(canonical.join(FILE_NAME)),
+            "the engine opened the file of the directory the checks read"
+        );
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        assert!(store.get(&subject(2).key()).expect("get").is_none());
+        drop(store);
+        let after = (store_and_log(&other), fs::read(&linked).expect("read"));
+        assert!(
+            after == before,
+            "the other store or the linked file changed"
+        );
+        assert!(!other.join(format!("{FILE_NAME}-shm")).exists());
+        case.remove();
+    }
+
+    /// The hook moves the directory above the store aside and puts a link to the other directory at its name.
+    /// The named path and the previously resolved path both reach the other store when the engine attempts the
+    /// open. The engine rejects the symlink, and both stores keep their bytes.
+    #[test]
+    fn a_link_that_takes_a_name_of_the_resolved_path_behind_the_checks_is_refused_by_the_engine() {
+        let (case, [checked_above, checked, other_above, other, linked]) =
+            fixture("one-path-planted-link");
+        let aside = case.path().join("aside");
+        let before = (
+            store_and_log(&checked),
+            store_and_log(&other),
+            fs::read(&linked).expect("read"),
+        );
+        let takes = |path: &Path| {
+            let handle = File::open(path);
+            fs::rename(&checked_above, &aside).expect("move the directory aside");
+            symlink(&other_above, &checked_above).expect("put a link at the directory's name");
+            handle
+        };
+        let answer = SqliteStore::enter(&checked, clock(), &takes, &File::sync_all).map(drop);
+        fs::remove_file(&checked_above).expect("remove the link");
+        fs::rename(&aside, &checked_above).expect("move the directory back");
+        assert_eq!(
+            answer,
+            Err(OpenError::Failed {
+                step: "open the store file",
+                class: ErrorClass::Other,
+                code: 1550,
+            }),
+            "the engine refuses a link in the name by its code for one"
+        );
+        let after = (
+            store_and_log(&checked),
+            store_and_log(&other),
+            fs::read(&linked).expect("read"),
+        );
+        assert!(after == before, "a store or the linked file changed");
+        for dir in [&checked, &other] {
+            assert!(!dir.join(format!("{FILE_NAME}-shm")).exists());
+        }
+        case.remove();
+    }
+
+    /// When mode 0300 prevents `File::open` from reading the directory, `SqliteStore::open` returns a
+    /// quarantined store handle with a `Phase::DirectorySync` fault. When `File::open` reads the directory, as
+    /// for a privileged process, the handle has no fault.
+    #[test]
+    fn a_store_directory_that_cannot_be_opened_for_reading_gives_a_quarantined_handle() {
+        let (mut case, [_, checked, ..]) = fixture("one-path-unreadable");
+        let empty = case.store("empty");
+        fs::create_dir(&empty).expect("make a directory with no store file");
+        let before = store_and_log(&checked);
+        owner_only(&checked, 0o300);
+        owner_only(&empty, 0o300);
+        let privileged = File::open(&checked).is_ok();
+        let sound = SqliteStore::open(&checked, clock()).map(|store| {
+            let fault = store.fault();
+            let put = Transaction::new().put(subject(3), Expect::Absent);
+            (
+                fault.map(|fault| (fault.phase(), fault.class(), fault.code())),
+                store.get(&subject(1).key()).map(|found| found.is_some()),
+                store.now().is_ok(),
+                store.commit(put),
+            )
+        });
+        let lone = SqliteStore::open(&empty, clock()).map(drop);
+        owner_only(&checked, 0o700);
+        owner_only(&empty, 0o700);
+        let fault = (!privileged).then_some((Phase::DirectorySync, ErrorClass::Io, 13));
+        let committed = if privileged {
+            Ok(())
+        } else {
+            Err(CommitError::Unavailable)
+        };
+        assert_eq!(
+            (sound, lone),
+            (
+                Ok((fault, Ok(true), true, committed)),
+                Err(OpenError::NotRegularFile)
+            ),
+            "a sound store's fault, its record, its clock and its commit; then a directory with no store file"
+        );
+        assert_eq!(
+            store_and_log(&checked) == before,
+            !privileged,
+            "the store's bytes change with a committed record alone"
+        );
         case.remove();
     }
 }

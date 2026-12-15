@@ -106,6 +106,10 @@ kind_label! {
     /// The name of a scope. [`Scope::new`](super::Scope::new) gives a scope the default name [`ScopeName::of`]
     /// its id.
     ScopeName;
+    ComponentName;
+    ComponentVersion;
+    FaultCode;
+    ConnectionId;
 }
 
 /// A minted id encodes the 16 bytes from [`ScopeId::to_bytes`] as 32 lowercase hexadecimal digits, most
@@ -370,13 +374,13 @@ impl DeliveryId {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::ScopeId;
     use super::{
-        Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId,
-        EffectKind, EventKind, InstructionVersion, LinkKind, Locator, ModelVersion, Purpose,
-        Receipt, ScopeName, SourceId, Statement, SubjectKind, TextError, TraceKind, id_text,
-        is_hidden,
+        Alias, AliasSet, AliasSetError, CommitId, ComponentName, ComponentVersion, ConnectionId,
+        DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, FaultCode,
+        InstructionVersion, LinkKind, Locator, ModelVersion, Purpose, Receipt, ScopeName, SourceId,
+        Statement, SubjectKind, TextError, TraceKind, id_text, is_hidden,
     };
 
     #[test]
@@ -439,6 +443,12 @@ mod tests {
             Receipt = 1024
         );
         holds!(Locator = 2048, Statement = 4096, Purpose = 256);
+        holds!(
+            ComponentName = 64,
+            ComponentVersion = 64,
+            FaultCode = 64,
+            ConnectionId = 64
+        );
     }
 
     #[test]
@@ -563,7 +573,7 @@ mod tests {
     }
 
     /// The hidden set as decision 4 of the specification lists it, range by range.
-    const HIDDEN: [(u32, u32); 21] = [
+    pub(in crate::records) const HIDDEN: [(u32, u32); 21] = [
         (0x0000, 0x001f),
         (0x007f, 0x009f),
         (0x2028, 0x2029),
@@ -682,6 +692,46 @@ mod tests {
         for (conversion, read) in purpose(&format!("{at_bound}x")) {
             assert_eq!(read, Err(TextError::TooLong), "{conversion}");
         }
+    }
+
+    #[test]
+    fn a_purpose_refuses_each_bound_of_the_hidden_ranges() {
+        let listed = |code: u32| {
+            HIDDEN
+                .iter()
+                .any(|&(low, high)| (low..=high).contains(&code))
+        };
+        let mut judged = 0;
+        for &(low, high) in &HIDDEN {
+            let sides = [
+                low.checked_sub(1),
+                Some(low),
+                Some(high),
+                high.checked_add(1),
+            ];
+            for code in sides.into_iter().flatten() {
+                let c = char::from_u32(code).expect("each bound and neighbour is a scalar value");
+                let text = format!("a{c}b");
+                let want = if listed(code) {
+                    Err(TextError::HiddenPurposeChar)
+                } else {
+                    Ok(text.clone())
+                };
+                for (conversion, read) in [
+                    ("new", Purpose::new(&text)),
+                    ("try_from", Purpose::try_from(text.clone())),
+                ] {
+                    let read = read.map(|p| p.as_str().to_owned());
+                    assert_eq!(read, want, "{conversion} U+{code:04X}");
+                }
+                judged += 1;
+            }
+        }
+        assert_eq!(
+            judged,
+            HIDDEN.len() * 4 - 1,
+            "U+0000 alone has no scalar below it"
+        );
     }
 
     #[test]
