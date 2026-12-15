@@ -834,21 +834,25 @@ mod tests {
     #[test]
     fn a_planned_row_whose_delivery_has_two_events_has_no_event_in_either_key_order() {
         let r2 = Concern::Delivery(delivery("alpha", "r2"));
+        let statuses = [EventStatus::Pending, EventStatus::Handled];
         for (key, planned, clause, concern) in [
             ("r1", 2, "I6.i", Concern::Planned(0)),
             ("r2", 1, "I6.g", r2),
         ] {
-            for (id, bound, correlated) in [0, 10]
+            for (id, status, bound, correlated) in [0, 10]
                 .into_iter()
-                .flat_map(|id| [None, Some(planned), Some(5)].map(|bound| (id, bound)))
-                .flat_map(|(id, bound)| [None, Some(4)].map(|by| (id, bound, by)))
+                .flat_map(|id| statuses.map(|status| (id, status)))
+                .flat_map(|(id, status)| [None, Some(planned), Some(5)].map(|to| (id, status, to)))
+                .flat_map(|(id, status, to)| {
+                    [None, Some(4)].map(|correlated| (id, status, to, correlated))
+                })
             {
-                let case =
-                    format!("{key}: event {id}, bound to {bound:?}, correlation {correlated:?}");
+                let case = format!(
+                    "{key}: event {id}, {status:?}, bound to {bound:?}, correlation {correlated:?}"
+                );
                 let mut fixture = final_state();
                 fixture.task(5, TaskState::Running, 1);
-                let handled = EventStatus::Handled;
-                fixture.event(id, ("alpha", key), handled, bound, correlated);
+                fixture.event(id, ("alpha", key), status, bound, correlated);
                 let last = fixture.snapshot();
                 let ended = Violation::new("end_work", clause, concern.clone());
                 assert_eq!(end_work(&last, &expected()).violations, [ended], "{case}");
@@ -870,16 +874,18 @@ mod tests {
             .rows
             .push(row("r7", RowKind::Effect(destination(MAIL))));
         let open = Concern::Key(Key::Operation(operation_id(4, MAIL)));
-        for (id, bound) in [0, 11]
+        let statuses = [EventStatus::Pending, EventStatus::Handled];
+        for (id, status, bound) in [0, 11]
             .into_iter()
-            .flat_map(|id| [None, Some(4)].map(|bound| (id, bound)))
+            .flat_map(|id| statuses.map(|status| (id, status)))
+            .flat_map(|(id, status)| [None, Some(4)].map(|bound| (id, status, bound)))
         {
             let mut fixture = later_row(OperationState::Intended);
-            fixture.event(id, ("alpha", "r6"), EventStatus::Handled, bound, None);
+            fixture.event(id, ("alpha", "r6"), status, bound, None);
             let tally = end_operations(&fixture.snapshot(), &plan);
             assert_violation(&tally, "end_operations", "I2.m", &open);
             let exempt = tally.accepted_count("operation_of_blocked_task");
-            assert_eq!(exempt, 0, "event {id}, bound to {bound:?}");
+            assert_eq!(exempt, 0, "event {id}, {status:?}, bound to {bound:?}");
         }
     }
 

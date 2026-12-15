@@ -447,7 +447,9 @@ mod tests {
             .into_iter()
             .flat_map(|id| statuses.map(|status| (id, status)))
             .flat_map(|(id, status)| [None, Some(1), Some(2)].map(|task| (id, status, task)))
-            .flat_map(|(id, status, task)| [None, Some(1)].map(|by| (id, status, task, by)))
+            .flat_map(|(id, status, task)| {
+                [None, Some(1)].map(|correlated| (id, status, task, correlated))
+            })
         {
             let case = format!("event {id}, {status:?}, task {task:?}, correlation {correlated:?}");
             let mut fixture = history();
@@ -457,12 +459,19 @@ mod tests {
             assert_eq!(tally.premise_count("i1_c"), 4, "{case}");
             assert!(i1_a(&fixture.snapshot()).is_clean(), "{case}");
             fixture.event(id + 10, ("alpha", "a1"), status, task, correlated);
-            assert_eq!(
-                i1_c(&fixture.snapshot()).violations,
-                [a1()],
-                "{case}, a third"
-            );
+            let tally = i1_c(&fixture.snapshot());
+            assert_eq!(tally.violations, [a1()], "{case}, a third");
+            assert_eq!(tally.premise_count("i1_c"), 4, "{case}, a third");
         }
+        let mut fixture = history();
+        fixture.event(5, ("alpha", "a1"), EventStatus::Pending, None, None);
+        fixture.event(6, ("gamma", "g1"), EventStatus::Pending, None, None);
+        let g1 = Violation::new("i1_c", "I1.c", Concern::Delivery(delivery("gamma", "g1")));
+        assert_eq!(
+            i1_c(&fixture.snapshot()).violations,
+            [a1(), g1],
+            "two deliveries"
+        );
         let mut fixture = history();
         fixture.event(5, ("beta", "a1"), EventStatus::Pending, None, None);
         let tally = i1_c(&fixture.snapshot());
