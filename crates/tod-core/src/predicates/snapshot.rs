@@ -235,8 +235,8 @@ pub(super) mod fixture {
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
         DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken,
         IntakeFailure, Key, Operation, OperationId, OperationState, Position, Receipt, ScopeId,
-        Serves, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
-        WaitState, WorkerId,
+        Serves, SourceCursor, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp, Trigger,
+        Wait, WaitState, WorkerId,
     };
 
     const IDS_AT: Timestamp = Timestamp::from_millis(1);
@@ -422,10 +422,16 @@ pub(super) mod fixture {
             self.put(Record::Event(event));
         }
 
+        /// Event `n` afterwards differs from every event that `event` builds in its kind, payload hash, subjects,
+        /// scope, compartment and creation time.
         pub fn redeliver(&mut self, n: u128) {
             self.edit_event(n, |event| {
+                event.kind = EventKind::new("redelivery").expect("a valid label");
                 event.payload_hash = ContentHash::of(b"another payload");
-                event.compartment = CompartmentId::of(ScopeId::mint(IDS_AT, 9).expect(IN_RANGE));
+                event.subjects = vec![SubjectId::mint(IDS_AT, 9).expect(IN_RANGE)];
+                event.scope = ScopeId::mint(IDS_AT, 9).expect(IN_RANGE);
+                event.compartment = CompartmentId::of(event.scope);
+                event.created_at = at(2);
             });
         }
 

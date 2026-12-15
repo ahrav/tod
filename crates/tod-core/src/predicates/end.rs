@@ -870,19 +870,20 @@ mod tests {
                 let hashes: std::collections::BTreeSet<_> =
                     carried.map(|event| event.payload_hash).collect();
                 assert_eq!(hashes.len(), 1 + usize::from(differs), "{case}");
-                let ended = Violation::new("end_work", clause, concern.clone());
-                assert_eq!(end_work(&last, &expected()).violations, [ended], "{case}");
+                let ended = [Violation::new("end_work", clause, concern.clone())];
+                assert_eq!(end_work(&last, &expected()).violations, ended, "{case}");
                 let twice = Concern::Delivery(delivery("alpha", key));
-                let twice = Violation::new("i1_c", "I1.c", twice);
-                assert_eq!(
-                    i1_c(&last).violations,
-                    std::slice::from_ref(&twice),
-                    "{case}"
-                );
+                let twice = [Violation::new("i1_c", "I1.c", twice)];
+                assert_eq!(i1_c(&last).violations, twice, "{case}");
                 assert!(end_intake(&last).is_clean(), "{case}");
                 if correlated.is_none() {
-                    assert_eq!(check_state(&last).violations, [twice], "{case}");
+                    assert_eq!(check_state(&last).violations, twice, "{case}");
                 }
+                fixture.event(id + 20, ("alpha", key), EventStatus::Handled, Some(1), None);
+                let last = fixture.snapshot();
+                let work = end_work(&last, &expected());
+                assert_eq!(work.violations, ended, "{case}, a third");
+                assert_eq!(i1_c(&last).violations, twice, "{case}, a third");
             }
         }
     }
@@ -900,11 +901,22 @@ mod tests {
             let case = format!("event {id}, {status:?}, bound to {bound:?}");
             let mut fixture = later_row(OperationState::Intended);
             fixture.event(id, ("alpha", "r6"), status, bound, None);
-            let tally = end_operations(&fixture.snapshot(), &plan);
-            let stuck = Violation::new("end_operations", "I2.m", open.clone());
-            assert_eq!(tally.violations, [stuck], "{case}");
-            let exempt = tally.accepted_count("operation_of_blocked_task");
-            assert_eq!(exempt, 0, "{case}");
+            let stuck = [Violation::new("end_operations", "I2.m", open.clone())];
+            for events in [2, 3] {
+                if events == 3 {
+                    fixture.event(
+                        id + 20,
+                        ("alpha", "r6"),
+                        EventStatus::Handled,
+                        Some(4),
+                        None,
+                    );
+                }
+                let tally = end_operations(&fixture.snapshot(), &plan);
+                assert_eq!(tally.violations, stuck, "{case}, {events} events");
+                let exempt = tally.accepted_count("operation_of_blocked_task");
+                assert_eq!(exempt, 0, "{case}, {events} events");
+            }
         }
     }
 

@@ -517,8 +517,20 @@ mod tests {
             let carried = snapshot
                 .events()
                 .filter(|event| event.delivery_id == delivery(from, key));
-            let hashes: Vec<_> = carried.map(|event| event.payload_hash).collect();
-            assert!(hashes.len() == 2 && hashes[0] != hashes[1], "{case}");
+            let carried: Vec<_> = carried.collect();
+            let [one, other] = carried[..] else {
+                panic!("{case}: two events of the delivery")
+            };
+            assert!(one.payload_hash != other.payload_hash, "{case}");
+            assert!(
+                one.kind != other.kind && one.subjects != other.subjects,
+                "{case}"
+            );
+            assert!(
+                one.scope != other.scope && one.compartment != other.compartment,
+                "{case}"
+            );
+            assert!(one.created_at != other.created_at, "{case}");
             let twice = Concern::Delivery(delivery(from, key));
             let twice = Violation::new("i1_c", "I1.c", twice);
             assert_eq!(
