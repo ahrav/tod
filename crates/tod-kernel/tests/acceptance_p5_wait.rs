@@ -891,8 +891,16 @@ mod acceptance {
                 RunReply::Stepped
             );
 
-            let wait = world.plans(&[Key::Wait(second)], "(v): a second wait");
+            let held = world.rig.row(&Key::Task(world.task));
+            let moved = [Key::Wait(second), Key::Task(world.task)];
+            let wait = world.plans(&moved, "(v): a second wait");
             assert_eq!(wait, RunReply::Wait(WaitState::Open));
+            let put = world.rig.row(&Key::Task(world.task));
+            assert_eq!(
+                (put.record(), put.version()),
+                (held.record(), held.version() + 1),
+                "(v): the registration's commit puts the task's row as it stood, once"
+            );
             world.quiet(&format!("{route:?} (v): a second wait adds no budget"));
             world.settle(second, Route::Register);
             world.quiet(&format!(
