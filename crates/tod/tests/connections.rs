@@ -3,13 +3,14 @@
 
 mod connections {
     use tod::connections::{Error, INTAKE, TRACKER, store_admitted};
+    use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
     use tod_core::ports::record_store::{
         CommitError, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
     };
     use tod_core::records::{
         CompartmentId, Connection, ConnectionId, ConnectionState, ConnectorName, ConnectorVersion,
-        ContentHash, Key, SchemaVersion, ScopeId, Timestamp,
+        ContentHash, Key, SchemaVersion, ScopeId, TextError, Timestamp,
     };
 
     const VERSION: &str = "1";
@@ -59,22 +60,38 @@ mod connections {
         }
     }
 
-    fn stored(records: &dyn RecordStore, id: &str) -> Connection {
-        let row = records.get(&key(id)).expect("the get answers");
-        let Some(row) = row else {
-            panic!("{id} is stored")
-        };
-        assert_eq!(row.version(), 1, "{id} stands at store version 1");
-        let Record::Connection(connection) = row.into_record() else {
-            unreachable!("a connection key holds a connection")
-        };
-        connection
-    }
-
-    fn as_built(records: &dyn RecordStore, at: Timestamp, case: &str) {
-        for (id, connector, manifest) in ROWS {
+    fn admitted(
+        records: &dyn RecordStore,
+        blobs: &dyn BlobStore,
+        at: Option<Timestamp>,
+        case: &str,
+    ) {
+        for kind in RecordKind::ALL {
+            if kind != RecordKind::Connection {
+                let rows = records.scan(kind).expect("the scan answers");
+                assert_eq!(rows, Vec::new(), "{case}: no {kind:?} is stored");
+            }
+        }
+        let rows = records
+            .scan(RecordKind::Connection)
+            .expect("the scan answers");
+        assert_eq!(rows.len(), ROWS.len(), "{case}: the two connections alone");
+        let mut time = at;
+        for (row, (id, connector, manifest)) in rows.into_iter().zip(ROWS) {
+            assert_eq!(row.version(), 1, "{case}: {id} stands at store version 1");
+            let Record::Connection(connection) = row.into_record() else {
+                unreachable!("a connection scan holds connections")
+            };
+            let at = *time.get_or_insert(connection.created_at);
             let want = expected(id, connector, manifest, at);
-            assert_eq!(stored(records, id), want, "{case}: {id}");
+            assert_eq!(connection, want, "{case}: {id}");
+            let read = blobs.get(connection.compartment, &connection.manifest);
+            let bytes = read.expect("the blob get answers");
+            assert_eq!(
+                bytes.as_deref(),
+                Some(manifest.as_bytes()),
+                "{case}: {id}'s manifest"
+            );
         }
     }
 
@@ -100,19 +117,6 @@ mod connections {
         );
     }
 
-    fn manifests_read_back(records: &dyn RecordStore, blobs: &dyn BlobStore) {
-        for (id, _, manifest) in ROWS {
-            let connection = stored(records, id);
-            let read = blobs.get(connection.compartment, &connection.manifest);
-            let bytes = read.expect("the blob get answers");
-            assert_eq!(
-                bytes.as_deref(),
-                Some(manifest.as_bytes()),
-                "{id}'s manifest"
-            );
-        }
-    }
-
     #[test]
     fn the_two_manifests_hold_their_stated_lengths() {
         assert_eq!(INTAKE_MANIFEST.len(), 133);
@@ -126,6 +130,46 @@ mod connections {
     }
 
     #[test]
+    fn the_error_names_its_step_and_its_source_is_the_cause() {
+        use std::error::Error as _;
+        let read = PortError::new(PortErrorKind::Unavailable, "a key read");
+        let blob = PortError::new(PortErrorKind::OutcomeUnknown, "a manifest put");
+        let cases = [
+            (
+                Error::Label(TextError::BadLabelByte),
+                "a listed connection text is no label",
+            ),
+            (
+                Error::Read(read.clone()),
+                "the record store's read of a key or of its clock returned an error",
+            ),
+            (
+                Error::Blob(blob.clone()),
+                "the blob store's put of a manifest returned an error",
+            ),
+            (
+                Error::Commit(CommitError::Unavailable),
+                "the record store's commit of the connections returned an error",
+            ),
+        ];
+        for (error, text) in cases {
+            assert_eq!(error.to_string(), text, "{error:?}");
+            let source = error.source().expect("each variant has a source");
+            assert!(
+                !text.contains(&source.to_string()),
+                "{error:?} prints its cause once"
+            );
+            match &error {
+                Error::Label(cause) => assert_eq!(source.downcast_ref(), Some(cause)),
+                Error::Read(cause) | Error::Blob(cause) => {
+                    assert_eq!(source.downcast_ref(), Some(cause));
+                }
+                Error::Commit(cause) => assert_eq!(source.downcast_ref(), Some(cause)),
+            }
+        }
+    }
+
+    #[test]
     fn in_memory_the_first_call_commits_both_once_and_a_repeat_commits_nothing() {
         for by_hand in 0..=2 {
             let records = InMemoryRecordStore::new();
@@ -136,8 +180,12 @@ mod connections {
             let case = format!("{by_hand} manifests put by hand");
             assert_eq!(write(&writer, &blobs), Ok(2), "{case}: the first call");
             assert_eq!(writer.commits(), 1, "{case}: one commit");
-            as_built(&records, Timestamp::from_millis(MOVED_TO), &case);
-            manifests_read_back(&records, &blobs);
+            admitted(
+                &records,
+                &blobs,
+                Some(Timestamp::from_millis(MOVED_TO)),
+                &case,
+            );
             repeat_attempts_no_commit(&writer, &blobs, &case);
         }
     }
@@ -173,12 +221,8 @@ mod connections {
         let second = records.worker();
         assert_eq!(write(&second, &blobs), Ok(2), "a second handle completes");
         assert_eq!(second.commits(), 1, "in one commit");
-        as_built(
-            &records,
-            Timestamp::from_millis(MOVED_TO),
-            "a completed kill",
-        );
-        manifests_read_back(&records, &blobs);
+        let at = Some(Timestamp::from_millis(MOVED_TO));
+        admitted(&records, &blobs, at, "a completed kill");
         repeat_attempts_no_commit(&second, &blobs, "a completed kill");
     }
 
@@ -191,7 +235,7 @@ mod connections {
         use tod_core::ports::record_store::RecordStore;
         use tod_core::records::CompartmentId;
 
-        use super::{ROWS, as_built, key, manifests_read_back, put_by_hand, scope, stored, write};
+        use super::{ROWS, admitted, key, put_by_hand, scope, write};
 
         fn names(dir: &Path) -> Vec<String> {
             let entries = fs::read_dir(dir).expect("the directory reads");
@@ -210,20 +254,36 @@ mod connections {
         }
 
         fn held(root: &Path) -> (Vec<String>, Vec<String>, Vec<Vec<u8>>) {
+            let compartment = compartment_file(root);
             let files = [
                 root.join(RECORDS).join(tod_store_sqlite::FILE_NAME),
                 root.join(BLOBS).join("LAYOUT"),
-                compartment_file(root),
+                compartment.clone(),
             ];
+            let (records, blobs) = (names(&root.join(RECORDS)), names(&root.join(BLOBS)));
+            assert_eq!(
+                records,
+                [tod_store_sqlite::FILE_NAME],
+                "the record store's one file"
+            );
+            let file_name = compartment.file_name().expect("a file name").to_str();
+            let mut want = vec!["LAYOUT", file_name.expect("a text name")];
+            want.sort_unstable();
+            assert_eq!(
+                blobs, want,
+                "the blob store's layout and compartment files alone"
+            );
+            for file in &files {
+                let kind = fs::symlink_metadata(file)
+                    .expect("a store file")
+                    .file_type();
+                assert!(kind.is_file(), "{} is a regular file", file.display());
+            }
             let bytes = files
                 .iter()
                 .map(|file| fs::read(file).expect("a store file reads"))
                 .collect();
-            (names(&root.join(RECORDS)), names(&root.join(BLOBS)), bytes)
-        }
-
-        fn same_but_the_time(records: &dyn RecordStore, case: &str) {
-            as_built(records, stored(records, ROWS[0].0).created_at, case);
+            (records, blobs, bytes)
         }
 
         #[test]
@@ -244,8 +304,7 @@ mod connections {
                     Ok(2),
                     "{what}: first call"
                 );
-                same_but_the_time(&made.records, &what);
-                manifests_read_back(&made.records, &made.blobs);
+                admitted(&made.records, &made.blobs, None, &what);
                 drop(made);
                 let before = held(&root);
                 let opened = stores::open(&root).expect("both stores open again");
@@ -260,8 +319,7 @@ mod connections {
                     "{what}: the repeat keeps every name and byte"
                 );
                 let opened = stores::open(&root).expect("both stores open after the repeat");
-                same_but_the_time(&opened.records, &what);
-                manifests_read_back(&opened.records, &opened.blobs);
+                admitted(&opened.records, &opened.blobs, None, &what);
                 drop(opened);
                 case.remove_stores(&root, &[CompartmentId::of(scope())])
                     .expect("the stores are removed by name");

@@ -3031,7 +3031,7 @@ fn key_bytes_sort_as_keys_sort() {
             );
         }
     }
-    let (mut prefix_pairs, mut apart_pairs) = (0, 0);
+    let mut pairs = [RecordKind::SourceCursor, RecordKind::Connection].map(|kind| (kind, 0, 0));
     for seed in SEEDS {
         let mut d = Draws(seed);
         for kind in RecordKind::ALL {
@@ -3051,20 +3051,27 @@ fn key_bytes_sort_as_keys_sort() {
                     "{a:?} {b:?} seed {seed}"
                 );
             }
-            if kind == RecordKind::SourceCursor && left_raw != right_raw {
-                if left_raw.starts_with(&right_raw) || right_raw.starts_with(&left_raw) {
-                    prefix_pairs += 1;
-                } else {
-                    apart_pairs += 1;
+            for (text_kind, prefix_pairs, apart_pairs) in &mut pairs {
+                if kind == *text_kind && left_raw != right_raw {
+                    if left_raw.starts_with(&right_raw) || right_raw.starts_with(&left_raw) {
+                        *prefix_pairs += 1;
+                    } else {
+                        *apart_pairs += 1;
+                    }
                 }
             }
         }
     }
-    assert!(prefix_pairs > 0, "a source a proper prefix of the other");
-    assert!(
-        apart_pairs > 0,
-        "two sources, neither a prefix of the other"
-    );
+    for (kind, prefix_pairs, apart_pairs) in pairs {
+        assert!(
+            prefix_pairs > 0,
+            "a {kind:?} key a proper prefix of the other"
+        );
+        assert!(
+            apart_pairs > 0,
+            "two {kind:?} keys, neither a prefix of the other"
+        );
+    }
 }
 
 /// A source, the same source followed by a NUL and the same source followed by a space are three keys, in that
@@ -3575,6 +3582,35 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
         }
         records.push((kind, record));
     }
+    let connection = records
+        .iter()
+        .find_map(|(_, record)| match record {
+            Record::Connection(connection) => Some(connection),
+            _ => None,
+        })
+        .expect("the fixtures hold a connection");
+    let id = connection.id.as_str();
+    assert_eq!(
+        connection.connector.as_str(),
+        id,
+        "the connector holds the id's text"
+    );
+    assert_eq!(
+        connection.connector_version.as_str(),
+        id,
+        "the version holds the id's text"
+    );
+    assert_eq!(
+        connection.definition,
+        Some(connection.manifest),
+        "the definition is the manifest"
+    );
+    let credentials: Vec<&str> = connection
+        .credentials
+        .iter()
+        .map(CredentialRef::as_str)
+        .collect();
+    assert_eq!(credentials, [id, id], "two credentials of the id's text");
     for (kind, record) in records {
         let body = encode(&record).expect("a record at the level encodes");
         assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");

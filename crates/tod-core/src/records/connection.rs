@@ -31,6 +31,8 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// The connection starts in `ConnectionState::Proposed`, with `definition` set to `None` and `credentials`
+    /// empty.
     #[must_use]
     pub fn new(
         id: ConnectionId,

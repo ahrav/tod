@@ -1647,6 +1647,18 @@ mod acceptance {
             let home_row = world.subject_in(project, own);
             let root_row = world.subject_in(rig.scope, root);
             let neighbor = world.subject_in(sibling, own);
+            let split = rig.connection_in(project, shared);
+            world.put_scope(project, Some(rig.scope), &[root, own], true);
+            let reader = world.task_in(project, own, (false, false));
+            let (observer, caller) = (world.observer(), world.caller());
+            let call = || world.kernel().read(reader, &split);
+            assert_refused(observer, caller, &rig.destination, READ, call);
+            assert_eq!(
+                world.facts(reader),
+                (false, false),
+                "a denied read sets no fact"
+            );
+            world.put_scope(project, Some(rig.scope), &reads, true);
             let mut privates = vec![
                 (
                     "a note over a foreign row, then a home row",
@@ -1692,15 +1704,7 @@ mod acceptance {
                 ),
                 (
                     "a connection of the reader's scope stored in another compartment",
-                    {
-                        let key = rig.connection();
-                        let Record::Connection(mut row) = rig.row(&key).into_record() else {
-                            unreachable!("a connection key holds a connection")
-                        };
-                        (row.scope, row.compartment) = (project, shared);
-                        rig.put(Record::Connection(row));
-                        key
-                    },
+                    split,
                 ),
             ];
             world.stream.borrow_mut().shuffle(&mut privates);

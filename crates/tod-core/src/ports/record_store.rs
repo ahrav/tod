@@ -1456,6 +1456,21 @@ impl Mint {
             })
             .collect()
     }
+
+    fn text_pair(&mut self) -> (Record, Record) {
+        let text = format!("pair-{:x}-{:x}", self.ids.as_millis(), self.draw());
+        let (mut cursor, mut connection) = (
+            self.record(RecordKind::SourceCursor, false),
+            self.record(RecordKind::Connection, false),
+        );
+        if let Record::SourceCursor(record) = &mut cursor {
+            record.source = SourceId::new(&text).expect("a source");
+        }
+        if let Record::Connection(record) = &mut connection {
+            record.id = ConnectionId::new(&text).expect("a label");
+        }
+        (cursor, connection)
+    }
 }
 
 /// `touched` produces a changed record with the same key.
@@ -2219,6 +2234,13 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
         let mut siblings = mint.siblings();
         let rule = "ten kinds are keyed by an id, and two share one text";
         assert_eq!(siblings.len(), 12, "{rule}");
+        let texts: Vec<Vec<u8>> = siblings
+            .iter()
+            .filter(|record| matches!(record, Record::SourceCursor(_) | Record::Connection(_)))
+            .map(|record| record.key().to_bytes())
+            .collect();
+        assert_eq!(texts.len(), 2, "{rule}");
+        assert_eq!(texts[0], texts[1], "{rule}");
         if reversed {
             siblings.reverse();
         }
@@ -2237,7 +2259,52 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             holds(store, record, 1, rule);
             scans(store, record, 1, rule);
         }
+        let mut text_rows = siblings
+            .iter()
+            .filter(|record| matches!(record, Record::SourceCursor(_) | Record::Connection(_)));
+        let (Some(first), Some(peer)) = (text_rows.next(), text_rows.next()) else {
+            unreachable!("the siblings hold two text rows")
+        };
+        let rule =
+            "a versioned put of one text row leaves the row of the other kind and the same text";
+        let changed = touched(first);
+        lands(store, put(&changed, Expect::Version(1)), rule);
+        holds(store, &changed, 2, rule);
+        scans(store, &changed, 2, rule);
+        holds(store, peer, 1, rule);
+        scans(store, peer, 1, rule);
+        let checks = Transaction::new()
+            .check(peer.key(), Expect::Version(1))
+            .check(changed.key(), Expect::Version(2));
+        lands(store, checks, rule);
+        let stale = Transaction::new().check(peer.key(), Expect::Version(2));
+        refused(store, stale, CommitError::Conflict(peer.key()), rule);
+        let stale = put(&touched(peer), Expect::Version(2));
+        refused(store, stale, CommitError::Conflict(peer.key()), rule);
+        holds(store, peer, 1, rule);
+        holds(store, &changed, 2, rule);
     }
+    let (cursor, connection) = mint.text_pair();
+    let rule = "a source cursor and a connection of one text land in one commit";
+    assert_eq!(
+        cursor.key().to_bytes(),
+        connection.key().to_bytes(),
+        "{rule}"
+    );
+    lands(store, put_all([&cursor, &connection]), rule);
+    holds(store, &cursor, 1, rule);
+    holds(store, &connection, 1, rule);
+    let (cursor, connection) = mint.text_pair();
+    let rule = "a check on a source cursor lands beside a put of the connection of its text";
+    put_new(store, &cursor);
+    let mixed = Transaction::new()
+        .check(cursor.key(), Expect::Version(1))
+        .put(connection.clone(), Expect::Absent);
+    lands(store, mixed, rule);
+    holds(store, &cursor, 1, rule);
+    scans(store, &cursor, 1, rule);
+    holds(store, &connection, 1, rule);
+    scans(store, &connection, 1, rule);
 }
 
 fn same_state_puts_keep_task_facts(store: &dyn RecordStore, mint: &mut Mint) {

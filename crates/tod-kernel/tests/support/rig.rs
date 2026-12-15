@@ -247,14 +247,18 @@ impl Rig {
     }
 
     pub fn connection(&self) -> Key {
+        self.connection_in(self.scope, CompartmentId::of(self.scope))
+    }
+
+    pub fn connection_in(&self, scope: ScopeId, compartment: CompartmentId) -> Key {
         let id = ConnectionId::new(&format!("connection-{}", self.draw())).unwrap();
         let mut connection = Connection::new(
             id.clone(),
             ConnectorName::new("intake-spool").unwrap(),
             ConnectorVersion::new("1").unwrap(),
             ContentHash::of(b"a manifest"),
-            self.scope,
-            CompartmentId::of(self.scope),
+            scope,
+            compartment,
             self.at(),
         );
         connection.state = ConnectionState::Admitted;

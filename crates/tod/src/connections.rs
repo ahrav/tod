@@ -42,9 +42,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Label(_) => "a listed connection text is no label",
-            Self::Read(_) => "the record store's read of a key or of its clock failed",
-            Self::Blob(_) => "the blob store's put of a manifest failed",
-            Self::Commit(_) => "the record store's commit of the connections failed",
+            Self::Read(_) => "the record store's read of a key or of its clock returned an error",
+            Self::Blob(_) => "the blob store's put of a manifest returned an error",
+            Self::Commit(_) => "the record store's commit of the connections returned an error",
         })
     }
 }

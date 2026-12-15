@@ -85,8 +85,8 @@ same reason. `Connection`'s doc line says that a serialized connection identifie
 and `ConnectionState`'s that each connection has its own admission state; each type keeps its serde derive on an
 attribute line of its own above its doc, by "Constrained types decode through their checks"
 (`34-constrained-types-decode-through-their-checks.md`). The doc of `bystanders` in
-`crates/tod-kernel/tests/verbs.rs` lists the rows it puts and leaves out the spend and the connection it also puts,
-since the check refused each wording that names them.
+`crates/tod-kernel/tests/verbs.rs` lists the rows it puts for each `n` and leaves out the three rows it puts once,
+the stranger's task, the scope's spend and the connection, since the check refused each wording that names them.
 The module line of `crates/tod/src/lib.rs` names when `connections` builds; the line that would name what it does
 stands in "A writer stores the two connections and their manifests"
 (`192-a-writer-stores-the-two-connections-and-their-manifests.md`).
@@ -125,6 +125,15 @@ Each sentence below stands as it reads on this change's base, and the rest of ea
 - "`Key::Spend`, `Record::Spend` and `RecordKind::Spend` are each the last variant" and "`RecordKind::ALL` holds
   twelve kinds" (`79-spend-is-the-twelfth-record-kind-with-the-code-12.md`): `Connection` stands behind `Spend`, and
   `ALL` holds thirteen kinds. The golden table now holds 25 bodies: the 23 of its base and the two of `Connection`.
+- "Nine records, one of each kind that an id keys, share their id bits and land one by one, in key order and in
+  reverse, each key read as empty until its own put" (`5-the-suite-s-fixtures-hold-what-a-lossy-store-would-change.md`),
+  whose count stood at ten in the suite on this change's base: ten records, one of each kind a minted id keys, share
+  their id bits, and a source cursor and a connection share one key text. All twelve land one by one, in key order
+  and in reverse, each key read as empty until its own put, and each row reads back through `get` and its kind's
+  scan at version 1. Then, in each order, the first of the two text rows takes a versioned put: it reads back at
+  version 2, the other reads back at version 1, a check of each at its own version lands, and a check and a put at
+  the other's version conflict. A fresh source cursor and connection of one text also land in one commit, and a
+  check on a stored cursor lands beside the put of the connection of its text.
 - "The five kind labels (`EventKind`, `TraceKind`, `SubjectKind`, `LinkKind`, `EffectKind`) are open sets behind one
   definition" (`3-labels-are-short-lowercase-names-text-types-are-opaque-bound.md`), to which
   `136-scope-gains-four-fields-in-its-level-1-shape.md` added `ScopeName` as a sixth label and
