@@ -1991,13 +1991,28 @@ fn exposure_case(label: &str) {
         commits,
         "the log read commits nothing"
     );
+    let (running, _) = rig.task(lease.task);
     let (event, keys) = deliver_and_read(&world, lease.task, job, n);
     let cursor = Key::SourceCursor(rig.source.clone());
-    let mut want = vec![Key::Event(event), cursor.clone(), Key::Wait(job)];
+    let mut want = vec![
+        Key::Event(event),
+        cursor.clone(),
+        Key::Wait(job),
+        Key::Task(lease.task),
+    ];
     want.sort();
     assert_eq!(
         keys, want,
-        "a running task's delivery changes the event, the cursor and the wait"
+        "a running task's delivery changes the event, the cursor, the wait and the task's row"
+    );
+    let (told, _) = rig.task(lease.task);
+    assert_eq!(
+        Task {
+            woken: true,
+            ..running
+        },
+        told,
+        "the running task differs in its `woken` bit alone"
     );
 
     let parked = world.leased();
