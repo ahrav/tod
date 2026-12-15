@@ -814,6 +814,10 @@ const SUITE_CASES: [&str; 2] = [
 
 const TWO_PASSED_TWO_IGNORED: &str = "test result: ok. 2 passed; 0 failed; 2 ignored;";
 
+fn fixture_lines(seed: u64) -> [String; 2] {
+    [nested::NESTED_PANIC, OPAQUE_PANIC].map(|case| (case.run)(seed, Oracle::On).line())
+}
+
 #[test]
 fn the_nested_panic_fixture_passes_or_panics_with_its_planned_detail() {
     passes_or_panics(nested::NESTED_PANIC, "the nested step's own panic");
@@ -831,6 +835,7 @@ fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
         "tests::nested_panic_fixtur",
         "tests::opaque_panic_fixtur",
         "panic_fixture_passes_or_panics",
+        "--nocapture",
     ];
     for case in [nested::NESTED_PANIC, OPAQUE_PANIC] {
         let panics = |seed: &u64| {
@@ -840,12 +845,17 @@ fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
         assert!((0..64).any(|seed| panics(&seed)), "{}", case.name);
     }
     for seed in 0..64_u64 {
+        let lines = fixture_lines(seed);
         for nextest in [true, false] {
             let (passed, output, _) = child(&filters, seed, nextest);
             assert!(passed, "seed {seed}, nextest {nextest}: {output}");
             assert!(
                 output.contains(TWO_PASSED_TWO_IGNORED),
                 "seed {seed}, nextest {nextest}: the filters select the four tests: {output}"
+            );
+            assert!(
+                lines.iter().all(|line| output.contains(line)),
+                "seed {seed}, nextest {nextest}: each suite's case ran its fixture at the seed: {output}"
             );
             for target in [nested::NESTED_PANIC.name, OPAQUE_PANIC.name] {
                 assert!(
@@ -866,23 +876,32 @@ fn the_panic_fixtures_hold_under_a_runner_that_names_each_test() {
         assert!(panics, "{}: seed 1 nests the panic", case.name);
     }
     for seed in 0..64_u64 {
+        let lines = fixture_lines(seed);
         for nextest in [true, false] {
             let at = format!("seed {seed}, nextest {nextest}");
             for exact in [&[][..], &["--exact"][..]] {
-                let names = [&SUITE_CASES[..], &targets[..], exact].concat();
+                let names = [&SUITE_CASES[..], &targets[..], exact, &["--nocapture"]].concat();
                 let (passed, output, _) = child(&names, seed, nextest);
                 assert!(passed, "{at}, {exact:?}: {output}");
                 assert!(
                     output.contains(TWO_PASSED_TWO_IGNORED),
                     "{at}, {exact:?}: both suite's cases ran and no replay target: {output}"
                 );
+                assert!(
+                    lines.iter().all(|line| output.contains(line)),
+                    "{at}, {exact:?}: each suite's case ran its fixture at the seed: {output}"
+                );
             }
-            for name in SUITE_CASES {
+            for (name, line) in SUITE_CASES.iter().zip(&lines) {
                 let (passed, output, _) = child(&["--exact", name, "--nocapture"], seed, nextest);
                 assert!(passed, "{at}, {name}: {output}");
                 assert!(
                     output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
                     "{at}, {name}: the process runs the one suite's case: {output}"
+                );
+                assert!(
+                    output.contains(line),
+                    "{at}, {name}: the suite's case ran its fixture at the seed: {output}"
                 );
             }
         }
@@ -912,6 +931,7 @@ fn the_nested_panic_fixture_replays_its_seed_and_digest() {
     assert_eq!(failure.id, FailureId::Panic);
     assert_eq!(failure.detail, "the nested step's own panic");
     assert!(weak.upgrade().is_none());
+    holds_replay_lines(&report, case.name, 1);
     let printed = (case.run)(1, Oracle::On).failure_text();
     let printed = printed.expect("a failure text at seed 1");
     let arguments = replay_arguments(&printed);
@@ -1320,6 +1340,8 @@ fn a_panic_payload_whose_drop_panics_gives_a_report_and_frees_the_run() {
         Hooks::default(),
     );
     assert!(weak.upgrade().is_none(), "the run frees its adapters");
+    assert_eq!(run.failure.as_ref().map(|f| &f.id), Some(&FailureId::Panic));
+    holds_replay_lines(&run, OPAQUE_PANIC.name, seed);
     let report = (OPAQUE_PANIC.run)(seed, Oracle::On);
     assert_eq!(report.line(), run.line(), "the fixture runs its scenario");
     let text = report.failure_text().expect("a failure text");
