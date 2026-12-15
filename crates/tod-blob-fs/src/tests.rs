@@ -2900,3 +2900,240 @@ mod directory_sync {
         dir.finish();
     }
 }
+
+/// The batch's unit cases: one commit for a batch's new rows, a refusal at the probe's bind and at the row's
+/// write, a refused commit, and the first-use syncs ahead of a batch of stored payloads.
+mod batch {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ContentHash};
+
+    use super::{Scratch, compartment, created, fresh, made_store, numbered, open, synchronous};
+    use crate::file::open_file;
+    use crate::{Durability, FsBlobStore};
+
+    /// A store under a root the case made, in `durability`, whose compartment `at` holds `stored`.
+    fn holding(
+        name: &str,
+        durability: Durability,
+        at: CompartmentId,
+        stored: &[u8],
+    ) -> (Scratch, PathBuf) {
+        let dir = fresh(name);
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let store = created(&dir, &root, durability);
+        assert_eq!(store.put(at, stored), Ok(ContentHash::of(stored)));
+        drop(store);
+        (dir, root)
+    }
+
+    /// `adopted` hands `store` a connection on `at`'s file whose commit hook counts each commit and, where
+    /// `refuse` is set, turns it into a rollback; it returns the count.
+    fn adopted(store: &FsBlobStore, at: CompartmentId, refuse: bool) -> Arc<AtomicUsize> {
+        let mut connection = open_file(&store.path(at)).expect("open the file");
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&commits);
+        connection
+            .commit_hook(Some(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                refuse
+            }))
+            .expect("install the commit hook");
+        store
+            .adopt(at, connection)
+            .expect("adopt the hooked connection");
+        commits
+    }
+
+    fn hashes(batch: &[&[u8]]) -> Vec<ContentHash> {
+        batch.iter().map(|bytes| ContentHash::of(bytes)).collect()
+    }
+
+    /// The rows of `at`'s file, read through a connection of the case's own.
+    fn rows(root: &Path, at: CompartmentId) -> i64 {
+        open_file(&root.join(crate::hex(at) + ".db"))
+            .expect("open the file")
+            .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
+            .expect("count the rows")
+    }
+
+    /// `none_stored` reads each of `batch` through a new handle and finds none of them.
+    fn none_stored(root: &Path, at: CompartmentId, batch: &[&[u8]], what: &str) {
+        let store = open(root);
+        for bytes in batch {
+            assert_eq!(
+                store.get(at, &ContentHash::of(bytes)),
+                Ok(None),
+                "{what}: a new handle reads none of the batch's payloads"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_of_new_rows_is_one_commit_in_both_modes() {
+        for (durability, level) in [(Durability::Full, 2), (Durability::NoSync, 1)] {
+            let at = compartment(60);
+            let name = format!("a_batch_of_new_rows_is_one_commit_{durability:?}");
+            let (dir, root) = holding(&name, durability, at, b"stored");
+            let store = open(&root);
+            let commits = adopted(&store, at, false);
+            let new: Vec<Vec<u8>> = (0..30).map(|n| numbered(n, 100 + n)).collect();
+            let mut batch: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
+            batch.insert(10, b"stored");
+            batch.insert(5, &new[4]);
+            batch.push(&new[0]);
+            assert_eq!(
+                store.put_batch(at, &batch),
+                Ok(hashes(&batch)),
+                "{durability:?}"
+            );
+            assert_eq!(
+                commits.load(Ordering::SeqCst),
+                1,
+                "{durability:?}: the batch's new rows are one commit"
+            );
+            assert_eq!(
+                rows(&root, at),
+                31,
+                "{durability:?}: one row a distinct payload"
+            );
+            assert_eq!(
+                synchronous(&store, at),
+                level,
+                "{durability:?}: the sync level reads back as the mode's"
+            );
+            assert_eq!(
+                store.put_batch(at, &batch),
+                Ok(hashes(&batch)),
+                "{durability:?}"
+            );
+            for bytes in &batch {
+                assert_eq!(
+                    store.get(at, &ContentHash::of(bytes)),
+                    Ok(Some(bytes.to_vec()))
+                );
+                assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
+            }
+            assert_eq!(
+                commits.load(Ordering::SeqCst),
+                1,
+                "{durability:?}: a second batch and the puts of its payloads commit nothing"
+            );
+            drop(store);
+            dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_batch_refused_at_the_probes_bind_or_the_rows_write_stores_none_of_it() {
+        for (step, over) in [("probe for the payload", 2000), ("write the payload", 990)] {
+            let at = compartment(61);
+            let name = format!("a_batch_refused_at_{}", step.replace(' ', "_"));
+            let (dir, root) = holding(&name, Durability::Full, at, b"small");
+            let store = open(&root);
+            let connection = open_file(&store.path(at)).expect("open the file");
+            connection
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+                .expect("lower the length limit");
+            store.adopt(at, connection).expect("adopt the connection");
+            let (first, second, last, large) = (
+                numbered(1, 100),
+                numbered(2, 200),
+                numbered(3, 300),
+                vec![9; over],
+            );
+            let batch: [&[u8]; 4] = [&first, &second, &large, &last];
+            let error = store
+                .put_batch(at, &batch)
+                .expect_err("the batch is refused");
+            assert_eq!(error.kind(), PortErrorKind::Refused, "{step}: {error}");
+            assert_eq!(
+                error.detail(),
+                format!("{step} failed: other error, code 18")
+            );
+            assert_eq!(store.fault(), None, "{step}: a refusal quarantines nothing");
+            none_stored(&root, at, &batch, step);
+            let fitting: [&[u8]; 3] = [&first, &second, &last];
+            assert_eq!(
+                store.put_batch(at, &fitting),
+                Ok(hashes(&fitting)),
+                "{step}"
+            );
+            drop(store);
+            dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_refused_commit_of_a_batch_is_an_unknown_outcome_that_quarantines() {
+        let at = compartment(62);
+        let (dir, root) = holding(
+            "a_refused_commit_of_a_batch",
+            Durability::Full,
+            at,
+            b"stored",
+        );
+        let store = open(&root);
+        let commits = adopted(&store, at, true);
+        let (first, second) = (numbered(1, 64), numbered(2, 64));
+        let batch: [&[u8]; 3] = [&first, b"stored", &second];
+        let error = store
+            .put_batch(at, &batch)
+            .expect_err("the commit is refused");
+        assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            1,
+            "the batch reached one commit"
+        );
+        let fault = store
+            .fault()
+            .expect("a refused commit quarantines the handle");
+        assert_eq!(fault.step, "commit the payload", "{fault}");
+        none_stored(&root, at, &[&first, &second], "a refused commit");
+        assert_eq!(
+            store.put_batch(at, &[]),
+            Ok(Vec::new()),
+            "an empty batch answers on a quarantined handle"
+        );
+        let error = store
+            .put_batch(at, &[b"stored"])
+            .expect_err("the handle is quarantined");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_batch_of_stored_payloads_answers_behind_the_first_use_sync_of_the_log() {
+        let at = compartment(63);
+        let (dir, root) = holding("a_batch_behind_the_log_sync", Durability::Full, at, b"w");
+        let store = open(&root);
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"w")),
+            Ok(Some(b"w".to_vec()))
+        );
+        let log = crate::file::sidecar(&store.path(at), "-wal");
+        let aside = dir.made_file(dir.join("log-aside"));
+        fs::rename(&log, &aside).expect("move the log's name aside");
+        std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
+        let batch = store.put_batch(at, &[b"w"]);
+        fs::remove_file(&log).expect("remove the link");
+        fs::rename(&aside, &log).expect("restore the log's name");
+        let error = batch.expect_err("a device refuses the sync");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        let fault = store
+            .fault()
+            .expect("a failed log sync quarantines the handle");
+        assert_eq!(fault.step, "sync the compartment's log", "{fault}");
+        assert_eq!(fault.code, 22, "{fault}");
+        drop(store);
+        dir.finish();
+    }
+}

@@ -22,6 +22,32 @@ impl FsBlobStore {
         bytes: &[u8],
     ) -> Result<ContentHash, PortError> {
         let hash = ContentHash::of(bytes);
+        self.put_rows(compartment, &[(hash, bytes)]).map(|()| hash)
+    }
+
+    pub(crate) fn put_batch_bytes(
+        &self,
+        compartment: CompartmentId,
+        payloads: &[&[u8]],
+    ) -> Result<Vec<ContentHash>, PortError> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(ContentHash, &[u8])> = payloads
+            .iter()
+            .map(|bytes| (ContentHash::of(bytes), *bytes))
+            .collect();
+        self.put_rows(compartment, &rows)?;
+        Ok(rows.into_iter().map(|(hash, _)| hash).collect())
+    }
+
+    /// The write path of `put` and of a batch: the rows that the probe finds unstored go into one transaction
+    /// with one commit, and each failure takes the class, quarantine and fault of its step.
+    fn put_rows(
+        &self,
+        compartment: CompartmentId,
+        rows: &[(ContentHash, &[u8])],
+    ) -> Result<(), PortError> {
         let mut state = self.lock();
         if let Some(fault) = state.fault {
             return Err(PortError::new(
@@ -29,21 +55,20 @@ impl FsBlobStore {
                 &format!("the handle is quarantined by its first fault: {fault}"),
             ));
         }
-        let mut written = self.write(&mut state, compartment, &hash, bytes);
+        let mut written = self.write(&mut state, compartment, rows);
         if let Err(failure) = &mut written
             && retire(&mut state, compartment)
         {
             failure.fault.get_or_insert(Fault::other(RETIRE));
         }
-        settle(&mut state, written).map(|()| hash)
+        settle(&mut state, written)
     }
 
     fn write(
         &self,
         state: &mut State,
         compartment: CompartmentId,
-        hash: &ContentHash,
-        bytes: &[u8],
+        rows: &[(ContentHash, &[u8])],
     ) -> Result<(), Failure> {
         if self.opened(state, compartment)?.is_none() {
             self.build(compartment)?;
@@ -64,15 +89,16 @@ impl FsBlobStore {
             }
             entry.synced = true;
         }
-        let key = &hash.as_bytes()[..];
         let connection = &entry.connection;
-        let repeat = connection
-            .query_row(PROBE, params![key, bytes], |row| {
-                row.get::<_, Option<bool>>(0)
-            })
-            .optional()
-            .map_err(|error| write_failure("probe for the payload", &error, true))?;
-        if repeat == Some(Some(true)) {
+        let mut new = Vec::new();
+        for (hash, bytes) in rows {
+            let repeat = probe(connection, hash, bytes)
+                .map_err(|error| write_failure("probe for the payload", &error, true))?;
+            if repeat != Some(Some(true)) {
+                new.push((hash, bytes));
+            }
+        }
+        if new.is_empty() {
             return Ok(());
         }
         let guard = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
@@ -80,17 +106,15 @@ impl FsBlobStore {
         if connection.is_autocommit() {
             return Err(Fault::other(BEGIN).quarantine(PortErrorKind::Unavailable));
         }
-        guard
-            .execute(UPSERT, params![key, bytes])
-            .map_err(|error| write_failure("write the payload", &error, false))?;
-        let stored = connection
-            .query_row(PROBE, params![key, bytes], |row| {
-                row.get::<_, Option<bool>>(0)
-            })
-            .optional()
-            .map_err(|error| write_failure(CHECK, &error, false))?;
-        if stored != Some(Some(true)) {
-            return Err(Fault::other(CHECK).quarantine(PortErrorKind::Unavailable));
+        for (hash, bytes) in new {
+            guard
+                .execute(UPSERT, params![&hash.as_bytes()[..], bytes])
+                .map_err(|error| write_failure("write the payload", &error, false))?;
+            let stored = probe(connection, hash, bytes)
+                .map_err(|error| write_failure(CHECK, &error, false))?;
+            if stored != Some(Some(true)) {
+                return Err(Fault::other(CHECK).quarantine(PortErrorKind::Unavailable));
+            }
         }
         connection.execute_batch("COMMIT").map_err(|error| {
             Fault::engine(COMMIT, &error).quarantine(PortErrorKind::OutcomeUnknown)
@@ -101,6 +125,18 @@ impl FsBlobStore {
         drop(guard);
         Ok(())
     }
+}
+
+fn probe(
+    connection: &rusqlite::Connection,
+    hash: &ContentHash,
+    bytes: &[u8],
+) -> rusqlite::Result<Option<Option<bool>>> {
+    connection
+        .query_row(PROBE, params![&hash.as_bytes()[..], bytes], |row| {
+            row.get::<_, Option<bool>>(0)
+        })
+        .optional()
 }
 
 fn retire(state: &mut State, compartment: CompartmentId) -> bool {

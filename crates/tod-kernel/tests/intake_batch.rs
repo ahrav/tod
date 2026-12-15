@@ -1,0 +1,180 @@
+//! `intake` stores a chunk's pending payloads by one `put_batch` call ahead of its record commit, and a failed
+//! or short batch fails the call with nothing stored. See
+//! `docs/decisions/226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`.
+
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::record_store::{InMemoryRecordStore, RecordStore};
+use tod_core::records::{CompartmentId, ContentHash, Key, SourceId, WorkerId};
+use tod_kernel::{Kernel, KernelError};
+
+use support::{Rig, arrival, locked};
+
+/// The double's answer to a `put_batch` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Sound,
+    Fail,
+    /// The double stores every payload and answers one hash short.
+    Short,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    /// A batch's compartment, its payloads, and the count of the source's stored pending events at the call.
+    Batch(CompartmentId, Vec<Vec<u8>>, usize),
+    Put(CompartmentId, Vec<u8>),
+}
+
+struct Batches {
+    inner: Arc<dyn BlobStore>,
+    records: InMemoryRecordStore,
+    source: SourceId,
+    answer: Mutex<Answer>,
+    calls: Mutex<Vec<Call>>,
+}
+
+impl BlobStore for Batches {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        locked(&self.calls).push(Call::Put(compartment, bytes.to_vec()));
+        self.inner.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.get(compartment, hash)
+    }
+
+    fn put_batch(
+        &self,
+        compartment: CompartmentId,
+        payloads: &[&[u8]],
+    ) -> Result<Vec<ContentHash>, PortError> {
+        let summary = self.records.pending_event_summary(&self.source);
+        let held = summary.expect("the summary answers").count();
+        let copies = payloads.iter().map(|bytes| bytes.to_vec()).collect();
+        locked(&self.calls).push(Call::Batch(compartment, copies, held));
+        let answer = *locked(&self.answer);
+        if answer == Answer::Fail {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "a scripted batch failure",
+            ));
+        }
+        let mut hashes = payloads
+            .iter()
+            .map(|bytes| self.inner.put(compartment, bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        if answer == Answer::Short {
+            hashes.pop();
+        }
+        Ok(hashes)
+    }
+}
+
+/// The rig, a further worker's kernel whose blob store is the double, and the double.
+fn fixture() -> (Rig, Kernel, Arc<Batches>) {
+    let rig = Rig::new();
+    let (mut ports, _) = rig.worker_ports();
+    let batches = Arc::new(Batches {
+        inner: ports.blob_store.clone(),
+        records: rig.worker_store(),
+        source: rig.source.clone(),
+        answer: Mutex::new(Answer::Sound),
+        calls: Mutex::default(),
+    });
+    ports.blob_store = batches.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (rig, kernel, batches)
+}
+
+fn push(rig: &Rig, keys: &[&str]) {
+    for key in keys {
+        rig.ports.intake().push(&rig.source, arrival(key));
+    }
+}
+
+#[test]
+fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
+    let (rig, kernel, batches) = fixture();
+    let home = CompartmentId::of(rig.scope);
+    push(&rig, &["a", "b", "a", "c"]);
+    let outcome = kernel.intake(&rig.source, 8).expect("the chunk commits");
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (3, 1));
+    let payloads = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+    assert_eq!(
+        *locked(&batches.calls),
+        vec![Call::Batch(home, payloads, 0)],
+        "one batch of the three new payloads in arrival order, ahead of every stored event, and no single put"
+    );
+    for (id, key) in outcome.stored.iter().zip(["a", "b", "c"]) {
+        assert_eq!(
+            rig.event(*id).payload_hash,
+            ContentHash::of(key.as_bytes()),
+            "the event of delivery {key} names its own payload's hash"
+        );
+    }
+    push(&rig, &["a", "c"]);
+    let outcome = kernel
+        .intake(&rig.source, 8)
+        .expect("the repeats are taken");
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (0, 2));
+    assert_eq!(
+        locked(&batches.calls).len(),
+        1,
+        "a chunk of repeats alone makes no blob call"
+    );
+}
+
+#[test]
+fn a_failed_or_short_batch_fails_the_call_and_stores_nothing() {
+    for answer in [Answer::Fail, Answer::Short] {
+        let (rig, kernel, batches) = fixture();
+        let cursor = Key::SourceCursor(rig.source.clone());
+        let before = rig.row(&cursor);
+        let acked = rig.ports.intake().acked(&rig.source);
+        push(&rig, &["a", "b", "c"]);
+        *locked(&batches.answer) = answer;
+        assert_eq!(
+            kernel.intake(&rig.source, 8),
+            Err(KernelError::Unavailable),
+            "{answer:?}: the call fails"
+        );
+        assert_eq!(locked(&batches.calls).len(), 1, "{answer:?}: one batch");
+        assert_eq!(
+            kernel.pending_events(&rig.source),
+            Ok(Vec::new()),
+            "{answer:?}: no event is stored"
+        );
+        assert_eq!(
+            rig.ports.intake().acked(&rig.source),
+            acked,
+            "{answer:?}: nothing is acknowledged"
+        );
+        assert_eq!(
+            rig.row(&cursor),
+            before,
+            "{answer:?}: the cursor's row is unchanged"
+        );
+        *locked(&batches.answer) = Answer::Sound;
+        let outcome = kernel
+            .intake(&rig.source, 8)
+            .expect("a sound batch commits");
+        assert_eq!(
+            (outcome.stored.len(), outcome.duplicates),
+            (3, 0),
+            "{answer:?}: the next call stores the three deliveries"
+        );
+        assert_eq!(
+            kernel.pending_events(&rig.source).map(|ids| ids.len()),
+            Ok(3)
+        );
+    }
+}

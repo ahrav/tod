@@ -1146,6 +1146,215 @@ mod acceptance {
                 dir.finish();
             }
 
+            /// The batch of the kill case holds a stored payload, three new ones and the first of them again.
+            struct BatchPlan {
+                home: CompartmentId,
+                warm: Vec<u8>,
+                activations: Vec<(usize, [Vec<u8>; 3])>,
+            }
+
+            /// Cut 0 stands behind the second new row, cut 1 at the commit hook, cut 2 behind the commit's
+            /// frames and cut 3 behind the return.
+            const CUTS: [usize; 4] = [0, 1, 2, 3];
+
+            /// The larger size reaches the log ahead of the commit on a page cache of 4 pages.
+            const HALF_MIB: usize = MIB / 2;
+
+            fn batch_plan() -> BatchPlan {
+                let mut draws = Draws::new(16);
+                let [home] = draws.compartments::<1>();
+                let len = draws.within(16, 64);
+                let warm = draws.bytes(len);
+                let small = draws.within(100, 900);
+                let mut activations = Vec::new();
+                for len in [small, HALF_MIB] {
+                    for cut in CUTS {
+                        activations.push((cut, std::array::from_fn(|_| draws.bytes(len))));
+                    }
+                }
+                BatchPlan {
+                    home,
+                    warm,
+                    activations,
+                }
+            }
+
+            fn batch_of<'a>(warm: &'a [u8], new: &'a [Vec<u8>; 3]) -> [&'a [u8]; 5] {
+                [warm, &new[0], &new[1], &new[2], &new[0]]
+            }
+
+            fn batch_hashes(batch: &[&[u8]]) -> Vec<ContentHash> {
+                batch.iter().map(|bytes| hash_of(bytes)).collect()
+            }
+
+            fn killed_batch(root: &Path, plan: &BatchPlan, index: usize) -> ! {
+                let (cut, new) = &plan.activations[index];
+                let cut = *cut;
+                let store = open(root);
+                let mut connection = engine_open(&file_of(root, plan.home));
+                if new[0].len() == HALF_MIB {
+                    connection
+                        .execute_batch("PRAGMA cache_size = 4")
+                        .expect("shrink the page cache");
+                }
+                let armed = Arc::new(AtomicBool::new(false));
+                let row_armed = Arc::clone(&armed);
+                let mut inserted = 0;
+                connection
+                    .update_hook(Some(
+                        move |action: rusqlite::hooks::Action, _: &str, table: &str, _| {
+                            let insert = action == rusqlite::hooks::Action::SQLITE_INSERT;
+                            if cut == 0
+                                && row_armed.load(Ordering::SeqCst)
+                                && insert
+                                && table == "blob"
+                            {
+                                inserted += 1;
+                                if inserted == 2 {
+                                    report("cut 0");
+                                    block();
+                                }
+                            }
+                        },
+                    ))
+                    .expect("install the update hook");
+                let commit_armed = Arc::clone(&armed);
+                connection
+                    .commit_hook(Some(move || {
+                        if cut == 1 && commit_armed.load(Ordering::SeqCst) {
+                            report("cut 1");
+                            block();
+                        }
+                        false
+                    }))
+                    .expect("install the commit hook");
+                let log_armed = Arc::clone(&armed);
+                connection
+                    .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                        if cut == 2 && log_armed.load(Ordering::SeqCst) {
+                            report("cut 2");
+                            block();
+                        }
+                        Ok(())
+                    }))
+                    .expect("install the log hook");
+                store
+                    .adopt(plan.home, connection)
+                    .expect("adopt the hooked connection");
+                let batch = batch_of(&plan.warm, new);
+                armed.store(true, Ordering::SeqCst);
+                let put = store.put_batch(plan.home, &batch);
+                armed.store(false, Ordering::SeqCst);
+                assert_eq!(put, Ok(batch_hashes(&batch)), "the planned batch succeeds");
+                if cut == 3 {
+                    report("cut 3");
+                    block();
+                }
+                std::process::exit(0)
+            }
+
+            #[test]
+            fn a_kill_leaves_a_batchs_new_payloads_all_stored_or_none() {
+                const CASE: &str = "a_kill_leaves_a_batchs_new_payloads_all_stored_or_none";
+                let plan = batch_plan();
+                if let Some(role) = role() {
+                    let index = role.strip_prefix("kill:").expect("a kill role");
+                    let root = child_dir().join("root");
+                    killed_batch(&root, &plan, index.parse().expect("an activation index"));
+                }
+                let dir = fresh_case(CASE);
+                let root = made_store(&dir, dir.join("root"), &[plan.home]);
+                assert_eq!(
+                    create(&dir, &root).put(plan.home, &plan.warm),
+                    Ok(hash_of(&plan.warm))
+                );
+                let mut held = vec![plan.warm.clone()];
+                let mut log_name = file_of(&root, plan.home).into_os_string();
+                log_name.push("-wal");
+                let log = PathBuf::from(log_name);
+                let (mut reached, mut killed, mut reopened, mut checked) = (0, 0, 0, 0);
+                for (index, (cut, new)) in plan.activations.iter().enumerate() {
+                    let len = new[0].len();
+                    let what =
+                        format!("a batch of three new payloads of {len} bytes killed at cut {cut}");
+                    let mut running =
+                        Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
+                    running.what = format!("{}, {what}", running.what);
+                    let protocol = running.protocol();
+                    protocol.expect(&format!("cut {cut}"), &what);
+                    reached += 1;
+                    running.child.kill().expect("kill the child");
+                    let status = running.wait();
+                    assert_eq!(
+                        status.signal(),
+                        Some(9),
+                        "{what}: the child died of signal 9"
+                    );
+                    protocol.finish(&running.what);
+                    killed += 1;
+                    let log_len = fs::metadata(&log).map_or(0, |found| found.len());
+                    if *cut < 2 && len == HALF_MIB {
+                        assert!(
+                            log_len >= HALF_MIB as u64,
+                            "{what}: the transaction wrote {log_len} bytes into the log"
+                        );
+                    }
+                    let store = open(&root);
+                    reopened += 1;
+                    for earlier in model_set(&held) {
+                        assert_eq!(
+                            store.get(plan.home, &hash_of(earlier)),
+                            Ok(Some(earlier.clone())),
+                            "{what}: an earlier acknowledged payload reads back whole"
+                        );
+                    }
+                    let committed = *cut >= 2;
+                    for bytes in new {
+                        assert_eq!(
+                            store.get(plan.home, &hash_of(bytes)),
+                            Ok(committed.then(|| bytes.clone())),
+                            "{what}: the new payloads are all stored or none"
+                        );
+                    }
+                    if committed {
+                        held.extend(new.iter().cloned());
+                    }
+                    assert_eq!(
+                        rows(&root, plan.home),
+                        model_rows(&held),
+                        "{what}: the rows"
+                    );
+                    let batch = batch_of(&plan.warm, new);
+                    assert_eq!(
+                        store.put_batch(plan.home, &batch),
+                        Ok(batch_hashes(&batch)),
+                        "{what}: the batch again on the same handle, beside the killed writer's log"
+                    );
+                    held.extend(new.iter().cloned());
+                    for earlier in model_set(&held) {
+                        assert_eq!(
+                            store.get(plan.home, &hash_of(earlier)),
+                            Ok(Some(earlier.clone())),
+                            "{what}: every acknowledged payload reads back whole after the retry"
+                        );
+                    }
+                    assert_eq!(
+                        rows(&root, plan.home),
+                        model_rows(&held),
+                        "{what}: the rows beside the open handle"
+                    );
+                    drop(store);
+                    checked += 1;
+                    eprintln!("{what}: the log held {log_len} bytes after the kill");
+                }
+                let planned = CUTS.len() * 2;
+                assert_eq!(
+                    (reached, killed, reopened, checked),
+                    (planned, planned, planned, planned)
+                );
+                dir.finish();
+            }
+
             fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
                 let mut entries = Vec::new();
                 let mut pending = vec![root.to_path_buf()];

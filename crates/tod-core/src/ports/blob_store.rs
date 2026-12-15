@@ -12,6 +12,24 @@ pub trait BlobStore: Send + Sync {
     /// bytes in the same compartment returns the same hash and keeps one blob.
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError>;
 
+    /// On `Ok` every payload of the batch is stored as `put` stores it, the hashes stand in input order, and
+    /// the compartment keeps one blob a hash; an `Err` leaves open which of the payloads were stored, as a
+    /// failed run of puts does.
+    ///
+    /// The default body calls `put` once a payload in input order, stops at the first `Err` and returns it, so
+    /// the payloads ahead of the failed put stay stored; for an empty batch it answers `Ok` with no hash. See
+    /// `docs/decisions/226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`.
+    fn put_batch(
+        &self,
+        compartment: CompartmentId,
+        payloads: &[&[u8]],
+    ) -> Result<Vec<ContentHash>, PortError> {
+        payloads
+            .iter()
+            .map(|bytes| self.put(compartment, bytes))
+            .collect()
+    }
+
     /// `get` returns `Some(bytes)` for a matching `(compartment, hash)` and `None` for a missing key.
     fn get(
         &self,
@@ -141,4 +159,47 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         Some(own),
         "the other compartment keeps its own blob"
     );
+
+    for compartment in [home, other] {
+        assert_eq!(
+            store.put_batch(compartment, &[]),
+            Ok(Vec::new()),
+            "an empty batch gives no hash"
+        );
+    }
+    let new = format!("conformance batch {run:x}").into_bytes();
+    let second = format!("conformance batch {run:x}, its second new payload").into_bytes();
+    let batch: [&[u8]; 4] = [&new, &bytes, &new, &second];
+    let hashes: Vec<ContentHash> = batch
+        .iter()
+        .map(|payload| ContentHash::of(payload))
+        .collect();
+    for call in ["first", "second"] {
+        assert_eq!(
+            store.put_batch(home, &batch),
+            Ok(hashes.clone()),
+            "a batch gives one hash a payload in input order, on its {call} call"
+        );
+    }
+    for payload in batch {
+        assert_eq!(
+            get(home, &ContentHash::of(payload)),
+            Some(payload.to_vec()),
+            "each payload of a batch reads back"
+        );
+    }
+    for payload in [&new, &second] {
+        assert_eq!(
+            get(other, &ContentHash::of(payload)),
+            None,
+            "a batch's new payload is absent from the other compartment"
+        );
+    }
+    for (payload, hash) in batch.iter().zip(&hashes) {
+        assert_eq!(
+            store.put(home, payload),
+            Ok(*hash),
+            "a put of a batch's payload gives the batch's hash"
+        );
+    }
 }
