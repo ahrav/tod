@@ -823,6 +823,7 @@ const COVERED_CASE: &str =
 /// With these flags, `unshare` runs a command as the root of a new user namespace with its own mount
 /// namespace.
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+const NO_USER_NAMESPACE: &str = "TOD_TEST_NO_USER_NAMESPACE";
 
 /// The process keeps a descriptor for `covered` while mounting `mounted` over `covered`. The kernel's lookup
 /// of the descriptor's path then reaches the covered directory, and the path's text names the mounted one.
@@ -916,9 +917,15 @@ fn covered_case(named: &std::ffi::OsStr) -> PathBuf {
 
 /// `open` and `create` refuse a store directory whose canonical path names a different directory than the
 /// caller's path. The case runs itself again as the root of a user namespace, where it mounts one directory
-/// over another. If user namespace creation fails for the unprivileged process, the test prints the cause and
-/// skips the refusal checks.
+/// over another. If the host gives the unprivileged process no such namespace, the case fails with the cause.
+/// On hosts with a known user-namespace or mount restriction, operators can set
+/// `TOD_TEST_NO_USER_NAMESPACE=1` to waive the refusal checks if namespace setup fails; the case then prints
+/// the cause.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the refusal runs in a Linux user namespace with a mount"
+)]
 fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
     use scratch::Scratch;
 
@@ -1028,6 +1035,13 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
             assert!(!mounted.1[2].exists());
         }
         Err(cause) => {
+            let waived = std::env::var_os(NO_USER_NAMESPACE).is_some_and(|set| set == "1");
+            assert!(
+                waived,
+                "{COVERED_CASE}: `unshare` gave no namespace with a mount, so no refusal can run: {}\n\
+                 set {NO_USER_NAMESPACE}=1 on a host that is known to give no such namespace",
+                cause.trim_end()
+            );
             eprintln!("{COVERED_CASE}: no namespace with a mount, so no refusal ran: {cause}");
         }
     }
