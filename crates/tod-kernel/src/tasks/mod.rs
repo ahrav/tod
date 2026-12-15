@@ -178,7 +178,7 @@ impl Kernel {
     }
 
     /// The version check binds `answer` to the task state that justified it.
-    fn answer_under<T>(
+    pub(crate) fn answer_under<T>(
         &self,
         task: TaskId,
         version: u64,
