@@ -361,7 +361,7 @@ pub fn command(scratch: &Scratch, quint: &Path, home: &Path, root: &Path, pin: &
 /// `verdict` treats an exit status of 1 with a `[violation] Found an issue` line prefix as a failure
 /// regardless of `states` when `out` also contains one of the two exact lines of `NAMED`.
 /// At exit status 0, `verdict` returns `Verdict::Unrun` when `out` contains the completion line and a line
-/// that starts with `Error: `, `[violation]` or `[error]`, in either order.
+/// that starts with `Error: `, `[violation]`, `[error]` or `[failure]`, in either order.
 pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
     let lines: Vec<&str> = out.lines().collect();
     let named = lines.iter().any(|l| NAMED.contains(l));
@@ -378,7 +378,8 @@ pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
         let marked = |l: &&str| markers.iter().any(|m| l.starts_with(m));
         lines.iter().any(marked)
     };
-    if exit == Some(0) && completed && starts(&["Error: ", "[violation]", "[error]"]) {
+    let veto = ["Error: ", "[violation]", "[error]", "[failure]"];
+    if exit == Some(0) && completed && starts(&veto) {
         let violation = starts(&["Error: Invariant ", "[violation]"]);
         let found = if violation {
             "a violation"
@@ -518,6 +519,7 @@ mod tests {
             "Error: Deadlock reached.",
             "Error: ",
             "[error] Runtime error",
+            "[failure] TLC encountered an error (5ms).",
         ] {
             for out in [format!("{pass}{marker}\n"), format!("{marker}\n{pass}")] {
                 assert_eq!(read(0, &out), error, "{out}");
@@ -528,6 +530,7 @@ mod tests {
             " Error: Invariant q_inv is violated.",
             "No Error: Invariant q_inv is violated.",
             " [error] Runtime error",
+            " [failure] TLC encountered an error (5ms).",
             "Error:",
             "[ok] No violation found (17069ms).",
         ] {
@@ -548,6 +551,8 @@ mod tests {
             read(1, &format!("{VIOLATION}{pass}")),
             "FAIL violation of q_inv"
         );
+        let failed = format!("{pass}[failure] TLC encountered an error (5ms).\n");
+        assert_eq!(read(1, &failed), "UNRUN no complete run, exit 1");
     }
 
     #[test]

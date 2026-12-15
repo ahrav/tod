@@ -1028,6 +1028,7 @@ fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() 
     let found_first = format!("{violation}{}", MODEL_PASS.replace(APALACHE_LINE, ""));
     let conflict = "UNRUN a violation beside the completion, exit 0";
     let error_last = format!("{MODEL_PASS}Error: Deadlock reached.\n");
+    let failure_last = format!("{MODEL_PASS}[failure] TLC encountered an error (12ms).\n");
     let initial = format!(
         "{APALACHE_LINE}Error: Invariant q_inv is violated by the initial state:\n\
          verdict = \"Init\"\n[violation] Found an issue (563ms).\n"
@@ -1199,6 +1200,16 @@ fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() 
                 2,
             ),
             &error_last,
+            "",
+        ),
+        ran(
+            case(
+                "failure-last",
+                &[("STAND_QUINT_OUT", &failure_last)],
+                "UNRUN an error line beside the completion, exit 0",
+                2,
+            ),
+            &failure_last,
             "",
         ),
         ran(

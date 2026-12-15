@@ -130,7 +130,8 @@ decides:
 2. No complete run, which reads `UNRUN` with one of three causes. Exit status 0 and the whole line `Model checking
    completed. No error has been found.` beside a line that starts `Error: Invariant ` or `[violation]`, in
    either order and with or without a census line: `UNRUN a violation beside the completion, exit 0`. The same
-   beside any other line that starts `Error: `, the start of TLC's error lines, or `[error]`, Quint's own tag:
+   beside any other line that starts `Error: `, the start of TLC's error lines, `[failure]`, Quint's tag for a
+   status of TLC that is no violation, or `[error]`, its tag of `quint run`:
    `UNRUN an error line beside the completion, exit 0`. The
    checker's own output then contradicts itself, and the lane gives it no verdict, as it gives none to two
    Apalache banners of which one is off the pin; it never reads `pass`. This reads lines the tools are known
@@ -138,7 +139,9 @@ decides:
    status 0, and seven stored transcripts of a pass hold no line that starts `Error: `. On its TLC path the
    pinned Quint prints one result tag, `[ok]`, `[violation]` or `[failure]` (`[failure] TLC encountered an
    error`, for a status of TLC that is no violation), behind its progress tag `[TLC]`; `[error]` is the tag of
-   `quint run`, which the lane never starts. Else the command did not start, another
+   `quint run`, which the lane never starts. It prints `[violation]` and `[failure]` from one template, on a
+   branch that ends with status 1, where this rule's last cause reads a `[failure]` line; no transcript of the
+   pinned tool at status 0 is shown to hold either. Else the command did not start, another
    status than 0, no whole line `Model checking completed. No error has been
    found.`, or not exactly one census line, a line that holds ` states generated, `, in the form `<g> states generated, <n> distinct states found, 0 states left on queue.` with
    both counts in decimal, no sign and no leading zero, and `<n>` at most `<g>`: `UNRUN no complete run, exit
