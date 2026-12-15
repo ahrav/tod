@@ -22,6 +22,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "../src/lanes.rs"]
+#[allow(dead_code, reason = "the tests read each lane's name and file set")]
+mod lanes;
+
 const STAND_IN: &str = "#!/bin/sh\n\
 if [ -r /proc/$$/environ ]; then received=$(tr '\\0' '\\n' < /proc/$$/environ | sed -n 's/^PWD=/=/p'); \
 else received=unread; fi\n\
@@ -593,17 +597,19 @@ fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
     assert_eq!(output.status.code(), Some(status), "{out}");
 }
 
-/// `stale_line` accepts `formal: digest stale: ` followed by one name or by `<lane>: <key>`. Each part contains
-/// one or more printable ASCII characters other than `"` and `\`.
+/// `stale_line` accepts `formal: digest stale: ` followed by `<lane>`, `<lane>: <key>`, or
+/// `verification/digests.json`. `lanes::LANES` supplies the lane names. A key contains one or more printable ASCII
+/// characters other than `"` and `\`. The `<lane>: <key>` form allows exactly one `: ` separator.
 fn stale_line(line: &str) -> bool {
     let plain = |text: &str| {
         let printable = |b: u8| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\';
         !text.is_empty() && text.bytes().all(printable)
     };
+    let lane = |name: &str| lanes::LANES.iter().any(|lane| lane.name == name);
     match line.strip_prefix("formal: digest stale: ") {
         Some(named) => match named.split_once(": ") {
-            Some((lane, key)) => plain(lane) && plain(key) && !key.contains(": "),
-            None => plain(named),
+            Some((name, key)) => lane(name) && plain(key) && !key.contains(": "),
+            None => lane(named) || named == "verification/digests.json",
         },
         None => false,
     }
@@ -613,8 +619,8 @@ fn stale_line(line: &str) -> bool {
 fn a_stale_line_names_a_lane_a_lanes_key_or_the_record_file() {
     for named in [
         "model",
+        "model: claim",
         "model: quint/tod_kernel.qnt",
-        "kani-i9: claim",
         "verification/digests.json",
     ] {
         assert!(
@@ -622,13 +628,31 @@ fn a_stale_line_names_a_lane_a_lanes_key_or_the_record_file() {
             "{named}"
         );
     }
+    for lane in lanes::LANES {
+        let (name, path) = (lane.name, lane.files()[0]);
+        for named in [name.to_string(), format!("{name}: {path}")] {
+            assert!(
+                stale_line(&format!("formal: digest stale: {named}")),
+                "{named}"
+            );
+        }
+    }
     for line in [
+        "formal: digest stale: not-a-lane",
+        "formal: digest stale: not-a-lane: claim",
+        "formal: digest stale: not-a-lane: quint/tod_kernel.qnt",
+        "formal: digest stale: kani-i9: claim",
+        "formal: digest stale: Model",
+        "formal: digest stale: model ",
+        "formal: digest stale: verification/digests.json: claim",
         "formal: digest stale: ",
         "formal: digest stale: model: ",
         "formal: digest stale: : claim",
         "formal: digest stale: model: a: b",
         "formal: digest stale: mo\"del",
         "formal: digest stale: model\t",
+        "formal: digest stale: model: quint/tod\"kernel.qnt",
+        "formal: digest stale: model: quint/tod_kernel.qnt\t",
         "formal: digests stale: model",
         "formal: subjects stale: kani_i6_fencing",
         "formal: digests current",
@@ -636,6 +660,25 @@ fn a_stale_line_names_a_lane_a_lanes_key_or_the_record_file() {
     ] {
         assert!(!stale_line(line), "{line}");
     }
+}
+
+#[test]
+fn a_full_run_whose_stale_line_names_no_lane_of_the_table_fails_the_check() {
+    use std::os::unix::process::ExitStatusExt;
+    let lanes = format!("{MODEL_PREFIX}pass\n");
+    let run = |rest: &str| Output {
+        status: std::process::ExitStatus::from_raw(1 << 8),
+        stdout: format!("{lanes}{rest}").into_bytes(),
+        stderr: Vec::new(),
+    };
+    let valid = "formal: digest stale: model\nformal: digest stale: model: claim\n\
+                 formal: digest stale: model: quint/tod_kernel.qnt\n\
+                 formal: digest stale: verification/digests.json\n";
+    assert_full_run(&run(valid), &lanes, 0);
+    let rest = format!("{valid}formal: digest stale: not-a-lane\n");
+    let refused = run(&rest);
+    let caught = std::panic::catch_unwind(|| assert_full_run(&refused, &lanes, 0));
+    assert_eq!(*caught.unwrap_err().downcast::<String>().unwrap(), rest);
 }
 
 #[cfg(target_os = "linux")]
