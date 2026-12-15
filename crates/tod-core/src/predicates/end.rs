@@ -116,8 +116,11 @@ pub fn end_operations(last: &Snapshot, expected: &ExpectedWork) -> Tally {
 fn settled(last: &Snapshot, wait: &Wait) -> bool {
     use EventStatus::Handled;
     let winner = (Some(wait.correlation_id), Some(wait.task));
-    let won =
-        |event: &Event| event.status == Handled && (event.correlation_id, event.task) == winner;
+    let won = |event: &Event| {
+        event.status == Handled
+            && event.compartment == wait.compartment
+            && (event.correlation_id, event.task) == winner
+    };
     match wait.state {
         WaitState::Open => false,
         WaitState::Completed => last.events().any(won),
@@ -127,6 +130,7 @@ fn settled(last: &Snapshot, wait: &Wait) -> bool {
 
 /// A `Completed` wait requires a `Handled` event with the same `correlation_id` bound to the wait's task, and
 /// every `Open` wait fails.
+/// Winner and pending-completion checks compare the event's compartment with the wait's compartment.
 /// `end_waits` counts a `Pending` event as `lost_completion_pending` when it matches a settled wait's
 /// `correlation_id` and is either unbound or bound to that wait's task.
 pub fn end_waits(last: &Snapshot) -> Tally {
@@ -143,7 +147,9 @@ pub fn end_waits(last: &Snapshot) -> Tally {
     for event in pending {
         let wait = event.correlation_id.and_then(|id| last.wait(id));
         let bound = |wait: &Wait| event.task.is_none_or(|task| task == wait.task);
-        if wait.is_some_and(|wait| settled(last, wait) && bound(wait)) {
+        if wait.is_some_and(|wait| {
+            event.compartment == wait.compartment && bound(wait) && settled(last, wait)
+        }) {
             check.accept("lost_completion_pending");
         }
     }
@@ -244,7 +250,9 @@ mod tests {
     use super::{
         ExpectedWork, PlannedTask, Row, RowKind, end_intake, end_operations, end_waits, end_work,
     };
-    use crate::records::{EventStatus, Key, OperationState, TaskState, WaitState};
+    use crate::records::{
+        CompartmentId, EventStatus, Key, OperationState, ScopeId, TaskState, WaitState,
+    };
 
     const ARRIVALS: [&str; 7] = ["r1", "r2", "r3", "r4", "r5", "r6", "r1"];
 
@@ -883,6 +891,49 @@ mod tests {
         let wait = Concern::Key(Key::Wait(correlation(3)));
         assert_violation(&waits(&fixture), "end_waits", "end_waits", &wait);
         assert_only(&check_end(&fixture.snapshot(), &expected()), "end_waits");
+    }
+
+    #[test]
+    fn end_waits_requires_a_winner_in_the_wait_compartment() {
+        let mut fixture = final_state();
+        fixture.edit_event(7, |event| {
+            event.compartment =
+                CompartmentId::of(ScopeId::mint(at(1), 2).expect("inside the id range"));
+        });
+        let wait = Concern::Key(Key::Wait(correlation(1)));
+        assert_violation(&waits(&fixture), "end_waits", "end_waits", &wait);
+    }
+
+    #[test]
+    fn end_waits_counts_pending_completions_only_in_the_wait_compartment() {
+        let elsewhere = CompartmentId::of(ScopeId::mint(at(1), 2).expect("inside the id range"));
+        for state in [
+            WaitState::Completed,
+            WaitState::TimedOut,
+            WaitState::Cancelled,
+        ] {
+            let mut fixture = Fixture::new(1_000);
+            fixture.wait(1, 1, 500, state);
+            fixture.event(
+                1,
+                ("replies", "winner"),
+                EventStatus::Handled,
+                Some(1),
+                Some(1),
+            );
+            for bound in [None, Some(1)] {
+                fixture.event(2, ("replies", "late"), EventStatus::Pending, bound, Some(1));
+                assert_eq!(waits(&fixture).accepted_count("lost_completion_pending"), 1);
+                fixture.edit_event(2, |event| event.compartment = elsewhere);
+                let tally = waits(&fixture);
+                assert!(tally.is_clean(), "{tally:?}");
+                assert_eq!(
+                    tally.accepted_count("lost_completion_pending"),
+                    0,
+                    "{state:?}, {bound:?}"
+                );
+            }
+        }
     }
 
     #[test]

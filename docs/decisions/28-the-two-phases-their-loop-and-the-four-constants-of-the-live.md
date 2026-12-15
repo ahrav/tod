@@ -8,20 +8,31 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   each crashed slot is refilled. A round takes each slot in slot order and runs its role steps until one idles;
   before each step the engine pushes the arrivals that are ready, as it does inside every `before`. A round that
   applied a commit with at least one put starts another round; a guard-only commit spends its call and starts none
-  (`28-what-counts-as-liveness-progress.md` gives the round's rule). After a round whose count of written commits
-  did not move, a round whose only commits were guard-only among them, the engine pushes each held arrival whose
-  condition holds (the closing sweep); a push made at any point of the round, before a step, inside a `before` or
+  (`28-what-counts-as-liveness-progress.md` gives the round's rule). A round in which a role step returned
+  `Did::Acted` starts another round too, whatever it changed. This departs from issue 28's loop rule, which reads
+  record versions alone: a step can enable an earlier slot through state the engine does not observe, such as a
+  flag two roles share, and that slot would stand runnable at the verdict (C4 of pull request 129's third round;
+  the case `a_round_in_which_a_role_acted_starts_another_in_either_slot_order`). After a round in which no role
+  acted, the engine pushes each held arrival whose condition holds (the closing sweep); a push made at any point
+  of the round, before a step, inside a `before` or
   by the closing sweep, read as a move of the world's count of pushes, starts another round. Where none was made
   and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open`
   wait a deadline, at or after the store's time, the store clock moves one millisecond past the nearest that
   `reachable_past` accepts, one trace record of kind `0x0302` with the target, and another round starts; else the
   phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry. An
   instant that `reachable_past` refuses, `u64::MAX` among them, lies past the reach of the store clock
-  (`28-what-counts-as-liveness-progress.md` gives the reach). Where the phase would end while an `Open` wait's
-  refused deadline lies at or after the store's time, it ends with `not-live` and names the deadline, with the
-  oracle on and off, since the engine reads the deadline from the store without a snapshot (C2 of the liveness
-  draft's first round). A refused lease expiry alone ends the phase as quiet, by the lead's ruling on that finding.
-  The cases `a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live` and
+  (`28-what-counts-as-liveness-progress.md` gives the reach). One move departs from issue 28's rule of one
+  millisecond past: the kernel times a wait out once the store's time stands on its deadline, so for an `Open`
+  wait whose deadline is later than the store's time and within the clock's reach, while one millisecond past it
+  is not, the move lands on the deadline itself, where no move past an accepted instant comes earlier. A lease
+  expiry keeps the move one millisecond past it. A wait still `Open` with the clock on its deadline and no
+  millisecond past it in reach is refused, as one whose deadline no clock can reach (C3 of pull request 129's
+  third round, by two seats of the decision panel; the case
+  `a_wait_due_at_the_clock_s_reach_is_settled_by_its_timeout_at_the_deadline`). Where the phase would end while an
+  `Open` wait's refused deadline lies at or after the store's time, it ends with `not-live` and names the
+  deadline, with the oracle on and off, since the engine reads the deadline from the store without a snapshot (C2
+  of the liveness draft's first round). A refused lease expiry alone ends the phase as quiet, by the lead's ruling
+  on that finding. The cases `a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live` and
   `a_lease_expiry_that_no_clock_can_reach_alone_ends_the_liveness_phase_as_quiet` run the two. The stopped plan
   answers every call of the phase plainly, so `before` makes the store reads of a call's fault context in the fault
   phase alone.
@@ -34,10 +45,12 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   reaches its adapter, after every step, after a role that idles before the step tries the next role, and before
   it records a role's error: a run whose count reaches the bound fails with `liveness-bound` at the next check.
   The call that brings the count to the bound reaches its adapter, and a call made once the count stands at the
-  bound is answered with a crash, so it reaches no adapter and its slot is dead. For a taskless run the bound the
-  engine checks is the greater of `liveness::bound` and the intake cost plus one, which
-  `28-what-counts-as-liveness-progress.md` gives. The end conditions still run once with the oracle on; their
-  premise and accepted counts join the report, and the failure's detail holds their violations.
+  bound is answered with a crash, so it reaches no adapter and its slot is dead. The bound the engine checks holds
+  the intake cost that `28-what-counts-as-liveness-progress.md` gives: for a taskless run it is the greater of
+  `liveness::bound` and the intake cost plus one, and for a run that plans a task it is their sum
+  (`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`). The end conditions still run once with
+  the oracle on; their premise and accepted counts join the report, and the failure's detail holds their
+  violations.
 - **The run's cap.** Decision 14's time budget, `liveness::RUN_BOUND`, 1,200 port calls across both phases,
   holds every run, by the lead's ruling on the engine's and the liveness draft's review rounds: a verb that
   keeps calling a port inside one step reaches no phase bound between steps. The engine checks the cap at every
@@ -47,8 +60,10 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   with a crash, the suspended call behind a nested step or claim among them. The list of failure ids stays closed.
   The workload plans of the `burst` and `tasks` scenarios keep the planned liveness bound at or under 600. A
   taskless run's
-  bound is the greater of the planned bound and its intake cost plus one (`28-what-counts-as-liveness-progress.md`
-  gives the intake cost and the cap's check points), which can pass 600, 631 for 45 single-arrival waves, so a run
+  bound is the greater of the planned bound and its intake cost plus one, and the bound of a run that plans a task
+  is their sum (`28-what-counts-as-liveness-progress.md`
+  gives the intake cost and the cap's check points). Either can pass 600, a taskless run's with 631 for 45
+  single-arrival waves, so a run
   within both phase bounds can still reach the cap, and the cap then fails it with `liveness-bound`. The case
   `a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap` runs it with the oracle on and off. The run's
   `Clock::now` and `Entropy::next_u128` calls, of a live slot or a dead one, count against `liveness::LOCAL_BOUND`,
@@ -76,9 +91,13 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   with batch 1 takes 8n, and with a batch above one 2n and six for each chunk with one closing chunk. Twice 6 for
   each arrival covers one backlog for every n from 2 on, and the floor of two arrivals for each source with
   arrivals covers one lone intake on each source: 28 port calls for one arrival on each of two sources, under
-  48. The planned bound covers arrivals that reach the phase in at most `6 * n / 7` separate waves, since each wave
-  can end with a closing empty chunk, and the intake cost of `28-what-counts-as-liveness-progress.md` covers every
-  further wave; it promises nothing for roles outside the pump. The floor also gives a scenario with no task and no
+  48. The planned bound alone covers n arrivals that reach the phase in w separate waves of at most one chunk
+  each only while `2 * n + 12 * w` stays below `12 * n`, that is in fewer than `5 * n / 6` waves, since each wave
+  can end with a closing empty chunk: seven arrivals in six waves at a batch of three take 86 port calls against
+  a planned bound of 84. The intake cost of `28-what-counts-as-liveness-progress.md` covers the waves past that,
+  and for a taskless run the engine checks the greater of the planned bound and the intake cost plus one; the
+  intake cost promises
+  nothing for roles outside the pump. The floor also gives a scenario with no task and no
   arrival a bound of 24 that an idle phase does not reach. The `burst` plans of 20 to 50 arrivals over two sources
   keep their planned bound of 240 to 600. The cases
   `one_arrival_held_until_the_liveness_phase_passes_below_the_bound` and

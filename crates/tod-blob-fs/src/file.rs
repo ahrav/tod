@@ -43,86 +43,86 @@ const CHUNK: &str = "clear the chunk size";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
-    /// `adopt` runs the checks of a compartment's file on a connection the caller opened on commentlint: allow(JUDGE)
-    /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection. `adopt` turns off commentlint: allow(JUDGE)
-    /// the connection's checkpoint on close first and restores the caller's setting only on success, so a commentlint: allow(JUDGE)
-    /// refused connection, which `adopt` drops, leaves the log it found as it was and copies no frame into the commentlint: allow(JUDGE)
+    /// `adopt` runs the checks of a compartment's file on a connection the caller opened on
+    /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection. `adopt` turns off
+    /// the connection's checkpoint on close first and restores the caller's setting only on success, so a
+    /// refused connection, which `adopt` drops, leaves the log it found as it was and copies no frame into the
     /// file; where `adopt` found no log, index or journal before its first read, the close removes an idle
     /// log and index that read made; under the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), which
     /// the caller can set on the connection, and on a connection the engine opened read-only, which the write
     /// check refuses, the close leaves both. A failed put that leaves the
-    /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and commentlint: allow(JUDGE)
-    /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
+    /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and
+    /// the next call on the compartment opens the file through the lazy open.
     ///
-    /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint commentlint: allow(JUDGE)
-    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, commentlint: allow(JUDGE)
-    /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to commentlint: allow(JUDGE)
-    /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so commentlint: allow(JUDGE)
+    /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint
+    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back,
+    /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to
+    /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so
     /// a put past the cap fails as a full file. The cap is set once at admission, and the engine raises a
     /// connection's limit at a read to the file's page count, so after `adopt` returns, the connection's own
     /// lower limit can remain raised after either of two reads: a read after a peer grew the file's image and
     /// shrank it again, and a read that counts a padded tail past the image's last page. The store's bound
     /// holds, since `admit` refuses with `Length` a connection whose committed page count, read back after the
     /// cap, passes the bound in whole pages. An accepted `adopt` leaves these settings
-    /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its commentlint: allow(JUDGE)
-    /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its commentlint: allow(JUDGE)
+    /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its
+    /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its
     /// checks reached. The transaction and attachment checks inspect the connection. The file check reads the
     /// main database's name and the length check reads the file's metadata. All four checks preserve the
     /// connection's settings. `admit` clears the chunk size and sets `mmap_size` to 0 after these four
     /// checks, so from there on the close's
-    /// checkpoint writes whole pages alone, and from the synchronous level on `synchronous` and commentlint: allow(JUDGE)
-    /// `read_uncommitted` are set too. commentlint: allow(JUDGE)
-    /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
-    /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes, commentlint: allow(JUDGE)
-    /// the file's length, the engine files and their link counts before the engine opens the file. A commentlint: allow(JUDGE)
-    /// statement that loads the schema, such as `PRAGMA cache_size` or `PRAGMA synchronous`, deletes the log commentlint: allow(JUDGE)
-    /// beside a file of 0 or 1 bytes, so a caller that configures its connection with such a statement before commentlint: allow(JUDGE)
-    /// `adopt` checks the file's length first; `adopt`'s own length check keeps the log as it receives it. commentlint: allow(JUDGE)
-    /// The caller's duties have these reasons: a peer on a shared cache can commentlint: allow(JUDGE)
-    /// lower the pager's synchronous level after `adopt` reads it back, a file system that holds the file commentlint: allow(JUDGE)
-    /// locked reads as locking mode normal, and an unfinalized statement keeps a closed connection's commentlint: allow(JUDGE)
-    /// transaction alive. The connection owns its native handle, so closing a stuck connection releases its commentlint: allow(JUDGE)
-    /// transaction and its write lock; a wrapper from `Connection::from_handle` releases neither when the commentlint: allow(JUDGE)
-    /// handle closes it. The caller keeps the root, its ancestors, the compartment's file and its engine files commentlint: allow(JUDGE)
-    /// in place, and mounts nothing over any of them, from the connection's open until `adopt` returns: the commentlint: allow(JUDGE)
-    /// engine's moved-file check compares the inode number at the file's name with the open file's and leaves commentlint: allow(JUDGE)
-    /// the device out, so a replacement on another file system whose file has the same inode number passes it. commentlint: allow(JUDGE)
-    /// The caller hands the connection over configured and unused: a write or a checkpoint made through it commentlint: allow(JUDGE)
-    /// before `adopt` at a lower `synchronous` level can leave rows in the compartment's file that no sync commentlint: allow(JUDGE)
-    /// covers, and the sync before a handle's first put covers the log alone; every other connection that commentlint: allow(JUDGE)
-    /// writes or checkpoints the file runs at the store's `synchronous` level too, as the crate's commentlint: allow(JUDGE)
-    /// durability section states. A connection that the store did not open or adopt, another program's or a commentlint: allow(JUDGE)
-    /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and commentlint: allow(JUDGE)
+    /// checkpoint writes whole pages alone, and from the synchronous level on `synchronous` and
+    /// `read_uncommitted` are set too.
+    /// The caller opens the connection on a private cache and the engine's default file system, finalizes
+    /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes,
+    /// the file's length, the engine files and their link counts before the engine opens the file. A
+    /// statement that loads the schema, such as `PRAGMA cache_size` or `PRAGMA synchronous`, deletes the log
+    /// beside a file of 0 or 1 bytes, so a caller that configures its connection with such a statement before
+    /// `adopt` checks the file's length first; `adopt`'s own length check keeps the log as it receives it.
+    /// The caller's duties have these reasons: a peer on a shared cache can
+    /// lower the pager's synchronous level after `adopt` reads it back, a file system that holds the file
+    /// locked reads as locking mode normal, and an unfinalized statement keeps a closed connection's
+    /// transaction alive. The connection owns its native handle, so closing a stuck connection releases its
+    /// transaction and its write lock; a wrapper from `Connection::from_handle` releases neither when the
+    /// handle closes it. The caller keeps the root, its ancestors, the compartment's file and its engine files
+    /// in place, and mounts nothing over any of them, from the connection's open until `adopt` returns: the
+    /// engine's moved-file check compares the inode number at the file's name with the open file's and leaves
+    /// the device out, so a replacement on another file system whose file has the same inode number passes it.
+    /// The caller hands the connection over configured and unused: a write or a checkpoint made through it
+    /// before `adopt` at a lower `synchronous` level can leave rows in the compartment's file that no sync
+    /// covers, and the sync before a handle's first put covers the log alone; every other connection that
+    /// writes or checkpoints the file runs at the store's `synchronous` level too, as the crate's
+    /// durability section states. A connection that the store did not open or adopt, another program's or a
+    /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and
     /// chunk clear, and its owner keeps the duties the crate's durability section states for such a writer:
     /// the file's length and its log's committed size within both limbs of the bound, in whole pages. A
     /// restore copies one snapshot into a new directory, places the marker last and must close every
     /// descriptor it opened on a restored file before any
     /// connection opens that file; under `Full` it syncs the restored files, any
-    /// log beside them and the root, then syncs the marker under a private name, renames it into place last commentlint: allow(JUDGE)
-    /// and syncs the root again, with no marker where a sync failed before the rename, all before any commentlint: allow(JUDGE)
-    /// connection opens a restored file, the connection handed to `adopt` included, as the crate's restore commentlint: allow(JUDGE)
-    /// paragraph states. The caller hands over a commentlint: allow(JUDGE)
-    /// connection with no authorizer of its own: an authorizer that ignores a read of any column reads that commentlint: allow(JUDGE)
-    /// column as NULL, and one that ignores a `SELECT` makes the statement return no row, so under an ignored commentlint: allow(JUDGE)
-    /// `SELECT` or an ignored read of `blob.hash`, `get` answers none for a stored payload. Under an ignored commentlint: allow(JUDGE)
-    /// read of `blob.hash` the engine refuses the upsert, whose conflict target names that column, so a `put` commentlint: allow(JUDGE)
-    /// fails at the step "write the payload" inside its transaction and quarantines the handle. The commentlint: allow(JUDGE)
-    /// connection's hooks run commentlint: allow(JUDGE)
-    /// while the handle's lock is held, during the checks and during each later `put` and `get`; a hook that commentlint: allow(JUDGE)
-    /// calls or waits on any method of the same handle, `fault` included and in any compartment, deadlocks, commentlint: allow(JUDGE)
-    /// and hooks on two handles that call each other can form a lock cycle. commentlint: allow(JUDGE)
+    /// log beside them and the root, then syncs the marker under a private name, renames it into place last
+    /// and syncs the root again, with no marker where a sync failed before the rename, all before any
+    /// connection opens a restored file, the connection handed to `adopt` included, as the crate's restore
+    /// paragraph states. The caller hands over a
+    /// connection with no authorizer of its own: an authorizer that ignores a read of any column reads that
+    /// column as NULL, and one that ignores a `SELECT` makes the statement return no row, so under an ignored
+    /// `SELECT` or an ignored read of `blob.hash`, `get` answers none for a stored payload. Under an ignored
+    /// read of `blob.hash` the engine refuses the upsert, whose conflict target names that column, so a `put`
+    /// fails at the step "write the payload" inside its transaction and quarantines the handle. The
+    /// connection's hooks run
+    /// while the handle's lock is held, during the checks and during each later `put` and `get`; a hook that
+    /// calls or waits on any method of the same handle, `fault` included and in any compartment, deadlocks,
+    /// and hooks on two handles that call each other can form a lock cycle.
     ///
     /// # Errors
     ///
-    /// The refusals, in the order the code runs them: `AlreadyOpen`; `InTransaction` for a connection commentlint: allow(JUDGE)
+    /// The refusals, in the order the code runs them: `AlreadyOpen`; `InTransaction` for a connection
     /// inside a transaction or with an active statement; `Unsupported` for an attached database; `OtherFile`
     /// for a connection whose main database is
-    /// a file other than the compartment's file under this root, or whose moved-file check fails or reports commentlint: allow(JUDGE)
-    /// a move, which refuses it before any statement runs, or whose file name is no UTF-8 while the engine commentlint: allow(JUDGE)
-    /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `ApplicationId { found: 0 }` commentlint: allow(JUDGE)
-    /// for a compartment's file of 0 or 1 bytes and `Length` for one longer than 2^41 - 512 bytes, by its commentlint: allow(JUDGE)
-    /// metadata, before the first statement that loads the schema, since that load deletes the log beside a commentlint: allow(JUDGE)
-    /// file the engine reads as empty; `Unsupported` for a setting commentlint: allow(JUDGE)
+    /// a file other than the compartment's file under this root, or whose moved-file check fails or reports
+    /// a move, which refuses it before any statement runs, or whose file name is no UTF-8 while the engine
+    /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `ApplicationId { found: 0 }`
+    /// for a compartment's file of 0 or 1 bytes and `Length` for one longer than 2^41 - 512 bytes, by its
+    /// metadata, before the first statement that loads the schema, since that load deletes the log beside a
+    /// file the engine reads as empty; `Unsupported` for a setting
     /// whose read-back value differs from the value set, a read-only or `query_only` connection, an
     /// exclusive locking mode, an object in the `temp` schema, and a check transaction that does not start or
     /// does not end; then the file checks, `ApplicationId` through `Meta`; then `Length` for a file whose
@@ -130,8 +130,8 @@ impl FsBlobStore {
     /// then a page cap the engine answers below the cap set or with no row, as an authorizer that ignores the
     /// assignment of `max_page_count` makes it answer; then `Length` where the engine's committed page count,
     /// which a read of `max_page_count` after the cap gives, passes that bound. The file-name read loads no
-    /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
-    /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
+    /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on
+    /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise.
     pub fn adopt(
         &self,
         compartment: CompartmentId,
@@ -150,12 +150,12 @@ impl FsBlobStore {
         self.install(&mut state, compartment, connection, Some(saved))
     }
 
-    /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside commentlint: allow(JUDGE)
-    /// no file (`Unsupported`), an entry that is commentlint: allow(JUDGE)
+    /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside
+    /// no file (`Unsupported`), an entry that is
     /// no regular file at the file's name or at an engine file's name (`NotRegularFile`), a group or other
     /// mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a file
     /// longer than 2^41 - 512 bytes (`Length`), a rollback journal, and an engine file that holds bytes
-    /// without its owner's write bit (both `Unsupported`); then it gives 0600 by path to an empty log or index at commentlint: allow(JUDGE)
+    /// without its owner's write bit (both `Unsupported`); then it gives 0600 by path to an empty log or index at
     /// another mode through `owner_only`.
     pub(crate) fn opened<'s>(
         &self,
@@ -503,13 +503,13 @@ fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
     }
 }
 
-/// `owner_only` sets 0600 by path when a second metadata read finds an empty, singly linked file with commentlint: allow(JUDGE)
-/// `found`'s device and inode. The engine sets 0600 on a log or index right after it creates one under the commentlint: allow(JUDGE)
-/// umask, so this repairs the mode where a process died between the create and the mode change. The change commentlint: allow(JUDGE)
-/// by path keeps the process's POSIX locks on the file, which a close of any descriptor of it releases; the commentlint: allow(JUDGE)
-/// engine holds its log locks on the index. A mode change by path needs no read or write permission, so a commentlint: allow(JUDGE)
-/// file at 0000 is repaired too. A name that vanished between the reads passes, and the engine creates it commentlint: allow(JUDGE)
-/// again. Another file, and one that meanwhile holds bytes at a mode other than 0600, are `Unsupported`. commentlint: allow(JUDGE)
+/// `owner_only` sets 0600 by path when a second metadata read finds an empty, singly linked file with
+/// `found`'s device and inode. The engine sets 0600 on a log or index right after it creates one under the
+/// umask, so this repairs the mode where a process died between the create and the mode change. The change
+/// by path keeps the process's POSIX locks on the file, which a close of any descriptor of it releases; the
+/// engine holds its log locks on the index. A mode change by path needs no read or write permission, so a
+/// file at 0000 is repaired too. A name that vanished between the reads passes, and the engine creates it
+/// again. Another file, and one that meanwhile holds bytes at a mode other than 0600, are `Unsupported`.
 pub(crate) fn owner_only(path: &Path, found: &Metadata) -> Result<(), OpenError> {
     let Some(held) = regular(path)? else {
         return Ok(());
@@ -553,8 +553,8 @@ fn names_file(connection: &Connection, expected: &Path) -> Result<bool, OpenErro
                     name = file.as_bytes().map(<[u8]>::to_vec).unwrap_or_default();
                 }
             }
-            // `path` is none for a native name that is no UTF-8, and a name the engine converted commentlint: allow(JUDGE)
-            // through UTF-16 reads back as UTF-8, which can spell another root's name. commentlint: allow(JUDGE)
+            // `path` is none for a native name that is no UTF-8, and a name the engine converted
+            // through UTF-16 reads back as UTF-8, which can spell another root's name.
             if std::str::from_utf8(&name).is_ok() {
                 return Ok(false);
             }

@@ -11,7 +11,7 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::records::{FencingToken, TaskId, Timestamp};
 use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
-use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
+use crate::ports::{Call, Grant, Method, Outcome, SlotId, Verb};
 use crate::report::Word;
 use crate::seed::{below, cohort, episode_digit, index};
 
@@ -97,19 +97,7 @@ const OFFSETS: [i64; 5] = [0, -SKEW_NEAR_MS, SKEW_NEAR_MS, -SKEW_FAR_MS, SKEW_FA
 pub enum FencedVerb {
     RegisterWait,
     RequestEffect,
-    /// The commit that moves the operation from `Intended`.
     Dispatch,
-}
-
-impl FencedVerb {
-    const fn holds(self, verb: Option<&Verb>) -> bool {
-        matches!(
-            (self, verb),
-            (Self::RegisterWait, Some(Verb::RegisterWait(_)))
-                | (Self::RequestEffect, Some(Verb::RequestEffect(_)))
-                | (Self::Dispatch, Some(Verb::Dispatch(_)))
-        )
-    }
 }
 
 /// The four aimed episodes. Each fires once, at the first occurrence of its trigger, in every cohort but 0, and
@@ -215,8 +203,9 @@ pub struct CallContext<'a> {
     pub holder: Option<Holder<'a>>,
     /// The workload plan cancels the task of the verb in flight.
     pub cancel_planned: bool,
-    /// The call is a commit of `dispatch` that moves its operation from `Intended`.
-    pub from_intended: bool,
+    /// The fenced verb in flight whose defining write the call makes for the lease's task, as
+    /// `engine::witness::defines` reads the call against the store ahead of it.
+    pub defines: Option<FencedVerb>,
     /// The slots with a frame on the stack, outermost first; the calling slot's is the last.
     pub stack: &'a [SlotId],
     /// The store clock's reading.
@@ -597,13 +586,8 @@ impl FaultPlan {
             Episode::StaleHolder(verb) => {
                 let holder = ctx.holder.filter(Holder::fence_holds)?;
                 let other = self.other(ctx.slot)?;
-                let met = method == Method::Commit
-                    && verb.holds(ctx.verb)
-                    && (verb != FencedVerb::Dispatch || ctx.from_intended);
-                let writes = !matches!(&ctx.call.keys, Keys::Puts(puts) if puts.is_empty());
                 const LAST_CLAIM_MS: u64 = u64::MAX - LEASE_TERM_MS - 1;
-                if !met
-                    || !writes
+                if ctx.defines != Some(verb)
                     || !self.may_nest(ctx, other)
                     || holder.lease.token.get() >= u64::MAX - 1
                     || holder.stored_expiry.as_millis() >= LAST_CLAIM_MS
@@ -780,9 +764,11 @@ fn later(base: Timestamp, add: u64, now: Timestamp) -> Option<Timestamp> {
 pub(crate) mod tests {
     use std::collections::BTreeSet;
 
+    use tod_core::ports::record_store::{Expect, Record, Versioned};
     use tod_core::records::{
-        CompartmentId, CorrelationId, DestinationId, EffectKind, EventId, FencingToken,
-        OperationId, ScopeId, Serves, SourceId, TaskId, Timestamp,
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
+        FencingToken, Operation, OperationId, OperationState, ScopeId, Serves, SourceId, TaskId,
+        Timestamp, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{LEASE_TERM_MS, Lease, Settlement};
 
@@ -792,7 +778,8 @@ pub(crate) mod tests {
         KIND_STEP_CLOCK, MAX_CLOCK_OFFSET_MS, MAX_CRASHES, Order, Profile, QUIET, SKEW_FAR_MS,
         SKEW_NEAR_MS, UNCHANGED, index, packed,
     };
-    use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
+    use crate::engine::witness::defines as defines_of;
+    use crate::ports::{Call, Grant, Keys, Method, OperationPut, Outcome, SlotId, Verb, WaitPut};
     use crate::report::Word;
     use crate::seed::Streams;
     use crate::seed::below;
@@ -962,18 +949,77 @@ pub(crate) mod tests {
         cancelled: bool,
         first_holder: bool,
         cancel_planned: bool,
+        /// Under `dispatch`, the store holds the marked operation as `Intended` for `task()` at version 1.
         from_intended: bool,
+        /// The store holds no wait.
+        wait_absent: bool,
         stack: Vec<SlotId>,
         now: Timestamp,
         instants: Vec<Timestamp>,
         stored_expiry: Timestamp,
     }
 
+    fn tracker() -> DestinationId {
+        DestinationId::new("tracker").expect("a valid destination id")
+    }
+
+    /// A put of `operation()` under `expect` that proposes `state` for `task` at `to`.
+    fn proposed(
+        task: TaskId,
+        state: OperationState,
+        to: DestinationId,
+        expect: Expect,
+    ) -> OperationPut {
+        OperationPut {
+            id: operation(),
+            task,
+            state,
+            destination: to,
+            expect,
+        }
+    }
+
+    /// A put that creates the wait `id` as `Open` for `task()`.
+    fn created(id: CorrelationId) -> WaitPut {
+        WaitPut {
+            id,
+            task: task(),
+            state: WaitState::Open,
+            expect: Expect::Absent,
+        }
+    }
+
     impl Site {
+        /// A commit under `register_wait` creates the marked wait as `Open` for `task()` while the store holds
+        /// none. A commit under `request_effect` creates `operation()` of `task()` as `Intended` at the marked
+        /// destination. A commit under `dispatch` proposes `Dispatched` for the marked operation of `task()` at
+        /// version 1. Every other call names no key.
         fn new(slot: u16, method: Method, verb: Option<Verb>) -> Self {
+            let mut call = Call::plain(method);
+            let mut wait_absent = false;
+            match &verb {
+                Some(Verb::RegisterWait(wait)) if method == Method::Commit => {
+                    call.keys = Keys::Puts(vec![Key::Wait(*wait)]);
+                    call.waits = vec![created(*wait)];
+                    wait_absent = true;
+                }
+                Some(Verb::RequestEffect(to)) if method == Method::Commit => {
+                    call.keys = Keys::Puts(vec![Key::Operation(operation())]);
+                    let intent =
+                        proposed(task(), OperationState::Intended, to.clone(), Expect::Absent);
+                    call.operations = vec![intent];
+                }
+                Some(Verb::Dispatch(id)) if method == Method::Commit => {
+                    call.keys = Keys::Puts(vec![Key::Operation(*id)]);
+                    let state = OperationState::Dispatched;
+                    let sent = proposed(task(), state, tracker(), Expect::Version(1));
+                    call.operations = vec![OperationPut { id: *id, ..sent }];
+                }
+                _ => {}
+            }
             Self {
                 slot: SlotId(slot),
-                call: Call::plain(method),
+                call,
                 verb,
                 lease: None,
                 stored_token: None,
@@ -981,6 +1027,7 @@ pub(crate) mod tests {
                 first_holder: false,
                 cancel_planned: false,
                 from_intended: false,
+                wait_absent,
                 stack: vec![SlotId(slot)],
                 now: at(NOW),
                 instants: Vec::new(),
@@ -995,7 +1042,37 @@ pub(crate) mod tests {
             self
         }
 
+        /// The store as the site's flags state it, for `engine::witness::defines`.
+        fn stored(&self, key: &Key) -> Option<Versioned> {
+            let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
+            let compartment = CompartmentId::of(scope);
+            let record = match (key, &self.verb) {
+                (Key::Operation(id), Some(Verb::Dispatch(_))) if self.from_intended => {
+                    let payload = ContentHash::of(b"payload");
+                    let (task, to) = (task(), tracker());
+                    let held = Operation::new(*id, task, payload, to, scope, compartment, at(1));
+                    Record::Operation(held)
+                }
+                (Key::Wait(id), _) if !self.wait_absent => Record::Wait(Wait::new(
+                    *id,
+                    task(),
+                    Trigger::CompletionEvent,
+                    at(EXPIRY),
+                    CancelRule::WithTask,
+                    scope,
+                    compartment,
+                    at(1),
+                )),
+                _ => return None,
+            };
+            Some(Versioned::new(record, 1))
+        }
+
         fn ctx(&self) -> CallContext<'_> {
+            let defines = self.verb.as_ref().zip(self.lease.as_ref());
+            let defines = defines.and_then(|(verb, lease)| {
+                defines_of(verb, lease, &self.call, &|key| self.stored(key))
+            });
             let holder = self.lease.as_ref().map(|lease| Holder {
                 lease,
                 stored_token: self.stored_token,
@@ -1009,7 +1086,7 @@ pub(crate) mod tests {
                 verb: self.verb.as_ref(),
                 holder,
                 cancel_planned: self.cancel_planned,
-                from_intended: self.from_intended,
+                defines,
                 stack: &self.stack,
                 now: self.now,
                 instants: &self.instants,
@@ -1525,6 +1602,7 @@ pub(crate) mod tests {
                 let mut built = plan(seed(cohort, digit, 0), 2, &EPISODES);
                 let mut empty = site(NOW, EXPIRY, 1);
                 empty.call.keys = Keys::Puts(Vec::new());
+                (empty.call.waits, empty.call.operations) = (Vec::new(), Vec::new());
                 for decoy in [
                     empty,
                     site(NOW, EXPIRY, max),
@@ -1541,6 +1619,80 @@ pub(crate) mod tests {
                 assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
                 assert_eq!(answer.clock, Some(at(last_claim)));
             }
+        }
+    }
+
+    #[test]
+    fn episode_2_passes_a_commit_that_puts_another_record_than_the_one_its_verb_names() {
+        let put = |task, state, to| proposed(task, state, to, Expect::Absent);
+        let mail = DestinationId::new("mail").expect("a valid destination id");
+        let other_wait = CorrelationId::mint(at(1), 10).expect("a time inside the id range");
+        let cursor = Key::SourceCursor(SourceId::new("ci").expect("a valid source id"));
+        let intent = Key::Operation(operation());
+        let other_task = TaskId::mint(at(1), 3).expect("a time inside the id range");
+        assert_ne!(other_task, task());
+        for cohort in 1..8 {
+            let mut built = plan(seed(cohort, 2, 0), 2, &EPISODES);
+            for (puts, waits) in [
+                (vec![cursor.clone()], Vec::new()),
+                (vec![Key::Task(task())], Vec::new()),
+                (
+                    vec![Key::Wait(other_wait), intent.clone()],
+                    vec![created(other_wait)],
+                ),
+            ] {
+                let mut decoy = Site::new(0, Method::Commit, Some(register())).leased(1);
+                decoy.call.keys = Keys::Puts(puts);
+                decoy.call.waits = waits;
+                assert_eq!(fires_last(&mut built, &[decoy]), None, "cohort {cohort}");
+            }
+            let mut rewrite = Site::new(0, Method::Commit, Some(register())).leased(1);
+            rewrite.wait_absent = false;
+            assert_eq!(
+                fires_last(&mut built, &[rewrite]),
+                None,
+                "cohort {cohort}: a put of the marked wait over a stored one"
+            );
+            let marked = Site::new(0, Method::Commit, Some(register())).leased(1);
+            let answer = fires_last(&mut built, &[marked]).expect("the marked wait's put fires");
+            assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
+
+            let mut built = plan(seed(cohort, 3, 0), 2, &EPISODES);
+            let site = |puts: Vec<Key>, operations| {
+                let mut site = Site::new(0, Method::Commit, Some(request())).leased(1);
+                site.call.keys = Keys::Puts(puts);
+                site.call.operations = operations;
+                site
+            };
+            let both = || vec![Key::Task(task()), intent.clone()];
+            for decoy in [
+                site(vec![cursor.clone()], Vec::new()),
+                site(vec![Key::Task(task())], Vec::new()),
+                site(
+                    both(),
+                    vec![put(task(), OperationState::Intended, mail.clone())],
+                ),
+                site(
+                    both(),
+                    vec![put(task(), OperationState::Dispatched, tracker())],
+                ),
+                site(
+                    both(),
+                    vec![put(other_task, OperationState::Intended, tracker())],
+                ),
+            ] {
+                assert_eq!(fires_last(&mut built, &[decoy]), None, "cohort {cohort}");
+            }
+            let marked = site(
+                both(),
+                vec![
+                    put(task(), OperationState::Dispatched, mail.clone()),
+                    put(other_task, OperationState::Intended, tracker()),
+                    put(task(), OperationState::Intended, tracker()),
+                ],
+            );
+            let answer = fires_last(&mut built, &[marked]).expect("the intent's put fires");
+            assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
         }
     }
 

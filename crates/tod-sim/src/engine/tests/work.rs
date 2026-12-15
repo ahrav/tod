@@ -545,7 +545,7 @@ fn row_9_counts_no_claim_behind_a_second_holder_although_the_first_holder_crashe
         ..PLAIN
     };
     let mut reached = 0;
-    for lap in 0..64 {
+    for lap in 0..128 {
         let seed = seed_of(2) + 64 * lap;
         let seen = Arc::new(Mutex::new(Seen::default()));
         let (crashes, claims) = (Arc::clone(&seen), Arc::clone(&seen));
@@ -1013,6 +1013,31 @@ fn the_fault_plan_gets_every_stored_expiry_each_open_deadline_and_every_stalenes
     assert!(
         behind_the_finish > 0,
         "some call asks the plan over a finished task's expiry beside a settled wait"
+    );
+}
+
+#[test]
+fn the_instants_hook_reads_the_run_s_phase_through_the_run_handle() {
+    let seed = 2;
+    assert_eq!(crate::seed::cohort(seed), 2, "a cohort with delay");
+    let (mut hooks, cell) = super::run_handle();
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&asked);
+    hooks.instants = Some(Box::new(move |_| {
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        assert!(
+            !run.in_liveness(),
+            "the engine hands the fault plan its instants in the fault phase"
+        );
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    let scenario = working(vec![PLAIN, IDLE], &[], false);
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    passed(&report);
+    assert!(
+        asked.load(Ordering::Relaxed) > 0,
+        "some call of the fault phase hands the plan its instants: {}",
+        report.line()
     );
 }
 
