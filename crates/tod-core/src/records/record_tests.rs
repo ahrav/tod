@@ -215,6 +215,7 @@ fn task_builds_empty_and_full() {
         exposed: false,
         read_private: false,
         woken: false,
+        grants_since_step: 0,
         scope,
         compartment,
         created_at,

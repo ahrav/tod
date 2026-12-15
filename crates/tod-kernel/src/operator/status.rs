@@ -1,9 +1,11 @@
-use tod_core::ports::record_store::IndexEntry;
-use tod_core::records::{Alert, Key, Note, Scope, ScopeId, SourceCursor, SourceId, Timestamp};
-use tod_core::verbs::{HealthState, IntakeHealth};
+use tod_core::ports::record_store::{DueIndex, IndexEntry, PageLimit};
+use tod_core::records::{
+    Alert, Key, Note, Scope, ScopeId, SourceCursor, SourceId, Task, Timestamp,
+};
+use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
 use super::conditions;
-use crate::{Kernel, KernelError};
+use crate::{Kernel, KernelError, advances, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,8 +114,11 @@ impl Kernel {
     /// and an alert can disagree: the health answer judges staleness from the newest attempt, good or failed, at
     /// its own later clock reading, and a writer can commit between the reads. `paused_at` comes from the scope
     /// read after `at`, so it can be later than `at`.
-    /// `alerts` holds the store's pause first, then for each source stale intake before old work. `recorded`
-    /// says that the later lookup found a note at the alert's id; an id out of range reads as not recorded.
+    /// `alerts` holds the store's pause first, then for each source stale intake before old work, then one
+    /// restart alert for each task of the claimable index, in the index's order, whose `grants_since_step` is at
+    /// least `RESTART_BOUND` and whose claimable time is at or before `at`; that walk reads every due task.
+    /// `recorded` says that the later lookup found a note at the alert's id; an id out of range reads as not
+    /// recorded.
     ///
     /// # Errors
     ///
@@ -159,6 +164,7 @@ impl Kernel {
             }
             sources.push(SourceStatus::new(source, state, health));
         }
+        self.restart_alerts(at, &mut alerts)?;
         let mut standing = Vec::with_capacity(alerts.len());
         for alert in alerts {
             let recorded = match alert.id() {
@@ -171,7 +177,7 @@ impl Kernel {
     }
 
     /// The store's own scope with its store version, `None` where no row stands at [`ScopeId::STORE`], read by
-    /// the loader that `status`, `bind` and the dispatch mark read it by. The operator's `pause` and `resume`
+    /// the loader that `status`, `claim`, `bind` and the dispatch mark read it by. The operator's `pause` and `resume`
     /// read the row here, so each verb that reads the store's pause takes one row shape.
     ///
     /// # Errors
@@ -180,5 +186,38 @@ impl Kernel {
     /// `created_at` and `paused_at` differ from [`Scope::store`]'s: the kernel honours no pause on such a row.
     pub fn store_scope_row(&self) -> Result<Option<(Scope, u64)>, KernelError> {
         self.load_store_scope()
+    }
+
+    /// Appends the restart alert of each task that the claimable index lists at or before `at` with
+    /// `grants_since_step` at least `RESTART_BOUND`, page by page in the index's order. A row whose index time
+    /// is missing or past `at`, or whose pair of time and key does not rise, is `Unavailable`.
+    fn restart_alerts(&self, at: Timestamp, alerts: &mut Vec<Alert>) -> Result<(), KernelError> {
+        let index = DueIndex::ClaimableFrom;
+        let mut after = None;
+        loop {
+            let page = self
+                .ports
+                .record_store
+                .records_due(index, at, after.as_ref(), PageLimit::MAX)
+                .map_err(unavailable)?;
+            let last = page.len() < PageLimit::MAX.get();
+            for row in page {
+                let listed = index.time_of(row.record()).filter(|time| *time <= at);
+                let next = (listed.ok_or(KernelError::Unavailable)?, row.record().key());
+                advances(after.as_ref(), &next)?;
+                after = Some(next);
+                let (task, _) = unpack::<Task>(row)?;
+                if task.grants_since_step >= RESTART_BOUND {
+                    alerts.push(Alert::RestartBound {
+                        task: task.id,
+                        onset: task.created_at,
+                        token: task.fencing_token,
+                    });
+                }
+            }
+            if last {
+                return Ok(());
+            }
+        }
     }
 }

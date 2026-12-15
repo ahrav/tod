@@ -788,6 +788,7 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     pause(own);
     let rule = "the first paused scope from the task's own";
     assert_gets(rule, lease.task, pause_of(own), &twice);
+    let running = row.task((true, true)).task;
     pause(ScopeId::STORE);
     let rule = "the store's pause ahead of the chain's";
     row.assert_read(rule, lease.task, &asked, pause_of(ScopeId::STORE));
@@ -799,7 +800,6 @@ fn paused_row(row: &Row, stream: &mut Stream) {
         Some(Denial::Hold),
         &[Key::Task(held), Key::Task(held)],
     );
-    let running = row.task((true, true)).task;
     let state = row.rig.task(running).0.state;
     let rule = "a running task with both facts is held ahead of every pause, by its row's two gets";
     let at = row.at();

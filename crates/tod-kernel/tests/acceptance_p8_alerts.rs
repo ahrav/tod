@@ -507,15 +507,20 @@ struct Told {
     answers: Vec<String>,
     reads: Vec<(String, [usize; 2])>,
     pinned: Option<(Scope, u64)>,
+    lifts: u64,
 }
 
 /// Runs `script` on tasks that the fixture commits and returns each call's answer in `Debug` form, in call
 /// order. One operation is marked by a handle killed after the mark's commit; then `pause` is committed, and
-/// every later call runs under it. The later calls hold no creating `bind` and no `dispatch`.
+/// every later call runs under it. The later calls hold no creating `bind` and no `dispatch`. Under the store's
+/// pause each of the script's three claims runs with the pause lifted: a claim through a second handle answers
+/// `Paused`, the pause is resumed, the claim runs, and the row as the pause wrote it is stored again. `lifts`
+/// counts those lifts.
 fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let kernel = world.kernel();
     let (scope, source) = (world.rig.scope, world.rig.source.clone());
     let (mut answers, mut reads) = (Vec::new(), Vec::new());
+    let second = world.rig.other_worker();
     let task = world.task_in(scope);
     let first = kernel.claim(task).expect("a lease before the pause");
     let effect = world.effect("held", &script.payloads[0]);
@@ -534,6 +539,23 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
         world.pause(held);
         world.scope(held)
     });
+    let mut lifts = 0;
+    let mut claim = |task: TaskId| match (pause, &pinned) {
+        (Some(ScopeId::STORE), Some((row, _))) => {
+            let refused = second.claim(task);
+            assert_eq!(
+                refused,
+                Err(KernelError::Paused),
+                "a claim ahead of the lift"
+            );
+            world.resume(ScopeId::STORE);
+            let lease = kernel.claim(task);
+            world.rig.put(Record::Scope(row.clone()));
+            lifts += 1;
+            lease
+        }
+        _ => kernel.claim(task),
+    };
     let pause_reads = || [ScopeId::STORE, scope].map(|id| world.store.reads(&Key::Scope(id)));
     let mut last = pause_reads();
     let mut say = |verb: &str, answer: String| {
@@ -546,7 +568,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let task = world.task_in(scope);
     let work = kernel.next_work(PageLimit::MAX);
     say("next_work", format!("{work:?}"));
-    let lease = kernel.claim(task);
+    let lease = claim(task);
     say("claim", format!("{lease:?}"));
     let lease = lease.expect("a lease");
     world.advance(script.gap);
@@ -604,7 +626,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
         let settled = kernel.settle_wait(wait, Settlement::Timeout);
         say("settle_wait by timeout", format!("{settled:?}"));
     }
-    let lease = kernel.claim(task);
+    let lease = claim(task);
     say("claim after the park", format!("{lease:?}"));
     let lease = lease.expect("a second lease");
     let deadline = world.now().as_millis() + script.wait_ms;
@@ -623,7 +645,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let confirmed = world.rig.operation(held).state;
     say("the held write", format!("{confirmed:?}"));
     say("cancel_task", format!("{:?}", kernel.cancel_task(task)));
-    let other = kernel.claim(world.task_in(scope));
+    let other = claim(world.task_in(scope));
     say("claim of a further task", format!("{other:?}"));
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
     let finished = kernel.commit_step(&other.expect("a third lease"), finish);
@@ -632,6 +654,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
         answers,
         reads,
         pinned,
+        lifts,
     }
 }
 
@@ -1348,8 +1371,11 @@ mod acceptance {
             world.refused(&held, branched);
 
             world.advance(gap);
-            world.pause(ScopeId::STORE);
             let lease = world.kernel().claim(b).unwrap();
+            let later = world.scope_id();
+            world.put_scope(later, None);
+            let rooted = world.kernel().claim(world.task_in(later)).unwrap();
+            world.pause(ScopeId::STORE);
             let first = world.effect("first", &payloads[5]);
             let step = Step::new(vec![second], vec![], vec![first.clone()], StepEnd::Continue);
             assert_eq!(world.kernel().commit_step(&lease, step), Ok(()));
@@ -1365,9 +1391,6 @@ mod acceptance {
             world.refused(&lease, fresh);
             world.refused(&a, again);
 
-            let later = world.scope_id();
-            world.put_scope(later, None);
-            let rooted = world.kernel().claim(world.task_in(later)).unwrap();
             let request = world.effect("late", &payloads[7]);
             let late = world.kernel().request_effect(&rooted, request).unwrap();
             world.refused(&rooted, late);
@@ -1522,9 +1545,11 @@ mod acceptance {
             let confirmed = "the held write: Confirmed".to_owned();
             assert!(told.answers.contains(&confirmed), "{:?}", told.answers);
             assert_eq!(told.reads.len(), told.answers.len());
-            // A creating `bind`, the `dispatch` mark, and `publish_denial` call `load_store_scope`.
+            // `claim`, a creating `bind`, the `dispatch` mark, and `publish_denial` call `load_store_scope`.
+            let claims = ["claim", "claim after the park", "claim of a further task"];
             for (verb, [store, _]) in &told.reads {
-                assert_eq!(*store, 0, "{verb} reads the store's scope row");
+                let once = usize::from(claims.contains(&verb.as_str()));
+                assert_eq!(*store, once, "{verb} reads the store's scope row");
             }
             let walks_the_chain = ["read", "wake_context"];
             for (verb, [_, root]) in &told.reads {
@@ -1550,16 +1575,28 @@ mod acceptance {
                 );
                 assert!(paused.scope(held).unwrap().0.paused_at.is_some());
                 let (mut fields, version) = paused.scope(held).unwrap();
+                let lifts = if held == ScopeId::STORE { 3 } else { 0 };
+                assert_eq!(under.lifts, lifts, "{held:?}: the lifts of the pause");
+                let (written, at) = under.pinned.clone().expect("the row as the pause wrote it");
                 assert_eq!(
-                    under.pinned,
-                    Some((fields.clone(), version)),
-                    "{held:?}: the paused row stands, each field and the version, as the pause wrote it"
+                    fields, written,
+                    "{held:?}: the paused row stands, each field as the pause wrote it"
+                );
+                assert_eq!(
+                    version,
+                    at + 2 * lifts,
+                    "{held:?}: the version as the pause wrote it, two higher for each lift"
                 );
                 fields.paused_at = None;
                 match open.scope(held) {
                     Some((row, open_version)) => {
                         assert_eq!(fields, row, "{held:?}: the fields beside paused_at");
-                        assert_eq!(version, open_version + 1, "{held:?}: the pause's one put");
+                        let puts = 1 + 2 * lifts;
+                        assert_eq!(
+                            version,
+                            open_version + puts,
+                            "{held:?}: the pause's one put"
+                        );
                     }
                     None => assert_eq!(fields, Scope::store(fields.created_at), "{held:?}"),
                 }

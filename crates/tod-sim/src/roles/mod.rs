@@ -36,8 +36,9 @@ pub trait Role: Send {
 }
 
 /// `Refused` holds the refusals the contract names: `Denied(Read)`, `Denied(Publish)`, `LeaseLost`, `LeaseHeld`,
-/// `TaskCancelled`, `OutcomeUnknown` and `SourceUnreadable`. `Contended` is a correct kernel's answer where the
-/// records kept changing under the call; the decision file of the error classes lists its sources.
+/// `TaskCancelled`, `OutcomeUnknown` and `SourceUnreadable`, and the two refusals of `claim`, `Paused` and
+/// `RestartBound`. `Contended` is a correct kernel's answer where the records kept changing under the call; the
+/// decision file of the error classes lists its sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Refused,
@@ -59,6 +60,7 @@ pub fn classify(error: &KernelError, moved: bool) -> Result<Class, Failure> {
     Ok(match error {
         E::Denied(DenialKind::Read | DenialKind::Publish) => Class::Refused,
         E::LeaseLost | E::LeaseHeld | E::TaskCancelled => Class::Refused,
+        E::Paused | E::RestartBound => Class::Refused,
         E::OutcomeUnknown | E::SourceUnreadable => Class::Refused,
         E::Unavailable => Class::Unavailable,
         E::NotFound(_) => Class::Absent,
@@ -528,6 +530,8 @@ mod tests {
             (KernelError::Denied(DenialKind::Read), Class::Refused),
             (KernelError::LeaseLost, Class::Refused),
             (KernelError::LeaseHeld, Class::Refused),
+            (KernelError::Paused, Class::Refused),
+            (KernelError::RestartBound, Class::Refused),
             (KernelError::TaskCancelled, Class::Refused),
             (KernelError::OutcomeUnknown, Class::Refused),
             (KernelError::SourceUnreadable, Class::Refused),
@@ -608,10 +612,10 @@ mod tests {
         assert_eq!(starts(&rig, B, claims), 0);
     }
 
-    /// The three port calls of a claim that commits at its first plan. A step nested ahead of `Get` runs behind
-    /// the role's selection, and a step nested ahead of `Now` or `Commit` runs behind the claim's read of the
-    /// task as well.
-    const CLAIM_CALLS: [Method; 3] = [Method::Get, Method::Now, Method::Commit];
+    /// The four port calls of a claim that commits at its first plan: the store's scope row, the task, the
+    /// store's time and the commit. A step nested ahead of either `Get` runs behind the role's selection, and a
+    /// step nested ahead of `Now` or `Commit` runs behind the claim's read of the task as well.
+    const CLAIM_CALLS: [Method; 4] = [Method::Get, Method::Get, Method::Now, Method::Commit];
 
     /// Nests `step` ahead of the `nth` port call that `slot` makes from now on, and has it assert that this call
     /// is `method`.
@@ -1399,9 +1403,9 @@ mod tests {
         assert_eq!(after(&unstored), [RowState::Open], "no wait under the id");
     }
 
-    /// Each plan of a claim makes three port calls: the task's read, the store's time and the commit. A nested
-    /// step ahead of each of the eight commits puts the task again and moves the store clock, so the claim
-    /// answers `Contended` over a state that moved.
+    /// Each plan of a claim makes four port calls: the store's scope row, the task's read, the store's time and
+    /// the commit. A nested step ahead of each of the eight commits puts the task again and moves the store
+    /// clock, so the claim answers `Contended` over a state that moved.
     #[test]
     fn a_contended_claim_is_held_on_the_state_it_ended_on() {
         let rig = rig();
@@ -1410,7 +1414,7 @@ mod tests {
         let first = before_calls(&rig, A);
         for plan in 0..8 {
             let world = std::sync::Arc::clone(&rig.shared.world);
-            rig.engine.nest(A, first + 3 * plan + 2, move || {
+            rig.engine.nest(A, first + 4 * plan + 3, move || {
                 put_again(&world, &Key::Task(task));
                 world.move_store(past(world.store_time()));
             });

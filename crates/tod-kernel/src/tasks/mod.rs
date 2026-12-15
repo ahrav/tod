@@ -69,6 +69,8 @@ fn is_refusal(error: &KernelError) -> bool {
         | KernelError::Denied(_)
         | KernelError::LeaseLost
         | KernelError::LeaseHeld
+        | KernelError::Paused
+        | KernelError::RestartBound
         | KernelError::TaskCancelled
         | KernelError::OutcomeUnknown
         | KernelError::SourceUnreadable
@@ -110,7 +112,8 @@ impl Kernel {
     /// `TRANSACTION_BOUND` before it stores a payload. A park whose
     /// new wait is born `Completed` lists that completion as handled. The task's one put reads its `woken` bit:
     /// a park of a task whose bit is set stores it `Pending` with the bit clear, and a continuing step that
-    /// stores a new wait `Completed` beside a completion it does not list sets the bit. A wait this commit
+    /// stores a new wait `Completed` beside a completion it does not list sets the bit. The put stores
+    /// `grants_since_step` as 0. A wait this commit
     /// stores `Open` takes one further look for its completion after the commit.
     /// A continuing or parking step and `request_effect`
     /// share the checks in `plan_effect`. An effect whose stored operation is past `Intended` keeps the stored
@@ -374,6 +377,7 @@ impl Kernel {
             transaction = transaction.put(Record::Event(event), expect);
         }
         task.state = next;
+        task.grants_since_step = 0;
         // The task's one put answers its `woken` bit: a park stores a woken task `Pending` with the bit clear,
         // and a continuing step whose new wait was born `Completed` beside an unlisted completion sets the bit.
         if next == TaskState::Waiting && task.woken {

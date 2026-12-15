@@ -193,6 +193,8 @@ const fn map(
         KernelError::NotBuilt
         | KernelError::Refused
         | KernelError::LeaseHeld
+        | KernelError::Paused
+        | KernelError::RestartBound
         | KernelError::SourceUnreadable
         | KernelError::NotFound(_)
         | KernelError::NotDue

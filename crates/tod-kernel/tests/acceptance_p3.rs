@@ -655,6 +655,7 @@ impl Parker {
         let woke = Task {
             state: TaskState::Pending,
             woken: false,
+            grants_since_step: 0,
             ..before
         };
         assert_eq!(self.task(), woke, "{run}: the parked task");
@@ -1711,8 +1712,14 @@ mod acceptance {
             back.task.lease_expires_at = second.task.lease_expires_at;
             back.task.fencing_token = second.task.fencing_token;
             assert_eq!(
+                back.task.grants_since_step,
+                second.task.grants_since_step + 1,
+                "{run}: the takeover's grant raises the count by one"
+            );
+            back.task.grants_since_step = second.task.grants_since_step;
+            assert_eq!(
                 back, second,
-                "{run}: only the state and lease fields differ"
+                "{run}: only the state, lease fields and the count differ"
             );
 
             let mut chain = [(child, Some(rig.scope)), (rig.scope, None)];
@@ -2269,6 +2276,7 @@ mod acceptance {
                 let woke = Task {
                     state: TaskState::Pending,
                     woken: false,
+                    grants_since_step: 0,
                     ..before
                 };
                 assert_eq!(fx.task(), woke, "{run}: the parked task");
@@ -2368,6 +2376,7 @@ mod acceptance {
                 let woke = Task {
                     state: TaskState::Pending,
                     woken: false,
+                    grants_since_step: 0,
                     ..settled
                 };
                 assert_eq!(fx.task(), woke, "{run}: the parked task");
@@ -2455,6 +2464,7 @@ mod acceptance {
                 let woke = Task {
                     state: TaskState::Pending,
                     woken: false,
+                    grants_since_step: 0,
                     ..before
                 };
                 assert_eq!(fx.task(), woke, "{run}: the parked task");
@@ -2727,16 +2737,19 @@ mod acceptance {
             let first_park = Task {
                 state: TaskState::Pending,
                 woken: false,
+                grants_since_step: 0,
                 ..set.0
             };
             let running = Task {
                 state: TaskState::Running,
                 fencing_token: again.token,
                 lease_expires_at: Some(again.expires_at),
+                grants_since_step: 1,
                 ..first_park.clone()
             };
             let second_park = Task {
                 state: TaskState::Waiting,
+                grants_since_step: 0,
                 ..running.clone()
             };
             let stored_as = |row: &Versioned, want: &Task, step: u64, what: &str| {
@@ -2802,6 +2815,7 @@ mod acceptance {
                         Task {
                             fencing_token: lease.token,
                             lease_expires_at: Some(lease.expires_at),
+                            grants_since_step: set.grants_since_step + 1,
                             ..set
                         }
                     }
@@ -2939,6 +2953,7 @@ mod acceptance {
             assert_eq!(rig.wait(alone).state, WaitState::Completed, "{run}");
             let set = Task {
                 woken: true,
+                grants_since_step: 0,
                 ..before
             };
             let what = "row C16, the step's one task put sets the bit";
@@ -2954,6 +2969,7 @@ mod acceptance {
             assert_eq!(rig.wait(alone).state, WaitState::Completed, "{run}");
             let done = Task {
                 state: TaskState::Done,
+                grants_since_step: 0,
                 ..before
             };
             let what = "a finish that stores a wait Completed unlisted sets no bit";
@@ -2972,6 +2988,7 @@ mod acceptance {
             assert_eq!(finished, Ok(()), "{run}: the finish beside a set bit");
             let done = Task {
                 state: TaskState::Done,
+                grants_since_step: 0,
                 ..set
             };
             let what = "a finish carries the bit";
@@ -3020,6 +3037,7 @@ mod acceptance {
             );
             let set = Task {
                 woken: true,
+                grants_since_step: 0,
                 ..before
             };
             let what =

@@ -1,7 +1,7 @@
 use super::{Alert, AlertKind};
 use crate::records::{
-    AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId,
-    SchemaVersion, Scope, ScopeId, ScopeState, SourceId, Timestamp,
+    AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, FencingToken, GoalVersion, Key,
+    NoteId, SchemaVersion, Scope, ScopeId, ScopeState, SourceId, TaskId, Timestamp,
 };
 
 const ONSET: u64 = 1_700_000_060_000;
@@ -42,6 +42,14 @@ fn pause(scope: ScopeId, onset: u64, expected: u64) -> Alert {
         scope,
         onset: at(onset),
         expected,
+    }
+}
+
+fn restart(task: TaskId, onset: u64, token: u64) -> Alert {
+    Alert::RestartBound {
+        task,
+        onset: at(onset),
+        token: FencingToken::new(token).unwrap(),
     }
 }
 
@@ -156,6 +164,7 @@ fn the_four_kinds_keep_their_codes_and_texts() {
         (AlertKind::OldWork, 2, "tod alert v1: old work"),
         (AlertKind::Pause, 3, "tod alert v1: pause"),
         (AlertKind::Budget, 4, "tod alert v1: budget"),
+        (AlertKind::RestartBound, 5, "tod alert v1: restart bound"),
     ];
     let budget = Alert::Budget {
         scope: ScopeId::mint(at(1), 1).unwrap(),
@@ -167,6 +176,7 @@ fn the_four_kinds_keep_their_codes_and_texts() {
         old("ci", ONSET),
         pause(ScopeId::STORE, ONSET, 0),
         budget,
+        restart(TaskId::mint(at(1), 1).unwrap(), ONSET, 8),
     ];
     for ((kind, code, text), alert) in kinds.into_iter().zip(alerts) {
         assert_eq!((kind.code(), kind.text()), (code, text));
@@ -268,4 +278,41 @@ fn the_frame_is_the_written_bytes() {
         draw_of(&frame),
         "a long source's frame"
     );
+}
+
+/// The restart alert's code, text and frame: the version byte, the code, the task's key and the token in
+/// little-endian order. A later stand of the task, at a higher token, takes another id.
+#[test]
+fn a_restart_alert_s_frame_is_the_written_bytes() {
+    let kind = AlertKind::RestartBound;
+    assert_eq!(
+        (kind.code(), kind.text()),
+        (5, "tod alert v1: restart bound")
+    );
+    let task = TaskId::from_bytes([0x5a; 16]);
+    let token: u64 = 0x0102_0304_0506_0708;
+    let alert = restart(task, PAUSED, token);
+    assert_eq!(alert.kind(), kind);
+    assert_eq!(alert.subject(), Key::Task(task));
+    let mut frame = vec![0x01];
+    frame.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0x05]);
+    frame.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0, 0x03]);
+    frame.extend_from_slice(&[0x5a; 16]);
+    frame.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0]);
+    frame.extend_from_slice(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+    let bytes = id(&alert).to_bytes();
+    assert_eq!(bytes[6..], draw_of(&frame), "a restart alert's frame");
+    let time = NoteId::mint(at(PAUSED), 0).unwrap().to_bytes();
+    assert_eq!(bytes[..6], time[..6], "the id carries the onset");
+    let later = id(&restart(task, PAUSED, token + 1));
+    assert_ne!(later, id(&alert), "a later stand takes another id");
+    let other = id(&restart(TaskId::from_bytes([0x5b; 16]), PAUSED, token));
+    assert_ne!(other, id(&alert), "another task takes another id");
+    let scope = ScopeId::mint(at(1), 1).unwrap();
+    let compartment = CompartmentId::of(scope);
+    let note = alert.note(scope, compartment, at(7)).unwrap();
+    assert_eq!(note.id, id(&alert));
+    assert_eq!(note.body, ContentHash::of(b"tod alert v1: restart bound"));
+    assert_eq!(note.sources, vec![Key::Task(task)]);
+    assert_eq!(restart(task, LAST_MILLI + 1, token).id(), None);
 }
