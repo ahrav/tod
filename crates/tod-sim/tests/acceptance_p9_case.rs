@@ -184,47 +184,32 @@ mod acceptance {
                 let p1_changed: &[u8] = b"build 42 of atlas failed: test login_times_out";
                 let p2_changed: &[u8] = &[0xff, 0x00, 0x62, 0x75, 0x69, 0x6c, 0x65];
                 let p3_changed: &[u8] = b"nightly run of cedar: test export_csv failed";
-                let (new, repeat) = (Some(Verdict::New), Some(Verdict::Repeat));
+                let a = |listed: &[(&str, Option<&[u8]>)]| {
+                    case("atlas-0001", A_ABOUT, listed, Some(Verdict::New))
+                };
+                let b = |listed: &[(&str, Option<&[u8]>)]| {
+                    case("cedar-0007", B_ABOUT, listed, Some(Verdict::Repeat))
+                };
                 let rows = [
                     (
                         example_a(),
                         Answer::Replayable(vec![P1.to_vec(), P2.to_vec()]),
                     ),
                     (
-                        case(
-                            "atlas-0001",
-                            A_ABOUT,
-                            &[(H1, Some(p1_changed)), (H2, Some(P2))],
-                            new,
-                        ),
+                        a(&[(H1, Some(p1_changed)), (H2, Some(P2))]),
                         Answer::Refused(H1),
                     ),
                     (
-                        case(
-                            "atlas-0001",
-                            A_ABOUT,
-                            &[(H1, Some(P1)), (H2, Some(p2_changed))],
-                            new,
-                        ),
+                        a(&[(H1, Some(P1)), (H2, Some(p2_changed))]),
                         Answer::Refused(H2),
                     ),
                     (example_b(), Answer::Unreplayable(vec![H4])),
                     (
-                        case(
-                            "cedar-0007",
-                            B_ABOUT,
-                            &[(H3, Some(p3_changed)), (H4, None)],
-                            repeat,
-                        ),
+                        b(&[(H3, Some(p3_changed)), (H4, None)]),
                         Answer::Refused(H3),
                     ),
                     (
-                        case(
-                            "cedar-0007",
-                            B_ABOUT,
-                            &[(H4, None), (H1, Some(p1_changed))],
-                            repeat,
-                        ),
+                        b(&[(H4, None), (H1, Some(p1_changed))]),
                         Answer::Refused(H1),
                     ),
                     (example_c(), Answer::Replayable(vec![Vec::new()])),
