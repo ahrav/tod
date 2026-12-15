@@ -3413,17 +3413,20 @@ mod acceptance {
         }
 
         /// `register_wait`, `commit_step` with a new wait, `settle_wait` and `bind` preserve the event's stored
-        /// `delivered_by` value.
+        /// `delivered_by` value. So do `settle_wait` of a settled wait, `bind` of a completion to its wait's task
+        /// and a step's mark of an event the step fetched. A redelivery of a stored event leaves its row unchanged.
         fn binders_keep_the_origin(n: u64, origin: &DeliveredBy) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
-            let stored = |key: &str, correlation: Option<CorrelationId>| {
-                let id = fx.event(key, None, correlation);
+            let put = |key: &str, task: Option<TaskId>, correlation: Option<CorrelationId>| {
+                let id = fx.event(key, task, correlation);
                 let mut event = fx.rig.event(id);
                 event.delivered_by = origin.clone();
                 fx.rig.put(Record::Event(event));
                 id
             };
+            let stored =
+                |key: &str, correlation: Option<CorrelationId>| put(key, None, correlation);
             let kept = |id: EventId, binder: &str| {
                 let kept = fx.rig.event(id).delivered_by;
                 assert_eq!(&kept, origin, "{binder} keeps what it read");
@@ -3460,6 +3463,38 @@ mod acceptance {
             };
             assert_eq!(fx.rig.event(id).task, Some(task));
             kept(id, "bind");
+            let row = fx.rig.row(&Key::Event(id));
+            let again = arrival(&format!("kept-routed-{n}"));
+            fx.rig.ports.intake().push(&fx.rig.source, again);
+            let got = fx.kernel().intake(&fx.rig.source, 8).unwrap();
+            assert_eq!((got.stored, got.duplicates), (vec![], 1));
+            assert_eq!(
+                fx.rig.row(&Key::Event(id)),
+                row,
+                "a redelivery keeps the row"
+            );
+            let late = stored("kept-late", Some(settled));
+            let got = fx
+                .kernel()
+                .settle_wait(settled, Settlement::Completion(late));
+            let already = SettleOutcome::AlreadySettled(WaitState::Completed);
+            assert_eq!(got, Ok(already));
+            completed_by(&fx, late, settled, lease.task);
+            kept(late, "settle_wait of a settled wait");
+            let open = fx.rig.correlation();
+            let got = fx.kernel().register_wait(&lease, wait_on(open, DEADLINE));
+            assert_eq!(got, Ok(WaitState::Open));
+            let id = stored("kept-bound", Some(open));
+            assert_eq!(fx.kernel().bind(id), Ok(Some(lease.task)));
+            let bound = fx.rig.event(id);
+            let pending = (EventStatus::Pending, Some(lease.task));
+            assert_eq!((bound.status, bound.task), pending);
+            kept(id, "bind of a completion");
+            let id = put("kept-marked", Some(lease.task), None);
+            let step = proceed(vec![id], vec![fx.effect("comment", "kept")]);
+            assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
+            assert_eq!(fx.rig.event_status(id), EventStatus::Handled);
+            kept(id, "a step's mark of an event it fetched");
         }
 
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so
