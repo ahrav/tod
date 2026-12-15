@@ -29,15 +29,15 @@ mod acceptance {
         };
         use tod_core::ports::intake::{Arrival, Batch, Intake};
         use tod_core::ports::record_store::{
-            CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
-            Transaction, Versioned,
+            CommitError, Expect, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind,
+            RecordStore, Transaction, Versioned,
         };
         use tod_core::ports::wiring::{InMemoryPorts, Ports};
         use tod_core::records::{
             Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
             DeliveryKey, Event, EventId, EventKind, EventStatus, IntakeFailure, Key, Locator,
             MAX_BODY_LEN, Position, Scope, ScopeId, Serves, SourceCursor, SourceId, SubjectId,
-            Task, TaskId, Timestamp, WorkerId,
+            Task, TaskId, Timestamp, WorkerId, encode,
         };
         use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
         use tod_kernel::{Kernel, KernelError};
@@ -110,6 +110,8 @@ mod acceptance {
             acks: Replies<AckFault>,
             faults: Mutex<usize>,
             calls: Mutex<Vec<Call>>,
+            unbounded: Mutex<bool>,
+            batch: Mutex<Option<Batch>>,
         }
 
         impl Scripted {
@@ -120,7 +122,19 @@ mod acceptance {
                     acks: Mutex::default(),
                     faults: Mutex::default(),
                     calls: Mutex::default(),
+                    unbounded: Mutex::default(),
+                    batch: Mutex::default(),
                 }
+            }
+
+            /// The next read returns `batch`, whatever its source and `after`.
+            fn reply_next_read(&self, batch: Batch) {
+                *lock(&self.batch) = Some(batch);
+            }
+
+            /// Subsequent reads forwarded to `inner.read` use `COMMIT` as `max`.
+            fn ignore_max(&self) {
+                *lock(&self.unbounded) = true;
             }
 
             fn fail_next_read(&self, source: &SourceId, error: PortError) {
@@ -186,6 +200,10 @@ mod acceptance {
                     max,
                 };
                 lock(&self.calls).push(call);
+                if let Some(batch) = lock(&self.batch).take() {
+                    return Ok(batch);
+                }
+                let max = if *lock(&self.unbounded) { COMMIT } else { max };
                 match self.scripted(&self.reads, source) {
                     Some(error) => Err(error),
                     None => self.inner.read(source, after, max),
@@ -238,6 +256,34 @@ mod acceptance {
                     *lock(&self.raced) = Some(self.rival.intake(&source, COMMIT));
                 }
                 self.inner.now()
+            }
+        }
+
+        /// `SlowBlobs` advances the record store's clock by `gap` after every `inner.put` call, including calls
+        /// that return `Err`.
+        struct SlowBlobs {
+            inner: Arc<dyn BlobStore>,
+            store: InMemoryRecordStore,
+            gap: u64,
+        }
+
+        impl BlobStore for SlowBlobs {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                let hash = self.inner.put(compartment, bytes);
+                self.store.advance(self.gap);
+                hash
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.inner.get(compartment, hash)
             }
         }
 
@@ -420,6 +466,20 @@ mod acceptance {
                 (Kernel::new(ports, id), blobs)
             }
 
+            fn kernel_with_slow_blobs(&self, store: Arc<Hooked>, draw: u128, gap: u64) -> Kernel {
+                let worker = self.ports.worker();
+                worker.clock().set(self.ports.clock().now());
+                let mut ports = worker.ports();
+                ports.blob_store = Arc::new(SlowBlobs {
+                    inner: ports.blob_store.clone(),
+                    store: self.ports.record_store().worker(),
+                    gap,
+                });
+                ports.record_store = store;
+                ports.intake = self.intake.clone();
+                Kernel::new(ports, WorkerId::mint(self.now(), draw).unwrap())
+            }
+
             fn peer_put_of_cursor(&self, source: &SourceId) -> impl FnOnce() + Send + 'static {
                 let store = self.ports.record_store().worker();
                 let key = Key::SourceCursor(source.clone());
@@ -442,6 +502,31 @@ mod acceptance {
                 let mut ids: Vec<EventId> = keys.iter().map(one).collect();
                 ids.sort_unstable();
                 ids
+            }
+
+            fn keyed(&self, returned: &[EventId]) -> Vec<(EventId, DeliveryId)> {
+                let stored = |id: &EventId| (*id, self.event(*id).delivery_id);
+                let mut keyed: Vec<_> = returned.iter().map(stored).collect();
+                keyed.sort_unstable();
+                keyed
+            }
+
+            /// Panics unless `source` holds exactly one stored event for each of `keys`.
+            fn pushed(
+                &self,
+                source: &SourceId,
+                keys: &[&DeliveryKey],
+            ) -> Vec<(EventId, DeliveryId)> {
+                let one = |key: &&DeliveryKey| {
+                    let events = self.deliveries(source, key.as_str());
+                    let [event] = &events[..] else {
+                        panic!("one event under {key:?}: {events:?}");
+                    };
+                    (event.id, event.delivery_id.clone())
+                };
+                let mut pushed: Vec<_> = keys.iter().map(one).collect();
+                pushed.sort_unstable();
+                pushed
             }
 
             fn source_ids(&self, source: &SourceId) -> Vec<EventId> {
@@ -560,12 +645,12 @@ mod acceptance {
         }
 
         fn read_of(source: &SourceId, after: Position) -> Call {
+            read_at(source, after, COMMIT)
+        }
+
+        fn read_at(source: &SourceId, after: Position, max: usize) -> Call {
             let source = source.clone();
-            Call::Read {
-                source,
-                after,
-                max: COMMIT,
-            }
+            Call::Read { source, after, max }
         }
 
         fn ack_of(source: &SourceId, through: Position) -> Call {
@@ -594,6 +679,69 @@ mod acceptance {
                 vec![],
                 payload.to_vec(),
             )
+        }
+
+        /// The 16-byte subject ids alone exceed `MAX_BODY_LEN`, so intake refuses the arrival as `TooLarge`.
+        fn oversized(key: &str, at: Timestamp) -> Arrival {
+            let count = MAX_BODY_LEN / 16 + 1;
+            let draws = 0..u128::try_from(count).unwrap();
+            let subjects = draws.map(|draw| SubjectId::mint(at, draw).unwrap());
+            let kind = EventKind::new("build").unwrap();
+            let key = DeliveryKey::new(key).unwrap();
+            Arrival::new(key, kind, subjects.collect(), b"oversized".to_vec())
+        }
+
+        fn refusal(at: Timestamp) -> IntakeFailure {
+            let detail = "the arrival is too large to store or to bind";
+            IntakeFailure::new(at, PortError::new(PortErrorKind::Refused, detail))
+        }
+
+        /// `WIDER` is the first store time with a four-byte varint.
+        const WIDER: u64 = 1 << 21;
+
+        /// At `at`, the event record for `source` encodes to exactly `MAX_BODY_LEN` bytes with a task bound.
+        fn at_limit(world: &World, source: &SourceId, label: &str, at: Timestamp) -> Arrival {
+            const KEY: usize = 200;
+            let key = |len: usize| format!("{label}{}", "k".repeat(len - label.len()));
+            let bound_len = |subjects: &[SubjectId], key: &str| {
+                let delivery = DeliveryId::new(source.clone(), DeliveryKey::new(key).unwrap());
+                let (id, kind) = (
+                    EventId::mint(at, 0).unwrap(),
+                    EventKind::new("build").unwrap(),
+                );
+                let (scope, compartment) = (world.scope, world.compartment);
+                let payload = ContentHash::of(key.as_bytes());
+                let mut event = Event::new(id, delivery, kind, payload, scope, compartment, at);
+                event.subjects = subjects.to_vec();
+                event.task = Some(TaskId::mint(at, 0).unwrap());
+                encode(&Record::Event(event)).unwrap().len()
+            };
+            // The subject count's varint takes two bytes more than the empty list's.
+            let count = (MAX_BODY_LEN - bound_len(&[], &key(KEY)) - 2) / 16;
+            let draws = 0..u128::try_from(count).unwrap();
+            let subjects: Vec<_> = draws
+                .map(|draw| SubjectId::mint(at, draw).unwrap())
+                .collect();
+            let fitting = key(MAX_BODY_LEN - (bound_len(&subjects, &key(KEY)) - KEY));
+            let len = bound_len(&subjects, &fitting);
+            assert_eq!(len, MAX_BODY_LEN, "the arrival fills the body");
+            let kind = EventKind::new("build").unwrap();
+            let key = DeliveryKey::new(&fitting).unwrap();
+            Arrival::new(key, kind, subjects, fitting.into())
+        }
+
+        /// Returns `true` when intake's event for `arrival` from `source` at store time `at` encodes with a task
+        /// bound.
+        fn fits(world: &World, source: &SourceId, arrival: &Arrival, at: Timestamp) -> bool {
+            let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
+            let (id, kind) = (EventId::mint(at, 0).unwrap(), arrival.kind().clone());
+            let (scope, compartment) = (world.scope, world.compartment);
+            let payload = ContentHash::of(arrival.payload());
+            let mut event = Event::new(id, delivery, kind, payload, scope, compartment, at);
+            event.subjects = arrival.subjects().to_vec();
+            event.task = Some(arrival.task().unwrap_or(TaskId::mint(at, 0).unwrap()));
+            event.correlation_id = arrival.correlation_id();
+            encode(&Record::Event(event)).is_ok()
         }
 
         /// A store start and a worker clock skew: the worker's clock reads later than the store's by more than
@@ -1825,6 +1973,7 @@ mod acceptance {
                 let (start, skew) = clocks(stream);
                 let keys = stream.keys("ahead", COMMIT, COMMIT);
                 let refused = stream.keys("refused", 1, 1).remove(0);
+                let gap = stream.between(1, 30_000);
                 let ci = source("ci");
 
                 let world = World::new(start, skew);
@@ -1840,24 +1989,978 @@ mod acceptance {
                 let kind = EventKind::new("build").unwrap();
                 let key = DeliveryKey::new(&refused).unwrap();
                 world.push(&ci, Arrival::new(key, kind, subjects, b"refused".to_vec()));
+                let commits = world.commits();
                 let first = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                 let ahead = world.ids(&ci, &keys);
                 assert_eq!(first, Ok(IntakeOutcome::new(ahead, 0, chunk_end)));
+                assert_eq!(world.commits(), commits + 2, "the chunk and the refusal");
                 let start_read = read_of(&ci, Position::START);
                 let calls = [start_read, ack_of(&ci, chunk_end), read_of(&ci, chunk_end)];
                 assert_eq!(world.intake.calls(), calls);
                 assert_eq!(world.acked(&ci), chunk_end);
                 let events = world.events();
                 assert_eq!(events.len(), COMMIT);
+                let cursor = world.cursor(&ci);
+                let at = world.now();
+                let stands = (
+                    cursor.position,
+                    cursor.checked_at,
+                    cursor.last_failure.clone(),
+                );
+                assert_eq!(stands, (chunk_end, Some(at), Some(refusal(at))));
+
+                world.advance(gap);
+                world.intake.forget_calls();
+                let again = world.kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(again, Err(KernelError::TooLarge));
+                assert_eq!(world.commits(), commits + 3, "the refusal stored again");
+                assert_eq!(world.events(), events);
+                assert_eq!(world.acked(&ci), chunk_end);
+                assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
+                let mut renewed = cursor;
+                renewed.last_failure = Some(refusal(world.now()));
+                assert_eq!(
+                    world.cursor(&ci),
+                    renewed,
+                    "the refusal at the later store time"
+                );
+                let named = named(&[&first, &again]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+            });
+        }
+
+        #[test]
+        fn a_prefix_ahead_of_a_refused_arrival() {
+            run("a_prefix_ahead_of_a_refused_arrival", |stream| {
+                let (start, skew) = clocks(stream);
+                let k = stream.count(1, COMMIT - 1);
+                let keys = stream.keys("ahead", k, k);
+                let dup = stream.count(0, k - 1);
+                let refused = stream.keys("refused", 1, 1).remove(0);
+                let behind = stream.keys("behind", 1, COMMIT);
+                let gap = stream.between(1, 30_000);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let held = &keys[dup..=dup];
+                let start_end = *world.push_keys(&ci, held).last().unwrap();
+                let earlier = world.kernel.intake(&ci, 1);
+                let ids = world.ids(&ci, held);
+                assert_eq!(earlier, Ok(IntakeOutcome::new(ids, 0, start_end)));
+                let mut kth = start_end;
+                for (nth, key) in keys.iter().enumerate() {
+                    let ahead = if nth == dup {
+                        oversized(key, world.now())
+                    } else {
+                        arrival(key, key.as_bytes())
+                    };
+                    kth = world.push(&ci, ahead);
+                }
+                let head = oversized(&refused, world.now());
+                let head_at = world.push(&ci, head.clone());
+                let behind_at = world.push_keys(&ci, &behind);
+                let waiting = behind.iter().map(|key| arrival(key, key.as_bytes()));
+                let mut suffix = vec![(head_at, head)];
+                suffix.extend(behind_at.into_iter().zip(waiting));
+                let suffix = Batch::new(kth, suffix).expect("positions that rise from the prefix");
+                let retained = || world.ports.intake().read(&ci, kth, behind.len() + 2);
+                world.intake.forget_calls();
+                let mut cursor = world.cursor(&ci);
+                let commits = world.commits();
+                let first = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                let narrowed = read_at(&ci, start_end, k);
+                let wide = read_of(&ci, start_end);
+                let calls = [wide, narrowed, ack_of(&ci, kth), read_of(&ci, kth)];
+                assert_eq!(world.intake.calls(), calls, "the width of each read");
+                let mut new = keys.clone();
+                new.remove(dup);
+                let taken = IntakeOutcome::new(world.ids(&ci, &new), 1, kth);
+                assert_eq!(first, Ok(taken), "the new ids and the duplicate");
+                assert_eq!(world.commits(), commits + 2, "the prefix and the refusal");
+                cursor.position = kth;
+                cursor.checked_at = Some(world.now());
+                cursor.last_failure = Some(refusal(world.now()));
+                assert_eq!(world.cursor(&ci), cursor, "the good check and the refusal");
+                assert_eq!(world.deliveries(&ci, &keys[dup]).len(), 1);
+                assert_eq!(world.acked(&ci), kth);
+                assert_eq!(
+                    retained(),
+                    Ok(suffix.clone()),
+                    "the source holds the refused delivery and each one behind it"
+                );
+                let events = world.events();
+
+                world.advance(gap);
+                world.intake.forget_calls();
+                let again = world.kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(again, Err(KernelError::TooLarge));
+                assert_eq!(world.commits(), commits + 3, "the refusal stored again");
+                cursor.last_failure = Some(refusal(world.now()));
+                assert_eq!(
+                    world.cursor(&ci),
+                    cursor,
+                    "the refusal at the later store time"
+                );
+                assert_eq!(world.intake.calls(), [read_of(&ci, kth)]);
+                assert_eq!(world.events(), events, "no event more");
+                assert_eq!(world.acked(&ci), kth);
+                assert_eq!(
+                    retained(),
+                    Ok(suffix),
+                    "a second refusal leaves the same deliveries waiting"
+                );
+                let named = named(&[&earlier, &first, &again]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+            });
+        }
+
+        #[test]
+        fn a_refusal_stands_behind_a_read_of_0_alone() {
+            run("a_refusal_stands_behind_a_read_of_0_alone", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("waiting", 1, COMMIT);
+                let gap = stream.between(1, 30_000);
+                let other = port_error(stream, PortErrorKind::Refused, 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let last = *world.push_keys(&ci, &keys).last().unwrap();
+                world.fail(&ci, &other);
+                let stored = Some(IntakeFailure::new(world.now(), other.clone()));
+                let held = world.cursor(&ci).last_failure;
+                assert_eq!(held, stored, "the failure of another detail");
+                let none = IntakeOutcome::new(vec![], 0, Position::START);
+                assert_eq!(world.kernel.intake(&ci, 0), Ok(none.clone()));
+                let cleared = world.cursor(&ci).last_failure;
+                assert_eq!(cleared, None, "a read of 0 clears another detail");
+                let refused = refusal(world.now()).reason().clone();
+                let unavailable = PortError::new(PortErrorKind::Unavailable, refused.detail());
+                world.fail(&ci, &unavailable);
+                let stored = Some(IntakeFailure::new(world.now(), unavailable));
+                let held = world.cursor(&ci).last_failure;
+                assert_eq!(held, stored, "the failure of the text under another kind");
+                assert_eq!(world.kernel.intake(&ci, 0), Ok(none));
+                let cleared = world.cursor(&ci).last_failure;
+                assert_eq!(
+                    cleared, None,
+                    "a read of 0 clears the text under another kind"
+                );
+                world.fail(&ci, &refused);
+                let failed = world.cursor(&ci);
+                assert_eq!(failed.last_failure, Some(refusal(world.now())));
+                world.advance(gap);
+                let empty = world.kernel.intake(&ci, 0);
+                assert_eq!(empty, Ok(IntakeOutcome::new(vec![], 0, Position::START)));
+                let mut kept = failed;
+                kept.checked_at = Some(world.now());
+                assert_eq!(world.cursor(&ci), kept, "a read of 0 keeps the failure");
+                assert_eq!(world.health(&ci).state, HealthState::Unreadable);
+                let taken = world.kernel.intake(&ci, keys.len()).map(sorted);
+                let all = IntakeOutcome::new(world.ids(&ci, &keys), 0, last);
+                assert_eq!(taken, Ok(all));
+                let cleared = world.cursor(&ci).last_failure;
+                assert_eq!(cleared, None, "a read of one or more clears the failure");
+                assert_eq!(world.health(&ci).state, HealthState::Busy);
+                world.fail(&ci, &refused);
+                let held = world.cursor(&ci).last_failure;
+                assert_eq!(held, Some(refusal(world.now())), "the failure stored again");
+                let drained = IntakeOutcome::new(vec![], 0, last);
+                assert_eq!(world.kernel.intake(&ci, 1), Ok(drained));
+                let cleared = world.cursor(&ci).last_failure;
+                assert_eq!(cleared, None, "an empty read of one clears the failure");
+            });
+        }
+
+        #[test]
+        fn a_failed_read_cannot_clear_an_observed_head_refusal() {
+            run(
+                "a_failed_read_cannot_clear_an_observed_head_refusal",
+                |stream| {
+                    let (start, skew) = clocks(stream);
+                    let world = World::new(start, skew);
+                    let ci = source("ci");
+                    world.register(&ci, BOUND);
+                    world.push(&ci, oversized("refused", world.now()));
+                    assert_eq!(world.kernel.intake(&ci, 1), Err(KernelError::TooLarge));
+                    let error = port_error(stream, PortErrorKind::Unavailable, 1);
+
+                    for width in [0, 1] {
+                        world.advance(1);
+                        let failed_at = world.now();
+                        world.intake.fail_next_read(&ci, error.clone());
+                        world.intake.forget_calls();
+                        assert_eq!(
+                            world.kernel.intake(&ci, width),
+                            Err(KernelError::SourceUnreadable)
+                        );
+                        assert_eq!(world.intake.calls(), [read_at(&ci, Position::START, width)]);
+                        world.advance(1);
+                        let empty = IntakeOutcome::new(vec![], 0, Position::START);
+                        assert_eq!(world.kernel.intake(&ci, 0), Ok(empty));
+                        let health = world.health(&ci);
+                        assert_eq!(health.checked_at, Some(world.now()));
+                        assert_eq!(
+                            health.state,
+                            HealthState::Unreadable,
+                            "failed width {width}"
+                        );
+                        assert_eq!(health.last_failure, Some(refusal(failed_at)));
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn repeats_ahead_of_a_refused_arrival() {
+            run("repeats_ahead_of_a_refused_arrival", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("repeat", 2, 2);
+                let refused = stream.keys("refused", 2, 2);
+                let (ci, cd) = (source("ci"), source("cd"));
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                world.register(&cd, BOUND);
+                world.push_keys(&ci, &keys[..1]);
+                let twice = world.push_keys(&ci, &keys[..1])[0];
+                world.push(&ci, oversized(&refused[0], world.now()));
+                let held = world.push_keys(&cd, &keys[1..])[0];
+                let earlier = world.kernel.intake(&cd, 1);
+                let ids = world.ids(&cd, &keys[1..]);
+                assert_eq!(earlier, Ok(IntakeOutcome::new(ids, 0, held)));
+                let again = world.push(&cd, oversized(&keys[1], world.now()));
+                world.push(&cd, oversized(&refused[1], world.now()));
+                let at = world.now();
+
+                let mut cursor = world.cursor(&ci);
+                let commits = world.commits();
+                world.intake.forget_calls();
+                let first = world.kernel.intake(&ci, 2 * COMMIT);
+                let narrow = read_at(&ci, Position::START, 2);
+                let start_read = read_of(&ci, Position::START);
+                let calls = [start_read, narrow, ack_of(&ci, twice), read_of(&ci, twice)];
+                assert_eq!(world.intake.calls(), calls, "the width counts the repeat");
+                let ids = world.ids(&ci, &keys[..1]);
+                assert_eq!(
+                    first,
+                    Ok(IntakeOutcome::new(ids, 1, twice)),
+                    "one event, one repeat"
+                );
+                assert_eq!(world.commits(), commits + 2, "the prefix and the refusal");
+                (cursor.position, cursor.checked_at) = (twice, Some(at));
+                cursor.last_failure = Some(refusal(at));
+                assert_eq!(world.cursor(&ci), cursor, "the refusal behind the repeat");
+                assert_eq!(world.acked(&ci), twice);
+
+                let mut cursor = world.cursor(&cd);
+                let commits = world.commits();
+                world.intake.forget_calls();
+                let second = world.kernel.intake(&cd, 2 * COMMIT);
+                let narrow = read_at(&cd, held, 1);
+                let calls = [
+                    read_of(&cd, held),
+                    narrow,
+                    ack_of(&cd, again),
+                    read_of(&cd, again),
+                ];
+                assert_eq!(
+                    world.intake.calls(),
+                    calls,
+                    "the width counts the duplicate"
+                );
+                let duplicate = IntakeOutcome::new(vec![], 1, again);
+                assert_eq!(second, Ok(duplicate), "the duplicate alone");
+                assert_eq!(world.commits(), commits + 2, "the prefix and the refusal");
+                (cursor.position, cursor.checked_at) = (again, Some(at));
+                cursor.last_failure = Some(refusal(at));
+                assert_eq!(
+                    world.cursor(&cd),
+                    cursor,
+                    "the refusal behind the duplicate"
+                );
+                assert_eq!(world.deliveries(&cd, &keys[1]).len(), 1);
+                assert_eq!(world.acked(&cd), again);
+                let named = named(&[&earlier, &first, &second]);
+                let mut all = [world.source_ids(&ci), world.source_ids(&cd)].concat();
+                all.sort_unstable();
+                assert_eq!(named, all, "each id in one answer");
+            });
+        }
+
+        #[test]
+        fn a_read_past_its_bound_ahead_of_a_refused_arrival() {
+            run(
+                "a_read_past_its_bound_ahead_of_a_refused_arrival",
+                |stream| {
+                    let (start, skew) = clocks(stream);
+                    let keys = stream.keys("ahead", 1, COMMIT - 1);
+                    let refused = stream.keys("refused", 1, 1).remove(0);
+                    let fitting = stream.keys("fitting", 2, COMMIT);
+                    let (ci, cd, ce) = (source("ci"), source("cd"), source("ce"));
+
+                    let world = World::new(start, skew);
+                    for source in [&ci, &cd, &ce] {
+                        world.register(source, BOUND);
+                    }
+                    world.push_keys(&ci, &keys);
+                    world.push(&ci, oversized(&refused, world.now()));
+                    world.push_keys(&cd, &fitting);
+                    world.push_keys(&ce, &fitting);
+                    world.fail(&ce, refusal(world.now()).reason());
+                    world.intake.ignore_max();
+                    let legs = || {
+                        [
+                            (
+                                &ci,
+                                2 * COMMIT,
+                                vec![read_of(&ci, Position::START)],
+                                keys.len(),
+                            ),
+                            (&cd, 1, vec![], 1),
+                            (&ce, 0, vec![], 0),
+                        ]
+                    };
+                    for (source, max, mut calls, width) in legs() {
+                        world.intake.forget_calls();
+                        let (cursor, commits) = (world.cursor(source), world.commits());
+                        let got = world.kernel.intake(source, max);
+                        assert_eq!(got, Err(KernelError::Unavailable), "a read past its bound");
+                        calls.push(read_at(source, Position::START, width));
+                        assert_eq!(world.intake.calls(), calls, "no read after the long one");
+                        assert_eq!(world.commits(), commits, "no commit");
+                        assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
+                        assert_eq!(world.acked(source), Position::START);
+                    }
+                    assert!(world.events().is_empty(), "no event");
+                    let kept = world.cursor(&ce).last_failure;
+                    assert_eq!(kept, Some(refusal(world.now())), "the refusal stands");
+                    let put = |key: &String| {
+                        let hash = ContentHash::of(key.as_bytes());
+                        world.blob(world.compartment, &hash).is_some()
+                    };
+                    assert!(!fitting.iter().any(put), "no payload put");
+                    let wide = keys.iter().chain([&refused]);
+                    let wide: Vec<DeliveryId> = wide
+                        .map(|key| DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap()))
+                        .collect();
+                    for (draw, (source, max, mut calls, width)) in (4..).zip(legs()) {
+                        let narrowed = !calls.is_empty();
+                        let wide = if narrowed { &wide[..] } else { &[][..] };
+                        let store = world.hooked();
+                        let armed = store.clone();
+                        let arm = move || armed.before_read(|| {});
+                        if narrowed {
+                            let key = Key::SourceCursor(source.clone());
+                            store.before_get(key.clone(), || {});
+                            store.before_get(key, arm);
+                        } else {
+                            arm();
+                        }
+                        let (kernel, blobs) = world.counted_over(store.clone(), draw);
+                        let cursor = world.cursor(source);
+                        world.intake.forget_calls();
+                        let got = kernel.intake(source, max);
+                        assert_eq!(got, Err(KernelError::Unavailable), "a read past its bound");
+                        calls.push(read_at(source, Position::START, width));
+                        assert_eq!(world.intake.calls(), calls, "no read after the long one");
+                        assert_eq!(
+                            store.ran().before_get,
+                            2 * usize::from(narrowed),
+                            "the narrowed plan's read of the cursor queued the read hook"
+                        );
+                        assert_eq!(
+                            store.ran().before_read,
+                            0,
+                            "no indexed read behind the long read"
+                        );
+                        assert_eq!(
+                            store.lookups(),
+                            wide,
+                            "the wide plan's lookups alone, none behind the long read"
+                        );
+                        assert_eq!(
+                            blobs.calls(),
+                            wide.len(),
+                            "the wide plan's payload puts alone, none behind the long read"
+                        );
+                        assert_eq!(store.commit_attempts(), [], "no commit attempt");
+                        assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
+                        assert_eq!(world.acked(source), Position::START);
+                    }
+                    assert!(world.events().is_empty(), "no event");
+                    assert!(!fitting.iter().any(put), "no payload put");
+                },
+            );
+        }
+
+        #[test]
+        fn a_read_that_ends_behind_the_cursor() {
+            run("a_read_that_ends_behind_the_cursor", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("stored", 2, 2);
+                let stale = stream.keys("stale", 2, 2);
+                let (ci, cd) = (source("ci"), source("cd"));
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                world.register(&cd, BOUND);
+                world.push_keys(&ci, &keys);
+                world.push_keys(&cd, &keys[..1]);
+                let taken = world.kernel.intake(&ci, COMMIT);
+                assert!(taken.is_ok(), "the stored arrivals of ci: {taken:?}");
+                let taken = world.kernel.intake(&cd, COMMIT);
+                assert!(taken.is_ok(), "the stored arrival of cd: {taken:?}");
+                let first = Position::new(1).unwrap();
+                let one = |key: &String| {
+                    let arrivals = vec![(first, oversized(key, world.now()))];
+                    Batch::new(Position::START, arrivals).unwrap()
+                };
+                let empty = || Batch::new(Position::START, vec![]).unwrap();
+                let legs = [
+                    (&ci, one(&stale[0]), COMMIT),
+                    (&cd, one(&stale[1]), COMMIT),
+                    (&ci, empty(), COMMIT),
+                    (&cd, empty(), 0),
+                ];
+                for (draw, (source, batch, max)) in (4..).zip(legs) {
+                    let (end, arrivals) = (batch.position(), batch.arrivals().len());
+                    world.intake.reply_next_read(batch.clone());
+                    let (cursor, commits) = (world.cursor(source), world.commits());
+                    assert!(
+                        end < cursor.position || (end == cursor.position && arrivals > 0),
+                        "the reply ends behind the cursor, or at it with an arrival"
+                    );
+                    let (acked, events) = (world.acked(source), world.events());
+                    world.intake.forget_calls();
+                    let got = world.kernel.intake(source, max);
+                    assert_eq!(
+                        got,
+                        Err(KernelError::Unavailable),
+                        "a read of {arrivals} behind the cursor, asked for {max}"
+                    );
+                    let read = [read_at(source, cursor.position, max)];
+                    assert_eq!(world.intake.calls(), read);
+                    assert_eq!(world.commits(), commits, "no commit");
+                    assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
+                    assert_eq!(world.acked(source), acked);
+                    assert_eq!(world.events(), events, "no event more");
+
+                    let store = world.hooked();
+                    store.before_read(|| {});
+                    let (kernel, blobs) = world.counted_over(store.clone(), draw);
+                    world.intake.reply_next_read(batch);
+                    world.intake.forget_calls();
+                    let got = kernel.intake(source, max);
+                    assert_eq!(
+                        got,
+                        Err(KernelError::Unavailable),
+                        "the same reply through the hooked store"
+                    );
+                    assert_eq!(world.intake.calls(), read);
+                    assert_eq!(store.ran().before_read, 0, "no indexed read");
+                    assert_eq!(store.lookups(), [], "no delivery lookup");
+                    assert_eq!(blobs.calls(), 0, "no payload put");
+                    assert_eq!(store.commit_attempts(), [], "no commit attempt");
+                    assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
+                    assert_eq!(world.acked(source), acked);
+                    assert_eq!(world.events(), events, "no event more");
+                }
+                let payload = ContentHash::of(b"oversized");
+                let put = world.blob(world.compartment, &payload);
+                assert_eq!(put, None, "no payload put");
+            });
+        }
+
+        #[test]
+        fn a_check_of_0_inside_the_refusal_commit() {
+            run("a_check_of_0_inside_the_refusal_commit", |stream| {
+                let (start, skew) = clocks(stream);
+                let refused = stream.keys("refused", 3, 3);
+                let gap = stream.between(1, 30_000);
+                let error = port_error(stream, PortErrorKind::Unavailable, 1);
+                let (ci, cd, ce) = (source("ci"), source("cd"), source("ce"));
+
+                let world = World::new(start, skew);
+                for (source, key) in [(&cd, &refused[0]), (&ci, &refused[1]), (&ce, &refused[2])] {
+                    world.register(source, BOUND);
+                    world.push(source, oversized(key, world.now()));
+                }
+                let store = world.hooked();
+                let kernel = world.kernel_over(store.clone(), 4);
+                let legs = [
+                    (5, &cd, 0, None),
+                    (6, &ci, gap, None),
+                    (7, &ce, gap, Some(&error)),
+                ];
+                for (draw, source, gap, fails) in legs {
+                    let peer = world.kernel_over(world.no_scan(), draw);
+                    let (clock, intake) =
+                        (world.ports.record_store().worker(), world.intake.clone());
+                    let checked = Arc::new(Mutex::new(None));
+                    let (answer, at, fault) = (checked.clone(), source.clone(), fails.cloned());
+                    store.before_commit(move || {
+                        clock.advance(gap);
+                        *lock(&answer) = Some(peer.intake(&at, 0));
+                        if let Some(error) = fault {
+                            intake.fail_next_read(&at, error);
+                        }
+                    });
+                    let mut cursor = world.cursor(source);
+                    let attempts = store.commit_attempts().len();
+                    world.intake.forget_calls();
+                    let got = kernel.intake(source, COMMIT);
+                    let none = IntakeOutcome::new(vec![], 0, Position::START);
+                    assert_eq!(lock(&checked).take(), Some(Ok(none)), "the peer's check");
+                    let conflict = Err(CommitError::Conflict(Key::SourceCursor(source.clone())));
+                    let tried = store.commit_attempts().split_off(attempts);
+                    assert_eq!(tried, [conflict, Ok(())], "the refusal planned again");
+                    let start_read = read_of(source, Position::START);
+                    let check = read_at(source, Position::START, 0);
+                    let acked = ack_of(source, Position::START);
+                    let again = read_at(source, Position::START, 1);
+                    let calls = [start_read, check, acked, again];
+                    assert_eq!(world.intake.calls(), calls, "the head read again alone");
+                    cursor.checked_at = Some(world.now());
+                    cursor.last_failure = Some(match fails {
+                        None => refusal(world.now()),
+                        Some(error) => IntakeFailure::new(world.now(), error.clone()),
+                    });
+                    let answer = match fails {
+                        None => KernelError::TooLarge,
+                        Some(_) => KernelError::SourceUnreadable,
+                    };
+                    assert_eq!(got, Err(answer), "the refused head or the failed read");
+                    assert_eq!(world.cursor(source), cursor, "the check and the failure");
+                    let health = world.health(source);
+                    let read = (health.state, health.last_failure);
+                    let stored = (HealthState::Unreadable, cursor.last_failure);
+                    assert_eq!(read, stored, "the failure reads Unreadable");
+                }
+                assert_eq!(store.ran().before_commit, 3);
+            });
+        }
+
+        #[test]
+        fn a_peer_takes_the_head_before_the_refusal_commits() {
+            run(
+                "a_peer_takes_the_head_before_the_refusal_commits",
+                |stream| {
+                    let skew = stream.between(1 << 22, 1 << 30);
+                    let ci = source("ci");
+
+                    for named in [false, true] {
+                        let world = World::new(WIDER - 1, skew);
+                        world.register(&ci, BOUND);
+                        let before = world.now();
+                        let mut head = at_limit(&world, &ci, "head-", before);
+                        if named {
+                            head = head.with_task(TaskId::mint(before, 9).unwrap());
+                        }
+                        let wider = Timestamp::from_millis(WIDER);
+                        assert!(!fits(&world, &ci, &head, wider), "the head passes at WIDER");
+                        let head_key = head.key().clone();
+                        let end = world.push(&ci, head);
+                        let store = world.hooked();
+                        let kernel = world.kernel_over(store.clone(), 4);
+                        let peer = world.kernel_over(world.no_scan(), 5);
+                        let clock = world.ports.record_store().worker();
+                        let taken = Arc::new(Mutex::new(None));
+                        let (answer, at) = (taken.clone(), ci.clone());
+                        store.after_read(move || {
+                            *lock(&answer) = Some(peer.intake(&at, 1));
+                            clock.set(wider);
+                        });
+                        world.intake.forget_calls();
+                        let got = kernel.intake(&ci, COMMIT);
+                        assert_eq!(store.ran().after_read, 1, "the peer ran in the lookup");
+                        assert_eq!(world.now(), wider, "the clock crossed to WIDER");
+                        let ids = world.source_ids(&ci);
+                        let peer_took = Some(Ok(IntakeOutcome::new(ids.clone(), 0, end)));
+                        assert_eq!(lock(&taken).take(), peer_took, "the peer takes the head");
+                        assert_eq!(
+                            world.keyed(&ids),
+                            world.pushed(&ci, &[&head_key]),
+                            "the peer's id stands under the pushed key"
+                        );
+                        assert_eq!(world.event(ids[0]).created_at, before);
+                        let past = IntakeOutcome::new(vec![], 0, end);
+                        assert_eq!(got, Ok(past), "the call reads past the head");
+                        let conflict = Err(CommitError::Conflict(Key::SourceCursor(ci.clone())));
+                        assert_eq!(store.commit_attempts(), [conflict, Ok(())]);
+                        let (start_read, one) =
+                            (read_of(&ci, Position::START), read_at(&ci, end, 1));
+                        let peer_read = read_at(&ci, Position::START, 1);
+                        let calls = [
+                            start_read,
+                            peer_read,
+                            ack_of(&ci, end),
+                            one,
+                            ack_of(&ci, end),
+                        ];
+                        assert_eq!(
+                            world.intake.calls(),
+                            calls,
+                            "the refusal's plan read again alone"
+                        );
+                        let cursor = world.cursor(&ci);
+                        let stands = (cursor.position, cursor.checked_at, cursor.last_failure);
+                        assert_eq!(stands, (end, Some(wider), None), "no refusal stored");
+                        let health = world.health(&ci);
+                        let read = (health.state, health.position, health.last_failure);
+                        assert_eq!(read, (HealthState::Busy, end, None));
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn a_narrowed_read_and_the_store_clock() {
+            run("a_narrowed_read_and_the_store_clock", |stream| {
+                let skew = stream.between(1 << 22, 1 << 30);
+                let keys = stream.keys("small", 1, 1);
+                let refused = stream.keys("refused", 2, 2);
+                let ci = source("ci");
+                let wider = Timestamp::from_millis(WIDER);
+
+                let world = World::new(WIDER - 1, skew);
+                world.register(&ci, BOUND);
+                let before = world.now();
+                let ahead = at_limit(&world, &ci, "ahead-", before);
+                assert!(
+                    !fits(&world, &ci, &ahead, wider),
+                    "the arrival ahead passes at WIDER"
+                );
+                let ahead_key = ahead.key().clone();
+                let ahead_end = world.push(&ci, ahead);
+                world.push(&ci, oversized(&refused[0], before));
+                let store = world.hooked();
+                let kernel = world.kernel_over(store.clone(), 4);
+                let clock = world.ports.record_store().worker();
+                let key = Key::SourceCursor(ci.clone());
+                store.before_get(key.clone(), || {});
+                store.before_get(key, move || clock.set(wider));
+                let mut cursor = world.cursor(&ci);
+                world.intake.forget_calls();
+                let got = kernel.intake(&ci, COMMIT);
+                assert_eq!(
+                    store.ran().before_get,
+                    2,
+                    "the clock moved between the plans"
+                );
+                let ids = world.source_ids(&ci);
+                assert_eq!(got, Ok(IntakeOutcome::new(ids.clone(), 0, ahead_end)));
+                assert_eq!(
+                    world.keyed(&ids),
+                    world.pushed(&ci, &[&ahead_key]),
+                    "the returned id stands under the pushed key"
+                );
+                assert_eq!(
+                    world.event(ids[0]).created_at,
+                    before,
+                    "dated by the wide plan"
+                );
+                let narrowed = read_at(&ci, Position::START, 1);
+                let behind = read_at(&ci, ahead_end, COMMIT - 1);
+                let calls = [
+                    read_of(&ci, Position::START),
+                    narrowed,
+                    ack_of(&ci, ahead_end),
+                    behind,
+                ];
+                assert_eq!(
+                    world.intake.calls(),
+                    calls,
+                    "the prefix, then the refused head"
+                );
+                assert_eq!(store.commit_attempts(), [Ok(()), Ok(())]);
+                (cursor.position, cursor.checked_at) = (ahead_end, Some(wider));
+                cursor.last_failure = Some(refusal(wider));
+                assert_eq!(world.cursor(&ci), cursor, "the refusal behind the prefix");
+                assert_eq!(world.acked(&ci), ahead_end);
+                world.intake.forget_calls();
+                assert_eq!(kernel.intake(&ci, COMMIT), Err(KernelError::TooLarge));
+                assert_eq!(world.intake.calls(), [read_of(&ci, ahead_end)]);
+
+                let world = World::new(WIDER - 1, skew);
+                world.register(&ci, BOUND);
+                let small_end = world.push_keys(&ci, &keys)[0];
+                world.push(&ci, at_limit(&world, &ci, "ahead-", before));
+                world.push(&ci, oversized(&refused[1], before));
+                let store = world.hooked();
+                let kernel = world.kernel_over(store.clone(), 4);
+                let (clock, moved) = (
+                    world.ports.record_store().worker(),
+                    world.peer_put_of_cursor(&ci),
+                );
+                let key = Key::SourceCursor(ci.clone());
+                store.before_get(key.clone(), || {});
+                store.before_get(key, move || {
+                    moved();
+                    clock.set(wider);
+                });
+                let mut cursor = world.cursor(&ci);
+                world.intake.forget_calls();
+                let got = kernel.intake(&ci, COMMIT);
+                assert_eq!(store.ran().before_get, 2, "the peer moved the cursor");
+                let ids = world.ids(&ci, &keys);
+                assert_eq!(
+                    got,
+                    Ok(IntakeOutcome::new(ids, 0, small_end)),
+                    "the small one alone"
+                );
+                let twice = read_at(&ci, Position::START, 2);
+                let once = read_at(&ci, Position::START, 1);
+                let behind = read_at(&ci, small_end, COMMIT - 1);
+                let wide = read_of(&ci, Position::START);
+                let calls = [wide, twice, once, ack_of(&ci, small_end), behind];
+                assert_eq!(world.intake.calls(), calls, "narrowed to 2, then to 1");
+                (cursor.position, cursor.checked_at) = (small_end, Some(wider));
+                cursor.last_failure = Some(refusal(wider));
+                assert_eq!(
+                    world.cursor(&ci),
+                    cursor,
+                    "the refusal of the arrival ahead"
+                );
+                assert_eq!(world.events().len(), 1, "one event");
+            });
+        }
+
+        #[test]
+        fn a_refusal_is_dated_behind_its_payload_put() {
+            run("a_refusal_is_dated_behind_its_payload_put", |stream| {
+                let (start, skew) = clocks(stream);
+                let refused = stream.keys("refused", 1, 1).remove(0);
+                let gaps = [stream.between(1, 30_000), stream.between(1, 30_000)];
+                let kind = KINDS[stream.count(0, 2)];
+                let error = port_error(stream, kind, 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let none = IntakeOutcome::new(vec![], 0, Position::START);
+                assert_eq!(world.kernel.intake(&ci, 0), Ok(none), "a good check");
+                world.advance(gaps[0]);
+                world.fail(&ci, &error);
+                world.push(&ci, oversized(&refused, world.now()));
+                let failed_at = world.now();
+                let mut cursor = world.cursor(&ci);
+                let failed = Some(IntakeFailure::new(failed_at, error));
+                assert_eq!(cursor.last_failure, failed, "the failed read's failure");
+                let store = world.hooked();
+                let kernel = world.kernel_with_slow_blobs(store.clone(), 4, gaps[1]);
+                world.intake.forget_calls();
+                let got = kernel.intake(&ci, COMMIT);
+                assert_eq!(got, Err(KernelError::TooLarge));
+                let put_at = Timestamp::from_millis(failed_at.as_millis() + gaps[1]);
+                assert_eq!(world.now(), put_at, "one payload put moved the clock");
+                cursor.last_failure = Some(refusal(put_at));
+                assert_eq!(
+                    world.cursor(&ci),
+                    cursor,
+                    "the refusal at the reading behind the payload put"
+                );
+                assert_eq!(store.ran().now, 2, "two readings of the store's clock");
+                assert_eq!(store.commit_attempts(), [Ok(())]);
+                assert_eq!(world.intake.calls(), [read_of(&ci, Position::START)]);
+                let health = world.health(&ci);
+                let read = (health.state, health.last_failure);
+                assert_eq!(read, (HealthState::Unreadable, cursor.last_failure));
+            });
+        }
+
+        #[test]
+        fn a_refusal_whose_commit_fails() {
+            run("a_refusal_whose_commit_fails", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("ahead", 1, COMMIT - 1);
+                let refused = stream.keys("refused", 3, 3);
+                let (ci, cd, ce) = (source("ci"), source("cd"), source("ce"));
+
+                let world = World::new(start, skew);
+                for source in [&ci, &cd, &ce] {
+                    world.register(source, BOUND);
+                }
+                world.push(&ci, oversized(&refused[0], world.now()));
+                world.push(&cd, oversized(&refused[1], world.now()));
+                let kth = *world.push_keys(&ce, &keys).last().unwrap();
+                world.push(&ce, oversized(&refused[2], world.now()));
+
+                let store = world.hooked();
+                store.records().kill_after(0);
+                let kernel = world.kernel_over(store.clone(), 4);
+                let cursor = world.cursor(&ci);
+                world.intake.forget_calls();
+                let got = kernel.intake(&ci, COMMIT);
+                assert_eq!(got, Err(KernelError::Unavailable), "the store's fault");
+                assert!(store.records().killed(), "the handle met the kill");
+                assert_eq!(store.commit_attempts(), [Err(CommitError::Unavailable)]);
+                assert_eq!(world.intake.calls(), [read_of(&ci, Position::START)]);
+                assert_eq!(world.cursor(&ci), cursor, "no refusal behind the fault");
+                assert_eq!(world.kernel.intake(&ci, COMMIT), Err(KernelError::TooLarge));
+                let stored = world.cursor(&ci).last_failure;
+                assert_eq!(
+                    stored,
+                    Some(refusal(world.now())),
+                    "the next call stores it"
+                );
+
+                let store = world.hooked();
+                let kernel = world.kernel_over(store.clone(), 5);
+                for _ in 0..PLANS {
+                    store.before_commit(world.peer_put_of_cursor(&cd));
+                }
+                let cursor = world.cursor(&cd);
+                world.intake.forget_calls();
+                let got = kernel.intake(&cd, COMMIT);
+                assert_eq!(got, Err(KernelError::Contended), "the eighth conflict");
+                let conflict = Err(CommitError::Conflict(Key::SourceCursor(cd.clone())));
+                assert_eq!(store.commit_attempts(), vec![conflict; PLANS]);
+                assert_eq!(store.ran().before_commit, PLANS);
+                let mut calls = vec![read_of(&cd, Position::START)];
+                calls.extend(vec![read_at(&cd, Position::START, 1); PLANS - 1]);
+                assert_eq!(world.intake.calls(), calls, "the head alone, seven times");
+                assert_eq!(world.cursor(&cd), cursor, "no refusal behind the conflicts");
+                assert_eq!(kernel.intake(&cd, COMMIT), Err(KernelError::TooLarge));
+                let stored = world.cursor(&cd).last_failure;
+                assert_eq!(
+                    stored,
+                    Some(refusal(world.now())),
+                    "the next call stores it"
+                );
+
+                let store = world.hooked();
+                store.records().kill_after(1);
+                let kernel = world.kernel_over(store.clone(), 6);
+                let mut cursor = world.cursor(&ce);
+                world.intake.forget_calls();
+                let first = kernel.intake(&ce, 2 * COMMIT).map(sorted);
+                let ahead = IntakeOutcome::new(world.ids(&ce, &keys), 0, kth);
+                assert_eq!(first, Ok(ahead), "the fault changes no Ok");
+                assert!(store.records().killed(), "the handle met the kill");
+                let attempts = [Ok(()), Err(CommitError::Unavailable)];
+                assert_eq!(store.commit_attempts(), attempts);
+                let narrowed = read_at(&ce, Position::START, keys.len());
+                let wide = read_of(&ce, Position::START);
+                let calls = [wide, narrowed, ack_of(&ce, kth), read_of(&ce, kth)];
+                assert_eq!(world.intake.calls(), calls);
+                (cursor.position, cursor.checked_at) = (kth, Some(world.now()));
+                assert_eq!(world.cursor(&ce), cursor, "the prefix and no refusal");
+                assert_eq!(
+                    world.events().len(),
+                    keys.len(),
+                    "the prefix's events alone"
+                );
+            });
+        }
+
+        #[test]
+        fn a_narrowing_plan_counts_among_the_eight() {
+            run("a_narrowing_plan_counts_among_the_eight", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("ahead", 1, COMMIT - 1);
+                let refused = stream.keys("refused", 1, 1).remove(0);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let kth = *world.push_keys(&ci, &keys).last().unwrap();
+                world.push(&ci, oversized(&refused, world.now()));
+                let store = world.hooked();
+                let kernel = world.kernel_over(store.clone(), 4);
+                for _ in 1..PLANS {
+                    store.before_commit(world.peer_put_of_cursor(&ci));
+                }
+                let cursor = world.cursor(&ci);
+                world.intake.forget_calls();
+                let got = kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(got, Err(KernelError::Contended), "the eighth plan");
+                let conflict = Err(CommitError::Conflict(Key::SourceCursor(ci.clone())));
+                let mut attempts = vec![conflict; PLANS - 1];
+                assert_eq!(store.commit_attempts(), attempts, "seven narrowed plans");
+                assert_eq!(store.ran().before_commit, PLANS - 1);
+                let narrowed = read_at(&ci, Position::START, keys.len());
+                let mut calls = vec![read_of(&ci, Position::START)];
+                calls.extend(vec![narrowed.clone(); PLANS - 1]);
+                assert_eq!(
+                    world.intake.calls(),
+                    calls,
+                    "the width behind each conflict"
+                );
+                assert_eq!(world.cursor(&ci), cursor, "the cursor as it stood");
+                assert!(world.events().is_empty(), "no event");
+                assert_eq!(world.acked(&ci), Position::START);
+
+                world.intake.forget_calls();
+                let taken = kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                let ahead = IntakeOutcome::new(world.ids(&ci, &keys), 0, kth);
+                assert_eq!(taken, Ok(ahead), "the prefix once the conflicts end");
+                attempts.extend([Ok(()), Ok(())]);
+                assert_eq!(store.commit_attempts(), attempts);
+                let wide = read_of(&ci, Position::START);
+                let calls = [wide, narrowed, ack_of(&ci, kth), read_of(&ci, kth)];
+                assert_eq!(world.intake.calls(), calls);
+                let stored = world.cursor(&ci).last_failure;
+                assert_eq!(stored, Some(refusal(world.now())), "the refusal behind it");
+            });
+        }
+
+        #[test]
+        fn a_lost_acknowledgement_behind_a_refused_head() {
+            run("a_lost_acknowledgement_behind_a_refused_head", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("ahead", 1, COMMIT - 1);
+                let refused = stream.keys("refused", 1, 1).remove(0);
+                let kind = KINDS[stream.count(0, 2)];
+                let error = port_error(stream, kind, 1);
+                let gap = stream.between(1, 30_000);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let kth = *world.push_keys(&ci, &keys).last().unwrap();
+                world.push(&ci, oversized(&refused, world.now()));
+                world.intake.lose_next_ack(&ci, error);
+                let first = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                let ahead = IntakeOutcome::new(world.ids(&ci, &keys), 0, kth);
+                assert_eq!(
+                    first,
+                    Ok(ahead),
+                    "the prefix behind its lost acknowledgement"
+                );
+                assert_eq!(world.intake.faults(), 1, "the acknowledgement was lost");
+                assert_eq!(world.positions(&ci), [kth, Position::START]);
 
                 world.intake.forget_calls();
                 let again = world.kernel.intake(&ci, 2 * COMMIT);
                 assert_eq!(again, Err(KernelError::TooLarge));
-                assert_eq!(world.events(), events);
-                assert_eq!(world.acked(&ci), chunk_end);
-                assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
-                let named = named(&[&first, &again]);
-                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+                let calls = world.intake.calls();
+                assert_eq!(
+                    calls,
+                    [read_of(&ci, kth)],
+                    "the refused path acknowledges nothing"
+                );
+                assert_eq!(world.acked(&ci), Position::START);
+                let mut cursor = world.cursor(&ci);
+                assert_eq!(cursor.last_failure, Some(refusal(world.now())));
+
+                world.advance(gap);
+                world.intake.forget_calls();
+                let commits = world.commits();
+                let none = IntakeOutcome::new(vec![], 0, kth);
+                assert_eq!(world.kernel.intake(&ci, 0), Ok(none));
+                let calls = [read_at(&ci, kth, 0), ack_of(&ci, kth)];
+                assert_eq!(world.intake.calls(), calls, "a read of 0 acknowledges");
+                assert_eq!(world.commits(), commits + 1, "one commit of the check");
+                assert_eq!(
+                    world.acked(&ci),
+                    kth,
+                    "the lost acknowledgement is repaired"
+                );
+                cursor.checked_at = Some(world.now());
+                assert_eq!(world.cursor(&ci), cursor, "a good check beside the refusal");
+                assert_eq!(world.health(&ci).state, HealthState::Unreadable);
             });
         }
 
@@ -2019,6 +3122,122 @@ mod acceptance {
                     assert_eq!(reader.pending_events(&unknown), Err(missing));
                 },
             );
+        }
+
+        #[test]
+        fn dated_prefix_survives_a_duplicate_guard_conflict() {
+            run(
+                "dated_prefix_survives_a_duplicate_guard_conflict",
+                |stream| {
+                    let world = World::new(WIDER - 1, stream.between(1 << 22, 1 << 30));
+                    let ci = source("ci");
+                    world.register(&ci, BOUND);
+                    let repeat = arrival("repeat", b"repeat");
+                    world.push(&ci, repeat.clone());
+                    let prior = world.kernel.intake(&ci, 1).unwrap().stored[0];
+                    let before = world.now();
+                    world.push(&ci, repeat);
+                    let edge = at_limit(&world, &ci, "edge-", before);
+                    let edge_key = edge.key().clone();
+                    let end = world.push(&ci, edge);
+                    world.push(&ci, oversized("refused", before));
+
+                    let store = world.hooked();
+                    let kernel = world.kernel_over(store.clone(), 4);
+                    let peer = world.kernel_over(world.no_scan(), 5);
+                    let clock = world.ports.record_store().worker();
+                    store.before_commit(move || {
+                        assert!(peer.bind(prior).unwrap().is_some());
+                        clock.set(Timestamp::from_millis(WIDER));
+                    });
+                    let got = kernel.intake(&ci, COMMIT).unwrap();
+                    assert_eq!(
+                        store.commit_attempts()[0],
+                        Err(CommitError::Conflict(Key::Event(prior)))
+                    );
+                    assert_eq!(
+                        got.position, end,
+                        "retry commits the entire admitted prefix"
+                    );
+                    assert_eq!(got.duplicates, 1);
+                    assert_eq!(
+                        world.keyed(&got.stored),
+                        world.pushed(&ci, &[&edge_key]),
+                        "the retried plan returns the id stored under the pushed key"
+                    );
+                    assert_eq!(world.event(got.stored[0]).created_at, before);
+                    assert_eq!(world.positions(&ci), [end; 2]);
+                    assert_eq!(world.cursor(&ci).last_failure, Some(refusal(world.now())));
+                },
+            );
+        }
+
+        #[test]
+        fn dated_prefix_survives_a_short_narrowed_read() {
+            run("dated_prefix_survives_a_short_narrowed_read", |stream| {
+                let skew = stream.between(1 << 22, 1 << 30);
+                for peer_writes in [false, true] {
+                    let world = World::new(WIDER - 1, skew);
+                    let ci = source("ci");
+                    world.register(&ci, BOUND);
+                    let before = world.now();
+                    let first = world.push(&ci, arrival("small", b"small"));
+                    let edge = at_limit(&world, &ci, "edge-", before);
+                    let pages = [DeliveryKey::new("small").unwrap(), edge.key().clone()];
+                    let end = world.push(&ci, edge);
+                    world.push(&ci, oversized("refused", before));
+
+                    let short = world.ports.intake().read(&ci, Position::START, 1).unwrap();
+                    let store = world.hooked();
+                    let kernel = world.kernel_over(store.clone(), 4);
+                    let clock = world.ports.record_store().worker();
+                    let intake = world.intake.clone();
+                    let key = Key::SourceCursor(ci.clone());
+                    store.before_get(key.clone(), || {});
+                    store.before_get(key.clone(), move || {
+                        intake.reply_next_read(short);
+                        clock.set(Timestamp::from_millis(WIDER));
+                    });
+                    if peer_writes {
+                        store.before_get(key, world.peer_put_of_cursor(&ci));
+                    }
+                    let got = kernel.intake(&ci, COMMIT).unwrap();
+                    let expected = if peer_writes { first } else { end };
+                    assert_eq!(
+                        got.position, expected,
+                        "only an unbroken prefix keeps its date"
+                    );
+                    let committed = if peer_writes { 1 } else { 2 };
+                    assert_eq!(got.stored.len(), committed);
+                    let pages: Vec<&DeliveryKey> = pages.iter().take(committed).collect();
+                    assert_eq!(
+                        world.keyed(&got.stored),
+                        world.pushed(&ci, &pages),
+                        "each page's id stands under its pushed key"
+                    );
+                    assert!(
+                        got.stored
+                            .iter()
+                            .all(|id| world.event(*id).created_at == before)
+                    );
+                    let mut calls = vec![
+                        read_of(&ci, Position::START),
+                        read_at(&ci, Position::START, 2),
+                        ack_of(&ci, first),
+                    ];
+                    if peer_writes {
+                        calls.push(read_at(&ci, first, COMMIT - 1));
+                    } else {
+                        calls.extend([
+                            read_at(&ci, first, 1),
+                            ack_of(&ci, end),
+                            read_at(&ci, end, COMMIT - 2),
+                        ]);
+                    }
+                    assert_eq!(world.intake.calls(), calls);
+                    assert_eq!(world.cursor(&ci).last_failure, Some(refusal(world.now())));
+                }
+            });
         }
 
         /// When a peer commits between two pages, `pending_events` lists each id pending through the call once, in
