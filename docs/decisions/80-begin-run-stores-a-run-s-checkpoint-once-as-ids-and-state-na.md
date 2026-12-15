@@ -7,9 +7,12 @@ Decision 14 of the specification in issue 72. `Kernel::begin_run(lease, run, job
 calls it at a run's start with the run id it minted
 for the run, apart from the runner's correlation id, and with each of the task's jobs beside its probe.
 
-1. The lease read of `reserve_spend`, in `renew`'s order: an absent task `NotFound`, a cancelled one
-   `TaskCancelled`, a stale token `LeaseLost`, a token no claim granted `NotLeased`, a task that is not `Running`
-   `IllegalTransition`. `renew`, `reserve_spend` and the two verbs of this ticket share one helper for it.
+1. The lease read of `renew`, in its order: an absent task `NotFound`, a cancelled one `TaskCancelled`, a stale
+   token `LeaseLost`, a token no claim granted `NotLeased`, a task that is not `Running` `IllegalTransition`.
+   `renew`, `begin_run` and `model_call` call one helper for it, `running` in `crates/tod-kernel/src/leases/`.
+   `reserve_spend` gives the same refusals in the same order through code of its own: `reserve_placed` fetches
+   the task row in each plan and passes it to `reservation_scope` in `crates/tod-kernel/src/spend/`, which also
+   answers the task's scope.
 2. A key read of the entry at the run's checkpoint id. Where it stands and names the lease's task, the run and
    the checkpoint label, the call judges the scope chain's read authority over the task's compartment, as
    `wake_context` does (`Denied(Read)` otherwise, by the decision panel's ruling), then returns its id and writes

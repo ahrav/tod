@@ -11,8 +11,13 @@ thirteen are provisional". `Kernel::model_call` is the first caller of `ModelAcc
   kernel handle's calls reach the same log and the same history of spent ids. `model_access()` gives the shared
   adapter as an `Arc`, so a case's hook holds a weak handle to it: the adapter owns the hook `on_call` installs,
   so a strong clone inside that hook keeps the adapter and its log alive until the hook is replaced.
-- The binary's `main` and the `Ports` value of `no_command_calls_an_unused_port` take the stand-in's default
-  value, and the command test counts no call on it: no command calls a model.
+- Four sites build a `Ports` value with the stand-in's default value, `InMemoryModelAccess::default()`: the
+  binary's `main` (`crates/tod/src/main.rs`); `disk::on_disk` of the burst driver (`crates/tod/src/burst.rs`);
+  `Memory::over` in `crates/tod/tests/acceptance_p8.rs`, the `Ports` value of `no_command_calls_an_unused_port`
+  and of the file's other command cases; and `ports` in `crates/tod/tests/p2/seam.rs`, the `Ports` value of the
+  cases of `crates/tod/tests/acceptance_p2.rs`. None of the four reaches a model: no command calls one, the
+  burst driver drives intake, and no file of `crates/tod/` calls `model_call`. The command test counts the
+  calls of the clock, the entropy, the intake and the destination, and the stand-in stands outside that count.
 - The simulation rig's `slot_ports` passes the adapter as the core's ports hold it, behind no gate: no scenario of
   the rig calls a model, and the rig's interposition at the six other ports stays as the entry "The rig
   interposes at the six called ports" states. The rig's grant, crash and dead-call guarantees cover those six

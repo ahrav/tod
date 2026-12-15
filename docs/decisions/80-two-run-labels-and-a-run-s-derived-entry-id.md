@@ -26,5 +26,12 @@ This entry adds to "A model request is a trace entry whose payload is a manifest
   `checkpoint` at 0 `018bcfe5680046b46430034cdd5e5252`; `input` at 0 `018bcfe56800f5fcfeeda7cb7be987bd`;
   `request` at 0 `018bcfe56800c779fe0833af83bbe860`; `output` at 0 `018bcfe56800afa0ab7c393803ea33a2`; `fault` at 0
   `018bcfe568007d8eb92cc24b644f455d`; `input` at 1 `018bcfe5680023faa6142f7ce5b522de`. The test file
-  `crates/tod-core/tests/run_entry_id.rs` pins them and shows that each input changed alone changes the id, so the
-  test module of `trace.rs` gains one test alone, the pairs of the two labels.
+  `crates/tod-core/tests/run_entry_id.rs` pins seven ids: those six and `late-output` at 0
+  `018bcfe568004e096b56d44c5ffd5112`, the id of the label `LateOutput` that
+  `80-store-late-answers-outside-prompt-history.md` adds. The file also shows that each input changed alone
+  changes the id and that each of the six labels has an id of its own at each of the positions 0 to 3.
+- **The trace module's tests.** The test module of `crates/tod-core/src/trace.rs` gains three tests with this
+  ticket. `the_run_labels_are_kind_labels` holds the text of the labels `input`, `fault` and `late-output` and
+  of their kinds. The mutation runs added the other two: `a_manifest_gives_back_the_fields_it_was_built_from`
+  reads a manifest's parts, breakpoints, length and hash back, and `each_refusal_has_its_text` holds the text
+  of the six `ManifestError` variants and the thirteen `TraceError` variants.
