@@ -3575,6 +3575,70 @@ fn a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the
     }
 }
 
+/// A verb that asks slot 0's wrapped record store for its version bound in a loop ends its run as the clock's
+/// loop does, with the oracle on and off. Each query the run's bound admits returns the host store's answer,
+/// the query behind them returns to no caller, and the run ends with `liveness-bound` and frees its adapters.
+#[test]
+fn a_verb_that_asks_for_the_store_s_version_bound_in_a_loop_ends_its_run_at_the_bound() {
+    use crate::liveness::LOCAL_BOUND;
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (hooks, cell) = run_handle();
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let seen = Arc::clone(&counts);
+        let mut done = false;
+        let role = script(move |ctx| {
+            if done {
+                return Ok(Did::Idle);
+            }
+            done = true;
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let bound = ctx.world().host().record_store().max_version();
+            let looped = ctx.call(Verb::Intake(source(0)), None, |_| {
+                let run = hold(&cell, "the run's handle").upgrade();
+                let ahead = run
+                    .expect("the run stands while its step runs")
+                    .local_calls();
+                hold(&seen, "counts").0 = LOCAL_BOUND - ahead;
+                for _ in 0..100_000 {
+                    assert_eq!(ports.record_store.max_version(), bound);
+                    hold(&seen, "counts").1 += 1;
+                }
+                Ok(())
+            });
+            taken(looped).map(|_| Did::Acted)
+        });
+        let (report, weak) = execute(
+            scenario(vec![vec![role]], Vec::new()),
+            CASE,
+            0,
+            oracle,
+            hooks,
+        );
+        let at = format!("oracle {oracle:?}: {}", report.line());
+        let failure = report.failure.as_ref().expect(&at);
+        assert_eq!(
+            failure.id,
+            FailureId::LivenessBound,
+            "{at}: {}",
+            failure.detail
+        );
+        assert!(
+            failure
+                .detail
+                .contains("its bound of 1200 clock and entropy calls and version queries"),
+            "{at}: {}",
+            failure.detail
+        );
+        let (room, answered) = *hold(&counts, "counts");
+        assert!(room > 0, "{at}: the loop starts inside the bound");
+        assert_eq!(
+            answered, room,
+            "{at}: the queries inside the bound are answered and no later one"
+        );
+        assert!(weak.upgrade().is_none(), "{at}: the run frees its adapters");
+    }
+}
+
 /// The kernel's own clock and entropy calls of an `intake` that stores one event go through the slot's wrappers
 /// and the world's watch to the engine's count.
 #[test]

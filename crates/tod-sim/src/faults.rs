@@ -763,8 +763,8 @@ pub(crate) mod tests {
     use tod_core::ports::record_store::{Expect, Record, Versioned};
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
-        FencingToken, Operation, OperationId, OperationState, ScopeId, Serves, SourceId, TaskId,
-        Timestamp, Trigger, Wait, WaitState,
+        FencingToken, Operation, OperationId, OperationState, ScopeId, Serves, SourceId, Task,
+        TaskId, Timestamp, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{LEASE_TERM_MS, Lease, Settlement};
 
@@ -1038,11 +1038,14 @@ pub(crate) mod tests {
             self
         }
 
-        /// The store as the site's flags state it, for `engine::witness::defines`.
+        /// The store as the site's flags state it, with the row of `task()`, for `engine::witness::defines`.
         fn stored(&self, key: &Key) -> Option<Versioned> {
             let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
             let compartment = CompartmentId::of(scope);
             let record = match (key, &self.verb) {
+                (Key::Task(id), _) if *id == task() => {
+                    Record::Task(Task::new(*id, Serves::Goal, scope, compartment, at(1)))
+                }
                 (Key::Operation(id), Some(Verb::Dispatch(_))) if self.from_intended => {
                     let payload = ContentHash::of(b"payload");
                     let (task, to) = (task(), tracker());

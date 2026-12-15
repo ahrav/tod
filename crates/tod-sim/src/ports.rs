@@ -1,6 +1,7 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
-//! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
-//! `Entropy::next_u128` each count toward the run bound through `Engine::local` before calling their adapter.
+//! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now`,
+//! `Entropy::next_u128` and `RecordStore::max_version` each count toward the run bound through `Engine::local`
+//! before calling their adapter.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -34,10 +35,10 @@ pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound o
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
 
-/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses, past the run's bound or after the
-/// run's first failure, panics with this payload.
+/// A `Clock::now`, `Entropy::next_u128` or `RecordStore::max_version` call that `Engine::local` refuses, past
+/// the run's bound or after the run's first failure, panics with this payload.
 pub const LOCAL_BOUND_PANIC: &str =
-    "a clock or entropy call came past the run's bound or after the run's first failure";
+    "a clock, entropy or version-query call came past the run's bound or after its first failure";
 
 /// `slot_ports` panics when the slot number equals `Decision::NO_SLOT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -320,9 +321,9 @@ pub trait Engine: Send + Sync {
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>);
 
-    /// For both live and dead slots, the wrapper calls `local` once per `Clock::now` or `Entropy::next_u128`
-    /// call. If `local` returns `true`, the wrapper calls the adapter; if it returns `false`, the wrapper panics
-    /// with `LOCAL_BOUND_PANIC`.
+    /// For both live and dead slots, the wrapper calls `local` once per `Clock::now`, `Entropy::next_u128` or
+    /// `RecordStore::max_version` call. If `local` returns `true`, the wrapper calls the adapter; if it returns
+    /// `false`, the wrapper panics with `LOCAL_BOUND_PANIC`.
     fn local(&self, slot: SlotId) -> bool;
 }
 
@@ -424,6 +425,7 @@ fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
 
 impl RecordStore for Wrapper<dyn RecordStore> {
     fn max_version(&self) -> u64 {
+        self.gate.local();
         self.inner.max_version()
     }
 
@@ -824,13 +826,14 @@ pub(crate) mod on_drop;
 mod tests {
     use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{
-        CommitError, DueIndex, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
-        Transaction,
+        CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+        RecordStore, Transaction, Versioned,
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::ports::{blob_store, clock, destination, entropy, intake, record_store};
@@ -845,9 +848,9 @@ mod tests {
     use super::on_drop::OnDrop;
     use super::scripted::{Scripted, Seen};
     use super::{
-        Call, Completion, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys,
-        LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, Verb, WaitPut, hold,
-        slot_ports,
+        Call, Completion, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Engine, Gate, Grant, ILLEGAL_GRANT,
+        Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, Verb, WaitPut,
+        hold, slot_ports, wrapped,
     };
 
     const A: SlotId = SlotId(0);
@@ -1289,6 +1292,97 @@ mod tests {
             LOCAL_BOUND_PANIC.contains("bound") && LOCAL_BOUND_PANIC.contains("first failure"),
             "the text names both causes: {LOCAL_BOUND_PANIC}"
         );
+    }
+
+    /// A record store that counts its version queries and answers 7 to each.
+    #[derive(Default)]
+    struct Queried(AtomicUsize);
+
+    impl RecordStore for Queried {
+        fn max_version(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            7
+        }
+        fn now(&self) -> Result<Timestamp, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn get(&self, _: &Key) -> Result<Option<Versioned>, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn scan(&self, _: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn event_by_delivery(&self, _: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn pending_event_summary(&self, _: &SourceId) -> Result<PendingSummary, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn pending_events_by_correlation(
+            &self,
+            _: CorrelationId,
+            _: Option<EventId>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn open_waits_of_task(
+            &self,
+            _: TaskId,
+            _: Option<CorrelationId>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn records_with(
+            &self,
+            _: &IndexEntry,
+            _: Option<&Key>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn records_due(
+            &self,
+            _: DueIndex,
+            _: Timestamp,
+            _: Option<&(Timestamp, Key)>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+        fn commit(&self, _: Transaction) -> Result<(), CommitError> {
+            unreachable!("the case asks for the version bound alone")
+        }
+    }
+
+    /// Under an engine that admits the call, the wrapped version query returns its adapter's answer from one
+    /// adapter call. Under one that refuses it, the query panics with `LOCAL_BOUND_PANIC` and the adapter counts
+    /// no call.
+    #[test]
+    fn a_version_query_asks_the_engine_ahead_of_its_adapter() {
+        let engines: [(Arc<dyn Engine>, bool); 2] =
+            [(Arc::new(Passing), true), (Arc::new(Refusing), false)];
+        for (engine, admitted) in engines {
+            let adapter = Arc::new(Queried::default());
+            let gate = Arc::new(Gate {
+                slot: A,
+                engine,
+                dead: AtomicBool::new(false),
+                dead_calls: AtomicU64::new(0),
+            });
+            let inner: Arc<dyn RecordStore> = adapter.clone();
+            let store = wrapped(&gate, inner);
+            let answer = catch_unwind(AssertUnwindSafe(|| store.max_version()));
+            let reached = adapter.0.load(Ordering::Relaxed);
+            if admitted {
+                assert_eq!((answer.ok(), reached), (Some(7), 1));
+            } else {
+                let payload = answer.expect_err("the refused query panics");
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&LOCAL_BOUND_PANIC));
+                assert_eq!(reached, 0, "the refused query reaches no adapter");
+            }
+        }
     }
 
     /// The shared destination suite races two threads on each handle, which the scripted engine's locks

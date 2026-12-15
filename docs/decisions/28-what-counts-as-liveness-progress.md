@@ -16,9 +16,12 @@ A step that acts with no port call counts one against the liveness bound, so a r
 still ends the run at that bound.
 
 During the fault phase the engine reserves room for the largest possible clock skew because a refill may draw
-a new offset. After the final refill it uses the actual slot offsets. It moves past reachable lease expiries
-and wait deadlines before deciding whether work remains. An open wait with an unreachable deadline fails as
-`not-live`; an unreachable lease expiry alone does not. A valid deadline near the upper limit of an identifier's
+a new offset. After the final refill it uses the actual slot offsets. It moves past each lease expiry and wait
+deadline that `reachable_past` accepts before deciding whether work remains. An instant that `reachable_past`
+refuses gets no move past it, and the last millisecond of the reach is refused as well, since no millisecond
+past it is in reach; the next paragraph gives the move onto a wait's deadline there. An open wait whose refused
+deadline stands at or after the store's time when the phase would end fails as `not-live`; a refused lease
+expiry alone does not. A valid deadline near the upper limit of an identifier's
 timestamp can therefore release work on a run whose slots have no skew.
 
 The reach ends at the last millisecond at which the furthest-ahead slot clock still reads a time an identifier
@@ -52,5 +55,10 @@ liveness draft's second delta round). The cases
 `a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied` run them with the oracle on and off.
 
 The first failure closes admission to both fallible and infallible port adapters. The clock and entropy wrappers
-share one atomic counter: each admitted call consumes one unit, and a recorded failure closes the counter.
-This keeps a resumed outer verb from consuming another entropy draw after a nested failure.
+and the record store's wrapped version query, `RecordStore::max_version`, share one atomic counter: each
+admitted call consumes one unit, and a recorded failure closes the counter.
+This keeps a resumed outer verb from consuming another entropy draw after a nested failure. The version query
+is the record store's one infallible method. It joined the counter with C7 of the eighth short round on pull
+request 129: until then it reached its adapter behind the run's first failure and counted against no bound.
+`the_version_query_refuses_the_first_call_after_an_oracle_failure` runs the call behind a failure, and
+`a_version_query_asks_the_engine_ahead_of_its_adapter` shows that a refused query reaches no adapter.

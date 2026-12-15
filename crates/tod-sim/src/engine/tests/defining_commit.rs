@@ -1227,7 +1227,7 @@ fn row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing
 #[test]
 fn a_send_defines_where_the_stored_and_the_proposed_owner_are_the_lease_s_task() {
     use tod_core::ports::record_store::Versioned;
-    use tod_core::records::{CompartmentId, ContentHash, Operation, ScopeId, Serves};
+    use tod_core::records::{CompartmentId, ContentHash, Operation, ScopeId, Serves, Task};
 
     use crate::faults::FencedVerb;
     let at = super::super::STORE_START;
@@ -1236,6 +1236,7 @@ fn a_send_defines_where_the_stored_and_the_proposed_owner_are_the_lease_s_task()
     let (own, other) = (TaskId::mint(at, 2), TaskId::mint(at, 5));
     let (own, other) = (own.expect("an id"), other.expect("an id"));
     let lease = Lease::new(own, FencingToken::new(3).expect("a token"), at);
+    let leased = Record::Task(Task::new(own, Serves::Goal, scope, compartment, at));
     let kind = EffectKind::new("send").expect("a label");
     let id = OperationId::derive(compartment, own, Serves::Goal, &kind, &to(0));
     let hash = ContentHash::of(b"x");
@@ -1246,6 +1247,9 @@ fn a_send_defines_where_the_stored_and_the_proposed_owner_are_the_lease_s_task()
             .fence(own, lease.token)
             .put(put, Expect::Version(7));
         let held = |key: &Key| {
+            if *key == Key::Task(own) {
+                return Some(Versioned::new(leased.clone(), 1));
+            }
             let row = Versioned::new(Record::Operation(stored.clone()), 7);
             (*key == Key::Operation(stored.id)).then_some(row)
         };
