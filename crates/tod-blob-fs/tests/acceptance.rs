@@ -1277,6 +1277,11 @@ mod acceptance {
                     let len = new[0].len();
                     let what =
                         format!("a batch of three new payloads of {len} bytes killed at cut {cut}");
+                    assert_eq!(
+                        fs::metadata(&log).map_or(0, |found| found.len()),
+                        0,
+                        "{what}: the child starts with no frame in the log"
+                    );
                     let mut running =
                         Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
                     running.what = format!("{}, {what}", running.what);

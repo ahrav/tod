@@ -11,16 +11,19 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{InMemoryRecordStore, RecordStore};
-use tod_core::records::{CompartmentId, ContentHash, Key, SourceId, WorkerId};
+use tod_core::records::{CompartmentId, ContentHash, Key, SourceId, Timestamp, WorkerId};
 use tod_kernel::{Kernel, KernelError};
 
-use support::{Rig, arrival, locked};
+use support::{Rig, START, arrival, locked};
+
+/// The store's time that the double sets at each batch, so an event dated behind the batch reads it.
+const LATER: Timestamp = Timestamp::from_millis(START + 1_000);
 
 /// The double's answer to a `put_batch` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
     Sound,
-    Fail,
+    Fail(PortErrorKind),
     /// The double stores every payload and answers one hash short.
     Short,
     /// The double stores every payload and answers one hash more.
@@ -65,12 +68,10 @@ impl BlobStore for Batches {
         let held = summary.expect("the summary answers").count();
         let copies = payloads.iter().map(|bytes| bytes.to_vec()).collect();
         locked(&self.calls).push(Call::Batch(compartment, copies, held));
+        self.records.set(LATER);
         let answer = *locked(&self.answer);
-        if answer == Answer::Fail {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "a scripted batch failure",
-            ));
+        if let Answer::Fail(kind) = answer {
+            return Err(PortError::new(kind, "a scripted batch failure"));
         }
         let mut hashes = payloads
             .iter()
@@ -79,7 +80,7 @@ impl BlobStore for Batches {
         match answer {
             Answer::Short => drop(hashes.pop()),
             Answer::Long => hashes.push(ContentHash::of(b"a hash of no payload")),
-            Answer::Sound | Answer::Fail => {}
+            Answer::Sound | Answer::Fail(_) => {}
         }
         Ok(hashes)
     }
@@ -145,6 +146,11 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
             ContentHash::of(key.as_bytes()),
             "the event of delivery {key} names its own payload's hash"
         );
+        assert_eq!(
+            rig.event(*id).created_at,
+            LATER,
+            "the event of delivery {key} is dated behind the batch"
+        );
     }
     push(&rig, &["a", "c"]);
     let outcome = kernel
@@ -160,7 +166,13 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
 
 #[test]
 fn a_failed_or_short_batch_fails_the_call_and_stores_nothing() {
-    for answer in [Answer::Fail, Answer::Short, Answer::Long] {
+    let failed = [
+        PortErrorKind::Unavailable,
+        PortErrorKind::Refused,
+        PortErrorKind::OutcomeUnknown,
+    ]
+    .map(Answer::Fail);
+    for answer in failed.into_iter().chain([Answer::Short, Answer::Long]) {
         let (rig, kernel, batches, draws) = fixture();
         let cursor = Key::SourceCursor(rig.source.clone());
         let before = rig.row(&cursor);
@@ -201,6 +213,11 @@ fn a_failed_or_short_batch_fails_the_call_and_stores_nothing() {
             (outcome.stored.len(), outcome.duplicates),
             (3, 0),
             "{answer:?}: the next call stores the three deliveries"
+        );
+        assert_eq!(
+            draws.drawn.load(Ordering::SeqCst),
+            3,
+            "{answer:?}: the sound batch's three events draw their ids"
         );
         assert_eq!(
             kernel.pending_events(&rig.source).map(|ids| ids.len()),

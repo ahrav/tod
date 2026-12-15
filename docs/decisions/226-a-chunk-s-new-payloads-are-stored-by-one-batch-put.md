@@ -46,9 +46,12 @@ cases judge the batch's statements for a busy lock, the page cap and a failed sy
 unedited on the shared path before the batch's own cases ran.
 
 The batch's durable point under the full mode is the engine's one sync of the log at the commit, ahead of the
-batch's `Ok`; beside it stand, as for a put, the header's sync of a log that restarts and the syncs of a
-checkpoint the commit triggers. A batch larger than the connection's page cache writes frames into the log ahead
-of its commit; they carry no commit mark, and the one sync covers them.
+batch's `Ok`; beside it stand, as for a put, the header's sync of a log that restarts, the syncs of a
+checkpoint the commit triggers and, at a connection's first sync of its log, the engine's sync of the root. A
+batch larger than the connection's page cache writes frames into the log ahead of its commit; they carry no
+commit mark, and the one sync covers them. After `OutcomeUnknown` from a failed sync inside `COMMIT`, the
+commit's frames can stand in the log: no live handle sees the batch, and a later recovery of the file may apply
+all of it with no sync of its own.
 
 What each answer leaves stored. At the port (PB-2 of issue 213's catalog): after `Ok`, every payload of the
 batch; after an `Err`, any subset of the batch, each payload whole or absent. At the adapter (PB-4): after
@@ -103,9 +106,15 @@ These landed sentences are read with the batch and keep their words:
   step that failed (Q22); a clause in the kinds' own text waits for a recorded ruling.
 
 Read with these: the open log grows to the frames of its largest batch and keeps that length until the
-compartment's last connection closes. The engine's automatic checkpoint behind a batch's commit copies the whole
-batch inside the call, its result unobserved as before. The handle's lock and the file's write lock are held
-through the batch. After a kill a whole batch can stand unreferenced, which the published specification of
+compartment's last connection closes, since the store sets no `journal_size_limit`. In bytes, a batch's log
+holds about the sum of its new payloads, with 24 bytes of frame header for each 1,024-byte page and the tree's
+pages, so a batch of 30 payloads holds up to 30 times the log and the write lock of one put, and a full
+filesystem in the middle of a batch quarantines the handle with none of the batch stored. The engine's automatic
+checkpoint behind a batch's commit copies the whole batch inside the call, its result unobserved as before:
+where the log holds the engine's threshold of frames after the commit, no reader's snapshot stops the pass short,
+and the connection keeps the engine's own log hook. The handle's lock is held through the batch, and the file's
+write lock from `BEGIN IMMEDIATE` through `COMMIT`; the probes and the first-use syncs run ahead of the write
+lock. After a kill a whole batch can stand unreferenced, which the published specification of
 issue 53 admits for one payload ("a payload may stand unreferenced after a put").
 
 ## The limits of its evidence
@@ -116,10 +125,10 @@ trace below, by the read-back of the store's sync level behind a batch, and by t
 A trace shows which sync calls were made, on which file and in which order, for the workload the bench runs; it
 does not show that the storage made the bytes durable. No check observes: a power loss; a missing sync; a kill
 inside the engine's commit, a checkpoint or the build of a file; a put that fails under the default body;
-another writer between a batch's probe and its write lock; a busy lock, the page cap and a failed sync met by a
-batch of several rows, a batch of stored payloads on a quarantined handle, and that a first batch of stored
-payloads in the mode with no sync makes no sync of the log, all of which `put`'s cases hold only while the
-write path is shared; a plan narrowed behind a refused arrival; that an empty batch makes no call on a sound
+another writer between a batch's probe and its write lock, where a row that writer removes stays absent behind
+the batch's `Ok`, as behind a put's repeat; a busy lock, the page cap, a failed second probe of a later row and a
+failed sync met by a batch of several rows, and that a first batch of stored payloads in the mode with no sync
+makes no sync of the log, all of which `put`'s cases hold only while the write path is shared; a plan narrowed behind a refused arrival; that an empty batch makes no call on a sound
 handle; that a wiring hands the kernel a store whose batch reaches the override, which the trace's 88 payload
 commits show for the bench's wiring alone.
 
