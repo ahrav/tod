@@ -425,11 +425,10 @@ impl Turn<'_> {
             Err(KernelError::Contended) => return Err(KernelError::OutcomeUnknown),
             Err(error) => return Err(error),
         };
-        if self.holds(&fresh)? {
-            Ok(())
-        } else {
-            Err(KernelError::OutcomeUnknown)
+        if fresh.len() > TRANSACTION_BOUND || !self.holds(&fresh)? {
+            return Err(KernelError::OutcomeUnknown);
         }
+        Ok(())
     }
 
     fn send(

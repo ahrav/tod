@@ -1776,6 +1776,56 @@ mod acceptance {
         }
 
         #[test]
+        fn model_authority_chain_grown_past_the_bound_inside_the_call_is_an_unknown_outcome() {
+            use tod_core::ports::record_store::TRANSACTION_BOUND;
+
+            let seed = tod_seed();
+            let name =
+                "model_authority_chain_grown_past_the_bound_inside_the_call_is_an_unknown_outcome";
+            let policies = planned(&mut Stream::new(seed, name), [16; 2]);
+            for (extra, policy) in [0, 1].into_iter().zip(&policies) {
+                let mut world = World::new();
+                let returned = world.keep_answers();
+                let (mut hand, task) = model_hand(&world, seed, policy);
+                let rig = &world.rig;
+                let (id, before) = (rig.scope, rig.task(task).0);
+                let (mut edits, mut parent) = (Vec::new(), None);
+                for _ in 0..TRANSACTION_BOUND - 3 + extra {
+                    let above = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+                    let row = rig.scope_record(above, parent, &[id]);
+                    edits.push(peer_put(rig, Record::Scope(row)));
+                    parent = Some(above);
+                }
+                let mut leaf = rig.scope_record(id, parent, &[id]);
+                leaf.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+                edits.push(peer_put(rig, Record::Scope(leaf)));
+                let edits = Mutex::new(Some(edits));
+                rig.ports.model_access().on_call(Box::new(move || {
+                    for edit in locked(&edits).take().unwrap() {
+                        edit();
+                    }
+                }));
+                let did = turn(hand.did(), RequestKind::ModelCall);
+                let scopes = TRANSACTION_BOUND - 2 + extra;
+                let answer = returned.one();
+                let (refused, reply) = if extra == 0 {
+                    (None, RunReply::Model(answer.output.clone()))
+                } else {
+                    let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+                    (Some(KernelError::OutcomeUnknown), unknown)
+                };
+                assert_eq!(
+                    did.refused, refused,
+                    "a chain grown to {scopes} scopes inside the call, each reading the task's \
+                     compartment: the release check of the lease, the task and {scopes} scopes"
+                );
+                assert_eq!(hand.answered(1), reply, "a chain of {scopes} scopes");
+                assert_eq!(rig.task(task).0, before, "the task stands under its lease");
+                one_call_stands(&world, task, before.compartment, &answer);
+            }
+        }
+
+        #[test]
         fn model_conflict_behind_the_input_commit_is_an_unknown_outcome() {
             let seed = tod_seed();
             let name = "model_conflict_behind_the_input_commit_is_an_unknown_outcome";
@@ -3748,7 +3798,13 @@ mod acceptance {
                  task's wait stay out"
             );
 
-            for change in [None, Some(WaitState::Cancelled), Some(WaitState::Open)] {
+            let plants = [
+                None,
+                Some((false, WaitState::Cancelled)),
+                Some((false, WaitState::Open)),
+                Some((true, WaitState::Cancelled)),
+            ];
+            for change in plants {
                 let mut world = World::new();
                 let sandbox = ProbeHook::over(world.rig.ports.ports().sandbox);
                 world.sandbox = Some(sandbox.clone());
@@ -3760,21 +3816,31 @@ mod acceptance {
                 let beside = world.task("beside");
                 let (peer, _, _) = world.second();
                 peer.claim(beside).unwrap();
+                let mut hand = world.plain(64);
+                hand.play_with(reader(vec![]));
                 let fired = Arc::new(AtomicBool::new(false));
-                if let Some(state) = change {
+                if let Some((behind_the_context, state)) = change {
                     let mut wait = world.rig.wait(job);
+                    let note = call_note_id(CallKind::Tool, job, wait.created_at);
+                    let note = Key::Note(note.expect("a tool note's id"));
                     wait.state = state;
                     if state == WaitState::Open {
                         wait.task = beside;
                     }
                     let (write, flag) = (peer_put(&world.rig, Record::Wait(wait)), fired.clone());
-                    sandbox.arm(job, move || {
+                    let write = move || {
                         write();
                         flag.store(true, Ordering::SeqCst);
-                    });
+                    };
+                    if behind_the_context {
+                        let (store, again) = (Arc::downgrade(&hand.store), note.clone());
+                        hand.store.after_get(note, move || {
+                            store.upgrade().unwrap().after_get(again, write);
+                        });
+                    } else {
+                        sandbox.arm(job, write);
+                    }
                 }
-                let mut hand = world.plain(64);
-                hand.play_with(reader(vec![]));
                 hand.start();
                 assert_eq!(
                     sandbox.probes(),
@@ -3784,7 +3850,8 @@ mod acceptance {
                 assert_eq!(
                     fired.load(Ordering::SeqCst),
                     change.is_some(),
-                    "{change:?}: the wait's write ran inside that probe"
+                    "{change:?}: the wait's write ran inside that probe, or inside the checkpoint's \
+                     read of the job's note, behind its read of the wait"
                 );
                 let want: Vec<String> = match change {
                     None => vec![format!("job {job} Live")],
@@ -3794,8 +3861,8 @@ mod acceptance {
                     job_lines(&world, task),
                     want,
                     "{change:?}: the run's checkpoint holds the probe of a wait the task holds open \
-                     at the checkpoint's own read, and of no wait that was settled or moved to \
-                     another task inside the probe"
+                     and that stands with its note, and of no wait that was settled or moved to \
+                     another task inside the probe or behind the checkpoint's read of it"
                 );
             }
         }

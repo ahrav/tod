@@ -44,8 +44,10 @@ impl Kernel {
         let placed = &wake.task;
         let context = TraceContext::new(placed.id, run, zero, placed.scope, placed.compartment);
         let refused = KernelError::Trace(TraceError::PromptTooLarge);
-        let jobs = self.checkpoint_jobs(&wake, jobs)?;
-        let bytes = checkpoint(&mut wake, &jobs).ok_or(refused)?;
+        let bytes = {
+            let jobs = self.checkpoint_jobs(&wake, jobs)?;
+            checkpoint(&mut wake, &jobs).ok_or(refused)?
+        };
         drop(wake);
         let kind = TraceLabel::Checkpoint.kind();
         let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
@@ -68,23 +70,35 @@ impl Kernel {
             .waits
             .partition_point(|wait| wait.state == WaitState::Open);
         let open = &wake.waits[..open];
-        let mut kept = Vec::with_capacity(jobs.len());
+        let refused = |_| KernelError::Trace(TraceError::PromptTooLarge);
+        let mut kept = Vec::new();
         for &(id, presence) in jobs {
             let keep = match open.binary_search_by_key(&id, |wait| wait.correlation_id) {
-                Ok(at) => {
-                    let wait = &open[at];
-                    let note = call_note_id(CallKind::Tool, id, wait.created_at);
-                    let note = note.map(|id| self.load::<Note>(&Key::Note(id)));
-                    let note = note.transpose()?.flatten();
-                    note.is_some_and(|(note, _)| note.compartment == wait.compartment)
-                }
+                Ok(at) => self.probed_wait_stands(&open[at])?,
                 Err(_) => self.load::<Wait>(&Key::Wait(id))?.is_none(),
             };
             if keep {
+                kept.try_reserve(1).map_err(refused)?;
                 kept.push((id, presence));
             }
         }
         Ok(kept)
+    }
+
+    fn probed_wait_stands(&self, listed: &Wait) -> Result<bool, KernelError> {
+        let key = Key::Wait(listed.correlation_id);
+        let Some((wait, version)) = self.load::<Wait>(&key)? else {
+            return Ok(false);
+        };
+        let note = call_note_id(CallKind::Tool, wait.correlation_id, wait.created_at);
+        let Some(note_key) = note.map(Key::Note) else {
+            return Ok(false);
+        };
+        let Some((note, note_version)) = self.load::<Note>(&note_key)? else {
+            return Ok(false);
+        };
+        let rows = [(key, Some(version)), (note_key, Some(note_version))];
+        Ok(wait == *listed && note.compartment == wait.compartment && self.unchanged(&rows)?)
     }
 }
 
