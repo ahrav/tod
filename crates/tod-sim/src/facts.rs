@@ -418,6 +418,10 @@ mod tests {
         fixture.paths.open.insert(operation_id(2));
         let tally = fixture.judged();
         assert_eq!((found(&tally), tally.premise_count(NAME)), (Vec::new(), 2));
+        let mut fixture = Fixture::new();
+        fixture.traced(21, |entry| entry.outcome = None);
+        let tally = fixture.judged();
+        assert_eq!((found(&tally), tally.premise_count(NAME)), (Vec::new(), 2));
         for (state, open) in [
             (OperationState::Dispatched, true),
             (OperationState::Intended, false),

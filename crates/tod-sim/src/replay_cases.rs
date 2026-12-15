@@ -677,11 +677,13 @@ mod tests {
             .failure
             .map(|failure| failure.id);
         assert_eq!(passed, Some(FailureId::Clause("plant.unrejected".into())));
-        let (before, other) = (failed("I6.c"), turned(failed("I6.c")));
-        assert_eq!(other.digest(), before.digest());
-        assert_eq!(other.witnesses, before.witnesses);
-        let other = other.failure.map(|failure| failure.id);
-        assert_eq!(other, Some(FailureId::Clause("I6.c".into())));
+        for id in ["I6.c", "I11.W5", "I11.W6"] {
+            let (before, other) = (failed(id), turned(failed(id)));
+            assert_eq!(other.digest(), before.digest(), "{id}");
+            assert_eq!(other.witnesses, before.witnesses, "{id}");
+            let other = other.failure.map(|failure| failure.id);
+            assert_eq!(other, Some(FailureId::Clause(id.into())));
+        }
     }
 
     #[test]

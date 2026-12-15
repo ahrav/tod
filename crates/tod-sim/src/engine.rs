@@ -70,6 +70,7 @@ struct Flight {
     split: bool,
     /// For an `intake`, the deliveries its source held past the stored cursor at its last source read.
     backlog: u64,
+    /// `marked` identifies the operation that the `dispatch`'s own applied commit set to `Dispatched`.
     marked: Option<OperationId>,
 }
 
@@ -403,8 +404,8 @@ pub fn run(scenario: Scenario, case: &'static str, seed: u64, oracle: Oracle) ->
     execute(scenario, case, seed, oracle, Hooks::default()).0
 }
 
-/// In each slot's store wrapper, `no_cause` changes only the `cause` field of each `Record::TraceEntry`, setting
-/// it to `Cause::Unrecorded`.
+/// `planted` runs `scenario` with the oracle on and `no_cause` set in every slot's store wrapper. That switch
+/// changes only the `cause` field of each `Record::TraceEntry`, setting it to `Cause::Unrecorded`.
 pub(crate) fn planted(scenario: Scenario, case: &'static str, seed: u64) -> Report {
     launch(scenario, case, seed, Oracle::On, Hooks::default(), true).0
 }
@@ -1687,13 +1688,13 @@ impl Engine for Run {
                 return;
             };
             flight.has_applied |= applied;
-            let marks = |id: &OperationId| {
-                let put =
-                    |put: &OperationPut| put.id == *id && put.state == OperationState::Dispatched;
-                applied && call.operations.iter().any(put)
-            };
-            if let Verb::Dispatch(id) = &flight.mark.verb
-                && marks(id)
+            let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
+            if applied
+                && let Verb::Dispatch(id) = &flight.mark.verb
+                && call
+                    .operations
+                    .iter()
+                    .any(|put| put.id == *id && dispatched(put))
             {
                 flight.marked = Some(*id);
             }
