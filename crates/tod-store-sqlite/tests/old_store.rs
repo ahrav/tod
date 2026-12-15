@@ -187,6 +187,42 @@ fn an_old_store_opens_raised_reads_filled_and_takes_level_2_rows() {
 }
 
 #[test]
+fn a_level_1_entry_put_again_is_written_at_level_2_with_its_legacy_cause() {
+    let mut case = case("old-store-entry-put-again");
+    let dir = case.store("store");
+    let fixture = level_1::build(&dir);
+    let store = SqliteStore::open(&dir, level_1::clock()).expect("the old store opens");
+    let key = Key::TraceEntry(fixture.entry.id);
+    let read = store.get(&key).expect("a get");
+    let old = Versioned::new(Record::TraceEntry(fixture.entry.clone()), 1);
+    assert_eq!(read.as_ref(), Some(&old), "the level 1 entry reads filled");
+    assert_eq!(fixture.entry.cause, Cause::Legacy);
+    store
+        .commit(Transaction::new().put(old.record().clone(), Expect::Version(1)))
+        .expect("the entry read from a level 1 body lands again");
+    let again = Versioned::new(old.record().clone(), 2);
+    assert_eq!(store.get(&key).expect("a get").as_ref(), Some(&again));
+    drop(store);
+    let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
+    let put_again = body(&peer, &key);
+    assert_eq!(put_again[0], 2, "the entry put again is written at level 2");
+    assert_eq!(
+        put_again.len(),
+        fixture.entry_body.len() + 7,
+        "the level 2 body holds the fill's seven bytes"
+    );
+    assert_eq!(
+        decode(RecordKind::TraceEntry, &put_again).as_ref(),
+        Ok(again.record()),
+        "the entry put again keeps its level 1 fields and its legacy cause"
+    );
+    peer.close()
+        .map_err(|(_, error)| error)
+        .expect("close the peer");
+    case.remove();
+}
+
+#[test]
 fn an_old_store_under_a_held_write_lock_fails_busy_and_stays_at_level_1() {
     let mut case = case("old-store-held-lock");
     let dir = case.store("store");

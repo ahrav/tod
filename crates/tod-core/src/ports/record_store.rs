@@ -1509,6 +1509,20 @@ fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
             origin: Origin::Agent,
             ..link
         })],
+        Record::Event(event) => vec![Record::Event(Event {
+            delivered_by: DeliveredBy::Internal,
+            ..event
+        })],
+        Record::TraceEntry(entry) => vec![
+            Record::TraceEntry(TraceEntry {
+                cause: Cause::Legacy,
+                ..entry.clone()
+            }),
+            Record::TraceEntry(TraceEntry {
+                outcome: Some(Outcome::Completed),
+                ..entry
+            }),
+        ],
         _ => Vec::new(),
     }
 }
@@ -5941,9 +5955,9 @@ mod tests {
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
-        ClaimState, CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, FormError,
-        IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SourceId, TaskId, TaskState,
-        Timestamp, WaitState,
+        Cause, ClaimState, CompartmentId, CorrelationId, DeliveredBy, DeliveryId, EventId,
+        EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin, Outcome,
+        SourceId, TaskId, TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -6687,6 +6701,7 @@ mod tests {
         SettledHeldAsADouble,
         ScanStopsAtAThousand,
         RefusesABodyAtTheBound,
+        RefusesAStored(Third),
         OversizedAppliesTheRest,
         JudgesGuardsBeforeSize,
         SizesOnlyInserts,
@@ -6701,6 +6716,13 @@ mod tests {
         LandsOneUnderItsBound,
         PastTheBoundAppliesTheRest,
         PastTheBoundStoresItsBody,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Third {
+        InternalOrigin,
+        LegacyCause,
+        CompletedOutcome,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8105,6 +8127,21 @@ mod tests {
             {
                 return Err(CommitError::Invalid);
             }
+            if let Fault::RefusesAStored(third) = self.fault {
+                let refused = |put: &Put| match (&put.record, third) {
+                    (Record::Event(event), Third::InternalOrigin) => {
+                        event.delivered_by == DeliveredBy::Internal
+                    }
+                    (Record::TraceEntry(entry), Third::LegacyCause) => entry.cause == Cause::Legacy,
+                    (Record::TraceEntry(entry), Third::CompletedOutcome) => {
+                        entry.outcome == Some(Outcome::Completed)
+                    }
+                    _ => false,
+                };
+                if transaction.puts.iter().any(refused) {
+                    return Err(CommitError::Invalid);
+                }
+            }
             let oversized = |put: &Put| super::encode(&put.record) == Err(FormError::TooLarge);
             if self.fault == Fault::SizesOnlyInserts
                 && transaction
@@ -8487,6 +8524,24 @@ mod tests {
     #[should_panic(expected = "each Spend landed")]
     fn the_first_suite_catches_a_settled_sum_held_as_a_double() {
         run_first_faulty(Fault::SettledHeldAsADouble);
+    }
+
+    #[test]
+    #[should_panic(expected = "a Event lands in a state its fixtures leave out")]
+    fn the_first_suite_catches_a_store_that_refuses_an_internal_origin() {
+        run_first_faulty(Fault::RefusesAStored(Third::InternalOrigin));
+    }
+
+    #[test]
+    #[should_panic(expected = "a TraceEntry lands in a state its fixtures leave out")]
+    fn the_first_suite_catches_a_store_that_refuses_a_legacy_cause() {
+        run_first_faulty(Fault::RefusesAStored(Third::LegacyCause));
+    }
+
+    #[test]
+    #[should_panic(expected = "a TraceEntry lands in a state its fixtures leave out")]
+    fn the_first_suite_catches_a_store_that_refuses_a_completed_outcome() {
+        run_first_faulty(Fault::RefusesAStored(Third::CompletedOutcome));
     }
 
     /// Under `Fault::TaskKeepsItsFirst`, updates to a held task preserve the selected field's first stored value.
