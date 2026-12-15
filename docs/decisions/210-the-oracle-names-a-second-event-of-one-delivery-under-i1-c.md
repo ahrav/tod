@@ -91,7 +91,10 @@ every state and step function evaluated; its list of required premises now holds
 four. `30-the-effect-row-case-the-two-acceptance-cases-and-their-witne.md` names an edit for each of fifteen
 functions; the case now holds sixteen edits. The doc comment of `engine::evaluate` counts the state functions as
 the code runs them. Decision 14's timing in the second of the entries of #28 was taken with three state
-functions, and this entry takes no new timing.
+functions. With four, `i1_a` and `i1_c` each build a delivery map. A release comparison on a two-source burst
+with 32 stored events found that the extra work cost more relative to `check_state` alone than to a full
+snapshot and evaluation. The I1 burst case over the seed file took about 2% longer end to end on the same host.
+The snapshot keeps no delivery cache: that cost does not warrant storing a second index of its records.
 
 **Choices.**
 

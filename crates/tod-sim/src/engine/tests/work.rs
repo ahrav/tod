@@ -1,7 +1,7 @@
 //! These tests run one task through the engine and pin the witnesses of rows 9, 11 and 13 and of episode 3.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, Tally};
@@ -1006,8 +1006,12 @@ enum End {
 fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8]) -> Scenario) {
     for episode in [1, 4] {
         let (episodes, seed) = aimed(episode);
-        let report = run(scenario(episodes), CASE, seed, Oracle::On);
         let at = format!("{name}, episode {episode}");
+        let report = if end == End::AtI1c {
+            judge_twins(scenario(episodes), seed, &at)
+        } else {
+            run(scenario(episodes), CASE, seed, Oracle::On)
+        };
         let episodic = (end == End::AtI1c).then(|| unjudged(scenario(episodes), seed, &at));
         let expected = (episode == 1).then_some(1);
         let read = episodic.as_ref().unwrap_or(&report);
@@ -1026,6 +1030,34 @@ fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8])
             report.failure
         );
     }
+}
+
+fn judge_twins(scenario: Scenario, seed: u64, at: &str) -> Report {
+    let first = Arc::new(OnceLock::new());
+    let seen = Arc::clone(&first);
+    let hooks = Hooks {
+        judgment: Some(Box::new(move |_, point, report| {
+            if let crate::engine::Point::Change { after, .. } = point
+                && events_of(after, "k0").count() == 2
+            {
+                seen.get_or_init(|| {
+                    (
+                        report.failure.as_ref().map(|failure| failure.id.clone()),
+                        after.operations().next().is_none(),
+                    )
+                });
+            }
+        })),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    let (failure, no_operation) = first.get().expect("a snapshot containing both events");
+    assert_eq!(failure, &Some(FailureId::Clause("I1.c".into())), "{at}");
+    assert!(
+        no_operation,
+        "{at}: the worker has no operation to dispatch"
+    );
+    report
 }
 
 /// A `deliver` counts where the fault plan answers it: under a `dispatch`, in the fault phase and inside its

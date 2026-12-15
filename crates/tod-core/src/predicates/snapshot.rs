@@ -422,8 +422,7 @@ pub(super) mod fixture {
             self.put(Record::Event(event));
         }
 
-        /// Event `n` afterwards differs from every event that `event` builds in its kind, payload hash, subjects,
-        /// scope, compartment and creation time.
+        /// Redelivery fixture payload hash: `ContentHash::of(b"another payload")`.
         pub fn redeliver(&mut self, n: u128) {
             self.edit_event(n, |event| {
                 event.kind = EventKind::new("redelivery").expect("a valid label");
