@@ -5553,6 +5553,77 @@ fn a_first_entry_and_a_failed_entry_hold_the_store_time_and_one_host_run() {
 }
 
 #[test]
+fn an_outcome_s_entries_hold_the_scope_and_the_compartment_of_the_operation_s_row() {
+    let rig = Rig::new();
+    let (lease, child) = rig.leased_apart();
+    let (home, own) = (CompartmentId::of(rig.scope), CompartmentId::of(child));
+    assert_ne!(home, own, "the task's compartment and its scope's own");
+    let refused = rig.kernel.request_effect(&lease, comment(b"a request"));
+    let refused = refused.unwrap();
+    let label = EffectKind::new("label").unwrap();
+    let effect = EffectRequest::new(label, tracker(), b"a second request".to_vec());
+    let settled = rig.kernel.request_effect(&lease, effect).unwrap();
+    for operation in [refused, settled] {
+        let row = rig.operation(operation);
+        assert_eq!((row.scope, row.compartment), (child, home), "{row:?}");
+    }
+    rig.destination.fail_next(PortErrorKind::Refused);
+    let failed = rig.kernel.dispatch(&lease, refused);
+    assert_eq!(failed, Ok(OperationState::Failed));
+    rig.destination.fail_next(PortErrorKind::Unavailable);
+    let unreached = rig.kernel.dispatch(&lease, settled);
+    assert_eq!(unreached, Err(KernelError::Unavailable));
+    assert_eq!(rig.destination.faults_ran(), 2, "both faults ran");
+    let sent = rig.kernel.dispatch(&lease, settled);
+    assert_eq!(sent, Ok(OperationState::Confirmed));
+    let entries = [
+        ("send", refused, "destination-refused"),
+        ("send", settled, "mark-without-outcome"),
+        ("receipt", settled, "completed"),
+    ];
+    for (kind, operation, outcome) in entries {
+        let entry = rig.entry(lease.task, kind, &[Key::Operation(operation)]);
+        let held = match &entry.outcome {
+            Some(Outcome::Failed { code, .. }) => code.as_str(),
+            Some(Outcome::Completed) => "completed",
+            None => "none",
+        };
+        assert_eq!(held, outcome, "the outcome of {entry:?}");
+        let place = (entry.scope, entry.compartment);
+        assert_eq!(place, (child, home), "the {outcome} entry");
+    }
+    let stored = rig.trace_entries().len();
+    assert_eq!(stored, 3, "the store holds the three entries alone");
+}
+
+#[test]
+fn a_first_entry_holds_the_scope_and_the_compartment_of_its_event() {
+    let rig = Rig::new();
+    let child = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let delegated = rig.scope_record(child, Some(rig.scope), &[rig.scope]);
+    rig.put(Record::Scope(delegated));
+    let (home, own) = (CompartmentId::of(rig.scope), CompartmentId::of(child));
+    assert_ne!(home, own, "the event's compartment and its scope's own");
+    let branch = SourceId::new("branch").unwrap();
+    let cursor = SourceCursor::new(branch.clone(), STALE_AFTER_MS, child, home, rig.at());
+    rig.put(Record::SourceCursor(cursor));
+    rig.ports.intake().push(&branch, arrival("apart"));
+    let outcome = rig.kernel.intake(&branch, 8).unwrap();
+    let [event] = outcome.stored[..] else {
+        panic!("intake stored {:?} for one arrival", outcome.stored);
+    };
+    let stored = rig.event(event);
+    assert_eq!((stored.scope, stored.compartment), (child, home));
+    let task = rig.kernel.bind(event).unwrap().expect("a new task");
+    let (made, _) = rig.task(task);
+    assert_eq!((made.scope, made.compartment), (child, home), "the task");
+    let first = rig.entry(task, "bind", &[]);
+    let place = (first.scope, first.compartment);
+    assert_eq!(place, (child, home), "the task's first entry");
+    assert_eq!(first.cause, Cause::By(Key::Event(event)));
+}
+
+#[test]
 fn a_model_request_over_a_verb_s_entries_needs_the_blob_of_no_bytes() {
     let rig = Rig::new();
     let (lease, operation) = intended_comment(&rig);
