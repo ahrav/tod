@@ -3,8 +3,8 @@
 
 use crate::records::{
     CancelRule, CorrelationId, DestinationId, EffectKind, EventId, FencingToken, GoalVersion,
-    IntakeFailure, Key, Operation, Position, Statement, Task, TaskId, Timestamp, Trigger, Wait,
-    WaitState,
+    IntakeFailure, Key, Operation, Position, ScopeId, Statement, Task, TaskId, Timestamp, Trigger,
+    Wait, WaitState,
 };
 
 /// The length of a lease, in milliseconds of the record store's clock.
@@ -206,6 +206,29 @@ impl ChangeRequest {
     pub fn new(target: Key, payload: Vec<u8>) -> Self {
         Self { target, payload }
     }
+}
+
+/// The gate rule that denies a task's send to a destination. `Kernel::publish_denial` derives it from the
+/// stored rows on demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Denial {
+    /// `Hold` reports that the task row holds both `exposed` and `read_private`.
+    Hold,
+    /// `scope` is the first scope, walking from the task's own scope toward the root, whose publish set lacks
+    /// the destination. `allowed` is the intersection of the publish sets of the whole chain, in strictly
+    /// ascending order. `allowed` is empty when the scopes share no publish destination.
+    Publish {
+        scope: ScopeId,
+        allowed: Vec<DestinationId>,
+    },
+    /// The read returns `Chain` if the walk encounters a missing or malformed scope, revisits a scope, or
+    /// reaches [`ScopeId::STORE`]. A hold or a pause of the store's scope takes precedence over `Chain`.
+    Chain,
+    /// If the store's scope row has the store's record shape and a `paused_at` time, `scope` is
+    /// [`ScopeId::STORE`]. Otherwise `scope` is the first scope of the task's resolved chain, from the task's own
+    /// scope toward the root, with a `paused_at` time.
+    Paused { scope: ScopeId },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]

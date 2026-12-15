@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -6,8 +7,9 @@ use tod_core::records::{IntakeFailure, Key};
 use tod_kernel::KernelError;
 
 use super::{
-    CASE, Did, Oracle, Phase, Push, SlotId, arrival, execute, held_pump, hold, passed, run,
-    run_handle, scenario, script, source, wrappers,
+    CASE, Did, FailureId, Hooks, KIND_PUSH, KIND_STOP, Oracle, Phase, Push, Scenario, SlotId,
+    arrival, execute, held_pump, hold, lost_claim_worker, passed, run, run_handle, scenario,
+    script, source, to, wrappers,
 };
 use crate::ports::Verb;
 
@@ -55,14 +57,23 @@ fn a_fifty_arrival_burst_with_grouped_ready_pushes_keeps_its_planned_bound() {
         })
         .collect();
     let (hooks, cell) = run_handle();
-    let observe = script(move |_| {
-        assert_eq!(hold(&cell, "run").upgrade().unwrap().liveness_bound(), 600);
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&steps);
+    let observe = script(move |ctx| {
+        let bound = hold(&cell, "run").upgrade().unwrap().liveness_bound();
+        hold(&seen, "steps").push((ctx.phase(), ctx.world().pushed(), bound));
+        assert_eq!(bound, 600);
         Ok(Did::Idle)
     });
     let slots = vec![vec![held_pump(2..=2)], vec![observe]];
     let (report, _) = execute(scenario(slots, pushes), CASE, 0, Oracle::On, hooks);
     passed(&report);
     assert_eq!(report.premises.get("end_intake"), Some(&50));
+    assert_eq!(
+        hold(&steps, "steps").last(),
+        Some(&(Phase::Liveness, 50, 600)),
+        "the observer's last step: its phase, the arrivals pushed and the bound"
+    );
 }
 
 #[test]
@@ -125,4 +136,145 @@ fn a_caught_up_source_with_a_stored_failure_takes_its_empty_chunk_inside_the_bou
         Some((true, bound)),
         "the empty chunk clears the stored failure and the bound charges it"
     );
+}
+
+const REPEATS: usize = 8;
+const PLANNED: u32 = 2 * (crate::liveness::PER_TASK + crate::liveness::PER_EFFECT_ROW);
+const INTAKE: u32 = 8 * 8 + 6;
+
+/// `calls[slot]` counts `hooks.watch` invocations for that slot. `bound` records the value of
+/// `Run::liveness_bound` at slot 2's last liveness step.
+#[derive(Default)]
+struct Repeated {
+    calls: [u32; 3],
+    bound: Option<u32>,
+}
+
+/// The `REPEATS` scenario arrivals all target the same planned effect row. Slot 2 pushes `stray` additional
+/// `k0` arrivals through `World::push` on its first liveness step. With `held`, the scenario arrivals are ready
+/// from that step on.
+fn repeated_deliveries(held: bool, stray: usize) -> (Scenario, Hooks, Arc<Mutex<Repeated>>) {
+    use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
+    use tod_core::records::{DeliveryId, DeliveryKey};
+    let key = DeliveryKey::new("k0").expect("a valid key");
+    let row = Row::new(DeliveryId::new(source(0), key), RowKind::Effect(to(0)));
+    let work = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+    let (mut hooks, cell) = run_handle();
+    let seen = Arc::new(Mutex::new(Repeated::default()));
+    let counted = Arc::clone(&seen);
+    hooks.watch = Some(Box::new(move |slot, _, _, _| {
+        hold(&counted, "seen").calls[usize::from(slot.0)] += 1;
+    }));
+    let observed = Arc::clone(&seen);
+    let released = Arc::new(AtomicBool::new(!held));
+    let release = Arc::clone(&released);
+    let mut strayed = false;
+    let observer = script(move |ctx| {
+        if ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        if !std::mem::replace(&mut strayed, true) {
+            release.store(true, Ordering::Relaxed);
+            for _ in 0..stray {
+                ctx.world().push(0, arrival("k0"));
+            }
+        }
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        hold(&observed, "seen").bound = Some(run.liveness_bound());
+        Ok(Did::Idle)
+    });
+    let worker = lost_claim_worker(1, true, work.clone(), Arc::default());
+    let pushes = (0..REPEATS).map(|_| {
+        let released = Arc::clone(&released);
+        Push {
+            source: 0,
+            ready: Box::new(move |_| released.load(Ordering::Relaxed)),
+            content: Box::new(|_| arrival("k0")),
+        }
+    });
+    let scenario = Scenario {
+        expected: work,
+        ..scenario(
+            vec![vec![held_pump(1..=1)], vec![worker], vec![observer]],
+            pushes.collect(),
+        )
+    };
+    (scenario, hooks, seen)
+}
+
+#[test]
+fn eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_term() {
+    for (held, oracle) in [
+        (false, Oracle::On),
+        (false, Oracle::Off),
+        (true, Oracle::On),
+        (true, Oracle::Off),
+    ] {
+        let at = format!("held {held}, {oracle:?}");
+        let (scenario, hooks, seen) = repeated_deliveries(held, 0);
+        let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
+        passed(&report);
+        assert_eq!(report.fault_calls, 0, "{at}");
+        let records = report.trace.records();
+        let stop = records.iter().position(|d| d.kind == KIND_STOP);
+        let stop = stop.expect("the fault phase stops");
+        let pushes = records
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.kind == KIND_PUSH);
+        let behind = pushes.filter(|(ordinal, _)| *ordinal > stop).count();
+        assert_eq!(
+            behind,
+            if held { REPEATS } else { 0 },
+            "{at}: the engine pushes the held arrivals in the liveness phase and the others ahead of the stop"
+        );
+        let seen = hold(&seen, "seen");
+        assert_eq!(
+            seen.calls,
+            [57, 29, 0],
+            "{at}: the pump's eight calls for the first delivery and seven for each repeat, and the \
+             worker's bind, claim, step, dispatch and finish"
+        );
+        assert_eq!(report.liveness_calls, 86, "{at}");
+        assert_eq!(PLANNED, 56);
+        assert!(
+            report.liveness_calls > PLANNED,
+            "{at}: the run passes the planned figure"
+        );
+        assert_eq!(
+            seen.bound,
+            Some(PLANNED + INTAKE),
+            "{at}: eight calls for each arrival and six for the backlog, beside the planned figure"
+        );
+        let ended = report.premises.get("end_work").copied();
+        assert_eq!(ended, (oracle == Oracle::On).then_some(1), "{at}");
+    }
+}
+
+#[test]
+fn a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (scenario, hooks, seen) = repeated_deliveries(false, 5);
+        let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
+        passed(&report);
+        assert_eq!(report.liveness_calls, PLANNED + INTAKE - 5, "{oracle:?}");
+        assert_eq!(hold(&seen, "seen").bound, Some(PLANNED + INTAKE));
+
+        let (scenario, hooks, seen) = repeated_deliveries(false, 6);
+        let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
+        let failure = report.failure.as_ref().expect("the bound fails the run");
+        assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+        assert!(
+            failure.detail.starts_with(
+                "the liveness phase reached its bound of 126 port calls, 56 planned and 70 for the intake \
+                 of its arrivals, where a role step that acted with no port call counts one"
+            ),
+            "{oracle:?}: {}",
+            failure.detail
+        );
+        assert_eq!(report.liveness_calls, PLANNED + INTAKE, "{oracle:?}");
+        assert_eq!(hold(&seen, "seen").bound, Some(PLANNED + INTAKE));
+        let ends = failure.detail.contains("end conditions: end_intake(I1.e)");
+        assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
+    }
 }

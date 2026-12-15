@@ -169,7 +169,11 @@ pub(crate) fn step_and_dispatch(
         panic!("the stored operation")
     };
     let state = stored.state;
-    assert_eq!(&stored.destination, destination_of(row));
+    assert_eq!(
+        &stored.destination,
+        destination_of(row),
+        "dispatch keeps the operation's destination"
+    );
     match state {
         OperationState::Confirmed => {
             assert_eq!(sent, Some(Ok(OperationState::Confirmed)));

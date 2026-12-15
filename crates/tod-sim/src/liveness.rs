@@ -1,5 +1,6 @@
 //! The liveness phase: faults stop, crashed slots are refilled, and the store clock moves past each expiry and
-//! deadline that still holds work back. Then the verdict: the four end conditions on the final snapshot.
+//! deadline that still holds work back, or onto a deadline at the clock's reach. Then the verdict: the four end
+//! conditions on the final snapshot.
 
 use std::fmt::Write as _;
 
@@ -66,15 +67,27 @@ impl IntakeCost {
         }
     }
 
-    pub(crate) fn bound(&self, planned: u32) -> u32 {
-        // Reaching the bound fails the run, so the last call needs one unit of headroom.
-        planned.max(self.0.saturating_add(1))
+    /// The intake cost in port calls.
+    pub(crate) const fn calls(&self) -> u32 {
+        self.0
+    }
+
+    /// When `tasked` is true, `planned` budgets for task work. When `tasked` is false, `planned` budgets for
+    /// the intake.
+    pub(crate) fn bound(&self, planned: u32, tasked: bool) -> u32 {
+        if tasked {
+            planned.saturating_add(self.0)
+        } else {
+            // Reaching the bound fails the run, so the last call needs one unit of headroom.
+            planned.max(self.0.saturating_add(1))
+        }
     }
 }
 
 /// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, and returns `None`
 /// where every instant precedes `now` or the nearest is `u64::MAX`. The liveness phase supplies the instants that
-/// `reachable_past` accepts, so the store clock can move past each.
+/// `reachable_past` accepts, so the store clock can move past each. An `Open` wait's deadline that the clock
+/// can reach and cannot pass is a target of its own: the phase moves to the earlier of the two.
 fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
     let nearest = instants.iter().filter(|at| **at >= now).min()?;
     nearest.as_millis().checked_add(1)
@@ -99,6 +112,7 @@ pub(crate) fn run(engine: &Run) {
         let pushed = engine.world().pushed();
         let probed = engine.probed_failures();
         engine.begin_round(last);
+        let mut acted = false;
         for at in 0..engine.slots() {
             loop {
                 engine.push_ready();
@@ -109,11 +123,13 @@ pub(crate) fn run(engine: &Run) {
                 if did == Did::Idle {
                     break;
                 }
+                acted = true;
             }
         }
         let (changed, _) = engine.round();
         last = Some(changed);
-        if changed || engine.probed_failures() != probed {
+        // A step that acted may have enabled an earlier slot through state the engine does not observe.
+        if changed || acted || engine.probed_failures() != probed {
             continue;
         }
         engine.push_ready();
@@ -121,11 +137,13 @@ pub(crate) fn run(engine: &Run) {
             continue;
         }
         let now = engine.world().store_time();
-        let (instants, refused) = engine.instants(Phase::Liveness, now);
-        let Some(next) = next_move(now, &instants) else {
+        let (instants, onto, refused) = engine.instants(Phase::Liveness, now);
+        let past = next_move(now, &instants);
+        let Some(next) = past.into_iter().chain(onto.map(Timestamp::as_millis)).min() else {
             if let Some(at) = refused {
                 let detail = format!(
-                    "the store clock cannot move past an open wait's deadline at {} ms",
+                    "an open wait is due at {} ms, where the store clock stands with the wait still open or \
+                     which it cannot reach",
                     at.as_millis()
                 );
                 conclude(engine, FailureId::NotLive, detail);
@@ -202,7 +220,7 @@ mod tests {
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
     use tod_core::records::{CorrelationId, DeliveryId, DeliveryKey, Timestamp};
 
-    use super::{bound, next_move};
+    use super::{IntakeCost, bound, next_move};
     use crate::world::testing::{source, to};
 
     fn row(kind: RowKind) -> Row {
@@ -248,6 +266,25 @@ mod tests {
             24,
             "a scenario with nothing planned has a bound above 0"
         );
+    }
+
+    #[test]
+    fn the_intake_cost_adds_to_a_tasked_plan_and_is_compared_with_a_taskless_one() {
+        let mut cost = IntakeCost::default();
+        assert_eq!(cost.bound(56, true), 56, "the planned figure is the floor");
+        assert_eq!(cost.bound(24, false), 24);
+        cost.add(8, true);
+        assert_eq!(
+            cost.calls(),
+            70,
+            "eight for each arrival and six for the wave"
+        );
+        assert_eq!(cost.bound(56, true), 126);
+        assert_eq!(cost.bound(56, false), 71, "one call of headroom");
+        assert_eq!(cost.bound(600, false), 600);
+        cost.add(1, false);
+        assert_eq!(cost.bound(56, true), 134);
+        assert_eq!(cost.bound(u32::MAX, true), u32::MAX);
     }
 
     #[test]

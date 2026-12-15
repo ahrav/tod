@@ -1,0 +1,241 @@
+use std::fmt::Write as _;
+
+use tod_core::port_error::PortErrorKind;
+use tod_core::records::{Alert, ScopeId, TaskId, TaskState, Timestamp};
+use tod_kernel::{FleetStatus, SourceStatus, StandingAlert};
+
+/// `escape` keeps a source's name on one line and inside its field.
+#[must_use]
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if (0x21..=0x7e).contains(&byte) && byte != b'\\' {
+            escaped.push(char::from(byte));
+        } else {
+            let _ = write!(escaped, "\\x{byte:02x}");
+        }
+    }
+    escaped
+}
+
+fn dash(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
+}
+
+fn age(at: Timestamp, then: Option<Timestamp>) -> String {
+    dash(then.map(|then| at.as_millis().saturating_sub(then.as_millis())))
+}
+
+#[must_use]
+pub fn header(at: Timestamp, paused_at: Option<Timestamp>, sources: Option<usize>) -> String {
+    let paused = if paused_at.is_some() { "yes" } else { "no" };
+    let sources = dash(sources);
+    format!(
+        "status at_ms={} paused={paused} paused_at_ms={} sources={sources}",
+        at.as_millis(),
+        dash(paused_at.map(Timestamp::as_millis))
+    )
+}
+
+#[must_use]
+pub fn source(status: &SourceStatus, at: Timestamp) -> String {
+    let health = &status.health;
+    let failure = health.last_failure.as_ref();
+    let kind = failure.map_or("-", |failure| match failure.reason().kind() {
+        PortErrorKind::Unavailable => "unavailable",
+        PortErrorKind::Refused => "refused",
+        _ => "outcome_unknown",
+    });
+    format!(
+        "source={} state={} position={} pending={} oldest_pending_age_ms={} last_good_check_age_ms={} \
+         last_failure_age_ms={} last_failure_kind={kind}",
+        escape(status.source.as_str()),
+        status.state.as_str(),
+        health.position.get(),
+        health.pending,
+        age(at, health.oldest_pending_at),
+        age(at, health.checked_at),
+        age(at, failure.map(|failure| failure.at())),
+    )
+}
+
+#[must_use]
+pub fn alert(standing: &StandingAlert) -> String {
+    let (kind, subject) = match &standing.alert {
+        Alert::StaleIntake { source, .. } => ("stale", escape(source.as_str())),
+        Alert::OldWork { source, .. } => ("pending", escape(source.as_str())),
+        Alert::Pause { .. } => ("pause", "store".to_owned()),
+        Alert::Budget { scope, .. } if *scope == ScopeId::STORE => ("budget", "store".to_owned()),
+        Alert::Budget { scope, .. } => ("budget", scope.to_string()),
+    };
+    let recorded = if standing.recorded { "yes" } else { "no" };
+    format!(
+        "alert kind={kind} subject={subject} onset_ms={} recorded={recorded}",
+        standing.alert.onset().as_millis()
+    )
+}
+
+#[must_use]
+pub fn task(id: TaskId, state: TaskState) -> String {
+    let state = match state {
+        TaskState::Pending => "pending",
+        TaskState::Running => "running",
+        TaskState::Waiting => "waiting",
+        TaskState::Done => "done",
+        TaskState::Cancelled => "cancelled",
+    };
+    format!("task id={id} state={state}")
+}
+
+#[must_use]
+pub fn fleet(status: &FleetStatus) -> Vec<String> {
+    let mut lines = vec![header(
+        status.at,
+        status.paused_at,
+        Some(status.sources.len()),
+    )];
+    lines.extend(status.sources.iter().map(|one| source(one, status.at)));
+    lines.extend(status.alerts.iter().map(alert));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::records::{
+        Alert, IntakeFailure, Position, ScopeId, SourceId, TaskId, TaskState, Timestamp,
+    };
+    use tod_core::verbs::{HealthState, IntakeHealth};
+    use tod_kernel::{SourceState, SourceStatus, StandingAlert};
+
+    use super::{alert, escape, header, source, task};
+
+    fn at(millis: u64) -> Timestamp {
+        Timestamp::from_millis(millis)
+    }
+
+    #[test]
+    fn escape_keeps_each_byte_from_0x21_to_0x7e_but_the_backslash() {
+        let cases = [
+            ("!~az09", "!~az09"),
+            (" ", r"\x20"),
+            ("\u{7f}", r"\x7f"),
+            ("\0", r"\x00"),
+            ("\n", r"\x0a"),
+            ("\\", r"\x5c"),
+            ("\u{e9}", r"\xc3\xa9"),
+            ("a=b", "a=b"),
+        ];
+        for (text, printed) in cases {
+            assert_eq!(escape(text), printed, "{text:?}");
+        }
+        for byte in 0x21..=0x7e_u8 {
+            let text = char::from(byte).to_string();
+            let printed = if byte == b'\\' {
+                r"\x5c".to_owned()
+            } else {
+                text.clone()
+            };
+            assert_eq!(escape(&text), printed, "byte {byte:#04x}");
+        }
+        for byte in (0x00..=0x20_u8).chain([0x7f]) {
+            let text = char::from(byte).to_string();
+            assert_eq!(escape(&text), format!("\\x{byte:02x}"), "byte {byte:#04x}");
+        }
+    }
+
+    #[test]
+    fn each_line_holds_its_fields_in_order() {
+        assert_eq!(
+            header(at(9), None, Some(0)),
+            "status at_ms=9 paused=no paused_at_ms=- sources=0"
+        );
+        assert_eq!(
+            header(at(9), Some(at(4)), None),
+            "status at_ms=9 paused=yes paused_at_ms=4 sources=-"
+        );
+        let name = SourceId::new("a b").unwrap();
+        let mut health = IntakeHealth::new(HealthState::Busy, Position::new(7).unwrap(), 2);
+        health.oldest_pending_at = Some(at(3));
+        health.checked_at = Some(at(12));
+        let quiet = SourceStatus::new(name.clone(), SourceState::Busy, health.clone());
+        let line = "source=a\\x20b state=busy position=7 pending=2 oldest_pending_age_ms=7 \
+                    last_good_check_age_ms=0 last_failure_age_ms=- last_failure_kind=-";
+        assert_eq!(source(&quiet, at(10)), line, "an age saturates at zero");
+        let kinds = [
+            (PortErrorKind::Unavailable, "unavailable"),
+            (PortErrorKind::Refused, "refused"),
+            (PortErrorKind::OutcomeUnknown, "outcome_unknown"),
+        ];
+        for (kind, word) in kinds {
+            let mut failed = health.clone();
+            failed.last_failure = Some(IntakeFailure::new(at(6), PortError::new(kind, "x")));
+            let line = source(
+                &SourceStatus::new(name.clone(), SourceState::Unreadable, failed),
+                at(10),
+            );
+            let tail = format!("last_failure_age_ms=4 last_failure_kind={word}");
+            assert!(line.ends_with(&tail), "{line}");
+            let whole = format!(
+                "source=a\\x20b state=unreadable position=7 pending=2 oldest_pending_age_ms=7 \
+                 last_good_check_age_ms=0 {tail}"
+            );
+            assert_eq!(line, whole, "a failing source's line holds every field");
+        }
+        let stale = Alert::StaleIntake {
+            source: name,
+            onset: at(5),
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(stale, true)),
+            "alert kind=stale subject=a\\x20b onset_ms=5 recorded=yes"
+        );
+        let pause = Alert::Pause {
+            scope: ScopeId::STORE,
+            onset: at(5),
+            expected: 0,
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(pause, false)),
+            "alert kind=pause subject=store onset_ms=5 recorded=no"
+        );
+        let budget = Alert::Budget {
+            scope: ScopeId::mint(at(1), 1).unwrap(),
+            onset: at(6),
+            version: 2,
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(budget, true)),
+            "alert kind=budget subject=00000000000100000000000000000001 onset_ms=6 recorded=yes"
+        );
+        let budget = Alert::Budget {
+            scope: ScopeId::STORE,
+            onset: at(7),
+            version: 1,
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(budget, false)),
+            "alert kind=budget subject=store onset_ms=7 recorded=no"
+        );
+        let id = TaskId::mint(at(1), 2).unwrap();
+        let states = [
+            (TaskState::Pending, "pending"),
+            (TaskState::Running, "running"),
+            (TaskState::Waiting, "waiting"),
+            (TaskState::Done, "done"),
+            (TaskState::Cancelled, "cancelled"),
+        ];
+        for (state, word) in states {
+            let line = format!("task id=00000000000100000000000000000002 state={word}");
+            assert_eq!(task(id, state), line);
+        }
+        let old = Alert::OldWork {
+            source: SourceId::new("s").unwrap(),
+            onset: at(8),
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(old, false)),
+            "alert kind=pending subject=s onset_ms=8 recorded=no"
+        );
+    }
+}

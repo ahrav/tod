@@ -4,9 +4,16 @@ Area: Simulation rig
 This replaces the progress and clock rules in `28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`,
 and gives the round, wave and cap rules that entry points to.
 A successful commit with at least one put changes a record version. A successful guard-only commit still spends
-a port call and counts as an applied commit, but does not start another liveness round. When a bound interrupts
-liveness, the report names the bound and says whether this round and the last completed round changed a record
-version. This applies to the phase budget, the run-wide port budget and the clock-and-entropy budget.
+a port call and counts as an applied commit, but does not by itself start another liveness round. When a bound
+interrupts liveness, the report names the bound and says whether this round and the last completed round changed
+a record version. This applies to the phase budget, the run-wide port budget and the clock-and-entropy budget.
+
+A round in which a role step returned `Did::Acted` starts another round, whether or not a record version
+changed. This departs from issue 28's loop rule, which ends the rounds after one that changed no record version.
+A role's step can enable an earlier slot through state the engine does not observe, and the phase reaches its
+closing sweep, its clock move and its verdict only after a round in which every slot idled at its first step.
+A step that acts with no port call counts one against the liveness bound, so a role that acts without end
+still ends the run at that bound.
 
 During the fault phase the engine reserves room for the largest possible clock skew because a refill may draw
 a new offset. After the final refill it uses the actual slot offsets. It moves past reachable lease expiries
@@ -14,13 +21,23 @@ and wait deadlines before deciding whether work remains. An open wait with an un
 `not-live`; an unreachable lease expiry alone does not. A valid deadline near the upper limit of an identifier's
 timestamp can therefore release work on a run whose slots have no skew.
 
-For taskless runs, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
+The reach ends at the last millisecond at which the furthest-ahead slot clock still reads a time an identifier
+can hold. A wait due at that millisecond is the one departure from issue 28's rule that the clock moves one
+millisecond past an instant: no millisecond past it is in reach, and the kernel times a wait out once the
+store's time stands on its deadline, so in the liveness phase the clock moves onto the deadline itself and the
+roles run there. A wait that is still open with the clock on that deadline fails as `not-live`, and a lease
+expiry at that millisecond gets no move, since a lease is live at its expiry.
+
+In every run, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
 at the phase boundary or later push, plus six calls for each time a source starts with or returns to a nonempty
 backlog. A source that has no unacknowledged arrival at the phase boundary but still needs the pump, since its
 cursor holds a stored read failure, takes one empty chunk of six calls, which the engine charges there; a
 source with a backlog at the boundary takes no second charge, since its backlog's six calls cover its closing
-empty read. A separate wave can require a separate empty read before the pump returns. The engine takes the greater
-of the planned bound and this intake cost plus one: reaching the bound exactly stops the run. The run-wide cap
+empty read. A separate wave can require a separate empty read before the pump returns. For a taskless run the
+engine takes the greater of the planned bound and this intake cost plus one: reaching the bound exactly stops the
+run. For a run that plans a task it takes the planned bound plus this intake cost, since that run's planned bound
+budgets for its tasks' verbs and holds no call of the pump
+(`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`). The run-wide cap
 still applies. Two deliveries on one source in separate waves can therefore use their full 28 calls.
 
 The engine checks both bounds before every gated call, after every step of either phase, behind a nested step or
