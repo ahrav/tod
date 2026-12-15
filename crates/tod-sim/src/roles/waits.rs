@@ -818,6 +818,69 @@ mod tests {
         }
     }
 
+    /// The first timeout sets `woken` on the running task. The second timeout settles the wait that the park
+    /// read as its witness before the park commits.
+    #[test]
+    fn a_park_whose_witness_a_second_settlement_overtakes_is_refused_and_the_task_stays_running() {
+        let first = wait_row(Class::Never, 0, false);
+        let second = WaitRow {
+            correlation: correlation(0, 1),
+            ..first
+        };
+        let (rig, mut slot, plan, task) = planned(first, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let (view, event) = (held(&slot), row_event(&slot));
+        assert_eq!(
+            register(&mut slot, &view, 0, first, Some(event), None),
+            Ok(Did::Acted)
+        );
+        let view = held(&slot);
+        assert_eq!(
+            register(&mut slot, &view, 1, second, None, None),
+            Ok(Did::Acted)
+        );
+        let wait_state = |slot: &SlotContext, id| match slot.world().read(&Key::Wait(id)) {
+            Some(Record::Wait(wait)) => Some(wait.state),
+            _ => None,
+        };
+        let open = Some(WaitState::Open);
+        assert_eq!(wait_state(&slot, first.correlation), open);
+        assert_eq!(wait_state(&slot, second.correlation), open);
+        let timeout = |world: &World, id| outsider(world).settle_wait(id, Settlement::Timeout);
+        let settled = timeout(&rig.shared.world, first.correlation);
+        assert_eq!(settled, Ok(SettleOutcome::Settled));
+        let stored = |slot: &SlotContext| {
+            let held = slot.world().task(task).expect("the task");
+            (held.state, held.woken, version(slot, &Key::Task(task)))
+        };
+        let read = stored(&slot);
+        assert_eq!(
+            (read.0, read.1),
+            (TaskState::Running, true),
+            "the first settlement sets the bit of the running task"
+        );
+        let view = held(&slot);
+        let world = Arc::clone(&rig.shared.world);
+        ahead_of(&rig, Method::Commit, move || {
+            let settled = timeout(&world, correlation(0, 1));
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+        });
+        let rows = [RowPlan::Wait(first), RowPlan::Wait(second)];
+        assert_eq!(park(&mut slot, &view, &rows), Ok(Did::Acted));
+        assert_eq!(
+            wait_state(&slot, second.correlation),
+            Some(WaitState::TimedOut),
+            "the nested timeout ran"
+        );
+        assert_eq!(
+            stored(&slot),
+            read,
+            "the task's row stands as the park read it: Running, woken, at one version"
+        );
+        assert!(slot.lease().is_some(), "the lease value stays");
+        rig.engine.release();
+    }
+
     #[test]
     fn the_run_step_parks_once_its_rows_are_handled_behind_an_open_wait() {
         let wait = wait_row(Class::Late, 20_000, false);

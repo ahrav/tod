@@ -50,7 +50,11 @@ seed of 0 to 63.
 
 - A park that commits after its wait settled. Over the three cases the seeds 0 to 63 hold 141 parks and none that
   a settlement overtakes, so a kernel that parks without its check of the open wait passes them. The unit case
-  above fails that kernel.
+  `a_park_whose_witness_a_second_settlement_overtakes_is_refused_and_the_task_stays_running` of `roles::waits`
+  fails that kernel: a first settlement sets the `woken` bit of the running task, and a second settler then
+  times out the park's witness ahead of the park's commit with no put of the task's row. The unit case above
+  passes under that kernel since ticket 174, whose settlement of a running task's wait puts the task's row, so
+  the park's commit conflicts on the task's key and plans again.
 - A step that marks a completion handled while its wait is `Open` or absent: the run step lists its row's own
   arrival alone (issue 30).
 - A cancel that leaves the task's open waits `Open`: no predicate reads a cancel's settlement of waits, and the

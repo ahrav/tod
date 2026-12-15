@@ -55,7 +55,13 @@ seed of one line moved: `row4.record_receipt` under `sim::i2::` stands first at 
 
 **What stays unjudged.** A kernel that parks without its check of the open wait it rests on still passes every
 seed of 0 to 63 of the three wait cases at the moved schedules. The unit case
-`roles::waits::tests::a_park_whose_wait_settles_first_is_refused_and_the_task_stays_running` fails that kernel.
+`roles::waits::tests::a_park_whose_witness_a_second_settlement_overtakes_is_refused_and_the_task_stays_running`
+fails that kernel: its task holds two waits, the first settles while the task runs and sets the task's `woken`
+bit, and a second settler times out the park's witness ahead of the park's commit with a check of the task's
+version and no put of its row, so the park's check of its witness alone refuses the commit. The earlier unit case
+`roles::waits::tests::a_park_whose_wait_settles_first_is_refused_and_the_task_stays_running` passes under that
+kernel since ticket 174: its one settlement puts the task's row with the bit set, so the park's commit conflicts
+on the task's key and plans again.
 This replaces the count of 141 parks in the probe's entry, which belongs to the schedules before this change: at
 the moved schedules a scratch counter holds 140 parks applied behind an open wait (82 in `sim::i3::`, 29 in each
 `sim::i6::` case), 10 answered with another error and none that a settlement overtook. That entry's statement of
