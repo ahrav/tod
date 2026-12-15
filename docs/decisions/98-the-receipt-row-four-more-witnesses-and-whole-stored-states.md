@@ -48,8 +48,8 @@ bytes.
   disabled beside an open wait. The gap goes to the lead's list for the next panel on the statements. So the
   comparison of the three edge functions with `crates/tod-core/src/machines.rs` over all 91 pairs that "Each
   check of the model has a witness and a control, and eight more runs pin what no check rejected" records held
-  for the core before ticket 58; since ticket 58 the task edges agree on 90 of the 91 pairs, all but `Running`
-  to `Done` beside an open wait, and the model's header line that `taskEdge` follows `machines.rs` stands with
+  for the core before ticket 58; since ticket 58 the three edge functions agree on 90 of those 91 pairs, the
+  task edge on 49 of its 50, all but `Running` to `Done` beside an open wait, and the model's header line that `taskEdge` follows `machines.rs` stands with
   that exception.
 
 **The checks, before and after.** Every run was made on the aarch64 worker under Quint 0.35.0, Apalache 0.63.0
@@ -57,7 +57,8 @@ and Java 21, one `quint verify` at a time, each `quint` command in a new scratch
 it, each `quint verify` inside a new network namespace whose one interface is the loopback, and each with
 `--apalache-version 0.63.0`, so the 0.63.0 server that the same invocation starts gave every translation; no run
 of this ticket goes through `quint compile`. Before is the model of the base, blob `5932c3f47d01` (commit
-`f1716f8c`); after is the model at the head of the pull request that adds this entry, blob `e05fd814d7b2`.
+`f1716f8c`); after is the model before the pull request's review round, blob `e05fd814d7b2`, and the rerun on
+the model at its head, blob `a8d729c8382f`, follows the table.
 
 | Check | Before | After |
 |---|---|---|

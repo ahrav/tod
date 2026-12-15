@@ -12,16 +12,13 @@ use crate::lanes::{Lane, MODEL, Tool};
 
 /// A run's scratch directory, open to its owner alone, with `tmp` inside for `TMPDIR` and `.apalache.json`,
 /// an empty Apalache configuration. `Scratch` keeps the Quint home that `quint_home` resolved at creation.
-/// On return or panic unwinding, `Scratch::drop` attempts removal only if the path's device and inode match
-/// `made`.
+/// On return or panic unwinding, `Scratch::drop` attempts removal only when the path's device and inode match
+/// the pair recorded in `entries`.
 pub struct Scratch {
     path: PathBuf,
-    /// The device and inode of the directory the run made.
-    made: (u64, u64),
     home: Option<PathBuf>,
-    /// Each directory (`true`) and file the run made, in the order made; `Drop` removes them by name in
-    /// reverse order.
-    entries: Vec<(PathBuf, bool)>,
+    /// Each entry the run made, with its device and inode, in creation order.
+    entries: Vec<(PathBuf, (u64, u64))>,
 }
 
 impl Scratch {
@@ -44,37 +41,48 @@ impl Scratch {
     fn make(path: PathBuf, inner: &str) -> std::io::Result<Scratch> {
         let mut private = std::fs::DirBuilder::new();
         private.mode(0o700).create(&path)?;
-        let made =
-            std::fs::symlink_metadata(&path).inspect_err(|_| drop(std::fs::remove_dir(&path)))?;
-        let home = quint_home();
+        let id = |path: &Path| std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino(), m.uid()));
+        let (dev, ino, mine) = id(&path).inspect_err(|_| drop(std::fs::remove_dir(&path)))?;
+        let entries = vec![(path.clone(), (dev, ino))];
         let mut scratch = Scratch {
-            entries: vec![(path.clone(), true)],
             path,
-            made: (made.dev(), made.ino()),
-            home,
+            home: quint_home(),
+            entries,
         };
         scratch.path = std::fs::canonicalize(&scratch.path)?;
         scratch.entries[0].0 = scratch.path.clone();
+        let parent = std::fs::metadata(scratch.path.parent().unwrap_or(Path::new("/")))?;
+        let open = parent.mode() & 0o022 != 0 && parent.mode() & 0o1000 == 0;
+        if open || (parent.uid() != mine && parent.uid() != 0) {
+            return Err(std::io::Error::other(
+                "a parent that another account can change",
+            ));
+        }
         // The Apalache launcher splits its `TMPDIR` at a space, a tab or a line feed.
-        let bytes = scratch.path.as_os_str().as_encoded_bytes();
-        if bytes.iter().any(|b| b" \t\n".contains(b)) {
-            let cause = "a space, a tab or a line feed in the path";
+        if scratch
+            .path
+            .to_str()
+            .is_none_or(|p| p.contains([' ', '\t', '\n']))
+        {
+            let cause = "a space, a tab, a line feed or no UTF-8 in the path";
             return Err(std::io::Error::other(cause));
         }
-        private.create(scratch.path.join(inner))?;
-        scratch.entries.push((scratch.path.join(inner), true));
+        let tmp = scratch.path.join(inner);
+        private.create(&tmp)?;
+        let (dev, ino, _) = id(&tmp)?;
+        scratch.entries.push((tmp, (dev, ino)));
         let config = scratch.path.join(".apalache.json");
-        std::fs::write(&config, "{}\n")?;
-        scratch.entries.push((config, false));
+        let mut file = std::fs::File::create_new(&config)?;
+        let (dev, ino, _) = id(&config)?;
+        scratch.entries.push((config, (dev, ino)));
+        file.write_all(b"{}\n")?;
         Ok(scratch)
     }
 
     /// `Scratch::of` calls `name` only when at least one lane uses `Tool::Model`.
     pub fn of(lanes: &[Lane], name: impl FnOnce() -> PathBuf) -> Result<Option<Scratch>, String> {
-        if !lanes
-            .iter()
-            .any(|lane| matches!(lane.tool, Tool::Model { .. }))
-        {
+        let model = |lane: &Lane| matches!(lane.tool, Tool::Model { .. });
+        if !lanes.iter().any(model) {
             return Ok(None);
         }
         let path = name();
@@ -99,33 +107,28 @@ impl Scratch {
 }
 
 impl Drop for Scratch {
-    /// `Drop` attempts removal only when the path's device and inode match `made`. It preserves replacement
-    /// entries. On a removal error or a replacement entry, `Drop` writes one line to standard error and
-    /// preserves the runner's exit status.
     fn drop(&mut self) {
-        let failed = match std::fs::symlink_metadata(&self.path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => Some(error.to_string()),
-            Ok(made) if made.is_dir() && (made.dev(), made.ino()) == self.made => {
-                let remove = |(entry, dir): &(PathBuf, bool)| {
-                    let removed = if *dir {
-                        std::fs::remove_dir(entry)
-                    } else {
-                        std::fs::remove_file(entry)
-                    };
-                    let held = |e: &std::io::Error| e.kind() != std::io::ErrorKind::NotFound;
-                    removed
-                        .err()
-                        .filter(held)
-                        .map(|e| format!("{}: {e}; left in place", entry.display()))
-                };
-                self.entries.iter().rev().find_map(remove)
-            }
-            Ok(_) => Some("another entry stands at the path and stays".to_string()),
+        let remove = |(entry, made): &(PathBuf, (u64, u64))| {
+            let shown = entry.display();
+            let dir = match std::fs::symlink_metadata(entry) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(error) => return Some(format!("{shown}: {error}")),
+                Ok(m) if (m.dev(), m.ino()) != *made => {
+                    return Some(format!("{shown}: another entry stays"));
+                }
+                Ok(m) => m.is_dir(),
+            };
+            let removed = if dir {
+                std::fs::remove_dir(entry)
+            } else {
+                std::fs::remove_file(entry)
+            };
+            removed
+                .err()
+                .map(|e| format!("{shown}: {e}; left in place"))
         };
-        if let Some(cause) = failed {
-            let line = format!("formal: scratch directory {}: {cause}", self.path.display());
-            let _ = writeln!(std::io::stderr(), "{line}");
+        if let Some(cause) = self.entries.iter().rev().find_map(remove) {
+            let _ = writeln!(std::io::stderr(), "formal: scratch directory {cause}");
         }
     }
 }
@@ -193,6 +196,9 @@ fn quint_line(scratch: &Scratch, program: Option<&Path>) -> Result<Option<String
         return Ok(None);
     };
     let out = text(&run.stdout, "probe's standard output")?;
+    if out.lines().nth(1).is_some() {
+        return Err("probe's standard output holds more than one line".to_string());
+    }
     Ok(out.lines().next().map(str::to_string))
 }
 
@@ -212,20 +218,21 @@ pub fn quint_cause(line: Option<&str>, pinned: &str) -> Option<String> {
 /// account's home directory. The result is absolute. A successful `canonicalize` resolves symlinks; on
 /// failure, `quint_home` returns the absolute path.
 pub fn quint_home() -> Option<PathBuf> {
-    let account = std::env::home_dir().filter(|home| !home.as_os_str().is_empty());
+    let account = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir);
     let path = std::env::var_os("QUINT_HOME")
         .map(PathBuf::from)
         .or_else(|| account.map(|home| home.join(".quint")))?;
-    let path = if path.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        path
-    };
-    let path = std::path::absolute(&path).ok()?;
+    let empty = path.as_os_str().is_empty();
+    let path = std::path::absolute(if empty { ".".into() } else { path }).ok()?;
     Some(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
 pub fn apalache_cause(home: Option<&Path>, pinned: &str) -> Option<String> {
+    if home.is_some_and(|home| home.to_str().is_none_or(|home| home.contains(':'))) {
+        return Some("quint home: a colon or no UTF-8 in the path".to_string());
+    }
     let launcher = format!("apalache-dist-{pinned}/apalache/bin/apalache-mc");
     let held = home.is_some_and(|home| home.join(launcher).is_file());
     (!held).then(|| "apalache absent".to_string())
@@ -268,7 +275,8 @@ pub fn model_cause(root: &Path) -> Option<String> {
     let path = root.join(MODEL);
     let below = std::fs::canonicalize(root)
         .is_ok_and(|real| std::fs::canonicalize(&path).is_ok_and(|file| file == real.join(MODEL)));
-    let regular = below && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+    let small = |m: std::fs::Metadata| m.is_file() && m.len() <= 1 << 20;
+    let regular = below && std::fs::symlink_metadata(&path).is_ok_and(small);
     let Some(model) = regular
         .then(|| std::fs::read_to_string(&path).ok())
         .flatten()
@@ -277,10 +285,15 @@ pub fn model_cause(root: &Path) -> Option<String> {
             "model {MODEL}: no regular text file below the root"
         ));
     };
-    let opens = |line: &&str| line.starts_with("import ") || line.starts_with("export ");
-    let mut lines = model.lines().map(str::trim_start);
-    lines
-        .any(|line| opens(&line) && line.contains(" from \""))
+    let code: Vec<&str> = model
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or_default())
+        .collect();
+    let code = code.join("\n");
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut sources = code.match_indices("from").map(|(at, _)| at);
+    sources
+        .any(|at| !code[..at].ends_with(word) && code[at + 4..].trim_start().starts_with('"'))
         .then(|| format!("model {MODEL}: a file import"))
 }
 
@@ -290,13 +303,18 @@ pub fn apalache_run_cause(out: &str, pinned: &str) -> Option<String> {
     let start = "# APALACHE version: ";
     let mut lines = out
         .lines()
-        .filter(|line| line.starts_with(start))
+        .filter(|line| line.starts_with(start.trim_end()))
         .peekable();
     if lines.peek().is_none() {
         return Some("apalache: no version line in the check's output".to_string());
     }
-    let mut off =
-        lines.filter(|line| line[start.len()..].split_whitespace().next() != Some(pinned));
+    let off_pin = |line: &&str| {
+        let version = line
+            .strip_prefix(start)
+            .and_then(|v| v.split_whitespace().next());
+        version != Some(pinned)
+    };
+    let mut off = lines.filter(off_pin);
     off.next()
         .map(|line| format!("apalache {line}, pinned {pinned}"))
 }
@@ -304,27 +322,21 @@ pub fn apalache_run_cause(out: &str, pinned: &str) -> Option<String> {
 /// The check runs in new user, network and mount namespaces: the network's one interface is the loopback, and
 /// the mount namespace keeps writes under `tmp`, including `OUT_DIR`, on a private tmpfs for the namespace's
 /// lifetime.
-pub fn command(
-    scratch: &Scratch,
-    quint: &Path,
-    home: &Path,
-    root: &Path,
-    apalache: &str,
-) -> Command {
+pub fn command(scratch: &Scratch, quint: &Path, home: &Path, root: &Path, pin: &str) -> Command {
     let mut command = scratch.command("unshare");
     for name in "RUN_DIR grpc_proxy https_proxy http_proxy HTTPS_PROXY HTTP_PROXY".split(' ') {
         command.env_remove(name);
     }
     command.env("OUT_DIR", scratch.path.join("tmp/out"));
     command.env("CONFIG_FILE", scratch.path.join(".apalache.json"));
-    let jar = format!("apalache-dist-{apalache}/apalache/lib/apalache.jar");
+    let jar = format!("apalache-dist-{pin}/apalache/lib/apalache.jar");
     command.env("APALACHE_JAR", home.join(jar));
     command.args(["--user", "--map-root-user", "--net", "--mount", "--"]);
     let shell = "ip link set lo up && mount -t tmpfs -o mode=0700 tmpfs tmp && exec \"$@\"";
     command.args(["sh", "-c", shell, "sh"]);
     command.arg(quint).arg("verify").arg(root.join(MODEL));
     command.args(["--main", "main", "--backend", "tlc"]);
-    command.args(["--apalache-version", apalache]);
+    command.args(["--apalache-version", pin]);
     command.args(["--invariants", "i2", "i3", "i6"]);
     command
 }
@@ -333,7 +345,9 @@ pub fn command(
 /// regardless of the state census. When `exit` is `None`, `verdict` returns `Verdict::Unrun`.
 pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
     let lines: Vec<&str> = out.lines().collect();
+    let named = lines.contains(&"Error: Invariant q_inv is violated.");
     if exit == Some(1)
+        && named
         && lines
             .iter()
             .any(|l| l.starts_with("[violation] Found an issue"))
@@ -341,9 +355,7 @@ pub fn verdict(states: u64, exit: Option<i32>, out: &str) -> Verdict {
         return Verdict::Fail("violation of q_inv".to_string());
     }
     let completed = lines.contains(&"Model checking completed. No error has been found.");
-    let census = |line: &&&str| {
-        line.contains(" states generated, ") && line.ends_with(" states left on queue.")
-    };
+    let census = |line: &&&str| line.contains(" states generated, ");
     let counts: Vec<Option<u64>> = lines
         .iter()
         .filter(census)
@@ -428,6 +440,11 @@ mod tests {
         );
         let indented = VIOLATION.replace("[violation]", " [violation]");
         assert_eq!(read(1, &indented), "UNRUN no complete run, exit 1");
+        let unnamed = VIOLATION.replace(
+            "Error: Invariant q_inv is violated.\n",
+            "Error: Assumption 1 is false.\n",
+        );
+        assert_eq!(read(1, &unnamed), "UNRUN no complete run, exit 1");
         assert_eq!(read(2, VIOLATION), "UNRUN no complete run, exit 2");
         assert_eq!(
             verdict(1000, None, VIOLATION).text(),
@@ -454,6 +471,10 @@ mod tests {
             format!("{STATES}{queued}"),
             format!("{queued}{STATES}"),
             format!(" {STATES}{STATES}"),
+            format!(
+                "{STATES}{}",
+                STATES.replace(" 0 states left on queue.", " queue unread")
+            ),
         ] {
             assert_eq!(
                 read(0, &format!("{COMPLETED}{cut}")),
@@ -507,6 +528,12 @@ mod tests {
         );
         let other = line.replace("0.63.0", "0.62.4");
         let off = Some(format!("apalache {other}, pinned 0.63.0"));
+        let malformed = line.replace("version: ", "version:");
+        let shown = Some(format!("apalache {malformed}, pinned 0.63.0"));
+        assert_eq!(
+            apalache_run_cause(&format!("{line}\n{malformed}\n"), "0.63.0"),
+            shown
+        );
         for out in [format!("{other}\n{line}\n"), format!("{line}\n{other}\n")] {
             assert_eq!(apalache_run_cause(&out, "0.63.0"), off, "{out}");
         }
@@ -824,7 +851,7 @@ mod tests {
             .map(|e| e.to_string());
         assert_eq!(
             refused.as_deref(),
-            Some("a space, a tab or a line feed in the path")
+            Some("a space, a tab, a line feed or no UTF-8 in the path")
         );
         assert!(!spaced.join("inner").exists());
         std::fs::remove_dir(&spaced).unwrap();
@@ -833,14 +860,22 @@ mod tests {
         let moved = fresh("moved");
         std::fs::rename(&path, &moved).unwrap();
         std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("sentinel"), "kept").unwrap();
+        std::fs::create_dir(path.join("tmp")).unwrap();
+        std::fs::write(path.join(".apalache.json"), "kept").unwrap();
         drop(scratch);
-        assert_eq!(
-            std::fs::read_to_string(path.join("sentinel")).unwrap(),
-            "kept"
-        );
-        remove_named(&path, &["sentinel"], &[]);
-        remove_named(&moved, &[".apalache.json"], &["tmp"]);
+        let kept = std::fs::read_to_string(path.join(".apalache.json")).unwrap();
+        assert_eq!(kept, "kept");
+        assert!(path.join("tmp").is_dir());
+        let renamed = fresh("child");
+        let scratch = Scratch::new(renamed.clone()).unwrap();
+        std::fs::rename(renamed.join("tmp"), moved.join("child-tmp")).unwrap();
+        std::fs::create_dir(renamed.join("tmp")).unwrap();
+        drop(scratch);
+        assert!(renamed.join("tmp").is_dir(), "a replaced child stays");
+        assert!(!renamed.join(".apalache.json").exists());
+        remove_named(&renamed, &[], &["tmp"]);
+        remove_named(&moved, &[".apalache.json"], &["child-tmp", "tmp"]);
+        remove_named(&path, &[".apalache.json"], &["tmp"]);
     }
 
     #[test]

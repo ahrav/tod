@@ -17,7 +17,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -160,6 +160,7 @@ fn remove_by_name(dir: &Path, names: &[&str]) {
 /// leaves it for inspection.
 struct Stand {
     dir: PathBuf,
+    made: (u64, u64),
 }
 
 impl Stand {
@@ -171,7 +172,10 @@ impl Stand {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("runner-{name}-{}-{nanos}", std::process::id()));
         new_dir(&dir);
-        let stand = Stand { dir };
+        let made = fs::symlink_metadata(&dir)
+            .map(|m| (m.dev(), m.ino()))
+            .unwrap();
+        let stand = Stand { dir, made };
         for (name, script) in [
             ("cargo", STAND_IN),
             ("unshare", UNSHARE),
@@ -262,6 +266,12 @@ impl Stand {
 impl Drop for Stand {
     fn drop(&mut self) {
         if !std::thread::panicking() {
+            let root = fs::symlink_metadata(&self.dir).map(|m| (m.dev(), m.ino()));
+            assert_eq!(
+                root.ok(),
+                Some(self.made),
+                "the stand's root is the one it made"
+            );
             for dir in DIRS {
                 let kind = fs::symlink_metadata(self.dir.join(dir)).map(|m| m.file_type());
                 assert!(kind.is_ok_and(|kind| kind.is_dir()), "{dir}");
@@ -1041,7 +1051,10 @@ fn a_scratch_directory_that_cannot_be_made_ends_the_run_before_any_lane() {
     for args in [&["formal", "--row", "model-i2"][..], &["formal"]] {
         for (parent, end) in [
             ("tmp/missing", ": No such file or directory (os error 2)\n"),
-            ("sp ace", ": a space, a tab or a line feed in the path\n"),
+            (
+                "sp ace",
+                ": a space, a tab, a line feed or no UTF-8 in the path\n",
+            ),
         ] {
             let stand = Stand::new("scratch");
             let parent = stand.dir.join(parent);
