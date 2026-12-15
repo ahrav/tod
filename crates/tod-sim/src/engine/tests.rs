@@ -3512,9 +3512,6 @@ fn a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the
     }
 }
 
-/// A verb that asks slot 0's wrapped record store for its version bound in a loop ends its run as the clock's
-/// loop does, with the oracle on and off. Each query the run's bound admits returns the host store's answer,
-/// the query behind them returns to no caller, and the run ends with `liveness-bound` and frees its adapters.
 #[test]
 fn a_verb_that_asks_for_the_store_s_version_bound_in_a_loop_ends_its_run_at_the_bound() {
     use crate::liveness::LOCAL_BOUND;
