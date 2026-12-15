@@ -1,8 +1,8 @@
 //! The records and the values their fields hold.
 //!
-//! The nine day-one records, the two auxiliary records and `Key` have public fields; each record's `new` checks
+//! The twelve record types and `Key` have public fields; each record's `new` checks
 //! nothing, and `Scope::is_well_formed` and `Task::is_well_formed` state the two cross-field rules. The
-//! supporting types keep their inner values private and are built through constructors that check them.
+//! `Spend` holds a scope's settled and reserved spend.
 
 mod alert;
 mod authority;
@@ -17,6 +17,7 @@ mod operation;
 #[cfg(test)]
 mod record_tests;
 mod refs;
+mod spend;
 mod states;
 mod text;
 mod values;
@@ -30,12 +31,13 @@ pub(crate) use form::Bounded;
 pub use form::{FORM_LEVEL, FormError, MAX_BODY_LEN, decode, encode};
 pub use hash::ContentHash;
 pub use ids::{
-    ClaimId, CompartmentId, CorrelationId, EventId, LinkId, NoteId, RunId, ScopeId, SubjectId,
-    TaskId, TraceId, WorkerId,
+    ClaimId, CompartmentId, CorrelationId, EventId, IdTextError, LinkId, NoteId, RunId, ScopeId,
+    SubjectId, TaskId, TraceId, WorkerId,
 };
 pub use key::Key;
 pub use operation::OperationId;
 pub use refs::{EvidenceRef, IntakeFailure, PayloadRef, Serves};
+pub use spend::{Admit, Hold, Settle, Spend};
 pub use states::{
     CancelRule, ClaimState, EventStatus, OperationState, Origin, ScopeState, TaskState, Trigger,
     WaitState,

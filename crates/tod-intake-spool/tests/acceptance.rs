@@ -355,6 +355,7 @@ mod acceptance {
             let file_link = owner_dir(&mut case, "file-link");
             let unnamed: OsString = OsStr::from_bytes(b"foreign-\xff").to_owned();
             let odd = case.dir(case.path().join(&unnamed));
+            case.file(odd.join("spool.lock"));
             case.database(odd.join(FILE_NAME));
             drop(IntakeSpool::create(&odd, Timestamp::from_millis(now)).expect("create"));
             set_number(&odd, "application_id", foreign);

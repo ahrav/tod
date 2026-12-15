@@ -31,11 +31,14 @@ of such a body would first have moved that row above this binary's form level.
 `FORM_LEVEL` is the store's compatibility marker, the level of the `meta` row, and no record's version: a put of a
 kind whose level is 1 stamped with 2 is `Invalid` on an available handle. `RecordKind::level` is the version a kind's
 record is written at and the highest tag its reader takes. The builders' comment check refused each rustdoc sentence
-that says so. The rustdoc of the crate, of `checked` and of `judge` in `src/store.rs` keeps three sentences that the
-paragraph above corrects, since the check refused their deletion as well: "A read of a row above its kind's level
-returns `Refused` and quarantines nothing", "A body above its kind's level is `Refused` with both numbers", and "since
-the `meta` row read in this transaction holds the binary's form level". The docs of `Bad`, of the unit case
-`a_newer_task_body_under_a_fence_is_damage` and of the acceptance step `newer_tag`, which said the same, are deleted.
+that says so. The rustdoc of the crate and of `checked` in `src/store.rs` each holds one sentence that the paragraph
+above corrects for a padded tag: "With a valid key, a body above its kind's level returns `Refused` and leaves the
+handle usable" and "With a valid key, the reader refuses a body above its kind's level and reports the stored level
+and the kind's level". They are the sentences of ticket 71's reader, joined with this entry's level when this change
+took the default branch. The rustdoc of `judge` keeps "since the `meta` row read in this transaction holds the
+binary's form level", which the paragraph above corrects, since the check refused its deletion. The docs of `Bad`, of
+the unit case `a_newer_task_body_under_a_fence_is_damage` and of the acceptance step `newer_tag`, which said the
+same, are deleted.
 
 ## The raise
 
@@ -58,7 +61,7 @@ whole layout and the binary's level, and the handle takes the `meta` values of t
 refuses is never raised. `from_connection` raises as `open` does, since `validate` serves both. `commit`, every read and
 the in-memory adapter keep their code. `open` and every read leave every stored body's bytes as they were. A put of
 `Event` or `TraceEntry` writes level 2, a level 1 body of either kind keeping its bytes until a put writes the record
-again, and a put of each of the nine other kinds writes level 1.
+again, and a put of each of the ten other kinds writes level 1.
 
 The step text "run the pending layout steps" stands in the open error's public field `step` for a `Failed` answer of
 the transaction's `BEGIN IMMEDIATE` or `COMMIT`, of a pending layout step, of the raise, and of a last check that

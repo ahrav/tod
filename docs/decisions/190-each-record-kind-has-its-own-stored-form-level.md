@@ -23,13 +23,13 @@ entry: "Until then the level stays 1"; the first raise that "splits the reader's
 level"; and "A frozen copy of an old shape names only frozen types and literal defaults". The second entry's clause
 on which release raises a store's form level, and on how the open-time and commit-time checks treat a release whose
 reader level is above its writer level, stands: the first raise that splits the two levels owes it. In the third
-entry: its six lists of the eleven kinds and "The golden table stays at 21 bodies". In the fourth: `decode` refusing
+entry: its six lists of the twelve kinds and "The golden table stays at 21 bodies". In the fourth: `decode` refusing
 longer bytes "at the current level". In the fifth: "every record the store admits crosses in one frame", and that a
 record reply "carries the record's stored body", each of which holds for a record that `records::encode` accepts.
 In the sixth: a record crosses as its kind's code and "its stored body"; for a reply of either, the body is the one
 `records::encode` writes, which for a row read below its kind's level is the raised body. In the entry
 it completes: an unbound event that the intake of this binary admits stays bindable, and the exception of "One
-limit" below holds for a level 1 row. The count of kinds on this change's base is eleven.
+limit" below holds for a level 1 row. The count of kinds on this change's base is twelve.
 
 ## The rules of the first raise
 
@@ -63,7 +63,7 @@ limit" below holds for a level 1 row. The count of kinds on this change's base i
   binary lowers a level.
 - **One end event.** Three clauses hold until the first store that outlives a test run; the change that first makes a
   binary open a store for work adds the decision entry that ends them. (a) The reader and the writer of a raise land in
-  one change. (b) The level 2 shapes of the two kinds may change in place, as the level 1 shapes of the nine other
+  one change. (b) The level 2 shapes of the two kinds may change in place, as the level 1 shapes of the ten other
   kinds may today; such a change promises nothing for a body an earlier head wrote, its commit edits the level 2
   golden constants it moves, and its decision entry says so. (c) A variant appended to a stored enum, a new variant of
   `Key` among them, joins every record that holds it with no raise, and a new kind enters at level 1; two heads at one
@@ -117,10 +117,11 @@ covers a level 1 body that a peer sends, and this limit stands until two builds 
 
 Three classes stand. The four level 1 constants of `Event` and `TraceEntry` (110, 174, 128 and 152 bytes) are frozen:
 they moved, with their hex text unedited, from the goldens table to the frozen reader's table `LEVEL_1_GOLDENS`. The
-17 level 1 constants of the nine other kinds and the four level 2 constants of the two kinds (a plain event of 111
+19 level 1 constants of the ten other kinds and the four level 2 constants of the two kinds (a plain event of 111
 bytes, a full one of 182, a plain trace entry of 135, a full one of 275) may change beside a decision entry until the
-end event, and are frozen from it. The goldens table holds 21 bodies, the base's 21 less the four level 1 bodies plus
-the four level 2 bodies, and the frozen reader's table four. The by-hand golden of `Event` holds its level 1 list,
+end event, and are frozen from it. The goldens table holds 23 bodies: the 21 of the eleven kinds before `Spend` less
+the four level 1 bodies plus the four level 2 bodies, and the two of `Spend`. The frozen reader's table holds four.
+The by-hand golden of `Event` holds its level 1 list,
 read through the fill, and its level 2 list; `TraceEntry` has a level 2 by-hand golden; each variant of `Cause`,
 `DeliveredBy`, `Outcome` and `FaultClass` has a golden, and the number past each enum's last variant is refused.
 
@@ -136,7 +137,7 @@ record's encoding with the bytes raised: tag 2 and version 2, with the fill's by
 `[2]`, `[2, 0xff]` and `[2, 0, 0]`, and a padded tag `82 00` over each level 1 golden, since tag 2 selects the
 level 2 shape, which ends after the level 1 body.
 
-The lossy writer's cases hold seven lists of the eleven kinds, `inputs` among them, and the seven options of a trace
+The lossy writer's cases hold eight lists of the twelve kinds, `inputs` among them, and the seven options of a trace
 entry. `seeded` keeps each optional field of a kind set at some seeds and empty at others: optional field `j` of a
 kind is set where bit `j` of the seed is 1, for the first six options of a kind, and a trace entry's seventh option,
 `outcome`, is set where the seed holds an odd count of one bits, so over the seeds 0 to 63 it is set in half the
