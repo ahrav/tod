@@ -1268,7 +1268,11 @@ mod tests {
     #[test]
     fn a_late_outcome_beside_new_entries_of_its_task_that_name_it_is_exempt_from_i6_c() {
         let (tracker, mail) = (operation_id(2, TRACKER), operation_id(1, MAIL));
-        let answers: [(&str, &Edit<'_>); 7] = [
+        let answers: [(&str, &Edit<'_>); 8] = [
+            ("a receipt with two new entries", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(error(2, &[tracker]));
+            }),
             ("a receipt with three entries", &|_, after| {
                 after.put(entry(1, 2, &[tracker]));
                 after.put(entry(2, 2, &[mail, tracker]));
@@ -1316,7 +1320,20 @@ mod tests {
         let (tracker, other) = (operation_id(2, TRACKER), operation_id(2, MAIL));
         let lease = Concern::Key(Key::Task(task_id(2)));
         let expected = [Violation::new("i6_c", "I6.c, I6.d", lease)];
-        let changes: [(&str, &Edit<'_>); 18] = [
+        let changes: [(&str, &Edit<'_>); 20] = [
+            (
+                "a lone entry naming the other operation",
+                &|before, after| {
+                    dispatch(before, after, 2, MAIL);
+                    after.put(entry(1, 2, &[other]));
+                },
+            ),
+            ("its entry beside a mismatched receipt", &|_, after| {
+                after.edit_operation(2, TRACKER, |operation| {
+                    operation.receipt = Some(receipt("other"));
+                });
+                after.put(entry(1, 2, &[tracker]));
+            }),
             ("its entry put again", &|before, after| {
                 before.put(entry(1, 2, &[tracker]));
                 after.put(entry(1, 2, &[tracker]));
