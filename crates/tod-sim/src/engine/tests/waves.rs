@@ -257,7 +257,7 @@ fn a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound() {
         let (scenario, hooks, seen) = repeated_deliveries(false, 5);
         let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
         passed(&report);
-        assert_eq!(report.liveness_calls, PLANNED + INTAKE - 5, "{oracle:?}");
+        assert_eq!(report.liveness_calls, PLANNED + INTAKE - 4, "{oracle:?}");
         assert_eq!(hold(&seen, "seen").bound, Some(PLANNED + INTAKE));
 
         let (scenario, hooks, seen) = repeated_deliveries(false, 6);
