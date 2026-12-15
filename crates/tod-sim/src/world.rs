@@ -975,7 +975,7 @@ mod tests {
         let Record::SourceCursor(mut cursor) = row.record().clone() else {
             panic!("a cursor under the cursor's key");
         };
-        let far = Position::new(u64::from(u32::MAX) + 7).expect("a position");
+        let far = Position::new(u64::from(u32::MAX) + 2).expect("a position");
         cursor.position = far;
         let held = Record::SourceCursor(cursor.clone());
         let put = Transaction::new().put(held, Expect::Version(row.version()));
@@ -984,7 +984,7 @@ mod tests {
         acked.expect("the source takes the acknowledgement");
         assert!(
             !world.needs_pump(&source(0)),
-            "three pushes against a stored position of u32::MAX + 7, acknowledged at that position"
+            "three pushes against a stored position of u32::MAX + 2, acknowledged at that position"
         );
         let error = PortError::new(PortErrorKind::Unavailable, "a failed read");
         cursor.last_failure = Some(IntakeFailure::new(START, error));
