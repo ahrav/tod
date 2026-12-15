@@ -3,7 +3,7 @@
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
-use tod_core::ports::record_store::{Expect, TRANSACTION_BOUND, Transaction};
+use tod_core::ports::record_store::{CommitError, Expect, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
     Task, TaskState, TraceEntry, TraceId,
@@ -15,7 +15,7 @@ use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
 use crate::gate::chain_reads;
 use crate::trace::{Written, kind_only, stored_hash};
-use crate::{ATTEMPTS, DenialKind, Kernel, KernelError};
+use crate::{ATTEMPTS, DenialKind, Kernel, KernelError, commit_error};
 
 const NOTHING: Cost = Cost::from_billionths(0);
 
@@ -237,7 +237,38 @@ impl Kernel {
         append: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, admission) = self.turn_admission(lease, self.running(lease)?)?;
+        let mut told = (NOTHING, false);
+        self.turn(lease, run, policy, append, Some(limit), &mut told)
+    }
+
+    /// `charged_model_call` returns `OutcomeUnknown` in place of `Contended` once the turn has committed its
+    /// input entry.
+    pub(crate) fn charged_model_call(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ModelPolicy,
+        append: &[u8],
+        limit: Option<Cost>,
+    ) -> (Result<ModelOutcome, KernelError>, Cost) {
+        let mut told = (NOTHING, false);
+        let outcome = match self.turn(lease, run, policy, append, limit, &mut told) {
+            Err(KernelError::Contended) if told.1 => Err(KernelError::OutcomeUnknown),
+            outcome => outcome,
+        };
+        (outcome, told.0)
+    }
+
+    fn turn(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ModelPolicy,
+        append: &[u8],
+        limit: Option<Cost>,
+        (charged, input): &mut (Cost, bool),
+    ) -> Result<ModelOutcome, KernelError> {
+        let (task, mut admission) = self.turn_admission(lease, self.running(lease)?)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let Some(checkpoint) = self.run_entry(id, &task, run, TraceLabel::Checkpoint)? else {
             return Err(KernelError::NotFound(Key::TraceEntry(id)));
@@ -267,7 +298,7 @@ impl Kernel {
         let len = grown(len, append.len())?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, len, policy.max_output);
-        if hold > limit {
+        if limit.is_none_or(|limit| hold > limit) {
             return Ok(ModelOutcome::OverLimit);
         }
         let hash = hasher.finish();
@@ -285,8 +316,8 @@ impl Kernel {
             scope,
             hold,
         };
-        match turn.send(admission, history, append, len, hash) {
-            Ok(sent) => turn.settle(sent),
+        match turn.send(&mut admission, history, append, len, hash, input) {
+            Ok(sent) => turn.settle(sent, &admission, charged),
             Err(error) => {
                 let _ = self.settle_spend(scope, correlation, NOTHING);
                 Err(error)
@@ -368,13 +399,46 @@ impl Turn<'_> {
         }
     }
 
+    /// `holds` uses a check-only transaction to validate the lease fence, the task version, and each scope-row
+    /// version in the chain. `holds` returns `false` on a version conflict.
+    fn holds(&self, admission: &Transaction) -> Result<bool, KernelError> {
+        match self.kernel.ports.record_store.commit(admission.clone()) {
+            Ok(()) => Ok(true),
+            Err(CommitError::Conflict(_)) => Ok(false),
+            Err(CommitError::Fenced(_)) => Err(self.lost()),
+            Err(error) => Err(commit_error(error)),
+        }
+    }
+
+    /// `admit_reply` checks authority at reply release so that a grant revocation during the call blocks
+    /// delivery.
+    fn admit_reply(&self, admission: &Transaction) -> Result<(), KernelError> {
+        if self.holds(admission)? {
+            return Ok(());
+        }
+        let held = self.kernel.running(self.lease)?;
+        if (held.0.scope, held.0.compartment) != (self.task.scope, self.task.compartment) {
+            return Err(KernelError::OutcomeUnknown);
+        }
+        let fresh = match self.kernel.admitted(self.lease, held) {
+            Ok((_, fresh)) => fresh,
+            Err(KernelError::Contended) => return Err(KernelError::OutcomeUnknown),
+            Err(error) => return Err(error),
+        };
+        if fresh.len() > TRANSACTION_BOUND || !self.holds(&fresh)? {
+            return Err(KernelError::OutcomeUnknown);
+        }
+        Ok(())
+    }
+
     fn send(
         &self,
-        mut admission: Transaction,
+        admission: &mut Transaction,
         history: History,
         append: &[u8],
         len: u64,
         hash: ContentHash,
+        committed: &mut bool,
     ) -> Result<Reply, KernelError> {
         let (kernel, policy) = (self.kernel, self.policy);
         let put = |bytes: &[u8]| {
@@ -385,12 +449,13 @@ impl Turn<'_> {
         let (input, context) = (self.id(TraceLabel::Input), self.context(NOTHING));
         let stored = put(append)?;
         self.admit(
-            &mut admission,
+            admission,
             TraceLabel::Input,
             &context,
             stored,
             &history.absent,
         )?;
+        *committed = true;
         let mut parts = history.parts;
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));
@@ -401,7 +466,7 @@ impl Turn<'_> {
         let (payload, stored) = kernel
             .request_blob(&context, &manifest)
             .map_err(kind_only)?;
-        self.admit(&mut admission, TraceLabel::Request, &context, payload, &[])?;
+        self.admit(admission, TraceLabel::Request, &context, payload, &[])?;
         let entry = kernel.trace_entry(request).map_err(kind_only)?;
         let task = self.task;
         let own = entry.task == task.id
@@ -429,7 +494,12 @@ impl Turn<'_> {
         Ok(kernel.ports.model_access.call(self.correlation, &sent))
     }
 
-    fn settle(&self, sent: Reply) -> Result<ModelOutcome, KernelError> {
+    fn settle(
+        &self,
+        sent: Reply,
+        admission: &Transaction,
+        charged: &mut Cost,
+    ) -> Result<ModelOutcome, KernelError> {
         let kernel = self.kernel;
         let ends = [
             TraceLabel::Output,
@@ -472,6 +542,12 @@ impl Turn<'_> {
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
         let settled = kernel.settle_applied(self.scope, self.correlation, asked);
+        let charge = if matches!(settled, Ok(true)) {
+            asked
+        } else {
+            self.hold
+        };
+        *charged = charge;
         match wrote.map_err(kind_only)? {
             Written::New => {}
             Written::Taken | Written::Guarded(_) | Written::Fenced => {
@@ -479,17 +555,15 @@ impl Turn<'_> {
                 return Err(KernelError::Trace(TraceError::Port(refused)));
             }
         }
-        let charge = if matches!(settled, Ok(true)) {
-            asked
-        } else {
-            self.hold
-        };
         Ok(match sent {
-            Ok(answer) => ModelOutcome::Answered {
-                output: answer.output,
-                stop: answer.stop,
-                charge,
-            },
+            Ok(answer) => {
+                self.admit_reply(admission)?;
+                ModelOutcome::Answered {
+                    output: answer.output,
+                    stop: answer.stop,
+                    charge,
+                }
+            }
             Err(error) => ModelOutcome::Faulted {
                 recovery: error.fault().recovery(),
                 charge,

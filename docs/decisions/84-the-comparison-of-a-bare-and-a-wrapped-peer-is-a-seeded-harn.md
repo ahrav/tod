@@ -1,0 +1,6 @@
+# The comparison of a bare and a wrapped peer is a seeded harness
+Area: Worker loop
+
+Decision 17 of #72 names the comparison of a bare and a wrapped peer. It stands as the acceptance case `wrapped_peer_matches_bare_peer` of `crates/tod-runner-child/tests/acceptance_wired.rs`, in place of a subset of the benchmark. Three to five seeded tasks run in two fresh worlds of one seed: the bare driver makes each wake's host steps itself and answers each request of the in-process script with the kernel call that the relay's tables name; the wrapped arm runs the same script as a child behind `ChildRunner` and a worker. The case asserts the two outcome values equal, keyed by fixture labels and never by a minted id. It prints one line `tod-overhead {...}` on standard error with the counts of each arm, and asserts no count. The commits and the indexed reads are counted by a store wrapper of `crates/tod-runner-child/tests/support/world.rs` that counts each applied commit and each of the six indexed reads, since the hooked store of the kernel's test support runs each queued hook once.
+
+The reason: an equal outcome is a property of the kernel and the relay, which a seeded case judges on every run of the seed set; the counts depend on the adapter and the schedule of passes, so they are reported and left unjudged.
