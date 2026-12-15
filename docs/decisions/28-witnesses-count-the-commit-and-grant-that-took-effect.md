@@ -99,9 +99,10 @@ lease's own fence: a check of any key, a fence of another task, and a fence of t
 token. It reads the expectation of no other put, and it does not judge whether the transaction is valid. A doom
 that lies in another put therefore fires the episode, and the store then answers the fence first, so row 13
 counts behind a commit that the store would have refused on that put. The reference kernel's defining commits
-carry one such put: `request_effect` puts the task under the version it read. The runs of this decision reached
-no schedule that changes the task between the kernel's read and its commit and leaves the lease's token stored;
-none was searched for beyond them. A registration that completes its wait puts the completion event under the
+carry two such puts: `request_effect` and, since ticket 174, `register_wait` each put the task under the version
+they read. A settlement that sets the bit of a running task moves that row under a live lease, between the
+kernel's read and its commit, and leaves the lease's token stored. The runs of this decision searched for no
+schedule of that kind. A registration that completes its wait puts the completion event under the
 version it read, and the trigger reads that put: where the stored event moved between the kernel's read and its
 commit, the commit defines nothing, the store answers `Conflict` on the event, and the kernel's next attempt
 proposes the registration from fresh reads. An invalid transaction is answered `Invalid` ahead of every guard,

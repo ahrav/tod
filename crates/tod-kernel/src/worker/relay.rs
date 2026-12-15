@@ -3,7 +3,7 @@
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::Record;
 use tod_core::records::{CorrelationId, IntakeFailure, Key, OperationState, TaskId, Wait};
-use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::run::{MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest, render_tool_result};
 use tod_core::verbs::{EffectRequest, Lease, StepEnd, WaitRequest};
 
 use super::{EndCause, RequestKind, Turn};
@@ -53,9 +53,15 @@ pub(super) fn relay(
                 .ask_person(lease, question)
                 .map(RunReply::Correlation),
         ),
-        RunRequest::ModelCall(_) | RunRequest::JobRead { .. } => {
-            Err(Refused::ByRelay(RunRefusal::Invalid))
+        RunRequest::JobRead { job, from, max } => {
+            let max = usize::try_from(max).unwrap_or(usize::MAX);
+            let max = max.min(MAX_RESULT_STORED_LEN);
+            verb(kernel.job_log(lease, job, from, max)).map(|output| RunReply::JobLog {
+                bytes: render_tool_result(output.job, &output.bytes),
+                next: output.next,
+            })
         }
+        RunRequest::ModelCall(_) => Err(Refused::ByRelay(RunRefusal::Invalid)),
     };
     let refusal = match answered {
         Ok(reply) => return Ok(Answer { reply, turn, then }),

@@ -493,7 +493,7 @@ enum Nested {
     SameToken,
     /// The claiming slot's worker holds the task `Running` under a raised token and no expiry.
     NoExpiry,
-    /// Slot 0 commits under a token two above its lease's once its registration met the conflict on its task.
+    /// Slot 0 commits with its lease token plus two.
     OtherToken,
     /// As `OtherToken`, and the commit proposes the creation of the marked wait a second time.
     Again,
@@ -530,8 +530,7 @@ struct Takeover {
 /// slot 0's wrapped record store behind the first refusal of slot 0's registration. `armed` reads the engine's
 /// grant marker behind a forged put of the task, and the row 13 watch behind the commit of a late variant.
 /// Where the put replaces the claim, `behind` reads the counter once slot 0's registration has returned.
-/// Every run passes, the forged commit is made, and the kernel's registration meets the conflict on its task
-/// and then the fence.
+/// The store refuses the kernel's single outer registration commit with `CommitError::Fenced(task)`.
 fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
     let seed = seed_of(1, 2, 17);
     let (mut hooks, cell) = run_handle();
@@ -675,12 +674,11 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
     let (task, outcomes) = seen
         .holder
         .unwrap_or_else(|| panic!("{at}: slot 0 registered"));
-    let conflict = Outcome::Refused(CommitError::Conflict(Key::Task(task)));
     let fenced = Outcome::Refused(CommitError::Fenced(task));
     assert_eq!(
         outcomes,
-        [conflict, fenced],
-        "{at}: the holder's registration meets the conflict on its task and then the fence"
+        [fenced],
+        "{at}: the holder's registration meets the fence on its task"
     );
     let behind = if forged.is_some() {
         seen.behind

@@ -134,7 +134,6 @@ pub enum KernelError {
     /// hash match such an `Intended` row; that answer reserves zero versions, and `dispatch` still requires its
     /// three.
     OutOfRange,
-    /// The task has at most one of `lease_holder` and `lease_expires_at` set.
     NotLeased,
     Trace(TraceError),
 }
