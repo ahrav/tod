@@ -7,11 +7,11 @@ record values gains one value, as that entry asks of a changed value. It replace
 and `hot_bytes` that "An event of the fixed mix holds delivered_by" (`190-an-event-of-the-fixed-mix-holds-delivered-by.md`)
 records, 3817.472 bytes an event and 381,747,200 bytes, with its sentence that the budget of 4,096 bytes an event
 keeps 278.528 bytes of room; and in that entry's sentence on what an event of the mix holds, it replaces the value,
-`DeliveredBy::Unrecorded` as `Event::new` stamps it, with the connection `intake`. The field still stands one byte
-behind `schema_version`, and the mix's events are still written at stored-form level 2. The readings below follow
-the form of "bytes_per_event and hot_bytes are measured; the budget table holds four rows"
-(`40-bytes-per-event-and-hot-bytes-are-measured-the-budget-table.md`). Every other sentence of the three entries
-stands.
+`DeliveredBy::Unrecorded` as `Event::new` stamps it, with the connection `intake`, which encodes in 8 bytes where
+`Unrecorded` took 1. The field still stands directly behind `schema_version`, and the mix's events are still written
+at stored-form level 2. The readings below follow the form of "bytes_per_event and hot_bytes are measured; the budget
+table holds four rows" (`40-bytes-per-event-and-hot-bytes-are-measured-the-budget-table.md`). Every other sentence of
+the three entries stands.
 
 ## The rule
 
@@ -22,13 +22,12 @@ stands.
   stands under the id, and an absent record is no damage.
 - **The stamp comes before the room check.** Where `take_chunk` builds a chunk's new events, it sets each event's
   `delivered_by` before `admissible` judges whether the event's body fits `MAX_BODY_LEN` with a task bound, so that
-  judgment counts the stamp's bytes. The rustdoc of `Kernel::intake` holds no sentence on this: the builders'
-  comment check refused each of five wordings of it, and the sentence stands in this entry alone. So does the doc
-  line of `INTAKE_CONNECTION`, that it is the connection id intake writes in `delivered_by` of each event it
-  creates, which the check refused in five wordings. The fast path of `admissible` takes an event of up to
-  `ALWAYS_FITS` subjects without encoding it, on a margin of 256 bytes for the fixed fields; the stamp takes 8 of
-  those bytes, `02 06` and the six bytes of `intake`, and the largest such event with every optional field still
-  encodes inside the bound, so `ALWAYS_FITS` keeps its value. The unit case
+  judgment counts the stamp's bytes. The rustdoc of `Kernel::intake` and the doc line of `INTAKE_CONNECTION` name
+  this entry, and the sentence that the room check counts the stamp stands in this entry alone: the builders'
+  comment check refused each of five wordings of it in the rustdoc of `Kernel::intake`. The fast path of
+  `admissible` takes an event of up to `ALWAYS_FITS` subjects without encoding it, on a margin of 256 bytes for the
+  fixed fields; the stamp takes 8 of those bytes, `02 06` and the six bytes of `intake`, and the largest such event
+  with every optional field still encodes inside the bound, so `ALWAYS_FITS` keeps its value. The unit case
   `intake::tests::largest_fast_path_event_fits_with_all_optional_fields` builds that event with the stamp.
 - **W14.** A verb that puts an event it read stores the value it read, so an event that a fixture or an earlier
   build stored with `DeliveredBy::Unrecorded` keeps it. The four binders (`bind`, `register_wait`, a step's new wait
@@ -50,14 +49,17 @@ id, would each need this constant as its rule for a source that names none.
 - Every event `intake` creates is 7 bytes longer than before: `delivered_by` encodes in 8 bytes where
   `DeliveredBy::Unrecorded` encoded in 1.
 - The largest arrival `intake` admits is 7 bytes smaller, since the room check counts the stamp. An arrival in that
-  band of 7 bytes that waits in a source across the change is refused as too large. As "A refused arrival is a stored
-  failure and its prefix is taken in" (`173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md`) states,
-  a refused arrival first in a read stores a `Refused` failure on its source's cursor, the source reads `Unreadable`
-  in `intake_health`, and `Stale` once that failure is older than `stale_after_ms`, and the source's arrivals
-  behind it wait. So such an arrival stops its source. Only an arrival of more than `ALWAYS_FITS` subjects, 65,484,
-  takes the encoded check and can fall in the band. The spool's `append` refuses an arrival of more than
-  `MAX_SUBJECTS`, 65,280, so no spool arrival reaches the band; a source of more subjects, such as the in-memory
-  intake, does.
+  band of 7 bytes that waits in a source across the change, and whose delivery key has no stored event of its
+  source, is refused as too large. A redelivery of a stored event still counts as a duplicate: intake judges the
+  size of the first arrival of a key in a read, and only where the key's lookup finds no stored event. As "A
+  refused arrival is a stored failure and its prefix is taken in"
+  (`173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md`) states, a refused arrival first in a read
+  stores a `Refused` failure on its source's cursor, the source reads `Unreadable` in `intake_health` until the
+  newer of the cursor's good check and the stored failure is older than `stale_after_ms`, and `Stale` after that
+  with the refusal still stored, and the source's arrivals behind it wait. So such an arrival stops its source.
+  Only an arrival of more than `ALWAYS_FITS` subjects, 65,484, takes the encoded check and can fall in the band.
+  The spool's `append` refuses an arrival of more than `MAX_SUBJECTS`, 65,280, so no spool arrival reaches the
+  band; a source of more subjects, such as the in-memory intake, does.
 
 ## The readings
 
@@ -68,11 +70,11 @@ id, would each need this constant as its rule for a source that names none.
 
 Each reading is `cargo bench -p tod --bench bytes_per_event` and `--bench hot_bytes`, run twice on each tree on the
 aarch64 build host, in `CARGO_TARGET_TMPDIR` on a local XFS filesystem with 4,096-byte blocks; both runs of a tree
-gave the same figures. The step is plus 1,110,016 hot bytes, 271 pages of 4,096 bytes, plus 11.10016 bytes an
-event, plus 0.291 percent. It equals the step the specification of the causal path expects for this change, plus
-1,110,016 hot bytes and plus 11.10016 bytes an event on a local XFS filesystem with 4,096-byte blocks, and the head
-reads that specification's own figures, 3828.57216 and 382,857,216. The mix writes events and cursors and no trace
-entry, so only the stamp moves the reading. The blob store takes the same puts of the same payloads on both trees, so
-the step lies in the record store, which holds 100,000 event bodies of 7 bytes more, 700,000 bytes, on 271 more
-pages; the readings are totals, and how those bytes fill the record store's pages was not traced. The budget of 4,096
-bytes an event keeps 267.42784 bytes of room.
+gave the same figures. The step is plus 1,110,016 hot bytes, 271 filesystem blocks of 4,096 bytes, plus 11.10016
+bytes an event, plus 0.291 percent. It equals the step the specification of the causal path expects for this
+change, plus 1,110,016 hot bytes and plus 11.10016 bytes an event on a local XFS filesystem with 4,096-byte blocks,
+and the head reads that specification's own figures, 3828.57216 and 382,857,216. The mix writes events and cursors
+and no trace entry, so only the stamp moves the reading. The blob store takes the same puts of the same payloads on
+both trees, so the step lies in the record store, which holds 100,000 event bodies of 7 bytes more, 700,000 bytes,
+in 271 more blocks; the readings are totals of allocated blocks, and how those bytes fill the record store's pages
+was not traced. The budget of 4,096 bytes an event keeps 267.42784 bytes of room.

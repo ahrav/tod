@@ -3365,6 +3365,7 @@ mod acceptance {
             let Some(stored) = stored_under(fx, &keys[0]) else {
                 panic!("the arrival ahead is stored, got {got:?}");
             };
+            assert_eq!(stored.delivered_by, stamp(), "the narrowed prefix");
             let id = stored.id;
             assert_eq!(got, Ok(IntakeOutcome::new(vec![id], 0, ahead)));
             let attempts = store.commit_attempts();
@@ -3409,6 +3410,56 @@ mod acceptance {
                 None,
                 "the arrival behind is unstored"
             );
+        }
+
+        /// `register_wait`, `commit_step` with a new wait, `settle_wait` and `bind` preserve the event's stored
+        /// `delivered_by` value.
+        fn binders_keep_the_origin(n: u64, origin: &DeliveredBy) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let stored = |key: &str, correlation: Option<CorrelationId>| {
+                let id = fx.event(key, None, correlation);
+                let mut event = fx.rig.event(id);
+                event.delivered_by = origin.clone();
+                fx.rig.put(Record::Event(event));
+                id
+            };
+            let kept = |id: EventId, binder: &str| {
+                let kept = fx.rig.event(id).delivered_by;
+                assert_eq!(&kept, origin, "{binder} keeps what it read");
+            };
+            let registered = fx.rig.correlation();
+            let id = stored("kept-registered", Some(registered));
+            let got = fx
+                .kernel()
+                .register_wait(&lease, wait_on(registered, DEADLINE));
+            assert_eq!(got, Ok(WaitState::Completed));
+            completed_by(&fx, id, registered, lease.task);
+            kept(id, "register_wait");
+            let stepped = fx.rig.correlation();
+            let id = stored("kept-stepped", Some(stepped));
+            let waits = vec![wait_on(stepped, DEADLINE)];
+            let step = Step::new(vec![id], waits, vec![], StepEnd::Continue);
+            assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
+            completed_by(&fx, id, stepped, lease.task);
+            kept(id, "a step's new wait");
+            let settled = fx.rig.correlation();
+            let got = fx
+                .kernel()
+                .register_wait(&lease, wait_on(settled, DEADLINE));
+            assert_eq!(got, Ok(WaitState::Open));
+            let id = stored("kept-settled", Some(settled));
+            let got = fx.kernel().settle_wait(settled, Settlement::Completion(id));
+            assert_eq!(got, Ok(SettleOutcome::Settled));
+            completed_by(&fx, id, settled, lease.task);
+            kept(id, "settle_wait");
+            let id = stored("kept-routed", None);
+            let routed = fx.kernel().bind(id);
+            let Ok(Some(task)) = routed else {
+                panic!("the router binds the event to a new task, got {routed:?}");
+            };
+            assert_eq!(fx.rig.event(id).task, Some(task));
+            kept(id, "bind");
         }
 
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so
@@ -4549,6 +4600,10 @@ mod acceptance {
                 park_beside_born_completed(n, stored);
             }
             bound_at_the_limit(n);
+            let legacy = DeliveredBy::Connection(ConnectionId::new("legacy").unwrap());
+            for origin in [DeliveredBy::Unrecorded, legacy] {
+                binders_keep_the_origin(n, &origin);
+            }
             for cancel in [false, true] {
                 finish_beside_other_tasks_wait(n, cancel);
             }

@@ -14,8 +14,11 @@ use crate::{Kernel, KernelError, Plan, unavailable};
 /// The detail of the `Refused` failure that a refused arrival leaves on its source's cursor.
 const REFUSAL: &str = "the arrival is too large to store or to bind";
 
+/// The connection id that [`Kernel::intake`] stamps on each new event; see
+/// `docs/decisions/206-intake-stamps-the-intake-connection-on-every-event.md`.
 pub const INTAKE_CONNECTION: &str = "intake";
 
+/// See [`INTAKE_CONNECTION`].
 #[must_use]
 pub fn intake_connection() -> ConnectionId {
     ConnectionId::new(INTAKE_CONNECTION).expect("`INTAKE_CONNECTION` is a label")
@@ -47,8 +50,10 @@ impl Kernel {
     /// the call returns `Ok` even if its acknowledgement or a later chunk fails. A commit that reports
     /// `Unavailable` may have applied; [`Self::pending_events`] lists its events while they remain pending.
     ///
-    /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract, and
-    /// `docs/decisions/173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md` for a refused arrival.
+    /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract,
+    /// `docs/decisions/173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md` for a refused arrival,
+    /// and `docs/decisions/206-intake-stamps-the-intake-connection-on-every-event.md` for the connection each
+    /// new event names.
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
         let mut outcome = IntakeOutcome::new(Vec::new(), 0, Position::START);
         let mut remaining = max;
