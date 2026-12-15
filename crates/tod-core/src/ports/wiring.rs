@@ -11,11 +11,12 @@ use super::compute::{Compute, InMemoryCompute};
 use super::destination::{Destination, InMemoryDestination};
 use super::entropy::{Entropy, InMemoryEntropy};
 use super::intake::{InMemoryIntake, Intake};
+use super::model_access::{InMemoryModelAccess, ModelAccess};
 use super::record_store::{InMemoryRecordStore, RecordStore};
 use super::sandbox::{InMemorySandbox, Sandbox};
 use crate::records::Timestamp;
 
-/// The eight called ports of one worker. The record store's `now` is the clock of every stored time (a
+/// The nine called ports of one worker. The record store's `now` is the clock of every stored time (a
 /// `created_at`, a lease expiry, a wait's deadline, an intake check); `clock` feeds only the time prefix of the
 /// ids the worker mints.
 #[derive(Clone)]
@@ -33,6 +34,8 @@ pub struct Ports {
     pub sandbox: Arc<dyn Sandbox>,
     /// Provisions the instance a task's tool calls run on.
     pub compute: Arc<dyn Compute>,
+    /// `Kernel::model_call` is its one caller.
+    pub model_access: Arc<dyn ModelAccess>,
 }
 
 /// The adapters are trait objects with no `Debug` bound, so the output names the type and no adapter state.
@@ -94,7 +97,8 @@ impl Entropy for WorkerEntropy {
 
 /// The in-memory adapters of one worker. `new` builds the first worker over a fresh store; `worker` builds a
 /// further worker with its own store handle, clock and entropy stream over the same records, blob store,
-/// intake, destination, sandbox and compute. The sandbox runs its jobs on the instances of that compute adapter.
+/// intake, destination, sandbox, compute and model stand-in. The sandbox runs its jobs on the instances of that
+/// compute adapter. The stand-in takes the family's seed and draws nothing from a worker's entropy stream.
 #[derive(Debug)]
 pub struct InMemoryPorts {
     record_store: Arc<InMemoryRecordStore>,
@@ -105,6 +109,7 @@ pub struct InMemoryPorts {
     destination: Arc<InMemoryDestination>,
     sandbox: Arc<InMemorySandbox>,
     compute: Arc<InMemoryCompute>,
+    model_access: Arc<InMemoryModelAccess>,
     seed: u64,
     workers: Arc<AtomicU64>,
 }
@@ -122,6 +127,7 @@ impl InMemoryPorts {
             destination: Arc::new(InMemoryDestination::new()),
             sandbox: Arc::new(InMemorySandbox::new(Arc::clone(&compute))),
             compute,
+            model_access: Arc::new(InMemoryModelAccess::new(seed)),
             seed,
             workers: Arc::new(AtomicU64::new(0)),
         }
@@ -168,6 +174,7 @@ impl InMemoryPorts {
             destination: Arc::clone(&self.destination),
             sandbox: Arc::clone(&self.sandbox),
             compute: Arc::clone(&self.compute),
+            model_access: Arc::clone(&self.model_access),
             seed: self.seed,
             workers: Arc::clone(&self.workers),
         }
@@ -184,6 +191,7 @@ impl InMemoryPorts {
             destination: self.destination.clone(),
             sandbox: self.sandbox.clone(),
             compute: self.compute.clone(),
+            model_access: self.model_access.clone(),
         }
     }
 
@@ -216,6 +224,12 @@ impl InMemoryPorts {
     pub fn compute(&self) -> &InMemoryCompute {
         &self.compute
     }
+
+    /// The shared stand-in, as an `Arc` a hook can hold.
+    #[must_use]
+    pub const fn model_access(&self) -> &Arc<InMemoryModelAccess> {
+        &self.model_access
+    }
 }
 
 #[cfg(test)]
@@ -229,12 +243,13 @@ mod tests {
     use crate::ports::compute::LiveInstance;
     use crate::ports::entropy::{Entropy, InMemoryEntropy};
     use crate::ports::intake::Arrival;
+    use crate::ports::model_access::{InMemoryModelAccess, ModelAccess, ModelFault, ModelRequest};
     use crate::ports::record_store::{CommitError, Expect, Record, Transaction};
     use crate::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
     use crate::records::{
         CompartmentId, ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind,
-        EventKind, Key, Operation, OperationId, Position, ScopeId, Serves, SourceId, Task, TaskId,
-        Timestamp,
+        EventKind, InstructionVersion, Key, ModelVersion, Operation, OperationId, Position,
+        ScopeId, Serves, SourceId, Task, TaskId, Timestamp,
     };
 
     /// A fresh worker's clock reads 0, so every id here differs from another only by its draw.
@@ -510,6 +525,54 @@ mod tests {
             first_ports.sandbox.probe(ResourceHandle::Job(job)),
             Presence::Gone,
             "a release through the worker ends the first's job"
+        );
+    }
+
+    #[test]
+    fn workers_share_the_model_stand_in() {
+        let first = InMemoryPorts::new(3);
+        let worker = first.worker();
+        let (first_ports, worker_ports) = (first.ports(), worker.ports());
+        let model = ModelVersion::new("model-1").unwrap();
+        let quoted = worker_ports.model_access.quote(&model, 3, 0);
+        assert_eq!(quoted, first_ports.model_access.quote(&model, 3, 0));
+        let request = ModelRequest {
+            prompt: b"abc",
+            breakpoints: &[],
+            model: &model,
+            instructions: &InstructionVersion::new("rules-1").unwrap(),
+            max_output: 4,
+        };
+        let at = Timestamp::from_millis(1);
+        let correlation = CorrelationId::mint(at, 4).expect("a time inside the 48-bit range");
+        let answer = first_ports
+            .model_access
+            .call(correlation, &request)
+            .unwrap();
+        let alike = InMemoryModelAccess::new(3)
+            .call(correlation, &request)
+            .unwrap();
+        let other = InMemoryModelAccess::new(4)
+            .call(correlation, &request)
+            .unwrap();
+        assert_eq!(
+            answer.output, alike.output,
+            "the wired stand-in takes the family's seed"
+        );
+        assert_ne!(
+            answer.output, other.output,
+            "another seed answers otherwise"
+        );
+        assert_eq!(
+            worker.model_access().calls().len(),
+            1,
+            "a worker's stand-in logs the first worker's call"
+        );
+        let spent = worker_ports.model_access.call(correlation, &request);
+        assert_eq!(
+            spent.err().map(|error| error.fault()),
+            Some(ModelFault::Invalid),
+            "a worker's stand-in holds the first worker's spent ids"
         );
     }
 

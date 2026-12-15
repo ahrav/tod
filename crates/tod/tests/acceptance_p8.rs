@@ -17,6 +17,7 @@ use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::{Destination, InMemoryDestination};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::{Batch, InMemoryIntake, Intake};
+use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
     Record, RecordKind, RecordStore, Transaction, Versioned,
@@ -495,6 +496,7 @@ impl Memory {
             destination: self.destination.clone(),
             sandbox: self.sandbox.clone(),
             compute: self.compute.clone(),
+            model_access: Arc::new(InMemoryModelAccess::default()),
         }
     }
 

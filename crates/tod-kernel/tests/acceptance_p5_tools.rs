@@ -21,9 +21,10 @@ use tod_core::ports::sandbox::{
 };
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key, Note,
-    OperationState, Scope, ScopeId, Serves, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
+    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, Key, Note,
+    OperationState, Position, Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject,
+    SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    encode,
 };
 use tod_core::verbs::{
     CallKind, EffectRequest, JobReport, LEASE_TERM_MS, Lease, QUESTION_TERM_MS, Question,
@@ -321,6 +322,10 @@ impl FailingGet {
 }
 
 impl RecordStore for FailingGet {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }
@@ -1856,6 +1861,30 @@ fn control_note(world: &World, secret: &[u8]) -> Note {
     note
 }
 
+fn holds_whole(body: &[u8], output: &[u8]) -> bool {
+    body.windows(output.len()).any(|part| part == output)
+}
+
+/// The scan uses `event.subjects` to plant a contiguous copy of `output` in the encoded control event.
+fn control_event(mut event: Event, output: &[u8]) -> Event {
+    let id = |chunk: &[u8]| -> SubjectId {
+        let mut bytes = [0; 16];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        let text = format!("{:032x}", u128::from_be_bytes(bytes));
+        text.parse().unwrap()
+    };
+    event.subjects = output.chunks(16).map(id).collect();
+    event
+}
+
+fn stored_cursor(world: &World) -> SourceCursor {
+    let key = Key::SourceCursor(world.rig.source.clone());
+    match world.rig.row(&key).into_record() {
+        Record::SourceCursor(cursor) => cursor,
+        other => panic!("{other:?} under a cursor key"),
+    }
+}
+
 fn effect(kind: &str, n: u64) -> EffectRequest {
     let payload = format!("{kind} {n}: the private release key").into_bytes();
     EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), payload)
@@ -1870,7 +1899,7 @@ fn deliver_and_read(
     n: u64,
 ) -> (EventId, Vec<Key>) {
     let before = snapshot(world.observer());
-    let open = world.rig.wait(job);
+    let (open, last) = (world.rig.wait(job), stored_cursor(world));
     let payload = plant("tool-result", n);
     let result = world.rig.ports.sandbox().finish(job, &payload);
     let (event, settled) = world.deliver(job, result);
@@ -1896,6 +1925,16 @@ fn deliver_and_read(
         world.rig.wait(job),
         completed,
         "the wait differs in its state alone"
+    );
+    let moved = SourceCursor {
+        position: Position::new(last.position.get() + 1).unwrap(),
+        checked_at: Some(world.now()),
+        ..last
+    };
+    assert_eq!(
+        stored_cursor(world),
+        moved,
+        "the cursor stands one delivery on, checked at the store's time, and differs in nothing else"
     );
     (event, changed(&before, &snapshot(world.observer())))
 }
@@ -2002,12 +2041,29 @@ fn exposure_case(label: &str) {
             "the scan finds a planted key"
         );
     }
+    let outputs = [plant("repository-file", n), plant("tool-result", n)];
+    for output in &outputs {
+        assert!(output.len() > 8, "an output longer than eight bytes");
+        let control = control_event(rig.event(event), output);
+        let control = encode(&Record::Event(control)).unwrap();
+        assert!(
+            holds_whole(&control, output),
+            "the scan finds a planted output"
+        );
+    }
     for row in snapshot(world.observer()) {
         let body = encode(row.record()).unwrap();
         for secret in secrets {
             assert!(
                 !holds_eight_of(&body, secret),
                 "{:?} holds run-chosen bytes",
+                row.record().key()
+            );
+        }
+        for output in &outputs {
+            assert!(
+                !holds_whole(&body, output),
+                "{:?} holds a tool's output",
                 row.record().key()
             );
         }
@@ -2273,10 +2329,11 @@ fn question_commit_legs(label: &str) {
     assert_eq!(world.blobs.fired(), KINDS.to_vec(), "each put fault fired");
     assert_eq!(locked(&world.gets.fired).len(), 1, "the failed read fired");
 
-    let (task, _) = world.rig.task(lease.task);
+    let (mut task, _) = world.rig.task(lease.task);
+    task.read_private = true;
     world
         .store
-        .before_commit(peer_put(&world.rig, Record::Task(task)));
+        .before_commit(peer_put(&world.rig, Record::Task(task.clone())));
     let puts = world.blobs.puts();
     let asked = kernel.ask_person(&lease, ask()).unwrap();
     assert_eq!(world.store.ran().before_commit, 1, "the peer's write fired");
@@ -2284,6 +2341,11 @@ fn question_commit_legs(label: &str) {
     assert!(
         matches!(attempts[..], [.., Err(_), Ok(())]),
         "the task put conflicts and the call plans again: {attempts:?}"
+    );
+    assert_eq!(
+        world.rig.task(lease.task).0,
+        task,
+        "the second plan puts the task as the peer left it"
     );
     assert_eq!(world.rig.wait(asked).state, WaitState::Open);
     assert_eq!(world.blobs.puts(), puts + 1, "one blob put across the call");
@@ -2377,11 +2439,9 @@ fn rewrite(rig: &Rig, task: TaskId, change: fn(&mut Task)) -> impl FnOnce() + Se
     }
 }
 
-/// After the peer writes to `task`, the hook gives `handoff` the resulting store snapshot.
-fn last_write(world: &World, task: TaskId, last: Writer, handoff: &Handoff) -> Hook {
-    let rig = &world.rig;
-    let (peer, observer, handed) = (rig.other_worker(), rig.worker_store(), handoff.clone());
-    let write: Hook = match last {
+fn peer_write(rig: &Rig, task: TaskId, last: Writer) -> Hook {
+    let peer = rig.other_worker();
+    match last {
         Writer::Cancel => Box::new(move || {
             assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
         }),
@@ -2396,7 +2456,13 @@ fn last_write(world: &World, task: TaskId, last: Writer, handoff: &Handoff) -> H
             (row.lease_holder, row.lease_expires_at) = (None, None);
         })),
         Writer::Conflict => Box::new(rewrite(rig, task, |_| {})),
-    };
+    }
+}
+
+/// After the peer writes to `task`, the hook gives `handoff` the resulting store snapshot.
+fn last_write(world: &World, task: TaskId, last: Writer, handoff: &Handoff) -> Hook {
+    let (write, observer) = (peer_write(&world.rig, task, last), world.rig.worker_store());
+    let handed = handoff.clone();
     Box::new(move || {
         write();
         handed.hand(&observer);
@@ -2503,7 +2569,16 @@ fn cancel_contention_legs(label: &str) {
     for (last, want, state) in legs {
         let world = World::new(label);
         let lease = world.leased();
-        let handoff = contend(&world, lease.task, 7, last);
+        let (slot, observer) = (Arc::new(Mutex::new(None)), world.rig.worker_store());
+        let (kept, write) = (slot.clone(), peer_write(&world.rig, lease.task, last));
+        world.store.before_commit(move || {
+            write();
+            *locked(&kept) = Some(snapshot(&observer));
+        });
+        for _ in 0..7 {
+            let conflict = rewrite(&world.rig, lease.task, |_| {});
+            world.store.before_commit(conflict);
+        }
         world.store.before_commit(|| {});
         let refused = PortErrorKind::Refused;
         world.rig.ports.sandbox().fail_next_submit(refused);
@@ -2517,7 +2592,7 @@ fn cancel_contention_legs(label: &str) {
         );
         assert_eq!(
             Some(snapshot(world.observer())),
-            handoff.take(),
+            locked(&slot).take(),
             "{last:?}: the cancel writes nothing after the last peer write"
         );
         let ran = world.store.ran().before_commit;
@@ -2771,6 +2846,19 @@ fn past_limit_case(label: &str) {
     world.refused(KernelError::Unavailable, || {
         kernel.run_tool(&lease, request.clone())
     });
+    world.observer().advance(1);
+    assert!(
+        a.until < world.now() && world.now() < b.until,
+        "the store's clock stands past A's limit and ahead of B's"
+    );
+    assert_eq!(
+        world.live(),
+        vec![(lease.task, a), (lease.task, b)],
+        "A stands past its limit beside B"
+    );
+    world.refused(KernelError::Unavailable, || {
+        kernel.run_tool(&lease, request.clone())
+    });
 
     rig.ports.compute().reap(a.until);
     assert_eq!(
@@ -2872,7 +2960,14 @@ fn logged(label: &str) -> (World, Lease, CorrelationId, Vec<u8>) {
 
 fn grant_legs(label: &str) {
     let denied = KernelError::Denied(DenialKind::Read);
-    for (leaf, root) in [(true, false), (false, true), (true, true)] {
+    let legs = [
+        (true, false, 8),
+        (true, false, 0),
+        (false, true, 8),
+        (false, true, 0),
+        (true, true, 8),
+    ];
+    for (leaf, root, max) in legs {
         let (world, lease, job, bytes) = logged(label);
         let rig = &world.rig;
         let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
@@ -2880,7 +2975,7 @@ fn grant_legs(label: &str) {
         rig.put(Record::Scope(rig.scope_record(parent, None, &reads(root))));
         let child = rig.scope_record(rig.scope, Some(parent), &reads(leaf));
         rig.put(Record::Scope(child));
-        let read = || world.kernel.job_log(&lease, job, 0, 8);
+        let read = || world.kernel.job_log(&lease, job, 0, max);
         if leaf && root {
             let served = read().map(|log| log.bytes);
             assert_eq!(served, Ok(bytes[..8].to_vec()), "both scopes grant");
@@ -2890,7 +2985,7 @@ fn grant_legs(label: &str) {
         assert_eq!(
             world.sandbox.logs(),
             0,
-            "leaf {leaf}, root {root}: a denied read reaches no log"
+            "leaf {leaf}, root {root}, max {max}: a denied read reaches no log"
         );
     }
 
@@ -2942,27 +3037,27 @@ fn grant_legs(label: &str) {
     }
 }
 
-/// `job_log` rereads the task after the sandbox serves the bytes and returns `Unavailable` if that read reports
-/// `Unavailable`. A peer's rewrite of the task row during the log read starts a second attempt.
 fn revalidation_legs(label: &str) {
-    let (world, lease, job, bytes) = logged(label);
-    let (gets, key) = (world.gets.clone(), Key::Task(lease.task));
-    world.store.after_get(key.clone(), move || {
-        gets.fail_next_get(key, PortErrorKind::Unavailable)
-    });
-    world.refused(KernelError::Unavailable, || {
-        world.kernel.job_log(&lease, job, 0, 8)
-    });
-    assert_eq!(
-        locked(&world.gets.fired).len(),
-        1,
-        "the task's second read failed"
-    );
-    assert_eq!(
-        world.sandbox.served(),
-        [bytes[..8].to_vec()],
-        "the sandbox served the bytes ahead of the failed read"
-    );
+    for max in [8, 0] {
+        let (world, lease, job, bytes) = logged(label);
+        let (gets, key) = (world.gets.clone(), Key::Task(lease.task));
+        world.store.after_get(key.clone(), move || {
+            gets.fail_next_get(key, PortErrorKind::Unavailable)
+        });
+        world.refused(KernelError::Unavailable, || {
+            world.kernel.job_log(&lease, job, 0, max)
+        });
+        assert_eq!(
+            locked(&world.gets.fired).len(),
+            1,
+            "max {max}: the task's second read failed"
+        );
+        assert_eq!(
+            world.sandbox.served(),
+            [bytes[..max].to_vec()],
+            "max {max}: the sandbox served the bytes ahead of the failed read"
+        );
+    }
 
     let (world, lease, job, bytes) = logged(label);
     let (moved, observer) = (Arc::new(Mutex::new(None)), world.rig.worker_store());
@@ -3118,6 +3213,55 @@ fn row_legs(label: &str) {
             (world.caller().commits(), rig.task(lease.task).1),
             (commits, version),
             "{kind:?}: the read commits nothing and the task row stands"
+        );
+    }
+
+    let denied = KernelError::Denied(DenialKind::Read);
+    for kind in [RecordKind::Wait, RecordKind::Note, RecordKind::Task] {
+        let (world, lease, job, bytes) = logged(label);
+        let rig = &world.rig;
+        let far = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        let both = rig.scope_record(rig.scope, None, &[rig.scope, far]);
+        rig.put(Record::Scope(both));
+        let away = CompartmentId::of(far);
+        let (row, want) = if kind == RecordKind::Wait {
+            let mut wait = rig.wait(job);
+            wait.task = world.task();
+            (Record::Wait(wait), KernelError::WrongTask)
+        } else if kind == RecordKind::Note {
+            let mut note = world.note(CallKind::Tool, job).expect("a call note");
+            note.compartment = away;
+            (Record::Note(note), denied.clone())
+        } else {
+            let (mut task, _) = rig.task(lease.task);
+            task.compartment = away;
+            (Record::Task(task), denied.clone())
+        };
+        let (_, version) = rig.task(lease.task);
+        let (handoff, observer, write) = (Handoff::new(), rig.worker_store(), peer_put(rig, row));
+        let handed = handoff.clone();
+        world.sandbox.during_log(move || {
+            write();
+            handed.hand(&observer);
+        });
+        assert_refused_after_hook(
+            world.observer(),
+            world.caller(),
+            &rig.destination,
+            &handoff,
+            want,
+            || world.kernel.job_log(&lease, job, 0, 8),
+        );
+        assert_eq!(
+            (world.sandbox.logs(), world.sandbox.served()),
+            (1, vec![bytes[..8].to_vec()]),
+            "{kind:?}: the one read's bytes are discarded"
+        );
+        let moved = u64::from(kind == RecordKind::Task);
+        assert_eq!(
+            rig.task(lease.task).1,
+            version + moved,
+            "{kind:?}: the task row's version moves with the peer's write of it alone"
         );
     }
 }

@@ -3,8 +3,7 @@ use tod_core::message::{self, is_owner_bound};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    Key, Operation, OperationId, OperationState, Receipt, Scope, ScopeId, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease};
 

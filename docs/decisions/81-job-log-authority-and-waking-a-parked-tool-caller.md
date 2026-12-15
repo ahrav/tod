@@ -4,7 +4,10 @@ Area: Tasks, ledger and gate
 This decision gives the `job_log` access rule, in place of the one in
 `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md`, and the wake of a parked tool caller,
 which `81-a-refused-or-unavailable-submit-is-a-second-writer-of-cancel.md` states with it. The other rules in
-those entries stand.
+those entries stand. The clause of `58-a-park-takes-no-completion-that-its-step-leaves-unlisted.md` that only
+`settle_wait` wakes a `Waiting` task no longer holds, since the fenced cancel of a refused or unavailable submit
+puts a `Waiting` task `Pending` in the commit that cancels the open tool wait; the other rules of that entry
+stand.
 
 `job_log` requires the lease's task to own the wait, the task, wait and tool note to share a compartment,
 and every scope in the task's chain to grant read access to that compartment. A task, a wait or a note outside

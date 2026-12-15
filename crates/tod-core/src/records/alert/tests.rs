@@ -150,16 +150,23 @@ fn no_id_past_the_id_range() {
 }
 
 #[test]
-fn the_three_kinds_keep_their_codes_and_texts() {
+fn the_four_kinds_keep_their_codes_and_texts() {
     let kinds = [
         (AlertKind::StaleIntake, 1, "tod alert v1: stale intake"),
         (AlertKind::OldWork, 2, "tod alert v1: old work"),
         (AlertKind::Pause, 3, "tod alert v1: pause"),
+        (AlertKind::Budget, 4, "tod alert v1: budget"),
     ];
+    let budget = Alert::Budget {
+        scope: ScopeId::mint(at(1), 1).unwrap(),
+        onset: at(ONSET),
+        version: 1,
+    };
     let alerts = [
         stale("ci", ONSET),
         old("ci", ONSET),
         pause(ScopeId::STORE, ONSET, 0),
+        budget,
     ];
     for ((kind, code, text), alert) in kinds.into_iter().zip(alerts) {
         assert_eq!((kind.code(), kind.text()), (code, text));
@@ -238,6 +245,17 @@ fn the_frame_is_the_written_bytes() {
     frame.extend_from_slice(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
     let paused = id(&pause(ScopeId::STORE, PAUSED, expected));
     assert_eq!(paused.to_bytes()[6..], draw_of(&frame), "a pause's frame");
+    frame[9] = 0x04;
+    let refused = Alert::Budget {
+        scope: ScopeId::STORE,
+        onset: at(PAUSED),
+        version: expected,
+    };
+    assert_eq!(
+        id(&refused).to_bytes()[6..],
+        draw_of(&frame),
+        "a budget alert's frame"
+    );
 
     let name = "s".repeat(256);
     let mut frame = vec![0x01];
