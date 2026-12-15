@@ -2741,15 +2741,26 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
         .receipt()
         .clone();
     assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Cancelled);
+    let no_answer = "send UnknownOutcome destination-no-valid-answer";
+    let rule = "the lost answer's entry stands alone behind the cancel";
+    let unknown = entry_set(&[no_answer]);
+    assert_eq!(rig.outcome_entries(operation), unknown, "{rule}");
     let recorded = rig.kernel.record_receipt(operation, receipt.clone());
     assert_eq!(recorded, Ok(OperationState::Confirmed));
     let confirmed = rig.row(&Key::Operation(operation));
     assert_eq!(rig.operation(operation).receipt, Some(receipt.clone()));
+    let rule = "a receipt over an Unknown row of a cancelled task adds the receipt's entry alone";
+    let want = entry_set(&[no_answer, "receipt completed"]);
+    assert_eq!(rig.outcome_entries(operation), want, "{rule}");
+    let stored = rig.trace_entries();
     assert_eq!(
         rig.kernel.record_receipt(operation, receipt),
         Ok(OperationState::Confirmed)
     );
     assert_eq!(rig.row(&Key::Operation(operation)), confirmed);
+    let rule = "a repeated receipt keeps every stored trace entry";
+    assert_eq!(rig.trace_entries(), stored, "{rule}");
 }
 
 /// An operation of a leased task settled at `state`, which is `Unknown`, `Confirmed` or `Failed`.
