@@ -44,14 +44,12 @@ pub const MAX_SUBJECTS: usize = 65_280;
 /// source's position range is full. The producer retains the arrival for the spool that
 /// [`IntakeSpool::replacement`] creates.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
-/// The detail of the `Unavailable` that `append` and an advancing `ack` answer where the log, with the file's
-/// page count and the write's reserve, would pass the count of frames that `open` admits. Before it answers, the
-/// call runs a checkpoint that truncates the log and tries the write once more. The call writes no delivery or
-/// position and the handle goes on; the producer keeps the arrival and appends it again under the same key. The
-/// answer lasts while a reader's snapshot or another writer holds that checkpoint back, or until the last
-/// handle's close folds the log into the file and removes it; where the page count alone leaves an append no
-/// room, it lasts for appends, and the producer appends to the replacement spool.
 pub const LOG_FULL: &str = "the spool's log has no room for another write";
+/// `append` returns this detail before writing or checkpointing when the file reaches its size budget.
+/// The producer keeps the arrival and its key. Draining deliveries can free enough pages to retry on the
+/// same handle. If all fed sources are drained and the refusal persists, the host redirects producers to
+/// the spool created by [`IntakeSpool::replacement`].
+pub const FILE_FULL: &str = "the spool's file has reached its size budget";
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// The engine loads no row longer than `ROW_LIMIT` bytes on a connection the crate opens. A row that `append`
@@ -87,6 +85,14 @@ const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 /// The engine numbers pages in 32 bits and keeps the largest number free.
 const MAX_PAGES: u64 = 0xFFFF_FFFE;
 const GROWTH: u64 = 8_192;
+/// `BUDGET` limits used pages: total pages minus free-list pages.
+const BUDGET: u64 = 1 << 22;
+const DRAIN: u64 = 244 << BASE_SHIFT;
+const _: () = assert!(DRAIN == 255_852_544);
+const _: () = assert!(DRAIN + GROWTH <= MAX_FRAMES);
+const _: () = assert!(BUDGET + 2 * GROWTH <= MAX_FRAMES);
+const _: () = assert!(BUDGET + 3 * GROWTH <= MAX_FRAMES);
+const LAYOUT_PAGES: u64 = 5;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -104,6 +110,8 @@ pub struct IntakeSpool {
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
+    // File-size budget in used SQLite pages; defaults to `BUDGET`.
+    budget: u64,
     // `room` compares the pre-write log length with `threshold` to request a reading after commit, and `copy`
     // compares the reading's live frame count with `threshold`.
     threshold: u64,
@@ -136,9 +144,19 @@ impl std::fmt::Debug for IntakeSpool {
     }
 }
 
+enum WriteKind<'a> {
+    Append,
+    Ack {
+        name: &'a [u8],
+        through: i64,
+        acked: i64,
+    },
+}
+
 enum Fault {
     Refused(&'static str),
-    Full,
+    LogFull,
+    FileFull,
     Engine(&'static str, rusqlite::Error),
     Commit(rusqlite::Error),
     Open(OpenError),
@@ -150,12 +168,13 @@ impl Fault {
         move |error| Self::Engine(step, error)
     }
 
-    /// `Fault::Refused`, `Fault::Full` and busy `Fault::Engine` errors preserve the connection; every other
-    /// fault closes it.
+    /// `Fault::Refused`, `Fault::LogFull`, `Fault::FileFull` and busy `Fault::Engine` errors preserve the
+    /// connection; every other fault closes it.
     fn settle(self, connection: &mut Option<LiveConnection>) -> PortError {
         let answer = match self {
             Self::Refused(detail) => return PortError::new(PortErrorKind::Refused, detail),
-            Self::Full => return PortError::new(PortErrorKind::Unavailable, LOG_FULL),
+            Self::LogFull => return PortError::new(PortErrorKind::Unavailable, LOG_FULL),
+            Self::FileFull => return PortError::new(PortErrorKind::Unavailable, FILE_FULL),
             Self::Engine(step, error) if busy(&error) => {
                 return port(PortErrorKind::Unavailable, step, code(&error));
             }
@@ -317,8 +336,9 @@ impl IntakeSpool {
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
     /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. Files of zero
-    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, a rollback journal, or a log that is no
-    /// regular file, yields `Failed`.
+    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
+    /// journal exists, the log has an irregular file type, or the log or its index is a regular file with more
+    /// than one hard link.
     /// Admission checks the application id, layout and base in one read transaction, and the connection the
     /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
@@ -535,6 +555,7 @@ impl IntakeSpool {
             connection: Mutex::new(Some(connection)),
             path: path.to_owned(),
             frames: MAX_FRAMES,
+            budget: BUDGET,
             threshold: THRESHOLD,
         })
     }
@@ -574,7 +595,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            let long = self.room(&write, 2 * GROWTH)?;
+            let long = self.room(&write, WriteKind::Append)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -630,7 +651,7 @@ impl IntakeSpool {
     /// # The host's order
     ///
     /// 1. The host watches [`IntakeSpool::left`] of each source it feeds, or meets a producer's [`EXHAUSTED`],
-    ///    or meets a persistent, size-based `append` refusal ([`LOG_FULL`]).
+    ///    or meets a persistent, size-based `append` refusal ([`FILE_FULL`]).
     /// 2. It calls `replacement` on a handle of the newest spool.
     /// 3. It points every producer at the new spool, and each producer appends its kept arrival there under
     ///    the same key, so that every later append goes to the new spool.
@@ -717,10 +738,13 @@ impl IntakeSpool {
             return Err(PortError::new(PortErrorKind::Unavailable, detail));
         };
         let mut answer = body(connection);
-        if matches!(answer, Err(Fault::Full)) && connection.is_autocommit() {
+        if matches!(answer, Err(Fault::LogFull)) && connection.is_autocommit() {
             answer = match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
-                Ok(Checkpoint::Complete) => body(connection),
-                Ok(Checkpoint::Held) => Err(Fault::Full),
+                Ok(Checkpoint::Complete) => match body(connection) {
+                    Err(Fault::FileFull) => Err(Fault::LogFull),
+                    retried => retried,
+                },
+                Ok(Checkpoint::Held) => Err(Fault::LogFull),
                 Ok(Checkpoint::Failed(error)) => Err(Fault::Engine("truncate the log", error)),
                 Err(error) => Err(Fault::Engine(TIMEOUT, error)),
             };
@@ -766,23 +790,81 @@ impl IntakeSpool {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `room` checks, under the write lock and before the write's first statement, that the log beside
-    /// `spool.db` stays within the bound with the file's page count and `growth` frames more. An append
-    /// reserves twice `GROWTH`, so that after any append the bound admits, an acknowledgement's `GROWTH` fits
-    /// beside an empty log.
-    fn room(&self, write: &Connection, growth: u64) -> Result<bool, Fault> {
+    fn room(&self, write: &Connection, kind: WriteKind<'_>) -> Result<bool, Fault> {
+        const ROOM: &str = "check the log's room";
         let number = |sql| {
             let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
-            Ok(u64::try_from(found.map_err(Fault::engine("check the log's room"))?).unwrap_or(0))
+            found.map_err(Fault::engine(ROOM))
         };
-        let (page, pages) = (number("PRAGMA page_size")?, number("PRAGMA page_count")?);
+        let count = |sql| Ok(u64::try_from(number(sql)?).unwrap_or(0));
+        let damaged = || {
+            Fault::Open(OpenError::Failed {
+                step: ROOM,
+                code: 11,
+            })
+        };
+        let free_pages = || {
+            let free = i32::try_from(number("PRAGMA freelist_count")?).map_err(|_| damaged())?;
+            Ok(u64::from(free.cast_unsigned()))
+        };
+        let pages = count("PRAGMA page_count")?;
+        let more = match kind {
+            WriteKind::Append => {
+                let more = pages.saturating_add(2 * GROWTH);
+                if more > self.frames {
+                    return Err(Fault::FileFull);
+                }
+                if pages >= self.budget {
+                    let free = free_pages()?;
+                    if free.saturating_add(LAYOUT_PAGES) > pages {
+                        return Err(damaged());
+                    }
+                    if pages - free >= self.budget {
+                        return Err(Fault::FileFull);
+                    }
+                }
+                more
+            }
+            WriteKind::Ack {
+                name,
+                through,
+                acked,
+            } if pages > DRAIN => {
+                let covered: i64 = write
+                    .query_row(
+                        "SELECT count(*) FROM
+                         (SELECT 1 FROM delivery WHERE source = ?1 AND position <= ?2 LIMIT ?3)",
+                        params![name, through, through - acked + 1],
+                        |row| row.get(0),
+                    )
+                    .map_err(Fault::engine(ROOM))?;
+                if covered > through - acked {
+                    return Err(Fault::Damage);
+                }
+                let vacuum = count("PRAGMA auto_vacuum")?;
+                let reserve = if vacuum == 0 && count("PRAGMA secure_delete")? != 1 {
+                    DRAIN
+                } else if vacuum != 0 && pages > MAX_FRAMES - GROWTH {
+                    // Each pointer map covers at least 96 other pages. Full vacuum also relocates
+                    // live pages into free slots, including slots already free before the delete.
+                    let free = if vacuum == 1 { free_pages()? } else { 0 };
+                    let touched = (covered.unsigned_abs() + 1) * GROWTH;
+                    let bound = MAX_PAGES.div_ceil(96) + 8 * (free + touched);
+                    bound.clamp(DRAIN, pages)
+                } else {
+                    pages
+                };
+                reserve.saturating_add(GROWTH)
+            }
+            WriteKind::Ack { .. } => pages.saturating_add(GROWTH),
+        };
+        let page = count("PRAGMA page_size")?;
         let log = optional_metadata(&sidecar(&self.path, "-wal")).map_err(Fault::Open)?;
         let log = log.map_or(0, |log| log.len());
-        let more = pages.saturating_add(growth);
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
             return Ok(whole(page, log) >= self.threshold);
         }
-        Err(Fault::Full)
+        Err(Fault::LogFull)
     }
 
     /// The source's `(last, acked)`, `(B, B)` for a source with no row. A stored row keeps
@@ -880,11 +962,10 @@ impl Intake for IntakeSpool {
         })
     }
 
-    /// `ack` reads the acknowledged position without a transaction and returns at once where `through` stands
-    /// at or below it, so a repeat takes no write lock. Otherwise one write transaction reads the positions
-    /// again, refuses a `through` past the last position, and sets the acknowledged position and deletes the
-    /// deliveries at or below it. Where the log has no room for the write after a checkpoint that truncates it,
-    /// `ack` returns `Unavailable` with detail [`LOG_FULL`] and leaves positions unchanged.
+    /// Repeated acknowledgements return before taking the write lock.
+    /// An advancing acknowledgement updates the cursor and deletes the covered deliveries in one transaction.
+    /// If the reserve exceeds the available log space, `ack` attempts a truncating checkpoint.
+    /// A completed checkpoint permits one retry. A blocked checkpoint leaves the cursor and deliveries unchanged.
     /// The handle closes if rollback leaves the transaction open.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
@@ -906,7 +987,14 @@ impl Intake for IntakeSpool {
                 return Ok(((), false));
             }
             let name = source.as_str().as_bytes();
-            let long = self.room(&write, GROWTH)?;
+            let long = self.room(
+                &write,
+                WriteKind::Ack {
+                    name,
+                    through,
+                    acked,
+                },
+            )?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
@@ -1121,7 +1209,11 @@ fn entry(path: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<fs::Metadata, O
 }
 
 fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
-    match fs::symlink_metadata(path) {
+    #[cfg(not(test))]
+    use fs::symlink_metadata;
+    #[cfg(test)]
+    use tests::symlink_metadata;
+    match symlink_metadata(path) {
         Ok(found) => Ok(Some(found)),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
@@ -1131,8 +1223,10 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 }
 
 /// `sound` reads the entries at `path` by name and returns the lengths of `spool.db` and its log, 0 for an
-/// absent log. A file of zero or one byte is `ApplicationId { found: 0 }`, and a rollback journal, or a log that
-/// is no regular file, is `Failed` with its step and code 0.
+/// absent log. If `spool.db` has length 0 or 1 byte, `sound` returns `ApplicationId { found: 0 }`. For a
+/// rollback journal, a log of irregular file type, and a log or its index that is a regular file with more than
+/// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
+/// the log and its index.
 fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
     let length = entry(path, fs::Metadata::is_file)?.len();
     if length <= 1 {
@@ -1142,11 +1236,22 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
         let step = "find the spool file without a rollback journal";
         return Err(OpenError::Failed { step, code: 0 });
     }
+    let index = optional_metadata(&sidecar(path, "-shm"))?;
+    if index.is_some_and(|index| index.is_file() && has_second_link(&index)) {
+        return Err(OpenError::Failed { step: LOG, code: 0 });
+    }
     match optional_metadata(&sidecar(path, "-wal"))? {
         None => Ok((length, 0)),
-        Some(log) if log.is_file() => Ok((length, log.len())),
+        Some(log) if log.is_file() && !has_second_link(&log) => Ok((length, log.len())),
         Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
     }
+}
+
+/// A metadata read of the log or the index can report zero hard links when it races the engine's unlink at
+/// another connection's last close.
+fn has_second_link(entry: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    entry.nlink() > 1
 }
 
 /// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which
