@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,6 +32,10 @@ const IGNORING_STEP: &str =
 const LEVEL_KEEPING_STEP: &str =
     "CREATE TRIGGER meta_level_kept BEFORE UPDATE OF form_level ON meta
 WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(IGNORE); END;";
+
+const LEVEL_REFUSING_STEP: &str =
+    "CREATE TRIGGER meta_level_refused BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(ABORT, 'the level stays'); END;";
 
 const DEFERRED_VIOLATION: &str = "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
 CREATE TABLE child (parent INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) STRICT;
@@ -98,9 +102,42 @@ fn clock() -> HostClock {
     Arc::new(system_clock)
 }
 
+type Made = (PathBuf, PathBuf, (u64, u64));
+
+/// Each `MADE` entry stores `dir` as supplied, `FILE_NAME` under the canonicalized `dir`, and the device and
+/// inode of that file.
+static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+
+fn identity(path: &std::path::Path) -> (u64, u64) {
+    let found = fs::symlink_metadata(path).expect("read the store file's metadata");
+    (found.dev(), found.ino())
+}
+
+pub(super) fn record_file(dir: &std::path::Path, path: PathBuf, file: fs::Metadata) {
+    MADE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dir.to_owned(), path, (file.dev(), file.ino())));
+}
+
 fn connect(dir: &std::path::Path) -> Connection {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open the store file")
+    let recorded = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(named, ..)| named == dir)
+        .map(|(_, path, found)| (path.clone(), *found));
+    let (path, found) = recorded.expect("a recorded store file");
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(&path, flags).expect("open the store file");
+    assert_eq!(
+        identity(&path),
+        found,
+        "the store file's name holds the file the case made"
+    );
+    connection
 }
 
 type Row = (i64, Vec<u8>, i64, Vec<u8>);
@@ -188,6 +225,11 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
         .expect("make the store directory");
     let file = dir.join(FILE_NAME);
     let connection = Connection::open(&file).expect("create the store file");
+    record_file(
+        &dir,
+        fs::canonicalize(&file).expect("resolve the store file"),
+        fs::symlink_metadata(&file).expect("stat the store file"),
+    );
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("set 0600");
     connection
         .execute_batch("PRAGMA journal_mode = WAL")
@@ -735,6 +777,40 @@ fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
 }
 
 #[test]
+fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
+    let (dir, held) = store_with_rows("level-refused");
+    let steps = after_steps(&[LEVEL_REFUSING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let refused = OpenError::Failed {
+        step: PENDING_STEPS,
+        class: ErrorClass::Other,
+        code: rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
+    };
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(refused.clone()),
+        "the raise's own engine error carries the step text"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a refused raise"),
+        refused
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
+    remove(&dir);
+}
+
+#[test]
 fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
     for close_checkpoint in [false, true] {
         let dir = fresh(&format!("chunked-raise-{close_checkpoint}"));
@@ -763,6 +839,11 @@ fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
             )
             .expect("set the close checkpoint");
         let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+        assert_eq!(
+            state(&connect(&dir)).2.2,
+            2,
+            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 2"
+        );
         drop(store);
         let len = fs::metadata(dir.join(FILE_NAME))
             .expect("read the main file's length")
@@ -844,6 +925,28 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
         })
     );
     drop(connection);
+    fs::remove_file(&main).expect("remove the long name");
+    remove(&dir);
+}
+
+#[test]
+fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("long-journal-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join("s".repeat(252));
+    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    let code = fs::symlink_metadata(super::sidecar(&main, "-journal"))
+        .expect_err("a journal name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    assert_eq!(
+        super::preflight(&main),
+        Err(OpenError::Failed {
+            step: "refuse a rollback journal beside the store file",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
     fs::remove_file(&main).expect("remove the long name");
     remove(&dir);
 }

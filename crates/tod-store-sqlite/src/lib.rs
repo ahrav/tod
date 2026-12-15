@@ -189,6 +189,12 @@ impl SqliteStore {
             .map_err(OpenError::io("set the store file's mode"))?;
         file.sync_all()
             .map_err(OpenError::io("sync the store file"))?;
+        #[cfg(test)]
+        tests::record_file(
+            dir,
+            path.clone(),
+            file.metadata().expect("stat the created file"),
+        );
         drop(file);
         let connection = open_file(&path)?;
         set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
@@ -613,6 +619,8 @@ fn check(
     const APPLICATION_ID: &str = "PRAGMA main.application_id";
     const USER_VERSION: &str = "PRAGMA main.user_version";
     const JOURNAL_MODE: &str = "PRAGMA main.journal_mode";
+    const SOLE_META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1 \
+                             AND NOT EXISTS (SELECT 1 FROM main.meta WHERE id <> 1)";
     layout::probe(connection).map_err(OpenError::engine("read the schema"))?;
     check_length(connection, main)?;
     let application_id: i64 = scalar(connection, APPLICATION_ID, "read the application id")?;
@@ -644,7 +652,7 @@ fn check(
         return Err(OpenError::Schema);
     }
     let meta = connection
-        .query_row(META, [], |row| {
+        .query_row(SOLE_META, [], |row| {
             Ok(match (row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?) {
                 (ValueRef::Integer(layout), ValueRef::Integer(level), ValueRef::Integer(mark))
                     if layout == user_version && level >= 1 && mark >= 0 =>

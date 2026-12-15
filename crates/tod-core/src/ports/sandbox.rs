@@ -1,7 +1,7 @@
 //! `Sandbox` runs a command as a job of a compute instance under the correlation id of the wait that its result
 //! settles; `Submitted` states the repeat rule, and `probe` keeps a failed reach apart from a gone resource.
 //!
-//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
+//! `Ports::sandbox` holds it, and `run_tool` submits each tool call's job through it.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;

@@ -114,7 +114,7 @@ its close checkpoint off reads the level and the cells, a plain `open` runs on t
 cells equal those of a store raised with no kill. The raise child counts the commit hook's firings across
 `from_connection`, and the parent requires 1, so the raise commits in one write transaction; the leg of `migrate` in
 `migrate_judges_the_store_under_the_write_lock` shows that the migration itself raises a lowered store, and
-`a_raise_that_leaves_the_level_below_this_binary_s_rolls_back` shows that the last check refuses a raise that left the
+`a_raise_that_leaves_the_level_below_this_binary_s_is_refused` shows that the last check refuses a raise that left the
 level at 1. These are process kills: no case cuts power. The raise's durability across power loss rests on the
 engine's `synchronous=FULL`, on the adapter's checked directory sync after the raise's `COMMIT`, which covers the
 log's name where the call's first read made the log, as

@@ -3,10 +3,10 @@ use tod_core::message::{self, is_owner_bound};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    ContentHash, CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Scope,
-    ScopeId, Task, TaskId, TaskState,
+    ContentHash, Key, Operation, OperationId, OperationState, Receipt, Scope, ScopeId, Task,
+    TaskId, TaskState,
 };
-use tod_core::verbs::{EffectRequest, Lease, Question};
+use tod_core::verbs::{EffectRequest, Lease};
 
 use crate::entries::{self, Place, Reply};
 use crate::gate::{Admission, admission, expect_of};
@@ -90,7 +90,7 @@ fn settle(
 
 impl Kernel {
     /// Creates the operation `Intended` in a fenced commit, or returns the id the same action already has.
-    /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
+    /// A new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again. A request
     /// to `owner` stores the envelope, and `payload_hash` names it. Where this call plans a new or replacement
@@ -104,7 +104,9 @@ impl Kernel {
     ///
     /// If an `Intended` row has fewer than `1 + SEND_VERSIONS` versions left and `repeats` matches the request
     /// to the row, `request_effect` returns the row's id without a commit when both task reads yield the same
-    /// version.
+    /// version. For a stored operation row, `request_effect` returns `OutOfRange` from `plan_effect` only when
+    /// the task row and the operation row match the versions the plan read; if either version changed,
+    /// `request_effect` plans again from new reads.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -125,7 +127,17 @@ impl Kernel {
             if task.state != TaskState::Running {
                 return Err(KernelError::IllegalTransition);
             }
-            let Some((operation, expect)) = self.plan_effect(&task, &request, current)? else {
+            let held = current.as_ref().map(|(_, expect)| *expect);
+            let planned = self.plan_effect(&task, &request, current);
+            if let (Err(KernelError::OutOfRange), Some(Expect::Version(held))) = (&planned, held)
+                && !self.unchanged(&[
+                    (Key::Task(task.id), Some(version)),
+                    (Key::Operation(id), Some(held)),
+                ])?
+            {
+                return Ok(Plan::Retry);
+            }
+            let Some((operation, expect)) = planned? else {
                 return self.answer_under(task.id, version, Ok(id));
             };
             let transaction = Transaction::new()
@@ -237,7 +249,8 @@ impl Kernel {
     }
 
     /// When fewer than `1 + SEND_VERSIONS` versions remain, a matching `held` operation lets `plan_effect`
-    /// return `Ok(None)`. For an `owner` request, `repeats` hashes the envelope it builds.
+    /// return `Ok(None)`. For an `owner` request, `repeats` hashes the envelope it builds. `repeats` returns
+    /// `false` for a `held` operation of another task, scope or destination before it reads the scope row.
     fn repeats(
         &self,
         task: &Task,
@@ -246,7 +259,10 @@ impl Kernel {
     ) -> Result<bool, KernelError> {
         let same = (held.task, held.scope, &held.destination)
             == (task.id, task.scope, &request.destination);
-        let names = |bytes: &[u8]| same && held.payload_hash == ContentHash::of(bytes);
+        if !same {
+            return Ok(false);
+        }
+        let names = |bytes: &[u8]| held.payload_hash == ContentHash::of(bytes);
         if !is_owner_bound(&request.destination) {
             return Ok(names(&request.payload));
         }
@@ -312,11 +328,7 @@ impl Kernel {
     }
 
     fn mark(&self, lease: &Lease, id: OperationId) -> Result<Plan<Mark>, KernelError> {
-        let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        if held.0.state == TaskState::Cancelled {
-            return Err(KernelError::TaskCancelled);
-        }
-        let (task, task_version) = self.fenced(lease, held)?;
+        let (task, task_version) = self.lease_held(lease)?;
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
         if operation.task != task.id || operation.compartment != task.compartment {
             return Err(KernelError::WrongTask);
@@ -552,20 +564,6 @@ impl Kernel {
             self.reconcile(id)?;
         }
         Ok(())
-    }
-}
-
-#[expect(
-    unused_variables,
-    reason = "ask_person stays NotBuilt through the reference kernel and reads no parameter"
-)]
-impl Kernel {
-    pub fn ask_person(
-        &self,
-        lease: &Lease,
-        question: Question,
-    ) -> Result<CorrelationId, KernelError> {
-        Err(KernelError::NotBuilt)
     }
 }
 

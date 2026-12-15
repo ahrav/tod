@@ -6,10 +6,12 @@ use tod::cli;
 use tod::operator::{self, Exit};
 use tod::stores;
 use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::InMemoryDestination;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::InMemoryIntake;
 use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::Timestamp;
 
@@ -32,6 +34,7 @@ fn main() -> ExitCode {
                 // entropy needs host ports in their place first, and one that claims a lease needs a worker id
                 // that tells claimants apart, which the fixed id of `operator::run` does not. No command calls
                 // the model stand-in.
+                let compute = Arc::new(InMemoryCompute::default());
                 let ports = Ports {
                     record_store: Arc::new(stores.records),
                     blob_store: Arc::new(stores.blobs),
@@ -39,6 +42,8 @@ fn main() -> ExitCode {
                     entropy: Arc::new(InMemoryEntropy::new(0)),
                     intake: Arc::new(InMemoryIntake::new()),
                     destination: Arc::new(InMemoryDestination::new()),
+                    sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+                    compute,
                     model_access: Arc::new(InMemoryModelAccess::default()),
                 };
                 operator::run(&command, &ports, &mut out, &mut err)

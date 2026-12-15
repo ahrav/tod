@@ -1,4 +1,4 @@
-use super::{FormError, decode, encode, whole};
+use super::{FORM_LEVEL, FormError, decode, encode, whole};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::ports::record_store::{Record, RecordKind};
 use crate::records::text::tests::HIDDEN;
@@ -214,6 +214,7 @@ fn full(kind: RecordKind) -> Record {
             task.lease_expires_at = Some(at(300));
             task.exposed = true;
             task.read_private = true;
+            task.woken = true;
         }
         Record::Wait(_) => unreachable!("a wait has no optional field and no list"),
         Record::Operation(operation) => {
@@ -438,12 +439,12 @@ goldens! {
         28292a2b2c2d2e2f01015461736b20696420303030303030303601436f727265\
         6c6174696f6e203030303853636f70652069642030303030303031436f6d7061\
         72746d656e742030303033c801020206696e74616b65";
-    task_plain: Task, plain, "015461736b206964203030303030303036000000000000000053636f70652069\
-        642030303030303031436f6d706172746d656e742030303033c80101";
+    task_plain: Task, plain, "015461736b20696420303030303030303600000000000000000053636f706520\
+        69642030303030303031436f6d706172746d656e742030303033c80101";
     task_full: Task, full, "015461736b206964203030303030303036015461736b20696420303030303030\
         3037015375626a65637420696420303030313101576f726b6572206964203030\
-        30303135040101ac02010153636f70652069642030303030303031436f6d7061\
-        72746d656e742030303033c80101";
+        30303135040101ac0201010153636f70652069642030303030303031436f6d70\
+        6172746d656e742030303033c80101";
     wait_plain: Wait, plain, "01436f7272656c6174696f6e20303030385461736b2069642030303030303030\
         3600f403000053636f70652069642030303030303031436f6d706172746d656e\
         742030303033c80101";
@@ -561,11 +562,14 @@ fn every_body() -> impl Iterator<Item = (RecordKind, Vec<u8>)> {
 }
 
 fn filled(kind: RecordKind, shape: &str) -> Record {
-    let mut record = if shape == "plain" {
+    with_fill(if shape == "plain" {
         plain(kind)
     } else {
         full(kind)
-    };
+    })
+}
+
+fn with_fill(mut record: Record) -> Record {
     match &mut record {
         Record::Event(event) => event.delivered_by = DeliveredBy::Unrecorded,
         Record::TraceEntry(entry) => {
@@ -709,6 +713,98 @@ fn a_level_1_body_is_judged_at_level_1() {
             );
         }
     }
+}
+
+#[test]
+fn a_level_1_body_is_refused_by_its_first_broken_rule() {
+    use super::MAX_BODY_LEN;
+    for (kind, shape, golden) in LEVEL_1_GOLDENS {
+        let body = hex(golden);
+        let last = body.len() - 1;
+        let long = [&[1][..], &[0; MAX_BODY_LEN]].concat();
+        assert_eq!(
+            decode(kind, &long),
+            Err(FormError::TooLarge),
+            "tag 1 and {MAX_BODY_LEN} zero bytes, {kind:?} {shape}"
+        );
+        let mut followed = body.clone();
+        followed.resize(MAX_BODY_LEN, 0);
+        assert_eq!(
+            decode(kind, &followed),
+            Err(FormError::TrailingBytes),
+            "{MAX_BODY_LEN} bytes are read, {kind:?} {shape}"
+        );
+        followed.push(0);
+        assert_eq!(
+            decode(kind, &followed),
+            Err(FormError::TooLarge),
+            "one byte past the bound, {kind:?} {shape}"
+        );
+        let later = replaced(&body, last, &[2]);
+        let mismatch = FormError::TagMismatch {
+            kind,
+            tag: 1,
+            body: 2,
+        };
+        assert_eq!(
+            decode(kind, &[&later[..], &[0]].concat()),
+            Err(FormError::TrailingBytes),
+            "a trailing byte behind version 2 under tag 1, {kind:?} {shape}"
+        );
+        assert_eq!(
+            decode(kind, &replaced(&later, 0, &[0x81, 0x00])),
+            Err(mismatch),
+            "a padded tag 1 over version 2, {kind:?} {shape}"
+        );
+        assert_eq!(
+            decode(kind, &replaced(&body, last, &[0x82, 0x00])),
+            Err(mismatch),
+            "a padded version 2 under tag 1, {kind:?} {shape}"
+        );
+    }
+}
+
+fn level_1_event_of(count: usize) -> (Vec<u8>, Record) {
+    let (kind, shape, golden) = LEVEL_1_GOLDENS[0];
+    assert_eq!((kind, shape), (RecordKind::Event, "plain"));
+    let body = hex(golden);
+    let list_at = 26;
+    let Record::Event(plain) = filled(kind, shape) else {
+        unreachable!("an event fills to an event");
+    };
+    assert_eq!(
+        body[..list_at],
+        stored(&(1u64, &plain.id, &plain.delivery_id)),
+        "the subject list follows the tag, the id and the delivery id"
+    );
+    assert_eq!(body[list_at], 0, "the plain golden's subject list is empty");
+    let subjects = vec![subject_id(); count];
+    let longer = replaced(&body, list_at, &stored(&subjects));
+    (longer, Record::Event(Event { subjects, ..plain }))
+}
+
+#[test]
+fn a_level_1_event_body_at_the_bound_reads_and_its_record_is_too_large() {
+    use super::MAX_BODY_LEN;
+    const AT_BOUND: usize = 65_529;
+    let (body, record) = level_1_event_of(AT_BOUND);
+    assert_eq!(body.len(), MAX_BODY_LEN);
+    assert!(
+        decode(RecordKind::Event, &body).as_ref() == Ok(&record),
+        "a level 1 event body of {MAX_BODY_LEN} bytes fills to its record"
+    );
+    assert_eq!(encode(&record), Err(FormError::TooLarge));
+    assert_eq!(record.validate_body(), Err(FormError::TooLarge));
+    let (under, record) = level_1_event_of(AT_BOUND - 1);
+    assert!(
+        decode(RecordKind::Event, &under).as_ref() == Ok(&record),
+        "a level 1 event body one subject below the bound fills to its record"
+    );
+    let raised = encode(&record).expect("the level 2 body stands under the bound");
+    assert_eq!(raised.len(), under.len() + 1);
+    let (over, _) = level_1_event_of(AT_BOUND + 1);
+    assert_eq!(over.len(), MAX_BODY_LEN + 16);
+    assert_eq!(decode(RecordKind::Event, &over), Err(FormError::TooLarge));
 }
 
 #[test]
@@ -1318,6 +1414,7 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
             lease_expires_at: set(2).then(|| at(d.number())),
             exposed: d.below(2) == 1,
             read_private: d.below(2) == 1,
+            woken: d.below(2) == 1,
             scope,
             compartment,
             created_at: created,
@@ -1537,6 +1634,7 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             lease_expires_at,
             exposed: _,
             read_private: _,
+            woken: _,
             scope: _,
             compartment: _,
             created_at: _,
@@ -1700,6 +1798,55 @@ fn seeded_records_round_trip() {
                 0 < set && set < seen.len(),
                 "{kind:?} field {field} is set in {set} records"
             );
+        }
+    }
+}
+
+fn lowered(kind: RecordKind, level_2: &[u8]) -> Vec<u8> {
+    let fill = fill_bytes(kind);
+    let end = level_2.len() - fill.len();
+    assert_eq!(level_2[end..], fill, "{kind:?} ends in the fill's bytes");
+    assert_eq!(
+        (level_2[0], level_2[end - 1]),
+        (2, 2),
+        "{kind:?} holds tag 2 and version 2"
+    );
+    [&[1][..], &level_2[1..end - 1], &[1]].concat()
+}
+
+#[test]
+fn seeded_level_1_bodies_read_through_the_fill() {
+    for (kind, _, golden) in LEVEL_1_GOLDENS {
+        let body = hex(golden);
+        assert_eq!(lowered(kind, &raised(kind, &body)), body, "{kind:?}");
+    }
+    for kind in [RecordKind::Event, RecordKind::TraceEntry] {
+        let (mut costs, mut times, mut longest) = (0, 0, 0);
+        for seed in SEEDS {
+            naming(&format!("{kind:?} seed {seed}"), || {
+                let record = with_fill(seeded(kind, seed));
+                let level_2 = encode(&record).expect("a seeded record with the fill encodes");
+                let level_1 = lowered(kind, &level_2);
+                assert_eq!(decode(kind, &level_1).as_ref(), Ok(&record));
+                assert_eq!(raised(kind, &level_1), level_2);
+                match &record {
+                    Record::Event(event) => {
+                        times += usize::from(event.created_at.as_millis() > u64::from(u32::MAX));
+                        longest = longest.max(event.subjects.len());
+                    }
+                    Record::TraceEntry(entry) => {
+                        costs += usize::from(entry.cost.billionths() > u64::from(u32::MAX));
+                        times += usize::from(entry.created_at.as_millis() > u64::from(u32::MAX));
+                    }
+                    other => unreachable!("{:?} is seeded as its own kind", other.kind()),
+                }
+            });
+        }
+        assert!(times >= 1, "{kind:?}: a time past 32 bits at {times} seeds");
+        if kind == RecordKind::Event {
+            assert!(longest >= 3, "the longest subject list holds {longest}");
+        } else {
+            assert!(costs >= 1, "a cost past 32 bits at {costs} seeds");
         }
     }
 }
@@ -2150,6 +2297,13 @@ fn encode_refuses_a_record_off_the_level() {
         RecordKind::ALL.map(|kind| kind.level().get()),
         [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1]
     );
+}
+
+#[test]
+fn the_form_level_is_the_highest_level_of_a_kind() {
+    let levels = RecordKind::ALL.map(|kind| kind.level().get());
+    assert_eq!(levels.into_iter().max(), Some(FORM_LEVEL.get()));
+    assert_eq!(FORM_LEVEL.get(), 2);
 }
 
 fn stored<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
@@ -2781,7 +2935,9 @@ fn decodes_to_its_own_body(case: &str, kind: RecordKind, bytes: &[u8]) {
     if let Ok(record) = decoded {
         assert_eq!(record.kind(), kind, "{case} as {kind:?}");
         let own = if u64::from(bytes[0]) < kind.level().get() {
-            raised(kind, bytes)
+            let own = raised(kind, bytes);
+            assert_eq!(lowered(kind, &own), bytes, "{case} as {kind:?}");
+            own
         } else {
             bytes.to_vec()
         };
