@@ -1461,9 +1461,13 @@ mod acceptance {
     mod p5 {
         use super::super::*;
 
-        fn model_hand(world: &World, max_output: u32) -> (Hand, TaskId) {
-            let seed = tod_seed();
-            let mut policy = policy(&mut Stream::new(seed, "model_authority"));
+        fn model_hand(
+            world: &World,
+            seed: u64,
+            draws: &mut Stream,
+            max_output: u32,
+        ) -> (Hand, TaskId) {
+            let mut policy = policy(draws);
             policy.max_output = max_output;
             world.set_cap(ROOMY);
             let task = world.task("model-authority");
@@ -1487,13 +1491,15 @@ mod acceptance {
 
         #[test]
         fn model_authority_takeover_before_send() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_takeover_before_send");
             for (stage, label) in [None, Some(TraceLabel::Input), Some(TraceLabel::Request)]
                 .into_iter()
                 .enumerate()
             {
                 let mut world = World::new();
                 let returned = world.keep_answers();
-                let (mut hand, task) = model_hand(&world, 16);
+                let (mut hand, task) = model_hand(&world, seed, &mut draws, 16);
                 let mut replace = Some(handoff(&world, task));
                 hand.store.record_commits(move |tx| {
                     if tx.puts().iter().any(|put| match put.record() {
@@ -1546,9 +1552,11 @@ mod acceptance {
 
         #[test]
         fn model_authority_changes_during_call() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_changes_during_call");
             for takeover in [false, true] {
                 let world = World::new();
-                let (mut hand, task) = model_hand(&world, 16);
+                let (mut hand, task) = model_hand(&world, seed, &mut draws, 16);
                 let change: Hook = if takeover {
                     Box::new(handoff(&world, task))
                 } else {
@@ -1593,9 +1601,11 @@ mod acceptance {
 
         #[test]
         fn model_authority_budget_edit_preserves_reply_grant() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_budget_edit_preserves_reply_grant");
             let mut world = World::new();
             let returned = world.keep_answers();
-            let (mut hand, task) = model_hand(&world, 16);
+            let (mut hand, task) = model_hand(&world, seed, &mut draws, 16);
             let mut scope = world
                 .rig
                 .scope_record(world.rig.scope, None, &[world.rig.scope]);
@@ -1620,9 +1630,11 @@ mod acceptance {
 
         #[test]
         fn model_authority_revoked_at_final_observation() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_revoked_at_final_observation");
             for outgoing in [true, false] {
                 let world = World::new();
-                let (mut hand, task) = model_hand(&world, 16);
+                let (mut hand, task) = model_hand(&world, seed, &mut draws, 16);
                 let id = world.rig.scope;
                 let scope = world.rig.scope_record(id, None, &[]);
                 let mut revoke = Some(peer_put(&world.rig, Record::Scope(scope)));
@@ -1659,11 +1671,13 @@ mod acceptance {
 
         #[test]
         fn model_authority_checks_whole_scope_chain() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_checks_whole_scope_chain");
             use tod_core::ports::record_store::TRANSACTION_BOUND;
 
             for extra in [0, 1] {
                 let world = World::new();
-                let (mut hand, _) = model_hand(&world, 16);
+                let (mut hand, _) = model_hand(&world, seed, &mut draws, 16);
                 let rig = &world.rig;
                 let mut parent = None;
                 for _ in 0..TRANSACTION_BOUND - 9 + extra {
@@ -1689,7 +1703,8 @@ mod acceptance {
         #[test]
         fn model_authority_follows_a_parent_scope_alone() {
             let seed = tod_seed();
-            let mut policy = policy(&mut Stream::new(seed, "model_authority"));
+            let name = "model_authority_follows_a_parent_scope_alone";
+            let mut policy = policy(&mut Stream::new(seed, name));
             policy.max_output = 16;
             let mut world = World::new();
             let returned = world.keep_answers();
@@ -1858,12 +1873,15 @@ mod acceptance {
 
         #[test]
         fn model_authority_reply_fits_encoded_frame() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_reply_fits_encoded_frame");
             for extra in [0, 1] {
                 let mut world = World::new();
                 world.model = Arc::new(FullAnswer(world.model.clone()));
                 let returned = world.keep_answers();
                 let len = MAX_FRAME_BODY_LEN - 4 + extra;
-                let (mut hand, task) = model_hand(&world, len.try_into().unwrap());
+                let (mut hand, task) =
+                    model_hand(&world, seed, &mut draws, len.try_into().unwrap());
                 turn(hand.did(), RequestKind::ModelCall);
                 let outputs = payloads(&world, task, TraceLabel::Output);
                 assert_eq!(outputs[0].len(), len);
@@ -1897,12 +1915,18 @@ mod acceptance {
         /// its whole output, the hold settles at the answer's cost, and the task stays `Running` under its lease.
         #[test]
         fn model_refused_answer_past_the_frame_ends_answer_failed() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(
+                seed,
+                "model_refused_answer_past_the_frame_ends_answer_failed",
+            );
             for extra in [0, 1] {
                 let mut world = World::new();
                 world.model = Arc::new(FullAnswer(world.model.clone()));
                 let returned = world.keep_answers();
                 let len = MAX_FRAME_BODY_LEN - 4 + extra;
-                let (mut hand, task) = model_hand(&world, len.try_into().unwrap());
+                let (mut hand, task) =
+                    model_hand(&world, seed, &mut draws, len.try_into().unwrap());
                 let stand_in = world.rig.ports.model_access();
                 stand_in.shape_next(AnswerShape {
                     stop: Some(StopReason::Refused),
@@ -2629,11 +2653,22 @@ mod acceptance {
         /// The test expects `Some(Contended)` when the scope's row moves into the page behind the cursor.
         #[test]
         fn row_keys_behind_a_cursor_run_the_read_check_of_a_first_page() {
+            let seed = tod_seed();
+            let name = "row_keys_behind_a_cursor_run_the_read_check_of_a_first_page";
+            let mut draws = Stream::new(seed, name);
+            let pairs = draws.between(3, 6);
+            let width = usize::try_from(pairs).unwrap();
+            let cursors = [
+                0,
+                1 + draws.index(width),
+                1 + width + draws.index(width),
+                1 + 2 * width,
+            ];
             let world = World::new();
             let task = world.task("resumed");
             let (row, _) = world.rig.task(task);
             let (mut operations, mut waits) = (Vec::new(), Vec::new());
-            for n in 0..3 {
+            for n in 0..pairs {
                 let operation = confirmed_operation(&world, &row, n);
                 operations.push(operation.key());
                 world.rig.put(operation);
@@ -2646,7 +2681,6 @@ mod acceptance {
             let events = pending_of(&world, task);
             assert_eq!(events.len(), 1, "the task's goal event");
             let parts = [vec![Key::Task(task)], operations, waits, events];
-            let cursors = [0, 1, 4, 7];
             let listed = parts.concat();
             let mut asks = vec![Ask::Fixed(RunRequest::RowKeys { after: None })];
             for at in cursors {
@@ -2707,6 +2741,10 @@ mod acceptance {
         /// The test expects the task key first, followed by each part in key order.
         #[test]
         fn row_keys_list_each_part_in_key_order_whatever_the_rows_states() {
+            let seed = tod_seed();
+            let name = "row_keys_list_each_part_in_key_order_whatever_the_rows_states";
+            let mut draws = Stream::new(seed, name);
+            let (first_op, first_wait) = (draws.index(5), draws.index(4));
             let world = World::new();
             let task = world.task("mixed");
             let (row, _) = world.rig.task(task);
@@ -2728,7 +2766,7 @@ mod acceptance {
                 let Record::Operation(mut operation) = confirmed_operation(&world, &row, n) else {
                     unreachable!("a confirmed operation is an operation");
                 };
-                operation.state = op_states[n as usize % op_states.len()];
+                operation.state = op_states[(n as usize + first_op) % op_states.len()];
                 operations.push(Key::Operation(operation.id));
                 world.rig.put(Record::Operation(operation));
             }
@@ -2736,7 +2774,7 @@ mod acceptance {
                 let Record::Wait(mut wait) = padded_wait(&world, &row, 0) else {
                     unreachable!("a padded wait is a wait");
                 };
-                wait.state = wait_states[n % wait_states.len()];
+                wait.state = wait_states[(n + first_wait) % wait_states.len()];
                 waits.push(Key::Wait(wait.correlation_id));
                 world.rig.put(Record::Wait(wait));
             }
@@ -2784,6 +2822,9 @@ mod acceptance {
 
         #[test]
         fn row_keys_list_the_pending_events_of_the_task_alone() {
+            let seed = tod_seed();
+            let name = "row_keys_list_the_pending_events_of_the_task_alone";
+            let more = Stream::new(seed, name).between(0, 3);
             let world = World::new();
             let rig = &world.rig;
             let goal = rig.take_in(arrival("membership"));
@@ -2796,7 +2837,10 @@ mod acceptance {
                 rig.put(Record::Event(event));
                 id
             };
-            let stays = bound("stays", EventStatus::Pending);
+            let mut stays = vec![goal, bound("stays", EventStatus::Pending)];
+            for n in 0..more {
+                stays.push(bound(&format!("stays-{n}"), EventStatus::Pending));
+            }
             let leaves = bound("leaves", EventStatus::Pending);
             let handled = bound("handled", EventStatus::Handled);
             let sorted = |ids: &[EventId]| {
@@ -2805,9 +2849,10 @@ mod acceptance {
                 keys
             };
             let continued = rig.correlation();
-            let before = [vec![Key::Task(task)], sorted(&[goal, stays, leaves])].concat();
+            let pending = [stays.clone(), vec![leaves]].concat();
+            let before = [vec![Key::Task(task)], sorted(&pending)].concat();
             let own = vec![Key::Task(task), Key::Wait(continued)];
-            let after = [own, sorted(&[goal, stays])].concat();
+            let after = [own, sorted(&stays)].concat();
             let cursor = Key::Event(handled);
             let follows = before[1..].iter().filter(|key| **key > cursor).cloned();
             let follows: Vec<Key> = follows.collect();
