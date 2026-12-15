@@ -621,6 +621,11 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
                         (held.lease_holder, held.lease_expires_at) = (claimant, None);
                     }
                 }
+                let repair = (put == Nested::NoExpiry).then(|| {
+                    let mut lapsed = held.clone();
+                    lapsed.lease_expires_at = Some(Timestamp::from_millis(now - 1));
+                    Transaction::new().put(Record::Task(lapsed), Expect::Version(row.version() + 1))
+                });
                 let put =
                     Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
                 let ports = crate::ports::slot_ports(slot, adapters, engine).0;
@@ -628,6 +633,13 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
                 let armed = run.core().granted.is_some();
                 let behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
                 hold(&sink, "seen").behind = Some((armed, behind));
+                if let Some(repair) = repair {
+                    let lapsed = ports.record_store.commit(repair);
+                    lapsed.expect("the put of a passed expiry applies, and a claim takes that row");
+                    let armed = armed || run.core().granted.is_some();
+                    let behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
+                    hold(&sink, "seen").behind = Some((armed, behind));
+                }
             }
             _ => {}
         }

@@ -1,6 +1,7 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
 //! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
 //! `Entropy::next_u128` each count toward the run bound through `Engine::local` before calling their adapter.
+//! `Sandbox` and `Compute` call their adapters directly.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -614,6 +615,9 @@ pub fn slot_ports(
         entropy: wrapped(&gate, inner.entropy),
         intake: wrapped(&gate, inner.intake),
         destination: wrapped(&gate, adapters),
+        sandbox: inner.sandbox,
+        compute: inner.compute,
+        model_access: inner.model_access,
     };
     (ports, gate)
 }
