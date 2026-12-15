@@ -56,6 +56,9 @@ struct Flight {
     commit_attempts: u32,
     /// The lease's token differed from its task's stored token at the start mark.
     stale: bool,
+    /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
+    /// the start mark. Otherwise, `completion_pending` is `false`.
+    completion_pending: bool,
 }
 
 /// Episode 2's watch over the stale holder's verb, from the other slot's claim to the verb's end.
@@ -905,6 +908,8 @@ impl Engine for Run {
             return Grant::Crash;
         }
         self.push_ready();
+        let flight = self.core().flights.get(&slot).map(|f| f.completion_pending);
+        let completion_pending = flight.unwrap_or(false);
         let mark = self
             .core()
             .flights
@@ -922,7 +927,13 @@ impl Engine for Run {
         let delivery = matches!(verb, Some(Verb::Dispatch(_))) && call.method == Method::Deliver;
         let cancel_planned = delivery && lease.is_some_and(|lease| self.cancel_planned(lease.task));
         let defines = verb.zip(lease).and_then(|(verb, lease)| {
-            witness::defines(verb, lease, call, &|key| self.world.stored(key))
+            witness::defines(
+                verb,
+                lease,
+                call,
+                &|key| self.world.stored(key),
+                completion_pending,
+            )
         });
         let now = self.world.store_time();
         let instants = if delay { self.instants() } else { Vec::new() };
@@ -1139,6 +1150,12 @@ impl Engine for Run {
                 .task(lease.task)
                 .is_none_or(|task| task.fencing_token != lease.token)
         });
+        let completion_pending = match (verb, lease) {
+            (Verb::RegisterWait(wait), Some(lease)) => {
+                witness::pending_completion(&self.world, *wait, lease)
+            }
+            _ => false,
+        };
         let mut core = self.core();
         let flight = Flight {
             mark: Mark {
@@ -1150,6 +1167,7 @@ impl Engine for Run {
             has_applied: false,
             commit_attempts: 0,
             stale,
+            completion_pending,
         };
         core.flights.insert(slot, flight);
     }
