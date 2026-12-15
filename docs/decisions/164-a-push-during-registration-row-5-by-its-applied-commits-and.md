@@ -38,8 +38,10 @@ by `row5.early` lost theirs, at seeds 30 and 47 of `sim::i3::`; the sweep's line
 
 **A park with no open wait.** In the fault phase the run step offers a park once every row of the lease's task
 is handled and no wait of the task stands `Open`. The call is legal and a correct kernel refuses it with
-`IllegalTransition`. The role fails the step as `unclassified-error` where the park is answered `Ok` or the
-stored task reads `Waiting` behind the call, so a park that applied with its reply lost fails as well.
+`IllegalTransition`. The role fails the step as `unclassified-error` where the park is answered `Ok`, where the
+stored task reads `Waiting` behind the call, or where it reads `Pending` under the lease's token and the slot's
+view read it `Running`: since ticket 174 a park of a task whose `woken` bit is set stores `Pending`. A park that
+applied with its reply lost fails in either stored form.
 `park.no_open_wait` counts an `IllegalTransition` answer behind which the task reads `Running`; a task that
 another slot cancelled or finished inside the call counts nothing and fails nothing. The attempt rests until a
 record changes, as every attempt of the rig does. The sweep asks the counter in each of the three wait cases:
