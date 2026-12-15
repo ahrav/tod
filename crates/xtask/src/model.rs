@@ -779,6 +779,7 @@ mod tests {
     #[test]
     fn the_apalache_probe_reads_the_launcher_of_the_pinned_distribution_in_the_quint_home() {
         let home = fresh("home");
+        std::fs::create_dir(&home).unwrap();
         let bin = home.join("apalache-dist-0.63.0/apalache/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let absent = Some("apalache absent".to_string());
@@ -904,12 +905,17 @@ mod tests {
     #[test]
     fn the_scratch_directory_goes_on_unwinding_and_after_a_failed_step_and_a_replacement_stays() {
         let path = fresh("unwind");
-        let made = path.clone();
+        let scratch = Scratch::new(path.clone()).unwrap();
+        assert!(path.join("tmp").is_dir());
         let unwound = std::panic::catch_unwind(move || {
-            let _scratch = Scratch::new(made).unwrap();
+            let _scratch = scratch;
             panic!("unwinding with the scratch directory held");
         });
-        assert!(unwound.is_err());
+        let payload = unwound.expect_err("the closure panics");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"unwinding with the scratch directory held")
+        );
         assert!(!path.exists());
         let path = fresh("partial");
         let failed = Scratch::make(path.clone(), "tmp/missing/inner").err();
@@ -952,6 +958,7 @@ mod tests {
     #[test]
     fn a_link_followed_by_a_parent_step_names_the_physical_directory() {
         let base = fresh("hop");
+        std::fs::create_dir(&base).unwrap();
         std::fs::create_dir_all(base.join("a/b")).unwrap();
         std::os::unix::fs::symlink(base.join("a/b"), base.join("link")).unwrap();
         let scratch = Scratch::new(base.join("link/../made")).unwrap();
@@ -1081,6 +1088,7 @@ mod tests {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         assert_eq!(model_cause(&checkout), None);
         let base = fresh("models");
+        std::fs::create_dir(&base).unwrap();
         let root = |name: &str| {
             let root = base.join(name);
             std::fs::create_dir_all(root.join("quint")).unwrap();

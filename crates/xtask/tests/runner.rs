@@ -580,22 +580,138 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     assert_eq!(record_bytes(), record);
 }
 
-/// A full run's standard output holds the lane lines `lanes`, then the digest record's lines. These compare the
-/// checkout's own record, so they read current or stale by the tree, and the status follows them: `lane_status`
-/// beside `formal: digests current`, 1 beside stale lines. This is a smoke check of a full run's shape: the
-/// ordinary tests take no part in the record's currency, and the unit tests of `formal::run` hold the record
-/// lines, their order and their status over a temporary tree.
+/// On stdout, `lanes` precedes the digest status: a current marker or one or more stale diagnostics. A full run
+/// exits with `lane_status` when the digest record is current. A stale record yields exit status 1; each stale
+/// line names a key from the checkout's record.
 fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
     let out = String::from_utf8_lossy(&output.stdout);
     let rest = out.strip_prefix(lanes).unwrap_or_else(|| panic!("{out}"));
     let current = rest == "formal: digests current\n";
-    let stale = !rest.is_empty()
-        && rest
-            .lines()
-            .all(|l| l.starts_with("formal: digest stale: "));
+    let keys = record_keys(&record_bytes().unwrap_or_default());
+    let stale =
+        !rest.is_empty() && rest.ends_with('\n') && rest.lines().all(|l| stale_key(l, &keys));
     assert!(current || stale, "{rest}");
     let status = if current { lane_status } else { 1 };
     assert_eq!(output.status.code(), Some(status), "{out}");
+}
+
+/// Stale diagnostics identify record entries by key: the lane for a `claim` entry and `<lane>: <path>` for a
+/// file's entry.
+fn record_keys(record: &[u8]) -> Vec<String> {
+    let key = |line: &str| {
+        let fields: Vec<&str> = line.split('"').collect();
+        match fields[..] {
+            ["[", lane, ", ", "claim", ", ", _, _] => Some(lane.to_string()),
+            ["[", lane, ", ", path, ", ", _, _] => Some(format!("{lane}: {path}")),
+            _ => None,
+        }
+    };
+    String::from_utf8_lossy(record)
+        .lines()
+        .filter_map(key)
+        .collect()
+}
+
+fn stale_key(line: &str, keys: &[String]) -> bool {
+    let named = line.strip_prefix("formal: digest stale: ");
+    named.is_some_and(|named| keys.iter().any(|key| key == named))
+}
+
+#[cfg(target_os = "linux")]
+fn system_tool(name: &str) -> PathBuf {
+    let dirs = std::env::var_os("PATH").unwrap();
+    let executable = |file: &PathBuf| {
+        fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let mut files = std::env::split_paths(&dirs).map(|dir| dir.join(name));
+    files
+        .find(executable)
+        .unwrap_or_else(|| panic!("no {name} on the PATH"))
+}
+
+#[cfg(target_os = "linux")]
+const NO_USER_NAMESPACE: &str = "TOD_TEST_NO_USER_NAMESPACE";
+#[cfg(target_os = "linux")]
+const PINS: &str =
+    "tools:\n  - kani 0.68.0\n  - cbmc 6.11.0\n  - quint 0.35.0\n  - apalache 0.63.0\n";
+
+/// Each run starts the built runner in a user and mount namespace where `mount --bind` puts the stand's
+/// `verification` directory over the checkout's. That directory holds `project.yaml` with the contents of
+/// `PINS`, a copy of the checkout's subject list, and the record that the `--record` run writes there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_run_over_a_controlled_tree_whose_record_is_current_prints_digests_current_with_status_0()
+{
+    let stand = Stand::new("controlled");
+    let record = record_bytes();
+    let held = stand.dir.join("verification");
+    new_dir(&held);
+    new_dir(&held.join("kani"));
+    fs::write(held.join("project.yaml"), PINS).unwrap();
+    let subjects = root().join("verification/kani/subjects.json");
+    fs::copy(subjects, held.join("kani/subjects.json")).unwrap();
+    let remove_held = || {
+        remove_by_name(&held.join("kani"), &["subjects.json"]);
+        remove_by_name(&held, &["project.yaml", "digests.json"]);
+    };
+    let (unshare, mount) = (system_tool("unshare"), system_tool("mount"));
+    let over = root().join("verification");
+    let namespace = ["--user", "--map-root-user", "--mount", "--"];
+    let mut probe = Command::new(&unshare);
+    probe.args(namespace).arg(&mount).arg("--bind");
+    let probe = probe.arg(&held).arg(&over).output().unwrap();
+    if !probe.status.success() {
+        let cause = String::from_utf8_lossy(&probe.stderr);
+        let waived = std::env::var_os(NO_USER_NAMESPACE).is_some_and(|set| set == "1");
+        assert!(
+            waived,
+            "`unshare` gave no namespace with a mount, so no full run over the controlled tree ran: {}\n\
+             set {NO_USER_NAMESPACE}=1 on a host that is known to give no such namespace",
+            cause.trim_end()
+        );
+        eprintln!(
+            "no namespace with a mount, so no full run over the controlled tree ran: {cause}"
+        );
+        remove_held();
+        return;
+    }
+    let in_tree = |mode: &[&str]| {
+        let mut inner = stand.bare((PROBE, 0), (PASS, "", 0));
+        inner.args(mode);
+        let mut outer = Command::new(&unshare);
+        outer.args(namespace).args(["sh", "-c"]);
+        outer.arg("\"$0\" --bind \"$1\" \"$2\" || exit 125; shift 2; exec \"$@\"");
+        outer.arg(&mount).arg(&held).arg(&over);
+        outer.arg(inner.get_program()).args(inner.get_args());
+        outer.current_dir(inner.get_current_dir().unwrap());
+        for (key, value) in inner.get_envs() {
+            match value {
+                Some(value) => outer.env(key, value),
+                None => outer.env_remove(key),
+            };
+        }
+        let output = outer.output().unwrap();
+        let out = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.stderr.is_empty(), "{mode:?}: {output:?}");
+        (out, output.status.code())
+    };
+    let lanes = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
+    let recorded = in_tree(&["formal", "--record"]);
+    let written = format!("{lanes}formal: digests recorded\n");
+    assert_eq!(recorded, (written, Some(0)));
+    let current = format!("{lanes}formal: digests current\n");
+    assert_eq!(in_tree(&["formal"]), (current, Some(0)));
+
+    let text = fs::read_to_string(held.join("digests.json")).unwrap();
+    let model = "[\"model\", \"quint/tod_kernel.qnt\", \"";
+    let (head, digest) = text.split_once(model).unwrap();
+    let changed = format!("{head}{model}{}{}", "0".repeat(64), &digest[64..]);
+    assert_ne!(changed, text);
+    fs::write(held.join("digests.json"), changed).unwrap();
+    let stale = format!("{lanes}formal: digest stale: model: quint/tod_kernel.qnt\n");
+    assert_eq!(in_tree(&["formal"]), (stale, Some(1)));
+    assert_eq!(record_bytes(), record);
+    remove_held();
 }
 
 fn assert_model_calls(stand: &Stand) {
