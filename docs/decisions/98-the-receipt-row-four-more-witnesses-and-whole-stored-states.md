@@ -41,7 +41,9 @@ bytes.
   `droppedAdmitsRetryTest` (`rowOf("w2")`, `Confirmed` at version 4), `takeoverAfterKillTest` (`rowOf("w2")`,
   `Confirmed` at version 3) and `cancelThenLateReceiptTest` (`rowOf("w1")`, `Confirmed` at version 4). The store
   read names the row by `ROW`, the one id both workers derive, so it passes where a step changes a worker's own
-  id, and the worker-key read fails there. The thirty-seven runs that end on a disabled step (`.fail()`) show that step
+  id, and the worker-key read fails there. `cancelThenLateReceiptTest` reads the cancelled task's token and state
+  (`task.token == 2 and task.state == "Cancelled"`) behind the fenced commit and again, with the whole store,
+  behind the receipt. The thirty-seven runs that end on a disabled step (`.fail()`) show that step
   disabled; of them `lostKeepsWriteTest` alone reads the store, and the rest read no whole store. Each expectation of a run stands on
   a line of its own. The comments that the last model commit of the model's ticket removed to hold 150 lines
   stand again (why directed run 3, the claim race, is not written; the heading of the nine further refused

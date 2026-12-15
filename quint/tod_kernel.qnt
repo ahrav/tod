@@ -540,7 +540,7 @@ run taskVersionConflictsTest = init
 run cancelThenLateReceiptTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(mark("w1")).then(send("w1", "lost"))
   .then(outcome("w1")).then(cancelTask).then(staleCommit("w1"))
-  .expect(verdict == "Fenced" and rowOf("w1") == { state: "Unknown", version: 3 })
+  .expect(verdict == "Fenced" and task.token == 2 and task.state == "Cancelled" and rowOf("w1") == { state: "Unknown", version: 3 })
   .then(recordReceipt(ROW))
   .expect(wLateReceipt and verdict == "Ok")
   .expect(rowOf("w1") == { state: "Confirmed", version: 4 })
