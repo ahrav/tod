@@ -18,8 +18,8 @@ pub use blobs::{BlobLog, Counted};
 pub use destination::{Call, Scripted};
 pub use refusal::{Handoff, assert_refused, assert_refused_after_hook, snapshot};
 pub use rig::{
-    Hook, Rig, STALE_AFTER_MS, START, arrival, kernel_of, kernel_on, kernel_with, locked, peer_put,
-    tracker, wait_on,
+    Hook, Rig, STALE_AFTER_MS, START, arrival, entry_set, kernel_of, kernel_on, kernel_with,
+    locked, peer_put, tracker, wait_on,
 };
 pub use seed::{Stream, parse_seed, tod_seed};
 pub use store::{Hooked, Misorder, NoScan, Ran};

@@ -189,6 +189,8 @@ pub struct Operation {
 /// - W7. Following `cause` from an entry that stands for a receipt or an error ends at the stored event that
 ///   started the operation's task. The terminal event's id matches the id of the event `bind` used to create
 ///   the task.
+///
+/// Each entry a kernel verb writes uses the task's host run as `run`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEntry {
     pub id: TraceId,

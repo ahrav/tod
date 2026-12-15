@@ -12,6 +12,9 @@
 //! `ATTEMPTS` counts every plan of one transaction.
 //! A failure the verb cannot store as an outcome ends it with an error.
 //! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
+//! Two commits put trace entries: `bind`'s commit that makes a task puts the task's first entry, and the commit
+//! that stores an operation's outcome puts the entry of its receipt or its error, with the entry of an attempt
+//! left open where it settles one.
 //! `intake` returns every chunk it knows was committed.
 //!
 //! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.

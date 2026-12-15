@@ -17,10 +17,10 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
-    Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt, Scope,
-    ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp, WaitState,
-    WorkerId,
+    Cause, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
+    EffectKind, Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt,
+    Scope, ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp,
+    WaitState, WorkerId,
 };
 use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -28,6 +28,12 @@ use tod_kernel::{DenialKind, Kernel, KernelError};
 mod support;
 
 use support::*;
+
+const RECEIPT: &str = "receipt completed";
+const REFUSED: &str = "send InvalidInput destination-refused";
+const NOT_FINAL: &str = "send UnknownOutcome destination-refused-not-final";
+const NO_ANSWER: &str = "send UnknownOutcome destination-no-valid-answer";
+const LEFT_OPEN: &str = "send UnknownOutcome mark-without-outcome";
 
 struct Action {
     task: TaskId,
@@ -432,6 +438,31 @@ impl World {
 
     /// `walk` requires `reconcile_task` to preserve the point-read count for `Key::Task(task)` in `handle.store`.
     #[track_caller]
+    fn entries(&self, id: OperationId) -> Vec<String> {
+        let task = self.rig.operation(id).task;
+        let opened: Vec<EventId> = locked(&self.expected)
+            .opened
+            .iter()
+            .map(|(event, _)| *event)
+            .collect();
+        let started = opened
+            .into_iter()
+            .filter(|event| self.rig.event(*event).task == Some(task));
+        let started: Vec<EventId> = started.collect();
+        assert_eq!(
+            started.len(),
+            1,
+            "one opening event of {task:?}: {started:?}"
+        );
+        let first = self.rig.entry(task, "bind", &[]);
+        assert_eq!(
+            first.cause,
+            Cause::By(Key::Event(started[0])),
+            "the first entry of {task:?}"
+        );
+        self.rig.outcome_entries(id)
+    }
+
     fn walk(&self, handle: &Handle, task: TaskId) -> Result<(), KernelError> {
         let key = Key::Task(task);
         let reads = handle.store.reads(&key);
@@ -843,6 +874,12 @@ mod acceptance {
                     faults + usize::from(unavailable)
                 );
                 world.assert_confirmed(landed);
+                let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+                assert_eq!(
+                    world.entries(landed),
+                    want,
+                    "{tag}: the entries of the receipt"
+                );
                 let stored = world.rig.operation(landed);
                 let again = shared.destination().deliver(&stored, &landed_payload);
                 assert_eq!(
@@ -876,6 +913,10 @@ mod acceptance {
             assert_eq!((stored.state, stored.receipt), confirmed, "{rule}");
             let rule = "the walk keeps the task row and its version";
             assert_eq!(world.rig.row(&Key::Task(task)), task_row, "{rule}");
+            for id in [lost, dropped] {
+                let want = entry_set(&[NO_ANSWER, RECEIPT]);
+                assert_eq!(world.entries(id), want, "the entries of {id:?}");
+            }
             world.checked();
         }
 
@@ -1148,6 +1189,28 @@ mod acceptance {
                 "{rule}"
             );
             assert_eq!(world.held_ids(), [open], "the refused sends hold no write");
+            let sets = [
+                (failed, entry_set(&[REFUSED])),
+                (open, entry_set(&[RECEIPT, LEFT_OPEN])),
+                (again, entry_set(&[NOT_FINAL, LEFT_OPEN])),
+                (moved, entry_set(&[NOT_FINAL, LEFT_OPEN])),
+            ];
+            for (id, want) in sets {
+                assert_eq!(world.entries(id), want, "the entries of {id:?}");
+            }
+
+            let mut reopened = world.rig.operation(open);
+            let receipt = reopened.receipt.take().expect("the stored receipt");
+            reopened.state = OperationState::Dispatched;
+            world.rig.put(Record::Operation(reopened));
+            let before = snapshot(world.rig.observer());
+            let rule = "an outcome over filled entry keys ends Contended and stores nothing";
+            let contended = Err(KernelError::Contended);
+            assert_eq!(other.kernel.reconcile(open), contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            let receipted = other.kernel.record_receipt(open, receipt);
+            assert_eq!(receipted, contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
             world.checked();
         }
 
@@ -1304,6 +1367,20 @@ mod acceptance {
             ];
             for (id, state) in unopened {
                 world.still(&successor, state, || successor.kernel.reconcile(id));
+            }
+            let sets = [
+                (resting, entry_set(&[NO_ANSWER])),
+                (killed, entry_set(&[RECEIPT, LEFT_OPEN])),
+                (lost, entry_set(&[NO_ANSWER, RECEIPT])),
+                (conflicted, entry_set(&[NO_ANSWER, RECEIPT])),
+                (skipped, entry_set(&[NO_ANSWER, RECEIPT])),
+                (intended, entry_set(&[])),
+                (confirmed, entry_set(&[RECEIPT])),
+                (failed, entry_set(&[REFUSED])),
+                (standing, entry_set(&[NO_ANSWER])),
+            ];
+            for (id, want) in sets {
+                assert_eq!(world.entries(id), want, "the entries of {id:?}");
             }
             world.checked();
         }

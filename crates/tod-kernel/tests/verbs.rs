@@ -14,14 +14,15 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Authority, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
-    Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus,
-    FencingToken, Key, Link, LinkId, LinkKind, Note, NoteId, Operation, OperationId,
-    OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
-    TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    Authority, CancelRule, Cause, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
+    CorrelationId, Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind,
+    EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, Key, Link, LinkId, LinkKind,
+    Note, NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position,
+    Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend, Statement, Subject,
+    SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind,
+    Trigger, Wait, WaitState, WorkerId,
 };
-use tod_core::trace::TraceError;
+use tod_core::trace::{Manifest, TraceContext, TraceError};
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
     Step, StepEnd, WakeContext,
@@ -5197,7 +5198,129 @@ fn a_send_mark_takes_three_store_versions_so_an_unknown_outcome_still_settles() 
             vec![operation],
             "{case}"
         );
+        let no_answer = "send UnknownOutcome destination-no-valid-answer";
+        let receipt = "receipt completed";
+        let want = if again {
+            entry_set(&[
+                no_answer,
+                "send UnknownOutcome mark-without-outcome",
+                receipt,
+            ])
+        } else {
+            entry_set(&[no_answer, receipt])
+        };
+        assert_eq!(rig.outcome_entries(operation), want, "{case}");
     }
+}
+
+#[test]
+fn a_first_entry_and_a_failed_entry_hold_the_store_time_and_one_host_run() {
+    let rig = Rig::new();
+    let (store, clock) = (rig.observer(), rig.ports.clock());
+    let bound_at = Timestamp::from_millis(START + 100);
+    let failed_at = Timestamp::from_millis(START + 300);
+    store.set(bound_at);
+    clock.set(Timestamp::from_millis(START + 7_000));
+    let event = rig.take_in(arrival("whole"));
+    let task = rig.kernel.bind(event).unwrap().expect("a new task");
+    let lease = rig.kernel.claim(task).unwrap();
+    let kind = EffectKind::new("comment").unwrap();
+    let effect = EffectRequest::new(kind, tracker(), b"the request's bytes".to_vec());
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    store.set(failed_at);
+    clock.set(Timestamp::from_millis(START + 900));
+    rig.destination.fail_next(PortErrorKind::Refused);
+    let refused = rig.kernel.dispatch(&lease, operation);
+    assert_eq!(refused, Ok(OperationState::Failed));
+    assert_eq!(rig.destination.faults_ran(), 1, "the refusal ran");
+    let none = ContentHash::of(b"");
+    assert_ne!(rig.operation(operation).payload_hash, none);
+    let first = rig.entry(task, "bind", &[]);
+    let failed = rig.entry(task, "send", &[Key::Operation(operation)]);
+    let whole = |entry: &TraceEntry, kind: &str, created_at, cause, inputs, outcome| TraceEntry {
+        id: entry.id,
+        task,
+        run: entry.run,
+        kind: TraceKind::new(kind).unwrap(),
+        model_version: None,
+        instruction_version: None,
+        payload_ref: PayloadRef::Stored(none),
+        cost: Cost::from_billionths(0),
+        scope: rig.scope,
+        compartment: CompartmentId::of(rig.scope),
+        created_at,
+        schema_version: RecordKind::TraceEntry.level(),
+        trace: None,
+        cause,
+        inputs,
+        started_at: None,
+        ended_at: None,
+        component: None,
+        outcome: Some(outcome),
+    };
+    let cause = Cause::By(Key::Event(event));
+    let want = whole(&first, "bind", bound_at, cause, vec![], Outcome::Completed);
+    assert_eq!(first, want, "the task's first entry");
+    let code = FaultCode::new("destination-refused").unwrap();
+    let outcome = Outcome::failed(FaultClass::InvalidInput, code);
+    let (cause, inputs) = (
+        Cause::By(Key::TraceEntry(first.id)),
+        vec![Key::Operation(operation)],
+    );
+    let want = whole(&failed, "send", failed_at, cause, inputs, outcome);
+    assert_eq!(failed, want, "the failed entry");
+    assert_ne!(first.id, failed.id);
+    for entry in [&first, &failed] {
+        let time = &entry.id.to_bytes()[..6];
+        assert_eq!(
+            time,
+            &task.to_bytes()[..6],
+            "the time part of {:?}",
+            entry.id
+        );
+    }
+    assert_eq!(first.run, failed.run, "the task's entries share one run");
+    let other = rig.take_in(arrival("other"));
+    let other = rig.kernel.bind(other).unwrap().expect("a second task");
+    let run = rig.entry(other, "bind", &[]).run;
+    assert_ne!(
+        run, first.run,
+        "a second task's first entry holds its own run"
+    );
+}
+
+#[test]
+fn a_model_request_over_a_verb_s_entries_needs_the_blob_of_no_bytes() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("payload");
+    let kind = EffectKind::new("comment").unwrap();
+    let effect = EffectRequest::new(kind, tracker(), b"sent bytes".to_vec());
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let sent = rig.kernel.dispatch(&lease, operation);
+    assert_eq!(sent, Ok(OperationState::Confirmed));
+    let first = rig.entry(lease.task, "bind", &[]);
+    let receipt = rig.entry(lease.task, "receipt", &[Key::Operation(operation)]);
+    let home = CompartmentId::of(rig.scope);
+    let none = ContentHash::of(b"");
+    assert_eq!(
+        rig.blobs.get(home, &none),
+        Ok(None),
+        "no payload of no bytes"
+    );
+    let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+    let context = TraceContext::new(lease.task, run, Cost::from_billionths(0), rig.scope, home);
+    let parts = vec![EvidenceRef::Trace(first.id), EvidenceRef::Trace(receipt.id)];
+    let manifest = Manifest::new(parts, vec![], 0, none).unwrap();
+    let absent = rig.kernel.record_model_request(&context, &manifest);
+    let missing = Err(KernelError::Trace(TraceError::MissingPart(0)));
+    assert_eq!(absent, missing, "the blob of no bytes is absent");
+    assert_eq!(rig.blobs.put(home, b""), Ok(none));
+    let request = rig
+        .kernel
+        .record_model_request(&context, &manifest)
+        .unwrap();
+    let prompt = rig.kernel.rebuild_prompt(request).unwrap();
+    assert_eq!(prompt.bytes(), b"", "the prompt rebuilds with no bytes");
 }
 
 #[test]

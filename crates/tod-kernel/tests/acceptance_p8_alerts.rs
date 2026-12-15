@@ -1310,7 +1310,10 @@ mod acceptance {
                     id
                 });
             let second = world.take_in("b");
+            let reads = world.store.clock_reads();
             let b = world.kernel().bind(second).unwrap().expect("a task for b");
+            let rule = "the creating bind reads the store's clock once";
+            assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
             let c = world.leased("c");
             let request = world.effect("cancelled", &payloads[3]);
             let cancelled = world.kernel().request_effect(&c, request).unwrap();
@@ -1378,8 +1381,18 @@ mod acceptance {
                 .find(|write| write.operation_id() == receipted);
             let receipt = write.expect("the held write").receipt().clone();
             let confirmed = Ok(OperationState::Confirmed);
-            assert_eq!(world.kernel().record_receipt(receipted, receipt), confirmed);
+            let (reads, draws) = (world.store.clock_reads(), world.draws());
+            let given = world.kernel().record_receipt(receipted, receipt.clone());
+            assert_eq!(given, confirmed);
+            let rule = "the receipt's outcome commit reads the store's clock once";
+            assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
             assert_eq!(world.operation(receipted).0, OperationState::Confirmed);
+            let (reads, row) = (world.store.clock_reads(), world.operation(receipted));
+            assert_eq!(world.kernel().record_receipt(receipted, receipt), confirmed);
+            let rule = "a receipt the state machine refuses reads no clock and writes nothing";
+            assert_eq!(world.store.clock_reads(), reads, "{rule}");
+            assert_eq!(world.operation(receipted), row, "{rule}");
+            assert_eq!(world.draws(), draws, "neither receipt draws");
             assert_eq!(world.kernel().reconcile(looked), confirmed);
             assert_eq!(world.kernel().cancel_task(c.task), Ok(()));
             assert_eq!(world.rig.task(c.task).0.state, TaskState::Cancelled);

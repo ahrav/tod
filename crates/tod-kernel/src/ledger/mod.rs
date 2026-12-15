@@ -260,6 +260,9 @@ impl Kernel {
     /// blob-store error before the lookup of a held write and before `OutOfRange`; every other destination
     /// keeps the order above. The acceptance case `unlabelled_owner_message_passes_no_mark` observes the
     /// header check.
+    ///
+    /// The commit that stores the outcome also puts the outcome's trace entries. A failed reading of the store's
+    /// clock in that commit's pass answers `Unavailable` with the operation as stored.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -404,10 +407,16 @@ impl Kernel {
     }
 
     /// Stores the outcome a destination call established, under the operation's version and with no fence, as
-    /// a receipt is stored. Where another handle stored an outcome first, the stored state stands whenever the
-    /// state machine refuses the move from it. A refusal stores `Failed` only for a first send whose mark
-    /// still holds the operation's version, since every other admitted send of the id can still land; it
-    /// stores `Unknown` otherwise.
+    /// a receipt is stored. `asked` is `Confirmed`, `Failed` or `Unknown`. A `Confirmed` outcome lands over a
+    /// `Dispatched` or an `Unknown` row, and a `Failed` or an `Unknown` outcome over a `Dispatched` row; for every
+    /// other pair the stored state stands, with no commit and no reading of the store's clock. A refusal stores
+    /// `Failed` only for a first send whose mark still holds the operation's version, since every other admitted
+    /// send of the id can still land; it stores `Unknown` otherwise.
+    ///
+    /// A pass that stores reads the store's clock once and commits the operation under its version, then the
+    /// entry of an attempt left open where the row read `Dispatched` and the call's own first mark no longer
+    /// holds the version or the call made none, then the receipt's entry or the error's entry. Each entry
+    /// cites the first entry of the operation's task. A failed clock reading answers `Unavailable`.
     fn store_outcome(
         &self,
         id: OperationId,
@@ -445,7 +454,9 @@ impl Kernel {
     }
 
     /// Writes the receipt under the operation's version with no fence, so a receipt lands after a cancel or a
-    /// takeover. The caller must supply a receipt the destination issued for `operation`.
+    /// takeover. The caller must supply a receipt the destination issued for `operation`. The commit puts the
+    /// receipt's trace entry, and a failed reading of the store's clock answers `Unavailable` with the operation
+    /// as stored.
     pub fn record_receipt(
         &self,
         operation: OperationId,
@@ -459,7 +470,8 @@ impl Kernel {
     }
 
     /// Looks the write up and never sends. A held write confirms a `Dispatched` or `Unknown` operation with its
-    /// receipt; a lookup that finds none leaves the state as stored.
+    /// receipt; a lookup that finds none leaves the state as stored. A confirmation's commit puts the receipt's
+    /// trace entry, and a failed reading of the store's clock answers `Unavailable` with the operation as stored.
     pub fn reconcile(&self, operation: OperationId) -> Result<OperationState, KernelError> {
         let (stored, _) = self.fetch::<Operation>(Key::Operation(operation))?;
         match stored.state {
@@ -486,8 +498,8 @@ impl Kernel {
     ///
     /// # Errors
     ///
-    /// `Unavailable` for a failed index read, row read or lookup, and `Contended` for an outcome commit that
-    /// conflicts through every attempt. The first error ends the call with earlier confirmations stored and the
+    /// `Unavailable` for a failed index read, row read, lookup or reading of the store's clock, and `Contended`
+    /// for an outcome commit that conflicts through every attempt. The first error ends the call with earlier confirmations stored and the
     /// later rows as they stand.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
         let open = self.select_indexed(&IndexEntry::OperationTask(task), |row| {
