@@ -791,3 +791,35 @@ fn the_launcher_answers_1_for_the_runners_fail_line_of_a_failed_check_whose_text
         assert_eq!(line_call, Some((a.clone(), line_args)), "sh {shell:?}");
     }
 }
+
+/// A `dirname` that fails and a launcher directory that cannot be entered each answer 2 before the runner
+/// starts, under `sh` as under `sh -e`.
+#[test]
+fn the_launcher_answers_2_where_its_own_directory_cannot_be_named_or_entered() {
+    let layout = Layout::new("own-directory");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let text = fs::read_to_string(&script).unwrap();
+    let script = script.to_str().unwrap();
+    let row = ["i3-wait-settles-once"];
+    let failing = layout.dir.join("stand/dirname");
+    fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+    for shell in [&[][..], &["-e"][..]] {
+        let run = layout.run(shell, &layout.dir, script, &row, PASS, 0);
+        assert_eq!(run.status.code(), Some(2), "dirname, sh {shell:?}");
+        assert!(run.stdout.is_empty(), "dirname, sh {shell:?}");
+        assert_eq!(layout.stand_in_cwd(), None, "dirname, sh {shell:?}");
+    }
+    fs::remove_file(&failing).unwrap();
+    let gone = layout.dir.join("gone/verification/judges/formal.sh");
+    let gone = gone.to_str().unwrap();
+    for shell in [&["-c", &text][..], &["-e", "-c", &text][..]] {
+        let run = layout.run(shell, &layout.dir, gone, &row, PASS, 0);
+        assert_eq!(run.status.code(), Some(2), "cd, sh {:?}", &shell[..1]);
+        assert!(run.stdout.is_empty(), "cd, sh {:?}", &shell[..1]);
+        assert_eq!(layout.stand_in_cwd(), None, "cd, sh {:?}", &shell[..1]);
+    }
+    let run = layout.run(&["-c", &text], &layout.dir, script, &row, PASS, 0);
+    assert_eq!(run.status.code(), Some(0), "the control");
+    assert_eq!(run.stdout, runner_output(PASS).as_bytes(), "the control");
+}

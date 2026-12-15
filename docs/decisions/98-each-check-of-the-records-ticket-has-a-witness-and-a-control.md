@@ -19,7 +19,9 @@ committed.
 and `5308623`, each `, pinned 5690695`: the three invariants hold on each of the five, so the pinned count is
 the one check of the lane that rejects them. With a JVM option that no JVM takes (`JAVA_TOOL_OPTIONS`) it
 answers 2 with `UNRUN no complete run, exit 1`. With each model row's ledger change it answers 1 with `FAIL
-violation of q_inv`. The count is a count: a change that keeps the number of distinct states and violates no
+violation of q_inv`. During one run of the lane the host's listener table, read every quarter second (86
+reads, the check's server alive at 77 of them), showed no listener on port 8822: the server listens in the
+lane's namespace alone. The count is a count: a change that keeps the number of distinct states and violates no
 invariant passes the lane. One such change was found, a start state whose task holds the expiry flag: the
 flag stands until the first grant clears it, and the lane answered 0 with 5690695 distinct states, by count
 the pinned figure, where the checker generated six states more (28670435 against 28670429), a figure the
@@ -105,12 +107,22 @@ import rule's word boundary and its string literal; the staging name's form; and
 that is a directory or has no execute bit. The same run on the tree with those cases: 280 changes, 260 failed
 a test, 19 did not build, the one hung, none passed.
 
+**The launcher's text.** Eighteen one-change variants of `verification/judges/formal.sh`, each in a scratch
+copy judged by the crate's tests: 15 failed a test, and three passed every test. Two of the three had no case,
+a failed `dirname` passed over and a failed `cd` passed over; one case now holds both, under `sh` and `sh -e`:
+the launcher answers 2 and starts no runner. The third, the `cd` with its output kept, passes every test,
+since with `CDPATH` empty this worker's `sh` prints nothing there; the discard guards a shell that would.
+
 **The source test, on the harness file.** Seven changes of `crates/tod-core/src/proofs.rs` in a scratch copy
 each fail `each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks`: an
 assumption removed, an assumption added, an assertion's condition replaced by `true`, a cover removed, the
 unwind bound raised, a message changed, and `if false {` put on an assertion's first line. A changed
 cover condition passes it, the limit that "Each check of the runner has a witness and a control, and the tests
-hold each lane to its harness" states; the record's stale line above is what names that change.
+hold each lane to its harness" states; the record's stale line above is what names that change. Three changes
+of a message there (an escaped line feed, a raw tab, a raw string) each fail the single-line message test. Five
+changes of the model's file each fail the test that holds each model row's statement and its mutant's target
+in the model: a fixed line of each of the three rows changed, a target standing twice, and a comment between
+two fixed lines.
 
 **Agreement with the code.** The model's link to the code is no part of this increment, and the row
 `model-code-link` keeps no lane. Two things tie the artifacts to the production code today. The three Kani
