@@ -116,6 +116,8 @@ impl Kernel {
     /// `owner` then reads the scope
     /// row keyed by `task.scope`: the read returns `NotFound` with that key for an absent row, and a row whose
     /// compartment differs from the task's returns `Unavailable`.
+    /// When an effect matches an `Intended` row with fewer than four versions left, the step's store-version
+    /// check returns `OutOfRange`, and `request_effect` returns the row's id.
     /// Each recheck settlement commit requires the fencing token of `lease`.
     /// Lease loss aborts the recheck settlement commit.
     /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.

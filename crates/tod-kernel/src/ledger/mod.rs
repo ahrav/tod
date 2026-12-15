@@ -66,7 +66,7 @@ fn delivery_outcome(
 
 impl Kernel {
     /// Creates the operation `Intended` in a fenced commit, or returns the id the same action already has.
-    /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
+    /// A new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again. A request
     /// to `owner` stores the envelope, and `payload_hash` names it. Where this call plans a new or replacement

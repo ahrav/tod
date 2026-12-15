@@ -37,6 +37,17 @@ or of another compartment than the task's is not shown unchanged and keeps `OutO
 answers `Unavailable`. With room for four every request is planned as it was, an unchanged one included: the row
 takes a version, and the commit puts the task.
 
+**A refusal over a stored row stands on the versions read.** By the ruling
+`ask:decline.20261215-035624-ahrav_tod_151.C3` on finding C3 of the eighth short round, `request_effect` keeps the
+operation's read version and, where the plan answers `OutOfRange` over a stored row, checks the task's and the
+operation's versions again: where either moved it plans again, so the next plan reads the settled row and answers its
+id, and `OutOfRange` stands only where both hold. The window was a peer under the same lease, a step that parks the
+task and rewords the intent behind the request's read of the task, or a dispatch and a renamed scope row ahead of the
+scope read; `a_retry_that_read_its_task_before_a_park_reworded_the_row_answers_the_operation` and
+`a_retry_over_a_row_dispatched_and_a_scope_renamed_under_it_answers_the_operation` in
+`crates/tod-kernel/tests/verbs.rs` hold both, on stores capped at 5 and at 4. The limit below stays: the step's
+preflight keeps `OutOfRange` for an unchanged effect over a tight `Intended` row.
+
 What the two rules leave. The step's first pass keeps the four for every effect over an `Intended` row: on a row
 within four versions of the bound, a continuing or parking step that names an unchanged effect answers `OutOfRange`,
 where `request_effect` with the same bytes answers the stored id. The envelope of an effect to `owner` holds the name
