@@ -983,8 +983,6 @@ fn stored_rows(dir: &Path, plan: &Plan, applied: usize) {
     );
 }
 
-/// A row whose tag is above the binary's, stored through the case's own connection, makes `get` refuse with
-/// both numbers and `scan` of its kind fail whole.
 fn newer_tag(dir: &Path, plan: &Plan) {
     let subject = plan
         .first

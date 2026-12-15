@@ -158,11 +158,11 @@ pub(crate) fn apply(
     connection.execute_batch(&format!("PRAGMA main.user_version = {layout}"))
 }
 
+pub(crate) const RAISE: &str =
+    "UPDATE main.meta SET form_level = ?1 WHERE id = 1 AND form_level < ?1";
+
 pub(crate) fn raise(connection: &Transaction<'_>) -> rusqlite::Result<()> {
-    connection.execute(
-        "UPDATE main.meta SET form_level = ?1 WHERE id = 1 AND form_level < ?1",
-        [FORM_LEVEL],
-    )?;
+    connection.execute(RAISE, [FORM_LEVEL])?;
     Ok(())
 }
 

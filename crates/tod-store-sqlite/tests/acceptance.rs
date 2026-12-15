@@ -460,10 +460,6 @@ mod acceptance {
         use crate::scratch::Scratch;
         use crate::steps::files;
 
-        /// Both kinds of child, the step child and the commit child, are started with three case directories that
-        /// resolve outside the scratch root: a directory beside the root, a link beneath the root to that directory,
-        /// and the root itself. Each child reports the refusal and ends with the test harness's failure status, and
-        /// the directory beside the root stays empty, as do the store names the children would make in the root.
         #[test]
         fn refuse_a_case_directory_outside_the_scratch_root() {
             let seed = seed();
@@ -476,6 +472,7 @@ mod acceptance {
             let children = [
                 (crate::steps::TEST, "step 1 1", "site-1"),
                 (crate::quarantine::TEST, "commit hook 0", "hook"),
+                (crate::raise::TEST, "raise 1", "site-1"),
             ];
             let dirs = [
                 (outside.path(), "a directory beside the root"),

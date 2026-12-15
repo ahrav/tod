@@ -70,6 +70,7 @@ const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
 const HOLD_LOG: &str = "set the close checkpoint";
+const CHUNK: &str = "clear the store file's chunk size";
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
@@ -347,9 +348,6 @@ impl SqliteStore {
     /// validation under the write lock acquired by `BEGIN IMMEDIATE`, runs the pending steps, raises the form level
     /// with one statement and validates again before its `COMMIT`.
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
-    /// An error from the migration's `COMMIT` can come after the new layout or form level became durable, and the
-    /// caller reopens
-    /// the store to learn its layout.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
     /// After `synchronous=FULL` reads back, refusal uses the same empty-log cleanup as `open` if the caller's
@@ -436,8 +434,14 @@ impl SqliteStore {
             _ => Err(ErrorKind::NotFound.into()),
         };
         let mut full = false;
-        let checked =
-            admit(&connection, &mut full).and_then(|main| validate(&connection, steps, &main));
+        let checked = admit(&connection, &mut full).and_then(|main| {
+            if !main.as_os_str().is_empty() {
+                connection
+                    .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
+                    .map_err(OpenError::engine(CHUNK))?;
+            }
+            validate(&connection, steps, &main)
+        });
         Self::settle(connection, clock, keep, full, None, checked)
             .map(|store| store.synced(held, sync))
     }

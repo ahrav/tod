@@ -1377,7 +1377,7 @@ mod acceptance {
             use tod_blob_fs::FsBlobStore;
             use tod_core::ports::record_store::{Record, RecordKind};
             use tod_core::ports::wiring::{InMemoryPorts, Ports};
-            use tod_core::records::{Cause, DeliveredBy, Event, TraceEntry, decode};
+            use tod_core::records::{Cause, TraceEntry, decode};
             use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
             use super::prompt_rebuilt_exactly::{context, scenario, seed};
@@ -1432,11 +1432,7 @@ mod acceptance {
                                 Some(&0),
                                 "the event's last byte is `delivered_by`"
                             );
-                            let filled = Event {
-                                delivered_by: DeliveredBy::Unrecorded,
-                                ..event
-                            };
-                            (Record::Event(filled), 1)
+                            (Record::Event(event), 1)
                         }
                         Record::TraceEntry(entry) => {
                             assert!(
@@ -1444,13 +1440,7 @@ mod acceptance {
                                 "the entry ends in the fields of a new entry"
                             );
                             let filled = TraceEntry {
-                                trace: None,
                                 cause: Cause::Legacy,
-                                inputs: Vec::new(),
-                                started_at: None,
-                                ended_at: None,
-                                component: None,
-                                outcome: None,
                                 ..entry
                             };
                             (Record::TraceEntry(filled), NEW_ENTRY_TAIL.len())

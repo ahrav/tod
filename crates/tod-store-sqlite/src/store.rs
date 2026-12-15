@@ -197,7 +197,6 @@ pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
     found.class() == ErrorClass::Busy && idle
 }
 
-/// A read refuses a body above its kind's level; stored-row damage quarantines the handle.
 enum Bad {
     Refused(PortError),
     Damaged,

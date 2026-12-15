@@ -173,6 +173,7 @@ pub struct Operation {
 /// [`TraceEntry::new`] sets `cause` to `Cause::Unrecorded`, the level 2 marker for an unspecified cause. A writer
 /// that records the causal path follows these rules:
 ///
+/// - W1. `Cause::Legacy` belongs to the level 1 fill.
 /// - W2. Every entry a verb writes names its primary cause in `cause`: the key of an earlier trace entry, or the
 ///   key of the stored record the path starts at.
 /// - W3. Every key in `cause` and `inputs` names a record that is stored when the entry commits, and each

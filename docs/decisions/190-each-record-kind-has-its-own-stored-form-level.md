@@ -1,11 +1,11 @@
 # Each record kind has its own stored-form level
 Area: Stored form
 
-This entry corrects seven sentences of "A stored body is a tag and the record's struct"
+This entry corrects seven clauses, in six sentences, of "A stored body is a tag and the record's struct"
 (`34-a-stored-body-is-a-tag-and-the-record-s-struct.md`), three of "The rules that keep stored bytes stable"
 (`34-the-rules-that-keep-stored-bytes-stable.md`), two of "The stored form's cases hold the values a lossy writer
 would change" (`34-the-stored-form-s-cases-hold-the-values-a-lossy-writer-would.md`), one of "A body is at most
-1 MiB" (`34-a-body-is-at-most-1-mib.md`), one of "The frame's body bound is the largest stored body plus a record
+1 MiB" (`34-a-body-is-at-most-1-mib.md`), two of "The frame's body bound is the largest stored body plus a record
 reply's envelope" (`76-the-frame-s-body-bound-is-the-largest-stored-body-plus-a-rec.md`) and one of "The runner
 polls, answers and stops a run with a scripted peer" (`76-the-runner-polls-answers-and-stops-a-run-with-a-scripted-pee.md`).
 It completes "Intake admits only an event that a binder can bind"
@@ -17,15 +17,17 @@ level"; a tag above "the level"; "level 1 has no lower level, so no such copy ex
 accepted body yields a record at the current level"; and two that hold at the kind's level alone, that the last
 refusal is of "a body other than the record's own" and that `decode` refuses "a body that is not the one `encode`
 gives for the record it decodes to": below the kind's level the body is compared with the encoding of its frozen
-value under its own tag, before the fill, and `encode` of the filled record gives the raised body. In the second
+value under its own tag, before the fill, and `encode` of the filled record gives the raised body, except at the
+length of "One limit" below, where it is `TooLarge`. In the second
 entry: "Until then the level stays 1"; the first raise that "splits the reader's highest level from the writer's
 level"; and "A frozen copy of an old shape names only frozen types and literal defaults". The second entry's clause
 on which release raises a store's form level, and on how the open-time and commit-time checks treat a release whose
 reader level is above its writer level, stands: the first raise that splits the two levels owes it. In the third
 entry: its six lists of the eleven kinds and "The golden table stays at 21 bodies". In the fourth: `decode` refusing
-longer bytes "at the current level". In the fifth: "every record the store admits crosses in one frame", which holds
-for a record that `records::encode` accepts. In the sixth: a record crosses as its kind's code and "its stored
-body", which for a row read below its kind's level is the raised body that `records::encode` writes. In the entry
+longer bytes "at the current level". In the fifth: "every record the store admits crosses in one frame", and that a
+record reply "carries the record's stored body", each of which holds for a record that `records::encode` accepts.
+In the sixth: a record crosses as its kind's code and "its stored body"; for a reply of either, the body is the one
+`records::encode` writes, which for a row read below its kind's level is the raised body. In the entry
 it completes: an unbound event that the intake of this binary admits stays bindable, and the exception of "One
 limit" below holds for a level 1 row. The count of kinds on this change's base is eleven.
 
@@ -37,9 +39,10 @@ limit" below holds for a level 1 row. The count of kinds on this change's base i
   the next raise of any kind takes 3. A dense count for each kind would let an older binary open a store whose raised
   rows it cannot read. Until the end event below a new kind enters at level 1; the level of the first kind added
   after it is the decision panel's (Q15). The match in `RecordKind::level` names every kind, so a new kind takes its
-  level in the commit that adds it. A compile-time assertion beside `FORM_LEVEL` holds it at 2, since `decode` reads
-  every tag below a kind's level through the level 1 copies: the next raise fails the build there until `decode`
-  selects a frozen copy by the exact tag.
+  level in the commit that adds it. A compile-time assertion beside `FORM_LEVEL` holds `Event` and `TraceEntry` at
+  level 2 and every other kind at level 1, since `decode` reads every tag below a kind's level through the level 1
+  copies of those two kinds: a raise of any kind fails the build there until `decode` selects a frozen copy by the
+  exact kind and tag.
 - **The reader.** `decode` takes a kind's bodies up to that kind's level and refuses a higher tag as before, with the
   kind's level as `reader`: 1 for a kind at level 1, also in a store at form level 2. A tag below the level selects a
   private frozen copy of that level's shape, `EventLevel1` or `TraceEntryLevel1` in
@@ -85,9 +88,14 @@ limit" below holds for a level 1 row. The count of kinds on this change's base i
   `Broken`; `RunRefusal::TooLarge` stays the refusal of a wake context. A second length meets the same limit: an
   unbound level 1 event of `MAX_BODY_LEN - 16` bytes, which an earlier binary's intake admitted because its bound
   body fit exactly, reads, and each binder's put of it (`bind`, `register_wait`, a step's new wait and
-  `settle_wait`) is `Invalid`, so the binder answers `TooLarge` and the event stays `Pending`. A host whose store
-  holds such an event finishes handling it on the earlier binary before this binary first opens the store. Such
-  bodies need about 65,000 subjects.
+  `settle_wait`) is `Invalid`, so the binder answers `TooLarge` and the event stays `Pending`. Before this binary
+  first opens a store, by `open` or by `from_connection`, the host stops intake and every other writer of the
+  earlier binary and keeps them stopped until the raise; on the earlier binary it marks `Handled` every pending level
+  1 event whose next put would pass the bound, one already bound at `MAX_BODY_LEN` bytes as well as one unbound at
+  `MAX_BODY_LEN - 16`, since a bind alone leaves the handled put still to come; and it takes a copy of the store at
+  level 1 with every connection closed, which the rollback below and the recovery of a failed raise in "The store's
+  form level is raised at open" rest on. Neither constructor checks for such events. Such bodies need about 65,000
+  subjects.
 
 ## The class of the change
 
@@ -99,8 +107,9 @@ store with `NewerFormLevel`, whether or not a level 2 body was written, and only
 before that raise takes the earlier binary back. A call that failed, `Busy` or another refusal, leaves the store at
 level 1 or, where its `COMMIT` failed after durability, at level 2, so the level the `meta` row holds decides. An
 earlier binary's handle that was open when the raise ran answers `Refused` for a level 2 body of its kind, and for a
-`scan` or an indexed read that meets one, which fails whole; it serves a level 1 row by `get` and by any read that
-meets no level 2 row. Its first commit that reaches the `meta` comparison quarantines it, since the moved `meta` row
+`scan` or an indexed read that decodes one, which fails whole; it serves a level 1 row by `get` and by any read that
+decodes no level 2 row. `pending_event_summary` counts index columns alone and answers over level 2 pending events,
+so its answer is no proof that those rows read on that handle. Its first commit that reaches the `meta` comparison quarantines it, since the moved `meta` row
 no longer holds the level its checks found. The run protocol reads its records through the same `decode`; host and peer are one build, so no case
 covers a level 1 body that a peer sends, and this limit stands until two builds exchange records.
 
@@ -132,3 +141,22 @@ entry. `seeded` keeps each optional field of a kind set at some seeds and empty 
 kind is set where bit `j` of the seed is 1, for the first six options of a kind, and a trace entry's seventh option,
 `outcome`, is set where the seed holds an odd count of one bits, so over the seeds 0 to 63 it is set in half the
 records and apart from each single bit.
+
+## Rustdoc that this entry holds
+
+Three doc sentences that turned false with this change are deleted, and this entry states what they said wrongly.
+The rustdoc of `decode` held "`kind` alone selects the shape, and a body holds no kind code, so bytes written for one
+kind may decode as another; a store reads `kind` from its row and compares the decoded record's key with the row's
+key": the tag also selects the shape, the frozen copy below the kind's level, and "A stored body is a tag and the
+record's struct" keeps the rule that a body holds no kind code and that a store compares the decoded key with its
+row's key. The module doc of `form/tests.rs` held "The goldens pin the level 1 stored-form bytes. A golden changes
+only beside an entry of `docs/decisions/` that says why": the goldens table holds the bytes `encode` writes for each
+kind at its level, and the four level 1 constants of `LEVEL_1_GOLDENS` are frozen, as "The golden constants after
+this change" above states. The doc of `every_bit_flip_of_a_golden_is_refused_or_its_own_body` held that each change
+"gives an error or a record whose own body is the changed bytes": for a body below the kind's level the record
+encodes to the changed bytes raised, as the doc of `decodes_to_its_own_body` states. The module doc of
+`records/day_one.rs` keeps "Each `new` follows the rule under "What a record's constructor takes"", since the
+builders' comment check refused its deletion; "What the level 2 fields of Event and TraceEntry mean" holds the version
+stamp each `new` sets, its kind's `RecordKind::level`. The rustdoc of `run::MAX_FRAME_BODY_LEN` reads "A record whose
+body holds at most `records::MAX_BODY_LEN` bytes fits in one frame", where the body is the one `records::encode`
+writes, as the replaced sentences of the two frame entries above state.

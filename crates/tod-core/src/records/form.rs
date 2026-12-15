@@ -36,10 +36,19 @@ pub const FORM_LEVEL: SchemaVersion = {
     highest
 };
 
-const _: () = assert!(
-    FORM_LEVEL.get() == 2,
-    "decode reads every tag below a kind's level through the level 1 copies"
-);
+const _: () = {
+    let mut at = 0;
+    while at < RecordKind::ALL.len() {
+        let kind = RecordKind::ALL[at];
+        let raised = matches!(kind, RecordKind::Event | RecordKind::TraceEntry);
+        assert!(
+            kind.level().get() == if raised { 2 } else { 1 },
+            "decode reads a tag below a kind's level through the level 1 copies of Event and TraceEntry \
+             alone, and a raise of any kind takes FORM_LEVEL plus one"
+        );
+        at += 1;
+    }
+};
 
 /// The failures of `encode`, `decode` and `Key::from_bytes`.
 #[non_exhaustive]
@@ -254,8 +263,7 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
 
 /// The record of `kind` that `bytes` hold, read as the shape of `kind`.
 ///
-/// `kind` alone selects the shape, and a body holds no kind code, so bytes written for one kind may decode as
-/// another; a store reads `kind` from its row and compares the decoded record's key with the row's key. For a
+/// For a
 /// body at the kind's level, the record is the one value whose `encode` gives `bytes`. For an `Event` or
 /// `TraceEntry` with a tag below `kind.level()`, `decode` returns a record with `schema_version` set to
 /// `kind.level()`. The refusals, in the order `decode` makes
