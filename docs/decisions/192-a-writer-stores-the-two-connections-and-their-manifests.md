@@ -132,7 +132,8 @@ first call, of the killed call and of the call that completes it holds the put o
 `tracker` through a second handle ahead of one call: the call answers 1 in one commit, puts `intake`'s manifest
 alone, stores `intake` `Admitted` and leaves the stored row as it stands at version 1, with no manifest of its own.
 A fourth case lists, behind `INTAKE`, a value whose id, connector or version is no label: the call answers the label
-step's error, its log is empty, it attempts no commit and no record is stored.
+step's error, its log is empty, it attempts no commit and no record is stored. A fifth case passes an empty list:
+the call answers 0, its log is empty and it attempts no commit.
 
 ## The limit on disk
 

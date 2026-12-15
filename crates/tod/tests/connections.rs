@@ -385,36 +385,50 @@ mod connections {
             ),
         ];
         for (field, value, refusal) in rows {
-            let records = InMemoryRecordStore::new();
-            let writer = records.worker();
-            writer.kill_after(0);
-            let blobs = Logged::default();
-            let answer = store_admitted(&writer, &blobs, scope(), &[INTAKE, value]);
-            assert_eq!(
-                answer,
-                Err(Error::Label(refusal)),
-                "{field}: the label step"
-            );
-            assert_eq!(blobs.take(), Vec::new(), "{field}: no blob store call");
-            assert_eq!(writer.commits(), 0, "{field}: a commit count of 0");
-            assert!(!writer.killed(), "{field}: no commit is attempted");
-            for kind in RecordKind::ALL {
-                let rows = records.scan(kind).expect("the scan answers");
-                assert_eq!(rows, Vec::new(), "{field}: no {kind:?} is stored");
-            }
-            let control = writer.commit(Transaction::new());
-            assert_eq!(
-                control,
-                Err(CommitError::Unavailable),
-                "{field}: the armed kill"
-            );
-            put_by_hand(&blobs, 1);
-            assert_eq!(
-                blobs.take(),
-                puts_of(&[INTAKE_MANIFEST]),
-                "{field}: the log records a put"
-            );
+            let answer = |records: &dyn RecordStore, blobs: &dyn BlobStore| {
+                store_admitted(records, blobs, scope(), &[INTAKE, value])
+            };
+            writes_nothing(answer, Err(Error::Label(refusal)), field);
         }
+    }
+
+    #[test]
+    fn in_memory_an_empty_list_answers_0_and_writes_nothing() {
+        let answer = |records: &dyn RecordStore, blobs: &dyn BlobStore| {
+            store_admitted(records, blobs, scope(), &[])
+        };
+        writes_nothing(answer, Ok(0), "an empty list");
+    }
+
+    fn writes_nothing(
+        call: impl FnOnce(&dyn RecordStore, &dyn BlobStore) -> Result<usize, Error>,
+        want: Result<usize, Error>,
+        case: &str,
+    ) {
+        let records = InMemoryRecordStore::new();
+        let writer = records.worker();
+        writer.kill_after(0);
+        let blobs = Logged::default();
+        assert_eq!(call(&writer, &blobs), want, "{case}: the answer");
+        assert_eq!(blobs.take(), Vec::new(), "{case}: no blob store call");
+        assert_eq!(writer.commits(), 0, "{case}: a commit count of 0");
+        assert!(!writer.killed(), "{case}: no commit is attempted");
+        for kind in RecordKind::ALL {
+            let rows = records.scan(kind).expect("the scan answers");
+            assert_eq!(rows, Vec::new(), "{case}: no {kind:?} is stored");
+        }
+        let control = writer.commit(Transaction::new());
+        assert_eq!(
+            control,
+            Err(CommitError::Unavailable),
+            "{case}: the armed kill"
+        );
+        put_by_hand(&blobs, 1);
+        assert_eq!(
+            blobs.take(),
+            puts_of(&[INTAKE_MANIFEST]),
+            "{case}: the log records a put"
+        );
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
