@@ -2,10 +2,11 @@
 //!
 //! Each test lays out two checkouts in a new directory under Cargo's target directory: `a`, which holds a copy
 //! of the launcher, and `b`, whose `verification` is a directory link into `a`. The stand-in records the
-//! physical directory it starts in and its arguments, prints the line it is given and ends with the status it
-//! is given; a call `cargo xtask formal --line <lane>` it hands to the built runner, so the launcher's form
-//! check is the runner's own. The cases hold the launcher's answers that the decision panel's rounds on its text
-//! named.
+//! physical directory it starts in and its arguments, prints the line it is given with the end it is given and
+//! ends with the status it is given. A call whose first word is `xtask` and whose third is `--line` it records
+//! apart and hands, behind `xtask`, to the built runner unchanged, so the launcher's form check is the runner's
+//! own; a case can set that call's word and status instead. The cases hold the launcher's answers that the
+//! decision panel's rounds on its text named.
 #![cfg(unix)]
 
 use std::fs;
@@ -15,9 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const STAND_IN: &str = "#!/bin/sh\ncase \"$3\" in --line) exec \"$STAND_XTASK\" formal --line \"$4\" ;; esac\n\
+const STAND_IN: &str = "#!/bin/sh\nif [ \"$1\" = xtask ] && [ \"$3\" = --line ]; then\n\
+pwd -P > \"$STAND_DIR/line-cwd\"\nprintf '%s\\n' \"$#\" \"$@\" > \"$STAND_DIR/line-args\"\nshift\n\
+[ -z \"$STAND_LINE_STATUS\" ] || { printf '%s\\n' \"$STAND_WORD\"; exit \"$STAND_LINE_STATUS\"; }\n\
+exec \"$STAND_XTASK\" \"$@\"\nfi\n\
 pwd -P > \"$STAND_DIR/cwd\"\nprintf '%s\\n' \"$#\" \"$@\" > \"$STAND_DIR/args\"\n\
-[ -z \"$STAND_LINE\" ] || printf '%s\\n' \"$STAND_LINE\"\nprintf '%s' \"$STAND_ERR\" >&2\n\
+[ -z \"$STAND_LINE\" ] || printf '%s%s' \"$STAND_LINE\" \"$STAND_END\"\nprintf '%s' \"$STAND_ERR\" >&2\n\
 exit \"$STAND_STATUS\"\n";
 
 const PASS: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
@@ -35,7 +39,8 @@ to 3, 1 kill, 1 send and 1 read a worker, start bound, commits as one step; i2 i
 0.35.0 apalache 0.63.0: pass";
 
 /// The directories of a layout, parents first, each with the plain names the layout makes inside it: the
-/// launcher's copy, the link `b/verification`, the stand-in and the two files the stand-in writes when it runs.
+/// launcher's copy, the link `b/verification`, the stand-in, the four files the stand-in writes when it runs,
+/// and the `printf` that one case puts ahead on `PATH`.
 /// `c` mirrors `a`'s directories, so a case sees whether a caller's `CDPATH` moves the runner's start to `c`.
 const TREE: [(&[&str], &[&str]); 9] = [
     (&[], &[]),
@@ -46,7 +51,10 @@ const TREE: [(&[&str], &[&str]); 9] = [
     (&["c"], &[]),
     (&["c", "verification"], &[]),
     (&["c", "verification", "judges"], &[]),
-    (&["stand"], &["cargo", "cwd", "args"]),
+    (
+        &["stand"],
+        &["cargo", "cwd", "args", "line-cwd", "line-args", "printf"],
+    ),
 ];
 
 /// The standard output of the stand-in for `line`: the line and a line end, or nothing for an empty line.
@@ -134,8 +142,9 @@ impl Layout {
             self.dir.join("stand").display(),
             std::env::var("PATH").unwrap()
         );
-        let _ = fs::remove_file(self.dir.join("stand/cwd"));
-        let _ = fs::remove_file(self.dir.join("stand/args"));
+        for name in ["cwd", "args", "line-cwd", "line-args"] {
+            let _ = fs::remove_file(self.dir.join("stand").join(name));
+        }
         let mut command = Command::new("sh");
         command
             .args(shell)
@@ -147,7 +156,10 @@ impl Layout {
             .env_remove("CDPATH")
             .env("STAND_DIR", self.dir.join("stand"))
             .env("STAND_LINE", line)
+            .env("STAND_END", "\n")
             .env("STAND_STATUS", status.to_string())
+            .env_remove("STAND_LINE_STATUS")
+            .env_remove("STAND_WORD")
             .env("STAND_ERR", "")
             .env("STAND_XTASK", env!("CARGO_BIN_EXE_xtask"))
             .env_remove("CARGO_MANIFEST_DIR");
@@ -175,6 +187,14 @@ impl Layout {
     /// The stand-in's argument count and arguments, one a line.
     fn stand_in_args(&self) -> Option<String> {
         fs::read_to_string(self.dir.join("stand/args")).ok()
+    }
+
+    /// The physical directory and the argument count and arguments of the form check's call, as the stand-in
+    /// logged them before it handed the call on.
+    fn line_call(&self) -> Option<(PathBuf, String)> {
+        let cwd = fs::read_to_string(self.dir.join("stand/line-cwd")).ok()?;
+        let args = fs::read_to_string(self.dir.join("stand/line-args")).ok()?;
+        Some((PathBuf::from(cwd.trim_end()), args))
     }
 }
 
@@ -237,13 +257,19 @@ fn a_call_through_a_directory_link_starts_the_runner_in_the_launchers_own_checko
     let run = command.env("CDPATH", layout.dir.join("c")).output();
     let run = run.expect("sh starts");
     assert_eq!(run.status.code(), Some(0));
-    assert_eq!(layout.stand_in_cwd(), Some(a), "a caller's CDPATH");
+    assert_eq!(layout.stand_in_cwd(), Some(a.clone()), "a caller's CDPATH");
     assert_eq!(
         layout.stand_in_args().as_deref(),
         Some(args),
         "a caller's CDPATH"
     );
     assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{PASS}\n"));
+    let line_args = "4\nxtask\nformal\n--line\nkani-i3\n".to_string();
+    assert_eq!(
+        layout.line_call(),
+        Some((a, line_args)),
+        "the form check's call"
+    );
 }
 
 #[test]
@@ -365,12 +391,14 @@ fn the_launcher_answers_1_or_0_only_for_the_one_line_of_the_requested_rows_lane(
         layout.stand_in_cwd().is_some(),
         "the runner started for model-code-link"
     );
-    let model = MODEL_PASS;
+    let a = layout.dir.join("a");
+    let model_call = Some((a, "4\nxtask\nformal\n--line\nmodel\n".to_string()));
     for row in ["model-i2", "model-i3", "model-i6"] {
-        assert_eq!(run(row, model, 0), Some(0), "{row}");
+        assert_eq!(run(row, MODEL_PASS, 0), Some(0), "{row}");
+        assert_eq!(layout.line_call(), model_call, "{row}");
         assert_eq!(run(row, PASS, 0), Some(2), "{row}");
     }
-    assert_eq!(run("model-code-link", model, 0), Some(2));
+    assert_eq!(run("model-code-link", MODEL_PASS, 0), Some(2));
 }
 
 #[test]
@@ -491,9 +519,8 @@ fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_la
                 assert_eq!(code, Some(2), "a blank label or a bracket in it: {shown}");
             }
         }
-        let i2_pass = I2_PASS;
         for row in ["i2-operation-state", "i2-operation-identity"] {
-            let (code, shown) = run(row, i2_pass, 0);
+            let (code, shown) = run(row, I2_PASS, 0);
             assert_eq!(code, Some(0), "the i2 lane's pass: {shown}");
         }
         for status in [2, 3, 101, 127, 143] {
@@ -545,9 +572,10 @@ fn the_launcher_prints_the_runners_unrun_line_and_passes_its_refusal_through() {
     }
 }
 
-/// Each line here the launcher's fourth text accepted with the status beside it, and the runner cannot print:
-/// the fifth text hands the line to the runner's own form check, which takes the lane's rendered claim prefix
-/// whole, so each answers 2. The fourth text's answer stands beside each line.
+/// Each line here the launcher's fourth text accepted with the status beside it, which was its answer: the
+/// fifth text hands the line to the runner's own form check, which takes the lane's rendered claim prefix whole
+/// and refuses a control character, so each answers 2. The last is a line the runner prints for a failed check
+/// whose message holds a control byte: it answers 2, no verdict, where the fourth text answered 1.
 #[test]
 fn the_fifth_text_refuses_each_form_gap_the_fourth_text_accepted() {
     let layout = Layout::new("gaps");
@@ -564,6 +592,7 @@ fn the_fifth_text_refuses_each_form_gap_the_fourth_text_accepted() {
             0,
         ),
         (PASS.replace("kani 0.68.0", "kani 0.69.0"), 0),
+        (PASS.replace("exhaustive-within-bounds", "bounded"), 0),
         ("formal: kani-i3 a [b: FAIL x] y: FAIL z".to_string(), 1),
         ("formal: kani-i3 a [b] x] c: pass".to_string(), 0),
         ("formal: kani-i3 a [b [c] d: pass".to_string(), 0),
@@ -588,13 +617,13 @@ fn the_fifth_text_refuses_each_form_gap_the_fourth_text_accepted() {
             );
             assert_eq!(run.status.code(), Some(2), "sh {shell:?}, {line:?}");
         }
-        for (line, status, expected) in [(PASS.to_string(), 0, 0), (FAIL.to_string(), 1, 1)] {
+        for (line, status, expected) in [(PASS, 0, 0), (FAIL, 1, 1)] {
             let run = layout.run(
                 shell,
                 &layout.dir,
                 script,
                 &["i3-wait-settles-once"],
-                &line,
+                line,
                 status,
             );
             assert_eq!(
@@ -604,4 +633,91 @@ fn the_fifth_text_refuses_each_form_gap_the_fourth_text_accepted() {
             );
         }
     }
+}
+
+/// The launcher hands the form check the runner's standard output as the runner wrote it: a pass line or a FAIL
+/// line that the runner ended with no line feed is no line of the runner's form, and answers 2, where the fifth
+/// text added the line feed and answered 0 or 1. The launcher still prints the line once with its line feed.
+#[test]
+fn the_launcher_answers_2_for_a_line_the_runner_ended_with_no_line_feed() {
+    let layout = Layout::new("unended");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    for shell in [&[][..], &["-e"][..]] {
+        for (line, status, ended) in [(PASS, 0, 0), (FAIL, 1, 1)] {
+            for (end, expected) in [("\n", ended), ("", 2)] {
+                let mut command = layout.command(
+                    shell,
+                    &layout.dir,
+                    script,
+                    &["i3-wait-settles-once"],
+                    line,
+                    status,
+                );
+                let run = command.env("STAND_END", end).output().expect("sh starts");
+                let shown = format!("sh {shell:?}, {line:?}, end {end:?}");
+                assert_eq!(run.status.code(), Some(expected), "{shown}");
+                let stdout = String::from_utf8(run.stdout).unwrap();
+                assert_eq!(stdout, format!("{line}\n"), "{shown}");
+            }
+        }
+    }
+}
+
+/// A form check that ends with a status other than 0 answers 2 whatever word it printed, and one that ends 0
+/// with no word answers 2: the guard behind the check's call decides, under `sh` as under `sh -e`.
+#[test]
+fn the_launcher_answers_2_where_the_form_check_itself_ends_nonzero() {
+    let layout = Layout::new("check-status");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    for shell in [&[][..], &["-e"][..]] {
+        for (line, status, check, word) in [
+            (PASS, 0, "1", "pass"),
+            (FAIL, 1, "1", "FAIL"),
+            (PASS, 0, "101", ""),
+            (PASS, 0, "127", ""),
+            (PASS, 0, "0", ""),
+        ] {
+            let row = ["i3-wait-settles-once"];
+            let mut command = layout.command(shell, &layout.dir, script, &row, line, status);
+            let run = command
+                .env("STAND_LINE_STATUS", check)
+                .env("STAND_WORD", word)
+                .output()
+                .expect("sh starts");
+            let shown =
+                format!("sh {shell:?}, {line:?}, the check's status {check}, word {word:?}");
+            assert_eq!(run.status.code(), Some(2), "{shown}");
+            assert!(layout.line_call().is_some(), "{shown}");
+        }
+    }
+}
+
+/// The print of the captured line runs as a program found on `PATH`, not as the shell's own `printf`: a
+/// `printf` ahead on `PATH` that fails makes a pass at status 0 answer 2 with nothing on standard output.
+#[test]
+fn the_launchers_print_of_the_line_is_the_program_on_path() {
+    let layout = Layout::new("print");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    let failing = layout.dir.join("stand/printf");
+    fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+    for shell in [&[][..], &["-e"][..]] {
+        let run = layout.run(
+            shell,
+            &layout.dir,
+            script,
+            &["i3-wait-settles-once"],
+            PASS,
+            0,
+        );
+        assert_eq!(run.status.code(), Some(2), "sh {shell:?}");
+        assert!(run.stdout.is_empty(), "sh {shell:?}");
+        assert_eq!(layout.line_call(), None, "sh {shell:?}");
+    }
+    fs::remove_file(&failing).unwrap();
+    let run = layout.run(&[], &layout.dir, script, &["i3-wait-settles-once"], PASS, 0);
+    assert_eq!(run.status.code(), Some(0), "the control");
 }
