@@ -149,7 +149,8 @@ Each convention binds the writer named with it.
   `model_call`. A commit of `bind` holds exactly one `TraceEntry` where it puts a `Task` and none where it puts
   none; a commit of an outcome verb holds at most two, and where it holds any it also puts an `Operation`. The
   rule asserts no order of a commit's puts. In the clean sweep each of the five verbs applies a commit that puts a
-  `TraceEntry`. This replaces two sentences of "What a verb puts gains the trace entries of the model path"
+  `TraceEntry`, and each commit of `bind` that puts a `Task` holds the task, the first entry and the event in that
+  order. This replaces two sentences of "What a verb puts gains the trace entries of the model path"
   (`80-what-a-verb-puts-gains-the-trace-entries-of-the-model-path.md`), which extends
   `79-what-a-verb-puts-notes-trace-entries-and-the-spend-row-and-n.md`: "a commit may put one row of each kind
   the table gives its verb" now holds for every row but the `TraceEntry` rows of these five verbs, whose bounds
