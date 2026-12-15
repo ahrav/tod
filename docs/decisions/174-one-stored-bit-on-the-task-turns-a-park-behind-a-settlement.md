@@ -51,8 +51,8 @@ says of `Scope`. A store written before this change is discarded, as
   settlement happened and no bit is set. The continuing step of R13 sets the bit in its own task put, since its
   answer does not tell the run that its wait was born settled. Nothing else sets it: a step that lists the
   completion of its new wait and a registration that stores its wait `Completed` set no bit and put it as read, a
-  wait that a cancel turns `Cancelled` writes no task row, and a finish and a creating commit of a registration
-  set none. A park still answers a bit that stands set, by the next part.
+  commit that turns a wait `Cancelled` sets none and clears none, and a finish and a creating commit of a
+  registration set none. A park still answers a bit that stands set, by the next part.
 - **Answered.** The step's plan reads the bit where it builds its one task put, after the handled events, the
   unlisted completion and the witness are judged. A park judges its refusals as before, so the bit turns no
   refusal into `Ok`. Where the bit is set, the park's one put stores the task `Pending` with the bit clear and
@@ -121,7 +121,11 @@ and a task that was `Waiting` before the change is woken by `settle_wait` as bef
   park of a task whose bit is set, which stores that composition in one commit. The same holds for "a park into
   `Waiting`" in `11-commit-step-refuses-two-steps-by-the-decision-panel-s-ruling.md`, and for the row of
   `StepEnd` in `7-the-verbs-types-are-plain-values-in-tod-core-verbs.md`, "`Park` (into `Waiting`)": the park's
-  own commit stores `Waiting` where the task's bit is clear and `Pending` where it is set.
+  own commit stores `Waiting` where the task's bit is clear and `Pending` where it is set. A third taker of
+  `Waiting` to `Pending` stands beside the settlement and that park since ticket 81: its fenced cancel of a
+  refused or unavailable submit puts a `Waiting` task `Pending` in the commit that cancels the open tool wait,
+  as `81-job-log-authority-and-waking-a-parked-tool-caller.md` has it, and that cancel sets no bit and clears
+  none.
 - `58-a-park-takes-no-completion-that-its-step-leaves-unlisted.md`: "A park that lists the completion as handled
   commits: the run has acted on it in that step, and the task waits on its other open wait" holds where the
   task's bit is clear; where it is set, the park stores the task `Pending`.
