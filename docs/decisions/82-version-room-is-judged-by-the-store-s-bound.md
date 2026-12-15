@@ -49,8 +49,9 @@ three left and need a cancel of its task. The two statements of the replacement'
 `tasks/mod.rs` and `1 + SEND_VERSIONS` in `ledger/mod.rs`, stay two constants behind the one function.
 
 The cases stand in `crates/tod-kernel/tests/verbs.rs`, over `NoScan::capped` of the test support, a wrapper that
-states a bound and answers `Conflict` to a commit with a put past it. Each runs at the bounds 8, `i64::MAX` and
-`u64::MAX - 1`, with the operation's row planted by the store's fixture route.
+states a bound and answers `Conflict` to a commit with a put past it. The first four run at the bounds 8,
+`i64::MAX` and `u64::MAX - 1`, with the operation's row planted by the store's fixture route; the fifth runs on one
+store capped at 4, with its row at the version 1 of the intent's own put.
 `a_replacement_judges_its_version_room_by_the_bound_the_store_states` replaces through `request_effect`, a continuing
 step and a parking step: at four below the bound the replacement is stored and sent, and an `Unknown` outcome's
 receipt lands on the bound; at three below it is refused with nothing written, no payload put and no destination

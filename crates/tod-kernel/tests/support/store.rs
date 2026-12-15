@@ -1,5 +1,5 @@
 //! Two record stores over a worker's in-memory handle: the hooked store, which runs a case's hooks inside
-//! its calls and records each applied commit, and a wrapper that forwards every read and commit and states a
+//! its calls and records each applied commit, and a wrapper that states a
 //! largest version, the handle's or a lower one. `scan` panics on both, so a kernel verb that scans fails its
 //! case; a returned error would read as `Unavailable`.
 
