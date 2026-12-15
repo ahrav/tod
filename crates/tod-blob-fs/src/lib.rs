@@ -92,6 +92,29 @@
 //! Under [`Durability::NoSync`], an acknowledged put survives a process kill and can be lost to an
 //! operating system crash or a power loss.
 //!
+//! # A batch
+//!
+//! [`BlobStore::put_batch`](tod_core::ports::blob_store::BlobStore::put_batch) stores the payloads of one
+//! compartment through the write path of `put`. Of a batch's payloads that are new at the write lock, all are
+//! stored or none, and no earlier blob changes; the sentence is scoped as a put's "whole or absent", to a failed
+//! step and a killed process. An empty batch answers `Ok` with no hash and makes no engine or filesystem call, on
+//! a quarantined handle too. A batch that holds a payload opens or builds the compartment's file and runs the
+//! handle's first-use syncs through the path `put` uses, then probes each payload outside a transaction. The
+//! probe is advice: where the file holds every payload, the batch takes no write lock, commits nothing and
+//! answers the hashes. Otherwise the payloads the probe found unstored, in input order, take one `BEGIN
+//! IMMEDIATE` transaction at the handle's `synchronous` level, each its upsert and a second probe of the written
+//! row, and one `COMMIT`; two equal payloads of a batch are one row and two equal hashes. Under
+//! [`Durability::Full`] the batch's durable point is the engine's one sync of the log at that commit, beside the
+//! header's sync of a log that restarts and the syncs of a checkpoint the commit triggers; the frames a batch
+//! larger than the connection's page cache writes into the log ahead of its commit carry no commit mark, and
+//! that one sync covers them. Each failure takes the class, the quarantine and the fault of a put's step, and a
+//! failed step rolls the transaction back, so no row of a failed batch is stored by a later commit. The
+//! sentences above on the order for callers, on a handle's first-use syncs, on the quarantine and on a repeat
+//! hold for a batch that holds a payload, taken as a whole. The handle's lock and the file's write lock are held
+//! through the batch, and the open log grows to the frames of its largest batch and keeps that length until the
+//! compartment's last connection closes. After a kill a whole batch can stand unreferenced where a put leaves
+//! one payload.
+//!
 //! # Errors and the quarantine
 //!
 //! `Refused` names a compartment's file the checks refuse, with the reason's name in its detail, a payload
