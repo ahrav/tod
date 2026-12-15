@@ -90,15 +90,15 @@ impl FsBlobStore {
             entry.synced = true;
         }
         let connection = &entry.connection;
-        let mut new = Vec::new();
-        for (hash, bytes) in rows {
-            let repeat = probe(connection, hash, bytes)
+        let mut unstored = Vec::new();
+        for row @ (hash, bytes) in rows {
+            let held = holds(connection, hash, bytes)
                 .map_err(|error| write_failure("probe for the payload", &error, true))?;
-            if repeat != Some(Some(true)) {
-                new.push((hash, bytes));
+            if !held {
+                unstored.push(row);
             }
         }
-        if new.is_empty() {
+        if unstored.is_empty() {
             return Ok(());
         }
         let guard = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
@@ -106,13 +106,13 @@ impl FsBlobStore {
         if connection.is_autocommit() {
             return Err(Fault::other(BEGIN).quarantine(PortErrorKind::Unavailable));
         }
-        for (hash, bytes) in new {
+        for (hash, bytes) in unstored {
             guard
                 .execute(UPSERT, params![&hash.as_bytes()[..], bytes])
                 .map_err(|error| write_failure("write the payload", &error, false))?;
-            let stored = probe(connection, hash, bytes)
+            let stored = holds(connection, hash, bytes)
                 .map_err(|error| write_failure(CHECK, &error, false))?;
-            if stored != Some(Some(true)) {
+            if !stored {
                 return Err(Fault::other(CHECK).quarantine(PortErrorKind::Unavailable));
             }
         }
@@ -127,16 +127,18 @@ impl FsBlobStore {
     }
 }
 
-fn probe(
+/// Whether the file holds a row of `hash` whose bytes equal `bytes`.
+fn holds(
     connection: &rusqlite::Connection,
     hash: &ContentHash,
     bytes: &[u8],
-) -> rusqlite::Result<Option<Option<bool>>> {
+) -> rusqlite::Result<bool> {
     connection
         .query_row(PROBE, params![&hash.as_bytes()[..], bytes], |row| {
             row.get::<_, Option<bool>>(0)
         })
         .optional()
+        .map(|found| found == Some(Some(true)))
 }
 
 fn retire(state: &mut State, compartment: CompartmentId) -> bool {

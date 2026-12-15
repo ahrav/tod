@@ -181,13 +181,6 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
             "a batch gives one hash a payload in input order, on its {call} call"
         );
     }
-    for payload in batch {
-        assert_eq!(
-            get(home, &ContentHash::of(payload)),
-            Some(payload.to_vec()),
-            "each payload of a batch reads back"
-        );
-    }
     for payload in [&new, &second] {
         assert_eq!(
             get(other, &ContentHash::of(payload)),
@@ -196,6 +189,11 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         );
     }
     for (payload, hash) in batch.iter().zip(&hashes) {
+        assert_eq!(
+            get(home, hash),
+            Some(payload.to_vec()),
+            "each payload of a batch reads back"
+        );
         assert_eq!(
             store.put(home, payload),
             Ok(*hash),

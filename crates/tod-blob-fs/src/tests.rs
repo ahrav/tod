@@ -2913,22 +2913,24 @@ mod batch {
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::records::{CompartmentId, ContentHash};
 
-    use super::{Scratch, compartment, created, fresh, made_store, numbered, open, synchronous};
+    use super::{
+        Scratch, compartment, created, fresh, made_store, numbered, open, stored, synchronous,
+    };
     use crate::file::open_file;
     use crate::{Durability, FsBlobStore};
 
-    /// A store under a root the case made, in `durability`, whose compartment `at` holds `stored`.
+    /// `stored` in either durability mode.
     fn holding(
         name: &str,
         durability: Durability,
         at: CompartmentId,
-        stored: &[u8],
+        bytes: &[u8],
     ) -> (Scratch, PathBuf) {
         let dir = fresh(name);
         let root = dir.join("root");
         made_store(&dir, &root, &[at]);
         let store = created(&dir, &root, durability);
-        assert_eq!(store.put(at, stored), Ok(ContentHash::of(stored)));
+        assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
         drop(store);
         (dir, root)
     }
@@ -2982,8 +2984,10 @@ mod batch {
             let name = format!("a_batch_of_new_rows_is_one_commit_{durability:?}");
             let (dir, root) = holding(&name, durability, at, b"stored");
             let store = open(&root);
-            let commits = adopted(&store, at, false);
+            let refuse = false;
+            let commits = adopted(&store, at, refuse);
             let new: Vec<Vec<u8>> = (0..30).map(|n| numbered(n, 100 + n)).collect();
+            // The batch reads new[0..5], new[4], new[5..10], the stored payload, new[10..30], new[0].
             let mut batch: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
             batch.insert(10, b"stored");
             batch.insert(5, &new[4]);
@@ -3035,7 +3039,7 @@ mod batch {
         for (step, over) in [("probe for the payload", 2000), ("write the payload", 990)] {
             let at = compartment(61);
             let name = format!("a_batch_refused_at_{}", step.replace(' ', "_"));
-            let (dir, root) = holding(&name, Durability::Full, at, b"small");
+            let (dir, root) = stored(&name, at, b"small");
             let store = open(&root);
             let connection = open_file(&store.path(at)).expect("open the file");
             connection
@@ -3073,14 +3077,10 @@ mod batch {
     #[test]
     fn a_refused_commit_of_a_batch_is_an_unknown_outcome_that_quarantines() {
         let at = compartment(62);
-        let (dir, root) = holding(
-            "a_refused_commit_of_a_batch",
-            Durability::Full,
-            at,
-            b"stored",
-        );
+        let (dir, root) = stored("a_refused_commit_of_a_batch", at, b"stored");
         let store = open(&root);
-        let commits = adopted(&store, at, true);
+        let refuse = true;
+        let commits = adopted(&store, at, refuse);
         let (first, second) = (numbered(1, 64), numbered(2, 64));
         let batch: [&[u8]; 3] = [&first, b"stored", &second];
         let error = store
@@ -3113,7 +3113,7 @@ mod batch {
     #[test]
     fn a_batch_of_stored_payloads_answers_behind_the_first_use_sync_of_the_log() {
         let at = compartment(63);
-        let (dir, root) = holding("a_batch_behind_the_log_sync", Durability::Full, at, b"w");
+        let (dir, root) = stored("a_batch_behind_the_log_sync", at, b"w");
         let store = open(&root);
         assert_eq!(
             store.get(at, &ContentHash::of(b"w")),
