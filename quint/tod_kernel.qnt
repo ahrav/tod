@@ -484,6 +484,7 @@ run supersededRefusalAfterDeliveryTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(expire).then(requestEffect("w1"))
   .then(claimRead("w2")).then(mark("w1")).then(claimCommit("w2")).then(mark("w2")).then(send("w1", "refused"))
   .then(send("w2", "delivered")).then(outcome("w1"))
+  .expect(rowOf("w1") == { state: "Unknown", version: 4 })
   .expect(stores({ state: "Running", holder: "w2", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Unknown", version: 4 }), Set(ROW)))
 
 // A lost answer keeps the write and a dropped request keeps none, on one takeover schedule: after the lost
@@ -492,6 +493,7 @@ run supersededRefusalAfterDeliveryTest = init
 run lostKeepsWriteTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(mark("w1")).then(send("w1", "lost"))
   .then(expire).then(claimRead("w2")).then(claimCommit("w2"))
+  .expect(rowOf("w1") == { state: "Dispatched", version: 2 })
   .expect(stores({ state: "Running", holder: "w2", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Dispatched", version: 2 }), Set(ROW)))
   .then(mark("w2").fail())
 run droppedAdmitsRetryTest = init
@@ -503,6 +505,7 @@ run droppedAdmitsRetryTest = init
   .expect(rowOf("w2") == { state: "Confirmed", version: 4 })
   .then(outcome("w2"))
   .expect(verdict == "Refused")
+  .expect(rowOf("w2") == { state: "Confirmed", version: 4 })
   .expect(stores({ state: "Running", holder: "w2", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Confirmed", version: 4 }), Set(ROW)))
   .then(finish("w2"))
   .expect(verdict == "Ok")
@@ -516,6 +519,7 @@ run takeoverAfterKillTest = init
   .expect(wTakeoverAfterKill)
   .then(requestEffect("w2")).then(mark("w2")).then(send("w2", "delivered")).then(outcome("w2"))
   .expect(verdict == "Ok" and me("w2").admitted == 0)
+  .expect(rowOf("w2") == { state: "Confirmed", version: 3 })
   .expect(stores({ state: "Running", holder: "w2", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Confirmed", version: 3 }), Set(ROW)))
 
 // Conflicts on the task's version alone: w1's renewal lands between w2's claim read and its commit, and w1's
@@ -539,6 +543,7 @@ run cancelThenLateReceiptTest = init
   .expect(verdict == "Fenced" and rowOf("w1") == { state: "Unknown", version: 3 })
   .then(recordReceipt(ROW))
   .expect(wLateReceipt and verdict == "Ok")
+  .expect(rowOf("w1") == { state: "Confirmed", version: 4 })
   .expect(stores({ state: "Cancelled", holder: "w1", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Confirmed", version: 4 }), Set(ROW)))
 run receiptBeforeCancelTest = sending.then(send("w1", "lost")).then(recordReceipt(ROW)).then(cancelTask)
   .expect(not(hist.late))

@@ -15,6 +15,8 @@ bytes.
 - **Four witnesses** for the four actions whose loss from `step` left every invariant and every directed run as
   it was ("Each check of the model has a witness and a control, and eight more runs pin what no check
   rejected"). Each is a `val` of `module tod_kernel`, false at the start, whose state only its action reaches.
+  The four values stand in `module tod_kernel` beside the sixteen earlier witnesses, their addition changes
+  no invariant, action, guard or initial state of that module, and the distinct count stays 5,690,695.
   `wRenewed`: a fenced put logged on a `Running` task with no wait and no operation; of the other five fenced
   puts, `registerWait` leaves a wait for good, `requestEffect` and `mark` an operation row for good, `finish`
   the end state `Done`, and `park` needs an open wait. `wParked` and `wFinished`: a `Waiting` and a `Done` task, which `park`
@@ -30,15 +32,24 @@ bytes.
   and put a row ends with it, so a change of a field that the run's other expectations leave unnamed fails the
   run, and three of them read it again right after a refused or conflicting step: the refused read again of
   `settleRaceEqualPicksTest`, the refused outcome of `droppedAdmitsRetryTest` and the park conflict of
-  `taskVersionConflictsTest`. The thirty-seven runs that end on a disabled step (`.fail()`) show that step
+  `taskVersionConflictsTest`. Five runs keep, beside the store read, the read of a worker's row through the
+  worker's own key, `rowOf(w)`, which the base's text held: `supersededRefusalAfterDeliveryTest` (`rowOf("w1")`,
+  `Unknown` at version 4), `lostKeepsWriteTest` (`rowOf("w1")`, `Dispatched` at version 2),
+  `droppedAdmitsRetryTest` (`rowOf("w2")`, `Confirmed` at version 4), `takeoverAfterKillTest` (`rowOf("w2")`,
+  `Confirmed` at version 3) and `cancelThenLateReceiptTest` (`rowOf("w1")`, `Confirmed` at version 4). The store
+  read names the row by `ROW`, the one id both workers derive, so it passes where a step changes a worker's own
+  id, and the worker-key read fails there. The thirty-seven runs that end on a disabled step (`.fail()`) show that step
   disabled; of them `lostKeepsWriteTest` alone reads the store, and the rest read no whole store. Each expectation of a run stands on
   a line of its own. The comments that the last model commit of the model's ticket removed to hold 150 lines
   stand again (why directed run 3, the claim race, is not written; the heading of the nine further refused
   steps and the three read-backs), and the heading of the thirty-three runs from the starts `held` and
   `sending` names all of them and the two that start from `init`. `receiptBeforeCancelTest` is new: a receipt
-  before the cancel logs no late receipt. `module main` holds 206 lines of its bound of 220 (the lead's ruling
+  before the cancel logs no late receipt. `module main` held 206 lines of its bound of 220 (the lead's ruling
   for this ticket), which replaces the bound of 150 lines that "Each check of the model has a witness and a
   control, and eight more runs pin what no check rejected" sets, and the model with its header 405 of its 500.
+  With the ticket's later runs it held 220 of the 220; the five worker-key reads are five lines more, so the
+  bound of `module main` rises from 220 to 225 lines, by the lines added (the lead's goal for the ticket's step
+  `98-read-fixes`), and `module main` holds 225 of them.
 - **The task edge stays.** `taskEdge` is a fixed line of row `model-i6`, and by the lead's answer to this
   ticket's request no ticket changes a row's statement without a panel round. It admits `Running` to `Done` for
   any value of `opened`, where `machines::task` admits that edge only with no open wait since ticket 58. No path
@@ -114,3 +125,21 @@ distinct, 0 left on queue, depth 34, and TLC's collision estimates 7.1E-6 (calcu
 fingerprints); the twenty witnesses each `[violation]`, status 1; the four controls each complete with 4563133,
 3538221, 4854767 and 5680451 distinct states, status 0; and the sixteen red runs of the ten wrong variants each
 `[violation]`, status 1. The distinct-state count that the lane pins holds on this blob.
+
+**The worker-key reads and their rerun.** The ticket's earlier text of `module main` had put the store reads in
+the place of the five `rowOf(w)` reads named above; its step `98-read-fixes` put each back beside its store
+read: five lines of `module main`, and `module tod_kernel` keeps its bytes. Each read was shown to fail where a
+step changes a worker's id, by `quint test --main main` on a copy with one action changed, on the model's blob
+before (`ef832f3fb7ff`) and after (`9010dc906988`); unchanged, each blob passes all 55 runs. An `outcome` that
+also gives its worker another id: before, 53 runs pass, and `droppedOutcomeObservationTest` and
+`cancelThenLateReceiptTest` fail at worker-key reads they already held; after, `supersededRefusalAfterDeliveryTest`,
+`droppedAdmitsRetryTest` and `takeoverAfterKillTest` fail as well. A `send` that does so where the answer is
+lost: before, `cancelThenLateReceiptTest` alone fails; after, `lostKeepsWriteTest` fails too. A `recordReceipt`
+that gives `w1` another id: before, all 55 pass; after, `cancelThenLateReceiptTest` fails.
+
+By the rerun rule the whole check ran on both blobs, with `quint verify` in the loopback namespace and under
+the pins above, and gave the same results on each: `quint typecheck` status 0; `quint test --main main` 55
+passing; decision 7's check status 0 with 28670429 states generated, 5690695 distinct, 0 left on queue, depth
+34; the twenty witnesses each `[violation]`, status 1; the four controls each complete with 4563133, 3538221,
+4854767 and 5680451 distinct states, status 0; and the sixteen red runs of the ten wrong variants each
+`[violation]`, status 1. Each run was made once, on the aarch64 worker.
