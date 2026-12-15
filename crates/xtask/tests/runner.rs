@@ -485,11 +485,12 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     ] {
         let command = || {
             let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
-            // An empty `PATH` starts no tool, so a run past the refusal writes no record either.
+            // A `PATH` of one directory that does not exist starts no tool, so a run past the refusal writes no
+            // record either.
             command
                 .args(args)
                 .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"))
-                .env("PATH", "");
+                .env("PATH", "/nonexistent-tod-path");
             command
         };
         let output = command().output().unwrap();
@@ -562,6 +563,7 @@ fn assert_model_calls(stand: &Stand) {
 #[test]
 fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lanes_own_run() {
     let stand = Stand::new("all");
+    let record = record_bytes();
     let output = stand
         .bare((PROBE, 0), (PASS, "", 0))
         .arg("formal")
@@ -569,6 +571,7 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
         .unwrap();
     let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
     assert_full_run(&output, &lines, 0);
+    assert_eq!(record_bytes(), record);
     assert!(output.stderr.is_empty(), "{output:?}");
     let calls = [
         PROBE_CALL,
@@ -593,6 +596,7 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
     let fail = format!("{I6_PREFIX}FAIL covers 5 of 6, pinned 6\n");
     let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{fail}{MODEL_PREFIX}pass\n");
     assert_full_run(&output, &lines, 1);
+    assert_eq!(record_bytes(), record);
     let replay = format!("{PROBE}{short}");
     assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
     assert_eq!(stand.calls(), calls);
@@ -831,6 +835,11 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
         (&[][..], USAGE_LINE),
         (&["formal", "--record", "--row", "i6-fencing"], USAGE_LINE),
         (&["formal", "--row", "i6-fencing", "--record"], USAGE_LINE),
+        (&["formal", "--record", "--record"], USAGE_LINE),
+        (
+            &["formal", "--row", "i3-wait-settles-once", "--record"],
+            USAGE_LINE,
+        ),
         (&["formal", "--row"], USAGE_LINE),
         (
             &["formal", "--row", "i3-wait-settles-once", "x"],
@@ -853,9 +862,38 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
     }
 }
 
-/// The checkout's digest record as it stands, or `None` where it cannot be read.
+/// The checkout's digest record as it stands, or `None` where the tree holds no entry at its name. Its type is
+/// read first, so the case fails on a name that holds no regular file and never opens it.
 fn record_bytes() -> Option<Vec<u8>> {
-    fs::read(root().join("verification/digests.json")).ok()
+    let path = root().join("verification/digests.json");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Ok(meta) if meta.is_file() => Some(fs::read(&path).unwrap()),
+        other => panic!("{}: {other:?}", path.display()),
+    }
+}
+
+#[test]
+fn an_accepted_record_beside_a_lane_that_did_not_pass_runs_every_lane_and_writes_nothing() {
+    let stand = Stand::new("record");
+    let record = record_bytes();
+    // The failing probe leaves the Kani lanes unpassed, so the run can write no record.
+    let output = stand
+        .bare(("", 1), (PASS, "", 0))
+        .args(["formal", "--record"])
+        .output()
+        .unwrap();
+    let unrun = "UNRUN kani absent\n";
+    let lines = format!(
+        "{I2_PREFIX}{unrun}{PREFIX}{unrun}{I6_PREFIX}{unrun}{MODEL_PREFIX}pass\n\
+         formal: digests not recorded: a lane did not pass\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), lines);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stand.calls(), [PROBE_CALL, PROBE_CALL, PROBE_CALL]);
+    assert_model_calls(&stand);
+    assert_eq!(record_bytes(), record);
 }
 
 /// The stand-in that writes each stream with `%b`, so a case's text names a byte by its octal escape: `\0377`
