@@ -72,10 +72,16 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   `Engine::local` ahead of its adapter, outside the fault gate, and draws nothing from the fault plan or the
   schedule (decision 1); the call past the bound panics ahead of its adapter, and the run fails with
   `liveness-bound`, whose detail names that bound, so a verb that loops on the clock or the entropy port ends its
-  run. The counter stands apart from the cap's: over the seeds 0 to 63 of each case of the crate's tests a run made
+  run. `RecordStore::max_version`, the record store's one infallible method, passes the same gate with no draw
+  and counts on the same counter, so a verb that loops on it ends its run as well (C7 of the eighth short round
+  on pull request 129). The counter stands apart from the cap's: over the seeds 0 to 63 of each case of the
+  crate's tests a run made
   at most 222 clock and entropy calls, 228 over every seed the tests run, and a run below the cap at most 1,110
-  port, clock and entropy calls together. The case
-  `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound` runs it with the oracle on
+  port, clock and entropy calls together. Measured again on this branch's cases with the version query counted,
+  the three figures stand and no run's count moved: the kernel asks for the version bound in its spend
+  reservation alone, which no case of the crate runs. The cases
+  `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound` and
+  `a_verb_that_asks_for_the_store_s_version_bound_in_a_loop_ends_its_run_at_the_bound` run it with the oracle on
   and off.
 - **What the bound's detail says.** A round changed a record version where a commit with at least one put applied
   in it, as `28-what-counts-as-liveness-progress.md` states. The detail names the round in progress, cut by the

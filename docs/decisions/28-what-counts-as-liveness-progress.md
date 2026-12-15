@@ -52,5 +52,10 @@ liveness draft's second delta round). The cases
 `a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied` run them with the oracle on and off.
 
 The first failure closes admission to both fallible and infallible port adapters. The clock and entropy wrappers
-share one atomic counter: each admitted call consumes one unit, and a recorded failure closes the counter.
-This keeps a resumed outer verb from consuming another entropy draw after a nested failure.
+and the record store's wrapped version query, `RecordStore::max_version`, share one atomic counter: each
+admitted call consumes one unit, and a recorded failure closes the counter.
+This keeps a resumed outer verb from consuming another entropy draw after a nested failure. The version query
+is the record store's one infallible method. It joined the counter with C7 of the eighth short round on pull
+request 129: until then it reached its adapter behind the run's first failure and counted against no bound.
+`the_version_query_refuses_the_first_call_after_an_oracle_failure` runs the call behind a failure, and
+`a_version_query_asks_the_engine_ahead_of_its_adapter` shows that a refused query reaches no adapter.
