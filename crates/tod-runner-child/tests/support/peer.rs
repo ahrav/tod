@@ -691,17 +691,17 @@ impl Host {
 
     pub fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
         let runner = Arc::clone(&self.0);
-        guarded("poll", move || runner.poll(run))
+        guarded("poll", move || runner.poll(run, task()))
     }
 
     pub fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
         let runner = Arc::clone(&self.0);
-        guarded("answer", move || runner.answer(run, seq, reply))
+        guarded("answer", move || runner.answer(run, task(), seq, reply))
     }
 
     pub fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
         let runner = Arc::clone(&self.0);
-        guarded("stop", move || runner.stop(run))
+        guarded("stop", move || runner.stop(run, task()))
     }
 
     /// Polls `run` at `PACE` until a poll returns other than `Idle`, at most `IDLE_BOUND` idle polls.
