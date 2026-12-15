@@ -49,7 +49,8 @@ A deferral marks a failed stand-alone bind and a failed settlement alike. An eve
 offer on its source page. An unbound event whose stand-alone bind failed had none: its source page offers a settlement
 only behind a bind that succeeds. `settle_event` binds such an event and settles the wait in one commit, so where the
 fault touches the stand-alone bind alone, the walk's offer could have completed the wait on that pass, and this rule
-withholds it. The event is bound and the wait settled on a later pass.
+withholds it. Where a conflict or a failed read failed the bind, the event stays unbound, and a later pass binds it and
+settles the wait.
 
 Before, one event of the id whose point read failed on every pass, even one bound to another task, dropped the saved
 position on every second pass and withheld the timeout on every pass. A completion behind a full correlation page with
@@ -60,10 +61,11 @@ What this leaves: two limits of the take-in under a fault that persists on one e
 review round on pull request 151). The decision panel ruled that the code stays and that both stand as stated limits.
 
 - C6: an eligible unbound event whose stand-alone bind failed `Contended` or `Unavailable` gets no settlement offer on
-  that pass. A later pass, where its bind succeeds, binds it and settles the wait.
-- C5: the search returns the first event in key order that could complete the wait. While that event is deferred on
-  every pass, the wait stays `Open`, and a completion that sorts behind it on a source the worker does not list is not
-  offered until the fault clears. One that sorts ahead of it is found and offered.
+  that pass. Where a conflict or a failed read failed the bind, the event stays unbound, and a later pass, where its
+  bind succeeds, binds it and settles the wait.
+- C5: the search returns the first event in key order that could complete the wait. While a conflict or a failed read
+  defers that event on every pass, the wait stays `Open`, and a completion that sorts behind it on a source the worker
+  does not list is not offered until the fault clears. One that sorts ahead of it is found and offered.
 
 Under the two faults that were measured, a failed point read of the event and a contended bind, neither limit changes a
 stored row or offers a timeout: the wait stays `Open`, the event stays `Pending`, and the take-in counts nothing for
@@ -71,13 +73,19 @@ them. Each state was measured on this code with its fault held for three take-in
 behind the fault completed the wait by the deferred event and returned the parked task to `Pending`.
 
 A failed settlement counts its offer. The deferral of C5 also comes from a settlement refused `Contended` or
-`Unavailable`, which follows an offer on the event's source page, and the take-in counts that offer on every pass
-under the fault: `a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing`, below, requires one offer a
-pass while the wait's row is unreadable. Where the event was unbound, the stand-alone bind ahead of the first such
-offer binds it to the wait's task, so that take-in changes the event's row and counts one bound event. The wait stays
-`Open`, the event stays `Pending`, and the walk offers no timeout. This was measured once on an unbound event whose
-settlement was contended for three take-ins: the first counted one bound event and one offer, the next two one offer
-each, and the first take-in behind the fault settled the wait by that event.
+`Unavailable`, which follows an offer on the event's source page, and the take-in counts that offer on each pass on
+which a conflict or a failed read refuses the settlement:
+`a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing`, below, requires one offer a pass while the
+wait's row is unreadable. Where the event was unbound, the stand-alone bind ahead of the first such offer binds it to
+the wait's task, so that take-in changes the event's row and counts one bound event. Where a conflict or a failed read
+refuses the settlement, the wait stays `Open`, the event stays `Pending`, and the walk offers no timeout. This was
+measured once on an unbound event whose settlement was contended for three take-ins: the first counted one bound event
+and one offer, the next two one offer each, and the first take-in behind the fault settled the wait by that event.
+
+A commit that answers `Unavailable` may have applied, as the record store's contract leaves open: behind such a
+stand-alone bind the event is bound to the wait's task with no bound event counted, and behind such a settlement the
+wait is `Completed`, the event `Handled` and a parked task `Pending`, while the take-in counted one offer and no
+settlement, and no later pass offers that event.
 
 The cases stand in `crates/tod-kernel/tests/worker_inbox.rs`. `a_failed_due_walk_keeps_the_observed_completion` saves a
 position behind a full page, makes an event of that page the completion, once its first row and once the row at the

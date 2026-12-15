@@ -5767,6 +5767,250 @@ fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
     }
 }
 
+/// The cases cover a small cap, SQLite's maximum version, and one less than the in-memory store's maximum version.
+const BOUNDS: [u64; 3] = [8, i64::MAX.unsigned_abs(), u64::MAX - 1];
+
+/// The worker kernel sees `bound` as the store's maximum version.
+fn under_a_bound(
+    rig: &Rig,
+    operation: OperationId,
+    bound: u64,
+    version: u64,
+) -> (Arc<NoScan>, Arc<Scripted>, Arc<BlobLog>, Kernel) {
+    let key = Key::Operation(operation);
+    assert!(rig.observer().set_version(&key, version));
+    let store = NoScan::capped(rig.worker_store(), bound);
+    let (destination, blobs) = (Scripted::over(rig, vec![]), BlobLog::over(rig));
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    ports.destination = destination.clone();
+    ports.blob_store = blobs.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (store, destination, blobs, kernel)
+}
+
+/// The operation's row must stand three versions below `bound`. The send loses its response, so the mark, the
+/// `Unknown` outcome and the receipt take the three versions.
+fn sends_and_settles_at(
+    rig: &Rig,
+    kernel: &Kernel,
+    lease: &Lease,
+    operation: OperationId,
+    bound: u64,
+) {
+    let key = Key::Operation(operation);
+    assert_eq!(rig.row(&key).version(), bound - 3, "bound {bound}");
+    rig.ports.destination().lose_next_response();
+    let sent = kernel.dispatch(lease, operation);
+    assert_eq!(sent, Ok(OperationState::Unknown), "bound {bound}");
+    assert_eq!(rig.row(&key).version(), bound - 1, "bound {bound}");
+    let writes = rig.ports.destination().writes(&tracker());
+    let receipt = writes[0].receipt().clone();
+    let settled = kernel.record_receipt(operation, receipt.clone());
+    assert_eq!(settled, Ok(OperationState::Confirmed), "bound {bound}");
+    assert_eq!(rig.row(&key).version(), bound, "bound {bound}");
+    assert_eq!(rig.operation(operation).receipt, Some(receipt));
+    assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
+}
+
+#[test]
+fn a_replacement_judges_its_version_room_by_the_bound_the_store_states() {
+    let cases = BOUNDS.into_iter().flat_map(|bound| {
+        ["request_effect", "a continuing step", "a parking step"]
+            .into_iter()
+            .flat_map(move |by| [false, true].map(|short| (bound, by, short)))
+    });
+    for (bound, by, short) in cases {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        // A replacement needs four versions: its own put and the three of a send.
+        let version = bound - 4 + u64::from(short);
+        let (store, destination, blobs, kernel) = under_a_bound(&rig, operation, bound, version);
+        let case = format!("bound {bound}, by {by}, one version short: {short}");
+        let replace = || {
+            let (waits, then) = match by {
+                "request_effect" => {
+                    return kernel.request_effect(&lease, reworded(b"y")).map(|_| ());
+                }
+                "a parking step" => {
+                    let wait = wait_on(rig.correlation(), START + 50_000);
+                    (vec![wait], StepEnd::Park)
+                }
+                _ => (vec![], StepEnd::Continue),
+            };
+            let step = Step::new(vec![], waits, vec![reworded(b"y")], then);
+            kernel.commit_step(&lease, step)
+        };
+        if short {
+            let (observer, caller) = (rig.observer(), store.records());
+            assert_refused(
+                observer,
+                caller,
+                &destination,
+                KernelError::OutOfRange,
+                replace,
+            );
+            assert_eq!(blobs.stored(), vec![], "{case}: no payload put");
+            continue;
+        }
+        assert_eq!(replace(), Ok(()), "{case}");
+        let put = (CompartmentId::of(rig.scope), b"y".to_vec());
+        assert_eq!(blobs.stored(), vec![put], "{case}: one payload put");
+        sends_and_settles_at(&rig, &kernel, &lease, operation, bound);
+        let sent = (calls_of(&destination), destination.calls()[0].2.clone());
+        assert_eq!(sent, (vec!["deliver"], b"y".to_vec()), "{case}");
+    }
+}
+
+#[test]
+fn a_send_judges_its_version_room_by_the_bound_the_store_states() {
+    let cases = BOUNDS.into_iter().flat_map(|bound| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |again| [false, true].map(|short| (bound, again, short)))
+    });
+    for (bound, again, short) in cases {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        if again {
+            let unreached =
+                kernel_with(&rig, Scripted::over(&rig, vec![PortErrorKind::Unavailable]));
+            let marked = unreached.dispatch(&lease, operation);
+            assert_eq!(marked, Err(KernelError::Unavailable));
+        }
+        // A send needs three versions: the mark, the outcome and the receipt.
+        let version = bound - 3 + u64::from(short);
+        let (store, destination, blobs, kernel) = under_a_bound(&rig, operation, bound, version);
+        let case = format!("bound {bound}, send again: {again}, one version short: {short}");
+        // On retry, the destination lookup misses because the unavailable dispatch left no write.
+        let lookup = if again { vec!["lookup"] } else { vec![] };
+        if short {
+            let (before, commits) = (snapshot(rig.observer()), store.records().commits());
+            let refused = kernel.dispatch(&lease, operation);
+            assert_eq!(refused, Err(KernelError::OutOfRange), "{case}");
+            assert_eq!(snapshot(rig.observer()), before, "{case}: no mark");
+            assert_eq!(store.records().commits(), commits, "{case}");
+            assert_eq!(calls_of(&destination), lookup, "{case}: no send");
+            let sends = rig.ports.destination().sends(&tracker());
+            assert_eq!(sends, vec![], "{case}: no send");
+        } else {
+            sends_and_settles_at(&rig, &kernel, &lease, operation, bound);
+            let calls = [lookup, vec!["deliver"]].concat();
+            assert_eq!(calls_of(&destination), calls, "{case}");
+        }
+        assert_eq!(blobs.stored(), vec![], "{case}: no payload put");
+    }
+}
+
+#[test]
+fn a_held_write_s_confirmation_judges_its_version_room_by_the_bound_the_store_states() {
+    for (bound, short) in BOUNDS
+        .into_iter()
+        .flat_map(|bound| [(bound, false), (bound, true)])
+    {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        dispatched_with_write(&rig, &lease, operation);
+        let version = bound - 1 + u64::from(short);
+        let (store, destination, blobs, kernel) = under_a_bound(&rig, operation, bound, version);
+        let case = format!("bound {bound}, one version short: {short}");
+        let (before, commits) = (snapshot(rig.observer()), store.records().commits());
+        let confirmed = kernel.dispatch(&lease, operation);
+        assert_eq!(calls_of(&destination), vec!["lookup"], "{case}: no send");
+        let sends = rig.ports.destination().sends(&tracker());
+        assert_eq!(sends, vec![operation], "{case}: the held write alone");
+        assert_eq!(blobs.stored(), vec![], "{case}: no payload put");
+        if short {
+            assert_eq!(confirmed, Err(KernelError::OutOfRange), "{case}");
+            assert_eq!(snapshot(rig.observer()), before, "{case}: no write");
+            assert_eq!(store.records().commits(), commits, "{case}");
+        } else {
+            assert_eq!(confirmed, Ok(OperationState::Confirmed), "{case}");
+            let row = rig.row(&Key::Operation(operation));
+            assert_eq!(row.version(), bound, "{case}");
+            let writes = rig.ports.destination().writes(&tracker());
+            let receipt = Some(writes[0].receipt().clone());
+            assert_eq!(rig.operation(operation).receipt, receipt, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_state_only_answer_takes_no_version_at_the_bound_the_store_states() {
+    let states = [
+        OperationState::Unknown,
+        OperationState::Confirmed,
+        OperationState::Failed,
+    ];
+    for (bound, state) in BOUNDS
+        .into_iter()
+        .flat_map(|bound| states.map(|state| (bound, state)))
+    {
+        let rig = Rig::new();
+        let (lease, operation) = settled_comment(&rig, state);
+        let (store, destination, blobs, kernel) = under_a_bound(&rig, operation, bound, bound);
+        let case = format!("bound {bound}, {state:?}");
+        let want = match state {
+            OperationState::Unknown => Err(KernelError::OutcomeUnknown),
+            state => Ok(state),
+        };
+        let (before, commits) = (snapshot(rig.observer()), store.records().commits());
+        assert_eq!(kernel.dispatch(&lease, operation), want, "{case}");
+        assert_eq!(snapshot(rig.observer()), before, "{case}: no write");
+        assert_eq!(store.records().commits(), commits, "{case}");
+        assert_eq!(calls_of(&destination), Vec::<&str>::new(), "{case}");
+        assert_eq!(blobs.stored(), vec![], "{case}: no payload put");
+    }
+}
+
+/// A replacement would take the operation's row from 1 to 2, its mark to 3 and an `Unknown` outcome to 4, which
+/// puts the receipt at version 5, above the store's cap of 4.
+#[test]
+fn on_a_store_capped_at_four_no_write_is_sent_whose_receipt_has_no_version() {
+    let (rig, store) = Rig::over(|records| NoScan::capped(records, 4));
+    let (lease, operation) = intended_comment(&rig);
+    let key = Key::Operation(operation);
+    assert_eq!(rig.row(&key).version(), 1);
+    let puts = rig.blobs.stored();
+    for by_step in [false, true] {
+        let replaced = || replace(&rig.kernel, &lease, by_step, b"y");
+        let (observer, caller) = (rig.observer(), store.records());
+        assert_refused(
+            observer,
+            caller,
+            &rig.destination,
+            KernelError::OutOfRange,
+            replaced,
+        );
+        assert_eq!(
+            rig.blobs.stored(),
+            puts,
+            "by step: {by_step}: no payload put"
+        );
+    }
+    // Refusing the replacement preserves versions 2 to 4 for the dispatch mark, the `Unknown` outcome and the
+    // receipt of the original payload.
+    rig.ports.destination().lose_next_response();
+    let sent = rig.kernel.dispatch(&lease, operation);
+    assert_eq!(sent, Ok(OperationState::Unknown));
+    assert_eq!(rig.row(&key).version(), 3);
+    assert_eq!(
+        rig.destination.calls(),
+        vec![("deliver", operation, b"x".to_vec())]
+    );
+    let writes = rig.ports.destination().writes(&tracker());
+    let receipt = writes[0].receipt().clone();
+    let settled = rig.kernel.record_receipt(operation, receipt.clone());
+    assert_eq!(settled, Ok(OperationState::Confirmed));
+    assert_eq!(
+        rig.row(&key).version(),
+        4,
+        "the receipt takes the last version"
+    );
+    assert_eq!(rig.operation(operation).receipt, Some(receipt));
+    assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
+}
+
 #[test]
 fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants_no_read() {
     let (rig, store) = Rig::over(NoScan::over);
