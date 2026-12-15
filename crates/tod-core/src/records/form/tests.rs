@@ -214,6 +214,7 @@ fn full(kind: RecordKind) -> Record {
             task.lease_expires_at = Some(at(300));
             task.exposed = true;
             task.read_private = true;
+            task.woken = true;
         }
         Record::Wait(_) => unreachable!("a wait has no optional field and no list"),
         Record::Operation(operation) => {
@@ -438,12 +439,12 @@ goldens! {
         28292a2b2c2d2e2f01015461736b20696420303030303030303601436f727265\
         6c6174696f6e203030303853636f70652069642030303030303031436f6d7061\
         72746d656e742030303033c801020206696e74616b65";
-    task_plain: Task, plain, "015461736b206964203030303030303036000000000000000053636f70652069\
-        642030303030303031436f6d706172746d656e742030303033c80101";
+    task_plain: Task, plain, "015461736b20696420303030303030303600000000000000000053636f706520\
+        69642030303030303031436f6d706172746d656e742030303033c80101";
     task_full: Task, full, "015461736b206964203030303030303036015461736b20696420303030303030\
         3037015375626a65637420696420303030313101576f726b6572206964203030\
-        30303135040101ac02010153636f70652069642030303030303031436f6d7061\
-        72746d656e742030303033c80101";
+        30303135040101ac0201010153636f70652069642030303030303031436f6d70\
+        6172746d656e742030303033c80101";
     wait_plain: Wait, plain, "01436f7272656c6174696f6e20303030385461736b2069642030303030303030\
         3600f403000053636f70652069642030303030303031436f6d706172746d656e\
         742030303033c80101";
@@ -1413,6 +1414,7 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
             lease_expires_at: set(2).then(|| at(d.number())),
             exposed: d.below(2) == 1,
             read_private: d.below(2) == 1,
+            woken: d.below(2) == 1,
             scope,
             compartment,
             created_at: created,
@@ -1632,6 +1634,7 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             lease_expires_at,
             exposed: _,
             read_private: _,
+            woken: _,
             scope: _,
             compartment: _,
             created_at: _,
