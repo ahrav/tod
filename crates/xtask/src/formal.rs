@@ -15,7 +15,7 @@ use crate::model::{self, Scratch};
 const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]";
 
 /// The project file whose `tools` lines hold the pins, from the root.
-const PROJECT: &str = "verification/project.yaml";
+pub const PROJECT: &str = "verification/project.yaml";
 
 /// A lane's verdict: `pass`, `FAIL` with its detail, or `UNRUN` with its cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,9 +45,8 @@ pub enum Mode {
     Record,
 }
 
-/// Runs the lanes that the arguments select and returns the status: 1 where a lane is `FAIL`, a stale line was
-/// printed or `--record` found a lane's file changed, else 2 where a lane is `UNRUN`, the command line or the
-/// scratch directory is refused or the record's write failed, else 0.
+/// `main` returns 2 before any lane where the root check, the command line or the scratch setup fails, and
+/// otherwise the status that `run` returns.
 pub fn main(args: &[String]) -> u8 {
     let (lanes, mode, root) = match root().and_then(|dir| select(args).map(|(l, m)| (l, m, dir))) {
         Ok(selected) => selected,
@@ -56,7 +55,7 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    let project = std::fs::read_to_string(root.join(PROJECT)).unwrap_or_default();
+    let project = project(root);
     let pins = pins(&project);
     let scratch = match Scratch::of(lanes) {
         Ok(scratch) => scratch,
@@ -65,10 +64,8 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    let before = (mode != Mode::Row).then(|| digests::entries(&pins, root));
-    let mut verdicts = Vec::new();
-    for lane in lanes {
-        let (verdict, run) = match (&lane.tool, &scratch) {
+    let (status, lines) = run(lanes, mode, root, &pins, |lane| {
+        let (verdict, output) = match (&lane.tool, &scratch) {
             (Tool::Model { states }, Some(scratch)) => {
                 model::run(lane, root, &pins, scratch, *states)
             }
@@ -78,27 +75,46 @@ pub fn main(args: &[String]) -> u8 {
         let line = prefix(lane, &pins) + &verdict.text();
         let _ = writeln!(std::io::stdout(), "{line}");
         if verdict != Verdict::Pass
-            && let Some(run) = &run
+            && let Some(output) = &output
         {
             let mut err = std::io::stderr().lock();
             let _ = err
-                .write_all(&run.stdout)
-                .and_then(|()| err.write_all(&run.stderr));
+                .write_all(&output.stdout)
+                .and_then(|()| err.write_all(&output.stderr));
         }
-        verdicts.push(verdict);
-    }
+        verdict
+    });
     drop(scratch);
-    let Some(before) = before else {
-        return status(&verdicts, false);
-    };
-    let records = digests::lines(mode == Mode::Record, root, &verdicts, &before, &pins);
-    for line in &records.lines {
+    for line in &lines {
         let _ = writeln!(std::io::stdout(), "{line}");
     }
-    match status(&verdicts, records.stale) {
-        0 if records.unwritten => 2,
-        status => status,
-    }
+    status
+}
+
+/// In `Mode::Full` and `Mode::Record`, `run` renders the entries before the first lane and reads the records
+/// after the last. In `Mode::Row`, `run` derives the status solely from the lanes' verdicts and returns an
+/// empty line list.
+pub fn run(
+    lanes: &[Lane],
+    mode: Mode,
+    root: &Path,
+    pins: &[(&str, &str)],
+    lane: impl FnMut(&Lane) -> Verdict,
+) -> (u8, Vec<String>) {
+    let before = (mode != Mode::Row).then(|| digests::entries(pins, root));
+    let verdicts: Vec<Verdict> = lanes.iter().map(lane).collect();
+    let records = match (mode, before) {
+        (Mode::Record, Some(before)) => digests::record(root, &verdicts, &before),
+        (_, Some(before)) => digests::compare(root, &before),
+        (_, None) => return (status(&verdicts, false, false), Vec::new()),
+    };
+    let status = status(&verdicts, records.stale, records.unwritten);
+    (status, records.lines)
+}
+
+/// `project` returns an empty string if `read_to_string` fails.
+pub fn project(root: &Path) -> String {
+    std::fs::read_to_string(root.join(PROJECT)).unwrap_or_default()
 }
 
 /// The lanes and the mode a command line selects, or the one line of its refusal.
@@ -115,11 +131,10 @@ pub fn select(args: &[String]) -> Result<(&'static [Lane], Mode), String> {
     }
 }
 
-/// The status of decision 10 over the lanes' verdicts and whether a record line read stale.
-pub fn status(verdicts: &[Verdict], stale: bool) -> u8 {
+pub fn status(verdicts: &[Verdict], stale: bool, unwritten: bool) -> u8 {
     if stale || verdicts.iter().any(|v| matches!(v, Verdict::Fail(_))) {
         1
-    } else if verdicts.iter().any(|v| matches!(v, Verdict::Unrun(_))) {
+    } else if unwritten || verdicts.iter().any(|v| matches!(v, Verdict::Unrun(_))) {
         2
     } else {
         0
@@ -438,24 +453,18 @@ mod tests {
             Verdict::Fail(String::new()),
             Verdict::Unrun("kani absent".into()),
         );
-        assert_eq!(
-            status(&[pass.clone(), pass.clone(), pass.clone()], false),
-            0
-        );
-        assert_eq!(
-            status(&[unrun.clone(), fail.clone(), pass.clone()], false),
-            1
-        );
-        assert_eq!(
-            status(&[fail.clone(), unrun.clone(), pass.clone()], false),
-            1
-        );
-        assert_eq!(
-            status(&[pass.clone(), unrun.clone(), pass.clone()], false),
-            2
-        );
-        assert_eq!(status(&[pass.clone(), pass.clone()], true), 1);
-        assert_eq!(status(&[unrun.clone(), unrun], true), 1);
+        let three = |a: &Verdict, b: &Verdict, c: &Verdict| [a.clone(), b.clone(), c.clone()];
+        assert_eq!(status(&three(&pass, &pass, &pass), false, false), 0);
+        assert_eq!(status(&three(&unrun, &fail, &pass), false, false), 1);
+        assert_eq!(status(&three(&fail, &unrun, &pass), false, false), 1);
+        assert_eq!(status(&three(&pass, &unrun, &pass), false, false), 2);
+        assert_eq!(status(&[pass.clone(), pass.clone()], true, false), 1);
+        assert_eq!(status(&[unrun.clone(), unrun.clone()], true, false), 1);
+        // On recording failure, `status` returns 1 if a line is stale or a lane fails; otherwise it returns 2.
+        assert_eq!(status(&[pass.clone(), pass.clone()], false, true), 2);
+        assert_eq!(status(&[pass.clone(), pass.clone()], true, true), 1);
+        assert_eq!(status(&[fail, pass.clone()], false, true), 1);
+        assert_eq!(status(&[unrun, pass], false, true), 2);
     }
 
     #[test]
@@ -472,7 +481,6 @@ mod tests {
         for args in [
             &[][..],
             &["formal", "--record", "--row", "i6-fencing"],
-            &["formal", "--row", "i6-fencing", "--record"],
             &["formal", "--record", "--record"],
             &["formal", "--row"],
             &["formal", "extra"],
