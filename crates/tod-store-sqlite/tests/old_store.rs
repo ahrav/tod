@@ -197,6 +197,16 @@ fn a_level_1_entry_put_again_is_written_at_level_2_with_its_legacy_cause() {
     let old = Versioned::new(Record::TraceEntry(fixture.entry.clone()), 1);
     assert_eq!(read.as_ref(), Some(&old), "the level 1 entry reads filled");
     assert_eq!(fixture.entry.cause, Cause::Legacy);
+    let ahead = Connection::open(dir.join(FILE_NAME)).expect("open a peer ahead of the put");
+    assert_eq!(
+        body(&ahead, &key),
+        level_1::hex(level_1::TRACE_ENTRY_FULL),
+        "ahead of the put the raised store holds the entry's level 1 bytes"
+    );
+    ahead
+        .close()
+        .map_err(|(_, error)| error)
+        .expect("close the peer ahead of the put");
     store
         .commit(Transaction::new().put(old.record().clone(), Expect::Version(1)))
         .expect("the entry read from a level 1 body lands again");
