@@ -34,21 +34,30 @@ fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
 }
 
 impl Kernel {
-    /// A lease is live while the store's clock stands at or before its expiry; another worker's claim is
-    /// granted once the clock passes it. Each grant raises the fencing token. If the raised token would reach
-    /// `u64::MAX`, `claim` returns `OutOfRange`.
-    /// `claim` returns `NotLeased` when exactly one of `lease_holder` and `lease_expires_at` is set.
+    /// `claim` returns `LeaseHeld` while another worker's lease is live by the store's clock, up to and at its
+    /// expiry. Each grant raises the fencing token. If the raised token would reach `u64::MAX`, `claim` returns
+    /// `OutOfRange`. `claim` returns `NotLeased` when exactly one of `lease_holder` and `lease_expires_at` is set.
     ///
-    /// `claim` answers the first of these that holds: the store's scope row holds a pause time, `Paused`, or
-    /// fails its read or the store's shape, `Unavailable`; an absent task, `NotFound`; a done or cancelled task,
-    /// `IllegalTransition`; half a lease, `NotLeased`; a failed clock read; another worker's live lease,
-    /// `LeaseHeld`; a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`; then the two `OutOfRange`
-    /// checks of the token and the expiry. Where the first refusal of a stand at the bound cannot write its note,
-    /// `claim` answers `Unavailable`, `OutOfRange` or `Contended` and grants nothing. A grant stores the count
-    /// plus one. Each commit of `claim`, a grant's and a note's, checks the store's row at the version read, or
-    /// as absent, so a pause that commits inside the call fails the commit and the next attempt answers
-    /// `Paused`. A row that changed and holds no pause commits on the next attempt. `renew` and `commit_step`
-    /// read no pause.
+    /// `claim` answers the first of these that holds: a failed read of the store's scope row, or a row out of the
+    /// store's shape, `Unavailable`; a pause time on that row, `Paused`; an absent task, `NotFound`; a done or
+    /// cancelled task, `IllegalTransition`; half a lease, `NotLeased`; a failed clock read, `Unavailable`; another
+    /// worker's live lease, `LeaseHeld`; a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`; then
+    /// the two `OutOfRange` checks of the token and the expiry. A grant stores the count plus one. Past a lease's
+    /// expiry each of these answers still applies, so the expiry ends `LeaseHeld` alone.
+    ///
+    /// A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`. The first refusal of
+    /// a stand that answers `RestartBound` puts the restart alert's text into the task's compartment and commits
+    /// the alert's note before it answers; every other refusal writes nothing. Where that note cannot be written,
+    /// `claim` answers `Unavailable`, `OutOfRange` or `Contended` and grants nothing. A note's commit that answers
+    /// `Unavailable` can have applied, and a later refusal of the stand then finds the note. A refusal that finds
+    /// the stand's note answers from its reads and commits nothing, so a step, a renewal or a pause that commits
+    /// between its read of the task and its read of the note leaves that answer `RestartBound`, and the next claim
+    /// answers by the row that commit wrote.
+    ///
+    /// Each commit of `claim`, a grant's and a note's, checks the store's row at the version read, or as absent,
+    /// so a pause that commits inside the call fails the commit and the next attempt answers `Paused`; a call
+    /// whose last attempt fails so answers `Contended`. A row that changed and holds no pause commits on the next
+    /// attempt. `renew` and `commit_step` read no pause.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let store = self.load_store_scope()?;
@@ -96,10 +105,11 @@ impl Kernel {
     }
 
     /// The refusal of `held` at the bound, whose commit starts from `unpaused`, the check of the store's row.
-    /// The first refusal of one stand, one task at one fencing token, puts the restart alert's text into the
-    /// task's compartment and commits the alert's note, expected absent, under a check of the task's version,
-    /// so a step that commits inside the call conflicts the note's commit and the next attempt reads the count it
-    /// set. A later refusal finds the note and commits nothing. A failed blob put or note lookup is
+    /// For a stand (one task at one fencing token), a refusal that finds the note absent puts the restart alert's
+    /// text into the task's compartment and commits the alert's note, expected absent, under a check of the
+    /// task's version, so a step that commits inside the call conflicts the note's commit and the next attempt
+    /// reads the count the step set. Finding an existing note ends the refusal before commit. A failed blob put
+    /// or note lookup is
     /// `Unavailable`, and an id past the id range `OutOfRange`.
     fn refuse_at_restart_bound(
         &self,

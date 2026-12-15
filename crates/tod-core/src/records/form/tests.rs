@@ -3392,6 +3392,37 @@ fn records_keep_the_largest_numbers() {
     }
 }
 
+/// The 5-byte varint of `u32::MAX`.
+const LARGEST_U32: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x0f];
+
+#[test]
+fn a_task_keeps_the_largest_count_of_grants() {
+    let Record::Task(mut task) = full(RecordKind::Task) else {
+        unreachable!("the full task")
+    };
+    task.grants_since_step = u32::MAX;
+    let record = Record::Task(task);
+    let body = encode(&record).expect("a task at the level encodes");
+    let found: Vec<usize> = body
+        .windows(LARGEST_U32.len())
+        .enumerate()
+        .filter(|(_, window)| *window == LARGEST_U32)
+        .map(|(at, _)| at)
+        .collect();
+    let [count] = found[..] else {
+        panic!("one count of five bytes: {found:?}")
+    };
+    assert_eq!(
+        decode(RecordKind::Task, &body),
+        Ok(record),
+        "the count reads back"
+    );
+    let mut wider = body;
+    wider[count + LARGEST_U32.len() - 1] = 0x1f;
+    let past = decode(RecordKind::Task, &wider);
+    assert_eq!(past, Err(FormError::Malformed), "a count past 32 bits");
+}
+
 #[test]
 fn form_errors_read_as_text() {
     let kind = RecordKind::Event;

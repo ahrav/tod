@@ -15,10 +15,13 @@ beside the task's put, in the pattern of `bind`. A pause that commits between th
 commit with `Conflict` on the store's key; the kernel's attempt loop reads again, and the next attempt answers
 `Paused` with the task row unchanged. The commit of a refusal's note at the restart bound carries the same check,
 so a pause that commits inside a refusing claim also answers `Paused` with no note; the text's blob put ahead of
-that commit may stand, as it may beside a step that wins the race. A row that changed and holds no pause grants on the next attempt. The store's
-row has two writers, the operator's `pause` and `resume`, and the whole cost of a claim that answered `Paused` from
-the conflict alone, where a pause and a resume both committed inside it, is one refused claim; no case plants that
-pair, and this entry holds the sentence.
+that commit may stand, as it may beside a step that wins the race. Each attempt reads the row again and answers by
+what it reads: where a pause and a resume both committed inside the call, the next attempt reads a row that holds
+no pause and grants. A pause that conflicts the last of the kernel's attempts answers `Contended`, the kernel's
+answer when a call spends its attempts, with nothing granted. The form weighed against the read is an answer of
+`Paused` from the conflict alone: the store's row has two writers, the operator's `pause` and `resume`, and that
+form's whole cost, where a pause and a resume both commit inside one claim, is one refused claim. No case plants
+that pair, and this entry holds the sentence.
 
 `renew` and `commit_step` read no pause. A lease granted before a pause renews and commits its steps under it, and
 a step judges its lease by the token and the fence alone, so it also commits under an expired lease that nobody

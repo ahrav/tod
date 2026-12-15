@@ -2347,34 +2347,47 @@ mod acceptance {
                     alert.id().unwrap()
                 })
                 .collect();
-            let notes = |fx: &Fixture| {
-                let stands =
-                    |id: &NoteId| fx.rig.observer().get(&Key::Note(*id)).unwrap().is_some();
-                ids.iter().filter(|id| stands(id)).count()
-            };
-            let text = AlertKind::RestartBound.text().as_bytes();
-            let texts = |fx: &Fixture| {
-                locked(&fx.blobs.puts)
-                    .iter()
-                    .filter(|put| *put == text)
-                    .count()
+            let mut keys: Vec<Key> = ids.iter().map(|id| Key::Note(*id)).collect();
+            keys.sort();
+            let notes = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Note).unwrap();
+            let text = AlertKind::RestartBound.text().as_bytes().to_vec();
+            let lookups = |fx: &Fixture, from: usize| -> Vec<Key> {
+                let gets = fx.store.gets();
+                let note = |key: &&Key| matches!(key, Key::Note(_));
+                gets[from..].iter().filter(note).cloned().collect()
             };
 
+            let from = fx.store.gets().len();
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
                 "every claim of the first page is refused"
             );
+            let page_order: Vec<Key> = ids.iter().map(|id| Key::Note(*id)).collect();
             assert_eq!(
-                notes(&fx),
-                bound.len(),
-                "each refused claim writes its stand's note"
+                lookups(&fx, from),
+                page_order,
+                "one lookup of each stand's note, in the page's order"
             );
-            assert_eq!(texts(&fx), bound.len(), "and puts its text");
+            let written = notes(&fx);
+            let stored: Vec<Key> = written.iter().map(|row| row.record().key()).collect();
+            assert_eq!(stored, keys, "each refused claim writes its stand's note");
+            let texts = locked(&fx.blobs.puts).clone();
+            assert_eq!(
+                texts,
+                vec![text; bound.len()],
+                "and puts its text, and nothing else"
+            );
+            let from = fx.store.gets().len();
             assert_eq!(
                 fx.did(),
                 PassKind::Claimed,
                 "the next pass reads behind the page"
+            );
+            assert_eq!(
+                lookups(&fx, from),
+                vec![],
+                "the next pass reads no stand's note"
             );
             let claimed = fx.rig.task(pending).0;
             assert_eq!(
@@ -2386,8 +2399,8 @@ mod acceptance {
                 (TaskState::Running, true, 1),
                 "the worker claims the pending task behind the tasks at the bound"
             );
-            assert_eq!(notes(&fx), bound.len(), "the second pass writes no note");
-            assert_eq!(texts(&fx), bound.len());
+            assert_eq!(notes(&fx), written, "the second pass writes no note");
+            assert_eq!(*locked(&fx.blobs.puts), texts, "and puts no blob");
             assert_eq!(
                 rows(&fx),
                 before,

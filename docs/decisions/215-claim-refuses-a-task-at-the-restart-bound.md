@@ -21,13 +21,20 @@ cases pass with the bound at 8, and the runs were not counted again. The figure 
 `tod_core::verbs::RESTART_BOUND`, and no stored byte holds it, so a later change of the figure moves no stored form.
 
 **One stand, one note.** A stand at the bound is one task at one fencing token whose count is at or above the
-bound. The first claim of a stand that answers `RestartBound` writes one note of the restart alert
+bound. The first note commit of a stand that applies writes the stand's one note of the restart alert
 (`215-the-restart-alert-names-the-task-at-the-bound.md`), as the budget alert is written: the kind's text into the
 task's compartment of the blob store first, then the note, expected absent, in one commit with checks of the
-store's row and of the task's version and no put of the task. A step that commits inside that call changes the task's version, so the
+store's row and of the task's version and no put of the task. A claim whose note commit applies and answers `Ok`
+answers `RestartBound`. A note commit that answers `Unavailable` can still have applied, as the record store's
+port allows: that claim answers `Unavailable`, and a later claim of the stand finds the note and answers
+`RestartBound` with no write. A step that commits inside that call changes the task's version, so the
 note's commit fails with `Conflict` on the task's key, the next attempt reads the count the step set and grants,
-and no note stands. A later refusal of the same stand finds the note at its id and commits nothing. A later stand
-of the same task, at a higher token behind a step and eight more grants, takes another note.
+and no note stands. A later refusal of the same stand finds the note at its id and commits nothing. That refusal
+answers from its reads alone: a step, a renewal or a pause that commits between its read of the task and its read
+of the note leaves it answering `RestartBound`, and the next claim answers by the row that commit wrote. The whole
+cost is one refused claim, and a later refusal makes three gets and one clock read and no commit, as
+`215-claim-refuses-under-the-store-s-pause.md` prices it. A later stand of the same task, at a higher token behind
+a step and eight more grants, takes another note.
 
 **Where the note cannot be written.** A failed blob put or note lookup answers `Unavailable`, an id past the id
 range `OutOfRange`, and a note's commit that conflicts on every attempt `Contended`; each grants nothing, and the
@@ -43,17 +50,24 @@ through eight claims makes them, bring the task to the bound and to an operator'
 until an operator's cancel or a committed step under the last grant's token. A seeking worker reads behind a page
 of such tasks: the seek moves past each refused claim and keeps its cursor behind a full page, so k full pages cost
 k idle passes ahead of each grant, since a grant drops the seek's cursor. Case 14 holds it for a page of 64, with
-no change of the worker's seek. A way back to claimable other than a cancel or a step is no ticket's yet.
+no change of the worker's seek. `Kernel::next_work` reads one page of the claimable index with no cursor, so a
+caller that claims from `next_work` alone reads nothing behind a full first page of tasks at the bound until one
+of them is cancelled, steps under its last grant's token or renews to a later due time. A way back to claimable
+other than a cancel or a step is no ticket's yet.
 
 **`status` lists such a task.** `Kernel::status` walks the claimable index behind the sources' alerts and lists, in
 the index's order, each task whose count is at or above the bound and whose claimable time is at or before the
-read's clock, as a standing alert of the kind `restarts`, and writes no note: `recorded` says whether a refused
-claim wrote the stand's note. The walk reads every due task, so `status` gains a read that grows with the backlog.
+read's clock, as a standing alert of the kind `restarts`, and writes no note: `recorded` says whether the read's
+lookup found the stand's note. The walk reads every due task, so `status` gains a read that grows with the backlog,
+and `tod status` reads `Kernel::status` twice, once for its sources ahead of `raise_alerts` and once for what it
+prints, so the command walks the claimable index twice. The walk reads page by page: a row that a commit moves
+between two pages is read twice, which lists its task once, or at neither page, and a later read lists it while it
+stays due at the bound.
 A task at the bound under a live last lease is listed once that lease expires. Beside the sentence of
 `71-status-records-what-began-before-it-prints-what-holds.md` that "a second run in one episode prints the same
 alert as recorded and leaves one note": that holds of the alerts that `raise_alerts` records. A restart alert
-prints `recorded=no` on every run of `tod status` until a claim of its stand is refused, since `claim` alone writes
-its note.
+prints `recorded=no` on every run of `tod status` until a note commit of its stand applies, since `claim` alone
+writes its note.
 
 **What no case of the fourteen holds.** The alert's code, text and id frame stand in the core's unit case alone;
 the limit under a failing blob store stands in this entry; so does the figure 8 beside its measurement; and the

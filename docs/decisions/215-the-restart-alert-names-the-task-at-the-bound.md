@@ -14,7 +14,8 @@ code 5 stands apart from the call note codes 16 and 17, which `the_call_codes_st
 checks over every kind.
 
 The binary renders the alert as `alert kind=restarts subject=<task id> onset_ms=<the task's creation time>
-recorded=yes|no`, with `recorded` `no` until a claim of the stand was refused.
+recorded=yes|no`, with `recorded` `yes` where the read's lookup finds the stand's note, which the first note commit
+of the stand that applies writes.
 
 `Task` gains `grants_since_step: u32`, its count of grants since its last committed step, whose writers
 `215-claim-refuses-a-task-at-the-restart-bound.md` names. Its place in the stored form is

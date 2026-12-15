@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Guard, PageLimit, Record, RecordStore, Transaction,
+    CommitError, DueIndex, Expect, Guard, IndexEntry, PageLimit, PendingSummary, Record,
+    RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Alert, AlertKind, CompartmentId, ContentHash, EffectKind, FencingToken, Key, Note, NoteId,
-    Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp, WorkerId,
+    Alert, AlertKind, CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId,
+    FencingToken, Key, Note, NoteId, Scope, ScopeId, Serves, SourceId, Task, TaskId, TaskState,
+    Timestamp, WorkerId,
 };
 use tod_core::verbs::{
     EffectRequest, LEASE_TERM_MS, Lease, RESTART_BOUND, SettleOutcome, Settlement, Step, StepEnd,
@@ -44,6 +46,107 @@ impl BlobStore for Blobs {
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.inner.get(compartment, hash)
+    }
+}
+
+/// A page of `DueIndex::ClaimableFrom` that `Bent` answers in the place of its store's: the closure takes the
+/// store, the read's cutoff and its cursor.
+type Page = Box<dyn FnOnce(&Hooked, Timestamp, Option<&(Timestamp, Key)>) -> Vec<Versioned> + Send>;
+
+/// The claimant's hooked store, whose `ClaimableFrom` reads each answer the next queued page, in the order
+/// queued, and then the store's own page. A read past `cap` such reads panics, so a walk that repeats a page
+/// ends its case.
+struct Bent {
+    inner: Arc<Hooked>,
+    pages: Mutex<Vec<Page>>,
+    due_reads: Mutex<usize>,
+    cap: usize,
+}
+
+impl Bent {
+    fn queue(
+        &self,
+        page: impl FnOnce(&Hooked, Timestamp, Option<&(Timestamp, Key)>) -> Vec<Versioned>
+        + Send
+        + 'static,
+    ) {
+        locked(&self.pages).insert(0, Box::new(page));
+    }
+}
+
+impl RecordStore for Bent {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.inner.scan(kind)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        if index == DueIndex::ClaimableFrom {
+            let mut reads = locked(&self.due_reads);
+            *reads += 1;
+            assert!(*reads <= self.cap, "a walk of {} pages at most", self.cap);
+            if let Some(page) = locked(&self.pages).pop() {
+                return Ok(page(&self.inner, through, after));
+            }
+        }
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.inner.commit(transaction)
     }
 }
 
@@ -146,25 +249,50 @@ impl Fx {
         self.rig.task(task)
     }
 
-    fn store_row(&self) -> Option<(Scope, u64)> {
-        let row = self
-            .rig
-            .observer()
-            .get(&Key::Scope(ScopeId::STORE))
-            .unwrap()?;
+    /// The row of scope `id` with its version, read through the observer.
+    fn scope_row(&self, id: ScopeId) -> Option<(Scope, u64)> {
+        let row = self.rig.observer().get(&Key::Scope(id)).unwrap()?;
         let version = row.version();
         match row.into_record() {
             Record::Scope(scope) => Some((scope, version)),
-            other => panic!("{other:?} under the store's scope key"),
+            other => panic!("{other:?} under a scope key"),
         }
+    }
+
+    fn store_row(&self) -> Option<(Scope, u64)> {
+        self.scope_row(ScopeId::STORE)
+    }
+
+    /// Scope `id` as stored with `paused_at` set, and `Scope::store`'s fields where the store's own row is absent.
+    fn paused_scope(&self, id: ScopeId, paused_at: Option<Timestamp>) -> Scope {
+        let mut scope = match self.scope_row(id) {
+            Some((scope, _)) => scope,
+            None if id == ScopeId::STORE => Scope::store(self.now()),
+            None => panic!("no scope {id:?} to pause"),
+        };
+        scope.paused_at = paused_at;
+        scope
     }
 
     /// The store's row as `pause` and `resume` write it: its fields, or `Scope::store`'s, with `paused_at`.
     fn store_paused(&self, paused_at: Option<Timestamp>) -> Scope {
-        let fields = self.store_row().map(|(row, _)| row);
-        let mut row = fields.unwrap_or_else(|| Scope::store(self.now()));
-        row.paused_at = paused_at;
-        row
+        self.paused_scope(ScopeId::STORE, paused_at)
+    }
+
+    /// A kernel over the claimant's store, its blob store and its worker id, whose `ClaimableFrom` reads go
+    /// through the returned `Bent`, which allows `cap` of them.
+    fn bent(&self, cap: usize) -> (Kernel, Arc<Bent>) {
+        let bent = Arc::new(Bent {
+            inner: self.store.clone(),
+            pages: Mutex::default(),
+            due_reads: Mutex::default(),
+            cap,
+        });
+        let mut ports: Ports = self.rig.ports.worker().ports();
+        ports.record_store = bent.clone();
+        ports.destination = self.rig.destination.sharing("bent", vec![]);
+        ports.blob_store = self.blobs.clone();
+        (Kernel::new(ports, self.worker), bent)
     }
 
     fn pause(&self) {
@@ -195,10 +323,7 @@ impl Fx {
     }
 
     fn notes(&self) -> usize {
-        let rows = self
-            .rig
-            .observer()
-            .scan(tod_core::ports::record_store::RecordKind::Note);
+        let rows = self.rig.observer().scan(RecordKind::Note);
         rows.unwrap().len()
     }
 
@@ -247,15 +372,26 @@ impl Fx {
 
     /// The restart alerts of one `status` reading, which stand behind every other alert.
     fn restart_alerts(&self) -> Vec<StandingAlert> {
-        let alerts = self.kernel.status().unwrap().alerts;
-        let restarts = |standing: &StandingAlert| standing.alert.kind() == AlertKind::RestartBound;
-        let first = alerts.iter().position(restarts).unwrap_or(alerts.len());
-        let behind = &alerts[first..];
-        assert!(
-            behind.iter().all(restarts),
-            "restart alerts last: {alerts:?}"
+        restarts_of(&self.kernel.status().unwrap().alerts)
+    }
+
+    /// Asserts that `status` through `kernel`, whose `ClaimableFrom` reads go through `pages`, answers
+    /// `Unavailable`, writes nothing and reads every queued page.
+    #[track_caller]
+    fn walk_refused(&self, kernel: &Kernel, pages: &Bent, what: &str) {
+        let before = snapshot(self.rig.observer());
+        let (answer, calls) = self.measured(|| kernel.status().map(|_| ()));
+        assert_eq!(answer, Err(KernelError::Unavailable), "{what}");
+        assert_eq!(
+            (calls.commits, calls.puts),
+            (vec![], vec![]),
+            "{what}: nothing written"
         );
-        behind.to_vec()
+        assert_eq!(snapshot(self.rig.observer()), before, "{what}");
+        assert!(
+            locked(&pages.pages).is_empty(),
+            "{what}: every queued page read"
+        );
     }
 
     /// A task row of the rig's scope, stored as given: `Running` under another worker's lease that expired one
@@ -273,6 +409,28 @@ impl Fx {
         id
     }
 }
+
+/// The restart alerts of `alerts`, asserted to stand behind every other alert.
+#[track_caller]
+fn restarts_of(alerts: &[StandingAlert]) -> Vec<StandingAlert> {
+    let restarts = |standing: &StandingAlert| standing.alert.kind() == AlertKind::RestartBound;
+    let first = alerts.iter().position(restarts).unwrap_or(alerts.len());
+    let behind = &alerts[first..];
+    assert!(
+        behind.iter().all(restarts),
+        "restart alerts last: {alerts:?}"
+    );
+    behind.to_vec()
+}
+
+/// The pair of index time and key at which `row` stands in `DueIndex::ClaimableFrom`.
+fn due_pair(row: &Versioned) -> (Timestamp, Key) {
+    let at = DueIndex::ClaimableFrom.time_of(row.record()).unwrap();
+    (at, row.record().key())
+}
+
+/// The kernel's budget of plans for one call.
+const ATTEMPTS: usize = 8;
 
 fn text() -> Vec<u8> {
     AlertKind::RestartBound.text().as_bytes().to_vec()
@@ -335,6 +493,7 @@ mod acceptance {
                 Err(KernelError::NotFound(Key::Task(unknown))),
             ];
             assert_eq!(answers, unpaused, "each answer the pause stood ahead of");
+            assert_eq!(KernelError::Paused.to_string(), "the store is paused");
         }
 
         #[test]
@@ -458,6 +617,39 @@ mod acceptance {
                 "the stand behind the resume"
             );
             assert!(fx.note(id).is_some(), "the stand's note behind the resume");
+
+            let task = fx.task();
+            let bound = fx.task();
+            fx.grants(bound, RESTART_BOUND);
+            fx.expire();
+            let id = fx.alert(bound).id().unwrap();
+            for (task, what) in [(task, "a grant"), (bound, "a note")] {
+                let before = fx.row(task);
+                let paused = fx.store_paused(Some(fx.now()));
+                fx.store
+                    .before_commit(peer_put(&fx.rig, Record::Scope(paused.clone())));
+                for _ in 1..ATTEMPTS {
+                    let row = Record::Task(fx.row(task).0);
+                    fx.store.before_commit(peer_put(&fx.rig, row));
+                }
+                let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
+                assert_eq!(
+                    answer,
+                    Err(KernelError::Contended),
+                    "{what}: a pause ahead of the last attempt"
+                );
+                let mut conflicts = vec![Err(CommitError::Conflict(Key::Task(task))); ATTEMPTS - 1];
+                conflicts.push(Err(CommitError::Conflict(Key::Scope(ScopeId::STORE))));
+                assert_eq!(
+                    calls.commits, conflicts,
+                    "{what}: seven conflicts, then the pause"
+                );
+                assert_eq!(fx.row(task).0, before.0, "{what}: nothing granted");
+                assert_eq!(fx.note(id), None, "{what}: no note");
+                assert_eq!(fx.store_row().map(|(row, _)| row), Some(paused));
+                fx.refused(task, KernelError::Paused);
+                fx.resume();
+            }
         }
 
         #[test]
@@ -471,34 +663,21 @@ mod acceptance {
                 &[root, child],
             )));
             let at = Timestamp::from_millis(fx.now().as_millis() + fx.draw(0, 1_000));
-            let paused = |id: ScopeId, paused_at: Option<Timestamp>| {
-                let mut scope = match fx.rig.row(&Key::Scope(id)).into_record() {
-                    Record::Scope(scope) => scope,
-                    other => panic!("{other:?} under a scope key"),
-                };
-                scope.paused_at = paused_at;
-                fx.rig.put(Record::Scope(scope));
-            };
-            for (scope, pauses) in [
-                (root, vec![root]),
-                (child, vec![child]),
-                (child, vec![root]),
-            ] {
-                for &id in &pauses {
-                    paused(id, Some(at));
-                }
+            for (scope, paused) in [(root, root), (child, child), (child, root)] {
+                fx.rig.put(Record::Scope(fx.paused_scope(paused, Some(at))));
                 let task = fx.task_in(scope);
                 let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
-                assert!(answer.is_ok(), "{scope:?} under {pauses:?}: {answer:?}");
+                assert!(
+                    answer.is_ok(),
+                    "{scope:?} under {paused:?}'s pause: {answer:?}"
+                );
                 let reads = vec![Key::Scope(ScopeId::STORE), Key::Task(task)];
                 assert_eq!(
                     calls.gets, reads,
                     "{scope:?}: the store's row alone of the scopes"
                 );
                 assert_eq!(fx.store_row(), None, "the store's row stays unwritten");
-                for &id in &pauses {
-                    paused(id, None);
-                }
+                fx.rig.put(Record::Scope(fx.paused_scope(paused, None)));
             }
         }
 
@@ -593,6 +772,8 @@ mod acceptance {
             let at = fx.now();
             let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
             assert_eq!(answer, Err(KernelError::RestartBound), "the ninth claim");
+            let printed = KernelError::RestartBound.to_string();
+            assert_eq!(printed, "the task reached its restart bound");
             let refused = Calls {
                 gets: vec![Key::Scope(ScopeId::STORE), Key::Task(task), Key::Note(id)],
                 clock_reads: 1,
@@ -679,6 +860,8 @@ mod acceptance {
                 "the claim past the bound"
             );
             fx.refused(task, KernelError::RestartBound);
+            let first = Key::Note(fx.alert(task).id().unwrap());
+            let first_row = fx.rig.row(&first);
             let standing = vec![StandingAlert::new(fx.alert(task), true)];
             assert_eq!(fx.restart_alerts(), standing, "listed at the bound");
             let stepped = fx.kernel.commit_step(&lease, continuing());
@@ -688,6 +871,31 @@ mod acceptance {
             let again = fx.kernel.claim(task).expect("a grant behind the step");
             assert!(again.token > lease.token);
             assert_eq!(fx.row(task).0.grants_since_step, 1);
+
+            for n in 2..=RESTART_BOUND {
+                fx.expire();
+                let granted = fx.kernel.claim(task);
+                granted.unwrap_or_else(|error| panic!("grant {n} of the second stand: {error:?}"));
+            }
+            fx.expire();
+            let next = fx.alert(task);
+            let id = next.id().unwrap();
+            assert_ne!(Key::Note(id), first, "a later stand takes another id");
+            let unrecorded = vec![StandingAlert::new(next.clone(), false)];
+            assert_eq!(fx.restart_alerts(), unrecorded, "the second stand alone");
+            let refused = fx.kernel.claim(task);
+            assert_eq!(refused, Err(KernelError::RestartBound), "the second stand");
+            assert_eq!(
+                fx.rig.row(&first),
+                first_row,
+                "the first stand's note as written"
+            );
+            assert!(fx.note(id).is_some(), "the second stand's note");
+            assert_eq!(fx.notes(), 2, "one note for each stand");
+            let recorded = vec![StandingAlert::new(next, true)];
+            assert_eq!(fx.restart_alerts(), recorded, "the second stand, recorded");
+            let (_, calls) = fx.measured(|| fx.refused(task, KernelError::RestartBound));
+            assert_eq!((calls.commits, calls.puts), (vec![], vec![]));
         }
 
         #[test]
@@ -872,6 +1080,99 @@ mod acceptance {
                 fx.note(id).is_some(),
                 "the blob store's return admits the note"
             );
+
+            let far = fx.forged(8, RESTART_BOUND, false);
+            let mut row = fx.row(far).0;
+            row.created_at = Timestamp::from_millis(1 << 48);
+            fx.rig.put(Record::Task(row));
+            assert_eq!(fx.alert(far).id(), None, "an onset past the id range");
+            let (_, calls) = fx.measured(|| fx.refused(far, KernelError::OutOfRange));
+            let reads = vec![Key::Scope(ScopeId::STORE), Key::Task(far)];
+            let what = "an id past the range: no lookup, no put and no commit";
+            let unwritten = (reads, vec![], vec![]);
+            assert_eq!((calls.gets, calls.commits, calls.puts), unwritten, "{what}");
+
+            let task = fx.task();
+            fx.grants(task, RESTART_BOUND);
+            fx.expire();
+            let id = fx.alert(task).id().unwrap();
+            let before = fx.row(task).0;
+            for _ in 0..ATTEMPTS {
+                let row = Record::Task(fx.row(task).0);
+                fx.store.before_commit(peer_put(&fx.rig, row));
+            }
+            let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
+            let what = "a note's commit that conflicts on every attempt";
+            assert_eq!(answer, Err(KernelError::Contended), "{what}");
+            let conflicts = vec![Err(CommitError::Conflict(Key::Task(task))); ATTEMPTS];
+            assert_eq!(
+                calls.commits, conflicts,
+                "{what}: each on the task's version"
+            );
+            assert_eq!(
+                fx.row(task).0,
+                before,
+                "{what}: nothing granted, the count kept"
+            );
+            assert_eq!(fx.note(id), None, "{what}: no note");
+
+            let task = fx.task();
+            fx.grants(task, RESTART_BOUND);
+            fx.expire();
+            let id = fx.alert(task).id().unwrap();
+            let before = fx.row(task);
+            fx.store.lose_commit_reply_after(0);
+            let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
+            let what = "a note's commit that applies and loses its reply";
+            assert_eq!(answer, Err(KernelError::Unavailable), "{what}");
+            assert_eq!(calls.commits, vec![Err(CommitError::Unavailable)], "{what}");
+            assert_eq!(fx.row(task), before, "{what}: the task row is equal");
+            assert!(fx.note(id).is_some(), "{what}: the note stands");
+            let recorded = StandingAlert::new(fx.alert(task), true);
+            assert!(fx.restart_alerts().contains(&recorded), "{what}: recorded");
+            let (_, calls) = fx.measured(|| fx.refused(task, KernelError::RestartBound));
+            let what = "the stand's next refusal finds the note";
+            assert_eq!((calls.commits, calls.puts), (vec![], vec![]), "{what}");
+
+            let task = fx.task();
+            let (before, version) = fx.row(task);
+            fx.store.lose_commit_reply_after(0);
+            let lost = fx.kernel.claim(task);
+            assert_eq!(
+                lost,
+                Err(KernelError::Unavailable),
+                "a grant that loses its reply"
+            );
+            let (row, stored) = fx.row(task);
+            let spent = (row.grants_since_step, row.fencing_token, stored);
+            let token = before.fencing_token.successor().unwrap();
+            let what = "the applied grant spends one count";
+            assert_eq!(
+                spent,
+                (before.grants_since_step + 1, token, version + 1),
+                "{what}"
+            );
+
+            let fx = Fx::new("a_step_racing_the_refusal_wins, a refused note commit");
+            let task = fx.task();
+            fx.grants(task, RESTART_BOUND);
+            fx.expire();
+            let id = fx.alert(task).id().unwrap();
+            let before = fx.row(task);
+            let handle = fx.store.records();
+            handle.kill_after(handle.commits());
+            let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
+            let what = "a note's commit that the store refuses before it applies";
+            assert_eq!(answer, Err(KernelError::Unavailable), "{what}");
+            assert_eq!(calls.commits, vec![Err(CommitError::Unavailable)], "{what}");
+            assert_eq!(fx.row(task), before, "{what}: the task row is equal");
+            assert_eq!(fx.note(id), None, "{what}: no note stands");
+            let (rival, _) = fx.rival();
+            let refused = rival.claim(task);
+            let what = "a live handle's claim writes the note";
+            assert_eq!(refused, Err(KernelError::RestartBound), "{what}");
+            assert!(fx.note(id).is_some(), "{what}");
+            assert_eq!(fx.notes(), 1, "{what}: one note");
         }
 
         #[test]
@@ -886,23 +1187,32 @@ mod acceptance {
                 "the live task's last lease is live"
             );
             let standing = |task, recorded| StandingAlert::new(fx.alert(task), recorded);
-            for reading in 0..2 {
+            let others = [AlertKind::StaleIntake, AlertKind::OldWork];
+            for (reading, paused) in [(0, false), (1, false), (2, true)] {
+                if paused {
+                    fx.pause();
+                }
                 let before = snapshot(fx.rig.observer());
                 let (status, calls) = fx.measured(|| fx.kernel.status().unwrap());
                 let kinds: Vec<_> = status.alerts.iter().map(|one| one.alert.kind()).collect();
-                let others = [AlertKind::StaleIntake, AlertKind::OldWork];
-                let what = "the source's alerts, then the task at the bound";
-                assert_eq!(kinds.last(), Some(&AlertKind::RestartBound), "{what}");
-                assert!(others.contains(&kinds[0]), "{what}: {kinds:?}");
-                let (writes, puts) = (calls.commits, calls.puts);
-                assert_eq!(
-                    (writes, puts),
-                    (vec![], vec![]),
-                    "reading {reading} writes nothing"
-                );
-                assert_eq!(snapshot(fx.rig.observer()), before, "reading {reading}");
+                let what = format!("reading {reading}, paused {paused}");
+                assert_eq!(status.paused_at.is_some(), paused, "{what}");
+                let sources = usize::from(paused);
+                assert_eq!(kinds[0] == AlertKind::Pause, paused, "{what}: {kinds:?}");
+                let source = others.contains(&kinds[sources]);
+                assert!(source, "{what}: the source's alerts ahead: {kinds:?}");
                 let listed = vec![standing(expired, false)];
-                assert_eq!(fx.restart_alerts(), listed, "reading {reading}: unrecorded");
+                let restarts = restarts_of(&status.alerts);
+                assert_eq!(
+                    restarts, listed,
+                    "{what}: the expired task alone, unrecorded"
+                );
+                let (writes, puts) = (calls.commits, calls.puts);
+                assert_eq!((writes, puts), (vec![], vec![]), "{what} writes nothing");
+                assert_eq!(snapshot(fx.rig.observer()), before, "{what}");
+                if paused {
+                    fx.resume();
+                }
             }
             let id = fx.alert(expired).id().unwrap();
             assert_eq!(fx.note(id), None, "status writes no note");
@@ -951,6 +1261,123 @@ mod acceptance {
                 "the walk writes nothing"
             );
             assert_eq!(snapshot(fx.rig.observer()), before);
+
+            fx.rig.observer().advance(fx.draw(2, 1_000));
+            let at = fx.now();
+            let Alert::RestartBound { task: head, .. } = walked[0].alert else {
+                panic!("a restart alert: {:?}", walked[0]);
+            };
+            let (original, _) = fx.row(head);
+            let mut renewed = original.clone();
+            renewed.lease_expires_at = Some(Timestamp::from_millis(at.as_millis() - 1));
+            let renewal = peer_put(&fx.rig, Record::Task(renewed));
+            let (bent, pages) = fx.bent(2);
+            pages.queue(move |store, through, after| {
+                let page =
+                    store.records_due(DueIndex::ClaimableFrom, through, after, PageLimit::MAX);
+                renewal();
+                page.unwrap()
+            });
+            let (status, calls) = fx.measured(|| bent.status().unwrap());
+            let what = "a row a commit moves behind the first page lists its task once";
+            assert_eq!(restarts_of(&status.alerts), walked, "{what}");
+            assert_eq!((calls.commits, calls.puts), (vec![], vec![]), "{what}");
+            assert_eq!(*locked(&pages.due_reads), 2, "{what}: two pages");
+            let mut moved = walked[1..].to_vec();
+            moved.push(walked[0].clone());
+            assert_eq!(
+                fx.restart_alerts(),
+                moved,
+                "the moved row stands behind the first page"
+            );
+            fx.rig.put(Record::Task(original));
+
+            let edge = fx.forged(8, RESTART_BOUND, false);
+            let mut row = fx.row(edge).0;
+            let start = fx.now();
+            row.lease_expires_at = Some(start);
+            fx.rig.put(Record::Task(row));
+            let clock = fx.rig.worker_store();
+            let (bent, pages) = fx.bent(2);
+            pages.queue(move |store, through, after| {
+                let page =
+                    store.records_due(DueIndex::ClaimableFrom, through, after, PageLimit::MAX);
+                clock.advance(1);
+                page.unwrap()
+            });
+            let (status, _) = fx.measured(|| bent.status().unwrap());
+            let what = "the clock moves between the walk's pages";
+            assert_eq!(status.at, start, "{what}: the cutoff is the first reading");
+            assert_eq!(*locked(&pages.due_reads), 2, "{what}: two pages");
+            assert!(fx.now() > start, "{what}");
+            assert_eq!(
+                restarts_of(&status.alerts),
+                walked,
+                "{what}: due past the cutoff"
+            );
+            let mut later = walked.clone();
+            later.push(standing(edge, false));
+            assert_eq!(fx.restart_alerts(), later, "a fresh reading lists it");
+            assert_eq!(fx.kernel.cancel_task(edge), Ok(()));
+
+            let held = fx.task();
+            fx.rig.kernel.claim(held).expect("a live lease");
+            let done = fx.task();
+            let mut finished = fx.row(done).0;
+            finished.state = TaskState::Done;
+            fx.rig.put(Record::Task(finished));
+            let (bent, pages) = fx.bent(1);
+            pages.queue(|store, through, _| {
+                let page = |after: Option<&(Timestamp, Key)>| {
+                    let index = DueIndex::ClaimableFrom;
+                    store
+                        .records_due(index, through, after, PageLimit::MAX)
+                        .unwrap()
+                };
+                let mut long = page(None);
+                let next = page(Some(&due_pair(long.last().unwrap())));
+                long.push(next[0].clone());
+                long
+            });
+            fx.walk_refused(&bent, &pages, "a page one row longer than its limit");
+            for (task, what) in [
+                (held, "a row due past the cutoff"),
+                (done, "a row of no index time"),
+            ] {
+                let (bent, pages) = fx.bent(1);
+                pages.queue(move |store, _, _| vec![store.get(&Key::Task(task)).unwrap().unwrap()]);
+                fx.walk_refused(&bent, &pages, what);
+            }
+            let (bent, pages) = fx.bent(2);
+            pages.queue(|store, through, after| {
+                let index = DueIndex::ClaimableFrom;
+                store
+                    .records_due(index, through, after, PageLimit::MAX)
+                    .unwrap()
+            });
+            pages.queue(|store, through, _| {
+                let index = DueIndex::ClaimableFrom;
+                store
+                    .records_due(index, through, None, PageLimit::MAX)
+                    .unwrap()
+            });
+            fx.walk_refused(&bent, &pages, "a second page that repeats the first");
+
+            let fx =
+                Fx::new("status_lists_a_task_at_the_bound_until_its_cancel, behind a page below");
+            for _ in 0..PageLimit::MAX.get() {
+                fx.task();
+            }
+            fx.rig.observer().advance(fx.draw(1, 1_000));
+            let tail = fx.forged(8, RESTART_BOUND, false);
+            fx.rig.observer().advance(fx.draw(1, 1_000));
+            let (bent, pages) = fx.bent(2);
+            let (status, calls) = fx.measured(|| bent.status().unwrap());
+            let what = "a task at the bound behind a full page below the bound";
+            let listed = vec![StandingAlert::new(fx.alert(tail), false)];
+            assert_eq!(restarts_of(&status.alerts), listed, "{what}");
+            assert_eq!(*locked(&pages.due_reads), 2, "{what}: two pages");
+            assert_eq!((calls.commits, calls.puts), (vec![], vec![]), "{what}");
         }
     }
 }

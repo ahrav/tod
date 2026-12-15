@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use tod_core::ports::record_store::{DueIndex, IndexEntry, PageLimit};
 use tod_core::records::{
     Alert, Key, Note, Scope, ScopeId, SourceCursor, SourceId, Task, Timestamp,
@@ -115,9 +117,11 @@ impl Kernel {
     /// and an alert can disagree: the health answer judges staleness from the newest attempt, good or failed, at
     /// its own later clock reading, and a writer can commit between the reads. `paused_at` comes from the scope
     /// read after `at`, so it can be later than `at`.
-    /// `alerts` holds the store's pause first, then for each source stale intake before old work, then one
-    /// restart alert for each task of the claimable index, in the index's order, whose `grants_since_step` is at
-    /// least `RESTART_BOUND` and whose claimable time is at or before `at`; that walk reads every due task.
+    /// `alerts` holds the store's pause first, then for each source stale intake before old work, then the
+    /// restart alerts of a walk of the claimable index at `at`: one for each task whose row the walk reads at a
+    /// `grants_since_step` of at least `RESTART_BOUND`, in the order each task first qualifies.
+    /// The walk pages through the claimable index. A commit that moves a row across the page boundary can cause
+    /// the walk to skip or reread the row.
     /// `recorded` says that the later lookup found a note at the alert's id; an id out of range reads as not
     /// recorded.
     ///
@@ -125,8 +129,9 @@ impl Kernel {
     ///
     /// The first error of any source or of the walk ends the read. `Unavailable` for a failed port read, a stored
     /// record that does not decode or is of another kind than its key names, a store scope row out of the shape
-    /// that [`Kernel::store_scope_row`] names, a page whose keys do not rise, a claimable task whose index time is
-    /// missing or past `at`, or a health state that `SourceState::of` does not know;
+    /// that [`Kernel::store_scope_row`] names, a page exceeding its limit or containing a pair of index time and
+    /// key less than or equal to the preceding pair, a claimable task whose index time is missing or later than
+    /// `at`, or a health state outside the set `SourceState::of` recognizes;
     /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
@@ -191,25 +196,30 @@ impl Kernel {
     }
 
     /// The restart alert of each task that the claimable index lists at or before `at` with `grants_since_step`
-    /// at or above `RESTART_BOUND`, page by page in the index's order. A row whose index time is missing or past
-    /// `at`, or whose pair of time and key does not rise, is `Unavailable`.
+    /// at or above `RESTART_BOUND`, in index order, once per `task.id` at its first qualifying row.
+    /// `restart_alerts` returns `KernelError::Unavailable` for a page longer than its limit, a row whose index
+    /// time is missing or past `at`, and a row whose pair of time and key is less than or equal to the preceding
+    /// row's pair.
     fn restart_alerts(&self, at: Timestamp) -> Result<Vec<Alert>, KernelError> {
         let index = DueIndex::ClaimableFrom;
-        let (mut alerts, mut after) = (Vec::new(), None);
+        let (mut alerts, mut listed, mut after) = (Vec::new(), BTreeSet::new(), None);
         loop {
             let page = self
                 .ports
                 .record_store
                 .records_due(index, at, after.as_ref(), PageLimit::MAX)
                 .map_err(unavailable)?;
+            if page.len() > PageLimit::MAX.get() {
+                return Err(KernelError::Unavailable);
+            }
             let last = page.len() < PageLimit::MAX.get();
             for row in page {
-                let listed = index.time_of(row.record()).filter(|time| *time <= at);
-                let next = (listed.ok_or(KernelError::Unavailable)?, row.record().key());
+                let due = index.time_of(row.record()).filter(|time| *time <= at);
+                let next = (due.ok_or(KernelError::Unavailable)?, row.record().key());
                 advances(after.as_ref(), &next)?;
                 after = Some(next);
                 let (task, _) = unpack::<Task>(row)?;
-                if task.grants_since_step >= RESTART_BOUND {
+                if task.grants_since_step >= RESTART_BOUND && listed.insert(task.id) {
                     alerts.push(restart_alert(&task));
                 }
             }

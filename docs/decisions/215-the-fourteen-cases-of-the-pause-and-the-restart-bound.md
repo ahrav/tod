@@ -38,3 +38,22 @@ alert; reads two tasks at the bound in the index's order, which is not their ids
 bound under a live last lease is listed only once that lease expires; and reads 65 tasks at the bound across two
 pages of the walk, at counts 8, 9 and `u32::MAX`, with a task at 7 among them unlisted. A cancelled task at the
 bound answers `IllegalTransition` in case 13, and a done task answers `IllegalTransition` under no pause in case 1.
+
+The review of the pull request added these readings to the cases above. Cases 1 and 7 pin the printed texts of
+`Paused` and `RestartBound`. Case 3 plants seven conflicts on the task's version and then a pause ahead of the last
+of the kernel's eight attempts, for a grant and for a note, each answering `Contended` with nothing granted and no
+note. Case 4 pauses one scope a row. Case 8 brings the task to a second stand behind a step and eight more grants:
+the stand takes another id, `status` lists it alone and unrecorded, its first refusal writes a second note and
+leaves the first as written, and a later refusal writes nothing. Case 12 reads an onset past the id range, which
+answers `OutOfRange` with no lookup, no put and no commit; a note's commit that conflicts on every attempt, which
+answers `Contended` with the count kept; a note's commit that applies and loses its reply, which answers
+`Unavailable` with the note standing and listed as recorded, and whose next refusal writes nothing; a grant that
+loses its reply, whose count, token and version each rose once; and a note's commit that the store refuses before
+it applies, which answers `Unavailable` with no note, behind which a live handle's claim writes it. Case 13 reads
+each listing from the measured reading; reads `status` under the store's pause, behind the pause's alert, with the
+expired task alone listed and nothing written; and, over a store that bends the walk's pages, lists once a task
+whose row a commit moves behind the first page, keeps the first clock reading as the cutoff while the clock moves
+between two pages, answers `Unavailable` with nothing written for a page longer than its limit, a row due past the
+cutoff, a row with no index time and a second page that repeats the first, and lists a task at the bound behind a
+full page of tasks below it. Case 14 reads one lookup of each stand's note in the first pass, in the page's order,
+and none in the second, and compares every note and every blob put across both passes.

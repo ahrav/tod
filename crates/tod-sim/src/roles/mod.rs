@@ -1403,18 +1403,22 @@ mod tests {
         assert_eq!(after(&unstored), [RowState::Open], "no wait under the id");
     }
 
-    /// Each plan of a claim makes four port calls: the store's scope row, the task's read, the store's time and
-    /// the commit. A nested step ahead of each of the eight commits puts the task again and moves the store
-    /// clock, so the claim answers `Contended` over a state that moved.
+    /// Each plan of a claim makes the port calls of `CLAIM_CALLS`. A nested step ahead of each of the eight
+    /// commits puts the task again and moves the store clock, so the claim answers `Contended` over a state that
+    /// moved.
     #[test]
     fn a_contended_claim_is_held_on_the_state_it_ended_on() {
         let rig = rig();
         let mut slot = rig.slot(A, 0);
         let (work, task) = planned(&rig, &mut slot);
-        let first = before_calls(&rig, A);
+        let commit = CLAIM_CALLS
+            .iter()
+            .position(|method| *method == Method::Commit);
+        let commit = commit.expect("a claim's plan commits");
         for plan in 0..8 {
             let world = std::sync::Arc::clone(&rig.shared.world);
-            rig.engine.nest(A, first + 4 * plan + 3, move || {
+            let nth = CLAIM_CALLS.len() * plan + commit;
+            nest_at(&rig, A, nth, Method::Commit, move || {
                 put_again(&world, &Key::Task(task));
                 world.move_store(past(world.store_time()));
             });
