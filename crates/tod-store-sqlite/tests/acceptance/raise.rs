@@ -89,14 +89,18 @@ fn one_frame_log_len(dir: &Path) -> u64 {
 }
 
 /// The peer's close checkpoint is off, so its close leaves the log as the kill left it.
-fn held_read(dir: &Path) -> (i64, Vec<Vec<Value>>) {
+fn held_read(dir: &Path) -> (i64, Vec<Vec<Value>>, [i64; 4]) {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let peer = Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open a peer");
     let held = peer
         .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .expect("turn the close checkpoint off");
     assert!(held, "the peer's close checkpoint is off");
-    let read = (level_1::form_level(&peer), level_1::cells(&peer));
+    let read = (
+        level_1::form_level(&peer),
+        level_1::cells(&peer),
+        level_1::meta(&peer),
+    );
     peer.close()
         .map_err(|(_, error)| error)
         .expect("close the peer");
@@ -134,6 +138,7 @@ pub fn case() {
         level_1::build(&dir);
         let (meta, cells) = closed_read(&dir);
         assert_eq!(meta[2], 1, "the fixture of site {site} stands at level 1");
+        let [id, layout, _, mark] = meta;
         let name = format!("site {site} of the raise");
         let child = Child::spawn(TEST, &format!("raise {site}"), seed, &case);
         assert_eq!(
@@ -152,15 +157,20 @@ pub fn case() {
         let read = held_read(&dir);
         assert_eq!(
             read,
-            (level, cells),
+            (level, cells.clone(), [id, layout, level, mark]),
             "a peer's read after the kill at {name}"
         );
         assert_eq!(log_len(&dir), log, "the peer leaves the log at {name}");
         drop(SqliteStore::open(&dir, level_1::clock()).expect("a plain open after the kill"));
         reopened += 1;
+        let after = closed_read(&dir);
         assert_eq!(
-            closed_read(&dir),
-            raised,
+            after,
+            ([id, layout, 2, mark], cells),
+            "after {name} the plain open keeps each cell and each field of meta beside the level"
+        );
+        assert_eq!(
+            after, raised,
             "after {name} the store equals the store raised with no kill"
         );
         checked += 1;

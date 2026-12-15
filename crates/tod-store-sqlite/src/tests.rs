@@ -839,6 +839,11 @@ fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
             )
             .expect("set the close checkpoint");
         let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+        assert_eq!(
+            state(&connect(&dir)).2.2,
+            2,
+            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 2"
+        );
         drop(store);
         let len = fs::metadata(dir.join(FILE_NAME))
             .expect("read the main file's length")
