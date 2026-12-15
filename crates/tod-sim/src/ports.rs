@@ -1,7 +1,6 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
-//! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now`,
-//! `Entropy::next_u128` and `RecordStore::max_version` each count toward the run bound through `Engine::local`
-//! before calling their adapter.
+//! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
+//! `Entropy::next_u128` each count toward the run bound through `Engine::local` before calling their adapter.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -35,8 +34,8 @@ pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound o
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
 
-/// A `Clock::now`, `Entropy::next_u128` or `RecordStore::max_version` call that `Engine::local` refuses, past
-/// the run's bound or after the run's first failure, panics with this payload.
+/// `Clock::now`, `Entropy::next_u128`, and `RecordStore::max_version` panic with `LOCAL_BOUND_PANIC` when called
+/// past the run's bound or after its first failure.
 pub const LOCAL_BOUND_PANIC: &str =
     "a clock, entropy or version-query call came past the run's bound or after its first failure";
 
@@ -321,9 +320,9 @@ pub trait Engine: Send + Sync {
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>);
 
-    /// For both live and dead slots, the wrapper calls `local` once per `Clock::now`, `Entropy::next_u128` or
-    /// `RecordStore::max_version` call. If `local` returns `true`, the wrapper calls the adapter; if it returns
-    /// `false`, the wrapper panics with `LOCAL_BOUND_PANIC`.
+    /// For both live and dead slots, the wrapper calls `local` once per `Clock::now` or `Entropy::next_u128`
+    /// call. If `local` returns `true`, the wrapper calls the adapter; if it returns `false`, the wrapper panics
+    /// with `LOCAL_BOUND_PANIC`.
     fn local(&self, slot: SlotId) -> bool;
 }
 
@@ -1294,7 +1293,6 @@ mod tests {
         );
     }
 
-    /// A record store that counts its version queries and answers 7 to each.
     #[derive(Default)]
     struct Queried(AtomicUsize);
 
@@ -1356,9 +1354,6 @@ mod tests {
         }
     }
 
-    /// Under an engine that admits the call, the wrapped version query returns its adapter's answer from one
-    /// adapter call. Under one that refuses it, the query panics with `LOCAL_BOUND_PANIC` and the adapter counts
-    /// no call.
     #[test]
     fn a_version_query_asks_the_engine_ahead_of_its_adapter() {
         let engines: [(Arc<dyn Engine>, bool); 2] =

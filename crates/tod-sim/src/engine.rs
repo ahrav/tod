@@ -211,8 +211,7 @@ pub(crate) struct Hooks {
 
 /// The engine of one run: the one value behind every wrapper of the run's slots.
 pub struct Run {
-    /// Counts admitted clock and entropy calls and version queries. A recorded failure closes admission with
-    /// `u32::MAX`.
+    /// Counts admitted clock and entropy calls. A recorded failure closes admission with `u32::MAX`.
     local: AtomicU32,
     core: Mutex<Core>,
     seats: Mutex<Vec<Option<Seat>>>,

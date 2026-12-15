@@ -53,8 +53,6 @@ fn clock_and_entropy_refuse_the_first_call_after_an_oracle_failure() {
     }
 }
 
-/// Ahead of the oracle's failure the wrapped version query is answered. Behind it the query returns to no
-/// caller, and the report keeps the oracle's failure.
 #[test]
 fn the_version_query_refuses_the_first_call_after_an_oracle_failure() {
     let (mut hooks, cell) = run_handle();

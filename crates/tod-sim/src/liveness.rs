@@ -164,8 +164,8 @@ fn yes(changed: bool) -> &'static str {
     if changed { "yes" } else { "no" }
 }
 
-/// When clock and entropy calls and version queries together reach `LOCAL_BOUND`, the run preserves an existing
-/// failure or records `liveness-bound`.
+/// When clock and entropy calls together reach `LOCAL_BOUND`, the run preserves an existing failure or records
+/// `liveness-bound`.
 pub(crate) fn fail_local(engine: &Run) {
     let detail = format!(
         "the run reached its bound of {LOCAL_BOUND} clock and entropy calls and version queries, counted apart \
