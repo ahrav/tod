@@ -30,12 +30,13 @@ pub enum PathFault {
     Cycle(TraceId),
 }
 
-/// `causal_root` follows `cause` from `entry` through `snapshot`. It returns the path root or reports the first
-/// faulty entry. A record counts as stored when `snapshot` contains its key; a caller that audits a store builds the
-/// snapshot from every record kind. At each entry, the last one included, the walk checks that every `inputs` key
-/// names a stored record. The walk follows `cause` through trace entries and ends at a stored `Event`. If an entry
-/// has two faults, `causal_root` reports one. The walk keeps the entries it has passed, so it takes at most as many
-/// steps as the snapshot holds trace entries.
+/// `causal_root` follows `cause` from `entry` and reports the first faulty entry or the path's root.
+/// A record counts as stored when `snapshot` contains its key.
+/// A caller that audits a store builds the snapshot from every record kind.
+/// The walk checks every `inputs` key at every entry, including the last entry, for presence in the snapshot.
+/// `Root::Record` carries the stored event's key. `Root::Legacy` carries the id of the entry marked `Cause::Legacy`.
+/// If an entry has two faults, `causal_root` reports one.
+/// The number of trace entries in `snapshot` bounds the walk's step count.
 pub fn causal_root(snapshot: &Snapshot, entry: TraceId) -> Result<Root, PathFault> {
     let mut at = snapshot
         .trace_entry(entry)
