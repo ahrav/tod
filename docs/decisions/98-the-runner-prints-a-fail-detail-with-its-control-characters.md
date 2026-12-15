@@ -56,7 +56,8 @@ tests, a FAIL detail with a tab, a carriage return, ESC or U+0085 renders to a l
 `FAIL`, for each lane; one test holds the exact escaped text of nine control characters, renders one detail of
 every Unicode scalar value to a line in form, and holds that the detail of every character other than the 65
 control characters prints its own bytes, as do four fixed details, one of them with backslashes, quotes and
-characters outside ASCII. In `crates/xtask/tests/launcher.rs`, which holds 15 tests with this one, the built
+characters outside ASCII. In `crates/xtask/tests/launcher.rs`, which held 15 tests with this one at this
+entry's commit, the built
 runner reads a stand-in Kani run at exit status 1 whose `Failed Checks: ` text holds a tab: under `sh` and
 `sh -e` the launcher answers 1, standard output holds the line with `\t` once, and standard error holds the run
 with the raw tab.

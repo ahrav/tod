@@ -111,8 +111,10 @@ a test, 19 did not build, the one hung, none passed.
 **The launcher's text.** Eighteen one-change variants of `verification/judges/formal.sh`, each in a scratch
 copy judged by the crate's tests: 15 failed a test, and three passed every test. Two of the three had no case,
 a failed `dirname` passed over and a failed `cd` passed over; one case now holds both, under `sh` and `sh -e`:
-the launcher answers 2 and starts no runner. The third, the `cd` with its output kept, passes every test,
-since with `CDPATH` empty this worker's `sh` prints nothing there; the discard guards a shell that would.
+the launcher answers 2 and starts no runner. With that case `crates/xtask/tests/launcher.rs` holds 16 tests,
+its count at the top of the ticket's set of pull requests. The third, the `cd` with its output kept, passes
+every test, since with `CDPATH` empty this worker's `sh` prints nothing there; the discard guards a shell that
+would.
 
 **The source test, on the harness file.** Seven changes of `crates/tod-core/src/proofs.rs` in a scratch copy
 each fail `each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks`: an
@@ -147,7 +149,9 @@ the host is what the policy forbids. Each real-tool run above was made once on o
 
 **The model's change and its whole check, before and after.** The two runs are the step's one change of
 `quint/tod_kernel.qnt`: `module tod_kernel` keeps its bytes, so no fixed line, bound or assumption of a row
-changes, and `module main` holds 215 of its 220 lines. Of the 13 variants that "Each check of the model has a
+changes, and `module main` held 215 of its bound of 220 lines at this step; at the top of the ticket's set of
+pull requests it holds 225 of 225, the later bound that "The receipt row, four more witnesses and whole stored
+states in the model's directed runs" states. Of the 13 variants that "Each check of the model has a
 witness and a control, and eight more runs pin what no check rejected" leaves passing every check, the four
 actions removed from `step` are rejected by this ticket's witnesses and by the lane's count, the start state
 by `startStateTest`, and the eight lines that another line implies stay. By the rerun rule, on the blob before

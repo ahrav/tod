@@ -53,8 +53,10 @@ bytes.
   for this ticket), which replaces the bound of 150 lines that "Each check of the model has a witness and a
   control, and eight more runs pin what no check rejected" sets, and the model with its header 405 of its 500.
   With the ticket's later runs it held 220 of the 220; the five worker-key reads are five lines more, so the
-  bound of `module main` rises from 220 to 225 lines, by the lines added (the lead's goal for the ticket's step
-  `98-read-fixes`), and `module main` holds 225 of them.
+  bound of `module main` rises from 220 to 225 lines, by the lines added, and `module main` holds 225 of them.
+  The lead's goal for the ticket's step `98-read-fixes` gave that bound, and the decision panel ruled it
+  (`ask:claude202-p6-module-main-bound`, three seats of three, 15 December 2026): 225 lines for this ticket, by
+  the five reads through the workers' own keys.
 - **The task edge stays.** `taskEdge` is a fixed line of row `model-i6`, and by the lead's answer to this
   ticket's request no ticket changes a row's statement without a panel round. It admits `Running` to `Done` for
   any value of `opened`, where `machines::task` admits that edge only with no open wait since ticket 58. No path
@@ -148,3 +150,25 @@ passing; decision 7's check status 0 with 28670429 states generated, 5690695 dis
 34; the twenty witnesses each `[violation]`, status 1; the four controls each complete with 4563133, 3538221,
 4854767 and 5680451 distinct states, status 0; and the sixteen red runs of the ten wrong variants each
 `[violation]`, status 1. Each run was made once, on the aarch64 worker.
+
+**The task's row behind the fenced commit and its rerun.** The ticket's step `98-task-read-back` put the two
+conjuncts `task.token == 2 and task.state == "Cancelled"` back into the expectation of
+`cancelThenLateReceiptTest` behind the fenced commit, named above: one line of `module main`, which keeps its
+225 lines, and `module tod_kernel` keeps its bytes. The model's blob before is `9010dc906988` and after
+`b91eec6b1338`. The read was shown to fail by `quint test --main main --match cancelThenLateReceiptTest`, run
+once on a copy of the blob after whose `cancelTask` leaves the task's state as it was and whose `recordReceipt`
+sets it `Cancelled`: status 1, 1 failed, at the restored expectation. The break was run on the blob after
+alone.
+
+By the rerun rule that step ran every part of the whole check on blob `b91eec6b1338`, on 15 December 2026, each
+run once on the aarch64 worker, with `quint verify` in the loopback namespace and under the pins above: `quint
+typecheck`, one run, status 0; `quint test --main main`, 55 passing; decision 7's check, one run, status 0 with
+28670429 states generated, 5690695 distinct, 0 left on queue, depth 34, and TLC's collision estimates 7.1E-6
+(calculated) and 2.2E-6 (actual fingerprints); the twenty witnesses, twenty runs, each `[violation]`, status 1;
+the four controls, four runs, each complete with 4563133, 3538221, 4854767 and 5680451 distinct states, status
+0; and the sixteen red runs of the ten wrong variants, each `[violation]`, status 1. Each status and each count
+of states equals the one stated above for blob `9010dc906988`, the before side. At the tree that holds the
+change `cargo xtask formal` printed the four `pass` lines, the model's with 5690695 distinct states, and
+`formal: digest stale: model: quint/tod_kernel.qnt`, status 1; `cargo xtask formal --record` there printed the
+four `pass` lines and `formal: digests recorded`, status 0; and at the tree that holds that record `cargo xtask
+formal` printed the four `pass` lines and `formal: digests current`, status 0.

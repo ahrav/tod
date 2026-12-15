@@ -35,10 +35,14 @@ returns before any scratch directory, probe, lane or record. The form rule so st
 formal runner, which `reach.py` selects for the formal stage, and the retained launcher test holds each case
 below.
 
-**Earlier sentences this changes.** The usage line of
-`98-the-digest-record-holds-each-lane-s-claim-prefix-and-the-has.md` is now `usage: cargo xtask formal [--row
-<ledger row id> | --record | --line <lane>]`; that entry's status rule holds for the lane runs, and `--line`
-keeps the rule above. The launcher of `97-one-runner-cargo-xtask-formal.md` calls the runner twice for a row it
+**Earlier sentences this changes.** `--line <lane>` is a command form that the runner accepts for the launcher,
+beside `--row` and `--record`. The usage line of
+`98-the-digest-record-holds-each-lane-s-claim-prefix-and-the-has.md` lists the public lane commands alone and
+stays `usage: cargo xtask formal [--row <ledger row id> | --record]`, as
+`98-the-usage-line-lists-the-public-lane-commands.md` states; at the commit that brought the fifth text the line
+named `--line <lane>` as a third form, which that sibling entry took out. The status rule of the digest record's
+entry holds for the lane runs, and `--line` keeps the rule above. The launcher of
+`97-one-runner-cargo-xtask-formal.md` calls the runner twice for a row it
 names a lane for: `--row <row id>`, then `--line <lane>`. The pin-value rule of
 `97-read-verdicts-only-from-complete-text-results.md` becomes: a pin entry whose version holds a control
 character, a NUL among them, supplies no pin, so the versions field of a lane's line holds no control character
@@ -85,7 +89,8 @@ closes one more: the runner's pass line with no final line feed at status 0, and
 status 1, answered 0 and 1 on the fifth text as first put to the panel and answer 2 on the landed text.
 
 **The retained test.** `crates/xtask/tests/launcher.rs` held 11 tests at the fifth text as first put to the
-panel and holds 14 at the landed text: the case the ruling owes, a line the runner ended with no line feed,
+panel and held 14 at the commit that brought the landed text: the case the ruling owes, a line the runner
+ended with no line feed,
 which is red on the first text and green on the landed one; a form check that ends nonzero, which shows the
 guard behind the check's call; and a failing `printf` ahead on `PATH`, which shows that the print is the program
 and not the shell's builtin. Every case it held on the fourth text passes, under `sh` and `sh -e` where it ran
