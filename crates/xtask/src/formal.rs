@@ -57,6 +57,7 @@ pub fn main(args: &[String]) -> u8 {
     };
     let project = project(root);
     let pins = pins(&project);
+    let pins = &pins;
     let scratch = match Scratch::of(lanes, Scratch::name) {
         Ok(scratch) => scratch,
         Err(refusal) => {
@@ -64,37 +65,37 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    let (status, lines) = run(lanes, mode, root, &pins, |lane| {
-        let (verdict, output) = match (&lane.tool, &scratch) {
-            (Tool::Kani { .. }, _) => run_lane(lane, root, &pins),
+    // The closure owns the scratch directory, so `run` removes it behind the last lane, before the records.
+    let (status, lines) = run(lanes, mode, root, pins, move |lane| {
+        let (verdict, run) = match (&lane.tool, &scratch) {
+            (Tool::Kani { .. }, _) => run_lane(lane, root, pins),
             (Tool::Model { states }, Some(scratch)) => {
-                model::run(lane, root, &pins, scratch, *states)
+                model::run(lane, root, pins, scratch, *states)
             }
             (Tool::Model { .. }, None) => (Verdict::Unrun("no scratch directory".into()), None),
         };
         // A closed standard output or standard error leaves the verdicts and the status as they are.
-        let line = prefix(lane, &pins) + &verdict.text();
+        let line = prefix(lane, pins) + &verdict.text();
         let _ = writeln!(std::io::stdout(), "{line}");
         if verdict != Verdict::Pass
-            && let Some(output) = &output
+            && let Some(run) = &run
         {
             let mut err = std::io::stderr().lock();
             let _ = err
-                .write_all(&output.stdout)
-                .and_then(|()| err.write_all(&output.stderr));
+                .write_all(&run.stdout)
+                .and_then(|()| err.write_all(&run.stderr));
         }
         verdict
     });
-    drop(scratch);
     for line in &lines {
         let _ = writeln!(std::io::stdout(), "{line}");
     }
     status
 }
 
-/// In `Mode::Full` and `Mode::Record`, `run` renders the entries before the first lane and reads the records
-/// after the last. In `Mode::Row`, `run` derives the status solely from the lanes' verdicts and returns an
-/// empty line list.
+/// `run` gives each lane to `lane`, drops `lane` behind the last, and returns the status and the records' lines.
+/// `pins` are the project file's as read at the start. Full and record modes render the entries before the first
+/// lane; full compares the record with them, and record renders again and writes where `write_cause` admits.
 pub fn run(
     lanes: &[Lane],
     mode: Mode,
@@ -105,7 +106,10 @@ pub fn run(
     let before = (mode != Mode::Row).then(|| digests::entries(pins, root));
     let verdicts: Vec<Verdict> = lanes.iter().map(lane).collect();
     let records = match (mode, before) {
-        (Mode::Record, Some(before)) => digests::record(root, &verdicts, &before),
+        (Mode::Record, Some(before)) => {
+            let after = digests::entries(&self::pins(&project(root)), root);
+            digests::record(root, lanes, &verdicts, &before, &after)
+        }
         (_, Some(before)) => digests::compare(root, &before),
         (_, None) => return (status(&verdicts, false, false), Vec::new()),
     };
@@ -113,9 +117,10 @@ pub fn run(
     (status, records.lines)
 }
 
-/// `project` returns an empty string if `read_to_string` fails.
+/// The project file's text by `digests::read`, or an empty string where the read fails or the bytes are no UTF-8.
 pub fn project(root: &Path) -> String {
-    std::fs::read_to_string(root.join(PROJECT)).unwrap_or_default()
+    let bytes = digests::read(&root.join(PROJECT)).unwrap_or_default();
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 /// The lanes and the mode a command line selects, or the one line of its refusal.
@@ -132,6 +137,8 @@ pub fn select(args: &[String]) -> Result<(&'static [Lane], Mode), String> {
     }
 }
 
+/// 1 where a lane is `FAIL` or a record line is `stale`, else 2 where a lane is `UNRUN` or the record is
+/// `unwritten`, else 0.
 pub fn status(verdicts: &[Verdict], stale: bool, unwritten: bool) -> u8 {
     if stale || verdicts.iter().any(|v| matches!(v, Verdict::Fail(_))) {
         1
@@ -173,7 +180,7 @@ pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
 }
 
 /// The pins: the lines behind the line `tools:` while each starts `  - `, each split at its first space
-/// into a name and a version; a version that is empty or holds a byte 0 gives no pin.
+/// into a name and a version; a version that is empty or not `digests::plain` gives no pin.
 pub fn pins(project: &str) -> Vec<(&str, &str)> {
     project
         .lines()
@@ -181,7 +188,7 @@ pub fn pins(project: &str) -> Vec<(&str, &str)> {
         .skip(1)
         .map_while(|line| line.strip_prefix("  - "))
         .filter_map(|pin| pin.split_once(' '))
-        .filter(|(_, version)| !version.is_empty() && !version.contains('\0'))
+        .filter(|(_, version)| !version.is_empty() && digests::plain(version))
         .collect()
 }
 
@@ -507,7 +514,10 @@ mod tests {
                 Err("usage: cargo xtask formal [--row <ledger row id> | --record]".to_string()),
                 "{args:?}"
             );
-            assert_eq!(main(&words(args)), 2, "{args:?}");
+            // A form with `--record` runs through `main` in the binary tests alone, where no tool passes.
+            if !args.contains(&"--record") {
+                assert_eq!(main(&words(args)), 2, "{args:?}");
+            }
         }
         for (id, shown) in [
             ("a\nformal: kani-i3 x: pass", "a\\nformal: kani-i3 x: pass"),
@@ -1014,6 +1024,19 @@ mod tests {
             Some("no pin for cbmc".to_string())
         );
         assert!(!prefix(lane, &cbmc).contains('\0'));
+        // A version that is not plain is no pin either, so a claim prefix never holds such a character.
+        for odd in [
+            "0.68\u{1b}.0",
+            "0.68\".0",
+            "0.68\\.0",
+            "0.68\t.0",
+            "0.68.\u{e9}",
+            "0.68\u{202e}",
+        ] {
+            let project = format!("tools:\n  - kani {odd}\n  - cbmc 6.11.0\n");
+            assert_eq!(pins(&project), [("cbmc", "6.11.0")], "{odd:?}");
+        }
+        assert_eq!(pins("tools:\n  - kani 0.68.0 x\n"), [("kani", "0.68.0 x")]);
     }
 
     #[test]
