@@ -26,6 +26,8 @@ pub const ROW_2: &str = "row2";
 pub const PUSH_DURING_REGISTRATION: &str = "wait.push_during_registration";
 pub const ROW_7: &str = "row7";
 pub const ROW_9: &str = "row9";
+pub const FACT_AFTER_TAKEOVER: &str = "fact.after_takeover";
+pub const WAIT_RESUMED_ELSEWHERE: &str = "wait.resumed_elsewhere";
 pub const ROW_10: &str = "row10";
 pub const ROW_11: &str = "row11";
 pub const ROW_13_REGISTER_WAIT: &str = "row13.register_wait";
@@ -182,6 +184,7 @@ pub(crate) fn refusal(
 #[derive(Debug, Default)]
 pub(crate) struct Ahead {
     holder: Option<(Option<WorkerId>, FencingToken)>,
+    pending: bool,
     entered: Option<Timestamp>,
     live: bool,
     free: Vec<DestinationId>,
@@ -221,6 +224,9 @@ impl Ahead {
         match (&mark.verb, &mark.lease) {
             (Verb::Claim(task), _) if puts.contains(&Key::Task(*task)) => {
                 let held = world.task(*task);
+                ahead.pending = held
+                    .as_ref()
+                    .is_some_and(|held| held.state == TaskState::Pending);
                 ahead.holder = held.map(|held| (held.lease_holder, held.fencing_token));
             }
             (Verb::CancelTask(task), _) if puts.contains(&Key::Task(*task)) => {
@@ -257,6 +263,8 @@ pub(crate) fn position(world: &World, source: &SourceId, method: Method) -> u64 
 #[derive(Debug, Default)]
 pub(crate) struct Applied {
     pub(crate) grant: Option<(Task, WorkerId, Option<WorkerId>)>,
+    /// The claimed task was `Pending` before the claim's commit.
+    pub(crate) pending: bool,
     pub(crate) cancels: bool,
     pub(crate) done: Option<TaskId>,
     pub(crate) lone: bool,
@@ -292,6 +300,7 @@ impl Applied {
         shown.done = leased.filter(|task| world.task(*task).is_some_and(|task| done(&task)));
         match &mark.verb {
             Verb::Claim(task) => {
+                shown.pending = ahead.pending;
                 let held = world.task(*task).zip(worker).zip(ahead.holder);
                 let read = held.zip(ahead.entered);
                 shown.grant = read.and_then(|(((held, worker), (predecessor, token)), entered)| {

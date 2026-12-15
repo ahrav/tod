@@ -104,6 +104,13 @@ mod sim {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
     }
+    mod i11 {
+        graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
+        graded!(
+            a_writer_that_records_no_cause_is_rejected,
+            tod_sim::replay_cases::CASES
+        );
+    }
 }
 
 use tod_sim::replay_cases::{ALL_WORDS, ALL_WORDS_SHAPE};
@@ -743,7 +750,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 36] = [
+    const WITNESSES: [(&str, Option<&str>); 39] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -780,6 +787,9 @@ mod witness {
         (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I3)),
         (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_CRASH)),
         (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_STALE)),
+        (engine::ROW_9, Some(wait_cases::I11)),
+        (engine::FACT_AFTER_TAKEOVER, Some(wait_cases::I11)),
+        (engine::WAIT_RESUMED_ELSEWHERE, Some(wait_cases::I11)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
@@ -798,7 +808,11 @@ mod witness {
 
     #[test]
     fn dev_seeds_reach_every_witness() {
-        let premises = [("end_work", "sim::i2::"), ("i6_c", "sim::i6::")];
+        let premises = [
+            ("end_work", "sim::i2::"),
+            ("i6_c", "sim::i6::"),
+            ("fact_paths", "sim::i11::"),
+        ];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
         assert!(found.is_empty(), "{}", found.join("\n"));
         for seed in [ORACLE_SEED, FAULT_SEED] {

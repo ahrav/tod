@@ -1,19 +1,21 @@
 //! These tests run one task through the engine and pin the witnesses of rows 9, 11 and 13 and of episode 3.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, Tally};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
-    TaskId, TaskState, Timestamp, WaitState,
+    DeliveryId, DeliveryKey, Event, EventId, EventStatus, Key, Operation, OperationId,
+    OperationState, Task, TaskId, TaskState, Timestamp, WaitState,
 };
-use tod_core::verbs::{Settlement, Step, StepEnd};
+use tod_core::verbs::{Lease, Settlement, Step, StepEnd};
 
 use super::{
     CASE, Hooks, arrival, execute, one_arrival, passed, pump, run, scenario, taken, witness,
 };
+use crate::engine::Point;
 use crate::faults::{KIND_FIRED, KIND_STEP_CLOCK, Profile};
 use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb, hold};
 use crate::report::{Failure, FailureId, Oracle, Report};
@@ -313,6 +315,13 @@ fn episode_3_counts_once_and_row_9_counts_the_refilled_worker_s_finish() {
     passed(&fired);
     assert_eq!(count(&fired, witness::EPISODE_3), 1, "{}", fired.line());
     assert_eq!(count(&fired, witness::ROW_9), 1, "{}", fired.line());
+    let resumed = count(&fired, witness::WAIT_RESUMED_ELSEWHERE);
+    assert_eq!(
+        resumed,
+        0,
+        "a takeover with no parked task: {}",
+        fired.line()
+    );
     let plain = run(
         working(vec![PLAIN, IDLE], &[], false),
         CASE,
@@ -375,13 +384,13 @@ const SENDS: Work = Work {
     ..PLAIN
 };
 
-/// The report of `scenario` at `seed` with the count of snapshots built and the count of changes seen: applied
-/// commits, applied acknowledgements and delivers that reached their adapter.
-fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64) {
+/// `counted` returns the report, snapshot count, change count, deliver count, and `Opened`, in that order. The
+/// change count includes applied commits, applied acknowledgements, and every deliver that reached its adapter.
+fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64, Opened) {
     let cell = || Arc::new(AtomicU64::new(0));
     let (built, changes, delivers) = (cell(), cell(), cell());
     let (count, sent) = (Arc::clone(&changes), Arc::clone(&delivers));
-    let hooks = Hooks {
+    let mut hooks = Hooks {
         judged: Some(Arc::clone(&built)),
         watch: Some(Box::new(move |_, call: &Call, outcome, _| {
             let done = *outcome == Outcome::Done;
@@ -392,15 +401,45 @@ fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64) {
         })),
         ..Hooks::default()
     };
+    let opened = watch_open(&mut hooks);
     let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
     let read = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
-    (report, read(&built), read(&changes), read(&delivers))
+    let opened = hold(&opened, "the open set").clone();
+    (
+        report,
+        read(&built),
+        read(&changes),
+        read(&delivers),
+        opened,
+    )
+}
+
+/// The attempts left open that a judged change carries, with that change's stored operations.
+type Opened = (BTreeSet<OperationId>, BTreeSet<OperationId>);
+
+/// The returned `Opened` starts empty and tracks the last judged `Point::Change` with `paths: Some(_)`.
+fn watch_open(hooks: &mut Hooks) -> Arc<Mutex<Opened>> {
+    let opened = Arc::new(Mutex::new(Opened::default()));
+    let sink = Arc::clone(&opened);
+    hooks.judgment = Some(Box::new(move |_, point, _| {
+        if let Point::Change {
+            after,
+            paths: Some(paths),
+            ..
+        } = point
+        {
+            let operations = after.operations().map(|held| held.id).collect();
+            *hold(&sink, "the open set") = (paths.open.clone(), operations);
+        }
+    }));
+    opened
 }
 
 #[test]
 fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_snapshot() {
     let seed = seed_of(1);
-    let (fired, built, changes, delivers) = counted(working(vec![SENDS, IDLE], &[1], false), seed);
+    let (fired, built, changes, delivers, (open, operations)) =
+        counted(working(vec![SENDS, IDLE], &[1], false), seed);
     passed(&fired);
     assert_eq!(count(&fired, witness::ROW_11), 1, "{}", fired.line());
     assert_eq!(
@@ -412,10 +451,82 @@ fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_s
         1 + changes,
         "one snapshot for the fixture and one for each change"
     );
-    let (plain, built, changes, delivers) = counted(working(vec![SENDS, IDLE], &[], false), seed);
+    assert_eq!(operations.len(), 1, "{}", fired.line());
+    assert_eq!(open, operations, "the cut send left its one operation open");
+    let (plain, built, changes, delivers, (open, operations)) =
+        counted(working(vec![SENDS, IDLE], &[], false), seed);
     passed(&plain);
     assert_eq!(count(&plain, witness::ROW_11), 0, "{}", plain.line());
     assert_eq!((delivers, built), (1, 1 + changes));
+    assert_eq!(
+        (open, operations.len()),
+        (BTreeSet::new(), 1),
+        "the send confirmed"
+    );
+    let behind = count(&plain, witness::FACT_AFTER_TAKEOVER);
+    assert_eq!(behind, 0, "an outcome with no takeover: {}", plain.line());
+}
+
+/// The role attempts one dispatch on the first `Dispatched` operation using its task's stored lease credentials.
+/// `ended` keeps whether the operation stood `Dispatched` when that dispatch returned.
+fn second_dispatch(ended: Arc<Mutex<Option<bool>>>) -> Box<dyn Role> {
+    super::script(move |ctx: &mut SlotContext| {
+        let snapshot = ctx.world().snapshot();
+        let marked = snapshot
+            .operations()
+            .find(|held| held.state == OperationState::Dispatched);
+        let (Some(held), None) = (marked, *hold(&ended, "ended")) else {
+            return Ok(Did::Idle);
+        };
+        let task = snapshot.task(held.task).expect("the operation's task");
+        let expiry = task.lease_expires_at.expect("the marking worker's lease");
+        let lease = Lease::new(task.id, task.fencing_token, expiry);
+        let id = held.id;
+        let _ = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+            kernel.dispatch(&lease, id)
+        });
+        let stored = ctx.world().snapshot().operation(id).map(|held| held.state);
+        *hold(&ended, "ended") = Some(stored == Some(OperationState::Dispatched));
+        Ok(Did::Acted)
+    })
+}
+
+#[test]
+fn a_dispatch_that_ends_inside_the_marking_dispatch_leaves_no_attempt_open() {
+    let found = (0..512).find_map(|seed| {
+        let ended = Arc::new(Mutex::new(None));
+        let second = second_dispatch(Arc::clone(&ended));
+        let nested = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&nested);
+        let mut hooks = Hooks {
+            watch: Some(Box::new(move |slot, _: &Call, _, stack: &[SlotId]| {
+                if slot == SlotId(1) && stack == [SlotId(0), SlotId(1)] {
+                    seen.store(true, Ordering::Relaxed);
+                }
+            })),
+            forced: Some(Box::new(|slot, _: &Call| {
+                (slot == SlotId(0)).then_some(Grant::Proceed)
+            })),
+            ..Hooks::default()
+        };
+        let opened = watch_open(&mut hooks);
+        let scenario = Scenario {
+            profile: Profile {
+                episodes: &[],
+                drawn_crashes: false,
+                all_words: false,
+            },
+            ..scenario(vec![vec![pump(), worker(SENDS)], vec![second]], arrivals())
+        };
+        let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+        let inside = nested.load(Ordering::Relaxed) && *hold(&ended, "ended") == Some(true);
+        inside.then(|| (seed, report, hold(&opened, "the open set").clone()))
+    });
+    let (seed, report, (open, operations)) =
+        found.expect("a seed whose second dispatch ends inside the marking one");
+    passed(&report);
+    assert_eq!(operations.len(), 1, "seed {seed}: {}", report.line());
+    assert_eq!(open, BTreeSet::new(), "seed {seed}: {}", report.line());
 }
 
 const REGISTERS: Work = Work {

@@ -18,9 +18,9 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, EventStatus,
-    FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt, SourceId, TaskId,
-    Timestamp, WaitState,
+    Cause, CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId,
+    EventStatus, FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt,
+    SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
@@ -421,11 +421,37 @@ fn unavailable() -> PortError {
 struct Wrapper<T: ?Sized> {
     gate: Arc<Gate>,
     inner: Arc<T>,
+    /// When `no_cause` is true, the store wrapper sets each trace entry's cause to `Cause::Unrecorded` before
+    /// calling the adapter.
+    no_cause: bool,
 }
 
 fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
     let gate = Arc::clone(gate);
-    Arc::new(Wrapper { gate, inner })
+    Arc::new(Wrapper {
+        gate,
+        inner,
+        no_cause: false,
+    })
+}
+
+/// `no_cause` changes only the `cause` field of each `Record::TraceEntry`, setting it to `Cause::Unrecorded`,
+/// preserving guard and put order and expectations.
+fn no_cause(transaction: &Transaction) -> Transaction {
+    let guarded = transaction
+        .guards()
+        .iter()
+        .fold(Transaction::new(), |held, guard| match guard {
+            Guard::Check(key, expect) => held.check(key.clone(), *expect),
+            Guard::Fence(task, token) => held.fence(*task, *token),
+        });
+    transaction.puts().iter().fold(guarded, |held, put| {
+        let mut record = put.record().clone();
+        if let Record::TraceEntry(entry) = &mut record {
+            entry.cause = Cause::Unrecorded;
+        }
+        held.put(record, put.expect())
+    })
 }
 
 impl RecordStore for Wrapper<dyn RecordStore> {
@@ -514,6 +540,11 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         let Some(grant) = self.gate.admit(&call) else {
             return Err(CommitError::Unavailable);
         };
+        let transaction = if self.no_cause {
+            no_cause(&transaction)
+        } else {
+            transaction
+        };
         let result = self.inner.commit(transaction);
         let outcome = result
             .as_ref()
@@ -600,6 +631,15 @@ pub fn slot_ports(
     adapters: Arc<InMemoryPorts>,
     engine: Arc<dyn Engine>,
 ) -> (Ports, Arc<Gate>) {
+    wired(slot, adapters, engine, false)
+}
+
+pub(crate) fn wired(
+    slot: SlotId,
+    adapters: Arc<InMemoryPorts>,
+    engine: Arc<dyn Engine>,
+    no_cause: bool,
+) -> (Ports, Arc<Gate>) {
     assert_ne!(slot.0, Decision::NO_SLOT, "slot {} is reserved", slot.0);
     let gate = Arc::new(Gate {
         slot,
@@ -608,8 +648,13 @@ pub fn slot_ports(
         dead_calls: AtomicU64::new(0),
     });
     let inner = adapters.ports();
+    let record_store = Arc::new(Wrapper {
+        gate: Arc::clone(&gate),
+        inner: inner.record_store,
+        no_cause,
+    });
     let ports = Ports {
-        record_store: wrapped(&gate, inner.record_store),
+        record_store,
         blob_store: wrapped(&gate, inner.blob_store),
         clock: wrapped(&gate, inner.clock),
         entropy: wrapped(&gate, inner.entropy),

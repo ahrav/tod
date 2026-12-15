@@ -18,9 +18,7 @@ use tod_core::records::{
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
-use crate::ports::{
-    Call, Engine, Gate, Grant, Keys, Outcome, Probe, SlotId, Verb, hold, slot_ports,
-};
+use crate::ports::{Call, Engine, Gate, Grant, Keys, Outcome, Probe, SlotId, Verb, hold, wired};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureSource {
@@ -106,6 +104,7 @@ pub struct World {
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
+    pub(crate) no_cause: bool,
 }
 
 const fn shifted(at: Timestamp, offset: i64) -> Timestamp {
@@ -200,6 +199,7 @@ impl World {
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
+            no_cause: false,
         })
     }
 
@@ -378,7 +378,7 @@ impl World {
         let worker = worker.expect("the slot's clock lies inside the time range of an id");
         let names = Arc::clone(&self.names);
         let engine = Arc::new(Watch { engine, names });
-        let (ports, gate) = slot_ports(slot, Arc::clone(&adapters), engine);
+        let (ports, gate) = wired(slot, Arc::clone(&adapters), engine, self.no_cause);
         let seat = Seat { adapters, offset };
         hold(&self.seats, "the world's seats").insert(slot, seat);
         (ports, gate, worker)
