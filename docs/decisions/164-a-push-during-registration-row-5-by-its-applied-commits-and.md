@@ -28,8 +28,9 @@ absent: row 5 of decision 12 of issue 17 names this witness "an early completion
 stores it is where a kernel that discards it would differ. The plan's entry for this step named the registering
 commit for both counts; the earlier entry had placed `row5.early` at the intake commit, and this entry keeps it
 there. A step that registers its wait beside a pending completion counts under neither name, since the
-registration rule judges `register_wait` alone. The `reorder` word lands at the same intake commit, for a
-completion stored before its wait or after the wait settled, where the run enables the word.
+registration rule counts a premise for `register_wait` alone; of a step's mark it reads the compartment of each
+wait the step stores, with no premise. The `reorder` word lands at the same intake commit, for a completion
+stored before its wait or after the wait settled, where the run enables the word.
 `engine::tests::work::row_5_counts_the_applied_commits_whose_replies_are_lost` makes the store apply and report
 `Unavailable` at each intake commit that stores an event and at the commit that creates the wait: each count
 reads 1, the registration rule counts one premise, and the run reports `reorder` at the seed whose cohort enables

@@ -1,5 +1,5 @@
 # A takeover witness reads the stored claim
-Area: Simulation rig
+Area: Tasks scenario
 
 Decision 12 of the rig's specification (issue 17) names each row's witness as the correct kernel's outcome,
 counted in one run at the step where the wrong kernel's violation would stand. Row 9 is a task `Done` that a
