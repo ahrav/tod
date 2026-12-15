@@ -77,24 +77,32 @@ impl Kernel {
         }
     }
 
-    fn cancelled(&self, task: TaskId) -> bool {
+    pub(crate) fn cancelled(&self, task: TaskId) -> bool {
         self.fetch::<Task>(Key::Task(task))
             .is_ok_and(|(task, _)| task.state == TaskState::Cancelled)
     }
 
-    /// The lease read of `renew`, in its order: an absent task is `NotFound`, a cancelled one `TaskCancelled`,
-    /// a stale token `LeaseLost`, a token no claim granted `NotLeased`, and a task that is not `Running`
-    /// `IllegalTransition`. It returns the task with its store version.
-    pub(crate) fn running(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
+    /// The lease check of `renew`, in its order: `NotFound` for an absent task, `TaskCancelled` for a cancelled
+    /// task whatever the token, then `fenced`. It returns the task with the store version of its one fetch.
+    pub(crate) fn lease_held(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
         let held = self.fetch::<Task>(Key::Task(lease.task))?;
         if held.0.state == TaskState::Cancelled {
             return Err(KernelError::TaskCancelled);
         }
-        let held = self.fenced(lease, held)?;
-        if held.0.state != TaskState::Running {
+        self.fenced(lease, held)
+    }
+
+    /// `lease_held`, then `IllegalTransition` for a task that is not `Running`.
+    ///
+    /// The lease read of `renew`, in its order: an absent task is `NotFound`, a cancelled one `TaskCancelled`,
+    /// a stale token `LeaseLost`, a token no claim granted `NotLeased`, and a task that is not `Running`
+    /// `IllegalTransition`. It returns the task with its store version.
+    pub(crate) fn running(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
+        let (task, version) = self.lease_held(lease)?;
+        if task.state != TaskState::Running {
             return Err(KernelError::IllegalTransition);
         }
-        Ok(held)
+        Ok((task, version))
     }
 
     /// `leased` returns the task with the store version from the same fetch, once the lease's token holds.
@@ -103,16 +111,14 @@ impl Kernel {
         self.fenced(lease, held)
     }
 
-    /// Passes `held` on while its stored token is the lease's and a claim set its holder and expiry, and
-    /// refuses a task with no holder, or with one lease field set alone, with `NotLeased`. Otherwise the
-    /// store's fence judges the lease, so `LeaseLost` comes from its `Fenced` result.
     pub(crate) fn fenced(
         &self,
         lease: &Lease,
         held: (Task, u64),
     ) -> Result<(Task, u64), KernelError> {
         if held.0.fencing_token == lease.token {
-            if held.0.lease_holder.is_none() || !held.0.is_well_formed() {
+            let granted = (1..u64::MAX).contains(&lease.token.get());
+            if !granted || held.0.lease_holder.is_none() || !held.0.is_well_formed() {
                 return Err(KernelError::NotLeased);
             }
             return Ok(held);
