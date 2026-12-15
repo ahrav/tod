@@ -52,7 +52,7 @@ const fn rank(state: OperationState) -> u8 {
 }
 
 impl Kernel {
-    pub(crate) fn readable_wake_task(
+    fn readable_wake_task(
         &self,
         task: TaskId,
         rows: &mut Vec<(Key, Option<u64>)>,
@@ -115,9 +115,6 @@ impl Kernel {
         Ok(waits.map(|waits| (operations, waits)))
     }
 
-    /// The rows under `entry` that `keep` selects, in key order, each taking its stored length from `room`, or
-    /// `None` at the first selected row that `room` cannot hold. Each page is asked with `page_within` of what
-    /// `room` holds then, so the store hands out no row behind that one.
     fn part_within<T: Stored>(
         &self,
         entry: &IndexEntry,

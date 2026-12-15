@@ -3026,7 +3026,7 @@ mod acceptance {
             );
             for answer in &sweep.answers {
                 let commits = match answer.verb {
-                    "model_call" => 5,
+                    "model_call" => 6,
                     _ => 1,
                 };
                 assert_eq!(answer.commits, commits, "{} commits", answer.verb);
@@ -3037,12 +3037,12 @@ mod acceptance {
                 [entry.clone(), entry.clone()],
                 "each run starts with one commit of its checkpoint"
             );
-            let spend = vec![RecordKind::Spend];
-            let turn = [&spend, &entry, &entry, &entry, &spend].map(Clone::clone);
+            let (spend, guard) = (vec![RecordKind::Spend], Vec::new());
+            let turn = [&spend, &entry, &entry, &entry, &spend, &guard].map(Clone::clone);
             assert_eq!(
                 puts_of(&puts, "model_call"),
                 [turn.clone(), turn].concat(),
-                "each turn commits five times: a Spend, three times a TraceEntry, a Spend"
+                "each turn commits six times: a Spend, three times a TraceEntry, a Spend, the release guard"
             );
         }
 

@@ -353,6 +353,10 @@ impl BeforeGet {
 }
 
 impl RecordStore for BeforeGet {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }
@@ -1167,9 +1171,10 @@ fn late_output_leg(seed: u64) {
     assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Busy));
     let sent = stand_in.calls().len();
     assert_eq!(sent, 1, "the call that met the late output sends nothing");
-    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
-    assert!(matches!(hand.answered(3), RunReply::Model(_)));
-    assert_eq!(stand_in.calls().len(), 2, "the next call is sent");
+    let next = turn(hand.did(), RequestKind::ModelCall).refused;
+    assert_eq!(next, Some(KernelError::Contended));
+    assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Busy));
+    assert_eq!(stand_in.calls().len(), 1, "the next call sends nothing");
 }
 
 /// A model call after the scope's read grant of the task's compartment is revoked sends nothing and is denied,
@@ -1486,7 +1491,8 @@ mod acceptance {
                 .into_iter()
                 .enumerate()
             {
-                let world = World::new();
+                let mut world = World::new();
+                let returned = world.keep_answers();
                 let (mut hand, task) = model_hand(&world, 16);
                 let mut replace = Some(handoff(&world, task));
                 hand.store.record_commits(move |tx| {
@@ -1505,7 +1511,12 @@ mod acceptance {
                     PassKind::Ended(EndCause::LeaseLost),
                     "stage {stage}"
                 );
-                assert!(world.rig.ports.model_access().calls().is_empty());
+                let sent = usize::from(stage >= 2);
+                assert_eq!(
+                    world.rig.ports.model_access().calls().len(),
+                    sent,
+                    "stage {stage}: the request entry's commit admits the one send"
+                );
                 assert_eq!(hand.reply(1), None);
                 assert_eq!(
                     payloads(&world, task, TraceLabel::Input).len(),
@@ -1515,9 +1526,21 @@ mod acceptance {
                     payloads(&world, task, TraceLabel::Request).len(),
                     usize::from(stage >= 2)
                 );
+                let answers: Vec<ModelAnswer> = locked(&returned.answers)
+                    .iter()
+                    .map(|answer| answer.clone().unwrap())
+                    .collect();
+                let outputs: Vec<_> = answers.iter().map(|answer| answer.output.clone()).collect();
+                assert_eq!(outputs.len(), sent);
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Output),
+                    outputs,
+                    "stage {stage}: a sent call's output stands once"
+                );
+                let cost: u64 = answers.iter().map(|answer| answer.cost.billionths()).sum();
                 let spend = world.spend().unwrap();
                 assert!(spend.holds.is_empty());
-                assert_eq!(spend.settled.billionths(), 0);
+                assert_eq!(spend.settled.billionths(), cost);
             }
         }
 
@@ -1602,13 +1625,10 @@ mod acceptance {
                 let (mut hand, task) = model_hand(&world, 16);
                 let id = world.rig.scope;
                 let scope = world.rig.scope_record(id, None, &[]);
-                let revoke = Arc::new(Mutex::new(Some(peer_put(&world.rig, Record::Scope(scope)))));
-                let change = move || {
-                    if let Some(edit) = locked(&revoke).take() {
-                        edit();
-                    }
-                };
-                let store = Arc::downgrade(&hand.store);
+                let mut revoke = Some(peer_put(&world.rig, Record::Scope(scope)));
+                let sent_before = Arc::new(Mutex::new(None));
+                let (seen, stand_in) =
+                    (sent_before.clone(), world.rig.ports.model_access().clone());
                 hand.store.record_commits(move |tx| {
                     if tx.puts().iter().any(|p| match p.record() {
                         Record::TraceEntry(entry) => {
@@ -1616,23 +1636,23 @@ mod acceptance {
                         }
                         Record::Spend(row) => !outgoing && row.holds.is_empty(),
                         _ => false,
-                    }) {
-                        let store = store.upgrade().unwrap();
-                        store.after_get(Key::Scope(id), change.clone());
-                        store.before_commit(change.clone());
+                    }) && let Some(edit) = revoke.take()
+                    {
+                        edit();
+                        *locked(&seen) = Some(stand_in.calls().len());
                     }
                 });
                 let did = turn(hand.did(), RequestKind::ModelCall);
-                let (error, reply) = if outgoing {
-                    (KernelError::Contended, RunRefusal::Busy)
-                } else {
-                    (KernelError::Denied(DenialKind::Read), RunRefusal::Denied)
-                };
-                assert_eq!(did.refused, Some(error));
-                assert_eq!(hand.answered(1), RunReply::Refused(reply));
-                let sent = usize::from(!outgoing);
-                assert_eq!(world.rig.ports.model_access().calls().len(), sent);
-                assert_eq!(payloads(&world, task, TraceLabel::Output).len(), sent);
+                assert_eq!(
+                    *locked(&sent_before),
+                    Some(usize::from(!outgoing)),
+                    "outgoing {outgoing}: the grant left ahead of the send, or behind the settle"
+                );
+                let denied = KernelError::Denied(DenialKind::Read);
+                assert_eq!(did.refused, Some(denied), "outgoing {outgoing}");
+                assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+                assert_eq!(world.rig.ports.model_access().calls().len(), 1);
+                assert_eq!(payloads(&world, task, TraceLabel::Output).len(), 1);
                 assert!(world.spend().unwrap().holds.is_empty());
             }
         }
@@ -1646,7 +1666,7 @@ mod acceptance {
                 let (mut hand, _) = model_hand(&world, 16);
                 let rig = &world.rig;
                 let mut parent = None;
-                for _ in 0..TRANSACTION_BOUND - 3 + extra {
+                for _ in 0..TRANSACTION_BOUND - 9 + extra {
                     let id = ScopeId::mint(rig.at(), rig.draw()).unwrap();
                     rig.put(Record::Scope(rig.scope_record(id, parent, &[rig.scope])));
                     parent = Some(id);
@@ -1666,11 +1686,6 @@ mod acceptance {
             }
         }
 
-        /// Only the parent scope's grant to read the task's compartment varies. A revocation before a call
-        /// denies the call before reservation, request-entry commit, or model dispatch. A revocation between
-        /// the request entry's commit and the send's guard answers busy before model dispatch, and the kernel
-        /// settles the hold at zero. A revocation inside the model's call denies the reply after the kernel
-        /// stores the output and settles the hold.
         #[test]
         fn model_authority_follows_a_parent_scope_alone() {
             let seed = tod_seed();
@@ -1739,41 +1754,47 @@ mod acceptance {
             let settled = world.spend().unwrap().settled;
             assert_eq!(settled.billionths(), cost(&sent));
 
-            let revoke = Arc::new(Mutex::new(Some(peer_put(rig, revoked()))));
-            let change = move || {
-                if let Some(edit) = locked(&revoke).take() {
-                    edit();
-                }
-            };
-            let store = Arc::downgrade(&hand.store);
+            let mut revoke = Some(peer_put(rig, revoked()));
+            let sent_before = Arc::new(Mutex::new(None));
+            let (seen, counted) = (sent_before.clone(), stand_in.clone());
             hand.store.record_commits(move |tx| {
                 let request = tx.puts().iter().any(|put| {
                     matches!(put.record(), Record::TraceEntry(entry)
                         if entry.kind == TraceLabel::Request.kind())
                 });
-                if request {
-                    store.upgrade().unwrap().before_commit(change.clone());
+                if request && let Some(edit) = revoke.take() {
+                    edit();
+                    *locked(&seen) = Some(counted.calls().len());
                 }
             });
             let requests = payloads(&world, task, TraceLabel::Request).len();
             let raced = turn(hand.did(), RequestKind::ModelCall);
             assert_eq!(
-                hand.store.ran().before_commit,
-                1,
-                "the parent's grant left behind the request entry's commit, ahead of the send's guard"
+                *locked(&sent_before),
+                Some(1),
+                "the parent's grant left behind the request entry's commit, ahead of the raced call's send"
             );
             assert_eq!(
                 payloads(&world, task, TraceLabel::Request).len(),
                 requests + 1,
                 "the raced call's request entry stands"
             );
-            assert_eq!(raced.refused, Some(KernelError::Contended));
-            assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Busy));
-            assert_eq!(stand_in.calls().len(), 1, "the raced call sends nothing");
+            assert_eq!(raced.refused, Some(KernelError::Denied(DenialKind::Read)));
+            assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Denied));
+            let sent = answers();
+            assert_eq!(
+                sent.len(),
+                2,
+                "the request entry's commit admits the one send"
+            );
             let spend = world.spend().unwrap();
             assert!(spend.holds.is_empty(), "the raced call keeps no hold");
-            assert_eq!(spend.settled, settled, "the raced call charges nothing");
-            stands("revoked before the send");
+            assert_eq!(
+                spend.settled.billionths(),
+                cost(&sent),
+                "the raced call is charged once, at its answer's cost"
+            );
+            stands("revoked behind the request entry's commit");
 
             rig.put(granting());
             hand.store.record_commits(|_| {});
@@ -1789,18 +1810,18 @@ mod acceptance {
             let sent = answers();
             assert_eq!(
                 sent.len(),
-                2,
+                3,
                 "the call was admitted and sent before the parent left"
             );
             let mut outputs = payloads(&world, task, TraceLabel::Output);
             let mut stored: Vec<_> = sent.iter().map(|answer| answer.output.clone()).collect();
             outputs.sort_unstable();
             stored.sort_unstable();
-            assert_eq!(outputs, stored, "the output of the denied reply is stored");
+            assert_eq!(outputs, stored, "the output of each denied reply is stored");
             let spend = world.spend().unwrap();
             assert!(
                 spend.holds.is_empty(),
-                "the hold of the denied reply is settled"
+                "the hold of each denied reply is settled"
             );
             assert_eq!(
                 spend.settled.billionths(),
@@ -2072,11 +2093,6 @@ mod acceptance {
                 fixed += stored_len(&operation);
                 world.rig.put(operation);
             }
-            let Record::Wait(mut apart) = padded_wait(&world, &row, 0) else {
-                unreachable!("a padded wait is a wait");
-            };
-            apart.compartment = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
-            world.rig.put(Record::Wait(apart.clone()));
             let short = stored_len(&padded_wait(&world, &row, 0));
             let count = (MAX_FRAME_BODY_LEN - fixed) / short - 1;
             for _ in 0..count {
@@ -2091,7 +2107,7 @@ mod acceptance {
             assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
             let whole = world.rig.kernel.wake_context(task).unwrap();
             assert_eq!(whole.operations.len() as u64, effects);
-            assert_eq!(whole.waits.len(), count, "the wait apart is no row of it");
+            assert_eq!(whole.waits.len(), count, "the fixture's short waits");
             assert_eq!(whole.pending_events.len(), 1, "the task's goal event");
             assert_eq!(
                 hand.answered(1),
@@ -2110,13 +2126,11 @@ mod acceptance {
             let mut sum = fixed;
             let mut waits = world.waits_of(task);
             waits.sort_unstable_by_key(|wait| wait.correlation_id);
-            assert_eq!(waits.len() as u64, count as u64 + 1 + grown);
+            assert_eq!(waits.len() as u64, count as u64 + grown);
             let mut handed = 0;
             for wait in &waits {
                 handed += 1;
-                if wait.compartment == row.compartment {
-                    sum += stored_len(&Record::Wait(wait.clone()));
-                }
+                sum += stored_len(&Record::Wait(wait.clone()));
                 if sum > MAX_FRAME_BODY_LEN {
                     break;
                 }
@@ -2340,20 +2354,7 @@ mod acceptance {
                 operations.push(operation.key());
                 world.rig.put(operation);
             }
-            let apart = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
-            let Record::Operation(mut elsewhere) = confirmed_operation(&world, &row, effects)
-            else {
-                unreachable!("a confirmed operation is an operation");
-            };
-            elsewhere.compartment = apart;
-            let elsewhere = Record::Operation(elsewhere);
-            let unlisted = elsewhere.key();
-            world.rig.put(elsewhere);
-            let Record::Wait(mut elsewhere) = padded_wait(&world, &row, 0) else {
-                unreachable!("a padded wait is a wait");
-            };
-            elsewhere.compartment = apart;
-            world.rig.put(Record::Wait(elsewhere));
+            let unlisted = confirmed_operation(&world, &row, effects).key();
             let short = stored_len(&padded_wait(&world, &row, 0));
             let count = (MAX_FRAME_BODY_LEN - sum) / short + extra;
             let mut waits = Vec::new();

@@ -100,6 +100,10 @@ mod acceptance {
         }
 
         impl RecordStore for LostAnswer {
+            fn max_version(&self) -> u64 {
+                self.inner.max_version()
+            }
+
             fn now(&self) -> Result<Timestamp, PortError> {
                 self.inner.now()
             }

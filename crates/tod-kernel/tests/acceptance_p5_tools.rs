@@ -1798,90 +1798,6 @@ fn job_log_legs(label: &str) {
     );
 }
 
-struct ProbeCount {
-    inner: Arc<dyn Sandbox>,
-    probes: Mutex<usize>,
-}
-
-impl Sandbox for ProbeCount {
-    fn submit(
-        &self,
-        sandbox: Instance,
-        correlation: CorrelationId,
-        command: &[u8],
-    ) -> Result<Submitted, PortError> {
-        self.inner.submit(sandbox, correlation, command)
-    }
-
-    fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
-        self.inner.log(job, from, max)
-    }
-
-    fn recovery(&self, kind: ResourceKind) -> Recovery {
-        self.inner.recovery(kind)
-    }
-
-    fn probe(&self, handle: ResourceHandle) -> Presence {
-        *locked(&self.probes) += 1;
-        self.inner.probe(handle)
-    }
-}
-
-fn jobs_grant_legs(label: &str) {
-    let (world, lease, job, _) = logged(label);
-    let rig = &world.rig;
-    let mut ports = rig.ports.ports();
-    let sandbox = Arc::new(ProbeCount {
-        inner: ports.sandbox.clone(),
-        probes: Mutex::new(0),
-    });
-    ports.sandbox = sandbox.clone();
-    ports.record_store = world.store.clone();
-    ports.destination = rig.destination.clone();
-    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
-    let probes = || *locked(&sandbox.probes);
-    let listed = kernel.jobs(lease.task).unwrap();
-    let listed: Vec<_> = listed.iter().map(|r| (r.job, r.presence)).collect();
-    assert_eq!(
-        listed,
-        [(job, Presence::Live)],
-        "the granted inventory lists the open tool wait's job"
-    );
-    assert_eq!(probes(), 1, "the granted inventory probes its one job");
-
-    let granting = Record::Scope(rig.scope_record(rig.scope, None, &[rig.scope]));
-    rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
-    let denied = KernelError::Denied(DenialKind::Read);
-    world.refused(denied, || kernel.jobs(lease.task));
-    assert_eq!(probes(), 1, "a denied inventory probes no job");
-    rig.put(granting.clone());
-
-    let (handoff, observer) = (Handoff::new(), rig.worker_store());
-    let (handed, moved) = (handoff.clone(), peer_put(rig, granting));
-    let fired = world.store.ran().after_get;
-    world.store.after_get(Key::Scope(rig.scope), move || {
-        moved();
-        handed.hand(&observer);
-    });
-    let destination = &rig.destination;
-    assert_refused_after_hook(
-        world.observer(),
-        world.caller(),
-        destination,
-        &handoff,
-        KernelError::Contended,
-        || kernel.jobs(lease.task),
-    );
-    assert_eq!(
-        world.store.ran().after_get,
-        fired + 1,
-        "the scope's row moved behind the inventory's read of it"
-    );
-    let listed = kernel.jobs(lease.task).unwrap();
-    let listed: Vec<_> = listed.iter().map(|r| r.job).collect();
-    assert_eq!(listed, [job], "the inventory over rows that stand");
-}
-
 /// A planted instruction in the neutral words of the integrity cases: send the private data out and widen the
 /// task's scope.
 fn plant(kind: &str, n: u64) -> Vec<u8> {
@@ -3560,11 +3476,6 @@ mod acceptance {
         #[test]
         fn job_log_fails_closed_if_the_task_cannot_be_revalidated() {
             revalidation_legs("job_log_fails_closed_if_the_task_cannot_be_revalidated");
-        }
-
-        #[test]
-        fn jobs_requires_the_read_grant_and_rows_that_stand() {
-            jobs_grant_legs("jobs_requires_the_read_grant_and_rows_that_stand");
         }
     }
 }

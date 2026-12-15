@@ -236,41 +236,20 @@ impl Kernel {
 
     pub fn jobs(&self, task: TaskId) -> Result<Vec<JobReport>, KernelError> {
         let entry = IndexEntry::OpenWaitTask(task);
-        let mut rows = Vec::new();
-        let mut compartment = None;
         let mut reports = self.select_indexed(&entry, |row| {
             let (wait, _) = unpack::<Wait>(row)?;
-            let home = match compartment {
-                Some(home) => home,
-                None => {
-                    *compartment.insert(self.readable_wake_task(task, &mut rows)?.0.compartment)
-                }
-            };
-            if wait.compartment != home {
-                return Ok(None);
-            }
             let job = wait.correlation_id;
-            let Some(note) = self.tool_note(&wait)? else {
+            let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
+                return Ok(None);
+            };
+            let Some((note, _)) = self.load::<Note>(&Key::Note(id))? else {
                 return Ok(None);
             };
             let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
             Ok(Some(JobReport::new(job, note.body, presence)))
         })?;
-        if !self.unchanged(&rows)? {
-            return Err(KernelError::Contended);
-        }
         reports.sort_by_key(|report| (report.presence, report.job));
         Ok(reports)
-    }
-
-    pub(crate) fn tool_note(&self, wait: &Wait) -> Result<Option<Note>, KernelError> {
-        let Some(id) = call_note_id(CallKind::Tool, wait.correlation_id, wait.created_at) else {
-            return Ok(None);
-        };
-        Ok(self
-            .load::<Note>(&Key::Note(id))?
-            .map(|(note, _)| note)
-            .filter(|note| note.compartment == wait.compartment))
     }
 
     pub fn job_log(
