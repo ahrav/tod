@@ -1,0 +1,18 @@
+[package]
+name = "tod-runner-child"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's child-process runner: each run's peer is a child process that exchanges length-judged frames with the host over two pipes, behind the runner port."
+
+[package.metadata.tod]
+layer = "adapter"
+
+[dependencies]
+libc = { version = "0.2.191", default-features = false }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+tod-core = { path = "../tod-core" }
+
+[[test]]
+name = "status"
+harness = false

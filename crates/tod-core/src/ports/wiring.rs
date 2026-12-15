@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::blob_store::{BlobStore, InMemoryBlobStore};
 use super::clock::{Clock, InMemoryClock};
+use super::compute::{Compute, InMemoryCompute};
 use super::destination::{Destination, InMemoryDestination};
 use super::entropy::{Entropy, InMemoryEntropy};
 use super::intake::{InMemoryIntake, Intake};
+use super::model_access::{InMemoryModelAccess, ModelAccess};
 use super::record_store::{InMemoryRecordStore, RecordStore};
+use super::sandbox::{InMemorySandbox, Sandbox};
 use crate::records::Timestamp;
 
-/// The six called ports of one worker. The record store's `now` is the clock of every stored time (a
+/// The nine called ports of one worker. The record store's `now` is the clock of every stored time (a
 /// `created_at`, a lease expiry, a wait's deadline, an intake check); `clock` feeds only the time prefix of the
 /// ids the worker mints.
 #[derive(Clone)]
@@ -27,6 +30,12 @@ pub struct Ports {
     /// The host wires every worker of one destination id to one destination store, within which the key rule
     /// of [`Destination`] holds.
     pub destination: Arc<dyn Destination>,
+    /// Runs the jobs of `run_tool` on the instances of `compute`.
+    pub sandbox: Arc<dyn Sandbox>,
+    /// Provisions the instance a task's tool calls run on.
+    pub compute: Arc<dyn Compute>,
+    /// `Kernel::model_call` is its one caller.
+    pub model_access: Arc<dyn ModelAccess>,
 }
 
 /// The adapters are trait objects with no `Debug` bound, so the output names the type and no adapter state.
@@ -88,7 +97,8 @@ impl Entropy for WorkerEntropy {
 
 /// The in-memory adapters of one worker. `new` builds the first worker over a fresh store; `worker` builds a
 /// further worker with its own store handle, clock and entropy stream over the same records, blob store,
-/// intake and destination.
+/// intake, destination, sandbox, compute and model stand-in. The sandbox runs its jobs on the instances of that
+/// compute adapter. The stand-in takes the family's seed and draws nothing from a worker's entropy stream.
 #[derive(Debug)]
 pub struct InMemoryPorts {
     record_store: Arc<InMemoryRecordStore>,
@@ -97,6 +107,9 @@ pub struct InMemoryPorts {
     entropy: Arc<WorkerEntropy>,
     intake: Arc<InMemoryIntake>,
     destination: Arc<InMemoryDestination>,
+    sandbox: Arc<InMemorySandbox>,
+    compute: Arc<InMemoryCompute>,
+    model_access: Arc<InMemoryModelAccess>,
     seed: u64,
     workers: Arc<AtomicU64>,
 }
@@ -104,6 +117,7 @@ pub struct InMemoryPorts {
 impl InMemoryPorts {
     #[must_use]
     pub fn new(seed: u64) -> Self {
+        let compute = Arc::new(InMemoryCompute::default());
         Self {
             record_store: Arc::new(InMemoryRecordStore::new()),
             blob_store: Arc::new(InMemoryBlobStore::new()),
@@ -111,6 +125,9 @@ impl InMemoryPorts {
             entropy: Arc::new(WorkerEntropy::new(seed)),
             intake: Arc::new(InMemoryIntake::new()),
             destination: Arc::new(InMemoryDestination::new()),
+            sandbox: Arc::new(InMemorySandbox::new(Arc::clone(&compute))),
+            compute,
+            model_access: Arc::new(InMemoryModelAccess::new(seed)),
             seed,
             workers: Arc::new(AtomicU64::new(0)),
         }
@@ -155,6 +172,9 @@ impl InMemoryPorts {
             entropy: Arc::new(WorkerEntropy::new(worker_seed)),
             intake: Arc::clone(&self.intake),
             destination: Arc::clone(&self.destination),
+            sandbox: Arc::clone(&self.sandbox),
+            compute: Arc::clone(&self.compute),
+            model_access: Arc::clone(&self.model_access),
             seed: self.seed,
             workers: Arc::clone(&self.workers),
         }
@@ -169,6 +189,9 @@ impl InMemoryPorts {
             entropy: self.entropy.clone(),
             intake: self.intake.clone(),
             destination: self.destination.clone(),
+            sandbox: self.sandbox.clone(),
+            compute: self.compute.clone(),
+            model_access: self.model_access.clone(),
         }
     }
 
@@ -191,6 +214,22 @@ impl InMemoryPorts {
     pub fn destination(&self) -> &InMemoryDestination {
         &self.destination
     }
+
+    #[must_use]
+    pub fn sandbox(&self) -> &InMemorySandbox {
+        &self.sandbox
+    }
+
+    #[must_use]
+    pub fn compute(&self) -> &InMemoryCompute {
+        &self.compute
+    }
+
+    /// The shared stand-in, as an `Arc` a hook can hold.
+    #[must_use]
+    pub const fn model_access(&self) -> &Arc<InMemoryModelAccess> {
+        &self.model_access
+    }
 }
 
 #[cfg(test)]
@@ -201,12 +240,16 @@ mod tests {
     use super::{
         InMemoryPorts, MAX_WORKER_DRAWS, MAX_WORKER_ORDINAL, SPLIT_MIX_INCREMENT, WorkerEntropy,
     };
+    use crate::ports::compute::LiveInstance;
     use crate::ports::entropy::{Entropy, InMemoryEntropy};
     use crate::ports::intake::Arrival;
+    use crate::ports::model_access::{InMemoryModelAccess, ModelAccess, ModelFault, ModelRequest};
     use crate::ports::record_store::{CommitError, Expect, Record, Transaction};
+    use crate::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
     use crate::records::{
-        CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind, Key,
-        Operation, OperationId, Position, ScopeId, Serves, SourceId, Task, TaskId, Timestamp,
+        CompartmentId, ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind,
+        EventKind, InstructionVersion, Key, ModelVersion, Operation, OperationId, Position,
+        ScopeId, Serves, SourceId, Task, TaskId, Timestamp,
     };
 
     /// A fresh worker's clock reads 0, so every id here differs from another only by its draw.
@@ -355,6 +398,34 @@ mod tests {
     }
 
     #[test]
+    fn the_call_after_ordinal_u32_max_panics() {
+        let first = InMemoryPorts::new(7);
+        first
+            .workers
+            .store(u64::from(u32::MAX) - 1, Ordering::Relaxed);
+        let _last = first.worker();
+        let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| first.worker()))
+            .expect_err("the call after ordinal u32::MAX panics");
+        let text = past
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| past.downcast_ref::<String>().map(String::as_str))
+            .expect("a panic message");
+        assert!(
+            text.starts_with(
+                "a family of in-memory ports makes at most 2^32 - 1 calls of worker()"
+            ),
+            "the panic names the family's bound: {text}"
+        );
+    }
+
+    #[test]
+    fn the_debug_output_of_ports_names_the_type_alone() {
+        let ports = InMemoryPorts::new(3).ports();
+        assert_eq!(format!("{ports:?}"), "Ports { .. }");
+    }
+
+    #[test]
     fn workers_share_records_intake_blobs_and_destination() {
         let first = InMemoryPorts::new(3);
         let worker = first.worker();
@@ -418,6 +489,91 @@ mod tests {
         let writes = worker.destination().writes(&to);
         assert_eq!(writes.len(), 1, "the destination holds one write");
         assert_eq!(writes[0].payload(), payload);
+    }
+
+    #[test]
+    fn workers_share_the_sandbox_and_the_compute() {
+        let first = InMemoryPorts::new(3);
+        let worker = first.worker();
+        let (first_ports, worker_ports) = (first.ports(), worker.ports());
+        let at = Timestamp::from_millis(1);
+        let owner = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
+        let until = Timestamp::from_millis(10);
+        let instance = first_ports.compute.provision(owner, until).unwrap();
+        let held = worker_ports.compute.held(owner).unwrap();
+        assert_eq!(held, vec![LiveInstance { instance, until }]);
+        assert_eq!(worker.compute().live(), vec![(owner, held[0])]);
+
+        let job = CorrelationId::mint(at, 4).expect("a time inside the 48-bit range");
+        let command = [COMMAND_V1, 7];
+        let submitted = worker_ports.sandbox.submit(instance, job, &command);
+        assert_eq!(
+            submitted,
+            Ok(Submitted::New),
+            "the worker runs on the first's instance"
+        );
+        first.sandbox().append(job, b"out");
+        let read = worker_ports.sandbox.log(job, 0, 8).unwrap();
+        assert_eq!(read.bytes, b"out", "the worker reads the first's log");
+        assert_eq!(
+            first_ports.sandbox.probe(ResourceHandle::Job(job)),
+            Presence::Live
+        );
+        assert_eq!(first.sandbox().submitted().len(), 1, "one submit in all");
+        assert_eq!(worker_ports.compute.release(instance), Ok(()));
+        assert_eq!(
+            first_ports.sandbox.probe(ResourceHandle::Job(job)),
+            Presence::Gone,
+            "a release through the worker ends the first's job"
+        );
+    }
+
+    #[test]
+    fn workers_share_the_model_stand_in() {
+        let first = InMemoryPorts::new(3);
+        let worker = first.worker();
+        let (first_ports, worker_ports) = (first.ports(), worker.ports());
+        let model = ModelVersion::new("model-1").unwrap();
+        let quoted = worker_ports.model_access.quote(&model, 3, 0);
+        assert_eq!(quoted, first_ports.model_access.quote(&model, 3, 0));
+        let request = ModelRequest {
+            prompt: b"abc",
+            breakpoints: &[],
+            model: &model,
+            instructions: &InstructionVersion::new("rules-1").unwrap(),
+            max_output: 4,
+        };
+        let at = Timestamp::from_millis(1);
+        let correlation = CorrelationId::mint(at, 4).expect("a time inside the 48-bit range");
+        let answer = first_ports
+            .model_access
+            .call(correlation, &request)
+            .unwrap();
+        let alike = InMemoryModelAccess::new(3)
+            .call(correlation, &request)
+            .unwrap();
+        let other = InMemoryModelAccess::new(4)
+            .call(correlation, &request)
+            .unwrap();
+        assert_eq!(
+            answer.output, alike.output,
+            "the wired stand-in takes the family's seed"
+        );
+        assert_ne!(
+            answer.output, other.output,
+            "another seed answers otherwise"
+        );
+        assert_eq!(
+            worker.model_access().calls().len(),
+            1,
+            "a worker's stand-in logs the first worker's call"
+        );
+        let spent = worker_ports.model_access.call(correlation, &request);
+        assert_eq!(
+            spent.err().map(|error| error.fault()),
+            Some(ModelFault::Invalid),
+            "a worker's stand-in holds the first worker's spent ids"
+        );
     }
 
     #[test]

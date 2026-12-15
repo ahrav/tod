@@ -1,17 +1,18 @@
 //! Tod's kernel: the verbs over the core's called ports.
 //!
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
-//! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
-//! batches, `read` commits the facts its served record owes the reader's task row before it returns the record,
-//! and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
+//! `intake` commits each chunk separately and records read failures and arrival refusals on the source cursor,
+//! `cancel_task` commits the task and then its waits in batches, `read` commits the facts its served record owes
+//! the reader's task row before it returns the record, and `dispatch` commits its mark before the destination
+//! call and the outcome after it; an error in one phase keeps the commits of the phases before it.
+//! `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
 //! what the verb's first commit stored.
 //! On `Conflict`, or where the rows a verb read changed under it, the verb plans that transaction again from fresh reads.
 //! `ATTEMPTS` counts every plan of one transaction.
 //! A failure the verb cannot store as an outcome ends it with an error.
 //! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
-//! `intake` stores a failed read and returns every chunk it knows was committed.
+//! `intake` returns every chunk it knows was committed.
 //!
 //! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
 //! Lease loss aborts that commit.
@@ -32,19 +33,27 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
+    TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
+mod context;
 mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod model;
 mod operator;
 mod queue;
 mod router;
+mod spend;
 mod tasks;
+mod tools;
 mod trace;
+mod worker;
+
+pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
 
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
 
@@ -69,6 +78,8 @@ impl Kernel {
 #[non_exhaustive]
 pub enum KernelError {
     NotBuilt,
+    /// The sandbox refused the call, or would refuse its command.
+    Refused,
     Denied(DenialKind),
     /// A finish whose task fails the named check stage.
     Unproven(CheckStage),
@@ -83,11 +94,12 @@ pub enum KernelError {
     /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
     /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
     /// operation names `owner`.
-    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
-    /// scope row differs from the task's.
+    /// Planning a new or replacement intent to `owner` returns `Unavailable`, after the `OutOfRange` check of the
+    /// intent's version room, if the task and its scope row have different compartments.
     Unavailable,
     /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
-    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// through `request_effect` or a continuing or parking step, also returns `NotFound` after the `OutOfRange`
+    /// check of the intent's version room, with the key of the leased
     /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
     /// scope row.
     NotFound(Key),
@@ -107,21 +119,22 @@ pub enum KernelError {
     PayloadMissing,
     /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
     /// each counted row of a finish, holds; a submitted commit exceeds `TRANSACTION_BOUND` or holds a body past
-    /// `MAX_BODY_LEN`; or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is
-    /// bound to it.
+    /// `MAX_BODY_LEN`; or intake refused an arrival too large to store or to bind and stored that refusal on the
+    /// source's cursor.
     TooLarge,
-    /// Other handles changed the records the call read on each of its attempts.
+    /// The call exhausted its plan attempts. Conflicts, changed reads, and narrowing an intake prefix count.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
-    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
-    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
-    /// time range of an id is refused by `raise_alerts` with no record committed.
+    /// A time, fencing token, spend total, or required record version exceeds its representable range.
     /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
     /// then checks versions.
+    /// A new intent and a payload replacement each need four versions of the operation row within the store's
+    /// `max_version`, counted from 0 for a new intent: one for the intent's put and three for a send. With
+    /// fewer, `request_effect` and a continuing or parking step return `OutOfRange` before any payload put.
+    /// `request_effect` alone returns the stored id when the task, scope, destination, and computed payload
+    /// hash match such an `Intended` row; that answer reserves zero versions, and `dispatch` still requires its
+    /// three.
     OutOfRange,
-    /// The token matches, but the task has yet to receive its first lease.
+    /// The task has at most one of `lease_holder` and `lease_expires_at` set.
     NotLeased,
     Trace(TraceError),
 }
@@ -133,6 +146,7 @@ pub enum DenialKind {
     Publish,
     /// A run's request to change a scope or a judge record.
     Oversight,
+    Budget,
 }
 
 /// The stages a finishing `commit_step` judges from stored records.
@@ -154,9 +168,13 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotBuilt => f.write_str("the verb is not built"),
+            Self::Refused => {
+                f.write_str("the sandbox refused the call or would refuse its command")
+            }
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
+            Self::Denied(DenialKind::Budget) => f.write_str("budget denied"),
             Self::Unproven(stage) => write!(f, "the finish fails the {stage:?} stage"),
             Self::LeaseLost => f.write_str("the lease is lost"),
             Self::LeaseHeld => f.write_str("another worker holds the lease"),
@@ -170,10 +188,12 @@ impl fmt::Display for KernelError {
             Self::WrongTask => f.write_str("the record is not bound to the call's task"),
             Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
-            Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
+            Self::TooLarge => f.write_str(
+                "the commit exceeds the transaction bound or a record's stored body exceeds its bound",
+            ),
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => {
-                f.write_str("a clock, a token or an operation's store version is out of range")
+                f.write_str("a time, token, spend amount or record version is out of range")
             }
             Self::NotLeased => f.write_str("no claim granted the lease"),
             Self::Trace(error) => write!(f, "the trace refused: {error}"),
@@ -213,7 +233,8 @@ pub(crate) fn advances<T: Ord>(after: Option<&T>, next: &T) -> Result<(), Kernel
 }
 
 /// What one attempt of a verb decided: a result that needs no write, a transaction to commit first, or a
-/// fresh attempt because the rows it read changed under it.
+/// fresh attempt because the rows it read changed under it or, in `intake`, because the chunk's read narrows to
+/// the arrivals ahead of a refused one.
 enum Plan<T> {
     Done(T),
     Commit(Transaction, T),
@@ -249,7 +270,9 @@ stored!(
     SourceCursor,
     Link,
     Claim,
-    Note
+    Note,
+    Spend,
+    TraceEntry
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -434,9 +457,9 @@ mod tests {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CompartmentId, ContentHash, FencingToken, IntakeFailure, Key, Position, ScopeId, Serves,
-        SourceCursor, SourceId, Statement, Task, TaskId, Timestamp, WorkerId,
+        SourceCursor, SourceId, Task, TaskId, Timestamp, WorkerId,
     };
-    use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
+    use tod_core::verbs::{ChangeRequest, Lease};
 
     use super::{DenialKind, Kernel, KernelError};
 
@@ -464,7 +487,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from six trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from nine trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -474,31 +497,14 @@ mod tests {
             entropy: held.entropy,
             intake: held.intake,
             destination: held.destination,
+            sandbox: held.sandbox,
+            compute: held.compute,
+            model_access: held.model_access,
         };
         Kernel::new(
             wired,
             WorkerId::mint(at, 1).expect("a time inside the 48-bit range"),
         )
-    }
-
-    #[test]
-    fn a_tool_call_and_a_question_refuse_and_write_nothing() {
-        let ports = InMemoryPorts::new(0);
-        let at = Timestamp::from_millis(1);
-        let kernel = kernel_over(&ports, at);
-        let lease = Lease::new(
-            TaskId::mint(at, 2).expect("a time inside the 48-bit range"),
-            FencingToken::INITIAL,
-            at,
-        );
-        let tool = ToolRequest::new(b"tool input".to_vec());
-        assert_eq!(kernel.run_tool(&lease, tool), Err(KernelError::NotBuilt));
-        let question = Question::new(Statement::new("which build?").unwrap());
-        assert_eq!(
-            kernel.ask_person(&lease, question),
-            Err(KernelError::NotBuilt)
-        );
-        assert_store_empty(&ports);
     }
 
     #[test]
@@ -616,5 +622,20 @@ mod tests {
             Ok(None),
             "the refused payload is absent from the task's compartment"
         );
+    }
+
+    #[test]
+    fn each_source_state_has_its_word() {
+        use crate::SourceState::{Busy, Paused, Quiet, Stale, Unreadable};
+        for state in [Quiet, Busy, Stale, Unreadable, Paused] {
+            let word = match state {
+                Quiet => "quiet",
+                Busy => "busy",
+                Stale => "stale",
+                Unreadable => "unreadable",
+                Paused => "paused",
+            };
+            assert_eq!(state.as_str(), word);
+        }
     }
 }

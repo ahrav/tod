@@ -14,26 +14,27 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::intake::Arrival;
+use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Put, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
     Versioned,
 };
+use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId,
-    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, Key, Link,
-    LinkId, LinkKind, MAX_BODY_LEN, OperationId, OperationState, Origin, RunId, ScopeId, Serves,
-    SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
-    Trigger, Wait, WaitState, WorkerId, encode,
+    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, IntakeFailure,
+    Key, Link, LinkId, LinkKind, MAX_BODY_LEN, OperationId, OperationState, Origin, RunId, ScopeId,
+    Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
+    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::verbs::{
-    EffectRequest, HealthState, Lease, SettleOutcome, Settlement, Step, StepEnd,
+    EffectRequest, HealthState, IntakeOutcome, Lease, SettleOutcome, Settlement, Step, StepEnd,
 };
 use tod_kernel::{CheckStage, Kernel, KernelError};
 
 use support::{
-    Handoff, Hooked, NoScan, Rig, START, Stream, arrival, assert_refused,
+    BlobLog, Handoff, Hooked, NoScan, Rig, START, Stream, arrival, assert_refused,
     assert_refused_after_hook, kernel_of, peer_put, snapshot, tod_seed, tracker, wait_on,
 };
 
@@ -115,6 +116,20 @@ impl Fx {
         let store = Hooked::over(self.rig.worker_store());
         let kernel = kernel_of(&self.rig, store.clone(), self.rig.destination.clone());
         (kernel, store)
+    }
+
+    /// The returned `BlobLog` records only payload puts from the hooked worker's kernel.
+    fn logged(&self) -> (Kernel, Arc<Hooked>, Arc<BlobLog>) {
+        let (store, blobs) = (
+            Hooked::over(self.rig.worker_store()),
+            BlobLog::over(&self.rig),
+        );
+        let mut ports: Ports = self.rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        ports.destination = self.rig.destination.clone();
+        ports.blob_store = blobs.clone();
+        let worker = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        (Kernel::new(ports, worker), store, blobs)
     }
 
     fn probed(&self, fault: bool) -> (Kernel, Arc<Probe>, Arc<Hooked>) {
@@ -2247,7 +2262,7 @@ mod acceptance {
             }
             fx.time_out(settled);
             let version = fx.rig.task(lease.task).1;
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let (peer, _) = fx.worker();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let handed = handoff.clone();
@@ -2303,6 +2318,7 @@ mod acceptance {
             }
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "{rule}: no plan reaches a commit");
+            assert_eq!(blobs.stored(), vec![], "{rule}: no plan puts a payload");
         }
 
         /// A peer dispatches the first of 63 effects after a continuing step reads its stored `Intended`
@@ -2318,15 +2334,25 @@ mod acceptance {
                 fx.kernel().request_effect(&lease, named[0].clone()),
                 Ok(first)
             );
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let commits = applied(&hooked);
             let (peer, _) = fx.worker();
             let held = lease.clone();
             hooked.after_get(Key::Operation(first), move || {
                 assert_eq!(peer.dispatch(&held, first), Ok(OperationState::Confirmed));
             });
-            assert_eq!(kernel.commit_step(&lease, proceed(vec![], named)), Ok(()));
+            let step = proceed(vec![], named.clone());
+            assert_eq!(kernel.commit_step(&lease, step), Ok(()));
             assert_eq!(hooked.ran().after_get, 1, "the peer's dispatch ran");
+            let mut puts = blobs.stored();
+            puts.sort();
+            let mut fitting: Vec<_> = named[1..]
+                .iter()
+                .map(|request| (fx.home(), request.payload.clone()))
+                .collect();
+            fitting.sort();
+            assert_eq!(puts.len(), 62, "the plan that fits puts 62 payloads");
+            assert_eq!(puts, fitting, "the plan over the bound puts none");
             assert_eq!(fx.rig.operation(first).state, OperationState::Confirmed);
             let commits = commits.lock().unwrap();
             let [commit] = &commits[..] else {
@@ -2366,7 +2392,7 @@ mod acceptance {
             let own = fx.rig.event(rebound);
             let mut moved = own.clone();
             moved.task = Some(other.task);
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let (put, handed) = (peer_put(&fx.rig, Record::Event(moved)), handoff.clone());
             let key = Key::Event(rebound);
@@ -2417,6 +2443,7 @@ mod acceptance {
             );
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "{rule}: no plan reaches a commit");
+            assert_eq!(blobs.stored(), vec![], "{rule}: no plan puts a payload");
         }
 
         /// The `Park` step lists 63 events to handle, including a pending completion for an open wait its task
@@ -2702,7 +2729,7 @@ mod acceptance {
             let lease = fx.task(Serves::Goal);
             let handled = bound_events(&fx, lease.task, 62);
             let moved = handled[stream.index(62)];
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, hooked, blobs) = fx.logged();
             let handoff = Handoff::new();
             for _ in 0..8 {
                 let put = peer_put(&fx.rig, Record::Event(fx.rig.event(moved)));
@@ -2724,6 +2751,11 @@ mod acceptance {
             );
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "the call ends before any commit attempt");
+            assert_eq!(
+                blobs.stored(),
+                vec![],
+                "none of the eight plans puts a payload"
+            );
         }
 
         /// For both a park and a continuing step, the size check returns `TooLarge` before any commit attempt when
@@ -3183,6 +3215,40 @@ mod acceptance {
             }
         }
 
+        fn refusal(at: Timestamp) -> IntakeFailure {
+            let detail = "the arrival is too large to store or to bind";
+            IntakeFailure::new(at, PortError::new(PortErrorKind::Refused, detail))
+        }
+
+        fn split(fx: &Fx, mut rows: Vec<Versioned>) -> (Vec<Versioned>, SourceCursor) {
+            let key = Key::SourceCursor(fx.rig.source.clone());
+            let at = rows.iter().position(|row| row.record().key() == key);
+            match rows.remove(at.expect("the rig's cursor")).into_record() {
+                Record::SourceCursor(cursor) => (rows, cursor),
+                other => panic!("{other:?} under a cursor key"),
+            }
+        }
+
+        fn health(fx: &Fx) -> (HealthState, Option<IntakeFailure>) {
+            let health = fx.kernel().intake_health(&fx.rig.source).unwrap();
+            (health.state, health.last_failure)
+        }
+
+        fn cursor_version(fx: &Fx) -> u64 {
+            fx.rig
+                .row(&Key::SourceCursor(fx.rig.source.clone()))
+                .version()
+        }
+
+        fn stored_under(fx: &Fx, key: &str) -> Option<Event> {
+            let delivery = DeliveryId::new(fx.rig.source.clone(), DeliveryKey::new(key).unwrap());
+            let row = fx.observer().event_by_delivery(&delivery).unwrap()?;
+            match row.into_record() {
+                Record::Event(event) => Some(event),
+                other => panic!("{other:?} under an event key"),
+            }
+        }
+
         /// How many bytes past `MAX_BODY_LEN` the bound event of the largest unbound arrival that intake admits
         /// reaches: the length before the first that intake refuses, probed on a fresh rig for each length from
         /// the limit up to 17 bytes past it.
@@ -3203,8 +3269,7 @@ mod acceptance {
 
         /// The largest unbound arrival that intake admits is stored, and `register_wait`, a step's new wait,
         /// `settle_wait` and `bind` each bind it, its bound body exactly `MAX_BODY_LEN` bytes long. An arrival one
-        /// byte longer, with a correlation id or with none, is refused at intake with `TooLarge`: it writes no
-        /// record, and the source's acknowledged position stays where it was.
+        /// byte longer leaves the source's acknowledged position unchanged.
         fn bound_at_the_limit(n: u64) {
             let past = largest_admitted(n);
             let fx = Fx::new(n);
@@ -3258,23 +3323,46 @@ mod acceptance {
             at_limit(id, task);
             let over = |fx: &Fx, correlation: Option<CorrelationId>| {
                 let intake = fx.rig.ports.intake();
-                let (before, acked) = (snapshot(fx.observer()), intake.acked(&fx.rig.source));
+                let (rows, mut cursor) = split(fx, snapshot(fx.observer()));
+                let acked = intake.acked(&fx.rig.source);
+                let (version, commits) = (cursor_version(fx), fx.store.records().commits());
                 intake.push(
                     &fx.rig.source,
                     near_limit(fx, "over", correlation, past + 1),
                 );
                 let got = fx.kernel().intake(&fx.rig.source, 8);
                 assert_eq!(got, Err(KernelError::TooLarge), "{correlation:?}");
+                let stored = (cursor_version(fx), fx.store.records().commits());
                 assert_eq!(
-                    snapshot(fx.observer()),
-                    before,
-                    "a refused arrival writes no record"
+                    stored,
+                    (version + 1, commits + 1),
+                    "one commit of the cursor"
+                );
+                cursor.last_failure = Some(refusal(fx.observer().now().unwrap()));
+                assert_eq!(
+                    split(fx, snapshot(fx.observer())),
+                    (rows, cursor.clone()),
+                    "the refusal alone is stored, on the cursor"
                 );
                 assert_eq!(
                     intake.acked(&fx.rig.source),
                     acked,
                     "the source is acknowledged no further"
                 );
+                let refused = (HealthState::Unreadable, cursor.last_failure.clone());
+                assert_eq!(health(fx), refused, "the refusal reads Unreadable");
+                let none = IntakeOutcome::new(vec![], 0, cursor.position);
+                assert_eq!(fx.kernel().intake(&fx.rig.source, 0), Ok(none));
+                let checked = (cursor_version(fx), fx.store.records().commits());
+                assert_eq!(
+                    checked,
+                    (version + 2, commits + 2),
+                    "one commit of the check"
+                );
+                cursor.checked_at = Some(fx.observer().now().unwrap());
+                let checked = split(fx, snapshot(fx.observer())).1;
+                assert_eq!(checked, cursor, "a good check beside the refusal");
+                assert_eq!(health(fx), refused, "a call with max 0 keeps the refusal");
             };
             over(&fx, Some(fx.rig.correlation()));
             // The arrival the router binds carries no correlation id; its row runs on a rig and a source of its own.
@@ -3282,33 +3370,68 @@ mod acceptance {
             ahead_of_refused(&Fx::new(n), past);
         }
 
-        /// Binding the second of three arrivals would make its event body `past + 1` bytes larger than
-        /// `MAX_BODY_LEN`. Because `intake` reads all three arrivals in one chunk, the oversized second arrival
-        /// causes `intake` to reject the entire chunk. Two calls each return `KernelError::TooLarge` with the
-        /// records and the acknowledged position unchanged.
         fn ahead_of_refused(fx: &Fx, past: usize) {
             let (source, intake) = (&fx.rig.source, fx.rig.ports.intake());
-            let (before, acked) = (snapshot(fx.observer()), intake.acked(source));
+            let (rows, mut cursor) = split(fx, snapshot(fx.observer()));
             let keys = ["ahead", "behind"].map(|label| format!("{label}-{}", fx.n));
-            intake.push(source, arrival(&keys[0]));
-            intake.push(source, near_limit(fx, "refused", None, past + 1));
+            let ahead = intake.push(source, arrival(&keys[0]));
+            let task = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let refused = near_limit(fx, "refused", None, past + 1).with_task(task);
+            let head = intake.push(source, refused.clone());
             let last = intake.push(source, arrival(&keys[1]));
+            let waiting = vec![(head, refused), (last, arrival(&keys[1]))];
+            let waiting = Batch::new(ahead, waiting).expect("positions that rise from the prefix");
             let delivered = intake.delivered_through(source, last);
             assert_eq!(delivered.len(), 3, "the source holds three deliveries");
-            for _ in 0..2 {
-                let got = fx.kernel().intake(source, 8);
-                assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
-                assert_eq!(
-                    snapshot(fx.observer()),
-                    before,
-                    "the chunk with the refused arrival writes no record"
-                );
-                assert_eq!(
-                    intake.acked(source),
-                    acked,
-                    "the source is acknowledged no further"
-                );
-            }
+            let (kernel, store) = fx.hooked();
+            let got = kernel.intake(source, 8);
+            let Some(stored) = stored_under(fx, &keys[0]) else {
+                panic!("the arrival ahead is stored, got {got:?}");
+            };
+            let id = stored.id;
+            assert_eq!(got, Ok(IntakeOutcome::new(vec![id], 0, ahead)));
+            let attempts = store.commit_attempts();
+            assert_eq!(attempts, [Ok(()), Ok(())], "the prefix and the refusal");
+            assert_eq!(
+                intake.acked(source),
+                ahead,
+                "acknowledged at the arrival ahead"
+            );
+            assert_eq!(
+                intake.read(source, ahead, 3),
+                Ok(waiting.clone()),
+                "the source holds the refused arrival and the one behind it"
+            );
+            let at = fx.observer().now().unwrap();
+            cursor.position = ahead;
+            cursor.checked_at = Some(at);
+            cursor.last_failure = Some(refusal(at));
+            let (after, held) = split(fx, snapshot(fx.observer()));
+            assert_eq!(held, cursor, "the cursor holds the refusal");
+            let others = without(after.clone(), &Key::Event(id));
+            assert_eq!(others, rows, "the arrival ahead is the one record more");
+            let version = cursor_version(fx);
+            let got = kernel.intake(source, 8);
+            assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
+            let stored = (cursor_version(fx), store.commit_attempts());
+            assert_eq!(
+                stored,
+                (version + 1, vec![Ok(()); 3]),
+                "the refusal stored again"
+            );
+            let unchanged = split(fx, snapshot(fx.observer()));
+            assert_eq!(unchanged, (after, cursor), "no event more");
+            assert_eq!(intake.acked(source), ahead, "acknowledged no further");
+            assert_eq!(
+                intake.read(source, ahead, 3),
+                Ok(waiting),
+                "a second refusal leaves the same arrivals waiting"
+            );
+            assert_eq!(
+                stored_under(fx, &keys[1]),
+                None,
+                "the arrival behind is unstored"
+            );
         }
 
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so
