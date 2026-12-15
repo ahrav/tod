@@ -16,9 +16,10 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
-    ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
+    CompartmentId, ContentHash, CorrelationId, DeliveredBy, DeliveryId, DeliveryKey, Event,
+    EventId, EventKind, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
 };
+use tod_kernel::intake_connection;
 use tod_store_sqlite::SqliteStore;
 
 use crate::mix::{self, MixEvent, Stream};
@@ -109,6 +110,7 @@ impl Ids {
         );
         record.subjects = vec![self.subjects[event.subject as usize]];
         record.task = Some(self.tasks[event.task as usize]);
+        record.delivered_by = DeliveredBy::Connection(intake_connection());
         if event.correlated {
             record.correlation_id = Some(mint(CorrelationId::mint, at, EVENT_MINTS + 1 + 2 * i)?);
         }
