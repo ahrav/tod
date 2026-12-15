@@ -92,15 +92,21 @@ fn the_binarys_body_runs_the_nested_panic_in_process_and_returns_failure() {
             continue;
         };
         assert!(text.ends_with(&failure), "{text}");
-        for field in [
-            "failure: panic: the nested step's own panic".to_owned(),
-            format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact\n"),
-            format!(
-                "replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}\n"
-            ),
-        ] {
-            assert!(text.contains(&field), "{text}");
-        }
+        assert!(
+            text.contains("failure: panic: the nested step's own panic"),
+            "{text}"
+        );
+        let printed: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("replay: "))
+            .collect();
+        assert_eq!(
+            printed,
+            [
+                "replay: TOD_SEED=1 cargo test -p tod-sim -- engine::tests::nested_panic_fixture --exact --ignored"
+            ],
+            "seed {seed}: the fixture's failure text prints the line of its replay target alone"
+        );
     }
 }
 
