@@ -33,15 +33,17 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp, Wait,
-    WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
+    TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
+mod context;
 mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod model;
 mod operator;
 mod queue;
 mod router;
@@ -253,7 +255,8 @@ stored!(
     Link,
     Claim,
     Note,
-    Spend
+    Spend,
+    TraceEntry
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -468,7 +471,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from six trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from seven trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -478,6 +481,7 @@ mod tests {
             entropy: held.entropy,
             intake: held.intake,
             destination: held.destination,
+            model_access: held.model_access,
         };
         Kernel::new(
             wired,
@@ -620,5 +624,20 @@ mod tests {
             Ok(None),
             "the refused payload is absent from the task's compartment"
         );
+    }
+
+    #[test]
+    fn each_source_state_has_its_word() {
+        use crate::SourceState::{Busy, Paused, Quiet, Stale, Unreadable};
+        for state in [Quiet, Busy, Stale, Unreadable, Paused] {
+            let word = match state {
+                Quiet => "quiet",
+                Busy => "busy",
+                Stale => "stale",
+                Unreadable => "unreadable",
+                Paused => "paused",
+            };
+            assert_eq!(state.as_str(), word);
+        }
     }
 }
