@@ -61,8 +61,9 @@ the path still names a directory with the device and inode the run made; it walk
 recursively, so it enters no mount and no entry below the directory. A directory that holds an entry the run
 did not make stays with that entry, another entry at the path stays, and either, or a failed removal, prints
 one line `formal: scratch directory <path>: <cause>` on standard error and leaves the status as the lanes give
-it. `quint --version` writes nothing in the scratch directory on this worker, and the check writes on the
-host only through the configuration it reads, so a run leaves no `tod-formal-` directory. The mode keeps other
+it. On this worker `quint --version` writes nothing in the scratch directory and the check writes only
+under its private `tmp`, so a run leaves no `tod-formal-` directory; the same check with `tmp` on disk left
+28 KiB there, Apalache's `server` output and the launcher's temporary directory. The mode keeps other
 accounts out of the directory; the identity check leaves a directory that another process put at the path,
 and neither binds a process of the runner's own account, which can change the run's files in any case. A
 process that a signal ends leaves the directory, and no later run takes its name.
