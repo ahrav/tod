@@ -10,13 +10,13 @@ use tod_core::ports::record_store::{
     CommitError, IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
 };
 use tod_core::records::{
-    CorrelationId, DestinationId, EventStatus, FencingToken, Key, OperationState, SourceId, Task,
-    TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, DestinationId, EventStatus, FencingToken, Key, OperationState, Serves, SourceId,
+    Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Lease;
 
 use crate::faults::FencedVerb;
-use crate::ports::{Call, Completion, Keys, Method, OperationPut, Outcome, Verb, WaitPut};
+use crate::ports::{Call, Completion, Keys, Method, OperationPut, Outcome, TaskPut, Verb, WaitPut};
 use crate::slot::Mark;
 use crate::world::World;
 
@@ -54,15 +54,25 @@ pub(crate) fn pending_completion(world: &World, wait: CorrelationId, lease: &Lea
     let home = world.task(lease.task).map(|task| task.compartment);
     let entry = IndexEntry::PendingCorrelation(wait);
     let store = world.host().record_store();
-    let rows = store.records_with(&entry, None, PageLimit::MAX);
-    let rows = rows.expect("the in-memory store answers every read");
-    rows.iter().any(|row| match row.record() {
+    let matches = |row: &Versioned| match row.record() {
         Record::Event(event) => {
             home.is_none_or(|home| event.compartment == home)
                 && event.task.is_none_or(|task| task == lease.task)
         }
         _ => false,
-    })
+    };
+    let mut after = None;
+    loop {
+        let page = store.records_with(&entry, after.as_ref(), PageLimit::MAX);
+        let page = page.expect("the in-memory store answers every read");
+        if page.iter().any(matches) {
+            return true;
+        }
+        if page.len() < PageLimit::MAX.get() {
+            return false;
+        }
+        after = page.last().map(|row| row.record().key());
+    }
 }
 
 pub(crate) fn defines(
@@ -77,10 +87,16 @@ pub(crate) fn defines(
         return None;
     }
     let version = |key: &Key| stored(key).map(|row| row.version());
-    let home = match stored(&Key::Task(lease.task)).map(Versioned::into_record) {
-        Some(Record::Task(held)) => held.compartment,
-        _ => return None,
+    let owner = |task: TaskId| match stored(&Key::Task(task)).map(Versioned::into_record) {
+        Some(Record::Task(held)) => Some((held.serves, held.compartment)),
+        _ => None,
     };
+    let (serves, home) = owner(lease.task)?;
+    let kept =
+        |put: &TaskPut| put.id != lease.task || (put.serves, put.compartment) == (serves, home);
+    if !call.tasks.iter().all(kept) {
+        return None;
+    }
     let operation = |put: &OperationPut| {
         let row = stored(&Key::Operation(put.id));
         let expected = put.expect.holds(row.as_ref().map(Versioned::version));
@@ -127,7 +143,11 @@ pub(crate) fn defines(
         Verb::RequestEffect(to) => {
             let intends = |put: &OperationPut| {
                 let open = |held: Option<(OperationState, TaskId)>| {
-                    held.is_none_or(|(state, _)| state == Intended)
+                    held.is_none_or(|(state, from)| {
+                        let handed_over = matches!(serves, Serves::Finding(_))
+                            && owner(from) == Some((serves, home));
+                        state == Intended && (from == lease.task || handed_over)
+                    })
                 };
                 put.state == Intended && put.destination == *to && operation(put).is_some_and(open)
             };

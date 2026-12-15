@@ -19,8 +19,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, EventStatus,
-    FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt, SourceId, TaskId,
-    Timestamp, WaitState,
+    FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt, Serves, SourceId,
+    TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
@@ -146,6 +146,13 @@ pub enum Keys {
     Source(SourceId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskPut {
+    pub id: TaskId,
+    pub serves: Serves,
+    pub compartment: CompartmentId,
+}
+
 /// `expect` specifies the put's precondition; the remaining fields hold proposed operation values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationPut {
@@ -188,6 +195,7 @@ pub struct Call {
     pub keys: Keys,
     pub fences: Vec<(TaskId, FencingToken)>,
     pub checks: Vec<(Key, Expect)>,
+    pub tasks: Vec<TaskPut>,
     pub operations: Vec<OperationPut>,
     pub waits: Vec<WaitPut>,
     pub completions: Vec<Completion>,
@@ -207,8 +215,7 @@ impl Call {
         Self::keyed(method, Keys::None)
     }
 
-    /// The commit of `transaction`: its put keys, its guards, its operation and wait puts and its completions,
-    /// each in the transaction's order.
+    /// Each commit list preserves the order of its entries in `transaction`.
     #[must_use]
     pub fn commit(transaction: &Transaction) -> Self {
         let keys = Keys::Puts(transaction.puts().iter().map(Put::key).collect());
@@ -222,6 +229,11 @@ impl Call {
         for put in transaction.puts() {
             let expect = put.expect();
             match put.record() {
+                Record::Task(held) => call.tasks.push(TaskPut {
+                    id: held.id,
+                    serves: held.serves,
+                    compartment: held.compartment,
+                }),
                 Record::Operation(held) => call.operations.push(OperationPut {
                     id: held.id,
                     task: held.task,
@@ -270,6 +282,7 @@ impl Call {
             keys,
             fences: Vec::new(),
             checks: Vec::new(),
+            tasks: Vec::new(),
             operations: Vec::new(),
             waits: Vec::new(),
             completions: Vec::new(),
@@ -852,8 +865,8 @@ mod tests {
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
         DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, Key,
-        Operation, OperationId, OperationState, Position, ScopeId, Serves, SourceId, Task, TaskId,
-        Timestamp, Trigger, Wait, WaitState,
+        Operation, OperationId, OperationState, Position, ScopeId, Serves, SourceId, SubjectId,
+        Task, TaskId, Timestamp, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{HealthState, IntakeHealth, Lease};
 
@@ -861,8 +874,8 @@ mod tests {
     use super::scripted::{Scripted, Seen};
     use super::{
         Call, Completion, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Engine, Gate, Grant, ILLEGAL_GRANT,
-        Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, Verb, WaitPut,
-        hold, slot_ports, wrapped,
+        Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, TaskPut, Verb,
+        WaitPut, hold, slot_ports, wrapped,
     };
 
     const A: SlotId = SlotId(0);
@@ -972,10 +985,19 @@ mod tests {
             keys: Keys::None,
             fences: Vec::new(),
             checks: Vec::new(),
+            tasks: Vec::new(),
             operations: Vec::new(),
             waits: Vec::new(),
             completions: Vec::new(),
             handled: Vec::new(),
+        }
+    }
+
+    const fn task_put(task: &Task) -> TaskPut {
+        TaskPut {
+            id: task.id,
+            serves: task.serves,
+            compartment: task.compartment,
         }
     }
 
@@ -996,6 +1018,7 @@ mod tests {
     fn commit_call(task: &Task) -> Call {
         Call {
             keys: Keys::Puts(vec![Key::Task(task.id)]),
+            tasks: vec![task_put(task)],
             ..plain(Method::Commit)
         }
     }
@@ -1500,6 +1523,7 @@ mod tests {
         let call = Call {
             keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
             checks: vec![(Key::Task(guarded.id), Expect::Absent)],
+            tasks: vec![task_put(&first), task_put(&second)],
             ..plain(Method::Commit)
         };
         rig.engine.grant(A, 0, Grant::ApplyAndFail);
@@ -2515,6 +2539,7 @@ mod tests {
                 let rig = rig();
                 rig.engine.grant(A, 0, grant);
                 let call = Call {
+                    tasks: puts.iter().map(|_| task_put(&task)).collect(),
                     keys: Keys::Puts(puts),
                     fences,
                     ..plain(Method::Commit)
@@ -2651,6 +2676,47 @@ mod tests {
         assert_eq!(Call::commit(&put(&task)).operations, Vec::new());
         let rig = rig();
         assert_eq!(rig.a.record_store.commit(transaction), Ok(()));
+        let seen = before_after(A, &call, Outcome::Done);
+        assert_eq!(rig.engine.seen(), seen, "the wrapper passes the same call");
+    }
+
+    #[test]
+    fn a_commit_s_call_holds_each_task_put_with_its_proposed_serves_and_compartment() {
+        let finding = SubjectId::mint(at(), 6).expect("a time inside the id range");
+        let elsewhere = ScopeId::mint(at(), 7).expect("a time inside the id range");
+        let (first, mut second, intended) = (task(2), task(3), operation(4, b"a"));
+        second.serves = Serves::Finding(finding);
+        second.compartment = CompartmentId::of(elsewhere);
+        let transaction = Transaction::new()
+            .put(Record::Task(second.clone()), Expect::Version(4))
+            .put(Record::Operation(intended.clone()), Expect::Absent)
+            .put(Record::Task(first.clone()), Expect::Absent);
+        let call = Call::commit(&transaction);
+        let proposed = vec![
+            TaskPut {
+                id: second.id,
+                serves: Serves::Finding(finding),
+                compartment: CompartmentId::of(elsewhere),
+            },
+            TaskPut {
+                id: first.id,
+                serves: Serves::Goal,
+                compartment: compartment(),
+            },
+        ];
+        assert_eq!(call.tasks, proposed, "in the transaction's order");
+        let alone = Transaction::new().put(Record::Operation(intended), Expect::Absent);
+        assert_eq!(Call::commit(&alone).tasks, Vec::new());
+        let rig = rig();
+        let rows = Transaction::new()
+            .put(Record::Task(second), Expect::Absent)
+            .put(Record::Task(first), Expect::Absent);
+        let call = Call::commit(&rows);
+        assert_eq!(
+            call.tasks, proposed,
+            "a put's expectation stands outside the row"
+        );
+        assert_eq!(rig.a.record_store.commit(rows), Ok(()));
         let seen = before_after(A, &call, Outcome::Done);
         assert_eq!(rig.engine.seen(), seen, "the wrapper passes the same call");
     }
