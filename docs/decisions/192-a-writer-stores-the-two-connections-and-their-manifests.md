@@ -4,11 +4,15 @@ Area: Workspace
 `tod::connections::store_admitted(records, blobs, scope, admitted)`, in `crates/tod/src/connections.rs`, stores a
 list of admitted connections over the record store and blob store ports, in the pattern of the footprint's take-in
 over two ports and of the kernel's trace write: the blob first, then the record that names its hash. The module
-names `tod-core` alone and builds with both store features off. The function keeps no state between calls and
+names `tod-core` and one constant of the kernel, and builds with both store features off. The function keeps no state
+between calls and
 answers the count of connection records it committed. `Admitted` is the plain value of an admitted connection: the
 id, the connector's name and version and the manifest's text, and no list of credentials; the record's own
 `credentials` field stays and is left empty. `INTAKE`, of the connector `intake-spool`, and `TRACKER`, of the
-connector `tracker`, are the first deployment's two, each at version `1` with no credential and no definition. Each
+connector `tracker`, are the first deployment's two, each at version `1` with no credential and no definition.
+`INTAKE` takes its id from `tod_kernel::INTAKE_CONNECTION`, the text `intake` that the kernel's intake stamps on every
+event it creates, in the one line that "Intake stamps the intake connection on every event"
+(`206-intake-stamps-the-intake-connection-on-every-event.md`) leaves to the later of that change and this one. Each
 manifest is six lines of opaque UTF-8 text, 133 and 105 bytes, that nothing parses; each record holds its manifest's
 hash, so a test compares each record whole. The record kind stands in "Connection is the thirteenth record kind, with
 the code 13" (`192-connection-is-the-thirteenth-record-kind-with-the-code-13.md`).
@@ -139,7 +143,8 @@ the call answers 0, its log is empty and it attempts no commit.
 
 On the on-disk pair the cases observe by read-back and by bytes; they make no kill and no refusal. The order "every
 manifest, then one commit" is observed in memory by the store's own kill. It holds on disk because the writer is one
-code path over the two ports, in a module that names `tod-core` alone, and because each adapter's own kill case holds
+code path over the two ports, in a module that names `tod-core` and one constant of the kernel, and because each
+adapter's own kill case holds
 its half: `a_kill_leaves_a_payload_whole_or_absent` of `crates/tod-blob-fs/tests/acceptance.rs` for a blob put, and
 `step_commits_with_resume_state::kills_at_three_sites` of `crates/tod-store-sqlite/tests/acceptance.rs` for a commit.
 No case observes a power loss, and no case makes a blob put, a `get` or the clock fail: that no error leaves a record

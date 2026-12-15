@@ -17,7 +17,7 @@ pub struct Admitted<'a> {
 }
 
 pub const INTAKE: Admitted<'static> = Admitted {
-    id: "intake",
+    id: tod_kernel::INTAKE_CONNECTION,
     connector: "intake-spool",
     version: "1",
     manifest: "[connectors.intake-spool]\nversion = \"1\"\ntransport = \"spool\"\n\n[connectors.intake-spool.events.failure-bundle]\ndedupe = \"delivery-key\"\n",
