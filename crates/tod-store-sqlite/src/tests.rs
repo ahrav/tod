@@ -3543,4 +3543,293 @@ mod directory_sync {
         case.remove();
         remove(&dir);
     }
+
+    /// `SqliteStore::enter` returns `OpenError::NotRegularFile` for a multiply linked log, index or journal
+    /// before reaching the directory-open step.
+    #[test]
+    fn open_refuses_a_linked_log_ahead_of_the_directory_handle() {
+        let outside = fresh("open-linked-outside");
+        fs::create_dir(&outside).expect("make the linked file's directory");
+        fs::set_permissions(
+            &outside,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("set 0700");
+        let linked = outside.join(FILE_NAME);
+        fs::write(&linked, [0x5a_u8; 8192]).expect("write the linked file");
+        fs::set_permissions(&linked, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("set 0600");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir = closed_store("open-linked-before-handle");
+            fs::hard_link(&linked, dir.join(format!("{FILE_NAME}{suffix}")))
+                .expect("link the engine file's name");
+            let opens = RefCell::new(0);
+            let open = |path: &Path| {
+                *opens.borrow_mut() += 1;
+                File::open(path)
+            };
+            let answer = SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop);
+            assert_eq!(
+                (answer, opens.into_inner()),
+                (Err(OpenError::NotRegularFile), 0),
+                "{suffix}: the count answers ahead of the directory's open"
+            );
+            remove(&dir);
+        }
+        remove(&outside);
+    }
+}
+
+#[test]
+fn a_second_link_is_two_names_or_more() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fresh("second-link-count");
+    fs::create_dir(&dir).expect("make the directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let names = ["", "-wal", "-shm"].map(|suffix| dir.join(format!("{FILE_NAME}{suffix}")));
+    let held = fs::File::create_new(&names[0]).expect("make the file");
+    let counted = |links: u64| {
+        let found = held.metadata().expect("read the held file");
+        assert_eq!(found.nlink(), links, "the fixture's count of links");
+        super::has_second_link(&found)
+    };
+    assert!(!counted(1));
+    fs::hard_link(&names[0], &names[1]).expect("a second name");
+    assert!(counted(2));
+    fs::hard_link(&names[0], &names[2]).expect("a third name");
+    assert!(counted(3));
+    for name in &names {
+        fs::remove_file(name).expect("remove a name");
+    }
+    assert!(!counted(0));
+    remove(&dir);
+}
+
+mod one_path {
+    use std::cell::Cell;
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+
+    use super::scratch::{Dir, Scratch};
+    use super::{clock, store_and_log, subject};
+    use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
+
+    fn owner_only(path: &Path, mode: u32) {
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .expect("set the mode");
+    }
+
+    fn stored(case: &mut Scratch, name: &str, draw: u128) -> (Dir, PathBuf) {
+        let above = case.made_dir(Scratch::CASE, name);
+        fs::create_dir(case.dir_path(above)).expect("make the directory above the store");
+        owner_only(&case.dir_path(above), 0o700);
+        let dir = case.store_in(above, "store");
+        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let put = Transaction::new().put(subject(draw), Expect::Absent);
+        store.commit(put).expect("commit one record");
+        drop(store);
+        (above, dir)
+    }
+
+    fn fixture(name: &str) -> (Scratch, [PathBuf; 5]) {
+        let mut case = Scratch::new(&super::unit_parent(), name);
+        owner_only(case.path(), 0o700);
+        let (checked_above, checked) = stored(&mut case, "checked", 1);
+        let (other_above, other) = stored(&mut case, "other", 2);
+        let outside = case.store("outside");
+        fs::create_dir(&outside).expect("make the linked file's directory");
+        owner_only(&outside, 0o700);
+        let linked = outside.join(FILE_NAME);
+        fs::write(&linked, [0x5a_u8; 8192]).expect("write the linked file");
+        owner_only(&linked, 0o600);
+        fs::hard_link(&linked, other.join(format!("{FILE_NAME}-wal")))
+            .expect("link the log's name");
+        assert_eq!(
+            SqliteStore::open(&other, clock()).map(drop),
+            Err(OpenError::NotRegularFile),
+            "the other store is one that the checks refuse"
+        );
+        let above = [checked_above, other_above].map(|dir| case.dir_path(dir));
+        let [checked_above, other_above] = above;
+        (case, [checked_above, checked, other_above, other, linked])
+    }
+
+    fn main_file(store: &SqliteStore) -> Option<PathBuf> {
+        let inner = store.raw();
+        inner.connection.as_ref()?.path().map(PathBuf::from)
+    }
+
+    #[test]
+    fn the_comparison_admits_one_directory_and_refuses_two_directories_or_none() {
+        let (mut case, [checked_above, checked, _, other, _]) = fixture("one-path-identity");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let refused = Err(OpenError::NotRegularFile);
+        owner_only(&other, 0o300);
+        let directories = [
+            crate::same_directory(&checked, &checked),
+            crate::same_directory(&link.join("store"), &checked),
+            crate::same_directory(&checked, &other),
+            crate::same_directory(&other, &checked),
+        ];
+        owner_only(&other, 0o700);
+        assert_eq!(
+            directories,
+            [Ok(()), Ok(()), refused.clone(), refused.clone()],
+            "one directory by its path and through a link, then two directories, one of mode 0300"
+        );
+        let file = checked.join(FILE_NAME);
+        let pipe = case.fifo(Scratch::CASE, "pipe");
+        let others = [
+            crate::same_directory(&checked, &checked.join("absent")),
+            crate::same_directory(&checked, &file),
+            crate::same_directory(&file, &file),
+            crate::same_directory(&checked, &pipe),
+        ];
+        assert_eq!(
+            others,
+            [(); 4].map(|()| refused.clone()),
+            "no entry, a regular file, a regular file beside itself, and a FIFO with no writer"
+        );
+        case.remove();
+    }
+
+    /// The hook runs between the checks and the engine's open and points the link above the store at the
+    /// other directory.
+    #[test]
+    fn a_link_above_the_store_that_moves_behind_the_checks_leaves_the_engine_on_the_checked_store()
+    {
+        let (mut case, [checked_above, checked, other_above, other, linked]) =
+            fixture("one-path-moved-link");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let before = (store_and_log(&other), fs::read(&linked).expect("read"));
+        let moved = Cell::new(0);
+        let moves = |path: &Path| {
+            let handle = File::open(path);
+            fs::remove_file(&link).expect("remove the link");
+            symlink(&other_above, &link).expect("point the link at the other directory");
+            moved.set(moved.get() + 1);
+            handle
+        };
+        let store = SqliteStore::enter(&link.join("store"), clock(), &moves, &File::sync_all)
+            .expect("the store the checks read opens");
+        assert_eq!(
+            (moved.get(), fs::read_link(&link).expect("read the link")),
+            (1, other_above),
+            "the hook ran once and left the link at the other directory"
+        );
+        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
+        assert_eq!(
+            main_file(&store),
+            Some(canonical.join(FILE_NAME)),
+            "the engine opened the file of the directory the checks read"
+        );
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        assert!(store.get(&subject(2).key()).expect("get").is_none());
+        drop(store);
+        let after = (store_and_log(&other), fs::read(&linked).expect("read"));
+        assert!(
+            after == before,
+            "the other store or the linked file changed"
+        );
+        assert!(!other.join(format!("{FILE_NAME}-shm")).exists());
+        case.remove();
+    }
+
+    /// The hook moves the directory above the store aside and puts a link to the other directory at its name.
+    /// The named path and the previously resolved path both reach the other store when the engine attempts the
+    /// open. The engine rejects the symlink, and both stores keep their bytes.
+    #[test]
+    fn a_link_that_takes_a_name_of_the_resolved_path_behind_the_checks_is_refused_by_the_engine() {
+        let (case, [checked_above, checked, other_above, other, linked]) =
+            fixture("one-path-planted-link");
+        let aside = case.path().join("aside");
+        let before = (
+            store_and_log(&checked),
+            store_and_log(&other),
+            fs::read(&linked).expect("read"),
+        );
+        let takes = |path: &Path| {
+            let handle = File::open(path);
+            fs::rename(&checked_above, &aside).expect("move the directory aside");
+            symlink(&other_above, &checked_above).expect("put a link at the directory's name");
+            handle
+        };
+        let answer = SqliteStore::enter(&checked, clock(), &takes, &File::sync_all).map(drop);
+        fs::remove_file(&checked_above).expect("remove the link");
+        fs::rename(&aside, &checked_above).expect("move the directory back");
+        assert_eq!(
+            answer,
+            Err(OpenError::Failed {
+                step: "open the store file",
+                class: ErrorClass::Other,
+                code: 1550,
+            }),
+            "the engine refuses a link in the name by its code for one"
+        );
+        let after = (
+            store_and_log(&checked),
+            store_and_log(&other),
+            fs::read(&linked).expect("read"),
+        );
+        assert!(after == before, "a store or the linked file changed");
+        for dir in [&checked, &other] {
+            assert!(!dir.join(format!("{FILE_NAME}-shm")).exists());
+        }
+        case.remove();
+    }
+
+    /// When mode 0300 prevents `File::open` from reading the directory, `SqliteStore::open` returns a
+    /// quarantined store handle with a `Phase::DirectorySync` fault. When `File::open` reads the directory, as
+    /// for a privileged process, the handle has no fault.
+    #[test]
+    fn a_store_directory_that_cannot_be_opened_for_reading_gives_a_quarantined_handle() {
+        let (mut case, [_, checked, ..]) = fixture("one-path-unreadable");
+        let empty = case.store("empty");
+        fs::create_dir(&empty).expect("make a directory with no store file");
+        let before = store_and_log(&checked);
+        owner_only(&checked, 0o300);
+        owner_only(&empty, 0o300);
+        let privileged = File::open(&checked).is_ok();
+        let sound = SqliteStore::open(&checked, clock()).map(|store| {
+            let fault = store.fault();
+            let put = Transaction::new().put(subject(3), Expect::Absent);
+            (
+                fault.map(|fault| (fault.phase(), fault.class(), fault.code())),
+                store.get(&subject(1).key()).map(|found| found.is_some()),
+                store.now().is_ok(),
+                store.commit(put),
+            )
+        });
+        let lone = SqliteStore::open(&empty, clock()).map(drop);
+        owner_only(&checked, 0o700);
+        owner_only(&empty, 0o700);
+        let fault = (!privileged).then_some((Phase::DirectorySync, ErrorClass::Io, 13));
+        let committed = if privileged {
+            Ok(())
+        } else {
+            Err(CommitError::Unavailable)
+        };
+        assert_eq!(
+            (sound, lone),
+            (
+                Ok((fault, Ok(true), true, committed)),
+                Err(OpenError::NotRegularFile)
+            ),
+            "a sound store's fault, its record, its clock and its commit; then a directory with no store file"
+        );
+        assert_eq!(
+            store_and_log(&checked) == before,
+            !privileged,
+            "the store's bytes change with a committed record alone"
+        );
+        case.remove();
+    }
 }
