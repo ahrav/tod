@@ -336,7 +336,7 @@ mod tests {
         });
         assert_eq!(submitted, Ok(Submitted::New));
         asked(runner, id);
-        let run = runner.run(id).expect("the accepted run");
+        let run = runner.run(id, task()).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         (run, Identity::of(pid), witness)
     }
@@ -681,7 +681,7 @@ mod tests {
                 "{what} for another task makes no end attempt"
             );
             assert!(
-                standing(pid),
+                standing(own),
                 "{what} for another task leaves the child standing"
             );
         };
@@ -783,7 +783,7 @@ mod tests {
     fn a_child_with_no_request_refuses_each_call_for_another_task_live_and_reaped() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
         let id = run_id(3);
-        let (run, pid, witness) = asking_run(&runner, id);
+        let (run, own, witness) = asking_run(&runner, id);
         let answered = call(&runner, "answer 1", move |runner| {
             runner.answer(id, task(), 1, RunReply::Stepped)
         });
@@ -822,7 +822,7 @@ mod tests {
                         "{what} for another task of {state} makes no end attempt"
                     );
                     assert_eq!(
-                        standing(pid),
+                        standing(own),
                         stands,
                         "{what} for another task of {state} leaves the child as it was"
                     );
@@ -843,7 +843,7 @@ mod tests {
         );
         let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
         assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
-        assert!(roles::gone(pid), "the stop reaps the child");
+        assert!(own.gone(), "the stop reaps the child");
         let attempts = run.trace().len();
         refused_for_others(
             "a run that ended as Stopped and was reaped",
@@ -894,9 +894,10 @@ mod tests {
             .expect("the accepted run")
             .pid()
             .expect("the run holds its child");
+        let own = Identity::of(pid);
         let stopped = call(&runner, "the stop", move |runner| runner.stop(id, another));
         assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
-        assert!(roles::gone(pid), "the stop reaps the child");
+        assert!(own.gone(), "the stop reaps the child");
     }
 
     #[test]
@@ -910,7 +911,7 @@ mod tests {
         });
         assert_eq!(submitted, Ok(Submitted::New));
         let run = runner.run(first, task()).expect("the accepted run");
-        let first_pid = run.pid().expect("the run holds its child");
+        let own = Identity::of(run.pid().expect("the run holds its child"));
         let [another, _] = others();
         let refused = |made: &Result<(), PortError>| matches!(made, Err(error) if error.kind() == PortErrorKind::Refused);
         {
@@ -959,7 +960,7 @@ mod tests {
             runner.stop(first, task())
         });
         assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
-        assert!(roles::gone(first_pid), "the stop reaps the child");
+        assert!(own.gone(), "the stop reaps the child");
         drop(witness);
     }
 
@@ -974,7 +975,7 @@ mod tests {
             runner.submit(id, task())
         });
         assert_eq!(submitted, Ok(Submitted::New));
-        let run = runner.run(id).expect("the accepted run");
+        let run = runner.run(id, task()).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         let own = Identity::of(pid);
         let seams = ClockAndRefusal(pid);
@@ -984,7 +985,7 @@ mod tests {
         let (done, stopped) = mpsc::channel();
         let stopping = Arc::clone(&runner);
         thread::spawn(move || {
-            let _ = done.send(stopping.stop(id));
+            let _ = done.send(stopping.stop(id, task()));
         });
         let first = begun(&run, "the stop makes an attempt");
         let mut paces = 0;
@@ -1021,16 +1022,20 @@ mod tests {
             (1, 0),
             "the attempt tried its kill once, at the grace's end, and no signal went out"
         );
-        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
         assert_eq!(
             polled,
             Ok(RunPoll::Ended(RunEnd::Stopped)),
             "a poll behind the stop reads the run's end"
         );
         child::refuse_kill(pid, false);
-        let stopped = call(&runner, "a later stop", move |runner| runner.stop(id));
+        let stopped = call(&runner, "a later stop", move |runner| {
+            runner.stop(id, task())
+        });
         assert_eq!(stopped, Ok(()), "a later stop of the ended run is Ok");
-        let polled = call(&runner, "a later poll", move |runner| runner.poll(id));
+        let polled = call(&runner, "a later poll", move |runner| {
+            runner.poll(id, task())
+        });
         assert_eq!(
             polled,
             Ok(RunPoll::Ended(RunEnd::Stopped)),
@@ -1054,7 +1059,7 @@ mod tests {
             runner.submit(id, task())
         });
         assert_eq!(submitted, Ok(Submitted::New));
-        let run = runner.run(id).expect("the accepted run");
+        let run = runner.run(id, task()).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         let own = Identity::of(pid);
         let seams = ClockAndRefusal(pid);
@@ -1065,8 +1070,8 @@ mod tests {
                 &runner,
                 "a call that ends the run",
                 move |runner| match later {
-                    "poll" => runner.poll(id).map(|_| ()),
-                    _ => runner.stop(id),
+                    "poll" => runner.poll(id, task()).map(|_| ()),
+                    _ => runner.stop(id, task()),
                 },
             );
             assert!(
@@ -1089,7 +1094,7 @@ mod tests {
             roles::at_grace_end(
                 pid,
                 move || traced.trace().get(2).map(|attempt| attempt.grace_end),
-                move || stopping.stop(id),
+                move || stopping.stop(id, task()),
             )
         };
         assert_eq!(
@@ -1119,7 +1124,7 @@ mod tests {
         assert_eq!(submitted, Ok(Submitted::New));
         asked(&runner, id);
         drop((writer, gate_reader));
-        let run = runner.run(id).expect("the accepted run");
+        let run = runner.run(id, task()).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         let own = Identity::of(pid);
         let seams = ClockAndRefusal(pid);
@@ -1129,7 +1134,7 @@ mod tests {
         let (done, stopped) = mpsc::channel();
         let stopping = Arc::clone(&runner);
         thread::spawn(move || {
-            let _ = done.send(stopping.stop(id));
+            let _ = done.send(stopping.stop(id, task()));
         });
         let first = begun(&run, "the stop makes an attempt");
         child::set_clock(pid, Some(first.grace_end));
@@ -1184,14 +1189,16 @@ mod tests {
             ((1, 0), None),
             "the attempt tried its kill once and no signal went out; the wait of the standard library, which runs behind a read of an exit, collected the child, and the collecting wait took no status"
         );
-        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
         assert_eq!(
             polled,
             Ok(RunPoll::Ended(RunEnd::Stopped)),
             "a poll behind the stop reads the run's end"
         );
         child::refuse_kill(pid, false);
-        let stopped = call(&runner, "a later stop", move |runner| runner.stop(id));
+        let stopped = call(&runner, "a later stop", move |runner| {
+            runner.stop(id, task())
+        });
         assert_eq!(stopped, Ok(()), "a later stop of the ended run is Ok");
         let trace = run.trace();
         assert!(
