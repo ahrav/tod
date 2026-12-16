@@ -4344,7 +4344,8 @@ mod acceptance {
             fx.did()
         }
 
-        /// Each task registers `waits` waits and parks on its first run; its later runs finish.
+        /// Each task registers `waits` waits and parks on its first run; its later runs finish. Each first run
+        /// uses a distinct peer seed.
         fn parks_first(fx: &Fixture, seed: u64, waits: usize) {
             let far = Timestamp::from_millis(START + 10 * LONG);
             let first = Mutex::new(Vec::new());
@@ -4453,8 +4454,11 @@ mod acceptance {
             let claimed = fx.rig.task(task).0;
             assert_eq!(claimed.state, TaskState::Running);
             assert_eq!(claimed.lease_holder, kept.lease_holder, "the same holder");
-            let tokens = (kept.fencing_token.get(), claimed.fencing_token.get());
-            assert_eq!(tokens.1, tokens.0 + 1, "one grant");
+            assert_eq!(
+                claimed.fencing_token.get(),
+                kept.fencing_token.get() + 1,
+                "one grant"
+            );
             assert!(fx.now() <= expiry, "the claim falls inside the kept lease");
             assert_eq!(fx.rig.wait(wait).state, WaitState::Completed);
             finish(&mut fx, step);
@@ -4503,8 +4507,8 @@ mod acceptance {
             };
 
             let (mut fx, kept, second, unclaimed) = busy();
-            let failing = (Key::Task(kept), PortErrorKind::Unavailable);
-            fx.store.fail_get_of(failing.0, failing.1);
+            fx.store
+                .fail_get_of(Key::Task(kept), PortErrorKind::Unavailable);
             assert_eq!(stepped(&mut fx, step), PassKind::Idle, "a failed read");
             assert_eq!(fx.store.ran().read_faults, 1, "the read failed");
             assert_eq!(fx.rig.row(&Key::Task(second)), unclaimed, "no claim");
@@ -4535,7 +4539,7 @@ mod acceptance {
             assert_eq!(fx.rig.task(kept).0.state, TaskState::Running);
 
             let (mut fx, kept, second, unclaimed) = busy();
-            let parked = fx.rig.task(kept).0;
+            let before = fx.rig.task(kept).0;
             let store = fx.store.clone();
             fx.store.before_get(Key::Task(kept), move || {
                 store.lose_commit_reply_after(0);
@@ -4543,13 +4547,34 @@ mod acceptance {
             assert_eq!(stepped(&mut fx, step), PassKind::Idle, "a lost answer");
             assert_eq!(fx.rig.row(&Key::Task(second)), unclaimed, "no claim");
             let granted = fx.rig.task(kept).0;
-            let tokens = (parked.fencing_token.get(), granted.fencing_token.get());
             assert_eq!(granted.state, TaskState::Running, "the grant applied");
-            assert_eq!(tokens.1, tokens.0 + 1, "one more grant");
+            assert_eq!(
+                granted.fencing_token.get(),
+                before.fencing_token.get() + 1,
+                "one more grant"
+            );
+            let reads = fx.store.reads(&Key::Task(kept));
             assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
             assert_eq!(fx.rig.task(second).0.state, TaskState::Running);
             let token = fx.rig.task(kept).0.fencing_token;
             assert_eq!(token, granted.fencing_token, "no second grant");
+            assert_eq!(
+                fx.store.reads(&Key::Task(kept)),
+                reads + 1,
+                "kept once more"
+            );
+            assert_eq!(stepped(&mut fx, step), PassKind::Started);
+            assert_eq!(
+                turn(stepped(&mut fx, step), RequestKind::WakeContext).refused,
+                None
+            );
+            assert_eq!(
+                turn(stepped(&mut fx, step), RequestKind::RegisterWait).refused,
+                None
+            );
+            assert_eq!(stepped(&mut fx, step), PassKind::Ended(EndCause::Parked));
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle);
+            assert_eq!(fx.store.reads(&Key::Task(kept)), reads + 1, "left the list");
         }
 
         #[test]
@@ -4571,14 +4596,18 @@ mod acceptance {
                 assert_eq!(stepped(&mut fx, step), PassKind::Ended(EndCause::Parked));
                 parks.push((task, waits[0]));
             }
-            for (n, &(_, wait)) in parks.iter().enumerate() {
+            for (n, &(_, wait)) in parks.iter().enumerate().filter(|(n, _)| *n != 1) {
                 settle(&fx, &format!("done-{n}"), wait);
             }
-            for (n, &(task, _)) in parks.iter().enumerate().skip(1) {
+            for (n, &(task, _)) in parks.iter().enumerate().skip(2) {
                 assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
                 assert_eq!(fx.rig.task(task).0.state, TaskState::Running, "park {n}");
                 finish(&mut fx, step);
             }
+            settle(&fx, "done-1", parks[1].1);
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(parks[1].0).0.state, TaskState::Running);
+            finish(&mut fx, step);
             let (first, _) = parks[0];
             assert_eq!(fx.rig.task(first).0.state, TaskState::Pending);
             let expiry = fx.expiry(first);

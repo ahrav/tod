@@ -18,9 +18,11 @@ it ended with a committed park, oldest first.
   one enters, so one seeking pass reads at most one page of kept rows.
 - The list is the worker's own memory, as its claim cursor is: a new worker starts with an empty list, nothing
   of it is stored, and it is no parameter of `Worker::new`, of `RunLimits` or of any method.
-- A task that this worker parks again while an earlier entry of it still stands is entered twice. Each grant
-  removes one entry, and an entry whose row fits neither of the first two rows of the table below leaves at the
-  next seeking pass, so the list stays within its bound and no claim is made twice.
+- A task that this worker parks again while an earlier entry of it still stands is entered twice. That can follow a
+  claim of the task through the work queue's page in a pass whose walk kept it, since a grant of the page removes
+  no entry. Each grant of the walk removes one entry, and an entry whose row fits neither of the first two rows of
+  the table below leaves at the next seeking pass whose walk reaches it, so the list stays within its bound and no
+  task is granted twice in one pass.
 
 **The claim of a kept task.** A seeking pass runs the take-in as before, takes its claim cursor out of the
 worker, walks the kept list in its order, and then reads the work queue's page as before. For each kept task the
@@ -37,7 +39,8 @@ is live at its expiry, as in `claim`.
 
 - The walk calls `claim` only for a row it read as `Pending` under this worker's live lease. `claim` itself
   grants a `Waiting` task to its holder, since the task machine holds the edge from `Waiting` to `Running`, so
-  the state check stands in the worker: a kept task whose wait is open is never claimed.
+  the state check stands in the worker: the walk calls `claim` for no row it read `Waiting`, and a row that left
+  `Pending` inside the pass is judged by `claim`'s own read.
 - A grant here is the grant of `claim` as it stands: one commit that raises the fencing token, sets a new expiry
   one term ahead and stores the task `Running`. The waking pass that follows is the landed one, so the run starts
   behind `claim`, `reconcile_task` and `wake_context`, in that order, with a fresh wait rule and a fresh run id.
@@ -48,9 +51,10 @@ is live at its expiry, as in `claim`.
   answered `Unavailable` each end the walk of the cursor.
 - A task leaves the list for good when it is removed. A task whose kept lease expired is listed by the work queue
   from the next millisecond, so the page read of the same or the next pass finds it.
-- The cost in port calls: each seeking pass makes one point read of the task's row for each kept task, ahead of
-  its page read. A kept task stays at most until its kept lease expires, which is at most one lease term behind
-  its last grant or renewal.
+- The cost in port calls: each seeking pass makes at most one point read of the task's row for each entry its
+  walk reaches, ahead of its page read. A kept task leaves the list at the first seeking pass that reads its row
+  past its kept lease's expiry, which is at most one lease term behind its last grant or renewal; until then the
+  walk claims it only under that lease.
 
 **What a caller sees.** `Worker::pass` answers `Claimed` in the seeking pass that takes the settling arrival in,
 where before it answered `Idle` until the store's clock passed the kept lease's expiry. Behind a completion that
@@ -102,12 +106,14 @@ a parked task's next run start within the passes of one take-in and one wake, no
 **The forms weighed.** A park that stores no expiry lets every worker claim at once and needs no memory, but it
 changes what #174's entry says a park keeps ("every other field as read, its holder, expiry and token among
 them") and what a parked task's lease means to `claim`; it is not taken. A walk that calls `claim` for every kept
-task without a read would grant a `Waiting` task, and a walk that reads the store's clock a second time costs one
-port call a pass and breaks the worker's rule of one reading. A refused claim keeps the task: a claim of a row
+task without a read would grant a `Waiting` task, and a walk that reads the store's clock once more costs one
+port call a pass; the walk judges by the pass's reading, as the worker's renewal and deadline checks do. A refused
+claim keeps the task: a claim of a row
 that read `Pending` under this worker's live lease is refused where the row moved inside the pass (`Contended`
 past the kernel's plans, or a cancel or a takeover that the next read shows), or where a token or an expiry
-cannot rise, and keeping the task costs one read and at most one refused claim in each seeking pass until its
-kept lease expires, and loses no wake. No check removes a task's earlier entry before the task enters again.
+cannot rise, and keeping the task costs one read and at most one refused claim for each of its entries in each
+seeking pass until its kept lease expires, and loses no wake. No check removes a task's earlier entry before the
+task enters again.
 
 **The cases.** Three cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the change, each with the
 store's clock moved by a step drawn from the seed ahead of each pass, so a count of passes is a count of store
@@ -117,8 +123,9 @@ while the wait is open; it parks a task `Pending` behind a settlement inside its
 pass; and it claims a settled task at the kept lease's expiry, where the work queue does not list it yet.
 `worker_keeps_a_task_it_parked_across_a_busy_store` holds the failed read, the `Contended` claim and the grant
 whose answer is lost. `task_outside_its_workers_kept_list_waits_for_the_expiry` holds a list of one page with one
-task more parked, a kept task whose lease expired while it stood `Waiting`, and a task that another worker took
-over behind the expiry, which the walk reads once and claims by no call. The leg of a tool wait with no job in
+task more parked, where a settled task kept behind a `Waiting` one is claimed while that one stays kept, a kept
+task whose lease expired while it stood `Waiting`, and a task that another worker took over behind the expiry,
+which the walk reads once and claims by no call. The leg of a tool wait with no job in
 `acceptance::p5::fresh_session_finishes_after_a_worker_kill` asserted that the pass behind the tool's result was
 `Idle` while the parked run's lease stood; by the sentence of #174's entry quoted above it now asserts that the
 pass claims the task, which stands `Running`.

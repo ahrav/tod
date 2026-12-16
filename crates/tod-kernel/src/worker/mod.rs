@@ -293,9 +293,10 @@ impl Worker {
         self.stop();
         self.take_in();
         let page = self.limits.page;
+        // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let after = self.claim_after.take();
-        if let Some(found) = self.claim_kept(now) {
-            return found;
+        if let Some(ended) = self.claim_kept(now) {
+            return ended;
         }
         let Ok(listed) = self.claimable_page(after.as_ref()) else {
             return (Phase::Seeking, PassKind::Idle);
