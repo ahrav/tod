@@ -12,7 +12,7 @@ The seam below is the one the wired gate's and the endpoints' changes build on, 
   eight workers in a second and answers a `Serving`, so the entry settles its start between the two. A dropped
   `Serving` sets its workers' stop flag, makes one wake connection for each worker, and joins the workers where
   every wake connects.
-- The bind site admits `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` alone and answers
+- The bind site admits `127/8`, `10/8`, `172.16/12` and `192.168/16` alone and answers
   `ListenerError::Address` for every other address, `0.0.0.0`, every IPv6 address and a public one among them.
   Where the gate is unwired it binds `127.0.0.1` at the given port whatever the address (R16), and a port of 0
   binds a port the system picks. It is the one bind call of the workspace's sources.

@@ -138,8 +138,8 @@ impl Listener {
     ///
     /// # Errors
     ///
-    /// [`ListenerError::Address`] for an address outside `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12` and
-    /// `192.168.0.0/16`, and [`ListenerError::Bind`] for a bind that fails.
+    /// `bind` returns [`ListenerError::Address`] when `address` falls outside all four IPv4 ranges: `127/8`,
+    /// `10/8`, `172.16/12`, and `192.168/16`, and [`ListenerError::Bind`] for a bind that fails.
     pub fn bind(self, address: IpAddr, port: u16) -> Result<Bound, ListenerError> {
         let asked = match address {
             IpAddr::V4(asked) if asked.is_loopback() || asked.is_private() => asked,

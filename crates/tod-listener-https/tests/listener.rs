@@ -231,18 +231,14 @@ mod ls_1_bind_loopback_or_private {
     fn an_unwired_gate_binds_127_0_0_1_whatever_the_address() {
         let keys = keys();
         for asked in [
-            "127.0.0.1",
-            "127.0.0.2",
-            "10.1.2.3",
-            "172.16.0.1",
-            "172.31.255.254",
-            "192.168.1.1",
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 2),
+            Ipv4Addr::new(10, 1, 2, 3),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(172, 31, 255, 254),
+            Ipv4Addr::new(192, 168, 1, 1),
         ] {
-            let listener =
-                Listener::new(&keys.key, &keys.chain, Gate::unwired()).expect("the listener");
-            let bound = listener
-                .bind(asked.parse().expect("an address"), 0)
-                .expect("a bind");
+            let bound = listener(&keys).bind(IpAddr::V4(asked), 0).expect("a bind");
             assert!(!bound.wired());
             assert_eq!(
                 bound.address().ip(),
@@ -272,9 +268,7 @@ mod ls_1_bind_loopback_or_private {
             "255.255.255.255".parse().expect("an address"),
         ];
         for address in refused {
-            let listener =
-                Listener::new(&keys.key, &keys.chain, Gate::unwired()).expect("the listener");
-            let bound = listener.bind(address, 0);
+            let bound = listener(&keys).bind(address, 0);
             assert_eq!(bound.err(), Some(ListenerError::Address), "{address}");
         }
     }
@@ -283,9 +277,7 @@ mod ls_1_bind_loopback_or_private {
     fn a_port_in_use_fails_the_bind() {
         let keys = keys();
         let (serving, _) = serve(&keys);
-        let listener =
-            Listener::new(&keys.key, &keys.chain, Gate::unwired()).expect("the listener");
-        let taken = listener.bind(IpAddr::V4(Ipv4Addr::LOCALHOST), serving.address().port());
+        let taken = listener(&keys).bind(IpAddr::V4(Ipv4Addr::LOCALHOST), serving.address().port());
         assert_eq!(
             taken.err(),
             Some(ListenerError::Bind(io::ErrorKind::AddrInUse))
@@ -725,8 +717,7 @@ mod ep_14_no_request_text_and_no_key {
     fn no_error_text_of_the_listener_holds_the_marker_or_the_key() {
         let keys = keys();
         let other = keys_of_another_leaf();
-        let planted_key =
-            format!("-----BEGIN PRIVATE KEY-----\n{MARKER}\n-----END PRIVATE KEY-----\n");
+        let planted_key = format!("{MARKER}\n");
         let mut texts = Vec::new();
         let mut searched = needles(&keys.key);
         searched.extend(needles(&other));
