@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::hold::{self, HOLD_DEFAULT_MS, HOLD_MS};
+use crate::hold::{self, ASK_AGAIN, HOLD_DEFAULT_MS, HOLD_MS, OP_ARGS};
 use crate::pace::{LOAD_STOP, PROBE_STOP, STAY_MS, SYNC_LOAD, Stat};
 use crate::{
     Cut, HostEnd, Plan, RACES, STORES, Shape, differences, lines_of, new_run, number, racers,
@@ -289,15 +289,23 @@ pub fn hosts_load_one_store() {
 }
 
 /// Runs one command of the operator's binary on the root's stores and returns its exit status, its time and
-/// its standard error.
+/// its standard error. With `TOD_WHOLE_ASK_AGAIN` set, the command runs in the role `operator` of this test
+/// binary, whose record store handle asks again.
 fn command(root: &Path, word: &str, task: Option<&str>) -> (Option<i32>, Duration, String) {
     let started = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_tod"))
-        .arg(word)
-        .arg(root.join(STORES))
-        .args(task)
-        .output()
-        .expect("the operator's binary runs");
+    let mut command = if std::env::var_os(ASK_AGAIN).is_some() {
+        let words: Vec<&str> = std::iter::once(word).chain(task).collect();
+        let mut role = Command::new(std::env::current_exe().expect("the test binary's path"));
+        role.env(crate::ROLE, "operator")
+            .env(crate::ROOT, root)
+            .env(OP_ARGS, words.join(" "));
+        role
+    } else {
+        let mut binary = Command::new(env!("CARGO_BIN_EXE_tod"));
+        binary.arg(word).arg(root.join(STORES)).args(task);
+        binary
+    };
+    let output = command.output().expect("the operator's command runs");
     let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     (output.status.code(), started.elapsed(), said)
 }
@@ -439,8 +447,8 @@ fn paused(root: &Path) -> String {
 /// case then gives `tod pause`, `tod resume` and `tod cancel` of the parked task, each first under a hold of
 /// the store's write lock and then with the lock free. For each command under a hold it prints the status,
 /// the time, the line on standard error, the store's digest before the hold, at the release and after it,
-/// and what `tod status` reads of the pause under the hold and after it. The case fails where a command
-/// under a hold answers another status than 0.
+/// and what `tod status` reads of the pause before the hold, behind the command and behind the release.
+/// The case fails where a command under a hold answers another status than 0.
 pub fn operator_commands_under_a_held_lock() {
     let run = new_run();
     let shape = Shape {
@@ -468,7 +476,7 @@ pub fn operator_commands_under_a_held_lock() {
         println!(
             "under a hold of {} ms: tod {word} status {code:?} in {} ms, said {said:?}; digest before \
              {before}, at the release {at_release}, after {after}, unchanged {}; tod status read {read} \
-             before, {under} under the hold, {} after",
+             before, {under} behind the command, {} behind the release",
             held_for.as_millis(),
             took.as_millis(),
             before == at_release && before == after,
@@ -485,4 +493,10 @@ pub fn operator_commands_under_a_held_lock() {
         );
     }
     assert_eq!(failed, 0, "each command under a hold answers status 0");
+    let cancelled = report(&root, shape);
+    let tasks = cancelled.iter().find(|line| line.starts_with("tasks "));
+    assert!(
+        tasks.is_some_and(|line| line.ends_with("cancelled=1")),
+        "the parked task is cancelled once: {tasks:?}"
+    );
 }

@@ -28,7 +28,7 @@ use tod_runner_child::Launch;
 use tod_store_sqlite::system_clock;
 
 use crate::fixture::completion_key;
-use crate::hold::HoldRule;
+use crate::hold::{self, HoldRule};
 use crate::pace::{self, IDLE_MS, STAY_MS, Tally};
 use crate::sites::{Sited, Sites};
 use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
@@ -214,6 +214,7 @@ pub fn run(root: &Path) -> i32 {
         }
         None => records,
     };
+    let records = hold::asking_again(records);
     let (store, blobs) = (Arc::new(records), Arc::new(blobs));
     let records: Arc<dyn RecordStore> = store.clone();
     let nanos = SystemTime::now()

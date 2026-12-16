@@ -97,6 +97,9 @@ struct Inner {
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
+    /// The count of further starts a commit makes after a busy start. `asking_again` sets it, and it is 0
+    /// on every other handle.
+    again: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,9 +547,20 @@ impl SqliteStore {
                 last: 0,
                 meta,
                 fault: None,
+                again: 0,
             }),
             clock,
         }
+    }
+
+    /// A commit of the returned handle whose `BEGIN IMMEDIATE` fails busy and begins nothing starts again,
+    /// up to `rounds` further times, and returns `Unavailable` once the last start fails busy. Each start
+    /// waits for the write lock under the connection's busy rule, so a commit's longest wait for the lock is
+    /// `rounds + 1` times that rule's wait.
+    #[must_use]
+    pub fn asking_again(self, rounds: u32) -> Self {
+        self.raw().again = rounds;
+        self
     }
 
     fn raw(&self) -> MutexGuard<'_, Inner> {
