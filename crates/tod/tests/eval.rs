@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use tod_sim::eval::replay::{Memory, read_directory, summary};
@@ -13,8 +12,8 @@ fn cases_dir() -> PathBuf {
 }
 
 fn memory() -> Memory {
-    let value = std::env::var_os("TOD_MEMORY");
-    let memory = Memory::of(value.as_deref().map(OsStr::as_encoded_bytes));
+    let value = std::env::var_os("TOD_MEMORY").map(|value| value.to_string_lossy().into_owned());
+    let memory = Memory::of(value.as_deref().map(str::as_bytes));
     memory.unwrap_or_else(|refusal| panic!("{refusal}"))
 }
 

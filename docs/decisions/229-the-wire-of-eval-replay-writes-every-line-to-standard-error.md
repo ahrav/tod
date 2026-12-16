@@ -66,10 +66,11 @@ the figures of its result lines, and with one test thread a write to standard ou
 line `test eval::replay ... ok`, so the grader refuses the run. Standard error keeps the case lines whole at
 one test thread and at several.
 
-**The two variables (F2).** `TOD_MEMORY` resolves in the rig, as `replay::Memory::of` over the variable's bytes
-(`OsStr::as_encoded_bytes`) or `None` where it is unset: unset reads as `reset`, the bytes `reset`, `frozen` and
-`updating` read as their word, and every other value, the empty one included, is refused with `TOD_MEMORY=` and
-its lossy text in Rust's debug form. `TOD_CASES` resolves in `crates/tod/tests/eval.rs`: unset replays
+**The two variables (F2).** `TOD_MEMORY` resolves in the rig, as `replay::Memory::of` over the bytes of the
+variable's lossy text (`OsStr::to_string_lossy`, taken in the test file where the variable is read) or `None`
+where it is unset: unset reads as `reset`, the bytes `reset`, `frozen` and `updating` read as their word, and
+every other value, the empty one included, is refused with `TOD_MEMORY=` and its lossy text in Rust's debug
+form, on every target. `TOD_CASES` resolves in `crates/tod/tests/eval.rs`: unset replays
 `tests/eval_cases`, resolved against the current directory at run time, which Cargo sets to the package's
 directory; a set value goes to `read_directory` as given, so the empty value reads as the empty path and is
 refused.
