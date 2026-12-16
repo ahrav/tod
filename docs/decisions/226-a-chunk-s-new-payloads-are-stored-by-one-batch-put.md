@@ -165,6 +165,12 @@ These landed sentences are read with the batch and keep their words:
 - The rule after a failed sync inside `COMMIT` (`38-after-a-failed-sync-inside-commit.md`) takes the batch as
   its unit: where the sync fails before the engine publishes the commit in the log's index, a read that starts
   afterwards reads the file without the batch's transaction, and a later recovery of the file may apply all of it.
+  Behind one failed log sync inside `COMMIT`, a retry on a new handle can acknowledge up to the 30 payloads of one
+  batch that no sync covered, where a run of single puts leaves one: the new handle's first-use sync covers no page
+  the kernel marked clean after the failure, and the batch's probes find every row and answer with no write. The
+  remedy, a recovery that makes the recovered rows durable or a fence that outlives the handle before a reopened
+  intake acknowledges a retry, is a ticket of its own under the stores' specification, with this window as its
+  case, ahead of the deploying ticket.
 - The error kinds' "the call took no effect" (`crates/tod-core/src/port_error.rs`), for a batch, speaks of the
   step that failed (Q22); a clause in the kinds' own text waits for a recorded ruling.
 - In "The footprint takes the mix in as intake will, and its counting rule"
