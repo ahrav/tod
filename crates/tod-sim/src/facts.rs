@@ -60,17 +60,15 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
         }
     }
     for (entry, task) in standing {
-        let start = paths.starts.get(&task);
-        let bound = |event: &EventId| {
-            after
-                .event(*event)
-                .is_some_and(|held| held.task == Some(task))
-        };
-        let ends = match causal_root(after, entry) {
-            Ok(Root::Record(Key::Event(event))) => start == Some(&event) && bound(&event),
-            _ => false,
-        };
-        if !ends {
+        let root = paths
+            .starts
+            .get(&task)
+            .map(|event| Root::Record(Key::Event(*event)));
+        let owner = paths
+            .starts
+            .get(&task)
+            .and_then(|event| after.event(*event)?.task);
+        if causal_root(after, entry).ok() != root || owner != Some(task) {
             let concern = Concern::Key(Key::TraceEntry(entry));
             violations.push(Violation::new(NAME, "I11.W7", concern));
         }
