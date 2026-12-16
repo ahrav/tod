@@ -17,6 +17,7 @@ pub const I3_SHAPE: Shape = Shape {
     goal_pair: false,
     cancel: false,
     probe: false,
+    operator: false,
     waits: Waits {
         rows: Rows::Waits,
         ahead: false,
