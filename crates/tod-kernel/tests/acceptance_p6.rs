@@ -2669,6 +2669,7 @@ mod acceptance {
             let lease = kernel.claim(task).unwrap();
             let propose = |lease: &Lease, target: Key, payload: Vec<u8>| {
                 let (reads, gets) = (world.store.gets().len(), locked(&rig.blobs.gets).clone());
+                let tries = world.store.commit_attempts().len();
                 let answer = kernel.propose_change(lease, ChangeRequest::new(target, payload));
                 assert_eq!(
                     world.store.gets()[reads..],
@@ -2676,6 +2677,17 @@ mod acceptance {
                     "a proposal makes one RecordStore::get, of its lease's task key, and no other"
                 );
                 assert_eq!(*locked(&rig.blobs.gets), gets, "a proposal reads no blob");
+                let fenced = [Err(CommitError::Fenced(lease.task))];
+                let want: &[_] = if answer == Err(KernelError::LeaseLost) {
+                    &fenced
+                } else {
+                    &[]
+                };
+                assert_eq!(
+                    world.store.commit_attempts()[tries..],
+                    *want,
+                    "a proposal attempts no commit but a stale lease's one fence, refused"
+                );
                 answer
             };
             let payload = |target: &Key| format!("widen {target:?} {}", world.draw()).into_bytes();
