@@ -47,6 +47,12 @@ mod acceptance {
     mod p9 {
         use std::path::{Path, PathBuf};
 
+        const SCRIPTED: [&str; 3] = [
+            r#"tod-verdict {"case": "dev-d0", "verdict": "new"}"#,
+            r#"tod-verdict {"case": "dev-q0", "verdict": "quiet"}"#,
+            r#"tod-verdict {"case": "dev-r0", "verdict": "repeat"}"#,
+        ];
+
         fn dir() -> PathBuf {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/eval_cases")
         }
@@ -58,7 +64,7 @@ mod acceptance {
             use tod_sim::eval::replay::{Memory, Replayed, read_directory};
             use tod_sim::eval::version::{Condition, Design, DoNothing, Scripted, Version};
 
-            use super::dir;
+            use super::{SCRIPTED, dir};
 
             const MEMORY: &[u8] = b"[\"nightly run of cedar: test export_csv fails\"]\n";
 
@@ -105,12 +111,7 @@ mod acceptance {
 
             #[test]
             fn the_scripted_version_judges_each_fixture_in_id_order() {
-                let lines = [
-                    r#"tod-verdict {"case": "dev-d0", "verdict": "new"}"#,
-                    r#"tod-verdict {"case": "dev-q0", "verdict": "quiet"}"#,
-                    r#"tod-verdict {"case": "dev-r0", "verdict": "repeat"}"#,
-                ];
-                replayed(&Scripted::MatchKnown, &lines);
+                replayed(&Scripted::MatchKnown, &SCRIPTED);
             }
 
             #[test]
@@ -147,7 +148,7 @@ mod acceptance {
             use std::path::Path;
             use std::process::{Command, Output};
 
-            use super::dir;
+            use super::{SCRIPTED, dir};
 
             const REPLAY: &str = "eval::replay";
             const SIBLING: &str =
@@ -220,11 +221,6 @@ mod acceptance {
 
             #[test]
             fn the_sibling_writes_its_verdict_lines_and_summary_to_standard_error() {
-                let lines = [
-                    r#"tod-verdict {"case": "dev-d0", "verdict": "new"}"#,
-                    r#"tod-verdict {"case": "dev-q0", "verdict": "quiet"}"#,
-                    r#"tod-verdict {"case": "dev-r0", "verdict": "repeat"}"#,
-                ];
                 let dir = dir();
                 for threads in [1, 2] {
                     for word in ["reset", "frozen", "updating"] {
@@ -232,7 +228,7 @@ mod acceptance {
                             "eval::replay: dir={dir:?} memory={word} cases=3 judged=3 unreplayable=0"
                         );
                         let vars = Some((dir.as_path(), word));
-                        ends_zero((SIBLING, threads), vars, &lines, &summary);
+                        ends_zero((SIBLING, threads), vars, &SCRIPTED, &summary);
                     }
                 }
             }
