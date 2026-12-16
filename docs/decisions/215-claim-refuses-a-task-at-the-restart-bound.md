@@ -36,6 +36,14 @@ cost is one refused claim, and a later refusal makes three gets and one clock re
 `215-claim-refuses-under-the-store-s-pause.md` prices it. A later stand of the same task, at a higher token behind
 a step and eight more grants, takes another note.
 
+**The amendment of A4 and R8.** Acceptance line A4 of the ticket ("answers `Paused` and writes nothing") and its
+rule R8 ("is refused and changes nothing") hold as written for every claim but one. A claim of a task at the
+restart bound that loses to a pause committed between its read of the store's row and its note's commit answers
+`Paused` and commits no record, and the restart alert's fixed text may stand once in the blob store of the task's
+compartment with no record that names it, because the alert's text is put ahead of the guarded commit (CL-11,
+CL-12) and the two stores share no transaction. That blob is the one that the next restart alert of that
+compartment stores again. The decision panel ruled this amendment on 16 December 2026.
+
 **Where the note cannot be written.** A failed blob put or note lookup answers `Unavailable`, an id past the id
 range `OutOfRange`, and a note's commit that conflicts on every attempt `Contended`; each grants nothing, and the
 task row is unchanged. The limit that follows: on #82's worker, a task at the bound at the head of the claimable
