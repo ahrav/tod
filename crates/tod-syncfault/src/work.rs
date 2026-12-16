@@ -289,6 +289,15 @@ impl Store for Records {
         if let Some(script) = split(long("r", 740, ["r1001", "r1002"]), phase) {
             return script;
         }
+        if variant() == "whole" {
+            // Every sync passes. The first process ends with its handle open, so a log of several
+            // megabytes stands whole on the device when the second process opens the store.
+            return if phase == "first" {
+                vec![Create, Op::Fill(900)]
+            } else {
+                vec![Open, Put("r101"), Put("r102")]
+            };
+        }
         if variant() == "rewrite" && phase == "first" {
             // One handle. The first automatic checkpoint grows the store file and syncs it; the second
             // one, behind the rewrites, copies pages of records the first one wrote.
@@ -425,6 +434,20 @@ impl Store for Blobs {
             } else {
                 let late = [Put("c1:p5001"), Put("c1:p5002"), Put("c1:p5003")];
                 [Open, Put("c1:big5000")].into_iter().chain(late).collect()
+            };
+        }
+        if variant() == "whole" {
+            // Every sync passes. The two large payloads give the compartment's log several megabytes,
+            // which stand whole on the device when the second process opens the store.
+            return if phase == "first" {
+                let large = [Put("c1:big2"), Put("c1:big3")];
+                [Create, Put("c1:p1")]
+                    .into_iter()
+                    .chain(large)
+                    .chain([Put("c1:p4")])
+                    .collect()
+            } else {
+                vec![Open, Put("c1:p101"), Put("c1:p102")]
             };
         }
         if variant() == "getter" && phase != "first" {
@@ -566,6 +589,15 @@ impl Store for Spool {
                     Put("a5002"),
                     Put("a5003"),
                 ]
+            };
+        }
+        if variant() == "whole" {
+            // Every sync passes. The first process ends with its handle open, so a log of several
+            // megabytes stands whole on the device when the second process opens the spool.
+            return if phase == "first" {
+                vec![Create, Op::Fill(900)]
+            } else {
+                vec![Open, Put("a101"), Put("a102"), Put("k101")]
             };
         }
         if variant() == "torn" && phase == "first" {
@@ -1238,7 +1270,7 @@ fn held<S: Store>(dir: &Path) -> ! {
 fn base(store: &str) -> &str {
     for kind in [
         "popener", "pwriter", "reader", "writer", "plain", "opener", "process", "rewrite", "torn",
-        "getter", "restart", "closer", "prefix", "idle", "onward",
+        "getter", "restart", "closer", "prefix", "idle", "onward", "whole",
     ] {
         if let Some(short) = store
             .strip_suffix(kind)
