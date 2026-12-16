@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
@@ -26,6 +27,8 @@ use tod_core::records::{
 };
 use tod_core::run::RunReply;
 
+use crate::pace::Tally;
+
 pub struct Sites {
     /// `true` from a commit whose one put is a source cursor to the next commit.
     idle: AtomicBool,
@@ -37,6 +40,7 @@ pub struct Sites {
     refuse_spend: Option<u64>,
     spends: AtomicU64,
     log: Mutex<File>,
+    pub tally: Tally,
 }
 
 impl Sites {
@@ -62,6 +66,7 @@ impl Sites {
             refuse_spend,
             spends: AtomicU64::new(0),
             log: Mutex::new(log),
+            tally: Tally::new(),
         })
     }
 
@@ -97,29 +102,44 @@ impl<T: ?Sized> Sited<T> {
     }
 }
 
+impl Sited<dyn RecordStore> {
+    /// Times one read for the host's tally.
+    fn read<R>(
+        &self,
+        call: impl FnOnce(&dyn RecordStore) -> Result<R, PortError>,
+    ) -> Result<R, PortError> {
+        let started = Instant::now();
+        let answer = call(&*self.inner);
+        self.sites
+            .tally
+            .call("read", started.elapsed(), answer.is_err());
+        answer
+    }
+}
+
 impl RecordStore for Sited<dyn RecordStore> {
     fn max_version(&self) -> u64 {
         self.inner.max_version()
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
-        self.inner.now()
+        self.read(|store| store.now())
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.inner.get(key)
+        self.read(|store| store.get(key))
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-        self.inner.scan(kind)
+        self.read(|store| store.scan(kind))
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-        self.inner.event_by_delivery(delivery)
+        self.read(|store| store.event_by_delivery(delivery))
     }
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-        self.inner.pending_event_summary(source)
+        self.read(|store| store.pending_event_summary(source))
     }
 
     fn pending_events_by_correlation(
@@ -128,8 +148,7 @@ impl RecordStore for Sited<dyn RecordStore> {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.inner
-            .pending_events_by_correlation(correlation, after, limit)
+        self.read(|store| store.pending_events_by_correlation(correlation, after, limit))
     }
 
     fn open_waits_of_task(
@@ -138,7 +157,7 @@ impl RecordStore for Sited<dyn RecordStore> {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.inner.open_waits_of_task(task, after, limit)
+        self.read(|store| store.open_waits_of_task(task, after, limit))
     }
 
     fn records_with(
@@ -147,7 +166,7 @@ impl RecordStore for Sited<dyn RecordStore> {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.inner.records_with(entry, after, limit)
+        self.read(|store| store.records_with(entry, after, limit))
     }
 
     fn records_due(
@@ -157,7 +176,7 @@ impl RecordStore for Sited<dyn RecordStore> {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.inner.records_due(index, through, after, limit)
+        self.read(|store| store.records_due(index, through, after, limit))
     }
 
     /// A commit whose one put is a source cursor and the acknowledgement behind it pass no site: a seeking
@@ -166,8 +185,13 @@ impl RecordStore for Sited<dyn RecordStore> {
         let puts = transaction.puts();
         let idle = puts.len() == 1 && matches!(puts[0].key(), Key::SourceCursor(_));
         self.sites.idle.store(idle, Ordering::SeqCst);
+        let started = Instant::now();
         if idle {
-            return self.inner.commit(transaction);
+            let answer = self.inner.commit(transaction);
+            self.sites
+                .tally
+                .commit("cursor", started.elapsed(), &answer);
+            return answer;
         }
         if puts.len() == 1 && matches!(puts[0].key(), Key::Spend(_)) {
             let nth = self.sites.spends.fetch_add(1, Ordering::SeqCst) + 1;
@@ -180,7 +204,17 @@ impl RecordStore for Sited<dyn RecordStore> {
             .iter()
             .map(|put| format!("{:?}", put.key().kind()))
             .collect();
-        let answer = self.around("records.commit", |store| store.commit(transaction));
+        self.sites.pass("records.commit:before");
+        let started = Instant::now();
+        let answer = self.inner.commit(transaction);
+        let took = started.elapsed();
+        self.sites.pass("records.commit:after");
+        let class = if kinds.is_empty() {
+            "guards".to_owned()
+        } else {
+            kinds.join("+")
+        };
+        self.sites.tally.commit(&class, took, &answer);
         if let Err(error) = &answer {
             eprintln!("host: a commit of {kinds:?} answered {error:?}");
         }

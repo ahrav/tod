@@ -1,9 +1,13 @@
 #![cfg(target_os = "linux")]
 
+#[path = "whole/crowd.rs"]
+mod crowd;
 #[path = "whole/fixture.rs"]
 mod fixture;
 #[path = "whole/host.rs"]
 mod host;
+#[path = "whole/pace.rs"]
+mod pace;
 #[path = "whole/peer.rs"]
 mod peer;
 #[path = "whole/sites.rs"]
@@ -1164,8 +1168,14 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 14] = [
+const CASES: [Case; 16] = [
     ("clean_run_settles", false, clean_run_settles),
+    ("hosts_load_one_store", true, crowd::hosts_load_one_store),
+    (
+        "operator_commands_beside_hosts",
+        true,
+        crowd::operator_commands_beside_hosts,
+    ),
     (
         "a_lost_submit_is_made_again",
         true,
@@ -1241,6 +1251,7 @@ fn main() {
             Some("host") => std::process::exit(host::run(&root)),
             Some("create") => fixture::create(&root),
             Some("feed") => fixture::feed(&root),
+            Some("probe") => pace::probe(&root),
             Some("report") => fixture::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),
