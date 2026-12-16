@@ -142,14 +142,14 @@ mod plan {
             ..crate::ALL_WORDS_SHAPE
         };
         let shapes = [
-            (I2_SHAPE, I2),
-            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS),
-            (by_cohort, "plan::early_first_by_cohort"),
-            (waits::I3_SHAPE, waits::I3),
-            (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
-            (waits::I6_STALE_SHAPE, waits::I6_STALE),
+            (I2_SHAPE, I2, 2, 1),
+            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS, 2, 1),
+            (by_cohort, "plan::early_first_by_cohort", 2, 1),
+            (waits::I3_SHAPE, waits::I3, 0, 0),
+            (waits::I6_CRASH_SHAPE, waits::I6_CRASH, 0, 0),
+            (waits::I6_STALE_SHAPE, waits::I6_STALE, 0, 1),
         ];
-        for (shape, case) in shapes {
+        for (shape, case, goal_tasks, cancel_set) in shapes {
             let mut forced_rows = BTreeSet::new();
             for seed in 0..64 {
                 let plan = TaskPlan::new(&shape, case, seed);
@@ -242,9 +242,15 @@ mod plan {
                     if shape.goal_pair { 2 } else { 0 },
                     "{at}"
                 );
+                assert_eq!(
+                    goals.clone().count(),
+                    goal_tasks,
+                    "{at}: goal-serving tasks"
+                );
                 assert!(goals.clone().all(|task| !task.cancelled), "{at}");
                 let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
                 assert_eq!(cancelled, usize::from(shape.cancel), "{at}");
+                assert_eq!(cancelled, cancel_set, "{at}: cancelled tasks");
             }
             let expected_rows: BTreeSet<bool> = match shape.waits.early_first {
                 true if shape.profile.all_words => [true].into(),
@@ -785,6 +791,8 @@ mod witness {
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
     const ORACLE_SEED: u64 = 0;
     const FAULT_SEED: u64 = 7;
+    /// Each case of `tasks::cases()` must meet a fault inside a verb at seed 15.
+    const HELD_FAULT_SEED: u64 = 15;
 
     /// The names of the cases whose run at the oracle seed with the oracle off holds a premise or an accepted
     /// count. A run with the oracle off judges nothing, so both maps of its report are empty.
@@ -815,6 +823,7 @@ mod witness {
             engine::FAILED_STORE_READ,
             engine::FAILED_ACK,
         ];
+        let held = crate::tasks::cases();
         for case in crate::cases() {
             let mut faulted = Vec::new();
             for seed in (FAULT_SEED..64).step_by(8) {
@@ -857,6 +866,13 @@ mod witness {
                 "{}: no fault inside a verb at the seeds of cohort 7",
                 case.name
             );
+            if held.iter().any(|held| held.name == case.name) {
+                assert!(
+                    faulted.contains(&HELD_FAULT_SEED),
+                    "{}: no fault inside a verb at seed {HELD_FAULT_SEED}, one at the seeds {faulted:?}",
+                    case.name
+                );
+            }
         }
     }
 
