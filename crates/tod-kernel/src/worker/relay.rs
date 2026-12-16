@@ -207,3 +207,33 @@ const fn map(
         | KernelError::Trace(_) => Ok(RunRefusal::Invalid),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tod_core::run::RunRefusal;
+
+    use super::map;
+    use crate::KernelError;
+
+    /// `Paused` and `RestartBound` are answers of `claim`, which no relayed verb calls. `map` sorts both with
+    /// `LeaseHeld`, as `RunRefusal::Invalid`, whatever the turn settles or dispatched.
+    #[test]
+    fn map_sorts_the_two_refusals_of_claim_with_lease_held() {
+        let claims = [
+            KernelError::LeaseHeld,
+            KernelError::Paused,
+            KernelError::RestartBound,
+        ];
+        for error in claims {
+            for settling in [false, true] {
+                for dispatched in [false, true] {
+                    assert_eq!(
+                        map(&error, settling, dispatched),
+                        Ok(RunRefusal::Invalid),
+                        "{error:?}, settling {settling}, dispatched {dispatched}"
+                    );
+                }
+            }
+        }
+    }
+}

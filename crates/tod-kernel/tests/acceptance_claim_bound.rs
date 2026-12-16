@@ -9,14 +9,16 @@ use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, IndexEntry, PageLimit, PendingSummary, Record,
     RecordKind, RecordStore, Transaction, Versioned,
 };
+use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Alert, AlertKind, CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId,
-    FencingToken, Key, Note, NoteId, Scope, ScopeId, Serves, SourceId, Task, TaskId, TaskState,
-    Timestamp, WorkerId,
+    FencingToken, Key, Note, NoteId, Scope, ScopeId, Serves, SourceId, Statement, Task, TaskId,
+    TaskState, Timestamp, WorkerId,
 };
 use tod_core::verbs::{
-    EffectRequest, LEASE_TERM_MS, Lease, RESTART_BOUND, SettleOutcome, Settlement, Step, StepEnd,
+    EffectRequest, LEASE_TERM_MS, Lease, Question, RESTART_BOUND, SettleOutcome, Settlement, Step,
+    StepEnd, ToolRequest,
 };
 use tod_kernel::{Kernel, KernelError, StandingAlert};
 
@@ -394,10 +396,16 @@ impl Fx {
         );
     }
 
-    /// A task row of the rig's scope, stored as given: `Running` under another worker's lease that expired one
-    /// millisecond ago, at `token` and `count`, with no lease expiry where `half` is set.
+    /// `forged` creates a task in the rig's scope.
     fn forged(&self, token: u64, count: u32, half: bool) -> TaskId {
         let id = self.task();
+        self.forge(id, token, count, half);
+        id
+    }
+
+    /// `forge` sets task `id` to `Running` with another worker as lease holder. When `half` is false, `forge`
+    /// sets the expiry to one millisecond before the store's clock reading.
+    fn forge(&self, id: TaskId, token: u64, count: u32, half: bool) {
         let mut row = self.row(id).0;
         row.state = TaskState::Running;
         row.lease_holder = Some(WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap());
@@ -406,7 +414,6 @@ impl Fx {
         row.fencing_token = FencingToken::new(token).unwrap();
         row.grants_since_step = count;
         self.rig.put(Record::Task(row));
-        id
     }
 }
 
@@ -963,6 +970,14 @@ mod acceptance {
                 .expect("a served event");
             assert!(fx.row(task).0.exposed, "the read marks the task");
             let version = kept("a read mark", version);
+            let command = ToolRequest::new(vec![COMMAND_V1, 0]);
+            let called = fx.kernel.run_tool(&renewed, command);
+            assert!(called.is_ok(), "a tool call: {called:?}");
+            let version = kept("a tool call", version);
+            let question = Question::new(Statement::new("which build?").unwrap());
+            let asked = fx.kernel.ask_person(&renewed, question);
+            assert!(asked.is_ok(), "a question: {asked:?}");
+            let version = kept("a question", version);
             let wait = fx.rig.correlation();
             let deadline = fx.now().as_millis() + fx.draw(1, 1_000);
             let registered = fx.kernel.register_wait(&renewed, wait_on(wait, deadline));
@@ -976,6 +991,20 @@ mod acceptance {
                 "the settlement wakes the running task"
             );
             kept("a settlement", version);
+
+            let bound = fx.task();
+            let last = fx.grants(bound, RESTART_BOUND);
+            let renewed = fx.kernel.renew(&last).map(|lease| lease.token);
+            assert_eq!(
+                renewed,
+                Ok(last.token),
+                "the last grant's holder renews at the bound"
+            );
+            assert_eq!(
+                fx.row(bound).0.grants_since_step,
+                RESTART_BOUND,
+                "a renewal at the bound keeps the count"
+            );
         }
 
         #[test]
@@ -1017,10 +1046,15 @@ mod acceptance {
                 let forged = fx.forged(token, count, half);
                 let id = fx.alert(forged).id().unwrap();
                 let before = fx.row(forged);
-                let answer = fx.kernel.claim(forged);
+                let (answer, calls) = fx.measured(|| fx.kernel.claim(forged));
                 assert_eq!(fx.row(forged), before, "a refusal writes no task row");
                 let row = format!("token {token}, count {count}, half lease {half}");
                 assert_eq!(answer, Err(want.clone()), "{row}");
+                let clock = usize::from(want != KernelError::NotLeased);
+                assert_eq!(
+                    calls.clock_reads, clock,
+                    "{row}: half a lease answers ahead of the clock read"
+                );
                 let noted = fx.note(id).is_some();
                 assert_eq!(noted, want == KernelError::RestartBound, "{row}: the note");
             }
@@ -1028,6 +1062,34 @@ mod acceptance {
                 fx.note(id).is_some(),
                 "the holder's refusal writes the note"
             );
+
+            let done = fx.forged(8, bound, true);
+            let mut row = fx.row(done).0;
+            row.state = TaskState::Done;
+            fx.rig.put(Record::Task(row));
+            let (_, calls) = fx.measured(|| fx.refused(done, KernelError::IllegalTransition));
+            assert_eq!(
+                calls.clock_reads, 0,
+                "a done task answers ahead of half a lease and of the clock read"
+            );
+
+            let (below, at_bound) = (fx.task(), fx.task());
+            let latest = Timestamp::from_millis(u64::MAX - LEASE_TERM_MS);
+            fx.rig.observer().set(latest);
+            assert_eq!(fx.now(), latest, "a clock at which no lease's expiry fits");
+            let rows = [
+                (below, bound - 1, KernelError::OutOfRange),
+                (at_bound, bound, KernelError::RestartBound),
+            ];
+            for (task, count, want) in rows {
+                fx.forge(task, 8, count, false);
+                let id = fx.alert(task).id().unwrap();
+                let answer = fx.kernel.claim(task);
+                let row = format!("count {count} at the latest clock");
+                assert_eq!(answer, Err(want.clone()), "{row}");
+                let noted = fx.note(id).is_some();
+                assert_eq!(noted, want == KernelError::RestartBound, "{row}: the note");
+            }
         }
 
         #[test]
@@ -1237,7 +1299,11 @@ mod acceptance {
                 (TaskState::Cancelled, RESTART_BOUND),
                 "the cancel keeps the count"
             );
-            fx.refused(expired, KernelError::IllegalTransition);
+            let (_, calls) = fx.measured(|| fx.refused(expired, KernelError::IllegalTransition));
+            assert_eq!(
+                calls.clock_reads, 0,
+                "a cancelled task answers ahead of the clock read"
+            );
             assert_eq!(fx.kernel.cancel_task(live), Ok(()));
 
             let counts = [RESTART_BOUND, RESTART_BOUND + 1, u32::MAX];

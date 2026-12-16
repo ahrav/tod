@@ -788,8 +788,17 @@ mod tests {
         WorkerId,
     };
 
-    use super::Reach;
+    use super::{Reach, is_refusal};
     use crate::{Kernel, KernelError};
+
+    /// `plan_step` answers a refusal of its own plan under the task's version. `Paused` and `RestartBound` are
+    /// answers of `claim`, and `is_refusal` holds neither.
+    #[test]
+    fn is_refusal_holds_neither_refusal_of_claim() {
+        for error in [KernelError::Paused, KernelError::RestartBound] {
+            assert!(!is_refusal(&error), "{error:?}");
+        }
+    }
 
     /// A full page of pending events of one correlation id bound to another task, then one unbound: one page
     /// of the matching read finds no completion, and the read to the end finds the unbound event.

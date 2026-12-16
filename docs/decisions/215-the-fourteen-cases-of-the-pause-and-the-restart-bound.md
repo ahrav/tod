@@ -57,3 +57,13 @@ between two pages, answers `Unavailable` with nothing written for a page longer 
 cutoff, a row with no index time and a second page that repeats the first, and lists a task at the bound behind a
 full page of tasks below it. Case 14 reads one lookup of each stand's note in the first pass, in the page's order,
 and none in the second, and compares every note and every blob put across both passes.
+
+The probe of the pull request planted defects in a scratch copy, one at a time, and added these readings for the
+ones that turned no case red. Case 10 reads the count behind a tool call's commit and behind a question's commit,
+and reads a renewal under the last grant of a task at the bound, which is granted and keeps the count. Case 11
+reads that half a lease answers with no clock read; that a done task with half a lease answers `IllegalTransition`
+with no clock read; and, with the store's clock at the first time at which no lease's expiry fits, that a task
+below the bound answers `OutOfRange` while a task at the bound answers `RestartBound` and writes its note. Case 13
+reads that the cancelled task answers with no clock read. Two unit cases hold the sorts that no verb reaches:
+`is_refusal_holds_neither_refusal_of_claim` in the kernel's tasks module, and
+`map_sorts_the_two_refusals_of_claim_with_lease_held` in the worker's relay.
