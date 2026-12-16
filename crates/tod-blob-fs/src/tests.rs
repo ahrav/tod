@@ -3388,6 +3388,7 @@ mod directory_sync {
 
 mod first_use {
     use std::fs::{self, File};
+    use std::io::{ErrorKind, Read};
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::{FileExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
@@ -3399,13 +3400,14 @@ mod first_use {
 
     use rusqlite::config::DbConfig;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::limits::Limit;
     use rusqlite::{Connection, OpenFlags};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::records::{CompartmentId, ContentHash};
 
     use super::scratch::Scratch;
-    use super::{compartment, created, fresh, made_store, open, pragma, snapshot};
+    use super::{compartment, created, fresh, made_store, open, pragma};
     use crate::file::{open_file, sidecar};
     use crate::{Durability, ErrorClass, FsBlobStore, OpenError};
 
@@ -3413,6 +3415,12 @@ mod first_use {
     const A: &[u8] = b"the peer's payload A";
     const B: &[u8] = b"the peer's payload B";
     const BUSY: &str = "empty the compartment's log failed: busy error, code 5";
+    /// A case reads a file of at most `FILE` bytes whole, a cell of at most `CELL` bytes and fewer than `ROWS`
+    /// rows. The fixture's file and its log hold under 16 KiB each, its longest cell is a hash of 32 bytes and
+    /// an image holds at most 3 rows.
+    const FILE: u64 = 1 << 20;
+    const CELL: i32 = 1 << 16;
+    const ROWS: usize = 16;
 
     struct Peer {
         dir: Scratch,
@@ -3436,6 +3444,40 @@ mod first_use {
         let found = fs::symlink_metadata(sidecar(path, "-wal")).expect("read the log's entry");
         assert!(found.is_file(), "the log is a regular file");
         found.len()
+    }
+
+    /// `bounded` reads the regular file at `path` whole, at most `FILE` bytes; an absent file reads as `None`.
+    fn bounded(path: &Path) -> Option<Vec<u8>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return None,
+            Err(error) => panic!("open {path:?}: {error}"),
+        };
+        let found = file.metadata().expect("read the open file's entry");
+        let len = found.len();
+        assert!(
+            found.is_file() && len <= FILE,
+            "{path:?} holds {len} bytes: a case reads a regular file of at most {FILE} bytes"
+        );
+        let mut bytes = Vec::new();
+        file.take(FILE)
+            .read_to_end(&mut bytes)
+            .unwrap_or_else(|error| panic!("read {path:?}: {error}"));
+        Some(bytes)
+    }
+
+    /// `snapshot` reads the compartment's file at `path` and its log through `bounded`.
+    fn snapshot(path: &Path) -> [Option<Vec<u8>>; 2] {
+        let file = bounded(path);
+        assert!(file.is_some(), "the compartment's file stands at {path:?}");
+        [file, bounded(&sidecar(path, "-wal"))]
+    }
+
+    /// `capped` sets a reading connection's limit on the length of a cell to `CELL` bytes.
+    fn capped(connection: &Connection) {
+        connection
+            .set_limit(Limit::SQLITE_LIMIT_LENGTH, CELL)
+            .expect("set the reader's length limit");
     }
 
     /// The compartment file holds `STORED`; the WAL holds the peer's commits.
@@ -3522,6 +3564,7 @@ mod first_use {
         let wal = sidecar(&path, "-wal");
         fs::write(&wal, &log).expect("write the image's log");
         let connection = Connection::open(&path).expect("open the image");
+        capped(&connection);
         connection
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .expect("keep the image's files as written");
@@ -3530,21 +3573,24 @@ mod first_use {
             .expect("check the image");
         assert_eq!(check, "ok", "the image is whole");
         let mut statement = connection
-            .prepare("SELECT hash, data FROM blob ORDER BY hash")
+            .prepare(&format!(
+                "SELECT hash, data FROM blob ORDER BY hash LIMIT {ROWS}"
+            ))
             .expect("prepare the image's read");
-        let rows = statement
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .expect("read the image")
             .collect::<Result<_, _>>()
             .expect("read every row of the image");
+        assert!(rows.len() < ROWS, "the image holds {ROWS} rows or more");
         drop(statement);
         drop(connection);
         assert!(
-            fs::read(&path).is_ok_and(|kept| kept == file),
+            bounded(&path).is_some_and(|kept| kept == file),
             "the image's file keeps its bytes"
         );
         assert!(
-            fs::read(&wal).is_ok_and(|kept| kept == log),
+            bounded(&wal).is_some_and(|kept| kept == log),
             "the image's log keeps its bytes"
         );
         rows
@@ -3938,6 +3984,10 @@ mod first_use {
             .open(&name)
             .expect("open the log");
         let len = log.metadata().expect("read the log's length").len();
+        assert!(
+            len <= FILE,
+            "{name:?} holds {len} bytes: a case reads a log of at most {FILE} bytes"
+        );
         let mut bytes = vec![0; usize::try_from(len).expect("a log's length fits usize")];
         log.read_exact_at(&mut bytes, 0).expect("read the log");
         let at = bytes
@@ -3960,6 +4010,7 @@ mod first_use {
                 .expect("read B's row")
         };
         let fresh = open_file(&peer.path).expect("open a fresh connection");
+        capped(&fresh);
         assert_eq!(
             row(&fresh),
             changed,

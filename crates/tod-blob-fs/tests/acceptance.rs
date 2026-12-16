@@ -1149,6 +1149,11 @@ mod acceptance {
             #[test]
             fn a_first_put_after_a_kill_rests_on_rows_that_the_image_holds() {
                 const CASE: &str = "a_first_put_after_a_kill_rests_on_rows_that_the_image_holds";
+                /// The case reads a file of at most `FILE` bytes whole, a cell of at most `CELL` bytes and
+                /// fewer than `ROWS` rows. Its file holds two payloads, the longer of at most 900 bytes.
+                const FILE: u64 = 1 << 20;
+                const CELL: i32 = 1 << 16;
+                const ROWS: usize = 16;
                 let mut draws = Draws::new(18);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(16, 64);
@@ -1203,14 +1208,25 @@ mod acceptance {
                 assert_eq!(log_len(), Some(0), "the log holds no byte");
                 let image = dir.owner_dir(dir.join("image"));
                 let copy = dir.made_database(file_of(&image, plan.home));
-                owner_file(
-                    &copy,
-                    &fs::read(&path).expect("read the compartment's file"),
+                let file = fs::File::open(&path).expect("open the compartment's file");
+                let entry = file.metadata().expect("read the open file's entry");
+                let len = entry.len();
+                assert!(
+                    entry.is_file() && len <= FILE,
+                    "{path:?} holds {len} bytes: the case reads a regular file of at most {FILE} bytes"
                 );
+                let mut kept = Vec::new();
+                file.take(FILE)
+                    .read_to_end(&mut kept)
+                    .expect("read the compartment's file");
+                owner_file(&copy, &kept);
                 let mut copy_log = copy.clone().into_os_string();
                 copy_log.push("-wal");
                 owner_file(Path::new(&copy_log), &[]);
                 let engine = engine_open(&copy);
+                engine
+                    .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, CELL)
+                    .expect("set the reader's length limit");
                 let check: String = engine
                     .query_row("PRAGMA integrity_check", [], |row| row.get(0))
                     .expect("check the image");
@@ -1221,13 +1237,16 @@ mod acceptance {
                     .collect();
                 pairs.sort();
                 let mut read = engine
-                    .prepare("SELECT hash, data FROM blob ORDER BY hash")
+                    .prepare(&format!(
+                        "SELECT hash, data FROM blob ORDER BY hash LIMIT {ROWS}"
+                    ))
                     .expect("prepare the image's read");
                 let found: Vec<(Vec<u8>, Vec<u8>)> = read
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
                     .expect("read the image")
                     .collect::<Result<_, _>>()
                     .expect("read every row of the image");
+                assert!(found.len() < ROWS, "the image holds {ROWS} rows or more");
                 assert_eq!(found, pairs, "the image holds each payload under its hash");
                 drop(read);
                 drop(engine);
