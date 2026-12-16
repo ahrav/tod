@@ -52,7 +52,7 @@ pub enum Memory {
 
 impl Memory {
     #[must_use]
-    pub const fn word(self) -> &'static str {
+    const fn word(self) -> &'static str {
         match self {
             Self::Reset => "reset",
             Self::Frozen => "frozen",
@@ -86,7 +86,8 @@ fn id(name: &str) -> Option<&str> {
     name.strip_suffix(".json").filter(|_| name != "memory.json")
 }
 
-pub fn cases<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Vec<(&'a str, T)> {
+#[must_use]
+fn cases<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Vec<(&'a str, T)> {
     let mut cases: Vec<_> = entries
         .into_iter()
         .filter(|(name, _)| id(name).is_some())
@@ -206,7 +207,7 @@ fn listed(
 }
 
 #[must_use]
-pub fn line(case: &CaseId, verdict: Verdict) -> String {
+fn line(case: &CaseId, verdict: Verdict) -> String {
     let (case, verdict) = (case.as_str(), verdict.word());
     format!(r#"tod-verdict {{"case": "{case}", "verdict": "{verdict}"}}"#)
 }

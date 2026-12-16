@@ -28,9 +28,11 @@ impl Design {
 
 /// A `Version` implementation may retain state across attempts through `&self`.
 pub trait Version {
+    #[must_use]
     fn design(&self) -> Design;
 
     /// `attempt` returns `None` where the version states no verdict.
+    #[must_use]
     fn attempt(&self, pinned: &Pinned, memory: &Condition) -> Option<Verdict>;
 }
 
