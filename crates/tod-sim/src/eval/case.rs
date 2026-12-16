@@ -916,6 +916,11 @@ mod tests {
         let stated = |text| read(text).map(|case| case.verdict());
         assert_eq!(stated(A), Ok(Some(Verdict::New)));
         assert_eq!(stated(B), Ok(Some(Verdict::Repeat)));
+        let quiet_written = edit(r#""verdict":"new""#, r#""verdict":"quiet""#);
+        let quiet = read(&quiet_written).expect("A with the verdict quiet");
+        assert_eq!(quiet.verdict(), Some(Verdict::Quiet));
+        assert_eq!(quiet.label(), Label::Distinct);
+        assert_eq!(render(&quiet), quiet_written);
         let deep = format!(
             r#""label":{}{},"label":"distinct""#,
             "[".repeat(126),
