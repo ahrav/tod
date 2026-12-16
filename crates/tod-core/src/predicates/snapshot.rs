@@ -231,8 +231,8 @@ pub(super) mod fixture {
     use crate::ports::record_store::{Record, Versioned};
     use crate::predicates::{Concern, Tally};
     use crate::records::{
-        CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-        DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
+        CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveredBy,
+        DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
         FencingToken, IntakeFailure, Key, Operation, OperationId, OperationState, PayloadRef,
         Position, Receipt, RunId, ScopeId, Serves, SourceCursor, SourceId, SubjectId, Task, TaskId,
         TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
@@ -434,6 +434,7 @@ pub(super) mod fixture {
                 event.scope = ScopeId::mint(IDS_AT, 9).expect(IN_RANGE);
                 event.compartment = CompartmentId::of(event.scope);
                 event.created_at = at(2);
+                event.delivered_by = DeliveredBy::Internal;
             });
         }
 

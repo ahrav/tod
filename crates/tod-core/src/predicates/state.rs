@@ -531,6 +531,7 @@ mod tests {
                 "{case}"
             );
             assert!(one.created_at != other.created_at, "{case}");
+            assert!(one.delivered_by != other.delivered_by, "{case}");
             let twice = Concern::Delivery(delivery(from, key));
             let twice = Violation::new("i1_c", "I1.c", twice);
             assert_eq!(
