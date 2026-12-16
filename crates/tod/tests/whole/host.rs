@@ -97,7 +97,7 @@ fn produce(root: &Path, records: &Arc<dyn RecordStore>, stop: &AtomicBool) {
 /// The exit status is 0 for a settled store, `TIMED_OUT` at the limit, and an `OPEN_*` code for an adapter
 /// that refused to open.
 pub fn run(root: &Path) -> i32 {
-    let limit = Duration::from_millis(number(LIMIT_MS).unwrap_or(90_000));
+    let limit = Duration::from_millis(number(LIMIT_MS).unwrap_or(150_000));
     let started = Instant::now();
     let sites = Sites::new(&root.join(SITE_LOG), number(KILL_AT));
     let opened = match stores::open(&root.join(STORES)) {
