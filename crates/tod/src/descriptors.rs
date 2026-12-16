@@ -180,14 +180,14 @@ fn settled(
     mut listed: impl FnMut() -> std::io::Result<()>,
     mask: u32,
 ) -> Result<Option<bool>, Refusal> {
-    for _ in 1..READS {
+    for _ in 0..READS {
         let mut stood = false;
         match judged(info(), || listed().inspect(|()| stood = true), mask) {
             Err(Refusal::Unreadable) if stood => {}
             answer => return answer,
         }
     }
-    judged(info(), listed, mask)
+    Err(Refusal::Unreadable)
 }
 
 /// The listed descriptor numbers in ascending order.
@@ -269,12 +269,17 @@ mod tests {
     #[test]
     fn a_number_that_changes_hands_at_every_read_refuses_at_the_bound() {
         let stands = || std::iter::repeat_with(|| Ok(()));
-        let never = scripted(std::iter::repeat_with(missing), stands());
+        let never = scripted(std::iter::repeat_with(missing).take(64), stands().take(64));
         assert_eq!(never, (Err(Refusal::Unreadable), 64, 64));
         let last = std::iter::repeat_with(missing)
             .take(63)
             .chain([Ok(CLEAR.to_vec())]);
         assert_eq!(scripted(last, stands()), (Ok(Some(true)), 64, 63));
+        let closed = scripted(
+            std::iter::repeat_with(missing).take(64),
+            stands().take(63).chain([gone()]),
+        );
+        assert_eq!(closed, (Ok(None), 64, 64));
     }
 
     #[test]
