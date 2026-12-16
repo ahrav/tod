@@ -927,6 +927,44 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
         }
 
+        /// A peer rewrites the unchanged result between the finish's reads and its commit, so the finish's
+        /// guard on that result conflicts; the fresh judgment walks the finding's results again and commits
+        /// `Done` under the result's new version.
+        fn rewritten_result(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let verifier = fx.verifier();
+            let copy = fx.bytes("the protected copy");
+            fx.link(finding, Origin::Owner, &copy, fx.home());
+            let result = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+            let key = Key::Claim(result.id);
+            let raised = fx.rig.row(&key).version() + 1;
+            let (kernel, probe, hooked) = fx.probed(false);
+            let commits = applied(&hooked);
+            hooked.before_commit(peer_put(&fx.rig, Record::Claim(result)));
+            let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
+            assert_eq!(hooked.ran().before_commit, 1, "the peer's put ran");
+            assert_eq!(committed, Ok(()), "the fresh judgment passes the result");
+            assert_eq!(
+                hooked.commit_attempts(),
+                [Err(CommitError::Conflict(key.clone())), Ok(())],
+                "the guard on the result conflicts and the next plan commits"
+            );
+            let walks = probe.reads_of(&IndexEntry::ResultOf(finding));
+            assert_eq!(walks, 2, "the conflict starts a fresh judgment");
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+            let commits = commits.lock().unwrap();
+            let [commit] = &commits[..] else {
+                panic!("the finish applied {} commits", commits.len())
+            };
+            let guard = Guard::Check(key, Expect::Version(raised));
+            assert!(
+                commit.guards().contains(&guard),
+                "the commit checks the result at version {raised}"
+            );
+        }
+
         /// Where counted rows outnumber the commit's free slots, a finish still commits `Done` in one commit of at
         /// most `TRANSACTION_BOUND` entries. Its guards are the fence, a check of each scope version observed before
         /// `commit_step`, then a check of each counted row in link-key order, a link before its result, while the
@@ -2084,6 +2122,7 @@ mod acceptance {
                 scopes_swap(n, links, verified);
             }
             moved_result(n);
+            rewritten_result(n);
             // A chain of one scope spends 3 of the bound of 64 and each link 2, so 31 links pass it.
             let links = stream.between(31, 40) as usize;
             too_large(n, links, 0, false, false);

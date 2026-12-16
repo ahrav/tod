@@ -1326,12 +1326,15 @@ mod acceptance {
             let sampled = kernel_of(&rig, hooked.clone(), sharing);
             let watch = rig.worker_store();
             hooked.before_read(move || watch.set(at(deadline)));
+            let reads = hooked.clock_reads();
             let work = quiet(&rig, hooked.records(), || sampled.next_work(limit(64)));
+            let reads = hooked.clock_reads() - reads;
             assert_eq!(
                 hooked.ran().before_read,
                 1,
                 "{run}: the clock moved inside the poll"
             );
+            assert_eq!(reads, 1, "{run}: the poll reads the store's clock once");
             assert_eq!(
                 work,
                 Ok(Work {
@@ -2155,9 +2158,18 @@ mod acceptance {
                     rig.take_in(arrival("completion").with_correlation_id(correlation));
                 }
                 let (peer, held, label) = (rig.other_worker(), lease.clone(), run.clone());
+                let (read, version) = rig.task(lease.task);
+                let watch = rig.worker_store();
                 hooked.after_read(move || {
                     let registered = peer.register_wait(&held, wait_on(correlation, deadline));
                     assert_eq!(registered, Ok(stored), "{label}: the registration's answer");
+                    let row = watch.get(&Key::Task(held.task)).unwrap();
+                    let row = row.expect("the registered task's row");
+                    assert_eq!(
+                        (row.record(), row.version()),
+                        (&Record::Task(read), version + 1),
+                        "{label}: the registration put the task's row as its lease check read it"
+                    );
                 });
                 let (from, reads) = (hooked.commit_attempts().len(), hooked.wait_limits().len());
                 let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
