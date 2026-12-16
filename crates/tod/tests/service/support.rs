@@ -5,10 +5,11 @@
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,8 +17,10 @@ use tod::operator;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
+use tod::serve::wire::{self, Wired};
 use tod::serve::{Host, Stops};
 use tod::stores;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::InMemoryDestination;
@@ -28,7 +31,8 @@ use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState, Timestamp,
+    ContentHash, DeliveryId, DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState,
+    Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::{HostClock, SqliteStore};
@@ -48,6 +52,8 @@ pub const LINE: [&str; 10] = [
 
 pub const START: u64 = 1_750_000_000_000;
 
+pub const DEADLINE: Duration = Duration::from_secs(60);
+
 pub fn words(line: &[&str]) -> Vec<OsString> {
     line.iter().map(OsString::from).collect()
 }
@@ -65,8 +71,7 @@ impl Case {
         static MADE: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("a time after the epoch")
-            .as_nanos();
+            .map_or(0, |since| since.as_nanos());
         let count = MADE.fetch_add(1, Ordering::Relaxed);
         let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -74,10 +79,7 @@ impl Case {
             .mode(0o700)
             .create(&dir)
             .expect("a new case directory");
-        Self { dir }
-    }
-
-    pub fn at(dir: PathBuf) -> Self {
+        let dir = fs::canonicalize(&dir).expect("the case directory resolves");
         Self { dir }
     }
 
@@ -142,9 +144,16 @@ pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
         }
         stops(stop);
     });
+    let done = Arc::new(AtomicBool::new(false));
     let reset: Wait = Box::new(move |period| {
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the loop waited again after its wait answered done"
+        );
         steps.store(0, Ordering::SeqCst);
-        wait(period)
+        let woke = wait(period);
+        done.store(woke == Woke::Done, Ordering::SeqCst);
+        woke
     });
     (reset, guarded)
 }
@@ -281,6 +290,38 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
     );
 }
 
+pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
+    let opened = stores::open_on(&layout.data, clock.host()).expect("the stores open");
+    ended(&opened.records, ids.len());
+    let (events, tasks) = (events(&opened.records), tasks(&opened.records));
+    for id in ids {
+        let expected = arrival(id);
+        let key = DeliveryKey::new(id).expect("a delivery key");
+        let delivery = DeliveryId::new(SourceId::new("intake").expect("a source"), key);
+        let found: Vec<&Event> = events
+            .iter()
+            .filter(|event| event.delivery_id == delivery)
+            .collect();
+        assert_eq!(found.len(), 1, "{id}: {events:?}");
+        let event = found[0];
+        assert_eq!(event.kind.as_str(), "feed.mail", "{id}");
+        assert_eq!(
+            event.payload_hash,
+            ContentHash::of(expected.payload()),
+            "{id}"
+        );
+        let task = event.task.expect("a bound event");
+        let bound: Vec<&Task> = tasks.iter().filter(|done| done.id == task).collect();
+        assert_eq!(bound.len(), 1, "{id}: the event's own task: {tasks:?}");
+        let stored = opened.blobs.get(event.compartment, &event.payload_hash);
+        assert_eq!(
+            stored.expect("a read").as_deref(),
+            Some(expected.payload()),
+            "{id}: the payload's bytes"
+        );
+    }
+}
+
 pub fn health(layout: &Layout) -> serde_json::Value {
     let text = fs::read_to_string(&layout.health).expect("the health file reads");
     let pasted = text.lines().collect::<Vec<_>>().join(" ");
@@ -311,7 +352,7 @@ pub fn listing(dir: &Path) -> Vec<(String, u64)> {
 }
 
 pub fn source() -> SourceId {
-    tod::serve::setup::source()
+    SourceId::new("intake").expect("the source's name")
 }
 
 pub fn operator_ports(layout: &Layout, clock: &StoreClock) -> Ports {
@@ -338,30 +379,142 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
 }
 
+pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
+    let args = tod::serve::args::parse(line()).expect("the deployment's line");
+    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops());
+    wired.expect("the root wires")
+}
+
 const ROLE: &str = "TOD_SERVE_ROLE";
 const WORDS: &str = "TOD_SERVE_WORDS";
+const PARENT: &str = "TOD_SERVE_PARENT";
 
-/// `role` returns the role and words that `spawn` passed to the child process.
 pub fn role() -> Option<(String, Vec<OsString>)> {
     let role = std::env::var(ROLE).ok()?;
+    let parent = std::os::unix::process::parent_id().to_string();
+    assert!(
+        std::env::var(PARENT).is_ok_and(|marker| marker == parent),
+        "the role {role} is inherited: {PARENT} names another process than the parent {parent}"
+    );
+    let dir = std::env::current_dir().expect("the child's working directory");
+    assert!(
+        case_dir(&dir, &parent),
+        "the child refuses the directory {}: it is no case directory of its parent",
+        dir.display()
+    );
     let words = std::env::var(WORDS).expect("the parent names the words");
     let words: Vec<String> = serde_json::from_str(&words).expect("a list of words");
     Some((role, words.into_iter().map(OsString::from).collect()))
 }
 
-pub fn spawn(test: &str, role: &str, dir: &Path, words: &[&str]) -> Output {
+fn case_dir(dir: &Path, parent: &str) -> bool {
+    let (Ok(dir), Ok(root)) = (
+        fs::canonicalize(dir),
+        fs::canonicalize(env!("CARGO_TARGET_TMPDIR")),
+    ) else {
+        return false;
+    };
+    let Ok(rest) = dir.strip_prefix(&root) else {
+        return false;
+    };
+    let parts: Vec<Component<'_>> = rest.components().collect();
+    let [Component::Normal(name)] = parts[..] else {
+        return false;
+    };
+    let mut fields = name.to_str().unwrap_or("").rsplitn(4, '-');
+    let (_, _, process) = (fields.next(), fields.next(), fields.next());
+    process == Some(parent) && fields.next().is_some_and(|name| !name.is_empty())
+}
+
+#[derive(Debug)]
+pub struct Ran {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub fn spawn(test: &str, role: &str, dir: &Path, words: &[&str]) -> Ran {
+    let mut command = command(test, role, words);
+    command
+        .env(PARENT, std::process::id().to_string())
+        .current_dir(dir);
+    ran(command, role)
+}
+
+pub fn command(test: &str, role: &str, words: &[&str]) -> Command {
     let exe = std::env::current_exe().expect("the test binary's path");
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(ROLE, role)
         .env(
             WORDS,
             serde_json::to_string(words).expect("the words encode"),
         )
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .expect("the child runs")
+        .env_remove(PARENT)
+        .stdin(Stdio::null());
+    command
+}
+
+pub fn ran(mut command: Command, role: &str) -> Ran {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the child runs");
+    let pid = child.id();
+    let pipe = |stream: Option<Box<dyn Read + Send>>| {
+        let mut stream = stream.expect("the child's pipe");
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).expect("the pipe reads");
+            bytes
+        })
+    };
+    let out = pipe(
+        child
+            .stdout
+            .take()
+            .map(|out| Box::new(out) as Box<dyn Read + Send>),
+    );
+    let err = pipe(
+        child
+            .stderr
+            .take()
+            .map(|err| Box::new(err) as Box<dyn Read + Send>),
+    );
+    let (send, ended) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = send.send(child.wait().expect("the child is reaped"));
+    });
+    let status = match ended.recv_timeout(DEADLINE) {
+        Ok(status) => status,
+        Err(_) => {
+            signal(pid, SIGKILL);
+            let _ = waiter.join();
+            panic!("the child of the role {role} ran past its deadline");
+        }
+    };
+    waiter.join().expect("the waiter ends");
+    let stdout = out.join().expect("the child's standard output");
+    let stderr = err.join().expect("the child's standard error");
+    Ran {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+
+unsafe extern "C" {
+    /// For `pid > 0`, POSIX `kill` targets one process. The declaration is `safe`: the call takes two integers by
+    /// value, reads no memory of the caller and reports a refusal through its return value. `pid_t` and `int`
+    /// must be ABI-compatible with `i32`.
+    safe fn kill(pid: i32, signal: i32) -> i32;
+}
+
+pub fn signal(pid: u32, number: i32) -> bool {
+    let pid = i32::try_from(pid).expect("a process id");
+    kill(pid, number) == 0
 }
 
 pub fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
