@@ -1070,7 +1070,7 @@ fn empty_log(connection: &mut Connection, main: &Path) -> Result<(), OpenError> 
     };
     if log.read_at(&mut [0], 0).map_err(OpenError::io(EMPTY))? > 0 {
         const REWRITE: &str = "write the log again";
-        let written = rewrite(connection, &log).map_err(OpenError::engine(REWRITE))?;
+        let written = rewrite(connection, &log, &path).map_err(OpenError::engine(REWRITE))?;
         written.map_err(OpenError::io(REWRITE))?;
         let truncate = "PRAGMA main.wal_checkpoint(TRUNCATE)";
         match checkpoint(connection, truncate, true).map_err(OpenError::engine(EMPTY))? {
@@ -1093,7 +1093,11 @@ fn empty_log(connection: &mut Connection, main: &Path) -> Result<(), OpenError> 
 /// frame that the checkpoint then copies, and a power loss inside the copy leaves a log that repairs the
 /// main file. The frame count is the engine's reading ahead of the lock; a frame that another handle appends
 /// behind that reading is covered by that handle's own sync.
-fn rewrite(connection: &Connection, log: &File) -> rusqlite::Result<std::io::Result<()>> {
+fn rewrite(
+    connection: &Connection,
+    log: &File,
+    path: &std::path::Path,
+) -> rusqlite::Result<std::io::Result<()>> {
     use std::os::unix::fs::FileExt;
     let number = |sql: &str, at: usize| connection.query_row(sql, [], |row| row.get::<_, i64>(at));
     let frames = u64::try_from(number("PRAGMA main.wal_checkpoint(NOOP)", 1)?).unwrap_or(0);
@@ -1101,19 +1105,54 @@ fn rewrite(connection: &Connection, log: &File) -> rusqlite::Result<std::io::Res
     let end = 32 + frames * (page + 24);
     connection.execute_batch("BEGIN IMMEDIATE")?;
     let write = || {
-        let mut buffer = vec![0_u8; 1 << 20];
-        let mut at = 0;
+        // The flag that makes a read bypass the page cache, by the target's own value.
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        const DIRECT: i32 = 0o200_000;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        const DIRECT: i32 = 0o40_000;
+        const BLOCK: usize = 4096;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Where the file system refuses the flag, every block counts as differing and is written again.
+        let device = File::options()
+            .read(true)
+            .custom_flags(DIRECT)
+            .open(path)
+            .ok();
+        let mut cached = vec![0_u8; 1 << 20];
+        // A direct read takes a buffer at a block's alignment: a window inside a longer buffer.
+        let mut held = vec![0_u8; (1 << 20) + BLOCK];
+        let skew = held.as_ptr().align_offset(BLOCK);
+        let (mut at, mut wrote) = (0, false);
         while at < end {
             let want =
-                usize::try_from(end - at).map_or(buffer.len(), |left| left.min(buffer.len()));
-            let got = log.read_at(&mut buffer[..want], at)?;
+                usize::try_from(end - at).map_or(cached.len(), |left| left.min(cached.len()));
+            let got = log.read_at(&mut cached[..want], at)?;
             if got == 0 {
                 break;
             }
-            log.write_all_at(&buffer[..got], at)?;
+            let window = &mut held[skew..skew + (1 << 20)];
+            let mut have = 0;
+            while let (Some(device), true) = (&device, have < got) {
+                let read = device.read_at(&mut window[have..], at + have as u64)?;
+                if read == 0 {
+                    break;
+                }
+                have += read;
+            }
+            // A block is written again where the device's bytes differ from the cache's, so a log that
+            // the device holds whole takes no write.
+            let mut from = 0;
+            while from < got {
+                let to = (from + BLOCK).min(got);
+                if have < to || window[from..to] != cached[from..to] {
+                    log.write_all_at(&cached[from..to], at + from as u64)?;
+                    wrote = true;
+                }
+                from = to;
+            }
             at += got as u64;
         }
-        log.sync_data()
+        if wrote { log.sync_data() } else { Ok(()) }
     };
     let written = write();
     connection.execute_batch("ROLLBACK")?;
