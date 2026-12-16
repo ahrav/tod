@@ -13,8 +13,8 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, SupportedProtocolVersion,
 };
 use tod_listener_https::{
-    ANSWER, Answer, BODY, Clock, Closed, Code, Gate, HEAD, Handler, HeadError, Listener,
-    ListenerError, Outcome, PAUSE, Refusals, Serving, Transport, WORKERS,
+    ANSWER, Answer, BODY, Closed, Code, Gate, HEAD, Handler, HeadError, Listener, ListenerError,
+    Outcome, PAUSE, Refusals, Serving, Transport, WORKERS, WorkerClock,
 };
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -102,7 +102,15 @@ fn handshaken(
 ) -> StreamOwned<ClientConnection, TcpStream> {
     let name = ServerName::try_from("localhost").expect("a name");
     let tls = ClientConnection::new(Arc::clone(config), name).expect("a client");
-    let mut stream = StreamOwned::new(tls, TcpStream::connect(at).expect("a connection"));
+    let socket = TcpStream::connect(at).expect("a connection");
+    let guard = Some(Duration::from_secs(60));
+    socket
+        .set_read_timeout(guard)
+        .expect("the probe's hang guard");
+    socket
+        .set_write_timeout(guard)
+        .expect("the probe's hang guard");
+    let mut stream = StreamOwned::new(tls, socket);
     while stream.conn.is_handshaking() {
         stream
             .conn
@@ -118,6 +126,16 @@ fn exchange(at: SocketAddr, config: &Arc<ClientConfig>, request: &[u8]) -> Vec<u
     let _ = stream.write_all(request).and_then(|()| stream.flush());
     let mut answer = Vec::new();
     let read = stream.read_to_end(&mut answer);
+    let late = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    };
+    assert!(
+        !read.as_ref().is_err_and(late),
+        "the probe ran past its hang guard"
+    );
     if answer == REFUSAL {
         read.expect("the refusal ends with the close alert");
     }
@@ -148,8 +166,10 @@ struct Script {
     fail_from: Option<usize>,
     wire: Vec<u8>,
     calls: String,
-    vectored: Vec<usize>,
+    records: Vec<usize>,
     answer_limits: Vec<(Duration, Duration)>,
+    after_step: Duration,
+    failed: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,8 +207,10 @@ impl Duplex {
             fail_from: None,
             wire: Vec::new(),
             calls: String::new(),
-            vectored: Vec::new(),
+            records: Vec::new(),
             answer_limits: Vec::new(),
+            after_step: Duration::ZERO,
+            failed: Vec::new(),
         })))
     }
 
@@ -212,6 +234,9 @@ impl Read for Duplex {
         let mut guard = self.0.borrow_mut();
         let script = &mut *guard;
         script.calls.push('R');
+        if !script.client.is_handshaking() {
+            script.elapsed += script.after_step;
+        }
         if script.at == script.out.len() {
             script.out.clear();
             script.at = 0;
@@ -265,6 +290,7 @@ impl Duplex {
                 .fail_from
                 .is_some_and(|from| script.received.len() >= from)
             {
+                script.failed.push(script.received.len());
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             let limit = *script.limits.last().expect("a limit before the write");
@@ -273,6 +299,12 @@ impl Duplex {
         }
         let taken = &bytes[..bytes.len().min(script.per_write)];
         script.wire.extend_from_slice(taken);
+        let (mut at, mut records) = (0, 0);
+        while at + 5 <= taken.len() {
+            at += 5 + usize::from(u16::from_be_bytes([taken[at + 3], taken[at + 4]]));
+            records += 1;
+        }
+        script.records.push(records);
         let mut rest = taken;
         while !rest.is_empty() && script.client.read_tls(&mut rest)? > 0 {
             if script.client.process_new_packets().is_err() {
@@ -294,11 +326,7 @@ impl Write for Duplex {
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let parts = bufs.iter().filter(|buf| !buf.is_empty()).count();
-        let mut script = self.script();
-        script.calls.push('V');
-        script.vectored.push(parts);
-        drop(script);
+        self.script().calls.push('V');
         let joined: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
         self.accept(&joined)
     }
@@ -521,8 +549,10 @@ mod ls_6_one_deadline_of_handshake_and_head {
             );
             assert!(script.client.is_handshaking(), "{version:?}");
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
-            let http = script.wire.windows(5).any(|window| window == b"HTTP/");
-            assert!(!http, "{version:?}: no HTTP byte on the wire");
+            assert!(
+                !unframed(&script.wire),
+                "{version:?}: no HTTP byte on the wire"
+            );
         }
     }
 
@@ -537,6 +567,7 @@ mod ls_6_one_deadline_of_handshake_and_head {
             assert_eq!(outcome, Outcome::Closed(Closed::Deadline), "{version:?}");
             let script = first.script();
             assert_eq!((script.given, script.elapsed), (0, HEAD), "{version:?}");
+            assert!(script.wire.is_empty(), "{version:?}: no byte written");
             drop(script);
             let after = Duplex::new(&client(&keys, version), b"", usize::MAX, Duration::ZERO);
             after.script().silent = Some(usize::MAX);
@@ -549,6 +580,10 @@ mod ls_6_one_deadline_of_handshake_and_head {
             );
             assert_eq!(script.elapsed, HEAD, "{version:?}");
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
+            assert!(
+                !unframed(&script.wire),
+                "{version:?}: no HTTP byte on the wire"
+            );
         }
     }
 
@@ -578,6 +613,10 @@ mod ls_6_one_deadline_of_handshake_and_head {
             );
             assert!(script.limits.len() >= 2_000, "{version:?}");
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
+            assert!(
+                !unframed(&script.wire),
+                "{version:?}: no HTTP byte on the wire"
+            );
         }
     }
 }
@@ -684,6 +723,7 @@ mod ls_3_bounds_through_the_listener {
                     script.received.is_empty(),
                     "{version:?} {error:?}: no HTTP byte"
                 );
+                assert!(!unframed(&script.wire), "{version:?} {error:?}");
             }
         }
     }
@@ -704,16 +744,7 @@ mod gt_2_the_direct_count {
             (0, 0)
         );
         let config = client(&keys, &TLS13);
-        let name = ServerName::try_from("localhost").expect("a name");
-        let tls = ClientConnection::new(Arc::clone(&config), name).expect("a client");
-        let socket = TcpStream::connect(serving.address).expect("a connection");
-        let mut closing = StreamOwned::new(tls, socket);
-        while closing.conn.is_handshaking() {
-            closing
-                .conn
-                .complete_io(&mut closing.sock)
-                .expect("the handshake");
-        }
+        let mut closing = handshaken(serving.address, &config);
         closing.conn.send_close_notify();
         closing
             .conn
@@ -892,6 +923,8 @@ mod ep_14_no_request_text_and_no_key {
 
     fn refusals(keys: &Keys, other: &str, planted: &str) -> Vec<(String, String, ListenerError)> {
         let (key, chain) = (keys.key.clone(), keys.chain.clone());
+        let end = "-----END CERTIFICATE-----\n";
+        let (leaf, issuer) = chain.split_once(end).expect("a leaf and its issuer");
         vec![
             (other.to_owned(), chain.clone(), ListenerError::Key),
             (planted.to_owned(), chain.clone(), ListenerError::Key),
@@ -904,19 +937,13 @@ mod ep_14_no_request_text_and_no_key {
                 format!("{chain}{UNDECODED}"),
                 ListenerError::Chain,
             ),
+            (
+                key.clone(),
+                format!("{leaf}{end}{JUNK}{issuer}"),
+                ListenerError::Chain,
+            ),
             (key, format!("{chain}{JUNK}"), ListenerError::Chain),
         ]
-    }
-
-    #[test]
-    fn each_refused_key_or_chain_reads_its_error() {
-        let keys = keys();
-        let other = keys_of_another_leaf();
-        for (key, chain, expected) in refusals(&keys, &other, "") {
-            let error = Listener::new(&key, &chain, Gate::unwired()).err();
-            assert_eq!(error, Some(expected), "a chain of {} bytes", chain.len());
-        }
-        assert!(Listener::new(&keys.key, &keys.chain, Gate::unwired()).is_ok());
     }
 
     #[test]
@@ -927,6 +954,7 @@ mod ep_14_no_request_text_and_no_key {
         let mut texts = Vec::new();
         let mut searched = needles(&keys.key);
         searched.extend(needles(&other));
+        assert!(Listener::new(&keys.key, &keys.chain, Gate::unwired()).is_ok());
         let rows = refusals(&keys, &other, &planted_key);
         let count = rows.len();
         for (key, chain, expected) in rows {
@@ -1317,22 +1345,6 @@ fn a_dropped_serving_ends_its_workers_and_closes_its_socket() {
 }
 
 #[test]
-fn a_handle_taken_before_the_workers_start_reads_their_later_refusals() {
-    let keys = keys();
-    let bound = listener(&keys)
-        .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-        .expect("a bind on loopback");
-    let refusals = bound.refusals();
-    let address = bound.address();
-    let (handler, _) = counting();
-    let _serving = bound.serve(handler).expect("the workers start");
-    assert_eq!(refusals.read().direct, 0);
-    let probe = b"GET /v1/health HTTP/1.1\r\n\r\n";
-    assert_eq!(exchange(address, &client(&keys, &TLS13), probe), REFUSAL);
-    assert_eq!((refusals.read().direct, refusals.read().verified), (1, 0));
-}
-
-#[test]
 fn the_refusals_writes_take_the_time_left_to_the_answers_deadline() {
     let keys = keys();
     for version in VERSIONS {
@@ -1385,7 +1397,8 @@ fn the_workers_read_their_accept_time_and_deadlines_from_the_clock_they_are_give
     let keys = keys();
     let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (base, read) = (Instant::now(), Arc::clone(&offset));
-    let clock: Clock = Arc::new(move || base + Duration::from_millis(read.load(Ordering::SeqCst)));
+    let clock: WorkerClock =
+        Arc::new(move || base + Duration::from_millis(read.load(Ordering::SeqCst)));
     let bound = listener(&keys)
         .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
         .expect("a bind on loopback");
@@ -1413,7 +1426,7 @@ fn the_workers_read_their_accept_time_and_deadlines_from_the_clock_they_are_give
 }
 
 #[test]
-fn the_records_of_one_flight_reach_the_transport_in_one_vectored_write() {
+fn the_records_of_one_flight_reach_the_transport_in_one_write() {
     let keys = keys();
     for version in VERSIONS {
         let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
@@ -1425,11 +1438,11 @@ fn the_records_of_one_flight_reach_the_transport_in_one_vectored_write() {
         );
         let script = duplex.script();
         assert!(
-            script.vectored.iter().any(|parts| *parts >= 2),
+            script.records.iter().any(|records| *records >= 2),
             "{version:?}: {:?}",
-            script.vectored
+            script.records
         );
-        assert!(!script.calls.contains('W'), "{version:?}: {}", script.calls);
+        assert!(!script.calls.contains('V'), "{version:?}: {}", script.calls);
         assert_eq!(script.received, REFUSAL, "{version:?}");
     }
 }
@@ -1453,6 +1466,7 @@ fn a_write_that_takes_no_byte_ends_the_connection_on_a_still_clock() {
                 "{version:?} {closed:?}: one write that took no byte"
             );
             assert!(script.received.is_empty(), "{version:?} {closed:?}");
+            assert!(!unframed(&script.wire), "{version:?} {closed:?}");
             assert_eq!(script.elapsed, Duration::ZERO, "{version:?} {closed:?}");
         }
     }
@@ -1475,7 +1489,68 @@ fn a_close_alert_that_fails_after_the_whole_refusal_reads_refused() {
                 "{version:?} {from}"
             );
             assert_eq!(duplex.script().received, received, "{version:?} {from}");
+            assert_eq!(
+                duplex.script().failed,
+                [from],
+                "{version:?}: the fault fired once"
+            );
+            assert!(!unframed(&duplex.script().wire), "{version:?} {from}");
         }
+    }
+}
+
+/// The tests use `HTTP/` in `wire` as a marker for plaintext HTTP in listener output.
+fn unframed(wire: &[u8]) -> bool {
+    wire.windows(5).any(|window| window == b"HTTP/")
+}
+
+#[test]
+fn a_head_that_completes_at_its_deadline_closes_with_no_http_byte() {
+    let keys = keys();
+    let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
+    for version in VERSIONS {
+        for (after, outcome, count) in [
+            (HEAD, Outcome::Closed(Closed::Deadline), 0),
+            (HEAD - Duration::from_nanos(1), Outcome::Refused, 1),
+        ] {
+            let duplex = Duplex::new(&client(&keys, version), head, usize::MAX, Duration::ZERO);
+            duplex.script().after_step = after;
+            let gate = Gate::unwired();
+            let refusals = gate.refusals();
+            let listener = Listener::new(&keys.key, &keys.chain, gate).expect("the listener");
+            assert_eq!(duplex.served(&listener), outcome, "{version:?} {after:?}");
+            assert_eq!(refusals.read().direct, count, "{version:?} {after:?}");
+            let script = duplex.script();
+            assert_eq!(
+                script.elapsed, after,
+                "{version:?}: one read after the handshake"
+            );
+            let expected: &[u8] = if count == 0 { b"" } else { REFUSAL };
+            assert_eq!(script.received, expected, "{version:?} {after:?}");
+            assert!(!unframed(&script.wire), "{version:?} {after:?}");
+        }
+    }
+}
+
+#[test]
+fn a_deadline_that_passes_inside_the_answers_last_write_enters_no_flush() {
+    let keys = keys();
+    let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
+    for version in VERSIONS {
+        let duplex = Duplex::new(&client(&keys, version), head, usize::MAX, Duration::ZERO);
+        duplex.script().write_step = ANSWER;
+        let outcome = duplex.served(&listener(&keys));
+        assert_eq!(outcome, Outcome::Closed(Closed::Deadline), "{version:?}");
+        let script = duplex.script();
+        assert!(
+            script.calls.ends_with("LW"),
+            "{version:?}: {}",
+            script.calls
+        );
+        assert_eq!(
+            script.received, REFUSAL,
+            "{version:?}: the write before the flush"
+        );
     }
 }
 

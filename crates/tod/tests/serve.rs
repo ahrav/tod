@@ -2672,11 +2672,9 @@ mod ep_14_no_request_text_and_no_key {
             "POST /v1/intake HTTP/1.1\r\nX-Note: {MARKER}\r\nAuthorization: {MARKER}\r\nContent-Length: {}\r\n\r\n{MARKER}",
             MARKER.len()
         );
-        assert!(support::refused(&support::exchange(
-            address,
-            &client,
-            refused.as_bytes()
-        )));
+        let answer = support::exchange(address, &client, refused.as_bytes());
+        assert!(support::refused(&answer), "{answer:?}");
+        assert!(!found(&answer, &searched), "the refusal holds no marker");
         let (status, out, err) = up.finish();
         assert_eq!(status.code(), Some(0));
         assert!(!found(out.join("\n").as_bytes(), &searched), "{out:?}");
@@ -2720,7 +2718,7 @@ mod ep_14_no_request_text_and_no_key {
 }
 
 #[test]
-fn a_dropped_up_kills_and_reaps_a_child_that_never_reaches_its_start_line() {
+fn a_dropped_up_reaps_a_child_that_never_reaches_its_start_line() {
     let case = Case::new("serve-up-dropped");
     let up = support::Up::start(CHILD, case.root(), &LINE, "");
     let pid = up.id();

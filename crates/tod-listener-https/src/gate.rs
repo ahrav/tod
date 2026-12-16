@@ -102,19 +102,17 @@ fn digits(value: &[u8]) -> Option<u64> {
 /// Handlers obtain an `Admission` only through `Gate::admit`.
 ///
 /// ```compile_fail
-/// use tod_listener_https::{Action, Admission};
+/// use tod_listener_https::Admission;
 ///
 /// fn admitted(given: Admission) -> Admission {
-///     let _ = (Action::Health, &given);
 ///     Admission { ..given }
 /// }
 /// ```
 ///
 /// ```
-/// use tod_listener_https::{Action, Admission};
+/// use tod_listener_https::Admission;
 ///
 /// fn admitted(given: Admission) -> Admission {
-///     let _ = (Action::Health, &given);
 ///     given
 /// }
 /// ```

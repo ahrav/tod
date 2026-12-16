@@ -77,7 +77,7 @@ pub fn read_head(reader: &mut impl Read) -> Result<(Head, Vec<u8>), HeadError> {
         while let [b'\n', ..] | [b'\r', b'\n', ..] = &buffer[lead..filled] {
             lead += if buffer[lead] == b'\n' { 1 } else { 2 };
         }
-        if !line_ended || lead == filled {
+        if !line_ended || matches!(&buffer[lead..filled], [] | [b'\r']) {
             continue;
         }
         let mut slots = [httparse::EMPTY_HEADER; HEADERS];

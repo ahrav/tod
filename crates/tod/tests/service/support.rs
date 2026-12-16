@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -510,15 +510,32 @@ pub fn ran_with(mut command: Command, role: &str, input: &str) -> Ran {
 }
 
 pub fn reap(mut child: std::process::Child, closed: &Receiver<()>, role: &str) -> ExitStatus {
-    if let Err(RecvTimeoutError::Disconnected) = closed.recv_timeout(DEADLINE) {
-        return child.wait().expect("the child is reaped");
+    let end = Instant::now() + DEADLINE;
+    let _ = closed.recv_timeout(DEADLINE);
+    if let Some(status) = exited(&mut child, end) {
+        return status;
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    kill_and_reap(&mut child);
     panic!("the child of the role {role} ran past its deadline");
 }
 
-pub const SIGKILL: i32 = 9;
+pub fn exited(child: &mut std::process::Child, end: Instant) -> Option<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().expect("the child's state") {
+            return Some(status);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::yield_now();
+    }
+}
+
+pub fn kill_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = exited(child, Instant::now() + DEADLINE);
+}
+
 pub const SIGTERM: i32 = 15;
 
 unsafe extern "C" {
@@ -589,8 +606,8 @@ pub fn idle(stepped: &Stepped) -> bool {
     }
 }
 
-/// `keys()` generates the listener credentials in memory. `authority` identifies the issuer of the leaf
-/// certificate in `chain_pem`.
+/// `keys()` generates the listener credentials in memory. `chain_pem` holds the leaf and the intermediate that
+/// signs it, and `authority` is the root that signs the intermediate.
 pub struct Keys {
     pub key_pem: String,
     pub chain_pem: String,
@@ -612,21 +629,29 @@ impl Keys {
 }
 
 pub fn keys() -> Keys {
-    let authority_key = KeyPair::generate().expect("a key");
-    let mut authority = CertificateParams::new(Vec::new()).expect("parameters");
-    authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let authority_cert = authority
-        .self_signed(&authority_key)
-        .expect("the authority");
+    let authority = |name: &str| {
+        let mut params = CertificateParams::new(Vec::new()).expect("parameters");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        (params, KeyPair::generate().expect("a key"))
+    };
+    let (root, root_key) = authority("case root");
+    let root_cert = root.self_signed(&root_key).expect("the root");
+    let (middle, middle_key) = authority("case intermediate");
+    let middle_cert = middle
+        .signed_by(&middle_key, &Issuer::new(root, root_key))
+        .expect("the intermediate");
     let leaf_key = KeyPair::generate().expect("a key");
     let leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
     let leaf = leaf
-        .signed_by(&leaf_key, &Issuer::new(authority, authority_key))
+        .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
         .expect("the leaf");
     Keys {
         key_pem: leaf_key.serialize_pem(),
-        chain_pem: leaf.pem() + &authority_cert.pem(),
-        authority: authority_cert.der().clone(),
+        chain_pem: leaf.pem() + &middle_cert.pem(),
+        authority: root_cert.der().clone(),
     }
 }
 
@@ -710,6 +735,12 @@ pub fn exchange(
     let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
     let tls = rustls::ClientConnection::new(Arc::clone(config), name).expect("a client");
     let socket = std::net::TcpStream::connect(at).expect("a connection");
+    socket
+        .set_read_timeout(Some(DEADLINE))
+        .expect("the probe's hang guard");
+    socket
+        .set_write_timeout(Some(DEADLINE))
+        .expect("the probe's hang guard");
     let mut stream = rustls::StreamOwned::new(tls, socket);
     while stream.conn.is_handshaking() {
         stream
@@ -719,7 +750,18 @@ pub fn exchange(
     }
     let _ = stream.write_all(request).and_then(|()| stream.flush());
     let mut answer = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut stream, &mut answer);
+    let read = std::io::Read::read_to_end(&mut stream, &mut answer);
+    let late = |error: &std::io::Error| {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        matches!(error.kind(), WouldBlock | TimedOut)
+    };
+    assert!(
+        !read.as_ref().is_err_and(late),
+        "the probe ran past its hang guard"
+    );
+    if refused(&answer) {
+        read.expect("the refusal ends with the close alert");
+    }
     answer
 }
 
@@ -777,7 +819,9 @@ impl Up {
             let mut seen = Vec::new();
             for line in std::io::BufReader::new(stdout).lines() {
                 let line = line.expect("a line of the child's output");
-                let _ = send.send(line.clone());
+                if started(&line).is_some() {
+                    let _ = send.send(line.clone());
+                }
                 seen.push(line);
             }
             seen
@@ -805,6 +849,9 @@ impl Up {
         let end = Instant::now() + DEADLINE;
         loop {
             let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
             let line = self.lines.recv_timeout(left).ok()?;
             if let Some(address) = started(&line) {
                 return Some(address);
@@ -832,8 +879,7 @@ impl Up {
 impl Drop for Up {
     fn drop(&mut self) {
         if let Some(mut process) = self.process.take() {
-            let _ = process.kill();
-            let _ = process.wait();
+            kill_and_reap(&mut process);
         }
     }
 }

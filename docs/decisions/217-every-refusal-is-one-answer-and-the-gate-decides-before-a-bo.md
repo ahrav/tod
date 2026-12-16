@@ -1,4 +1,4 @@
-# Every refusal is one answer, and the gate decides before a body byte is read
+# Every refusal is one answer, and the gate decides before a read past the head
 Area: Listener and gate
 
 The gate of the listener decides on a request's head before a handler runs and before the listener makes a read

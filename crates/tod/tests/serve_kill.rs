@@ -250,8 +250,7 @@ struct Term(Option<std::process::Child>);
 impl Drop for Term {
     fn drop(&mut self) {
         if let Some(mut process) = self.0.take() {
-            let _ = process.kill();
-            let _ = process.wait();
+            support::kill_and_reap(&mut process);
         }
     }
 }

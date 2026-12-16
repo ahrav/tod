@@ -67,8 +67,8 @@ impl Answer {
 /// A handler reads at most the admitted body length.
 pub type Handler = Box<dyn Fn(&Admission, &mut dyn Read) -> Answer + Send + Sync>;
 
-/// Workers use `Clock` to timestamp connection acceptance and check deadlines.
-pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+/// Workers use `WorkerClock` to timestamp connection acceptance and check deadlines.
+pub type WorkerClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// A stream that the listener limits before each read and each write.
 pub trait Transport: Read + Write {
@@ -205,6 +205,9 @@ impl Listener {
             Err(HeadError::Stream(kind)) if late(kind) => return Outcome::Closed(Closed::Deadline),
             Err(error) => return Outcome::Closed(Closed::Head(error)),
         };
+        if now() >= deadline {
+            return Outcome::Closed(Closed::Deadline);
+        }
         let (bytes, outcome) = match self.gate.admit(connection, &head) {
             Err(cause) => (refusal(cause, connection).to_vec(), Outcome::Refused),
             Ok(admission) => {
@@ -267,7 +270,7 @@ impl Bound {
     ///
     /// If a worker fails to spawn, `serve_on` requests shutdown of the workers already started and returns
     /// [`ListenerError::Spawn`].
-    pub fn serve_on(self, handler: Handler, clock: Clock) -> Result<Serving, ListenerError> {
+    pub fn serve_on(self, handler: Handler, clock: WorkerClock) -> Result<Serving, ListenerError> {
         let stop = AtomicBool::new(false);
         let shared = Arc::new(Shared {
             bound: self,
@@ -316,7 +319,7 @@ struct Shared {
     bound: Bound,
     handler: Handler,
     stop: AtomicBool,
-    clock: Clock,
+    clock: WorkerClock,
 }
 
 fn work(shared: &Shared) {
@@ -329,8 +332,8 @@ fn work(shared: &Shared) {
             thread::sleep(PAUSE);
             continue;
         };
-        let (at, listener, now) = ((shared.clock)(), &shared.bound.listener, &*shared.clock);
-        let serve = || listener.connection(stream, at, now, &shared.handler);
+        let (listener, now) = (&shared.bound.listener, &*shared.clock);
+        let serve = || listener.connection(stream, now(), now, &shared.handler);
         let _ = panic::catch_unwind(AssertUnwindSafe(serve));
     }
 }
@@ -360,16 +363,17 @@ impl<T: Transport> Read for Timed<'_, T> {
 
 impl<T: Transport> Write for Timed<'_, T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_vectored(&[io::IoSlice::new(buf)])
-    }
-
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         self.limit()?;
-        let written = self.transport.write_vectored(bufs)?;
-        if written == 0 && bufs.iter().any(|buf| !buf.is_empty()) {
+        let written = self.transport.write(buf)?;
+        if written == 0 && !buf.is_empty() {
             return Err(io::ErrorKind::WriteZero.into());
         }
         Ok(written)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let joined: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+        self.write(&joined)
     }
 
     fn flush(&mut self) -> io::Result<()> {

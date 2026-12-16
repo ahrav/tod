@@ -9,6 +9,6 @@ pub use gate::{
 };
 pub use http::{HEAD_BYTES, HEADERS, Head, HeadError, read_head};
 pub use server::{
-    ANSWER, Answer, BODY, Bound, Clock, Closed, Code, HEAD, Handler, Listener, ListenerError,
-    Outcome, PAUSE, Serving, Transport, WORKERS,
+    ANSWER, Answer, BODY, Bound, Closed, Code, HEAD, Handler, Listener, ListenerError, Outcome,
+    PAUSE, Serving, Transport, WORKERS, WorkerClock,
 };

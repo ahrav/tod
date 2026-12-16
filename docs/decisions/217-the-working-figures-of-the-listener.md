@@ -21,8 +21,11 @@ deadline has passed, ends the connection; otherwise it bounds the one call by th
 extends a deadline. The kernel rounds the last call's socket timeout up to its timer's granularity, so a silent
 peer holds a worker slightly past the deadline. The clock is a parameter of `Listener::connection`, so a case
 injects it; `Bound::serve` gives the workers the system's monotonic clock, and `Bound::serve_on` a clock of its
-caller. The listener hands the TLS library's queued records to the socket in one vectored write, which raises
-`SIGPIPE` on a peer that has gone; a Rust binary ignores that signal from its start.
+caller. The listener joins the TLS library's queued records into one buffer and hands it to the socket in one
+write, so the records of one flight leave in one call; the standard library's socket write on Linux sends with
+`MSG_NOSIGNAL`, so a peer that has gone reads as an error and raises no `SIGPIPE`. The joined buffer holds the
+records that the library queued at once, at most one part of the answer and its framing. A head that completes
+at or past the head's deadline closes with no HTTP byte.
 
 The limits that stand. Issue #209 states the first two in D7, its sender's rule states the reset of a refused
 body, and the catalog's LS-6 states the handler's panic; this change records the others from its build and its
@@ -43,16 +46,18 @@ reviews:
   dropped after its effect committed, so its caller reads an unknown outcome.
 - The listener holds the answer's bytes whole, and hands them to the TLS library in parts that its default
   buffer of 64 KiB takes, each written before the next: the answer and at most one buffer for each worker.
-  `Answer::bytes` copies the handler's body behind the head, so while an answer is written its body stands
-  twice in memory, the handler's and the copy. The handler alone bounds an answer's size.
+  `Answer::bytes` copies the handler's body behind the head, so the body stands twice in memory from that copy
+  until the handler's answer drops, before the write starts. The handler alone bounds an answer's size.
 - A refusal closes the connection with no read past the read that completed the head; body bytes that this read
   carried past the head's end stay unparsed. Where a peer sent body bytes that the kernel still holds, the close
   reads as a reset, and such a peer can miss the refusal; the deployment's probes carry
   no body. A refused POST with a large body, from the front once the gate is wired, can meet the same reset.
 - A dropped `Serving` joins its workers once every wake connects, so its drop waits for each connection in
-  service: up to the head deadline at this head, and up to the answer's deadline and the handler's time once a
-  gate admits. Where a wake fails the drop takes up to 8 s, one connect timeout a worker, and joins none; the
-  socket then stays open until each worker's next accept ends it.
+  service: up to the answer's deadline at this head, 40 s from the worker's accept, since a refusal's write runs
+  under that deadline, and up to that deadline and the handler's time once a gate admits. Where a wake fails the
+  drop takes up to 8 s, one connect timeout a worker, and joins none; the socket then stays open until each idle
+  worker's next accept ends it, and a worker that finishes a connection reads the stop flag before it accepts
+  again. A worker that the system refuses at the start drops the started workers through the same wakes.
 - The workers keep no count of a failed accept or of a connection that closes before its head parses; the
   gate's two counts move only for a parsed request, so a listener whose workers silent peers hold and an idle
   listener read the same counts.
