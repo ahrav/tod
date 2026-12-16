@@ -4604,9 +4604,11 @@ mod acceptance {
                 assert_eq!(fx.rig.task(task).0.state, TaskState::Running, "park {n}");
                 finish(&mut fx, step);
             }
-            settle(&fx, "done-1", parks[1].1);
+            let (waiting, wait) = parks[1];
+            settle(&fx, "done-1", wait);
             assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
-            assert_eq!(fx.rig.task(parks[1].0).0.state, TaskState::Running);
+            let state = fx.rig.task(waiting).0.state;
+            assert_eq!(state, TaskState::Running, "the entry that stood Waiting");
             finish(&mut fx, step);
             let (first, _) = parks[0];
             assert_eq!(fx.rig.task(first).0.state, TaskState::Pending);

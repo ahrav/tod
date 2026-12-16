@@ -20,9 +20,10 @@ it ended with a committed park, oldest first.
   of it is stored, and it is no parameter of `Worker::new`, of `RunLimits` or of any method.
 - A task that this worker parks again while an earlier entry of it still stands is entered twice. That can follow a
   claim of the task through the work queue's page in a pass whose walk kept it, since a grant of the page removes
-  no entry. Each grant of the walk removes one entry, and an entry whose row fits neither of the first two rows of
-  the table below leaves at the next seeking pass whose walk reaches it, so the list stays within its bound and no
-  task is granted twice in one pass.
+  no entry. Each grant of the walk removes one entry, and an entry whose row fits the third row of the table below
+  leaves at the next seeking pass whose walk reaches it. The list stays within its bound because an entry joins
+  only behind the eviction of the oldest one from a full list, and no task is granted twice in one pass because
+  the walk and the page each end the pass at their first grant.
 
 **The claim of a kept task.** A seeking pass runs the take-in as before, takes its claim cursor out of the
 worker, walks the kept list in its order, and then reads the work queue's page as before. For each kept task the
@@ -49,12 +50,14 @@ is live at its expiry, as in `claim`.
   seeking pass starts at the first page. That is the landed rule of
   `82-a-seeking-pass-reads-behind-a-full-page-of-refused-claims.md`, under which a grant, a failed read and a claim
   answered `Unavailable` each end the walk of the cursor.
-- A task leaves the list for good when it is removed. A task whose kept lease expired is listed by the work queue
-  from the next millisecond, so the page read of the same or the next pass finds it.
-- The cost in port calls: each seeking pass makes at most one point read of the task's row for each entry its
-  walk reaches, ahead of its page read. A kept task leaves the list at the first seeking pass that reads its row
-  past its kept lease's expiry, which is at most one lease term behind its last grant or renewal; until then the
-  walk claims it only under that lease.
+- An entry leaves for good when it is removed; a later park of the task adds a new one. A `Pending` task whose kept
+  lease expired is listed by the work queue from the next millisecond, so a page read of the same or a later pass
+  can claim it.
+- The cost in port calls: each seeking pass makes one point read of the task's row for each entry its walk
+  reaches, ahead of its page read, beside the reads of each `claim` it makes. A kept task leaves the list at the
+  first seeking pass that reads its row past its kept lease's expiry, which is at most one lease term behind its
+  last grant or renewal; until then the walk calls `claim` for it only while the pass's reading stands at or
+  before that expiry.
 
 **What a caller sees.** `Worker::pass` answers `Claimed` in the seeking pass that takes the settling arrival in,
 where before it answered `Idle` until the store's clock passed the kept lease's expiry. Behind a completion that
