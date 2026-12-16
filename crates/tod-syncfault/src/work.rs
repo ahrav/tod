@@ -737,6 +737,7 @@ fn spawn(dir: &Path, log: &Log, phase: &str) -> std::process::Child {
         .env("SYNCFAULT_SKIP", "0")
         .env("SYNCFAULT_CUT", "0")
         .env("SYNCFAULT_CUT_EVENT", "0")
+        .env("SYNCFAULT_ROLE", "child")
         .spawn()
         .expect("start the second process")
 }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod race;
 mod sweep;
 mod work;
 
@@ -19,9 +20,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["sweep", rest @ ..] => sweep::run(rest),
+        ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--kernel skip]"
+                "usage: tod-syncfault sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
             );
             ExitCode::from(2)
         }

@@ -30,6 +30,10 @@
 //! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. The
 //! stopped thread removes `hold.arm`, writes `hold.reached` and goes on once `hold.release` stands.
 //!
+//! While the workload's step holds the word of `SYNCFAULT_QUIET`, sync calls run and are logged with the
+//! number 0 and take no fault, so a step whose count of sync calls varies from run to run leaves the later
+//! calls their numbers. A process that a workload starts logs its sync calls in `sync.child.log`.
+//!
 //! With `SYNCFAULT_EVENTS` set, the library numbers every write, truncation and sync of a tracked file from 1
 //! in each process, ahead of the call, and `events.log` of the shadow directory holds one line for each. The
 //! process ends ahead of the event numbered by `SYNCFAULT_CUT_EVENT`, so the shadow directory and the live
@@ -76,6 +80,10 @@ struct Config {
     events: bool,
     /// The number of the event ahead of which the process ends; 0 ends at none.
     cut_event: usize,
+    /// While the workload's step holds this word, sync calls take no number and no fault.
+    quiet: Option<String>,
+    /// The log of this process's sync calls: `sync.child.log` for a process that a workload started.
+    log: &'static str,
     /// When set, `around` disables failure injection. Its programs bracket call `fail`, which returns the
     /// kernel's result when `kernel` is true and 0 otherwise.
     around: Option<(PathBuf, PathBuf)>,
@@ -114,6 +122,12 @@ fn load() -> Option<Config> {
         ahead: text("SYNCFAULT_SIDE") == "ahead",
         events: !text("SYNCFAULT_EVENTS").is_empty(),
         cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
+        quiet: Some(text("SYNCFAULT_QUIET")).filter(|word| !word.is_empty()),
+        log: if text("SYNCFAULT_ROLE") == "child" {
+            "sync.child.log"
+        } else {
+            "sync.log"
+        },
         around: std::env::var_os("SYNCFAULT_BEFORE")
             .zip(std::env::var_os("SYNCFAULT_AFTER"))
             .map(|(before, after)| (PathBuf::from(before), PathBuf::from(after))),
@@ -354,24 +368,32 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
     event(fd, kind, 0, 0);
     let tracked = track(|config| {
         let (fid, dir) = config.fid_of_fd(fd)?;
-        let number = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        // A call inside a quiet step takes the number 0, which names no fault, skip or cut.
+        let quiet = config.quiet.as_ref();
+        let quiet = quiet.is_some_and(|word| config.step().contains(word.as_str()));
+        let number = if quiet {
+            0
+        } else {
+            CALLS.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let hit = |target: usize| number > 0 && number == target;
         let what = if dir { "dir" } else { "file" };
         let record = |result: &str| {
             let (name, step) = (descriptor_name(fd), config.step());
             config.append(
-                "sync.log",
+                config.log,
                 &format!("{number}\t{kind}\t{what}\t{name}\t{step}\t{result}\n"),
             );
         };
-        if number == config.cut && config.ahead {
+        if hit(config.cut) && config.ahead {
             record("CUT ahead");
             unsafe { libc::_exit(0) };
         }
         let around = config.around.as_ref();
-        let around = around.filter(|_| number == config.fail && !config.truncation);
+        let around = around.filter(|_| hit(config.fail) && !config.truncation);
         let failed = config.around.is_none()
-            && (number == config.fail || (config.rest && config.fail > 0 && number > config.fail));
-        let skipped = !failed && number == config.skip;
+            && (hit(config.fail) || (config.rest && config.fail > 0 && number > config.fail));
+        let skipped = !failed && hit(config.skip);
         if let Some((before, _)) = around {
             run(before);
         }
@@ -405,7 +427,7 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
             (false, false, true) => "ok",
             (false, false, false) => "FAIL by the kernel",
         });
-        if (failed && config.crash) || number == config.cut {
+        if (failed && config.crash) || hit(config.cut) {
             unsafe { libc::_exit(0) };
         }
         Some((answer, if failed { libc::EIO } else { errno }))

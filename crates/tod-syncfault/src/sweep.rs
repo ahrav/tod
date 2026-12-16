@@ -34,6 +34,14 @@ struct Tools {
     library: PathBuf,
     base: PathBuf,
     kernel: String,
+    /// The word of a step whose sync calls take no number.
+    quiet: String,
+}
+
+/// The count of numbered sync calls in a process's log.
+fn numbered(log: &str) -> usize {
+    let number = |line: &str| line.split('\t').next().and_then(|text| text.parse().ok());
+    log.lines().filter_map(number).max().unwrap_or(0)
 }
 
 struct Scratch {
@@ -81,6 +89,7 @@ impl Scratch {
                 if fail == 0 { "once" } else { &setting.shape },
             )
             .env("SYNCFAULT_KERNEL", &tools.kernel)
+            .env("SYNCFAULT_QUIET", &tools.quiet)
             .env("SYNCFAULT_SKIP", fault.skip.to_string())
             .env("SYNCFAULT_CUT", fault.cut.to_string())
             .env(
@@ -326,7 +335,7 @@ fn cuts(tools: &Tools, settings: &[Setting], fails: &[usize], spread: usize) -> 
     for setting in settings {
         let probe = Scratch::new(tools);
         probe.work(tools, setting, "first", Fault::default());
-        let calls = probe.read("shadow/sync.log").lines().count();
+        let calls = numbered(&probe.read("shadow/sync.log"));
         let _ = fs::remove_dir_all(&probe.dir);
         let chosen: Vec<usize> = if fails.is_empty() {
             (0..=calls).collect()
@@ -400,7 +409,7 @@ fn row(tools: &Tools, setting: &Setting, fault: Fault) -> (usize, String) {
     let one = Scratch::new(tools);
     let mut trouble = one.work(tools, setting, "first", fault);
     let log = one.read("shadow/sync.log");
-    let calls = log.lines().count();
+    let calls = numbered(&log);
     let failed = log.lines().find(|line| line.ends_with("\tFAIL"));
     let marked = |end: &str| log.lines().find(|line| line.contains(end));
     let touched = failed.or(marked("\tSKIP")).or(marked("\tCUT"));
@@ -536,11 +545,13 @@ pub fn run(args: &[&str]) -> ExitCode {
     let base = base.join(format!("tod-syncfault-{}", std::process::id()));
     fs::create_dir_all(&base).expect("make the scratch base");
     let kernel = option(args, "--kernel", &["call"])[0].to_owned();
+    let quiet = option(args, "--quiet", &[""])[0].to_owned();
     let tools = Tools {
         exe,
         library,
         base,
         kernel,
+        quiet,
     };
     let only: Option<usize> = option(args, "--fail", &[])
         .first()
