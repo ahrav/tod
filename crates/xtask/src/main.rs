@@ -6,6 +6,7 @@ mod formal;
 mod kani;
 mod lanes;
 mod model;
+mod sensitivity;
 
 use std::process::ExitCode;
 
@@ -14,5 +15,9 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    ExitCode::from(formal::main(&args))
+    let status = match args.split_first() {
+        Some((word, rest)) if word == "sensitivity" => sensitivity::main(rest),
+        _ => formal::main(&args),
+    };
+    ExitCode::from(status)
 }
