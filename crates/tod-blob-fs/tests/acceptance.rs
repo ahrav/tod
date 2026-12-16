@@ -4,6 +4,36 @@ mod engine_mutex;
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod scratch;
 
+#[test]
+fn failed_building_waives_a_shell_exec_failure() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    let dir = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "shell-exec", None);
+    let sh = dir.made_file(dir.join("sh"));
+    fs::write(&sh, b"#!/bin/sh\nexec \"$PATH\"\n").unwrap();
+    fs::set_permissions(&sh, fs::Permissions::from_mode(0o700)).unwrap();
+    let case = "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files";
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
+        .env("PATH", &*dir)
+        .env_remove("TOD_BLOB_FS_ROLE")
+        .env("TOD_P1_WAIVED_ARMS", "failed-building")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "passed over: {case}: the failed building and its cleanup: no shell starts the child"
+        )),
+        "{stderr}"
+    );
+    dir.finish();
+}
+
 mod acceptance {
     mod p1 {
         mod repeated_payload_stored_once {
@@ -437,15 +467,13 @@ mod acceptance {
                     }
                 }
 
-                /// `framed` drains the pipe to its end and returns `true` if any line contains
-                /// `{TOKEN} {word};`.
                 fn framed(&self, word: &str, what: &str) -> bool {
                     let end = Instant::now() + self.deadline;
-                    let wanted = format!("{TOKEN} {word};");
+                    let wanted = format!("{TOKEN} {word};\n");
                     let late = "the child's pipe reaches its end within the deadline";
                     let mut found = false;
                     while let Some(line) = self.next(end, what, late) {
-                        found |= line.contains(&wanted);
+                        found |= line == wanted;
                     }
                     found
                 }
@@ -539,11 +567,21 @@ mod acceptance {
                 fits.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
                 drained(fits.clone(), DEADLINE).expect("ready", what);
                 drained(fits, DEADLINE).finish(what);
+
+                for (output, complete) in [
+                    (format!("diagnostic: expected {TOKEN} done;\n"), false),
+                    (format!("{TOKEN} done; trailing text\n"), false),
+                    (format!("{TOKEN} done;"), false),
+                    (format!("other output\n{TOKEN} done;\n"), true),
+                ] {
+                    let pipe = drained(output.as_bytes().to_vec(), DEADLINE);
+                    assert_eq!(pipe.framed("done", what), complete, "{output:?}");
+                }
             }
 
             fn report(word: &str) {
                 let mut out = std::io::stdout().lock();
-                writeln!(out, "{TOKEN} {word};").expect("write a protocol line");
+                writeln!(out, "\n{TOKEN} {word};").expect("write a protocol line");
                 out.flush().expect("flush a protocol line");
             }
 
@@ -3253,11 +3291,18 @@ mod acceptance {
                     "a probe name that exists keeps its bytes"
                 );
                 fs::remove_file(&control).expect("free the probe name");
-                let Ok(mut running) =
-                    // The shell ignores the file size signal and sets the limit, so a write that would
-                    // pass the limit fails in the child with an error.
-                    Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16")
-                else {
+                // Ignoring SIGXFSZ lets the child observe EFBIG when it writes at the file size limit.
+                let child =
+                    Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16");
+                let result = child.ok().and_then(|mut running| {
+                    let protocol = running.protocol();
+                    let status = running.wait();
+                    let framed = protocol.framed(DONE, &running.what);
+                    protocol.finish(&running.what);
+                    (framed || !matches!(status.code(), Some(126 | 127)))
+                        .then_some((status, framed))
+                });
+                let Some((status, framed)) = result else {
                     waived_arm!(
                         "failed-building",
                         "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: no shell starts the child"
@@ -3265,10 +3310,6 @@ mod acceptance {
                     dir.finish();
                     return;
                 };
-                let protocol = running.protocol();
-                let status = running.wait();
-                let framed = protocol.framed(DONE, &running.what);
-                protocol.finish(&running.what);
                 if status.code() == Some(FIT) {
                     assert_eq!(
                         rows(&root, home),
@@ -3284,7 +3325,10 @@ mod acceptance {
                     dir.finish();
                     return;
                 }
-                assert!(status.success(), "{}: the child succeeds", running.what);
+                assert!(
+                    status.success(),
+                    "{CASE}, role limited: the child succeeds ({status})"
+                );
                 if !framed {
                     waived_arm!(
                         "failed-building",
