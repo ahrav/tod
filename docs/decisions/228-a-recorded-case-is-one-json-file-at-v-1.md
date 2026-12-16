@@ -124,7 +124,7 @@ and C5 asked for the bound, and the lead's ruling of 15 December keeps it. `reco
 and never reads `text`. It counts the task's handled events during its scan
 and holds at most `inputs` of them, refuses `Oversize(Inputs)` after the scan and before its first blob read,
 and charges each blob's length once the blob store returns it, ahead of its hash and of the next blob read. So
-a blob past what is left of `bytes` ends the call as `Oversize(Bytes)` and is not hashed. Where its bytes
+a returned blob past what is left of `bytes` ends the call as `Oversize(Bytes)` before the recorder hashes it. Where its bytes
 also hash to another address, the call names no address: a third departure from D5, whose sentence ends a call
 on such bytes with their address. The decision panel's hold on review round 2's finding C22 asked for that
 order, and the lead's ruling of 16 December takes it. The bound covers the bytes the recording holds: the event
@@ -200,10 +200,9 @@ The recorder's limits, for which the module's documentation names this entry:
   on a store that the kernel alone wrote too; a bound ahead of the read needs a port read of one task's handled
   events, which is a later change of the record store's port and no part of this ticket (review round 2's
   finding C25).
-- `record` takes each blob whole from the blob store and charges its length behind that read and ahead of its
-  hash, so one blob over the budget is allocated before it is refused, and it is not hashed; a bound ahead of
-  the read needs a size-aware read on the blob store's port, which is a later change of that port and no part of
-  this ticket (review round 2's finding C22).
+- `record` charges the length of each returned blob before computing its own hash. The filesystem blob store
+  allocates and hashes the stored bytes inside `get`, even when they exceed the recorder's remaining budget.
+  Bounding that work requires a size-aware read on the blob store's port.
 
 **A change of the form.** The form at `"v": 1` is closed: a change of its keys takes another `v`, and a reader
 of that form judges it by its own `v`.

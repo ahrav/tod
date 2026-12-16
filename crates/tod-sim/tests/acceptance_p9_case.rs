@@ -199,9 +199,9 @@ mod acceptance {
             };
             use tod_core::records::{
                 CancelRule, ContentHash, CorrelationId, EventId, EventStatus, Key, TaskId,
-                TaskState, Timestamp, Trigger, WorkerId,
+                TaskState, Timestamp, Trigger, WaitState, WorkerId,
             };
-            use tod_core::verbs::{StepEnd, WaitRequest};
+            use tod_core::verbs::{SettleOutcome, Settlement, StepEnd, WaitRequest};
             use tod_sim::eval::case::{
                 Case, CaseId, Label, Limits, Oversize, Pin, Refusal, Split, pin, read, render,
             };
@@ -308,12 +308,28 @@ mod acceptance {
                 let world = World::new(seed());
                 let goal = one(&world.intake(vec![World::arrival("goal-1", P1)]));
                 let task = world.bind(goal);
+                let correlation =
+                    CorrelationId::mint(Timestamp::from_millis(5), 5).expect("a correlation id");
+                let wait = WaitRequest::new(
+                    correlation,
+                    Trigger::CompletionEvent,
+                    Timestamp::from_millis(9_000_000),
+                    CancelRule::WithTask,
+                );
+                world.step(task, vec![goal], vec![wait], StepEnd::Continue);
                 world.ports.record_store().advance(1_000);
-                let next = one(&world.intake(vec![World::arrival("step-1", P3).with_task(task)]));
+                let arrival = World::arrival("step-1", P3).with_correlation_id(correlation);
+                let next = one(&world.intake(vec![arrival]));
+                let settle = |id| {
+                    world
+                        .kernel
+                        .settle_wait(correlation, Settlement::Completion(id))
+                };
+                assert_eq!(settle(next), Ok(SettleOutcome::Settled));
                 let other_goal = one(&world.intake(vec![World::arrival("goal-2", P2)]));
                 let other = world.bind(other_goal);
                 world.finish(other, vec![other_goal]);
-                world.finish(task, vec![goal, next]);
+                world.finish(task, Vec::new());
                 let late = one(&world.intake(vec![World::arrival("late-1", P4).with_task(task)]));
                 let late = world.event(late);
                 assert_eq!(late.task, Some(task), "the late arrival names the task");
@@ -343,6 +359,32 @@ mod acceptance {
                 let case =
                     recorded_with(&world, RowFault::None, &blobs, other, (&ATLAS, &one_input));
                 assert_eq!(pinned_of(case), [P2]);
+                let wait = || {
+                    world
+                        .ports
+                        .record_store()
+                        .get(&Key::Wait(correlation))
+                        .expect("a read")
+                        .expect("the registered wait")
+                };
+                let settled = wait();
+                world.ports.record_store().advance(1_000);
+                let completion =
+                    World::arrival("late-completion", P2).with_correlation_id(correlation);
+                let completion = one(&world.intake(vec![completion]));
+                assert_eq!(world.event(completion).status, EventStatus::Pending);
+                assert_eq!(pinned(&world, task), [P1, P3]);
+                assert_eq!(
+                    settle(completion),
+                    Ok(SettleOutcome::AlreadySettled(WaitState::Completed))
+                );
+                let event = world.event(completion);
+                assert_eq!(
+                    (event.task, event.status),
+                    (Some(task), EventStatus::Handled)
+                );
+                assert_eq!(pinned(&world, task), [P1, P3, P2]);
+                assert_eq!(wait(), settled, "the wait and its version stand");
             }
 
             #[test]
