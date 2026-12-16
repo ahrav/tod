@@ -893,13 +893,15 @@ mod tests {
         let plan = later_plan();
         let open = Concern::Key(Key::Operation(operation_id(4, MAIL)));
         let statuses = [EventStatus::Pending, EventStatus::Handled];
-        for (id, status, bound) in [0, 11]
+        let states = [OperationState::Intended, OperationState::Dispatched];
+        for (state, id, status, bound) in states
             .into_iter()
-            .flat_map(|id| statuses.map(|status| (id, status)))
-            .flat_map(|(id, status)| [None, Some(4)].map(|bound| (id, status, bound)))
+            .flat_map(|state| [0, 11].map(|id| (state, id)))
+            .flat_map(|(state, id)| statuses.map(|status| (state, id, status)))
+            .flat_map(|(state, id, status)| [None, Some(4)].map(|bound| (state, id, status, bound)))
         {
-            let case = format!("event {id}, {status:?}, bound to {bound:?}");
-            let mut fixture = later_row(OperationState::Intended);
+            let case = format!("{state:?}, event {id}, {status:?}, bound to {bound:?}");
+            let mut fixture = later_row(state);
             fixture.event(id, ("alpha", "r6"), status, bound, None);
             let stuck = [Violation::new("end_operations", "I2.m", open.clone())];
             for events in [2, 3] {
