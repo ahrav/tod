@@ -362,6 +362,7 @@ dependencies = [
  "libc",
  "tod-blob-fs",
  "tod-core",
+ "tod-destination-file",
  "tod-intake-spool",
  "tod-store-sqlite",
 ]
