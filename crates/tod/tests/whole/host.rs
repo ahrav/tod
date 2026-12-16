@@ -146,7 +146,8 @@ pub fn run(root: &Path) -> i32 {
             return OPEN_RUNNER;
         }
     };
-    let records: Arc<dyn RecordStore> = Arc::new(opened.records);
+    let (store, blobs) = (Arc::new(opened.records), Arc::new(opened.blobs));
+    let records: Arc<dyn RecordStore> = store.clone();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -158,7 +159,7 @@ pub fn run(root: &Path) -> i32 {
             sites: Arc::clone(&sites),
         }),
         blob_store: Arc::new(Sited::<dyn tod_core::ports::blob_store::BlobStore> {
-            inner: Arc::new(opened.blobs),
+            inner: blobs.clone(),
             sites: Arc::clone(&sites),
         }),
         clock: Arc::new(InMemoryClock::new(system_clock())),
@@ -198,6 +199,11 @@ pub fn run(root: &Path) -> i32 {
         let status = step(&mut worker, records.as_ref(), &watch, started, limit);
         stop.store(true, Ordering::Relaxed);
         drop(worker);
+        eprintln!(
+            "host: faults at the end: records {:?}, blobs {:?}",
+            store.fault(),
+            blobs.fault()
+        );
         status
     })
 }
