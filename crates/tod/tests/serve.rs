@@ -57,6 +57,34 @@ fn child() {
             });
             (std::path::PathBuf::from("."), stops)
         }
+        "empty" => (std::path::PathBuf::new(), support::no_stops()),
+        #[cfg(target_os = "linux")]
+        "order" => {
+            let (tod, random) = (
+                layout.tod().to_path_buf(),
+                Path::new(tod_host_os::RANDOM_DEVICE),
+            );
+            let seen = move || {
+                let table = std::fs::read_dir("/proc/self/fd").expect("the descriptor table");
+                let targets = table
+                    .filter_map(|entry| std::fs::read_link(entry.expect("an entry").path()).ok());
+                let open = targets.filter(|target| target == random).count();
+                let names: Vec<String> = support::listing(&tod)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+                format!("{open} {}", names.join(","))
+            };
+            let stepped = std::sync::atomic::AtomicBool::new(false);
+            let stops = support::stops(move |stop| match stop {
+                Stop::Starting => println!("@starting {}", seen()),
+                Stop::Stepped(_) if !stepped.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+                    println!("@stepped {}", seen());
+                }
+                _ => {}
+            });
+            (dir.clone(), stops)
+        }
         "ready" => {
             let read = layout.clone();
             let stepped = std::sync::atomic::AtomicBool::new(false);
@@ -69,6 +97,25 @@ fn child() {
             });
             (dir.clone(), stops)
         }
+        #[cfg(target_os = "linux")]
+        "stalled" => {
+            use std::io::Read;
+            eprintln!("@filled {}", support::fill_standard_output());
+            let mut waits = 0;
+            wait = Box::new(move |_| {
+                waits += 1;
+                if waits == 1 {
+                    support::append(&layout, &["a"]);
+                    return Woke::Again;
+                }
+                eprintln!("@waited {waits}");
+                let mut rest = Vec::new();
+                let stdin = std::io::stdin().read_to_end(&mut rest);
+                stdin.expect("standard input reads to its end");
+                Woke::Done
+            });
+            (dir.clone(), support::no_stops())
+        }
         "fault" => {
             let mut waits = 0;
             wait = Box::new(move |_| {
@@ -77,7 +124,7 @@ fn child() {
                     return Woke::Done;
                 }
                 let file = layout
-                    .data
+                    .data()
                     .join("records")
                     .join(tod_store_sqlite::FILE_NAME);
                 let connection =
@@ -102,10 +149,35 @@ fn child() {
     let tls = support::read_tls();
     let host = support::host(&clock, wait, stops);
     let status = tod::serve::entry(words, &root, host, tls);
+    drop(std::io::stdout().lock());
     std::process::exit(i32::from(status));
 }
 
 const CHILD: &str = "child";
+
+/// `flood out` writes `support::CAPTURE + 1` bytes to stdout; `flood err` writes the same number to stderr.
+#[test]
+fn guarded() {
+    use std::io::Write;
+    let Some((role, _)) = support::role() else {
+        return;
+    };
+    let bytes = match role.split_once(' ') {
+        Some(("pour", _)) => 4 * support::CAPTURE,
+        _ => support::CAPTURE + 1,
+    };
+    let flood = vec![b'x'; bytes];
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    match role.as_str() {
+        "flood out" | "pour out" => out.write_all(&flood).and_then(|()| out.flush()),
+        "flood err" | "pour err" => err.write_all(&flood),
+        _ => Ok(()),
+    }
+    .expect("the stream takes the flood");
+    loop {
+        std::thread::park();
+    }
+}
 
 mod sv_02_args_refused_line {
     use super::*;
@@ -231,11 +303,7 @@ mod sv_02_args_refused_line {
         for words in [line().collect::<Vec<_>>(), named.collect(), empty.collect()] {
             let parsed = tod::serve::args::parse(words.iter().map(OsString::from));
             let parsed = parsed.unwrap_or_else(|_| panic!("{words:?} parses"));
-            assert!(tod::serve::args::admitted(parsed.mode, parsed.destination));
-            let name = parsed
-                .secret
-                .as_ref()
-                .map(tod::serve::args::Reference::name);
+            let name = parsed.secret().map(tod::serve::args::Reference::name);
             assert_eq!(name, words.get(LINE.len() + 1).map(String::as_str));
         }
         let reordered = [
@@ -250,21 +318,21 @@ mod sv_02_args_refused_line {
         ];
         let parsed = tod::serve::args::parse(support::words(&reordered)).expect("any order parses");
         assert_eq!(
-            parsed.bind,
+            parsed.bind(),
             std::net::Ipv4Addr::LOCALHOST,
             "the bind defaults to loopback"
         );
-        assert_eq!((parsed.port, parsed.region.as_str()), (8, "r"));
+        assert_eq!((parsed.port(), parsed.region().as_str()), (8, "r"));
         for bind in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.2"] {
             let words = [&reordered[..], &["--bind", bind]].concat();
             let parsed = tod::serve::args::parse(support::words(&words)).expect("a private bind");
-            assert_eq!(parsed.bind.to_string(), bind);
+            assert_eq!(parsed.bind().to_string(), bind);
         }
         let widest = format!("a{}", "-1".repeat(15) + "z");
         assert_eq!(widest.len(), 32);
         let words = [&reordered[2..], &["--region", widest.as_str()]].concat();
         let parsed = tod::serve::args::parse(support::words(&words)).expect("a region of 32 bytes");
-        assert_eq!(parsed.region.as_str(), widest);
+        assert_eq!(parsed.region().as_str(), widest);
         let mut words = support::words(&reordered);
         words[1] = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
         assert!(
@@ -374,6 +442,42 @@ mod sv_02_args_refused_line {
         let kept = outside_tests(planted);
         assert!(kept.contains("\"Y\"") && kept.contains("env::{"), "{kept}");
     }
+
+    fn secret_reads(text: &str) -> Vec<&str> {
+        let calls = [".secret()", "::secret("];
+        let read = |line: &&str| calls.iter().any(|call| line.contains(call));
+        text.lines().filter(read).collect()
+    }
+
+    #[test]
+    fn the_sources_read_the_secret_nowhere() {
+        let mut found = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        let args = found
+            .iter()
+            .find(|(path, _)| path.ends_with("serve/args.rs"));
+        let (_, args) = args.expect("the parse's source");
+        assert!(
+            args.contains("pub const fn secret(&self)"),
+            "the accessor the search counts the calls of"
+        );
+        let mut reads = Vec::new();
+        for (path, text) in &found {
+            let text = outside_tests(text);
+            reads.extend(
+                secret_reads(&text)
+                    .into_iter()
+                    .map(|line| format!("{path}: {line}")),
+            );
+        }
+        assert_eq!(reads, Vec::<String>::new());
+        let planted = "fn f(args: &Args) { read(args.secret()); }\n#[cfg(test)]\nmod tests {\n    fn g(args: &Args) { args.secret(); }\n}\nfn h(args: &Args) { Args::secret(args); }\n";
+        let kept = outside_tests(planted);
+        assert_eq!(secret_reads(&kept).len(), 2, "{kept}");
+    }
 }
 
 mod sv_05_setup_acts_by_what_it_finds {
@@ -381,7 +485,7 @@ mod sv_05_setup_acts_by_what_it_finds {
     use tod::serve::layout::{DATA, HEALTH, SINK, SPOOL};
 
     fn leftovers(case: &Case, count: usize) -> Vec<(String, u64)> {
-        let tod = case.layout().tod;
+        let tod = case.layout().tod().to_path_buf();
         std::fs::create_dir_all(&tod).expect("var/tod is made");
         for at in 0..count {
             std::fs::create_dir(tod.join(format!("setup-cut-{at}"))).expect("a leftover");
@@ -397,9 +501,9 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn no_data_builds_data_beside_the_health_file() {
         let case = Case::new("serve-setup-none");
         assert_eq!(start(&case), 0);
-        let listing = support::listing(&case.layout().tod);
+        let listing = support::listing(case.layout().tod());
         assert_eq!(names(&listing), [DATA, HEALTH]);
-        let data = support::listing(&case.layout().data);
+        let data = support::listing(case.layout().data());
         assert_eq!(names(&data), ["blobs", "records", SINK, SPOOL]);
         assert_eq!(support::status(&case.layout()), support::gate());
         case.finish();
@@ -410,10 +514,10 @@ mod sv_05_setup_acts_by_what_it_finds {
         for count in [1, 7] {
             let case = Case::new("serve-setup-leftovers");
             let before = leftovers(&case, count);
-            std::fs::write(case.layout().health_new, "a stale line\n")
+            std::fs::write(case.layout().health_new(), "a stale line\n")
                 .expect("a stale temporary file");
             assert_eq!(start(&case), 0, "{count} leftovers");
-            let after = support::listing(&case.layout().tod);
+            let after = support::listing(case.layout().tod());
             let kept: Vec<_> = after
                 .iter()
                 .filter(|(name, _)| name.starts_with("setup-cut-"))
@@ -438,7 +542,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             1
         );
         assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
-        let after = support::listing(&case.layout().tod);
+        let after = support::listing(case.layout().tod());
         let health = after
             .iter()
             .position(|(name, _)| name == HEALTH)
@@ -458,15 +562,15 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn a_standing_data_opens_in_place() {
         let case = Case::new("serve-setup-data");
         assert_eq!(start(&case), 0);
-        let tod = case.layout().tod;
+        let tod = case.layout().tod().to_path_buf();
         let data = (
             support::listing(&tod),
-            support::listing(&case.layout().data),
+            support::listing(case.layout().data()),
         );
         assert_eq!(start(&case), 0);
         let again = (
             support::listing(&tod),
-            support::listing(&case.layout().data),
+            support::listing(case.layout().data()),
         );
         assert_eq!(data.1, again.1, "data's entries keep their inodes");
         let keep = |listing: &[(String, u64)]| {
@@ -491,7 +595,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         ] {
             let case = Case::new("serve-setup-part");
             assert_eq!(start(&case), 0);
-            let data = case.layout().data;
+            let data = case.layout().data().to_path_buf();
             std::fs::rename(data.join(part), case.root().join(part)).expect("the part moves away");
             let before = support::listing(&data);
             let (stops, written) = support::written();
@@ -518,7 +622,10 @@ mod sv_05_setup_acts_by_what_it_finds {
                 ("unhealthy", Some(reason)),
                 "{part}"
             );
-            assert_eq!(names(&support::listing(&case.layout().tod)), [DATA, HEALTH]);
+            assert_eq!(
+                names(&support::listing(case.layout().tod())),
+                [DATA, HEALTH]
+            );
             case.finish();
         }
     }
@@ -541,14 +648,16 @@ mod sv_05_setup_acts_by_what_it_finds {
         let stops = support::stops(move |stop| {
             let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
             match stop {
-                Stop::Spool => log.push(("spool", under(&layout.tod).len(), layout.data.exists())),
+                Stop::Spool => {
+                    log.push(("spool", under(layout.tod()).len(), layout.data().exists()))
+                }
                 Stop::Dropped(_) => {
-                    log.push(("dropped", under(&layout.tod).len(), layout.data.exists()))
+                    log.push(("dropped", under(layout.tod()).len(), layout.data().exists()))
                 }
                 Stop::Renamed => {
-                    let names = support::listing(&layout.data.join("records"));
+                    let names = support::listing(&layout.data().join("records"));
                     let engine = names.iter().filter(|(name, _)| name.contains('-')).count();
-                    log.push(("renamed", engine, layout.data.exists()));
+                    log.push(("renamed", engine, layout.data().exists()));
                 }
                 _ => {}
             }
@@ -578,8 +687,8 @@ mod sv_05_setup_acts_by_what_it_finds {
         let reached = Arc::clone(&renamed);
         let stops = support::stops(move |stop| match stop {
             Stop::Dropped(_) => {
-                std::fs::create_dir(&planted.data).expect("a directory at data");
-                std::fs::write(planted.data.join("planted"), "x").expect("a file in it");
+                std::fs::create_dir(planted.data()).expect("a directory at data");
+                std::fs::write(planted.data().join("planted"), "x").expect("a file in it");
             }
             Stop::Renamed => *reached.lock().unwrap_or_else(PoisonError::into_inner) = true,
             _ => {}
@@ -605,7 +714,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             "the rename failed"
         );
         assert!(
-            layout.data.join("planted").exists(),
+            layout.data().join("planted").exists(),
             "the planted data stands"
         );
         case.finish();
@@ -618,7 +727,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         let before = leftovers(&case, 8);
         assert_eq!(start(&case), 0);
         assert_eq!(support::status(&case.layout()), support::gate());
-        assert_eq!(support::listing(&case.layout().tod).len(), before.len());
+        assert_eq!(support::listing(case.layout().tod()).len(), before.len());
         case.finish();
     }
 
@@ -699,7 +808,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
         let clock = StoreClock::at(START);
         let wire = || drop(support::wired(&case, &clock));
         wire();
-        let blobs = case.layout().data.join("blobs");
+        let blobs = case.layout().data().to_path_buf().join("blobs");
         let first = (
             registration(&support::open_records(&case.layout(), &clock)),
             support::listing(&blobs),
@@ -1373,7 +1482,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use rusqlite::Connection;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults};
+    use tod::serve::run::{self, Faults, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
@@ -1413,6 +1522,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
 
     enum Plant {
         Records,
+        RecordsAtBusy,
         RecordsAtWait,
         RecordsAtDone,
         Blobs,
@@ -1444,7 +1554,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
         health.write(settled).expect("the settled line");
         let file = layout
-            .data
+            .data()
             .join("records")
             .join(tod_store_sqlite::FILE_NAME);
         let (connection, armed) = refusing(&file);
@@ -1452,7 +1562,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             Arc::new(SqliteStore::from_connection(connection, clock.host()).expect("a handle"));
         if matches!(
             plant,
-            Plant::Records | Plant::RecordsAtWait | Plant::RecordsAtDone
+            Plant::Records | Plant::RecordsAtBusy | Plant::RecordsAtWait | Plant::RecordsAtDone
         ) {
             opened.records = store.clone();
         }
@@ -1468,8 +1578,10 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            let (connection, armed) =
-                refusing(&layout.data.join("blobs").join(format!("{hex}.db")));
+            let blobs = layout.data().join("blobs");
+            let (connection, armed) = refusing(&blobs.join(format!("{hex}.db")));
+            opened.blobs =
+                Arc::new(tod_blob_fs::FsBlobStore::open(&blobs).expect("a second handle"));
             opened
                 .blobs
                 .adopt(compartment, connection)
@@ -1483,13 +1595,18 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             ports.intake = Arc::new(Down(Arc::clone(reads)));
         }
         let faults = Faults::of(&opened);
-        let worker = wire::worker(&ports, &fixed).expect("a worker");
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
         let (waits, steps) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (counted, stepped) = (Arc::clone(&waits), Arc::clone(&steps));
         let (at_wait, at_done) = (
             matches!(plant, Plant::RecordsAtWait),
             matches!(plant, Plant::RecordsAtDone),
         );
+        let at_busy = matches!(plant, Plant::RecordsAtBusy);
+        if at_busy {
+            support::append(&layout, &["a"]);
+        }
+        let (busy_store, busy_armed) = (store.clone(), Arc::clone(&armed));
         let wait = Box::new(move |_| {
             if at_wait || at_done {
                 quarantine(&store, &armed);
@@ -1501,12 +1618,16 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let stops = support::stops(move |stop| {
-            if let Stop::Stepped(_) = stop {
+            if let Stop::Stepped(step) = stop {
+                if at_busy && stepped.load(Ordering::SeqCst) == 0 {
+                    assert!(!support::idle(step), "a busy first step: {step:?}");
+                    quarantine(&busy_store, &busy_armed);
+                }
                 stepped.fetch_add(1, Ordering::SeqCst);
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(ports, &faults, worker, wait, &stops, &mut health);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health);
         (
             status,
             waits.load(Ordering::SeqCst),
@@ -1518,6 +1639,18 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn a_fault_named_inside_the_wait_ends_the_loop_before_another_step() {
         let case = Case::new("serve-fault-at-wait");
         assert_eq!(looped(&case, Plant::RecordsAtWait), (1, 1, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_fault_named_at_a_busy_steps_stop_point_ends_the_loop_before_another_step() {
+        let case = Case::new("serve-fault-at-busy");
+        assert_eq!(looped(&case, Plant::RecordsAtBusy), (1, 0, 1));
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
             (status.as_str(), reason.as_str()),
@@ -1625,10 +1758,15 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     #[test]
     fn the_file_holds_one_line_with_exactly_the_listed_keys() {
         let case = Case::new("serve-health-keys");
-        let before = tod_host_os::system_millis().as_millis();
+        let epoch = || {
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let millis = since.expect("a time behind the epoch").as_millis();
+            u64::try_from(millis).expect("milliseconds inside 64 bits")
+        };
+        let before = epoch();
         assert_eq!(start(&case), 0);
-        let after = tod_host_os::system_millis().as_millis();
-        let text = std::fs::read_to_string(case.layout().health).expect("the file reads");
+        let after = epoch();
+        let text = std::fs::read_to_string(case.layout().health()).expect("the file reads");
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.ends_with('\n'), "{text}");
         let file = support::health(&case.layout());
@@ -1666,14 +1804,14 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         );
         assert!(
             before <= started && started <= at && at <= after,
-            "{before} {after}: {file}"
+            "{before} to {after}: {file}"
         );
         assert_ne!(
             started, START,
             "the host's clock, not the store's, dates the file"
         );
         let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(case.layout().health)
+            &std::fs::metadata(case.layout().health())
                 .expect("metadata")
                 .permissions(),
         );
@@ -1690,7 +1828,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             (&file["status"], &file["reason"]),
             (&"unhealthy".into(), &"gate".into())
         );
-        let line = std::fs::read_to_string(case.layout().health).expect("the file reads");
+        let line = std::fs::read_to_string(case.layout().health()).expect("the file reads");
         let two = format!("{line}{line}");
         let pasted = two.lines().collect::<Vec<_>>().join(" ");
         assert!(
@@ -1706,7 +1844,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let clock = StoreClock::at(START);
         assert_eq!(start(&case), 0);
         let inodes = Arc::new(Mutex::new(Vec::new()));
-        let (seen, path) = (Arc::clone(&inodes), case.layout().health);
+        let (seen, path) = (Arc::clone(&inodes), case.layout().health().to_path_buf());
         let stops = support::stops(move |stop| {
             let mark = match stop {
                 Stop::Written(status) => format!("written {}", status.word()),
@@ -1757,7 +1895,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             inodes[3..].iter().all(|(_, inode)| *inode == settled),
             "{inodes:?}"
         );
-        assert_eq!(support::inode(&case.layout().health), settled);
+        assert_eq!(support::inode(case.layout().health()), settled);
         assert_eq!(support::status(&case.layout()), support::gate());
         case.finish();
     }
@@ -1796,7 +1934,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     #[test]
     fn over_a_stale_temporary_file_the_start_settles() {
         let case = Case::new("serve-health-stale");
-        let tod = case.layout().tod;
+        let tod = case.layout().tod().to_path_buf();
         std::fs::create_dir_all(&tod).expect("var/tod");
         std::fs::write(tod.join(HEALTH_NEW), "a stale line\nand another\n").expect("a stale file");
         let open = std::fs::Permissions::from_mode(0o644);
@@ -1856,7 +1994,11 @@ mod sv_27_a_start_settles_in_one_of_these_states {
         let case = Case::new("serve-row-parts");
         assert_eq!(start(&case), 0);
         assert_eq!(support::status(&case.layout()), support::gate());
-        let sink = case.layout().data.join(tod::serve::layout::SINK);
+        let sink = case
+            .layout()
+            .data()
+            .to_path_buf()
+            .join(tod::serve::layout::SINK);
         std::fs::remove_file(&sink).expect("the sink is removed");
         std::fs::create_dir(&sink).expect("a directory at the sink's name");
         let (stops, written) = support::written();
@@ -1878,11 +2020,63 @@ mod sv_27_a_start_settles_in_one_of_these_states {
         );
         case.finish();
     }
+
+    fn blocked(case: &Case, at: usize) -> (u8, Vec<&'static str>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (cleared, words) = (AtomicUsize::new(0), Arc::new(Mutex::new(Vec::new())));
+        let (seen, new) = (Arc::clone(&words), case.layout().health_new().to_path_buf());
+        let stops = support::stops(move |stop| match stop {
+            Stop::Cleared if cleared.fetch_add(1, Ordering::SeqCst) + 1 == at => {
+                std::fs::write(&new, "x").expect("a file at the temporary name");
+            }
+            Stop::Written(status) => seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(status.word()),
+            _ => {}
+        });
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        let status = tod::serve::entry(support::line(), case.root(), host, support::tls());
+        (status, support::words_of(&words))
+    }
+
+    #[test]
+    fn a_write_of_starting_that_fails_ends_the_start_at_status_1_with_nothing_built() {
+        let case = Case::new("serve-row-starting-fails");
+        assert_eq!(blocked(&case, 1), (1, Vec::new()));
+        let names: Vec<String> = support::listing(case.layout().tod())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            [tod::serve::layout::HEALTH_NEW],
+            "no health file, no data and no staging directory"
+        );
+        assert_eq!(start(&case), 0, "the next start replaces the stale file");
+        assert_eq!(support::status(&case.layout()), support::gate());
+        case.finish();
+    }
+
+    #[test]
+    fn a_write_of_the_settled_state_that_fails_ends_the_start_at_status_1_and_leaves_starting() {
+        let case = Case::new("serve-row-healthy-fails");
+        assert_eq!(blocked(&case, 2), (1, vec!["starting"]));
+        let file = support::health(&case.layout());
+        assert_eq!(
+            (file["status"].as_str(), file["pid"].as_u64()),
+            (Some("starting"), Some(u64::from(std::process::id()))),
+            "the last file stands"
+        );
+        assert_eq!(start(&case), 0, "the next start replaces the stale file");
+        assert_eq!(support::status(&case.layout()), support::gate());
+        case.finish();
+    }
 }
 
-mod sv_02_the_child_role_and_the_refused_pair {
+mod sv_02_the_child_role {
     use super::*;
-    use tod::serve::args::Destination;
 
     #[test]
     fn an_inherited_role_fails_before_the_entry_touches_its_directory() {
@@ -1912,31 +2106,6 @@ mod sv_02_the_child_role_and_the_refused_pair {
         assert!(listed.is_empty(), "{listed:?}");
         case.finish();
     }
-
-    #[test]
-    fn wire_refuses_a_pair_that_admitted_refuses_before_it_touches_the_root() {
-        let clock = StoreClock::at(START);
-        for destination in [Destination::Publish, Destination::Test] {
-            let case = Case::new("serve-wire-pair");
-            let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-            args.destination = destination;
-            let wired = tod::serve::wire::wire(
-                &args,
-                case.root(),
-                &clock.host(),
-                &support::no_stops(),
-                support::tls(),
-            );
-            assert!(wired.is_none(), "{destination:?}");
-            let listed: Vec<_> = std::fs::read_dir(case.root()).expect("a listing").collect();
-            assert!(listed.is_empty(), "{destination:?}: {listed:?}");
-            case.finish();
-        }
-        let case = Case::new("serve-wire-private");
-        drop(support::wired(&case, &clock));
-        assert_eq!(support::status(&case.layout()).0, "starting");
-        case.finish();
-    }
 }
 
 mod sv_05_the_start_reads_what_it_set_up {
@@ -1952,21 +2121,21 @@ mod sv_05_the_start_reads_what_it_set_up {
         layout.make().expect("var/tod");
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(&layout.data)
+            .create(layout.data())
             .expect("data");
-        drop(tod::stores::create_on(&layout.data, clock.host()).expect("the two stores"));
+        drop(tod::stores::create_on(layout.data(), clock.host()).expect("the two stores"));
         let created = tod_core::records::Timestamp::from_millis(START);
         drop(
-            tod_intake_spool::IntakeSpool::create(&layout.data.join(SPOOL), created)
+            tod_intake_spool::IntakeSpool::create(&layout.data().join(SPOOL), created)
                 .expect("the spool"),
         );
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(layout.data.join(SINK))
+            .open(layout.data().join(SINK))
             .expect("the sink");
-        let before = support::listing(&layout.data);
+        let before = support::listing(layout.data());
         let (stops, written) = support::written();
         let host = support::host(&clock, support::done_at_first_wait(), stops);
         assert_eq!(
@@ -1980,7 +2149,7 @@ mod sv_05_the_start_reads_what_it_set_up {
             ("unhealthy", Some("stores"))
         );
         assert_eq!(
-            support::listing(&layout.data),
+            support::listing(layout.data()),
             before,
             "data is not rebuilt"
         );
@@ -1996,7 +2165,7 @@ mod sv_05_the_start_reads_what_it_set_up {
     fn a_blob_root_that_does_not_open_ends_the_start_unhealthy_with_stores() {
         let case = Case::new("serve-blob-root");
         assert_eq!(start(&case), 0);
-        let blobs = case.layout().data.join("blobs");
+        let blobs = case.layout().data().to_path_buf().join("blobs");
         let mode = |bits| std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(bits));
         mode(0o300).expect("the blob root at mode 0300");
         if std::fs::read_dir(&blobs).is_ok() {
@@ -2008,17 +2177,15 @@ mod sv_05_the_start_reads_what_it_set_up {
         let (stops, written) = support::written();
         let clock = StoreClock::at(START);
         let host = support::host(&clock, support::done_at_first_wait(), stops);
-        assert_eq!(
-            tod::serve::entry(support::line(), case.root(), host, support::tls()),
-            1
-        );
+        let status = tod::serve::entry(support::line(), case.root(), host, support::tls());
+        mode(0o700).expect("the blob root at mode 0700");
+        assert_eq!(status, 1);
         assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
             (status.as_str(), reason.as_str()),
             ("unhealthy", Some("stores"))
         );
-        mode(0o700).expect("the blob root at mode 0700");
         assert_eq!(start(&case), 0);
         assert_eq!(support::status(&case.layout()), support::gate());
         case.finish();
@@ -2032,13 +2199,27 @@ mod sv_05_the_start_reads_what_it_set_up {
         let output = support::spawn("child", "relative", case.root(), &LINE);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(support::status(&case.layout()), support::gate());
-        let names: Vec<String> = support::listing(&case.layout().tod)
+        let names: Vec<String> = support::listing(case.layout().tod())
             .into_iter()
             .map(|(name, _)| name)
             .collect();
         assert_eq!(names, [DATA, HEALTH]);
         let moved: Vec<_> = std::fs::read_dir(&elsewhere).expect("a listing").collect();
         assert!(moved.is_empty(), "{moved:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn an_empty_root_names_the_working_directory() {
+        let case = Case::new("serve-empty-root");
+        let output = support::spawn("child", "empty", case.root(), &LINE);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(support::status(&case.layout()), support::gate());
+        let names: Vec<String> = support::listing(case.layout().tod())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, [DATA, HEALTH]);
         case.finish();
     }
 }
@@ -2095,7 +2276,7 @@ mod sv_16_each_run_of_the_entry_asks_twice {
 mod sv_21_a_quiet_pass_and_a_late_pause {
     use super::*;
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, IDLE};
+    use tod::serve::run::{self, Faults, IDLE, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::FailedCall;
@@ -2120,9 +2301,9 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
             .runner
             .fail_next(FailedCall::SubmitDropped, PortErrorKind::OutcomeUnknown);
         let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
-        let (faults, worker) = (
+        let (faults, stepper) = (
             Faults::of(&opened),
-            wire::worker(&ports, &fixed).expect("a worker"),
+            Stepper::new(ports, fixed.runner.clone()).expect("a worker"),
         );
         let log = Log::default();
         let (logged, layout, at) = (log.stops(), case.layout(), clock.clone());
@@ -2136,10 +2317,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         });
         let wait = log.wait(|waits| if waits < 3 { Woke::Again } else { Woke::Done });
         let (wait, stops) = support::guarded(wait, stops);
-        assert_eq!(
-            run::run(ports, &faults, worker, wait, &stops, &mut health),
-            0
-        );
+        assert_eq!(run::run(stepper, &faults, wait, &stops, &mut health), 0);
         let seen = log.seen();
         let quiet = seen
             .iter()
@@ -2339,7 +2517,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
         let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
         let mut health = HealthFile::new(
             &layout,
-            args.region.clone(),
+            args.region().clone(),
             clock.clone(),
             support::no_stops(),
         );
@@ -2361,7 +2539,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
             read(),
             (Some("stores".to_owned()), Some(START + 5), Some(START))
         );
-        let stores = support::inode(&layout.health);
+        let stores = support::inode(layout.health());
         clock.advance(5);
         health
             .write(Status::Unhealthy(Reason::Spool))
@@ -2370,7 +2548,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
             read(),
             (Some("spool".to_owned()), Some(START + 10), Some(START))
         );
-        let spool = support::inode(&layout.health);
+        let spool = support::inode(layout.health());
         assert_ne!(stores, spool, "a new reason replaces the file");
         clock.advance(5);
         health
@@ -2381,7 +2559,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
             (Some("spool".to_owned()), Some(START + 10), Some(START))
         );
         assert_eq!(
-            support::inode(&layout.health),
+            support::inode(layout.health()),
             spool,
             "a repeat writes nothing"
         );
@@ -2395,6 +2573,7 @@ mod sv_27_the_start_line_follows_the_settled_start {
     #[test]
     fn the_start_line_follows_the_settled_write_and_precedes_the_first_step() {
         let case = Case::new("serve-start-line");
+        assert_eq!(tod::serve::STARTED, "tod serve: started on");
         let output = support::spawn("child", "ready", case.root(), &LINE);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8(output.stdout).expect("UTF-8");
@@ -2416,6 +2595,413 @@ mod sv_27_the_start_line_follows_the_settled_start {
             "{out}"
         );
         case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn at_starting_the_random_device_is_closed_and_var_tod_holds_the_file_alone() {
+        let case = Case::new("serve-start-order");
+        let output = support::spawn("child", "order", case.root(), &LINE);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("UTF-8");
+        let marks = out.lines().filter_map(|line| line.split_once('@'));
+        let marks: Vec<&str> = marks.map(|(_, mark)| mark).collect();
+        assert_eq!(
+            marks,
+            ["starting 0 health.json", "stepped 1 data,health.json"],
+            "the descriptors on the random device and the names of var/tod: {out}"
+        );
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standard_output_that_blocks_holds_the_start_line_and_not_the_worker() {
+        use std::process::Stdio;
+        use support::{ERR, OUT};
+        let case = Case::new("serve-stalled-out");
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let mut command = support::rerun("child", "stalled", case.root(), &LINE);
+        command
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::piped());
+        let mut child = support::Child::start(command, "stalled");
+        child.feed(support::keys().text().as_bytes());
+        let filled = child.line(ERR, "@filled ");
+        let filled: usize = filled["@filled ".len()..].parse().expect("a count");
+        assert!(filled > 0, "the child filled its standard output");
+        assert_eq!(child.line(ERR, "@waited "), "@waited 2");
+        support::delivered(&case.layout(), &StoreClock::at(START), &["a"]);
+        child.attach(OUT, reader, filled + support::CAPTURE);
+        let started = child.line(OUT, tod::serve::STARTED);
+        assert!(support::started(&started).is_some(), "{started}");
+        child.close_input();
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(0), "{}", ran.status);
+        let out = String::from_utf8(ran.stdout).expect("UTF-8");
+        let lines = out.lines().filter(|line| support::started(line).is_some());
+        assert_eq!(lines.count(), 1, "the start line, once");
+        let end = format!("{}{started}\n", "\n".repeat(filled));
+        assert!(out.ends_with(&end), "the line stands behind the whole fill");
+        case.finish();
+    }
+}
+
+mod sv_10_the_start_reads_the_registration_it_set_up {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{
+        Authority, CompartmentId, Key, Scope, ScopeId, SourceCursor, Timestamp,
+    };
+
+    fn refused(case: &Case) {
+        let before = support::listing(case.layout().data());
+        let (stops, written) = support::written();
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(
+            tod::serve::entry(support::line(), case.root(), host, support::tls()),
+            1
+        );
+        assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        assert_eq!(
+            support::listing(case.layout().data()),
+            before,
+            "data is not rebuilt"
+        );
+    }
+
+    fn compartment_file(case: &Case, clock: &StoreClock) -> std::path::PathBuf {
+        let records = support::open_records(&case.layout(), clock);
+        let compartment = CompartmentId::of(support::registered(&records));
+        let hex: String = compartment
+            .scope()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        case.layout().data().join("blobs").join(format!("{hex}.db"))
+    }
+
+    #[test]
+    fn a_registered_compartment_that_does_not_open_ends_the_start_unhealthy() {
+        let case = Case::new("serve-compartment-mode");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let file = compartment_file(&case, &clock);
+        let mode = |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits));
+        mode(0o640).expect("a group bit on the compartment's file");
+        refused(&case);
+        mode(0o600).expect("the compartment's file at mode 0600");
+        assert_eq!(start(&case), 0);
+        assert_eq!(support::status(&case.layout()), support::gate());
+        case.finish();
+    }
+
+    #[test]
+    fn a_registered_compartment_without_its_empty_blob_ends_the_start_unhealthy() {
+        let case = Case::new("serve-compartment-absent");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let file = compartment_file(&case, &clock);
+        std::fs::rename(&file, case.root().join("compartment.db")).expect("the file moves away");
+        refused(&case);
+        assert!(!file.exists(), "the start puts no blob of its own");
+        case.finish();
+    }
+
+    fn replanted(
+        case: &Case,
+        clock: &StoreClock,
+        change: impl FnOnce(&mut tod_core::records::Scope),
+    ) {
+        let records = support::open_records(&case.layout(), clock);
+        let id = support::registered(&records);
+        let row = records
+            .get(&Key::Scope(id))
+            .expect("a read")
+            .expect("the scope");
+        let version = row.version();
+        let Record::Scope(mut scope) = row.into_record() else {
+            panic!("a scope")
+        };
+        change(&mut scope);
+        records
+            .commit(Transaction::new().put(Record::Scope(scope), Expect::Version(version)))
+            .expect("the planted scope");
+    }
+
+    #[test]
+    fn a_registered_scope_with_a_parent_ends_the_start_unhealthy() {
+        let case = Case::new("serve-scope-parent");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let absent = ScopeId::mint(Timestamp::from_millis(START), 99).expect("a scope id");
+        replanted(&case, &clock, |scope| scope.parent = Some(absent));
+        let rows = support::rows(
+            &support::open_records(&case.layout(), &clock),
+            tod_core::ports::record_store::RecordKind::Scope,
+        );
+        refused(&case);
+        let after = support::rows(
+            &support::open_records(&case.layout(), &clock),
+            tod_core::ports::record_store::RecordKind::Scope,
+        );
+        assert_eq!(rows, after, "the scope stays as planted");
+        case.finish();
+    }
+
+    #[test]
+    fn a_registered_scope_placed_under_another_scope_ends_the_start_unhealthy() {
+        let case = Case::new("serve-scope-placement");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let other = ScopeId::mint(Timestamp::from_millis(START), 98).expect("a scope id");
+        replanted(&case, &clock, |scope| scope.scope = other);
+        refused(&case);
+        case.finish();
+    }
+
+    fn recursored(case: &Case, clock: &StoreClock, change: impl FnOnce(&mut SourceCursor)) {
+        let records = support::open_records(&case.layout(), clock);
+        let key = Key::SourceCursor(support::source());
+        let row = records.get(&key).expect("a read").expect("the cursor");
+        let version = row.version();
+        let Record::SourceCursor(mut cursor) = row.into_record() else {
+            panic!("a cursor")
+        };
+        change(&mut cursor);
+        records
+            .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version)))
+            .expect("the planted cursor");
+    }
+
+    #[test]
+    fn a_registered_scope_with_no_read_grant_ends_the_start_unhealthy() {
+        let case = Case::new("serve-scope-grant");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        replanted(&case, &clock, |scope| scope.authority = Authority::empty());
+        refused(&case);
+        case.finish();
+    }
+
+    #[test]
+    fn a_registered_scope_of_another_compartment_ends_the_start_unhealthy() {
+        let case = Case::new("serve-scope-compartment");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let other = ScopeId::mint(Timestamp::from_millis(START), 97).expect("a scope id");
+        replanted(&case, &clock, |scope| {
+            scope.compartment = CompartmentId::of(other);
+        });
+        refused(&case);
+        case.finish();
+    }
+
+    #[test]
+    fn a_cursor_of_another_compartment_than_its_scopes_ends_the_start_unhealthy() {
+        let case = Case::new("serve-cursor-compartment");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let other = ScopeId::mint(Timestamp::from_millis(START), 96).expect("a scope id");
+        recursored(&case, &clock, |cursor| {
+            cursor.compartment = CompartmentId::of(other);
+        });
+        refused(&case);
+        case.finish();
+    }
+
+    #[test]
+    fn a_cursor_that_names_the_stores_own_scope_ends_the_start_unhealthy() {
+        let case = Case::new("serve-cursor-store");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let own = CompartmentId::of(ScopeId::STORE);
+        let mut row = Scope::store(Timestamp::from_millis(START));
+        row.authority = Authority::empty().with_read(own);
+        let opened = tod::stores::open_on(case.layout().data(), clock.host());
+        let opened = opened.expect("the stores open");
+        opened
+            .records
+            .commit(Transaction::new().put(Record::Scope(row), Expect::Absent))
+            .expect("the planted row of the store's own scope");
+        opened.blobs.put(own, &[]).expect("the blob of no bytes");
+        drop(opened);
+        recursored(&case, &clock, |cursor| {
+            (cursor.scope, cursor.compartment) = (ScopeId::STORE, own);
+        });
+        refused(&case);
+        case.finish();
+    }
+
+    #[test]
+    fn a_second_registered_source_ends_the_start_unhealthy_until_its_cursor_is_removed() {
+        use tod_core::ports::record_store::RecordKind;
+        use tod_core::records::{SourceCursor, SourceId};
+        let case = Case::new("serve-second-source");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&case.layout(), &clock);
+        let scope = support::registered(&records);
+        let other = SourceId::new("other").expect("a source");
+        let (compartment, at) = (CompartmentId::of(scope), Timestamp::from_millis(START));
+        let cursor = SourceCursor::new(other.clone(), 60_000, scope, compartment, at);
+        records
+            .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent))
+            .expect("the planted cursor");
+        let rows =
+            |records: &dyn RecordStore| RecordKind::ALL.map(|kind| support::rows(records, kind));
+        let planted = rows(&records);
+        let cursors = support::rows(&records, RecordKind::SourceCursor);
+        assert_eq!(cursors.len(), 2, "the intake's cursor and the planted one");
+        drop(records);
+        refused(&case);
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(
+            rows(&records),
+            planted,
+            "the refused start writes no record"
+        );
+        drop(records);
+        let file = case.layout().data().join("records");
+        let connection = rusqlite::Connection::open(file.join(tod_store_sqlite::FILE_NAME));
+        let removed = connection.expect("a connection of the case").execute(
+            "DELETE FROM record WHERE kind = ?1 AND key = ?2",
+            rusqlite::params![
+                RecordKind::SourceCursor.code(),
+                Key::SourceCursor(other).to_bytes()
+            ],
+        );
+        assert_eq!(removed.expect("the delete"), 1, "the planted cursor's row");
+        assert_eq!(start(&case), 0);
+        assert_eq!(support::status(&case.layout()), support::gate());
+        case.finish();
+    }
+}
+
+mod the_guard_of_a_test_child {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use support::{Child, OUT};
+
+    fn role(case: &Case, role: &str) -> Command {
+        let mut command = support::rerun("guarded", role, case.root(), &[]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn a_child_that_writes_past_a_pipes_bound_is_killed_and_reaped() {
+        let case = Case::new("guard-bound");
+        let mut child = Child::start(role(&case, "flood out"), "flood out");
+        let stopped = child
+            .read_line(OUT, "@")
+            .expect_err("a read past the bound");
+        assert!(stopped.why.contains("past the bound of pipe 0"));
+        assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.status);
+        let child = Child::start(role(&case, "flood err"), "flood err");
+        let stopped = child.settled().expect_err("a capture past the bound");
+        assert!(stopped.why.contains("past the bound of pipe 1"));
+        assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.status);
+        for (role, pipe) in [("pour out", "pipe 0"), ("pour err", "pipe 1")] {
+            let child = Child::start(self::role(&case, role), role);
+            let stopped = child.settled().expect_err("a capture past the bound");
+            assert!(stopped.why.contains(pipe), "{stopped:?}");
+            assert_eq!(
+                stopped.status.signal(),
+                Some(9),
+                "{role}: a child that writes on is killed, and its pipe stays open until then"
+            );
+        }
+        case.finish();
+    }
+
+    struct Flood {
+        child: u32,
+        alive_at_drop: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl std::io::Read for Flood {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            out.fill(b'x');
+            Ok(out.len())
+        }
+    }
+
+    impl Drop for Flood {
+        fn drop(&mut self) {
+            let alive = support::signal(self.child, 0);
+            *self
+                .alive_at_drop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(alive);
+        }
+    }
+
+    #[test]
+    fn a_pipe_past_its_bound_stays_open_until_the_child_is_reaped() {
+        let case = Case::new("guard-held");
+        let mut command = support::rerun("guarded", "park", case.root(), &[]);
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = Child::start(command, "park");
+        let alive_at_drop = Arc::new(Mutex::new(None));
+        let flood = Flood {
+            child: child.id(),
+            alive_at_drop: Arc::clone(&alive_at_drop),
+        };
+        child.attach(OUT, flood, 1);
+        let stopped = child.settled().expect_err("a stream past its bound");
+        assert!(stopped.why.contains("past the bound of pipe 0"));
+        assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.status);
+        let alive = *alive_at_drop.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            alive,
+            Some(false),
+            "the guard closes the stream once the child is reaped, so no child meets a closed pipe"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_child_at_its_deadline_is_killed_and_reaped_while_another_writer_holds_its_pipe() {
+        let case = Case::new("guard-deadline");
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let kept = writer.try_clone().expect("a second writer");
+        let mut command = support::rerun("guarded", "park", case.root(), &[]);
+        command.stdout(writer).stderr(Stdio::piped());
+        let mut child = Child::within(command, "park", Duration::ZERO);
+        child.attach(OUT, reader, support::CAPTURE);
+        let stopped = child.settled().expect_err("a child past its deadline");
+        assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+        assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.status);
+        drop(kept);
+        case.finish();
+    }
+
+    #[test]
+    fn a_child_that_outlives_its_pipes_is_killed_at_their_end() {
+        let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
+        let shell = shells.into_iter().find(|shell| shell.is_file());
+        let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
+        command
+            .args(["-c", "exec >&- 2>&-; read hold"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let ran = Child::start(command, "mute").ended();
+        assert_eq!(ran.status.signal(), Some(9), "{ran:?}");
+        assert_eq!((ran.stdout.len(), ran.stderr.len()), (0, 0), "{ran:?}");
     }
 }
 
@@ -2556,10 +3142,10 @@ mod jn_4_the_deployments_reads {
     fn the_health_read_the_address_and_the_eight_probes_each_with_its_failing_control() {
         let case = Case::new("serve-deployment-reads");
         let keys = support::keys();
-        let up = support::Up::start(CHILD, case.root(), &LINE, &keys.text());
+        let mut up = support::Up::start(CHILD, case.root(), &LINE, &keys.text());
         let address = up.address().expect("the child's start line");
         assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
-        let text = std::fs::read_to_string(case.layout().health).expect("the health file");
+        let text = std::fs::read_to_string(case.layout().health()).expect("the health file");
         let pasted = text.lines().collect::<Vec<_>>().join(" ");
         let read: serde_json::Value =
             serde_json::from_str(&pasted).expect("the pasted line parses");
@@ -2656,7 +3242,7 @@ mod ep_14_no_request_text_and_no_key {
         let case = Case::new("serve-marker");
         let keys = support::keys();
         let mut searched = needles(&keys.key_pem);
-        let up = support::Up::start(CHILD, case.root(), &LINE, &keys.text());
+        let mut up = support::Up::start(CHILD, case.root(), &LINE, &keys.text());
         let address = up.address().expect("the child's start line");
         let mut plain = std::net::TcpStream::connect(address).expect("a connection");
         let _ = write!(plain, "GET /v1/health HTTP/1.1\r\nX-Note: {MARKER}\r\n\r\n");
@@ -2701,7 +3287,7 @@ mod ep_14_no_request_text_and_no_key {
             Vec::<std::path::PathBuf>::new()
         );
 
-        let control = case.layout().tod.join("control");
+        let control = case.layout().tod().join("control");
         std::fs::write(&control, MARKER).expect("the control's file");
         assert_eq!(
             files_holding(case.root(), &searched),

@@ -1,7 +1,7 @@
 # The service's entry takes the listener's key and settles on the gate while unwired
 Area: Service
 
-This entry ends five sentences of two files of the area, each on the point it names; every other line of those
+This entry ends seven sentences of two files of the area, each on the point it names; every other line of those
 files stands.
 
 `216-the-service-s-entry-is-library-code-of-the-package-tod.md` reads "Its entry and its wiring,
@@ -18,7 +18,12 @@ text, `tod::serve::Tls`, from its caller. A key that the TLS library refuses and
 stepping, so it answers the status of the loop as a `healthy` start does; every other start that ends `unhealthy`
 answers 1.
 
+The same file reads "Behind the write of `healthy` the entry hands the one start line, `tod serve: started`, to a
+thread of its own". From this change the thread takes the line behind the settled write and the start of the
+listener's workers, and the line reads `tod serve: started on <address>:<port>`, the listener's bound address.
+
 `216-the-limits-of-the-service-and-its-loop.md` reads "a failed spool handle after the start leaves the file
-`healthy` until a restart" and "so the file stays `healthy` while nothing commits". At this change's head the
-start settles on `unhealthy` with the reason `gate`, so in both limits the file keeps that settled state; the
-wired gate's change returns the settled state to `healthy`, and the two sentences read as written again from it.
+`healthy` until a restart", "so the file stays `healthy` while nothing commits" and "the loop commits nothing and
+the file stays `healthy` until the read answers again or the process restarts". At this change's head the start
+settles on `unhealthy` with the reason `gate`, so in the three limits the file keeps that settled state; the wired
+gate's change returns the settled state to `healthy`, and the three sentences read as written again from it.

@@ -6,7 +6,8 @@
 //! id, and a count of the instances whose premise held, keyed by the function's name. An end condition also
 //! counts the accepted states that the contract leaves open. `docs/decisions/` states each function's clause
 //! under "The oracle's predicates and end conditions" and "The end conditions, and how a row and a task are
-//! found".
+//! found". `i1_c` reports one I1.c violation per delivery with two or more events. Its decision file is
+//! `docs/decisions/210-the-oracle-names-a-second-event-of-one-delivery-under-i1-c.md`.
 //!
 //! [`causal_root`] follows one trace entry's `cause` over one snapshot and returns the entry's [`Root`] or one
 //! [`PathFault`].
@@ -24,7 +25,7 @@ pub use end::{
 };
 pub use path::{PathFault, Root, causal_root};
 pub use snapshot::{DestinationLog, HeldWrite, RecordDiff, Snapshot, SourceLog};
-pub use state::{i1_a, i1_b, i3_a, i5_e};
+pub use state::{i1_a, i1_b, i1_c, i3_a, i5_e};
 pub use step::{i2_a, i3_c, i3_d, i6_c, i6_h};
 
 use crate::records::{DeliveryId, Key, SourceId};
@@ -142,7 +143,8 @@ impl Check {
 }
 
 pub fn check_state(snapshot: &Snapshot) -> Tally {
-    i1_a(snapshot).join(i1_b(snapshot)).join(i3_a(snapshot))
+    let tally = i1_a(snapshot).join(i1_b(snapshot));
+    tally.join(i1_c(snapshot)).join(i3_a(snapshot))
 }
 
 pub fn check_step(before: &Snapshot, after: &Snapshot) -> Tally {
@@ -175,7 +177,10 @@ mod tests {
             entries.sort_unstable();
             entries
         };
-        assert_eq!(names(check_state(&empty)), zero(&["i1_a", "i1_b", "i3_a"]));
+        assert_eq!(
+            names(check_state(&empty)),
+            zero(&["i1_a", "i1_b", "i1_c", "i3_a"])
+        );
         let step = check_step(&empty, &empty);
         assert_eq!(names(step), zero(&["i3_c", "i3_d", "i6_h", "i2_a"]));
         let end = check_end(&empty, &ExpectedWork::default());

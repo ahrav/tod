@@ -11,7 +11,7 @@ pub mod wire;
 use std::sync::Arc;
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-use std::{ffi::OsString, io::Write, path::Path};
+use std::{ffi::OsString, io::Write, net::SocketAddr, path::Path};
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use tod_listener_https::{Answer, Code, Handler};
@@ -24,7 +24,7 @@ use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
     health::{Reason, Status},
-    run::Faults,
+    run::{Faults, Stepper},
 };
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
@@ -43,18 +43,31 @@ pub struct Tls {
     pub chain_pem: String,
 }
 
-/// After `entry` writes the listener's health status and starts the listener's workers, `entry` attempts to
-/// write `STARTED` and the bound address on one line to standard output before the loop's first step.
+/// After `entry` records listener health and `wired.listener.serve` succeeds, `announce` attempts to spawn a
+/// thread that writes `STARTED` and the bound address on one line to standard output.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 pub const STARTED: &str = "tod serve: started on";
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn announce(address: SocketAddr) {
+    let (held, holds) = std::sync::mpsc::channel();
+    let line = move || {
+        let mut out = std::io::stdout().lock();
+        let _ = held.send(());
+        let _ = writeln!(out, "{STARTED} {address}").and_then(|()| out.flush());
+    };
+    let _ = std::thread::Builder::new().spawn(line);
+    let _ = holds.recv_timeout(run::IDLE);
+}
 
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
 ///
 /// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
-/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `wire::worker` fails, `entry` returns the status
+/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::new` fails, `entry` returns the status
 /// of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
-/// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. Otherwise `entry` starts the
-/// listener's workers, attempts to write the `STARTED` line once, and returns the status of `run::run`.
+/// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup fails,
+/// `entry` attempts to record `Status::Unhealthy(Reason::Listener)` and returns 1. On success, `entry` calls
+/// `announce` once and returns the status of `run::run`.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
@@ -67,7 +80,7 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
     };
     let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let Ok(worker) = wire::worker(&ports, &wired.fixed) else {
+    let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
         return run::unhealthy(&mut health);
     };
     let settled = if wired.listener.wired() {
@@ -83,9 +96,8 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
         let _ = health.write(Status::Unhealthy(Reason::Listener));
         return 1;
     };
-    let mut out = std::io::stdout();
-    let _ = writeln!(out, "{STARTED} {address}").and_then(|()| out.flush());
-    run::run(ports, &faults, worker, host.wait, &host.stops, &mut health)
+    announce(address);
+    run::run(stepper, &faults, host.wait, &host.stops, &mut health)
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]

@@ -4,7 +4,6 @@
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{
     DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
@@ -12,6 +11,8 @@ use tod_core::records::{
 use tod_core::verbs::EffectRequest;
 
 use crate::faults::Profile;
+use crate::plan_waits::{self, Rows, WaitRow, Waits};
+use crate::report::Word;
 use crate::scenarios::{Push, View};
 use crate::seed::{Stream, below, cohort, stream};
 
@@ -27,6 +28,7 @@ pub const EFFECT_ROWS: u64 = 2;
 pub enum RowPlan {
     /// An effect row at the destination of this fixture ordinal.
     Effect(usize),
+    Wait(WaitRow),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub struct Shape {
     pub goal_pair: bool,
     pub cancel: bool,
     pub probe: bool,
+    pub waits: Waits,
     pub profile: Profile,
 }
 
@@ -65,6 +68,7 @@ pub struct TaskPlan {
     pub closing: Closing,
     pub findings: usize,
     pub expected: ExpectedWork,
+    pub ahead: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -94,16 +98,11 @@ pub fn delivery(task: usize, row: usize) -> DeliveryId {
     DeliveryId::new(source(), key(&format!("t{task}r{row}")))
 }
 
-/// The task that the first row's event of planned task `task` is bound to, read through the host handle.
+/// `stored_task` returns the task ID bound to the unique event for planned task `task`'s first-row delivery.
 #[must_use]
 pub fn stored_task(view: &View<'_>, task: usize) -> Option<TaskId> {
-    let store = view.world.host().record_store();
-    let row = store.event_by_delivery(&delivery(task, 0));
-    let row = row.expect("the in-memory store answers every read")?;
-    let Record::Event(event) = row.record() else {
-        return None;
-    };
-    event.task
+    let event = view.world.unique_event(&delivery(task, 0))?;
+    event.task.filter(|id| view.world.task(*id).is_some())
 }
 
 fn arrival(task: usize, row: usize, subjects: Vec<tod_core::records::SubjectId>) -> Arrival {
@@ -126,8 +125,19 @@ impl TaskPlan {
     /// `reconcile` in even ones.
     #[must_use]
     pub fn new(shape: &Shape, case: &str, seed: u64) -> Self {
+        let waits = shape.waits;
+        let effects = shape.cancel || shape.goal_pair;
+        assert!(
+            waits.rows != Rows::Waits || !effects,
+            "shape.waits: wait rows alone beside a cancel set or a goal pair"
+        );
+        assert!(
+            waits.rows != Rows::Effects || !waits.early_first,
+            "shape.waits: early_first without wait rows"
+        );
         let params = stream(case, seed, Stream::Params);
         let slots = usize::try_from(draw_in(&params, "slots", shape.slots, (2, 3))).expect("small");
+        let reorder = shape.profile.words(seed).contains(&Word::Reorder);
         let goal = |_| PlanTask {
             finding: None,
             rows: vec![RowPlan::Effect(0)],
@@ -135,7 +145,8 @@ impl TaskPlan {
         };
         let mut tasks: Vec<PlanTask> = (0..2).filter(|_| shape.goal_pair).map(goal).collect();
         let goals = 2 * u64::from(shape.goal_pair);
-        let bounds = (u64::from(goals == 0 || shape.cancel), 4 - goals);
+        let least = goals == 0 || shape.cancel || waits.rows == Rows::Mixed;
+        let bounds = (u64::from(least), 4 - goals);
         let count = usize::try_from(draw_in(&params, "tasks", shape.tasks, bounds)).expect("small");
         for finding in 0..count {
             let used: usize = tasks.iter().map(|task| task.rows.len()).sum();
@@ -145,16 +156,23 @@ impl TaskPlan {
                 .expect("a shape fits in MAX_ROWS rows");
             let room = u64::try_from(room).expect("a small count");
             let size = (1 + below(&params, MAX_TASK_ROWS)).min(room + 1);
+            let rows = match waits.rows {
+                Rows::Effects => rows_of(&params, size.min(EFFECT_ROWS)),
+                _ => plan_waits::rows(&params, &waits, tasks.len(), size, finding == 0, reorder),
+            };
             tasks.push(PlanTask {
                 finding: Some(finding),
-                rows: rows_of(&params, size.min(EFFECT_ROWS)),
+                rows,
                 cancelled: shape.cancel && finding == 0,
             });
         }
         let planned = tasks.iter().enumerate().map(|(at, task)| {
             let rows = task.rows.iter().enumerate().map(|(row, kind)| {
-                let RowPlan::Effect(to) = kind;
-                Row::new(delivery(at, row), RowKind::Effect(destination(*to)))
+                let kind = match kind {
+                    RowPlan::Effect(to) => RowKind::Effect(destination(*to)),
+                    RowPlan::Wait(wait) => RowKind::Wait(wait.correlation),
+                };
+                Row::new(delivery(at, row), kind)
             });
             PlannedTask::new(rows.collect(), task.cancelled)
         });
@@ -165,6 +183,7 @@ impl TaskPlan {
             expected: ExpectedWork::new(planned.collect()),
             tasks,
             closing,
+            ahead: shape.waits.ahead,
         }
     }
 
@@ -194,6 +213,7 @@ impl TaskPlan {
                     }),
                 });
             }
+            pushes.extend(plan_waits::completions(task, &planned.rows));
         }
         pushes
     }

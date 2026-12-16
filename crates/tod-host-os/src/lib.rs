@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::sync::{Mutex, PoisonError};
@@ -20,6 +21,8 @@ pub const SHORT_READ: &str = "the random device gave fewer than 16 bytes for one
 
 type Source = Box<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// The readings of one `OsClock` never decrease over the value's life; a new value starts again from its
+/// source's first reading.
 pub struct OsClock {
     source: Source,
     last: Mutex<Timestamp>,
@@ -40,6 +43,15 @@ impl OsClock {
     }
 }
 
+impl fmt::Debug for OsClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let last = *self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("OsClock")
+            .field("last", &last)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Milliseconds since the Unix epoch: 0 before the epoch, `u64::MAX` past its range.
 #[must_use]
 pub fn system_millis() -> Timestamp {
@@ -50,9 +62,11 @@ pub fn system_millis() -> Timestamp {
 }
 
 impl Clock for OsClock {
+    /// Concurrent `now` calls can call the source at the same time.
     fn now(&self) -> Timestamp {
+        let read = (self.source)();
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        *last = (*last).max((self.source)());
+        *last = (*last).max(read);
         *last
     }
 }
@@ -79,6 +93,12 @@ impl OsEntropy {
     }
 }
 
+impl fmt::Debug for OsEntropy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsEntropy").finish_non_exhaustive()
+    }
+}
+
 impl Entropy for OsEntropy {
     /// # Panics
     ///
@@ -86,9 +106,41 @@ impl Entropy for OsEntropy {
     fn next_u128(&self) -> u128 {
         let mut draw = [0; 16];
         let mut device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
-        if device.read_exact(&mut draw).is_err() {
-            panic!("{SHORT_READ}");
-        }
+        let filled = device.read_exact(&mut draw).is_ok();
+        drop(device);
+        assert!(filled, "{SHORT_READ}");
         u128::from_le_bytes(draw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Weak};
+
+    use tod_core::ports::clock::Clock;
+    use tod_core::records::Timestamp;
+
+    use super::OsClock;
+
+    #[test]
+    fn the_source_runs_outside_the_lock_and_the_greatest_reading_wins() {
+        let reads = AtomicU64::new(0);
+        let clock = Arc::new_cyclic(|weak: &Weak<OsClock>| {
+            let weak = weak.clone();
+            OsClock::new(move || {
+                if reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Timestamp::from_millis(12);
+                }
+                let clock = weak.upgrade().expect("the clock");
+                assert!(
+                    clock.last.try_lock().is_ok(),
+                    "the source runs outside the lock"
+                );
+                assert_eq!(clock.now().as_millis(), 12);
+                Timestamp::from_millis(10)
+            })
+        });
+        assert_eq!(clock.now().as_millis(), 12);
     }
 }
