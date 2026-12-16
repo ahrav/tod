@@ -10,12 +10,12 @@ use tod::{descriptors, stores};
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::record_store::{PageLimit, Record, RecordKind, RecordStore, Versioned};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::ports::intake::Arrival;
 use tod_core::records::{DeliveryId, EventKind, EventStatus, TaskState};
 use tod_destination_file::FileDestination;
 use tod_intake_spool::IntakeSpool;
@@ -26,8 +26,8 @@ use tod_store_sqlite::system_clock;
 use crate::fixture::completion_key;
 use crate::sites::{Sited, Sites};
 use crate::{
-    DESTINATION_FILE, GOALS, KILL_AT, LIMIT_MS, PLAN, ROLE, ROOT, SITE_LOG, SPOOL, STORES, goals,
-    source, waits,
+    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, LIMIT_MS, PLAN, ROLE, ROOT, SITE_LOG, SPOOL,
+    STORES, goals, source, waits,
 };
 
 pub const OPEN_STORES: i32 = 20;
@@ -47,16 +47,12 @@ fn settled(store: &dyn RecordStore) -> bool {
     let Ok(events) = store.scan(RecordKind::Event) else {
         return false;
     };
-    let cancelled = |row: &Versioned| {
-        matches!(row.record(), Record::Task(task) if task.state == TaskState::Cancelled)
-    };
+    let cancelled = |row: &Versioned| matches!(row.record(), Record::Task(task) if task.state == TaskState::Cancelled);
     let done = |row: &Versioned| {
         matches!(row.record(), Record::Task(task) if task.state == TaskState::Done)
             || cancelled(row)
     };
-    let handled = |row: &Versioned| {
-        matches!(row.record(), Record::Event(event) if event.status == EventStatus::Handled)
-    };
+    let handled = |row: &Versioned| matches!(row.record(), Record::Event(event) if event.status == EventStatus::Handled);
     let arrivals = if waits() { 2 * goals() } else { goals() };
     let ended = tasks.len() == goals() && tasks.iter().all(done);
     let taken = events.len() == arrivals && events.iter().all(handled);
@@ -175,6 +171,7 @@ pub fn run(root: &Path) -> i32 {
     let page = PageLimit::new(8).expect("a page of eight rows");
     let limits = RunLimits::new(16, 20_000, page);
     let mut worker = match Worker::new(ports, runner, vec![source()], limits) {
+        Ok(worker) if std::env::var_os(CLAIM_WOKEN).is_some() => worker.claiming_woken(),
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("host: the worker refused: {error}");
@@ -221,7 +218,10 @@ fn step(worker: &mut Worker, records: &dyn RecordStore, started: Instant, limit:
         if goals() == 1 && pass.did == PassKind::Idle {
             let states = stored_states(records);
             if states != stored {
-                eprintln!("host: {:>6} ms stored: {states}", started.elapsed().as_millis());
+                eprintln!(
+                    "host: {:>6} ms stored: {states}",
+                    started.elapsed().as_millis()
+                );
                 stored = states;
             }
         }
