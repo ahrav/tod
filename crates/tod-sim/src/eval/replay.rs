@@ -176,14 +176,8 @@ pub fn read_directory(
     version: &dyn Version,
 ) -> Result<Replayed, Refusal> {
     let entries = fs::read_dir(dir).map_err(failed(dir))?;
-    let names = entries.map(|entry| {
-        entry.map(|entry| {
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            )
-        })
-    });
+    let name = |entry: &fs::DirEntry| entry.file_name().to_string_lossy().into_owned();
+    let names = entries.map(|entry| entry.map(|entry| (name(&entry), entry.path())));
     listed(dir, names, memory, version, |path| fs::read(path))
 }
 
