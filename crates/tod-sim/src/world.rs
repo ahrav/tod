@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+    CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND,
+    Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, Position, Scope, ScopeId,
-    SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event, Key,
+    Position, Scope, ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task,
+    TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -44,8 +46,12 @@ struct Seat {
     offset: i64,
 }
 
-/// The snapshot reads adapter state for the fixture's names and for each source or destination of a slot call
-/// that reached an adapter.
+/// Beside the sources that stored cursors name, the snapshot reads the fixture's sources and destinations, the
+/// source of each slot's intake `read` or `ack` and the destination of each slot's `deliver` or `lookup`, each
+/// added once the adapter returned, whatever it answered. Among the readers, a partial list: I1.b reads a
+/// source's acknowledgement there; I2.i a destination's held writes; I2.m an `Unknown` operation's held write
+/// and, with none, its send; and the step rule `i6_c` the operation's send in the earlier snapshot, with the
+/// held write's receipt for a `Confirmed` answer and no held write for a `Failed` one.
 struct Names {
     sources: BTreeSet<SourceId>,
     destinations: BTreeSet<DestinationId>,
@@ -83,11 +89,17 @@ impl Engine for Watch {
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
         self.engine.end(slot, verb, probe);
     }
+
+    fn local(&self, slot: SlotId) -> bool {
+        self.engine.local(slot)
+    }
 }
 
 const NAMES: &str = "the world's names";
 
 pub struct World {
+    #[cfg(test)]
+    pub(crate) snapshot_builds: Option<Arc<std::sync::atomic::AtomicU64>>,
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
@@ -105,8 +117,15 @@ fn checked<T>(minted: Option<T>) -> T {
     minted.expect("the store clock lies inside the time range of an id")
 }
 
-fn length(position: Position) -> usize {
-    usize::try_from(position.get()).expect("a push ordinal fits in usize")
+/// # Panics
+///
+/// Where the ordinal of `position` does not fit in `usize`, naming the source and the ordinal.
+fn length(source: &SourceId, position: Position) -> usize {
+    let ordinal = position.get();
+    let fits = usize::try_from(ordinal);
+    fits.unwrap_or_else(|_| {
+        panic!("the push ordinal {ordinal} of source {source:?} does not fit in usize")
+    })
 }
 
 fn stored<T>(read: Result<T, tod_core::port_error::PortError>) -> T {
@@ -118,7 +137,8 @@ impl World {
     ///
     /// # Panics
     ///
-    /// Panics if `start` is outside the id time range or the store refuses a fixture record.
+    /// Panics if `start` is outside the id time range or the store refuses a fixture record, as it does where
+    /// the fixture lists a source twice.
     pub fn new(seed: u64, start: Timestamp, fixture: Fixture) -> Self {
         Self::try_new(seed, start, fixture)
             .expect("a fresh store takes the fixture's records, each source named once")
@@ -172,6 +192,8 @@ impl World {
             destinations: fixture.destinations.iter().cloned().collect(),
         };
         Ok(Self {
+            #[cfg(test)]
+            snapshot_builds: None,
             host,
             fixture,
             subjects,
@@ -191,6 +213,70 @@ impl World {
         &self.fixture
     }
 
+    pub(crate) fn read(&self, key: &Key) -> Option<Record> {
+        self.stored(key).map(Versioned::into_record)
+    }
+
+    /// The record the store holds under `key` with its version, read through the host handle.
+    pub(crate) fn stored(&self, key: &Key) -> Option<Versioned> {
+        stored(self.host.record_store().get(key))
+    }
+
+    pub(crate) fn task(&self, id: TaskId) -> Option<Task> {
+        match self.read(&Key::Task(id))? {
+            Record::Task(task) => Some(task),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unique_event(&self, delivery: &DeliveryId) -> Option<Event> {
+        let entry = IndexEntry::Delivery(delivery.clone());
+        let two = PageLimit::new(2).expect("two fits in one page");
+        let mut matches = stored(self.host.record_store().records_with(&entry, None, two));
+        if matches.len() != 1 {
+            return None;
+        }
+        match matches.pop()?.into_record() {
+            Record::Event(event) if event.correlation_id.is_none() => Some(event),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn task_operations(&self, task: TaskId) -> Vec<tod_core::records::Operation> {
+        let entry = IndexEntry::OperationTask(task);
+        let mut operations = Vec::new();
+        let mut after = None;
+        loop {
+            let page = stored(self.host.record_store().records_with(
+                &entry,
+                after.as_ref(),
+                PageLimit::MAX,
+            ));
+            let last_page = page.len() < PageLimit::MAX.get();
+            after = page.last().map(|row| row.record().key());
+            operations.extend(page.into_iter().filter_map(|row| match row.into_record() {
+                Record::Operation(operation) => Some(operation),
+                _ => None,
+            }));
+            if last_page {
+                return operations;
+            }
+        }
+    }
+
+    pub(crate) fn holds_write(&self, operation: &tod_core::records::Operation) -> bool {
+        let to = &operation.destination;
+        hold(&self.names, NAMES).destinations.contains(to)
+            && self
+                .host
+                .destination()
+                .writes(to)
+                .iter()
+                .any(|write| write.operation_id() == operation.id)
+    }
+
+    /// The subject that the fixture minted at `ordinal`, counting from 0.
+    ///
     /// # Panics
     ///
     /// Where the fixture holds no subject of that ordinal.
@@ -198,6 +284,9 @@ impl World {
         self.subjects[ordinal]
     }
 
+    /// Pushes `arrival` to the fixture's source at ordinal `source` through the host handle, logs its key for
+    /// the snapshot, and returns the intake's position of the push.
+    ///
     /// # Panics
     ///
     /// Where the fixture holds no source of that ordinal.
@@ -215,6 +304,25 @@ impl World {
         pushes.values().map(Vec::len).sum()
     }
 
+    pub(crate) fn pushed_on(&self, source: &SourceId) -> usize {
+        hold(&self.pushes, "the world's pushes")
+            .get(source)
+            .map_or(0, Vec::len)
+    }
+
+    pub(crate) fn needs_pump(&self, source: &SourceId) -> bool {
+        let position = match self.read(&Key::SourceCursor(source.clone())) {
+            Some(Record::SourceCursor(cursor)) if cursor.last_failure.is_some() => return true,
+            Some(Record::SourceCursor(cursor)) => cursor.position,
+            _ => Position::START,
+        };
+        let pushed = u64::try_from(self.pushed_on(source)).expect("a count of pushes fits in u64");
+        pushed > position.get() || self.host.intake().acked(source) < position
+    }
+
+    /// Fills `slot` with a fresh worker whose clock stands `offset` milliseconds from the store clock, and whose
+    /// wrappers ask `engine` for their grants.
+    ///
     /// # Panics
     ///
     /// Where the slot's clock lies outside the time range of an id, where adding `offset` to the store clock
@@ -239,7 +347,8 @@ impl World {
         let at = shifted(self.store_time(), offset);
         adapters.clock().set(at);
         let draw = self.host.ports().entropy.next_u128();
-        let worker = checked(WorkerId::mint(at, draw));
+        let worker = WorkerId::mint(at, draw);
+        let worker = worker.expect("the slot's clock lies inside the time range of an id");
         let names = Arc::clone(&self.names);
         let engine = Arc::new(Watch { engine, names });
         let (ports, gate) = slot_ports(slot, Arc::clone(&adapters), engine);
@@ -248,6 +357,7 @@ impl World {
         (ports, gate, worker)
     }
 
+    /// The store clock, read through the host's in-memory record store.
     pub fn store_time(&self) -> Timestamp {
         stored(self.host.record_store().now())
     }
@@ -286,8 +396,12 @@ impl World {
     /// # Panics
     ///
     /// `snapshot` panics if a cursor's position or the intake's `acked` value exceeds `usize::MAX`, which is
-    /// `u32::MAX` on a 32-bit target.
+    /// `u32::MAX` on a 32-bit target, naming the source and the ordinal.
     pub fn snapshot(&self) -> Snapshot {
+        #[cfg(test)]
+        if let Some(builds) = &self.snapshot_builds {
+            builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let store = self.host.record_store();
         let at = self.store_time();
         let kinds = RecordKind::ALL.into_iter();
@@ -304,8 +418,8 @@ impl World {
             positions.entry(source.clone()).or_insert(Position::START);
         }
         let sources = positions.into_iter().map(|(source, position)| {
-            let stored_length = length(position);
-            let acked = length(intake.acked(&source));
+            let stored_length = length(&source, position);
+            let acked = length(&source, intake.acked(&source));
             let pushed = pushes.get(&source).cloned().unwrap_or_default();
             SourceLog::new(source, pushed, stored_length, acked)
         });
@@ -336,7 +450,7 @@ pub(crate) mod testing {
 
     use super::{Fixture, FixtureSource, World};
     use crate::ports::scripted::Scripted;
-    use crate::ports::{Method, Outcome, SlotId, hold};
+    use crate::ports::{Keys, Method, Outcome, SlotId, hold};
     use crate::slot::{Shared, SlotContext};
 
     pub(crate) const START: Timestamp = Timestamp::from_millis(1_000_000);
@@ -388,10 +502,14 @@ pub(crate) mod testing {
     pub(crate) fn rig() -> Rig {
         let engine = Arc::new(Scripted::default());
         let applied = Arc::new(AtomicU64::new(0));
-        let raised = Arc::clone(&applied);
+        let written = Arc::new(AtomicU64::new(0));
+        let (raised, wrote) = (Arc::clone(&applied), Arc::clone(&written));
         engine.watch(move |_, call, outcome| {
             if call.method == Method::Commit && *outcome == Outcome::Done {
                 raised.fetch_add(1, Ordering::Relaxed);
+                if matches!(&call.keys, Keys::Puts(puts) if !puts.is_empty()) {
+                    wrote.fetch_add(1, Ordering::Relaxed);
+                }
             }
         });
         let decisions = Arc::new(Mutex::new(Vec::new()));
@@ -400,6 +518,7 @@ pub(crate) mod testing {
             world: Arc::new(World::new(5, START, fixture())),
             engine: engine.clone(),
             applied,
+            written,
             words: BTreeSet::new(),
             decide: Arc::new(move |slot, kind, value| {
                 hold(&sink, "decisions").push((slot, kind, value));
@@ -570,6 +689,40 @@ mod tests {
         EffectKind::new("send").expect("a valid label")
     }
 
+    /// `World::holds_write` checks the host's destination adapter directly for the operation's id.
+    #[test]
+    fn holds_write_answers_for_a_write_of_the_operation_s_own_id_at_its_destination() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut world = World::new(5, START, fixture());
+        let builds = Arc::new(AtomicU64::new(0));
+        world.snapshot_builds = Some(Arc::clone(&builds));
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let operation = |draw: u128| {
+            let task = TaskId::mint(START, draw).expect("a time inside the id range");
+            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &to(0));
+            let hash = ContentHash::of(b"x");
+            Operation::new(id, task, hash, to(0), scope, compartment, START)
+        };
+        let (own, other) = (operation(2), operation(3));
+        let mail = world.host().destination();
+        mail.deliver(&other, b"x").expect("the other's write");
+        let held: Vec<OperationId> = mail
+            .writes(&to(0))
+            .iter()
+            .map(|w| w.operation_id())
+            .collect();
+        assert_eq!(held, [other.id], "the destination holds the other's write");
+        assert!(
+            !world.holds_write(&own),
+            "a write of another operation's id at the same destination, with none of its own"
+        );
+        assert!(world.holds_write(&other), "the other's own write");
+        mail.deliver(&own, b"x").expect("the operation's own write");
+        assert!(world.holds_write(&own), "its own write at its destination");
+        assert_eq!(builds.load(Ordering::Relaxed), 0, "no snapshot was built");
+    }
+
     #[test]
     fn worker_is_called_once_at_build_and_once_for_each_fill() {
         let world = World::new(5, START, fixture());
@@ -734,7 +887,10 @@ mod tests {
     /// id by its ordinal.
     #[test]
     fn the_fixture_gives_each_source_its_scope_and_cursor_and_grants_every_read_and_publish() {
-        let world = World::new(5, START, fixture());
+        let bounds = [60_000, 90_000];
+        let mut fixed = fixture();
+        fixed.sources[1].stale_after_ms = bounds[1];
+        let world = World::new(5, START, fixed);
         let reference = InMemoryPorts::new(5).worker();
         let draw = || reference.ports().entropy.next_u128();
         let scope = || ScopeId::mint(START, draw()).expect("a time inside the id range");
@@ -785,16 +941,20 @@ mod tests {
             }
         }
         for (ordinal, &scope) in delegated.iter().enumerate() {
-            let bound = fixture().sources[ordinal].stale_after_ms;
             let compartment = CompartmentId::of(scope);
-            let cursor = SourceCursor::new(source(ordinal), bound, scope, compartment, START);
-            assert_eq!(snapshot.cursor(source(ordinal)), Some(&cursor));
-            assert_eq!(cursor.stale_after_ms, 60_000);
+            let mut cursor = SourceCursor::new(source(ordinal), 0, scope, compartment, START);
+            cursor.stale_after_ms = bounds[ordinal];
+            assert_eq!(
+                snapshot.cursor(source(ordinal)),
+                Some(&cursor),
+                "each source's cursor with its own bound"
+            );
         }
     }
 
     /// A source enters the snapshot when a slot's acknowledgement of it reaches the adapter, ahead of the
-    /// engine's `after` for that call, and its log stays through a refill of the slot.
+    /// engine's `after` for that call, and its log stays through a refill of the slot. An acknowledgement or a
+    /// read that the rig fails ahead of its adapter adds no name.
     #[test]
     fn an_acknowledgement_of_a_source_outside_the_fixture_fails_i1_b() {
         let world = Arc::new(World::new(5, START, fixture()));
@@ -816,6 +976,17 @@ mod tests {
         let failed = ports.intake.ack(&stray, through);
         failed.expect_err("the rig fails the call before the adapter");
         assert_eq!(world.snapshot().sources().len(), 2, "no adapter call");
+        let unread = SourceId::new("delta").expect("a valid source");
+        engine.grant(A, 1, Grant::FailBefore);
+        let read = ports.intake.read(&unread, Position::START, 1);
+        read.expect_err("the rig fails the read before the adapter");
+        let declared = world.snapshot();
+        assert_eq!(
+            declared.sources().get(&unread),
+            None,
+            "a failed read adds no name"
+        );
+        assert_eq!(declared.sources().len(), 2);
         ports.intake.ack(&stray, through).expect("an ack");
         drop(world.wire(A, 0, engine.clone()));
 
@@ -871,38 +1042,227 @@ mod tests {
         assert_eq!(declared.sources().len(), 2);
     }
 
-    /// The stray destination's log holds the send of the dropped request and the landed write, whose operation
-    /// id `check_end` reports under I2.i.
+    /// A source that a stored cursor alone names enters the snapshot; acknowledged through 2 by the host handle
+    /// with its cursor at the start position, its log holds no push, and the state functions report exactly I1.b
+    /// on it.
+    #[test]
+    fn a_source_that_only_a_cursor_names_fails_i1_b_on_its_acknowledgement() {
+        let world = World::new(5, START, fixture());
+        let stray = SourceId::new("gamma").expect("a valid source");
+        let declared = world.snapshot();
+        let scope = declared.cursor(source(0)).expect("a cursor").scope;
+        let compartment = CompartmentId::of(scope);
+        let cursor = SourceCursor::new(stray.clone(), 60_000, scope, compartment, START);
+        assert_eq!(cursor.position, Position::START);
+        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+        world
+            .host()
+            .record_store()
+            .commit(put)
+            .expect("the cursor is put");
+        let through = Position::new(2).expect("a position");
+        world
+            .host()
+            .intake()
+            .ack(&stray, through)
+            .expect("an acknowledgement");
+        let snapshot = world.snapshot();
+        let log = SourceLog::new(stray.clone(), Vec::new(), 0, 2);
+        assert_eq!(snapshot.sources().get(&stray), Some(&log));
+        assert_eq!(snapshot.sources().len(), 3);
+        let concern = Concern::Source(stray);
+        assert_eq!(
+            check_state(&snapshot).violations,
+            [Violation::new("i1_b", "I1.b", concern)]
+        );
+    }
+
+    #[test]
+    fn a_stored_position_past_u32_max_needs_a_pump_only_with_a_stored_failure() {
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::records::IntakeFailure;
+        let world = World::new(5, START, fixture());
+        for key in ["k1", "k2", "k3"] {
+            world.push(0, arrival(key));
+        }
+        let store = world.host().record_store();
+        let key = Key::SourceCursor(source(0));
+        let row = store.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under the cursor's key");
+        };
+        let far = Position::new(u64::from(u32::MAX) + 2).expect("a position");
+        cursor.position = far;
+        let held = Record::SourceCursor(cursor.clone());
+        let put = Transaction::new().put(held, Expect::Version(row.version()));
+        store.commit(put).expect("the store takes the cursor");
+        let acked = world.host().intake().ack(&source(0), far);
+        acked.expect("the source takes the acknowledgement");
+        assert!(
+            !world.needs_pump(&source(0)),
+            "three pushes against a stored position of u32::MAX + 2, acknowledged at that position"
+        );
+        let error = PortError::new(PortErrorKind::Unavailable, "a failed read");
+        cursor.last_failure = Some(IntakeFailure::new(START, error));
+        let failed = Record::SourceCursor(cursor);
+        let put = Transaction::new().put(failed, Expect::Version(row.version() + 1));
+        store.commit(put).expect("the store takes the cursor");
+        assert!(
+            world.needs_pump(&source(0)),
+            "the same cursor with a stored failure"
+        );
+    }
+
+    /// The stray destination's log holds the send of the dropped request, then the landed write, whose operation
+    /// id `check_end` reports under I2.i. A lost answer at a second undeclared destination brings that
+    /// destination's log in with its send and its kept write. Each log stands in the snapshot taken inside the
+    /// engine's `after` for the delivery that brought it.
     #[test]
     fn a_write_at_a_destination_outside_the_fixture_fails_i2_i() {
-        let rig = rig();
-        let world = &rig.shared.world;
-        let (ports, ..) = world.wire(A, 0, rig.engine.clone());
+        let world = Arc::new(World::new(5, START, fixture()));
+        let engine = Arc::new(Scripted::default());
+        let inside = Arc::new(Mutex::new(Vec::new()));
+        let (observer, sink) = (world.clone(), inside.clone());
+        engine.watch(move |_, call, _| {
+            if call.method == Method::Deliver {
+                hold(&sink, "the deliveries' snapshots").push(observer.snapshot());
+            }
+        });
+        let (ports, ..) = world.wire(A, 0, engine.clone());
         let stray = DestinationId::new("pager").expect("a valid destination");
+        let second = DestinationId::new("beeper").expect("a valid destination");
         let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
         let compartment = CompartmentId::of(scope);
-        let operation = |draw: u128| {
+        let operation = |draw: u128, to: &DestinationId| {
             let task = TaskId::mint(START, draw).expect("a time inside the id range");
-            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &stray);
+            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), to);
             let hash = ContentHash::of(b"x");
-            Operation::new(id, task, hash, stray.clone(), scope, compartment, START)
+            Operation::new(id, task, hash, to.clone(), scope, compartment, START)
         };
-        let (dropped, landed) = (operation(2), operation(3));
-        rig.engine.grant(A, 0, Grant::FailBefore);
+        let (dropped, landed, lost) = (
+            operation(2, &stray),
+            operation(3, &stray),
+            operation(4, &second),
+        );
+        engine.grant(A, 0, Grant::FailBefore);
         let unknown = ports.destination.deliver(&dropped, b"x");
         unknown.expect_err("the destination drops the request");
         let receipt = ports.destination.deliver(&landed, b"x").expect("a write");
+        engine.grant(A, 2, Grant::ApplyAndFail);
+        let answer = ports.destination.deliver(&lost, b"x");
+        answer.expect_err("the destination loses the answer");
+        engine.release();
 
-        let snapshot = world.snapshot();
-        let orphan = Concern::Key(Key::Operation(landed.id));
-        let orphan = Violation::new("end_operations", "I2.i", orphan);
-        let end = check_end(&snapshot, &ExpectedWork::default());
-        assert_eq!(end.violations, [orphan]);
+        let taken = std::mem::take(&mut *hold(&inside, "the deliveries' snapshots"));
+        let [between, landing, losing] = taken.as_slice() else {
+            panic!("three deliveries reached the adapter: {}", taken.len());
+        };
+        let sent = DestinationLog::new(stray.clone(), Vec::new(), vec![dropped.id]);
+        assert_eq!(
+            between.destinations().get(&stray),
+            Some(&sent),
+            "the dropped request's send, inside its after"
+        );
+        assert!(check_end(between, &ExpectedWork::default()).is_clean());
         let writes = vec![HeldWrite::new(landed.id, receipt)];
         let log = DestinationLog::new(stray.clone(), writes, vec![dropped.id, landed.id]);
-        assert_eq!(snapshot.destinations().get(&stray), Some(&log));
-        assert_eq!(snapshot.destinations().len(), 3);
-        assert!(check_state(&snapshot).is_clean());
+        assert_eq!(landing.destinations().get(&stray), Some(&log));
+        let orphan =
+            |id| Violation::new("end_operations", "I2.i", Concern::Key(Key::Operation(id)));
+        let end = check_end(landing, &ExpectedWork::default());
+        assert_eq!(end.violations, [orphan(landed.id)]);
+        assert_eq!(landing.destinations().len(), 3);
+        assert!(check_state(landing).is_clean());
+        let held = losing
+            .destinations()
+            .get(&second)
+            .expect("the second stray destination's log, inside its after");
+        assert_eq!(held.sends, [lost.id], "the lost answer's send");
+        let kept: Vec<_> = held.writes.iter().map(|write| write.operation).collect();
+        assert_eq!(kept, [lost.id], "the kept write of the lost answer");
+        assert_eq!(losing.destinations().len(), 4);
+        let after = world.snapshot();
+        assert_eq!(&after, losing);
+        let orphans = check_end(&after, &ExpectedWork::default()).violations;
+        assert_eq!(orphans.len(), 2, "{orphans:?}");
+        for id in [landed.id, lost.id] {
+            assert!(orphans.contains(&orphan(id)), "I2.i on {id:?}: {orphans:?}");
+        }
+    }
+
+    /// A successful read of a source that neither the fixture nor a cursor names, and a lookup at a destination
+    /// outside the fixture, each bring their name into the snapshot taken inside the engine's `after` for that
+    /// call, ahead of any acknowledgement or delivery through the rig. The host acknowledged the source through 2
+    /// and the host delivered a write of an operation that no record holds, so the read's snapshot reports I1.b
+    /// and the lookup's snapshot I2.i.
+    #[test]
+    fn a_read_and_a_lookup_bring_their_names_into_the_snapshot_inside_their_after() {
+        let world = Arc::new(World::new(5, START, fixture()));
+        let engine = Arc::new(Scripted::default());
+        let inside = Arc::new(Mutex::new(Vec::new()));
+        let (observer, sink) = (world.clone(), inside.clone());
+        engine.watch(move |_, call, _| {
+            if matches!(call.method, Method::Read | Method::Lookup) {
+                hold(&sink, "the calls' snapshots").push((call.method, observer.snapshot()));
+            }
+        });
+        let (ports, ..) = world.wire(A, 0, engine.clone());
+        let unread = SourceId::new("delta").expect("a valid source");
+        let through = Position::new(2).expect("a position");
+        world.host().intake().ack(&unread, through).expect("an ack");
+        let stray = DestinationId::new("beeper").expect("a valid destination");
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let task = TaskId::mint(START, 4).expect("a time inside the id range");
+        let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &stray);
+        let hash = ContentHash::of(b"x");
+        let orphan = Operation::new(id, task, hash, stray.clone(), scope, compartment, START);
+        world
+            .host()
+            .destination()
+            .deliver(&orphan, b"x")
+            .expect("a host write");
+        let before = world.snapshot();
+        assert_eq!(
+            before.sources().get(&unread),
+            None,
+            "host calls add no name"
+        );
+        assert_eq!(before.destinations().get(&stray), None);
+        let _ = ports.intake.read(&unread, Position::START, 1);
+        let found = ports.destination.lookup(&orphan).expect("a lookup");
+        assert!(found.is_some(), "the lookup finds the host's write");
+        engine.release();
+
+        let taken = std::mem::take(&mut *hold(&inside, "the calls' snapshots"));
+        let [(Method::Read, read), (Method::Lookup, looked)] = taken.as_slice() else {
+            panic!(
+                "one read and one lookup reached the adapter: {}",
+                taken.len()
+            );
+        };
+        let log = SourceLog::new(unread.clone(), Vec::new(), 0, 2);
+        assert_eq!(
+            read.sources().get(&unread),
+            Some(&log),
+            "inside the read's after"
+        );
+        let ahead = Violation::new("i1_b", "I1.b", Concern::Source(unread.clone()));
+        assert_eq!(check_state(read).violations, [ahead]);
+        assert_eq!(read.destinations().get(&stray), None);
+        let held = looked
+            .destinations()
+            .get(&stray)
+            .expect("the destination's log, inside the lookup's after");
+        let kept: Vec<_> = held.writes.iter().map(|write| write.operation).collect();
+        assert_eq!(kept, [orphan.id]);
+        let violation = Violation::new(
+            "end_operations",
+            "I2.i",
+            Concern::Key(Key::Operation(orphan.id)),
+        );
+        let end = check_end(looked, &ExpectedWork::default());
+        assert_eq!(end.violations, [violation]);
     }
 
     #[test]
@@ -916,10 +1276,36 @@ mod tests {
             engine: rig.engine.clone(),
             names: Arc::new(names.into()),
         };
-        let verb = Verb::Intake(source(0));
-        watch.start(B, &verb, None);
-        watch.end(B, &verb, None);
-        let marks = [Seen::Start(B, verb.clone(), None), Seen::End(B, verb, None)];
-        assert_eq!(rig.engine.seen(), marks);
+        let task = TaskId::mint(START, 2).expect("a time inside the id range");
+        let lease =
+            tod_core::verbs::Lease::new(task, tod_core::records::FencingToken::INITIAL, START);
+        let step = Verb::CommitStep {
+            then: tod_core::verbs::StepEnd::Continue,
+            handled: Vec::new(),
+            waits: Vec::new(),
+            destinations: vec![to(0)],
+        };
+        let health = Verb::IntakeHealth(source(0));
+        let quiet = tod_core::verbs::HealthState::Quiet;
+        let answer = tod_core::verbs::IntakeHealth::new(quiet, Position::START, 0);
+        let probe = crate::ports::Probe {
+            answer,
+            judged: true,
+        };
+        watch.start(B, &step, Some(&lease));
+        watch.end(B, &step, None);
+        watch.start(A, &health, None);
+        watch.end(A, &health, Some(&probe));
+        let marks = [
+            Seen::Start(B, step.clone(), Some(lease)),
+            Seen::End(B, step, None),
+            Seen::Start(A, health.clone(), None),
+            Seen::End(A, health, Some(probe)),
+        ];
+        assert_eq!(
+            rig.engine.seen(),
+            marks,
+            "the whole sequence, lease and probe included"
+        );
     }
 }
