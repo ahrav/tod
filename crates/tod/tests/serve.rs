@@ -69,6 +69,25 @@ fn child() {
             });
             (dir.clone(), stops)
         }
+        #[cfg(target_os = "linux")]
+        "stalled" => {
+            use std::io::Read;
+            eprintln!("@filled {}", support::fill_standard_output());
+            let mut waits = 0;
+            wait = Box::new(move |_| {
+                waits += 1;
+                if waits == 1 {
+                    support::append(&layout, &["a"]);
+                    return Woke::Again;
+                }
+                eprintln!("@waited {waits}");
+                let mut rest = Vec::new();
+                let stdin = std::io::stdin().read_to_end(&mut rest);
+                stdin.expect("standard input reads to its end");
+                Woke::Done
+            });
+            (dir.clone(), support::no_stops())
+        }
         "fault" => {
             let mut waits = 0;
             wait = Box::new(move |_| {
@@ -93,6 +112,7 @@ fn child() {
     };
     let host = support::host(&clock, wait, stops);
     let status = tod::serve::entry(words, &root, host);
+    drop(std::io::stdout().lock());
     std::process::exit(i32::from(status));
 }
 
@@ -2324,6 +2344,38 @@ mod sv_27_the_start_line_follows_the_settled_start {
             ],
             "{out}"
         );
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standard_output_that_blocks_holds_the_start_line_and_not_the_worker() {
+        use std::process::Stdio;
+        use support::{ERR, OUT};
+        let case = Case::new("serve-stalled-out");
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let mut command = support::rerun("child", "stalled", case.root(), &LINE);
+        command
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::piped());
+        let mut child = support::Child::start(command, "stalled");
+        let filled = child.line(ERR, "@filled ");
+        let filled: usize = filled["@filled ".len()..].parse().expect("a count");
+        assert!(filled > 0, "the child filled its standard output");
+        assert_eq!(child.line(ERR, "@waited "), "@waited 2");
+        support::delivered(&case.layout(), &StoreClock::at(START), &["a"]);
+        child.attach(OUT, reader, filled + support::CAPTURE);
+        let started = child.line(OUT, tod::serve::STARTED);
+        assert_eq!(started, tod::serve::STARTED);
+        child.close_input();
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(0), "{}", ran.status);
+        let out = String::from_utf8(ran.stdout).expect("UTF-8");
+        let lines = out.lines().filter(|line| *line == tod::serve::STARTED);
+        assert_eq!(lines.count(), 1, "the start line, once");
+        let end = format!("{}{}\n", "\n".repeat(filled), tod::serve::STARTED);
+        assert!(out.ends_with(&end), "the line stands behind the whole fill");
         case.finish();
     }
 }

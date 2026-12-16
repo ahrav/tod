@@ -20,6 +20,9 @@ Beside them:
   strands the root until a person removes one; a `data` that stands and fails to open is opened again by the next
   start, whatever the count.
 - A second process over one root is unguarded (CQ-17 of the catalog of `tod serve`).
+- The start line's write is pending while standard output blocks. A process that ends in that time ends without
+  the line, and a caller that holds standard output's lock across the entry delays the first step by one idle
+  period and the line until it releases the lock.
 - The shadow case's two observers, the descriptor table and the listing of the root outside `var/tod`, do not see
   a file written and closed outside the listed tree (CQ-18).
 - A write of the health file that fails ends the process with status 1 and leaves the last file, whose `pid`

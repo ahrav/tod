@@ -11,8 +11,12 @@ calling thread and answers the process's exit status: 2 with the usage line of `
 refused line or a refused pair of mode and destination, before any path is touched; 1 for a start that ends
 `unhealthy` or a write of the health file that fails; otherwise the status of the loop, which returns 1 where a
 store names a fault and 0 where its wait answers that the caller is done, which the service's own wait never
-does. The entry takes no runner and no peer: it builds the core's in-memory runner with the host's fixed peer
-itself, and a case of `tests/serve.rs` pins its function type.
+does. Behind the write of `healthy` the entry hands the one start line, `tod serve: started`, to a thread of its
+own, which takes standard output's lock and writes the line under it, so each later write of the process to
+standard output follows the line; the entry waits at most one idle period for that thread to hold the lock, and
+the loop does not wait for its write, so a standard output that blocks holds the line and that thread while the
+worker steps. The entry takes no runner and no peer: it builds the core's in-memory runner with the host's fixed
+peer itself, and a case of `tests/serve.rs` pins its function type.
 
 The binary holds no word for the entry. `main` parses the four operator commands as before, and the built binary
 answers `serve --mode shadow ...` with status 2 and its existing usage line, which one more line of

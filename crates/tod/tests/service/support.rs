@@ -649,6 +649,27 @@ impl Drop for Child {
     }
 }
 
+/// A separate non-blocking handle preserves the blocking mode of file descriptor 1.
+#[cfg(target_os = "linux")]
+pub fn fill_standard_output() -> usize {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    const NONBLOCK: i32 = 0o4000;
+    let mut pipe = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(NONBLOCK)
+        .open("/proc/self/fd/1")
+        .expect("standard output opens again");
+    let mut filled = 0;
+    loop {
+        match pipe.write(b"\n") {
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return filled,
+            Err(error) => panic!("standard output fills: {error}"),
+        }
+    }
+}
+
 pub const SIGTERM: i32 = 15;
 
 unsafe extern "C" {

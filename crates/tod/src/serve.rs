@@ -33,16 +33,28 @@ pub struct Host {
     pub stops: Stops,
 }
 
-/// After writing `healthy`, `entry` attempts to write `STARTED` to standard output before the loop's first step.
+/// After writing `healthy`, `entry` hands `STARTED` to a thread of its own, which writes it to standard output.
 #[cfg(feature = "host-os")]
 pub const STARTED: &str = "tod serve: started";
+
+#[cfg(feature = "host-os")]
+fn announce() {
+    let (held, holds) = std::sync::mpsc::channel();
+    let line = move || {
+        let mut out = std::io::stdout().lock();
+        let _ = held.send(());
+        let _ = writeln!(out, "{STARTED}").and_then(|()| out.flush());
+    };
+    let _ = std::thread::Builder::new().spawn(line);
+    let _ = holds.recv_timeout(run::IDLE);
+}
 
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
 ///
 /// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
 /// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::new` fails, `entry` returns the status
-/// of `run::unhealthy`. If the write of `healthy` fails, `entry` returns 1. Otherwise `entry` attempts to write
-/// `STARTED` to standard output once and returns the status of `run::run`.
+/// of `run::unhealthy`. If the write of `healthy` fails, `entry` returns 1. Otherwise `entry` calls `announce` once
+/// and returns the status of `run::run`, whose steps can begin before the `STARTED` write completes.
 #[cfg(feature = "host-os")]
 #[must_use]
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
@@ -61,7 +73,6 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
     if health.write(Status::Healthy).is_err() {
         return 1;
     }
-    let mut out = std::io::stdout();
-    let _ = writeln!(out, "{STARTED}").and_then(|()| out.flush());
+    announce();
     run::run(stepper, &faults, host.wait, &host.stops, &mut health)
 }
