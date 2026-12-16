@@ -31,16 +31,18 @@ of one of them judges the reading itself; `load` passes each reading through the
   until 64 steps in a row answered idle by `Stepped::idle`: a paused take-in that stored nothing, an unread row,
   an idle or a quiet pass. 64 (`load::STALL`) is a working figure, which a later decision replaces where a
   reading needs another. A load whose last step answered an unread row, `Stepped::Unread`, prints `workload`:
-  the store's scope row stayed unreadable through 64 steps. After each step it reads the oldest pending event of
-  `intake`, whose time is the store's time of its take-in, and then the store's clock, and keeps the greatest
-  difference: `oldest_pending_age` is that greatest age in seconds, and the summary's own query time stands
-  inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300 events,
+  the last of its 64 idle steps in a row read no store scope row. After each step it reads the oldest pending
+  event of `intake`, whose time is the store's time of its take-in, and then the store's clock, and keeps the
+  greatest difference: `oldest_pending_age` is that greatest age in seconds, and the summary's own query time
+  stands inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300 events,
   each `Handled`, and 300 tasks, each `Done`, and 300 steps answered a finished run; otherwise the word is
   `stalled`. An age of 0 is no value above zero and prints `reading`, and `steps` returns that word ahead of the
   removal of the layout, so the load's directory and its stores stay. Ahead of its first append the load refuses
   with `workload` a root whose store holds an event or a task, or whose spool holds a delivery of `intake` past
-  its acknowledgement, so the figures count the load's own work; a set-up root, paused or not, passes. The
-  command opens the record store on the host's clock, `load::host_clock`, the system clock, through
+  its acknowledgement; a set-up root, paused or not, passes. The check reads the root once, ahead of the append,
+  so the figures count the load's own work where the caller of `load::concurrent` holds the root for the load
+  alone until it returns, as `load concurrent` does with the directory it makes. The command opens the record
+  store on the host's clock, `load::host_clock`, the system clock, through
   `load::open_on_host`, which checks the directory it is given, makes a run directory whose name starts
   `concurrent-` in it and calls `load::set_up` there; the library function `load::concurrent` takes a root that
   its caller set up and a store clock, so a case pauses the store or moves the clock before it calls.
