@@ -2921,6 +2921,94 @@ mod batch {
     use crate::file::open_file;
     use crate::{Durability, FsBlobStore};
 
+    #[test]
+    fn a_skipped_rollback_is_retried_after_a_commit_error_or_a_refused_write() {
+        use rusqlite::hooks::TransactionOperation;
+        use std::sync::atomic::AtomicBool;
+
+        for kind in [PortErrorKind::OutcomeUnknown, PortErrorKind::Refused] {
+            let at = compartment(12);
+            let name = format!("a_skipped_rollback_after_{kind:?}");
+            let (dir, root) = stored(&name, at, b"warm");
+            let store = open(&root);
+            let mut connection = open_file(&store.path(at)).expect("open the file");
+            connection
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+                .expect("lower the row length limit");
+            let armed = Arc::new(AtomicBool::new(false));
+            let rollbacks = Arc::new(AtomicUsize::new(0));
+            let (active, seen) = (Arc::clone(&armed), Arc::clone(&rollbacks));
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    let AuthAction::Transaction { operation } = context.action else {
+                        return Authorization::Allow;
+                    };
+                    if active.load(Ordering::SeqCst)
+                        && match operation {
+                            TransactionOperation::Rollback => {
+                                seen.fetch_add(1, Ordering::SeqCst) == 0
+                            }
+                            // rusqlite reports COMMIT as Unknown.
+                            TransactionOperation::Unknown => kind == PortErrorKind::OutcomeUnknown,
+                            _ => false,
+                        }
+                    {
+                        Authorization::Ignore
+                    } else {
+                        Authorization::Allow
+                    }
+                }))
+                .expect("install the authorizer");
+            store.adopt(at, connection).expect("adopt the connection");
+            armed.store(true, Ordering::SeqCst);
+            let (before, _) = changes(&store, at);
+            let staged: &[&[u8]] = if kind == PortErrorKind::OutcomeUnknown {
+                let error = store
+                    .put(at, b"staged")
+                    .expect_err("a skipped commit fails");
+                assert_eq!(error.kind(), kind, "{error}");
+                let fault = store.fault().expect("the handle is quarantined");
+                assert_eq!(fault.step, "commit the payload", "{fault}");
+                &[b"staged"]
+            } else {
+                let error = store
+                    .put_batch(at, &[b"first", b"second", &[9; 990]])
+                    .expect_err("the third row exceeds the length limit");
+                assert_eq!(error.kind(), kind, "{error}");
+                assert_eq!(
+                    error.detail(),
+                    "write the payload failed: other error, code 18"
+                );
+                assert_eq!(store.fault(), None);
+                &[b"first", b"second"]
+            };
+            assert_eq!(rollbacks.load(Ordering::SeqCst), 2, "{kind:?}");
+            assert_eq!(
+                store.adopt(at, open_file(&store.path(at)).expect("open the file")),
+                Err(crate::OpenError::AlreadyOpen)
+            );
+            let (after, outside) = changes(&store, at);
+            assert_eq!(after - before, staged.len() as u64);
+            assert!(
+                outside,
+                "{kind:?}: the second rollback ends the transaction"
+            );
+            let peer = open(&root);
+            assert_eq!(peer.put(at, b"peer"), Ok(ContentHash::of(b"peer")));
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"peer")),
+                Ok(Some(b"peer".to_vec()))
+            );
+            for bytes in staged {
+                assert_eq!(store.get(at, &ContentHash::of(bytes)), Ok(None));
+                assert_eq!(peer.get(at, &ContentHash::of(bytes)), Ok(None));
+            }
+            drop((store, peer));
+            none_stored(&root, at, staged, &name);
+            dir.finish();
+        }
+    }
+
     /// `stored` in either durability mode.
     fn holding(
         name: &str,
@@ -3176,7 +3264,7 @@ mod batch {
         let refuse = true;
         let Hooks { commits, .. } = adopted(&store, at, refuse);
         let (first, second) = (numbered(1, 64), numbered(2, 64));
-        let batch: [&[u8]; 3] = [&first, b"stored", &second];
+        let batch: [&[u8]; 2] = [&first, &second];
         let error = store
             .put_batch(at, &batch)
             .expect_err("the commit is refused");
@@ -3190,7 +3278,12 @@ mod batch {
             .fault()
             .expect("a refused commit quarantines the handle");
         assert_eq!(fault.step, "commit the payload", "{fault}");
-        none_stored(&root, at, &[&first, &second], "a refused commit");
+        none_stored(&root, at, &batch, "a refused commit");
+        assert_eq!(
+            open(&root).get(at, &ContentHash::of(b"stored")),
+            Ok(Some(b"stored".to_vec())),
+            "the refused batch preserves the previously committed blob"
+        );
         assert_eq!(
             store.put_batch(at, &[]),
             Ok(Vec::new()),
