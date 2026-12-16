@@ -773,6 +773,13 @@ fn put_over_a_misindexed_row(
     );
     let before_retry = progress_calls.load(Ordering::SeqCst);
     assert!(store.lock().open[&at].connection.is_autocommit());
+    let installed = store.lock().open[&at]
+        .connection
+        .limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH);
+    assert!(
+        length_limit.is_none_or(|limit| installed == Ok(limit)),
+        "the failed put leaves the adopted connection its length limit: {installed:?}"
+    );
     let later = store
         .put(at, NAMED)
         .expect_err("a quarantined handle puts nothing");
