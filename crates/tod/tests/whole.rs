@@ -1059,6 +1059,47 @@ fn sweep(shape: Shape, kinds: &str) {
         outcomes.len()
     );
     assert_eq!(failed, 0, "every cut ends in its expected state");
+    if kinds.split(',').any(|kind| kind == "hold") {
+        let costs = hold_costs(outcomes.iter().map(|(_, outcome)| outcome));
+        println!(
+            "hold costs: {} cuts refused a relay or ended a run or a pass early, {} left a reservation, {} \
+             left a billed answer out of the trace",
+            costs[0], costs[1], costs[2]
+        );
+        assert_eq!(
+            costs, [0; 3],
+            "a held commit costs its caller the wait alone"
+        );
+    }
+}
+
+/// The counts of cuts whose lines show a refused relay or a run or pass that ended other than `Finished` or
+/// `Parked`, a money line with a reservation, and a money line whose trace holds less than the bill.
+fn hold_costs<'a>(outcomes: impl Iterator<Item = &'a Outcome>) -> [usize; 3] {
+    let field = |line: &str, name: &str| -> Option<u64> {
+        let fields = line.split(' ').filter_map(|field| field.split_once('='));
+        let mut named = fields.filter(|(key, _)| *key == name);
+        named.next().and_then(|(_, value)| value.parse().ok())
+    };
+    let mut costs = [0; 3];
+    for outcome in outcomes {
+        let ended = |line: &String| {
+            let early = line.contains("Ended(")
+                && !line.contains("Ended(Finished)")
+                && !line.contains("Ended(Parked)");
+            early || line.contains("refused: Some")
+        };
+        let money = outcome
+            .beside
+            .iter()
+            .find(|line| line.starts_with("~ money"));
+        let reserved = money.is_some_and(|line| field(line, "holds") != Some(0));
+        let untraced = money.is_some_and(|line| field(line, "bill") != field(line, "traced"));
+        costs[0] += usize::from(outcome.beside.iter().any(ended));
+        costs[1] += usize::from(reserved);
+        costs[2] += usize::from(untraced);
+    }
+    costs
 }
 
 fn kill_sweep_matches_the_clean_run() {
@@ -1067,7 +1108,8 @@ fn kill_sweep_matches_the_clean_run() {
 }
 
 /// The hold of `TOD_WHOLE_HOLD_MS` milliseconds, 5,500 where unset, falls on each commit of the clean run in
-/// turn, and on the first idle cursor commit of a host that stays 8,000 ms. With
+/// turn, and on the first idle cursor commit of a host that stays 8,000 ms. The case fails where a cut ends
+/// outside the clean run's state, and where a cut of the kind `hold` shows a cost beyond the wait. With
 /// `TOD_WHOLE_ASK_AGAIN=<rounds>` each host's record store starts a commit again that many times after a
 /// busy start. `TOD_WHOLE_CUTS=hold-beside` gives each commit a hold of 35,000 ms with a second host beside.
 fn hold_sweep_matches_the_clean_run() {
