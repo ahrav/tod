@@ -15,8 +15,10 @@ rollback-journal mode; and of a directory behind the first sync of each log or j
 the create flag. The engine's other syncs change their call the same way, these among them:
 
 - of a hot journal and of the main file behind its playback, which no store's open reaches: the record store and the
-  spool refuse a rollback journal beside their file before the engine's first read, the blob store's open of a
-  compartment refuses one, and the blob store builds each new file under a fresh name;
+  spool refuse a rollback journal beside their file before the engine's first read; the blob store's lazy open of a
+  compartment refuses one before the engine opens the file, and a caller of `FsBlobStore::adopt` runs that check
+  before the engine opens the file, by `adopt`'s contract, since `adopt` loads the schema before it reads the journal
+  mode (only the blob store's tests call `adopt`); and the blob store builds each new file under a fresh name;
 - of a directory behind a removed journal, which the engine makes at the `EXTRA` level alone, which no store sets;
 - of a super-journal, of its directory behind its first sync and of its directory behind its removal, which only the
   commit of write transactions open, with syncs on, on two or more files on disk in a rollback-journal mode makes, on
@@ -48,25 +50,31 @@ paragraph on cargo's search for configuration below names. The replaced entry ke
 alias.
 
 The entry is plain, with no `force`. Cargo merges the `[env]` tables of the configuration files it loads, and a key
-of a nearer file or of `--config` outranks the same key of a file further up: a string of an outer file,
-`$CARGO_HOME/config.toml` included, gives way to this entry, a string of a nearer file or of `--config` replaces it,
-and a table for the key in any loaded file fails the load of the configuration for every command that reads it,
-whatever the environment holds. Cargo hands the merged value to the build scripts, the compiler and the programs of
-`cargo run`, `cargo test` and `cargo bench`, `cargo xtask` among them, whose crate compiles no engine, where its own
-environment leaves `LIBSQLITE3_FLAGS` unset: a value already in the environment, an empty one included, wins over it,
-so engine flags that a builder sets in the environment stay the builder's. A builder who sets the engine's flags for
-this workspace sets them in the environment and removes such a table. Cargo starts an external subcommand, such as
-`cargo nextest`, without the value, and the cargo build that such a tool starts takes it by its own search. A cargo
-that a program of `cargo run`, `cargo test` or `cargo bench` starts inherits the value that program was given, so a
-tool that builds another tree for a comparison removes `LIBSQLITE3_FLAGS` from that cargo's environment, builds the
-tree where that cargo's search misses this file, outside the workspace's directory, and reads from the traces of both
-arms which call each makes.
+of a nearer file or of a `--config` given to the cargo that builds outranks the same key of a file further up: a
+string of an outer file, `$CARGO_HOME/config.toml` included, gives way to this entry, a string of a nearer file or of
+such a `--config` replaces it, and a table for the key in any loaded file fails the load of the configuration for
+every command that reads it, whatever the environment holds. Cargo hands the merged value to the build scripts, the
+compiler and the programs of `cargo run`, `cargo test` and `cargo bench`, `cargo xtask` among them, whose crate
+compiles no engine, where its own environment leaves `LIBSQLITE3_FLAGS` unset: a value already in the environment, an
+empty one included, wins over it, so engine flags that a builder sets in the environment stay the builder's. A builder
+who sets the engine's flags for this workspace sets them in the environment and removes such a table. Cargo starts an
+external subcommand, such as `cargo nextest`, without the value and without a `--config` given ahead of the
+subcommand's name, and the cargo build that such a tool starts takes the value by its own search: the build of
+`cargo --config 'env.LIBSQLITE3_FLAGS=""' nextest run` takes this entry. A `--config` given to the tool itself, as in
+`cargo nextest run --config 'env.LIBSQLITE3_FLAGS=""'`, reaches the tool's build and replaces this entry there, and a
+value in the tool's environment, which the tool's cargo inherits, wins over it. A cargo that a program of `cargo run`,
+`cargo test` or `cargo bench` starts inherits the value that program was given, so a tool that builds another tree for
+a comparison removes `LIBSQLITE3_FLAGS` from that cargo's environment, builds the tree where that cargo's search misses
+this file, outside the workspace's directory, and reads from the traces of both arms which call each makes.
 
-Cargo loads `.cargo/config.toml` where its search for configuration files reaches it: a command searches from the
-directory it starts in through that directory's ancestors, `cargo install --path` from the given path, and `cargo
-install` without `--path` from `$CARGO_HOME` through its ancestors, and `--config` can name the file. So the setting
-reaches each such build with the variable unset: `cargo build`, `cargo test`, `cargo nextest run` and `cargo bench`
-from any directory of the workspace, `cargo install --path` with a path in the workspace from any directory, and the
+Cargo loads `.cargo/config.toml` where its search for configuration files reaches it and no file `.cargo/config`, the
+older name without the extension, stands in the same directory; where one does, cargo reads that file in its place,
+with a warning, and loads no key of this one. A `.cargo/config` in another directory of the search loads beside this
+file, as any other file does. A command searches from the directory it starts in through that directory's ancestors,
+`cargo install --path` from the given path, and `cargo install` without `--path` from `$CARGO_HOME` through its
+ancestors, and a `--config` given to the cargo that builds can name the file. So the setting reaches each such build
+with the variable unset: `cargo build`, `cargo test`, `cargo nextest run` and `cargo bench` from any directory of the
+workspace, `cargo install --path` with a path in the workspace from any directory, and the
 measure gate's runs, which start cargo at the root of a commit's tree with the variable unset. In each such build the
 define reaches the engine's compile where the build compiles the bundled engine and its own `CPPFLAGS` and `CFLAGS`,
 which the C compiler takes after the build script's flags, leave the define as it is: the build environment of
@@ -74,25 +82,35 @@ decision 36's sentence, as this entry amends it, sets no such variable and links
 build on Linux, whose environment sets no other variable that changes the engine's compile flags, compiles an engine
 that calls `fsync`, unless flags in its environment define `HAVE_FDATASYNC` to a nonzero value or define `fdatasync`:
 a build whose search misses this file, as one that cargo starts outside the workspace's directory with
-`--manifest-path`; a build whose environment, `--config` or nearer file sets `LIBSQLITE3_FLAGS` to words without
+`--manifest-path`; a build whose search reads a `.cargo/config` that stands beside this file, in this file's place; a
+build whose environment, nearer file or `--config` given to the cargo that builds sets `LIBSQLITE3_FLAGS` to words without
 `-DHAVE_FDATASYNC=1` that leave the engine's syncs and sync levels as they are, the empty value among them; and a
 build of one of the workspace's crates as a dependency of another workspace that cargo starts outside this one. That
 engine is as correct and slower: where a log file holds a logged change, a time stamp included, its `fsync` of that
 log also forces the file system's log, which narrows the window that the paragraph on the engine's index below names.
 Nothing reports the difference: the engine lists `HAVE_FDATASYNC` in no compile option, so `PRAGMA compile_options`
-reads the same with the setting and without it. A system-call trace of a run, or the symbols of the built engine
-archive `libsqlite3.a`, which references `fdatasync` and no `fsync` where the define reached its compile and `fsync`
-and no `fdatasync` where it did not, show which engine a bundled build holds.
+reads the same with the setting and without it. A system-call trace of a run shows which call the engine makes. The
+symbols of the built engine archive `libsqlite3.a` of a bundled build on Linux show which call its compile selected:
+the archive references `fdatasync` and no `fsync` where the compile selected `fdatasync`, and `fsync` and no
+`fdatasync` where it selected `fsync`. A define of `fdatasync` selects the same call as `HAVE_FDATASYNC`, so the
+symbols leave open which define selected it.
 
 The setting is valid for Linux, the system of every host that builds, tests and measures the workspace. On Apple's
 systems the engine syncs with `fsync` or `F_FULLFSYNC` whatever the flag says.
 
 On the hardware class's file system, XFS, by the source of upstream Linux 6.18 (`xfs_file_fsync`,
-`xfs_fsync_flush_log`, `xfs_inode_item_committing` and `xfs_dir_fsync` of `fs/xfs`), `fdatasync` on a file need not
-sync a change of the file's time stamps or of its inode change counter (`i_version`) alone: where the file's inode
-holds no other logged change, it forces no log of the file system. It forces the file system's log for every other
-change of the file's metadata. XFS asks for a flush of the device's cache with that log write, and asks for one by
-itself where it writes no log buffer; on a device that reports no volatile write cache, as the hardware class's
+`xfs_fsync_flush_log`, `xfs_inode_item_precommit`, `xfs_inode_item_committing`, `xfs_trans_log_inode`,
+`xfs_vn_update_time`, `xfs_setattr_nonsize` and `xfs_dir_fsync` of `fs/xfs`), `fdatasync` on a file decides by the
+flags with which each transaction logged the file's inode. It forces the file system's log up to the latest pending
+transaction that logged the inode with a flag other than the time stamp flag and the change counter flag
+(`XFS_ILOG_TIMESTAMP` and `XFS_ILOG_IVERSION`), and forces no log where no such transaction is pending; a later
+transaction that logs those two flags alone leaves an earlier pending one in place. On a mount without `lazytime`, the
+time stamp update that a write makes logs those two flags alone; the one update that converts an inode to the large
+time stamp format of a file system that holds that format logs the inode's core as well. A time stamp set through
+`utimensat`, an update of the inode change counter (`i_version`) that a reader has queried, made on a mount with
+`lazytime`, and a change of the file's mode bits, owner or group log the inode's core, which `fdatasync` forces. XFS
+asks for a flush of the device's cache with that log write, and asks for one by itself where it writes no log buffer;
+on a device that reports no volatile write cache, as the hardware class's
 volume does, the block layer completes either request with no flush command, and the data writes, the log writes and
 the wait for them stay. On a directory both calls force the directory's pending logged changes, its entries among
 them; on a mount with `lazytime`, `fsync` first logs a time stamp of the directory that the mount deferred, and so
@@ -105,31 +123,47 @@ grow a file by a set chunk size. No write changes the last two. A deployment on 
 reads this paragraph and the next again (question Q21 of the specification): what `fdatasync` covers there, for a
 file and for a directory, is that deployment's to check.
 
-No call syncs the engine's index (`-shm`), at either end, and the record store's and the blob store's opens read its
-mode. Under a umask that clears the owner's permission bits, the engine creates the index and then sets its mode in a
-second change; in a process that runs as root, it hands a new index to the main file's owner and group in a second
-change as well, whatever the umask. Where the file system writes its log to the disk between the create and the
-second change, the second change waits for a later write of the log. At the base, the `fsync` of a later commit
-forced the file system's log up to the synced log file's latest logged change, a time stamp included, and so carried
-the index's second change wherever that change stood in the log at or before the log file's change; an `fdatasync` of
-a log file whose inode holds no logged change but its time stamps forces no log of the file system. Until that later
-write, a power loss can leave the index at its masked mode, or owned by root, beside a log whose commits survive: no
-committed byte is lost, and what fails is an open or a first write. At a masked mode, the record store's open refuses
-the store, by the first limit of `38-two-named-limits-of-the-owner-only-modes.md`, which the setting widens from a
-process killed in the masked moment to a power loss behind acknowledged commits; the spool's engine cannot open the
-index for writing, so the spool's open or its first write fails, and where the owner's read bit stands, the engine's
-read-only open of the empty index sets its mode back, so that a later open writes; and the blob store's open of a
+No call syncs the engine's index (`-shm`), at either end, and the record store's `open` and the blob store's lazy open
+of a compartment read its mode. Under a umask that clears the owner's permission bits, the engine creates the index and
+then sets its mode in a second change; in a process that runs as root, it hands a new index to the main file's owner
+and group in a further change, whatever the umask. Where the file system writes its log to the disk between the create
+and a later change, that change waits for a later write of the log. At the base, the `fsync` of a later commit forced
+the file system's log up to the synced log file's latest logged change, a time stamp included, and so carried the
+index's later changes wherever they stood in the log at or before the log file's change; an `fdatasync` of a log file
+whose pending transactions logged its inode with the time stamp flag and the change counter flag alone forces no log of
+the file system. Until that later write, a power loss can leave the index at its masked mode, owned by root at mode
+0600, or owned by root at its masked mode, beside a log whose commits survive: no committed byte is lost, and what
+fails is an open or a first write. Owned by the main file's owner at a masked mode: where the owner's write bit is
+clear, the record store's `open` refuses the store, by the first limit of
+`38-two-named-limits-of-the-owner-only-modes.md`, which the setting widens from a process killed in the masked moment
+to a power loss behind acknowledged commits, and where the write bit stands and the read bit is clear, the store passes
+that check and the engine's open of the index fails, as that limit states; the spool's engine cannot open the index
+for writing, so the spool's open or its first write fails, and where the owner's read bit stands, the engine's
+read-only open of the empty index sets its mode back, so that a later open writes; and the blob store's lazy open of a
 compartment repairs the mode of an empty engine file of one link, as
-`38-the-engine-files-stand-at-0600-whatever-the-umask.md` rules. Owned by root, the index passes every store's check,
-and the engine's open of it fails in a process of the owner, in each store. By the ruling
-`ask:pr234-c18-index-mode-repair`, the repair of the index's mode in the record store and the spool is a ticket of
-its own, ahead of the ticket that deploys Tod. Both entries of ticket 38 keep their bytes.
+`38-the-engine-files-stand-at-0600-whatever-the-umask.md` rules. Owned by root at mode 0600, the index passes every
+store's check, and the engine's open of it fails in a process of the owner, in each store. Owned by root at a masked
+mode, the engine's open of it fails in a process of the owner as well, and no store sets its mode back: the record
+store's `open` refuses the store where that mode clears the owner's write bit, and otherwise the engine's open fails;
+the blob store's lazy open fails at its repair of the mode, since a change of a file's mode takes the file's owner or a
+process with the privilege to change any file's mode; and the spool's engine can open the index neither for writing nor
+for reading, so no read-only open sets its mode. By the ruling `ask:pr234-c18-index-mode-repair`, the repair of the
+index's mode in the record store and the spool is a ticket of its own, ahead of the ticket that deploys Tod. By the
+lead's ruling of 16 December 2026 on finding C10 of the review round of pull request 258, that ticket widens to the
+index's mode and its owner, in the record store, the spool and the blob store: its repair changes or rebuilds the
+index's ownership only where no live connection uses the index and keeps the log's frames, and its case plants an index
+owned by root at mode 0600 beside a log with frames and reads the committed data as the owner. Until that ticket lands,
+the first deployment keeps the condition that every process that opens a store runs as the owner of the store's main
+file, so that no engine hands a new index to another user. Both entries of ticket 38 keep their bytes.
 
 On the hardware class recovery reads 399.580 items/s at `0cbc4c39` and 359.974 items/s at its base `6a9d755f`: the
 medians of the measure gate's five runs a side. The head stands at a distance of 7.51 from the derived limit of 3,000
 items/s of the entry "Recovery's derived limit is 384 synced commits", and the base at a distance of 8.33. The gate's
-figures are those of commit `0cbc4c39`, whose build lines are the final head's, since the commit that writes them
-into this entry changes no build line. On one aarch64 host outside the hardware class recovery read 397.831 items/s
+figures are those of commit `0cbc4c39`. The commits `0cbc4c39`, `db8644d7` and `3b4e5962` that this entry names are
+commits of the branch `tod/tod-1/225-engine-fdatasync`, whose head `cf3667a8` differs from `0cbc4c39` in this entry
+alone. The first commit of the branch `tod/tod-1/225-engine-fdatasync-r`, `ea314961`, holds the tree of `cf3667a8`,
+and the commit of that branch that corrects this entry changes this entry alone, so both hold the build lines of
+`0cbc4c39`. On one aarch64 host outside the hardware class recovery read 397.831 items/s
 at `db8644d7` and 358.722 items/s at its base `f11809ee`, the medians of five runs a side, and neither of those two
 readings gives a distance from that limit. The specification's reading on the hardware class, 362.33 items/s at
 `ee1c63a`, stands at a distance of 8.28, and rung 3's per-sync figures put this change's worth there at about 2.2
@@ -167,9 +201,13 @@ durable. No check observes that no store reads a file's time stamp: that sentenc
 and of the engine's source at this ticket's base. The record store's `open_refuses_an_engine_file_without_the_owners_write_bit`
 plants an empty index at `0400` and checks that open refuses it. The blob store's `refused_compartment_files` plants
 an empty index at `0400`, `0200` and `0000`; in each case the read returns the stored payload and the mode becomes `0600`.
-These cases test the stores' responses to those modes. Neither produces the index by cutting power or tests its ownership
-after a root opener. No run checks what XFS's `fdatasync`
-syncs: the paragraph on XFS rests on a read of the source of upstream Linux 6.18, which no record of this entry ties
-to the kernel of the hardware class's hosts. No case is added: on a host that keeps running, the setting changes no
-answer of any call, and no compile option of the engine records it; an open or first write can fail
-behind a power loss inside the window of the paragraph on the engine's index, which no run makes.
+These cases test the record store's and the blob store's responses to an empty index at those modes, and neither
+plants the index beside a log that holds committed frames. Neither produces the index by cutting power or tests its
+ownership after a root opener. No case plants a masked index beside the spool, and no case plants an index that
+another user owns: the spool's outcome at a masked mode, its read-only open where the owner's read bit stands among
+it, the record store's outcome where the owner's write bit stands and the read bit is clear, and each store's outcome
+for an index owned by root rest on a read of the stores' code and of the engine's source at this ticket's base. No run
+checks what XFS's `fdatasync` syncs: the paragraph on XFS rests on a read of the source of upstream Linux 6.18, which
+no record of this entry ties to the kernel of the hardware class's hosts. No case is added: on a host that keeps
+running, the setting changes no answer of any call, and no compile option of the engine records it; an open or first
+write can fail behind a power loss inside the window of the paragraph on the engine's index, which no run makes.
