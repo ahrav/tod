@@ -17,9 +17,10 @@ memory file's bytes or `None` where the directory holds none. A version carries 
 its `prompt` and its `model` are absent.
 
 **The replay of a case (D4).** `replay::replay` runs `case::pin` on a case and hands the `Pinned` value and the
-condition to the version on a replayable answer alone. Its `Outcome` is `Judged` with the stated verdict or
-`None`, `Refused` with the changed input's address, or `Unreplayable` with the expired addresses. It holds the
-rig's one call site of `Version::attempt`; ticket 3's report calls this function and adds no second one.
+condition to the version on a replayable answer alone. Its `Outcome` is `Attempted` with the stated verdict or
+`None`, `Refused` with the changed input's address, or `Unreplayable` with the expired addresses. The count
+`judged` of a directory's result counts the stated verdicts alone. It holds the rig's one call site of
+`Version::attempt`; ticket 3's report calls this function and adds no second one.
 
 **The check of every pin (D7, D14).** `replay::check` takes a `CaseSet` and gives the first case, in the set's
 order, that holds a changed input, as `Changed` with the case's id and the input's address. A set knows no file

@@ -133,7 +133,7 @@ mod tests {
                 let stated = replay(&case(inputs), &version, &memory);
                 assert_eq!(
                     stated,
-                    Outcome::Judged(Some(word)),
+                    Outcome::Attempted(Some(word)),
                     "{version:?} over {inputs:?} under {memory:?}"
                 );
             }

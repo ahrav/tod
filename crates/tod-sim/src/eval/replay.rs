@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use super::case::{self, Case, CaseId, CaseSet, Pin, SetRefusal, Verdict, pin};
 use super::version::{Condition, Version};
 
-/// `Refused` carries the changed input's address, and `Unreplayable` the expired inputs' addresses.
+/// `Attempted` carries the verdict the version stated, or `None` where it stated none. `Refused` carries the
+/// changed input's address, and `Unreplayable` the expired inputs' addresses.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Judged(Option<Verdict>),
+    Attempted(Option<Verdict>),
     Refused(String),
     Unreplayable(Vec<String>),
 }
@@ -17,7 +18,7 @@ pub enum Outcome {
 #[must_use]
 pub fn replay(case: &Case, version: &dyn Version, memory: &Condition) -> Outcome {
     match pin(case) {
-        Pin::Replayable(pinned) => Outcome::Judged(version.attempt(&pinned, memory)),
+        Pin::Replayable(pinned) => Outcome::Attempted(version.attempt(&pinned, memory)),
         Pin::Refused(address) => Outcome::Refused(address),
         Pin::Unreplayable(expired) => Outcome::Unreplayable(expired),
     }
@@ -142,8 +143,8 @@ pub fn directory(
     };
     for case in set.cases() {
         match replay(case, version, &condition) {
-            Outcome::Judged(Some(verdict)) => replayed.lines.push(line(case.id(), verdict)),
-            Outcome::Judged(None) => {}
+            Outcome::Attempted(Some(verdict)) => replayed.lines.push(line(case.id(), verdict)),
+            Outcome::Attempted(None) => {}
             Outcome::Refused(address) => return Err(changed(case.id(), address)),
             Outcome::Unreplayable(_) => replayed.unreplayable += 1,
         }
@@ -331,7 +332,7 @@ mod tests {
         let judged = replay(&case(&[(H1, Some(P1))]), &counting, &Condition::Reset);
         assert_eq!(
             (judged, counting.0.get()),
-            (Outcome::Judged(Some(Verdict::New)), 1)
+            (Outcome::Attempted(Some(Verdict::New)), 1)
         );
     }
 

@@ -128,7 +128,7 @@ mod acceptance {
                 for memory in conditions() {
                     let recording = Recording::default();
                     let outcome = replay(&built, &recording, &memory);
-                    assert_eq!(outcome, Outcome::Judged(None));
+                    assert_eq!(outcome, Outcome::Attempted(None));
                     assert_eq!(recording.seen(), [(vec![P1.to_vec(), P2.to_vec()], memory)]);
                 }
             }
@@ -162,7 +162,7 @@ mod acceptance {
                 assert_eq!(held, [H3, H1], "the arrivals in arrival order");
                 for memory in conditions() {
                     let recording = Recording::default();
-                    assert_eq!(replay(&case, &recording, &memory), Outcome::Judged(None));
+                    assert_eq!(replay(&case, &recording, &memory), Outcome::Attempted(None));
                     assert_eq!(recording.seen(), [(vec![P3.to_vec(), P1.to_vec()], memory)]);
                 }
             }
@@ -175,7 +175,7 @@ mod acceptance {
                 for inputs in rows {
                     for memory in conditions() {
                         let outcome = replay(&case("atlas-0004", inputs), &DoNothing, &memory);
-                        assert_eq!(outcome, Outcome::Judged(None), "{inputs:?} {memory:?}");
+                        assert_eq!(outcome, Outcome::Attempted(None), "{inputs:?} {memory:?}");
                     }
                 }
             }
