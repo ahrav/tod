@@ -62,10 +62,11 @@ and its form F3 for that module, as one list.
   would vary if cases like these were drawn again, with the case as its unit. Its claim is bounded to cases
   like the split's: it states no spread of a version's runs at one attempt a case and no joint statement over
   several rows, and the unit tables pin its values while no test measures how often it holds a true rate.
-  Where a case holds more than one run, the draw of runs inside each drawn case counts the run-to-run spread
-  a second time, so the bootstrap's ends stand wider than a draw of cases alone would give (`nested` at seed 0
-  reads [277777, 944445], and [277777, 888889] with its runs kept in place). At one run a case the inner draw
-  always takes the case's one run and adds no spread, though it still takes one value of the generator.
+  Where a case's runs disagree, the draw of runs inside each drawn case adds that case's run-to-run spread
+  to a resample's count, and a percentile end can then stand further out than a draw of cases alone would
+  give: `nested` at seed 0 reads [277777, 944445], and [277777, 888889] with its runs kept in place. At another
+  suite or seed the two draws can give equal ends. Where a case's runs agree, as at one run a case, the inner
+  draw adds no spread, though each inner draw still takes one value of the generator.
 - **Sources.** The Wilson score interval: the NIST/SEMATECH e-Handbook of Statistical Methods, section 7.2.4.1
   (https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm). The study at
   https://arxiv.org/abs/2605.08261 pairs Wilson intervals over runs with a bootstrap over the levels of a suite
