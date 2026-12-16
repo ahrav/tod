@@ -714,6 +714,11 @@ mod acceptance {
                     std::slice::from_ref(&store),
                     "{stored}: a failed read of the store's row"
                 );
+                assert_eq!(
+                    (calls.commits, calls.puts),
+                    (vec![], vec![]),
+                    "{stored}: a failed read of the store's row attempts no commit and puts no blob"
+                );
                 fx.store
                     .fail_get_of(store.clone(), PortErrorKind::Unavailable);
                 assert_eq!(
@@ -733,6 +738,11 @@ mod acceptance {
                     calls.gets,
                     std::slice::from_ref(&store),
                     "{paused_at:?}: {what}"
+                );
+                assert_eq!(
+                    (calls.commits, calls.puts),
+                    (vec![], vec![]),
+                    "{paused_at:?}: {what}, attempts no commit and puts no blob"
                 );
                 assert_eq!(
                     fx.kernel.store_scope_row(),
