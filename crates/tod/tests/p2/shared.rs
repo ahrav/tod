@@ -208,18 +208,26 @@ pub struct StoreWatch {
 
 #[cfg(target_os = "linux")]
 impl StoreWatch {
-    /// `IN_NONBLOCK | IN_CLOEXEC`, which equal `O_NONBLOCK` and `O_CLOEXEC` on x86_64, aarch64, arm, x86 and riscv64.
-    const QUEUE_FLAGS: i32 = 0o4000 | 0o2_000_000;
-    /// `KINDS` names the event kinds of mask bits 0 to 11 in order; their union `ALL_EVENTS` is each watch's mask.
-    const KINDS: &str = "access modify attrib close-write close-nowrite open moved-from moved-to create delete delete-self move-self";
+    /// `QUEUE_FLAGS` is `IN_NONBLOCK | IN_CLOEXEC`, which equal the target's `O_NONBLOCK | O_CLOEXEC`. The mips and
+    /// sparc arms use those architectures' values; the default matches x86, x86_64, arm, aarch64, riscv, powerpc,
+    /// s390x and loongarch64. On a target with other values, `inotify_init1` refuses the flags and the case fails.
+    const QUEUE_FLAGS: i32 = match std::env::consts::ARCH.as_bytes() {
+        [b'm', b'i', b'p', b's', ..] => 0x0080 | 0o2_000_000,
+        b"sparc" | b"sparc64" => 0x4000 | 0x40_0000,
+        _ => 0o4000 | 0o2_000_000,
+    };
+    /// `KINDS` names mask bits 0 to 15; bits 0 to 11 form `ALL_EVENTS`, and the kernel reports bits 13 to 15 unasked.
+    const KINDS: &str = "access modify attrib close-write close-nowrite open moved-from moved-to create delete delete-self move-self open-exec unmount overflow ignored";
     const ALL_EVENTS: u32 = 0xfff;
 
-    /// `new` lists each store's directory once as a positive control and requires two `open` events for each
-    /// listing, one from the root's watch and one from the directory's own, so a watch that reports nothing
-    /// fails the case. Listing a directory triggers `open` while preserving the process's database locks.
+    /// `new` makes the three watches and lists each store's directory once as a positive control. The listing
+    /// requires regular files alone, so the three watches cover every entry of the stores. `new` reads until a close
+    /// follows each open of the directory, since a child that a sibling test forks during the listing holds it open
+    /// until its `exec`. The distinct events must then be exactly `open`, `access` and `close-nowrite` on both the
+    /// root's watch and the directory's, so a watch that reports nothing fails the case. Listing a directory
+    /// preserves the process's database locks.
     pub fn new(case: &Case) -> Self {
-        use std::os::fd::FromRawFd;
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        use std::{ffi::CString, os::fd::FromRawFd, os::unix::ffi::OsStrExt};
         let fd = inotify_init1(Self::QUEUE_FLAGS);
         let error = std::io::Error::last_os_error();
         assert!(fd >= 0, "the system makes a watch queue: {error}");
@@ -235,24 +243,36 @@ impl StoreWatch {
             let shown = dir.strip_prefix(case.dir()).expect("a path in the case");
             dirs.push((wd, shown.to_path_buf()));
         }
+        let [top, records, blobs] = [0, 1, 2].map(|index| dirs[index].0);
         let mut watch = Self { queue, dirs };
-        for name in [RECORDS, BLOBS] {
-            let listed = fs::read_dir(root.join(name)).expect("a listing").count();
-            let (control, open) = (watch.events(), (Path::new(STORES).join(name), vec!["open"]));
-            let seen = control.iter().filter(|event| **event == open).count();
-            assert_eq!(seen, 2, "two watches see {listed} entries: {control:?}");
+        for (name, own) in [(RECORDS, records), (BLOBS, blobs)] {
+            for entry in fs::read_dir(root.join(name)).expect("a listing") {
+                let kind = entry.and_then(|at| at.file_type()).expect("a type");
+                assert!(kind.is_file(), "{name} holds files alone");
+            }
+            let mut seen = BTreeSet::from_iter(watch.events());
+            let of = |kind| [top, own].map(|wd| (wd, Path::new(STORES).join(name), vec![kind]));
+            let (opens, closes) = (of("open"), of("close-nowrite"));
+            while (0..2).any(|at| seen.contains(&opens[at]) && !seen.contains(&closes[at])) {
+                seen.extend(watch.events());
+            }
+            let want = BTreeSet::from_iter(["open", "access", "close-nowrite"].map(of).concat());
+            assert_eq!(seen, want, "the watches report the listing of {name}");
         }
         watch
     }
 
-    /// `quiet` drains the queue and fails on any event queued after `new` drained the control's events.
+    /// `quiet` drains the queue without waiting and fails on any event queued since the final read of `new`. The queue
+    /// includes events from every process at the watched directories, so call `quiet` after the observed process exits.
     pub fn quiet(mut self, site: &str) {
         let events = self.events();
-        assert!(events.is_empty(), "{site} touched the stores: {events:?}");
+        let shown: Vec<_> = events.iter().map(|(_, at, kinds)| (at, kinds)).collect();
+        assert!(events.is_empty(), "{site} touched the stores: {shown:?}");
     }
 
-    /// `events` pairs case-relative paths with event kind names.
-    fn events(&mut self) -> Vec<(PathBuf, Vec<&'static str>)> {
+    /// `events` drains the queue. For an event of a watched directory itself, `join` appends the empty name and a
+    /// separator, which path comparison ignores; a record of the whole queue, such as an overflow, has an empty path.
+    fn events(&mut self) -> Vec<(i32, PathBuf, Vec<&'static str>)> {
         use std::io::{ErrorKind, Read};
         let (mut events, mut buffer) = (Vec::new(), [0; 4096]);
         loop {
@@ -273,7 +293,7 @@ impl StoreWatch {
                 let path = found.map_or_else(PathBuf::new, |(_, dir)| dir.join(&name));
                 let kinds = Self::KINDS.split(' ').enumerate();
                 let kinds = kinds.filter(|(bit, _)| (mask >> bit) & 1 == 1);
-                events.push((path, kinds.map(|(_, kind)| kind).collect()));
+                events.push((wd, path, kinds.map(|(_, kind)| kind).collect()));
                 rest = &rest[end..];
             }
         }
