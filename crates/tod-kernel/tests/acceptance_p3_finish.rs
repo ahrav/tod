@@ -927,9 +927,9 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
         }
 
-        /// A peer rewrites the unchanged result between the finish's reads and its commit, so the finish's
-        /// guard on that result conflicts; the fresh judgment walks the finding's results again and commits
-        /// `Done` under the result's new version.
+        /// A peer rewrites the one passing result with identical field values between the finish's reads and its
+        /// commit, so the finish's guard on that result conflicts; the fresh judgment walks the finding's
+        /// results again and commits `Done` under the result's new version.
         fn rewritten_result(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");

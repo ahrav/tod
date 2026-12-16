@@ -2158,16 +2158,16 @@ mod acceptance {
                     rig.take_in(arrival("completion").with_correlation_id(correlation));
                 }
                 let (peer, held, label) = (rig.other_worker(), lease.clone(), run.clone());
-                let (read, version) = rig.task(lease.task);
+                let (as_read, version) = rig.task(lease.task);
                 let watch = rig.worker_store();
                 hooked.after_read(move || {
                     let registered = peer.register_wait(&held, wait_on(correlation, deadline));
                     assert_eq!(registered, Ok(stored), "{label}: the registration's answer");
                     let row = watch.get(&Key::Task(held.task)).unwrap();
-                    let row = row.expect("the registered task's row");
+                    let row = row.unwrap_or_else(|| panic!("{label}: the registered task's row"));
                     assert_eq!(
                         (row.record(), row.version()),
-                        (&Record::Task(read), version + 1),
+                        (&Record::Task(as_read), version + 1),
                         "{label}: the registration put the task's row as its lease check read it"
                     );
                 });
