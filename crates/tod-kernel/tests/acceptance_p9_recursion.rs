@@ -554,7 +554,7 @@ struct Arm {
     found: BTreeSet<usize>,
     spent: Cost,
     log: Vec<RunEvent>,
-    sent: Vec<(Vec<u8>, Vec<u64>)>,
+    sent: Vec<(Vec<u8>, Vec<u64>, u32)>,
     quoted: Vec<(u64, u32)>,
     scope: Scope,
     before: Stores,
@@ -598,19 +598,29 @@ fn arm(fixture: &Fixture, items: &[Vec<u8>], plan: &[Range<usize>]) -> Arm {
         "the host reads exactly the blobs of the requested slices in order"
     );
     let spent = host.spent;
-    let sent = world
+    let sent: Vec<(Vec<u8>, Vec<u64>, u32)> = world
         .model
         .stand_in
         .calls()
         .into_iter()
-        .map(|sent| (sent.prompt, sent.breakpoints))
+        .map(|sent| (sent.prompt, sent.breakpoints, sent.max_output))
         .collect();
+    let quoted = locked(&world.model.quoted).clone();
+    let sizes: Vec<(u64, u32)> = sent
+        .iter()
+        .map(|(prompt, _, max_output)| (prompt.len() as u64, *max_output))
+        .collect();
+    let quotes: Vec<(u64, u32)> = quoted.iter().copied().take(sent.len()).collect();
+    assert_eq!(
+        sizes, quotes,
+        "the host sends each call at the prompt length and the output limit it quoted for it"
+    );
     Arm {
         found: locked(&found).clone(),
         spent,
         log,
         sent,
-        quoted: locked(&world.model.quoted).clone(),
+        quoted,
         scope: world.scope_row(fixture.scope),
         before,
         after: world.stores(),
@@ -818,9 +828,12 @@ mod acceptance {
             let other = Fixture::drawn(fixture.seed).swapped();
             let swapped = arm(&fixture, &other.items, slices);
 
-            let sent = |text: &Fixture, slices: &[Range<usize>]| -> Vec<(Vec<u8>, Vec<u64>)> {
+            let sent = |text: &Fixture, slices: &[Range<usize>]| -> Vec<(Vec<u8>, Vec<u64>, u32)> {
                 let instruction = vec![INSTRUCTION.len() as u64];
-                let call = |slice: &Range<usize>| (text.prompt(slice.clone()), instruction.clone());
+                let call = |slice: &Range<usize>| {
+                    let prompt = text.prompt(slice.clone());
+                    (prompt, instruction.clone(), slice.len() as u32)
+                };
                 slices.iter().map(call).collect()
             };
             assert_eq!(
