@@ -1,10 +1,11 @@
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::error::{Failure, Fault, settle, write_failure};
+use crate::error::{Failure, Fault, extended_code, settle, write_failure};
 use crate::file::sidecar;
 use crate::{Durability, FsBlobStore, State};
 
@@ -55,12 +56,16 @@ impl FsBlobStore {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
             if self.durability == Durability::Full {
-                File::open(sidecar(&self.path(compartment), "-wal"))
-                    .and_then(|log| log.sync_all())
-                    .map_err(|error| {
-                        Fault::io("sync the compartment's log", &error)
-                            .quarantine(PortErrorKind::Unavailable)
-                    })?;
+                let failed = |error: std::io::Error| {
+                    Fault::io("sync the compartment's log", &error)
+                        .quarantine(PortErrorKind::Unavailable)
+                };
+                let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
+                // A buffered read waits for a truncation that another handle has in flight.
+                if log.read_at(&mut [0], 0).map_err(failed)? > 0 {
+                    empty(&mut entry.connection)?;
+                }
+                log.sync_all().map_err(failed)?;
             }
             entry.synced = true;
         }
@@ -114,11 +119,8 @@ const COPY_BYTES: u64 = COPY_FRAMES.unsigned_abs() * 536;
 
 /// `copy` copies the log into the compartment's file where the log holds `COPY_FRAMES` frames or more, every
 /// frame or none. It reads the log's frame count and copied count with the NOOP mode, which copies nothing,
-/// and runs a FULL checkpoint under a busy handler that interrupts the connection at its first call. The
-/// engine's copy loop tests the interrupt ahead of each frame, so a checkpoint that a reader behind the
-/// log's end or a writer holds back copies nothing and leaves the copied count as it stood. A complete pass
-/// syncs the file behind its copy. The put's answer stands whatever `copy` meets: the put's frames are
-/// synced in the log.
+/// and runs a FULL checkpoint through `pass`. A complete pass syncs the file behind its copy. The put's
+/// answer stands whatever `copy` meets: the put's frames are synced in the log.
 fn copy(connection: &mut Connection) {
     let number = |row: &rusqlite::Row<'_>, at| row.get::<_, i64>(at);
     let reading = connection.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
@@ -127,25 +129,65 @@ fn copy(connection: &mut Connection) {
     let Ok((0, log, copied)) = reading else {
         return;
     };
-    if log < COPY_FRAMES || log <= copied {
-        return;
+    if log >= COPY_FRAMES && log > copied {
+        let _ = pass(connection, "PRAGMA main.wal_checkpoint(FULL)");
     }
-    let Ok(wait) = connection.query_row("PRAGMA busy_timeout", [], |row| number(row, 0)) else {
-        return;
-    };
+}
+
+/// `pass` runs one checkpoint statement under a busy handler that interrupts the connection at its first
+/// call, and answers the statement's row: the busy field, the log's frame count and the copied count. The
+/// engine's copy loop tests the interrupt ahead of each frame, so a checkpoint that a reader behind the
+/// log's end or a writer holds back copies nothing and leaves the copied count as it stood. The timeout
+/// call behind the statement puts the engine's own handler back, and the reading behind it clears a pending
+/// interrupt.
+fn pass(connection: &mut Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
+    let number = |row: &rusqlite::Row<'_>, at| row.get::<_, i64>(at);
+    let wait = connection.query_row("PRAGMA busy_timeout", [], |row| number(row, 0))?;
     let interrupt = connection.get_interrupt_handle();
     let handler = move |_| {
         interrupt.interrupt();
         false
     };
-    if connection.busy_handler(Some(handler)).is_ok() {
-        let _ = connection.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| number(row, 0));
-    }
-    // The timeout call puts the engine's own handler back, and the statement behind it clears a pending
-    // interrupt.
+    let answer = connection.busy_handler(Some(handler)).and_then(|()| {
+        connection.query_row(sql, [], |row| {
+            Ok((number(row, 0)?, number(row, 1)?, number(row, 2)?))
+        })
+    });
     let wait = std::time::Duration::from_millis(u64::try_from(wait).unwrap_or(0));
-    let _ = connection.busy_timeout(wait);
-    let _ = connection.query_row("PRAGMA busy_timeout", [], |row| number(row, 0));
+    connection.busy_timeout(wait)?;
+    connection.query_row("PRAGMA busy_timeout", [], |row| number(row, 0))?;
+    answer
+}
+
+/// `empty` is the checkpoint of a handle's first use of a compartment whose log holds bytes: a truncating
+/// checkpoint through `pass`, accepted where it copied every frame and emptied the log. A held-back pass
+/// copies nothing, and `empty` runs the next one a millisecond later until the connection's busy timeout
+/// has passed. A checkpoint that stays held back leaves the handle usable and the put unwritten; any other
+/// error quarantines the handle.
+fn empty(connection: &mut Connection) -> Result<(), Failure> {
+    const EMPTY: &str = "empty the compartment's log";
+    let failed = |error: &rusqlite::Error| {
+        Fault::engine(EMPTY, error).quarantine(PortErrorKind::Unavailable)
+    };
+    let wait = connection
+        .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| failed(&error))?;
+    let wait = std::time::Duration::from_millis(u64::try_from(wait).unwrap_or(0));
+    let started = std::time::Instant::now();
+    loop {
+        let held = match pass(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)") {
+            Ok((0, 0, 0)) => return Ok(()),
+            Ok(_) => Fault::other(EMPTY),
+            Err(error) if matches!(extended_code(&error) & 0xff, 5 | 9) => {
+                Fault::engine(EMPTY, &error)
+            }
+            Err(error) => return Err(failed(&error)),
+        };
+        if started.elapsed() >= wait {
+            return Err(held.usable());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 fn retire(state: &mut State, compartment: CompartmentId) -> bool {

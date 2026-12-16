@@ -358,9 +358,10 @@ impl SqliteStore {
         }
         compared?;
         let held = open(dir);
-        let connection = open_file(&path)?;
+        let mut connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
-            .and_then(|()| validate(&connection, layout::STEPS, &path));
+            .and_then(|()| validate(&connection, layout::STEPS, &path))
+            .and_then(|found| empty_log(&mut connection, &path).map(|()| found));
         Self::settle(connection, clock, false, true, Some(&path), checked)
             .map(|store| store.synced(held, sync))
     }
@@ -732,6 +733,42 @@ fn migrate(
             }
         },
     )
+}
+
+/// `empty_log` is the step of a handle's first use. Frames that a failed or killed writer left in the log can
+/// stand in pages the device never received, and a later commit's sync covers the new pages alone. Where the
+/// log holds bytes, `empty_log` runs a truncating checkpoint through `store::pass`, the handle's own
+/// checkpoint, and accepts the answer of a pass that copied every frame and emptied the log. A held-back
+/// pass copies nothing, and `empty_log` runs the next one a millisecond later until the busy timeout has
+/// passed, after which it refuses the open. It then syncs the log through a descriptor of its own. The
+/// one-byte read waits for a truncation that another handle has in flight.
+fn empty_log(connection: &mut Connection, main: &Path) -> Result<(), OpenError> {
+    use std::os::unix::fs::FileExt;
+    const EMPTY: &str = "empty the log into the store file";
+    let log = match File::open(sidecar(main, "-wal")) {
+        Ok(log) => log,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(OpenError::io(EMPTY)(error)),
+    };
+    let held = OpenError::Failed {
+        step: EMPTY,
+        class: ErrorClass::Busy,
+        code: rusqlite::ffi::SQLITE_BUSY,
+    };
+    let started = std::time::Instant::now();
+    while log.read_at(&mut [0], 0).map_err(OpenError::io(EMPTY))? > 0 {
+        match store::pass(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)") {
+            Ok((0, 0, 0)) => break,
+            Ok(_) => {}
+            Err(error) if matches!(error::extended_code(&error) & 0xff, 5 | 9) => {}
+            Err(error) => return Err(OpenError::engine(EMPTY)(error)),
+        }
+        if started.elapsed() >= BUSY_TIMEOUT {
+            return Err(held);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    log.sync_all().map_err(OpenError::io("sync the log"))
 }
 
 fn up_to_date(current: usize, steps: &[&str], meta: Meta) -> bool {

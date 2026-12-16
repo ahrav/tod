@@ -439,7 +439,7 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
-                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated);
+                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated, true);
                     }
                     Ok(base) => {
                         if let Some(kept) = joined(&connect, &path)? {
@@ -481,7 +481,7 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
-        Self::admit(connection, path, live, expected, sync, true)
+        Self::admit(connection, path, live, expected, sync, true, false)
     }
 
     fn admit(
@@ -491,9 +491,10 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         share: bool,
+        first: bool,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
-        let connection = LiveConnection {
+        let mut connection = LiveConnection {
             db: connection,
             live,
         };
@@ -531,6 +532,9 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
+        if first {
+            empty_log(&mut connection, path)?;
+        }
         if let Some(live) = &connection.live {
             if let Err(error) = sync(live) {
                 if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
@@ -1047,6 +1051,36 @@ fn checkpoint(
     connection.busy_timeout(wait)?;
     timeout(connection)?;
     Ok(answer)
+}
+
+/// `empty_log` is the step of the first handle on a spool file. Frames that a failed or killed writer left in
+/// the log can stand in pages the device never received, and a later commit's sync covers the new pages
+/// alone. Where the log holds bytes, `empty_log` runs one truncating checkpoint through `checkpoint`, which
+/// waits out the busy timeout, and accepts a complete one, which copied every frame and emptied the log; a
+/// held-back or failed one refuses the open. It then syncs the log through a descriptor of its own. The one-byte read waits for a truncation
+/// that another handle has in flight.
+fn empty_log(connection: &mut Connection, main: &Path) -> Result<(), OpenError> {
+    use std::os::unix::fs::FileExt;
+    const EMPTY: &str = "empty the log into the spool file";
+    let log = match File::open(sidecar(main, "-wal")) {
+        Ok(log) => log,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(OpenError::io(EMPTY)(error)),
+    };
+    if log.read_at(&mut [0], 0).map_err(OpenError::io(EMPTY))? > 0 {
+        let truncate = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+        match checkpoint(connection, truncate, true).map_err(OpenError::engine(EMPTY))? {
+            Checkpoint::Complete => {}
+            Checkpoint::Held => {
+                return Err(OpenError::Failed {
+                    step: EMPTY,
+                    code: 5,
+                });
+            }
+            Checkpoint::Failed(error) => return Err(OpenError::engine(EMPTY)(error)),
+        }
+    }
+    log.sync_all().map_err(OpenError::io("sync the log"))
 }
 
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
