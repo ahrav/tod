@@ -31,8 +31,9 @@ gate set no such variable on such a host. A host that cannot run an arm names it
 command it records, so the waiver names what the run gives up.
 
 A list of keys, where one switch would waive every arm, lets a run under a file size limit waive `length` alone and
-still fail on the four other arms. The macro `waived_arm!` keeps the line a literal inside the one write, where a
-function would split the write in two.
+still fail on the four other arms. The macro `waived_arm!` of
+`crates/tod-store-sqlite/tests/acceptance/engine_mutex.rs`, which both acceptance targets mount, keeps the line a
+literal inside the one write, where a function would split the write in two.
 
 What stays of decision 125: the six lines and their form, the one write, the reason that no case reads `ignored`
 (a static `#[ignore]` stops the arm on every host, and a running test has no run-time ignore), and the command that

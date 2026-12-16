@@ -26,7 +26,7 @@ mod acceptance {
             use tod_core::ports::blob_store::BlobStore;
             use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
-            use crate::engine_mutex;
+            use crate::engine_mutex::{self, waived_arm};
             use crate::scratch::Scratch;
 
             const ROLE: &str = "TOD_BLOB_FS_ROLE";
@@ -39,22 +39,6 @@ mod acceptance {
             const MIB: usize = 1 << 20;
             /// `MODE_BITS` lists each group and other permission bit separately.
             const MODE_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
-
-            /// `waived_arm!` writes `$line` to standard error when `TOD_P1_WAIVED_ARMS` lists `$key`, and
-            /// otherwise fails the case with the variable, the key and the arm's text.
-            macro_rules! waived_arm {
-                ($key:literal, $line:literal) => {
-                    if crate::engine_mutex::waives($key) {
-                        eprintln!($line);
-                    } else {
-                        panic!(
-                            "TOD_P1_WAIVED_ARMS does not list the key {}: {}",
-                            $key,
-                            $line.trim_start_matches("passed over: ")
-                        );
-                    }
-                };
-            }
 
             fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
@@ -2478,7 +2462,9 @@ mod acceptance {
                             )
                             .expect("set a page limit");
                     }
-                    assert!(engine_mutex::entered_in(|| connection.is_autocommit()));
+                    let entered = engine_mutex::entries();
+                    assert!(connection.is_autocommit());
+                    engine_mutex::assert_rose(entered);
                     store
                         .adopt(compartment, connection)
                         .expect("adopt a counted connection");
@@ -2548,15 +2534,15 @@ mod acceptance {
                     let error = store
                         .put(compartment, bytes)
                         .expect_err("a quarantined handle puts nothing");
-                    assert_eq!(
-                        engine_mutex::entries(),
-                        entered,
-                        "a refused put enters no mutex of the engine: {error}"
-                    );
                     assert_eq!(error.kind(), PortErrorKind::Unavailable);
                     assert_eq!(
                         error.detail(),
                         format!("the handle is quarantined by its first fault: {text}")
+                    );
+                    assert_eq!(
+                        engine_mutex::entries(),
+                        entered,
+                        "a refused put enters no mutex of the engine: {error}"
                     );
                     assert_eq!(
                         operations.load(Ordering::SeqCst),

@@ -91,12 +91,10 @@ struct Probe {
 
 impl Probe {
     fn open(dir: &Path, setup: impl FnOnce(&Connection)) -> (SqliteStore, Self) {
-        let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut connection = Connection::open_with_flags(
-            dir.join(FILE_NAME),
-            flags | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-        )
-        .expect("the case's connection");
+        let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
+        let mut connection =
+            Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("the case's connection");
         setup(&connection);
         let armed = Arc::new(AtomicBool::new(false));
         let hook = Arc::clone(&armed);
@@ -112,7 +110,9 @@ impl Probe {
             progress.swap(0, Ordering::Relaxed) > 0,
             "SELECT fires the progress handler"
         );
-        assert!(engine_mutex::entered_in(|| connection.is_autocommit()));
+        let entered = engine_mutex::entries();
+        assert!(connection.is_autocommit());
+        engine_mutex::assert_rose(entered);
         assert_eq!(
             progress.load(Ordering::Relaxed),
             0,
@@ -254,12 +254,12 @@ fn after_fault(
         let later = model.fresh(2);
         let entered = engine_mutex::entries();
         let refused = store.commit(put_all(&later, Expect::Absent));
+        assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
         assert_eq!(
             engine_mutex::entries(),
             entered,
             "a refused commit enters no mutex of the engine: {rule}"
         );
-        assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
         assert_eq!(
             probe.progress.load(Ordering::Relaxed),
             0,
@@ -589,11 +589,17 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
         "the scan's detail holds the step, the class and the engine's code, and no message text"
     );
     assert_eq!(fault.code() & 0xff, CORRUPT, "{fault}");
+    let entered = engine_mutex::entries();
     let next = reader.commit(put_all(&model.fresh(1), Expect::Absent));
     assert_eq!(
         next,
         Err(CommitError::Unavailable),
         "the next commit is refused"
+    );
+    assert_eq!(
+        engine_mutex::entries(),
+        entered,
+        "the damaged scan's refused commit enters no mutex of the engine"
     );
     let (writer, probe) = Probe::open(&model.dir, |_| {});
     let keys: Vec<Key> = model.rows.keys().cloned().collect();
@@ -765,14 +771,14 @@ fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model)
     let entered = engine_mutex::entries();
     let next = store.commit(put_all(&model.fresh(1), Expect::Absent));
     assert_eq!(
-        engine_mutex::entries(),
-        entered,
-        "the reader's refused commit enters no mutex of the engine"
-    );
-    assert_eq!(
         next,
         Err(CommitError::Unavailable),
         "the reader's next commit is refused"
+    );
+    assert_eq!(
+        engine_mutex::entries(),
+        entered,
+        "the reader's refused commit enters no mutex of the engine"
     );
     assert_eq!(
         probe.progress.load(Ordering::Relaxed),

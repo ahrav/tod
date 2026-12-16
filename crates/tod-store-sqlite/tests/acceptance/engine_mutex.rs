@@ -3,14 +3,41 @@
 //! returns `None`.
 
 /// Whether a comma-separated field of `TOD_P1_WAIVED_ARMS`, trimmed, equals `key`.
-#[cfg_attr(
-    target_os = "linux",
-    allow(dead_code, reason = "unused by the record store on Linux")
-)]
 pub fn waives(key: &str) -> bool {
     std::env::var("TOD_P1_WAIVED_ARMS")
         .is_ok_and(|keys| keys.split(',').any(|listed| listed.trim() == key))
 }
+
+macro_rules! waived_arm {
+    ($key:literal, $line:expr) => {
+        if crate::engine_mutex::waives($key) {
+            eprintln!($line);
+        } else {
+            panic!(
+                "TOD_P1_WAIVED_ARMS does not list the key {}: {}",
+                $key,
+                $line.trim_start_matches("passed over: ")
+            );
+        }
+    };
+}
+
+macro_rules! engine_count {
+    ($case:literal) => {
+        if cfg!(not(target_os = "linux")) {
+            crate::engine_mutex::waived_arm!(
+                "engine-count",
+                concat!(
+                    "passed over: ",
+                    $case,
+                    ": the count of the engine's mutex entries: the count stands on Linux targets alone"
+                )
+            );
+        }
+    };
+}
+
+pub(crate) use {engine_count, waived_arm};
 
 #[cfg(target_os = "linux")]
 mod count {
@@ -44,27 +71,31 @@ mod count {
     /// Initialization fills in the engine's mutex methods, and shutdown lets `sqlite3_config` read and replace
     /// them. A configuration call that fails leaves the count at zero.
     extern "C" fn install() {
-        // SAFETY: the loader calls `install` ahead of `main`. Every field of the methods is an optional function
-        // pointer, for which zero bytes are `None`, and each configuration call takes a pointer to methods that
-        // live across the call.
-        unsafe {
-            if ffi::sqlite3_initialize() != ffi::SQLITE_OK
-                || ffi::sqlite3_shutdown() != ffi::SQLITE_OK
-            {
-                return;
-            }
-            let mut methods: ffi::sqlite3_mutex_methods = std::mem::zeroed();
-            let read = ffi::sqlite3_config(ffi::SQLITE_CONFIG_GETMUTEX, &raw mut methods);
-            if read != ffi::SQLITE_OK
-                || methods.xMutexEnter.is_none()
-                || ENGINE.set(methods).is_err()
-            {
-                return;
-            }
-            let mut counting = methods;
-            counting.xMutexEnter = Some(enter);
-            ffi::sqlite3_config(ffi::SQLITE_CONFIG_MUTEX, &raw const counting);
+        // SAFETY: every field of the methods is an optional function pointer, for which zero bytes are `None`.
+        let mut methods: ffi::sqlite3_mutex_methods = unsafe { std::mem::zeroed() };
+        // SAFETY: the loader calls `install` ahead of `main`, where the process holds no connection and no
+        // allocation of the engine. The first configuration call returns `SQLITE_MISUSE` on a started engine, so
+        // `install` returns before the shutdown. Both `SQLITE_CONFIG_GETMUTEX` calls receive a valid pointer to
+        // the writable `methods`.
+        let read = unsafe {
+            ffi::sqlite3_config(ffi::SQLITE_CONFIG_GETMUTEX, &raw mut methods) == ffi::SQLITE_OK
+                && ffi::sqlite3_initialize() == ffi::SQLITE_OK
+                && ffi::sqlite3_shutdown() == ffi::SQLITE_OK
+                && ffi::sqlite3_config(ffi::SQLITE_CONFIG_GETMUTEX, &raw mut methods)
+                    == ffi::SQLITE_OK
+        };
+        if !read || methods.xMutexEnter.is_none() {
+            return;
         }
+        if ENGINE.set(methods).is_err() {
+            return;
+        }
+        let counting = ffi::sqlite3_mutex_methods {
+            xMutexEnter: Some(enter),
+            ..methods
+        };
+        // SAFETY: the engine stands shut down, and the call copies `counting`, which lives across the call.
+        unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_MUTEX, &raw const counting) };
     }
 
     #[used]
@@ -82,41 +113,11 @@ pub fn entries() -> Option<u64> {
     return None;
 }
 
-/// Returns `read()`. On a Linux target it first asserts that the calling thread's count rose across the call.
-pub fn entered_in<T>(read: impl FnOnce() -> T) -> T {
-    let entered = entries();
-    let value = read();
-    if cfg!(target_os = "linux") {
-        assert!(
-            entries() > entered,
-            "the count of the engine's mutex entries rises across the read of the transaction state"
-        );
-    }
-    value
+/// `entered` comes from an earlier `entries()` call on the same thread. `None` skips the count check.
+#[track_caller]
+pub fn assert_rose(entered: Option<u64>) {
+    assert!(
+        entered.is_none() || entries() > entered,
+        "the count of the engine's mutex entries rises across the read of the transaction state"
+    );
 }
-
-#[cfg(target_os = "linux")]
-macro_rules! engine_count {
-    ($case:literal) => {{}};
-}
-
-#[cfg(not(target_os = "linux"))]
-macro_rules! engine_count {
-    ($case:literal) => {
-        if crate::engine_mutex::waives("engine-count") {
-            eprintln!(concat!(
-                "passed over: ",
-                $case,
-                ": the count of the engine's mutex entries: the count stands on Linux targets alone"
-            ));
-        } else {
-            panic!(concat!(
-                "TOD_P1_WAIVED_ARMS does not list the key engine-count: ",
-                $case,
-                ": the count of the engine's mutex entries"
-            ));
-        }
-    };
-}
-
-pub(crate) use engine_count;
