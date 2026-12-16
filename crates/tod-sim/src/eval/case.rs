@@ -178,8 +178,9 @@ impl Case {
 
 /// # Errors
 ///
-/// `read` returns [`Refusal::Json`] if `serde_json` cannot represent the whole file as a `Value`, including
-/// a value superseded by a duplicate key. For a parsed object, `read` checks `v` before the other fields.
+/// [`Refusal::Library`] takes precedence when the linked JSON library reinterprets a private marker object.
+/// Otherwise, `read` returns [`Refusal::Json`] when the library fails to represent the whole file as a `Value`.
+/// Parsing includes values superseded by duplicate keys. For a parsed object, `read` checks `v` first.
 pub fn read(file: &str) -> Result<Case, Refusal> {
     walk(file, |_| Ok(()), |_| Ok(()))
 }

@@ -369,10 +369,15 @@ mod acceptance {
                 };
                 let settled = wait();
                 world.ports.record_store().advance(1_000);
-                let completion =
-                    World::arrival("late-completion", P2).with_correlation_id(correlation);
+                let completion = World::arrival("late-completion", P2)
+                    .with_correlation_id(correlation)
+                    .with_task(task);
                 let completion = one(&world.intake(vec![completion]));
-                assert_eq!(world.event(completion).status, EventStatus::Pending);
+                let pending = world.event(completion);
+                assert_eq!(
+                    (pending.task, pending.status),
+                    (Some(task), EventStatus::Pending)
+                );
                 assert_eq!(pinned(&world, task), [P1, P3]);
                 assert_eq!(
                     settle(completion),
