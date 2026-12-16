@@ -1475,12 +1475,15 @@ mod tests {
     /// holds `no_cause` stores an entry with that cause, and a wrapper of `slot_ports` stores the entry's own.
     #[test]
     fn the_planted_store_wrapper_rewrites_the_cause_of_each_trace_entry_and_nothing_else() {
+        let completed = Some(tod_core::records::Outcome::Completed);
         let held = task(2);
         let sent = operation(2, b"x");
         let event = EventId::mint(at(), 9).expect("a time inside the id range");
-        let first = traced(1, Cause::By(Key::Event(event)), Vec::new());
+        let mut first = traced(1, Cause::By(Key::Event(event)), Vec::new());
+        first.outcome.clone_from(&completed);
         let by_first = Cause::By(Key::TraceEntry(first.id));
-        let receipt = traced(2, by_first, vec![Key::Operation(sent.id)]);
+        let mut receipt = traced(2, by_first, vec![Key::Operation(sent.id)]);
+        receipt.outcome.clone_from(&completed);
         let legacy = traced(3, Cause::Legacy, Vec::new());
         let built = |entries: [&TraceEntry; 3]| {
             let [first, receipt, legacy] = entries.map(|entry| Record::TraceEntry(entry.clone()));
@@ -1503,6 +1506,17 @@ mod tests {
         let entries = [&first, &receipt, &legacy].map(unrecorded);
         let planted = built(entries.each_ref());
         assert_ne!(given, planted);
+        let outcomes = |transaction: &Transaction| -> Vec<_> {
+            let puts = transaction.puts().iter();
+            let entries = puts.filter_map(|put| match put.record() {
+                Record::TraceEntry(entry) => Some(entry.outcome.clone()),
+                _ => None,
+            });
+            entries.collect()
+        };
+        let kept = vec![completed.clone(), completed, None];
+        assert_eq!(outcomes(&given), kept);
+        assert_eq!(outcomes(&uncaused(&given)), kept, "each entry's outcome");
         assert_eq!(uncaused(&given), planted);
         assert_eq!(uncaused(&planted), planted);
         for (no_cause, cause) in [(true, Cause::Unrecorded), (false, first.cause.clone())] {
