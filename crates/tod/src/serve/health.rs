@@ -1,7 +1,6 @@
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tod_core::ports::clock::Clock;
@@ -54,8 +53,7 @@ impl Status {
 }
 
 pub struct HealthFile {
-    path: PathBuf,
-    new: PathBuf,
+    layout: Layout,
     clock: Arc<dyn Clock>,
     started_at_ms: u64,
     region: Region,
@@ -67,8 +65,7 @@ impl HealthFile {
     pub fn new(layout: &Layout, region: Region, clock: Arc<dyn Clock>, stops: Stops) -> Self {
         let started_at_ms = clock.now().as_millis();
         Self {
-            path: layout.health().to_path_buf(),
-            new: layout.health_new().to_path_buf(),
+            layout: layout.clone(),
             clock,
             started_at_ms,
             region,
@@ -84,8 +81,9 @@ impl HealthFile {
         if !follows(self.last, status) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.layout.make()?;
         let line = self.line(status, self.clock.now().as_millis());
-        match fs::remove_file(&self.new) {
+        match fs::remove_file(self.layout.health_new()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
@@ -94,12 +92,12 @@ impl HealthFile {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&self.new)?;
+            .open(self.layout.health_new())?;
         file.set_permissions(Permissions::from_mode(0o600))?;
         file.write_all(line.as_bytes())?;
         drop(file);
         (self.stops)(Stop::Written(status));
-        fs::rename(&self.new, &self.path)?;
+        fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
         if status == Status::Starting {
             (self.stops)(Stop::Starting);

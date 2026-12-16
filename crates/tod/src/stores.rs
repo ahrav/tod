@@ -165,21 +165,29 @@ pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     check_private_root(root).map(drop)
 }
 
-pub(crate) fn make_owned_dir(dir: &Path) -> io::Result<()> {
-    make_private_root(dir)?;
-    let owner = fs::symlink_metadata(dir)?.uid();
-    (owner == run_user()?)
-        .then_some(())
-        .ok_or_else(|| ErrorKind::PermissionDenied.into())
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+pub(crate) fn make_owned_dir(dir: &Path, uid: u32) -> io::Result<()> {
+    let dir = resolve(dir)?;
+    make_private_root(&dir)?;
+    let found = fs::symlink_metadata(&dir)?;
+    if found.uid() != uid {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    if found.mode() & 0o700 != 0o700 {
+        restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
+    }
+    Ok(())
 }
 
-pub(crate) fn make_new_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn make_new_private_dir(dir: &Path) -> io::Result<u32> {
+    let dir = resolve(dir)?;
     let uid = run_user()?;
-    DirBuilder::new().mode(0o700).create(dir)?;
-    restore_private(dir, uid, |dir, mode| fs::set_permissions(dir, mode)).map(drop)
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
+    Ok(uid)
 }
 
-fn run_user() -> io::Result<u32> {
+pub(crate) fn run_user() -> io::Result<u32> {
     let (read, _) = io::pipe()?;
     Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
 }
@@ -295,9 +303,7 @@ impl Scratch {
             return Err(ErrorKind::InvalidInput.into());
         }
         let dir = root.join(name);
-        let uid = run_user()?;
-        DirBuilder::new().mode(0o700).create(&dir)?;
-        restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
+        let uid = make_new_private_dir(&dir)?;
         Ok(Self { root, dir, uid })
     }
 
@@ -414,6 +420,26 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).expect("the name reads").mode() & 0o7777
+    }
+
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    #[test]
+    fn a_standing_directory_of_another_owner_is_refused_and_kept() {
+        let case = scratch("owned");
+        let dir = case.path().join("var");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("a directory");
+        fs::write(dir.join("kept"), "x").expect("a file in it");
+        let uid = super::run_user().expect("the run's user");
+        let refused = super::make_owned_dir(&dir, uid + 1).map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::PermissionDenied));
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(fs::read(dir.join("kept")).expect("the file"), b"x");
+        super::make_owned_dir(&dir, uid).expect("the run's user owns it");
+        case.remove(&[dir.join("kept")], &[dir, case.path().to_path_buf()])
+            .expect("the case's names are removed");
     }
 
     #[test]

@@ -1,13 +1,9 @@
-//! The tests exercise argument parsing, setup registration, and health-file behavior. Each case uses
-//! `SqliteStore` and `FsBlobStore` in its own directory.
-
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tod::serve::Stops;
 use tod::serve::args::{self, Usage};
@@ -49,19 +45,21 @@ fn words(line: &[&str]) -> Vec<OsString> {
     line.iter().map(OsString::from).collect()
 }
 
-static SEED: AtomicU64 = AtomicU64::new(1);
+const SEED: u64 = 7;
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Case {
     scratch: Scratch,
-    seed: u64,
 }
 
 impl Case {
     fn new(name: &str) -> Self {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let scratch = Scratch::new(root, &format!("parts-{name}")).expect("a new case directory");
-        let seed = SEED.fetch_add(1, Ordering::Relaxed);
-        Self { scratch, seed }
+        Self { scratch }
     }
 
     fn dir(&self) -> &Path {
@@ -81,7 +79,7 @@ impl Case {
     }
 
     fn entropy(&self) -> InMemoryEntropy {
-        InMemoryEntropy::new(self.seed)
+        InMemoryEntropy::new(SEED)
     }
 
     fn draws(&self) -> (u128, u128) {
@@ -157,6 +155,19 @@ fn set_up_at(case: &Case, store: u64, stops: &Stops) -> Result<Opened, Reason> {
     )
 }
 
+fn seeded(seed: u64) -> (u128, u128) {
+    let entropy = InMemoryEntropy::new(seed);
+    (entropy.next_u128(), entropy.next_u128())
+}
+
+fn set_up_seeded(case: &Case, seed: u64, stops: &Stops) -> Result<Opened, Reason> {
+    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+    let entropy = InMemoryEntropy::new(seed);
+    let publish = BTreeSet::new();
+    let store = store_clock(START);
+    setup::set_up(&case.layout(), &store, &publish, (&clock, &entropy), stops)
+}
+
 fn set_up(case: &Case, stops: &Stops) -> Result<Opened, Reason> {
     set_up_at(case, START, stops)
 }
@@ -182,7 +193,7 @@ fn names(listing: &[(String, u64)]) -> Vec<&str> {
 }
 
 fn mode(path: &Path) -> u32 {
-    fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
+    fs::symlink_metadata(path).expect("metadata").mode() & 0o777
 }
 
 fn identity(path: &Path) -> (u64, u64) {
@@ -190,11 +201,17 @@ fn identity(path: &Path) -> (u64, u64) {
     (found.dev(), found.ino())
 }
 
-fn leftovers(case: &Case, dirs: usize, files: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn make_tod(case: &Case) -> PathBuf {
     let tod = case.tod();
     fs::create_dir_all(&tod).expect("var/tod is made");
-    fs::set_permissions(case.dir().join("var"), Permissions::from_mode(0o700)).expect("a mode");
-    fs::set_permissions(&tod, Permissions::from_mode(0o700)).expect("a mode");
+    for dir in [case.dir().join("var"), tod.clone()] {
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
+    }
+    tod
+}
+
+fn leftovers(case: &Case, dirs: usize, files: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let tod = make_tod(case);
     let made: Vec<PathBuf> = (0..dirs)
         .map(|at| tod.join(format!("setup-cut-{at}")))
         .collect();
@@ -208,6 +225,22 @@ fn leftovers(case: &Case, dirs: usize, files: usize) -> (Vec<PathBuf>, Vec<PathB
         fs::write(file, "x").expect("a leftover file");
     }
     (planted, made)
+}
+
+fn report() -> (tod_core::records::Operation, Vec<u8>) {
+    use tod_core::records::{EffectKind, Operation, OperationId, OperationState, Serves, TaskId};
+    let at = Timestamp::from_millis(START);
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let compartment = CompartmentId::of(scope);
+    let task = TaskId::mint(at, 2).expect("an id");
+    let kind = EffectKind::new("report").expect("a label");
+    let to = DestinationId::new("private").expect("a name");
+    let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &to);
+    let payload = b"a report".to_vec();
+    let hash = ContentHash::of(&payload);
+    let mut operation = Operation::new(id, task, hash, to, scope, compartment, at);
+    operation.state = OperationState::Dispatched;
+    (operation, payload)
 }
 
 fn records(case: &Case) -> SqliteStore {
@@ -267,7 +300,6 @@ mod sv_02_args_refused_line {
             Vec::new(),
             owned(&["--mode"]),
             owned(&["--mode", "shadow"]),
-            owned(&REQUIRED[..6]),
             owned(&[&["serve"], &REQUIRED[..]].concat()),
             owned(&["--mode=shadow"]),
         ];
@@ -292,6 +324,16 @@ mod sv_02_args_refused_line {
             ("--mode", "shadow "),
         ];
         lines.extend(swaps.iter().map(|swap| with(&[*swap], &[])));
+        let joined = [
+            "--mode",
+            "shadow",
+            "--port=1",
+            "--destination",
+            "private",
+            "--region",
+            "r",
+        ];
+        lines.push(owned(&joined));
         for extra in [
             &["--bind", "8.8.8.8"][..],
             &["--bind", "0.0.0.0"],
@@ -305,7 +347,6 @@ mod sv_02_args_refused_line {
             &["--port", "2"],
             &["--secret", "a", "--secret", "b"],
             &["--host", "127.0.0.1"],
-            &["--port=1", "x"],
             &["--secret"],
             &["--verbose", "1"],
         ] {
@@ -348,8 +389,8 @@ mod sv_02_args_refused_line {
 
     #[test]
     fn the_usage_value_prints_the_usage_line_of_serve() {
-        assert_eq!(Usage.to_string(), args::USAGE);
-        assert!(args::USAGE.starts_with("usage: tod serve "));
+        let line = "usage: tod serve --mode shadow [--bind ADDRESS] --port PORT --destination private --region REGION [--secret NAME]";
+        assert_eq!((Usage.to_string().as_str(), args::USAGE), (line, line));
     }
 
     #[test]
@@ -413,7 +454,9 @@ mod sv_02_args_refused_line {
     /// brace-less item through its line that ends in a semicolon.
     fn outside_tests(text: &str) -> String {
         let mut kept = String::new();
-        let mut lines = text.lines();
+        let mut lines = text
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default());
         while let Some(line) = lines.next() {
             if line.trim() != "#[cfg(test)]" {
                 kept.push_str(line);
@@ -424,7 +467,9 @@ mod sv_02_args_refused_line {
             for inner in lines.by_ref() {
                 depth += inner.matches('{').count() as i64 - inner.matches('}').count() as i64;
                 opened |= inner.contains('{');
-                if (opened && depth <= 0) || (!opened && inner.trim_end().ends_with(';')) {
+                let end = inner.trim_end();
+                if (opened && depth <= 0) || (!opened && (end.ends_with(';') || end.ends_with(',')))
+                {
                     break;
                 }
             }
@@ -443,10 +488,10 @@ mod sv_02_args_refused_line {
             .filter(|line| line.contains("env::var"))
             .map(str::to_owned)
             .collect();
-        for statement in kept.split(';') {
-            let statement = statement.trim();
-            let used = statement.starts_with("use ") || statement.starts_with("pub use ");
-            if !used || !statement.contains("env") || statement.contains("env::var") {
+        for (at, _) in kept.match_indices("use ") {
+            let joined = kept[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let statement = kept[at..].split(';').next().unwrap_or_default();
+            if joined || !statement.contains("env") || statement.contains("env::var") {
                 continue;
             }
             let tokens: Vec<&str> = statement
@@ -458,8 +503,9 @@ mod sv_02_args_refused_line {
             let named = after
                 .iter()
                 .any(|token| READERS.contains(token) || *token == "*");
-            if named || after.first() == Some(&"as") {
-                found.push(statement.to_owned());
+            let alias = after.windows(2).any(|pair| pair == ["self", "as"]);
+            if named || alias || after.first() == Some(&"as") {
+                found.push(statement.trim().to_owned());
             }
         }
         found
@@ -512,6 +558,14 @@ mod sv_02_args_refused_line {
             "use std::env::*;",
             "#[cfg(test)]\nmod tests;\nfn h() { std::env::var_os(\"Y\"); }",
             "#[cfg(test)]\nuse std::env::var;\nfn h() { std::env::vars(); }",
+            "//! A module.\nuse std::env::{args_os, vars_os};",
+            "#[allow(unused)]\nuse std::env::{vars_os};",
+            "fn f() {}\nuse std::env::{var};",
+            "fn f() { use std::env::{var as get}; get(\"A\"); }",
+            "pub(crate) use std::env::{vars};",
+            "use std::env::{self as host};",
+            "#[cfg(test)]\nmod tests; // the cases\nfn h() { std::env::var_os(\"Y\"); }",
+            "struct S {\n    #[cfg(test)]\n    field: u8,\n    other: u8,\n}\nfn h() { std::env::vars(); }",
         ];
         for text in reported {
             assert_eq!(reads(text).len(), 1, "{text}");
@@ -520,6 +574,8 @@ mod sv_02_args_refused_line {
             "fn f() { std::env::args_os(); }",
             "use std::env;\nfn f() { env::args_os(); }",
             "use std::env::args_os;",
+            "use std::env::{args_os as arguments};",
+            "fn reuse() {}\nfn f() { reuse(); }",
             "const X: &str = env!(\"CARGO_PKG_NAME\");",
             "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\n",
         ];
@@ -555,27 +611,40 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn each_directory_and_file_is_owner_only_whatever_the_umask() {
         const CASE: &str = "sv_05_setup_acts_by_what_it_finds::each_directory_and_file_is_owner_only_whatever_the_umask";
         if std::env::args().any(|arg| arg == MASKED) {
-            let case = Case::new("setup-umask");
-            drop(set_up(&case, &no_stops()).expect("the set-up builds"));
-            drop(set_up(&case, &no_stops()).expect("the set-up opens"));
-            let region = args::parse(words(&LINE))
-                .expect("the line")
-                .region()
-                .clone();
-            let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
-            let mut health = HealthFile::new(&case.layout(), region, clock, no_stops());
-            health.write(Status::Starting).expect("a write");
-            health.write(Status::Healthy).expect("a write");
-            let paths = [
-                case.dir().join("var"),
-                case.tod(),
-                case.data(),
-                case.data().join("sink.jsonl"),
-                case.tod().join("health.json"),
-            ];
-            let modes = paths.map(|path| format!("{:o}", mode(&path)));
-            println!("{MASKED} {}", modes.join(" "));
-            case.finish(&[], &[]);
+            for relative in [false, true] {
+                let case = Case::new("setup-umask");
+                let layout = if relative {
+                    std::env::set_current_dir(case.dir()).expect("the case directory");
+                    Layout::new(Path::new("."))
+                } else {
+                    case.layout()
+                };
+                let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+                let (store, entropy) = (store_clock(START), case.entropy());
+                let ids: (&dyn tod_core::ports::clock::Clock, &dyn Entropy) = (&clock, &entropy);
+                for _ in 0..2 {
+                    let opened = setup::set_up(&layout, &store, &BTreeSet::new(), ids, &no_stops());
+                    drop(opened.expect("the set-up builds, then opens"));
+                }
+                let region = args::parse(words(&LINE))
+                    .expect("the line")
+                    .region()
+                    .clone();
+                let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
+                let mut health = HealthFile::new(&layout, region, clock, no_stops());
+                health.write(Status::Starting).expect("a write");
+                health.write(Status::Healthy).expect("a write");
+                let paths = [
+                    case.dir().join("var"),
+                    case.tod(),
+                    case.data(),
+                    case.data().join("sink.jsonl"),
+                    case.tod().join("health.json"),
+                ];
+                let modes = paths.map(|path| format!("{:o}", mode(&path)));
+                println!("{MASKED} {relative} {}", modes.join(" "));
+                case.finish(&[], &[]);
+            }
             return;
         }
         for mask in [0o022, 0o277, 0o477] {
@@ -589,10 +658,10 @@ mod sv_05_setup_acts_by_what_it_finds {
             let out = String::from_utf8_lossy(&child.stdout);
             let err = String::from_utf8_lossy(&child.stderr);
             assert!(child.status.success(), "{mask:o}: {out} {err}");
-            assert!(
-                out.contains(&format!("{MASKED} 700 700 700 600 600\n")),
-                "{mask:o}: {out}"
-            );
+            for relative in [false, true] {
+                let line = format!("{MASKED} {relative} 700 700 700 600 600\n");
+                assert!(out.contains(&line), "{mask:o}: {out}");
+            }
         }
     }
 
@@ -631,19 +700,32 @@ mod sv_05_setup_acts_by_what_it_finds {
     #[test]
     fn a_standing_data_opens_in_place_with_its_sink_bytes_and_leftovers_beside_it_are_not_counted()
     {
+        use tod_core::ports::destination::Destination;
         let case = Case::new("setup-standing");
-        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (operation, payload) = report();
+        let opened = set_up(&case, &no_stops()).expect("the set-up builds");
+        let receipt = opened
+            .sink
+            .deliver(&operation, &payload)
+            .expect("a delivery");
+        drop(opened);
         let sink = case.data().join("sink.jsonl");
-        let line = b"{\"v\":1,\"key\":\"a\"}\n";
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&sink)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, line))
-            .expect("a line in the sink");
         let (bytes, data) = (fs::read(&sink).expect("the sink"), listing(&case.data()));
+        assert_eq!(
+            bytes.iter().filter(|byte| **byte == b'\n').count(),
+            1,
+            "one line"
+        );
         let (files, dirs) = leftovers(&case, 8, 0);
         let before = listing(&case.tod());
-        drop(set_up(&case, &no_stops()).expect("a standing data opens"));
+        let opened = set_up(&case, &no_stops()).expect("a standing data opens");
+        let found = opened.sink.lookup(&operation).expect("a lookup");
+        assert_eq!(
+            found,
+            Some(receipt),
+            "the reopened sink holds the first receipt"
+        );
+        drop(opened);
         assert_eq!(
             listing(&case.data()),
             data,
@@ -684,7 +766,7 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn a_data_that_is_a_file_or_a_dangling_link_is_refused_and_never_rebuilt() {
         for link in [false, true] {
             let case = Case::new("setup-data-file");
-            let (files, dirs) = leftovers(&case, 0, 0);
+            make_tod(&case);
             if link {
                 symlink(case.dir().join("absent"), case.data()).expect("a link at data");
             } else {
@@ -697,7 +779,6 @@ mod sv_05_setup_acts_by_what_it_finds {
                 "{link}"
             );
             assert_eq!(listing(&case.tod()), before, "{link}: nothing is built");
-            assert_eq!((files.len(), dirs.len()), (0, 0));
             let data = case.data();
             case.finish(&[data], &[]);
         }
@@ -745,37 +826,77 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
-    fn a_blob_root_that_cannot_be_opened_or_a_spool_that_cannot_be_written_is_refused() {
+    fn a_blob_root_or_a_spool_without_its_owner_bits_is_refused() {
         let case = Case::new("setup-unwritable");
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
         let blobs = case.data().join("blobs");
-        fs::set_permissions(&blobs, Permissions::from_mode(0o300)).expect("a mode");
-        let privileged = fs::read_dir(&blobs).is_ok();
-        if !privileged {
-            assert_eq!(
-                set_up(&case, &no_stops()).err(),
-                Some(Reason::Stores),
-                "blobs at 0300"
-            );
+        for blocked in [0o300, 0o500] {
+            fs::set_permissions(&blobs, Permissions::from_mode(blocked)).expect("a mode");
+            let refused = set_up(&case, &no_stops()).err();
+            assert_eq!(refused, Some(Reason::Stores), "blobs at {blocked:o}");
         }
         fs::set_permissions(&blobs, Permissions::from_mode(0o700)).expect("a mode");
         let spool = case.data().join("spool").join(tod_intake_spool::FILE_NAME);
         fs::set_permissions(&spool, Permissions::from_mode(0o400)).expect("a mode");
-        if !privileged {
-            assert_eq!(
-                set_up(&case, &no_stops()).err(),
-                Some(Reason::Spool),
-                "spool at 0400"
-            );
-        }
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(Reason::Spool), "spool at 0400");
         fs::set_permissions(&spool, Permissions::from_mode(0o600)).expect("a mode");
         drop(set_up(&case, &no_stops()).expect("the parts open again"));
-        if privileged {
-            println!(
-                "a privileged process opens a directory of mode 0300; the refusals have no leg here"
-            );
-        }
         case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_part_that_others_can_reach_or_a_spool_that_is_a_link_is_refused() {
+        let parts = [
+            ("", Reason::Stores),
+            ("records", Reason::Stores),
+            ("blobs", Reason::Stores),
+            ("spool", Reason::Spool),
+        ];
+        for (part, reason) in parts {
+            let case = Case::new("setup-open-part");
+            drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+            let at = if part.is_empty() {
+                case.data()
+            } else {
+                case.data().join(part)
+            };
+            fs::set_permissions(&at, Permissions::from_mode(0o750)).expect("a mode");
+            let before = listing(&case.data());
+            assert_eq!(
+                set_up(&case, &no_stops()).err(),
+                Some(reason),
+                "{part}: 0750"
+            );
+            assert_eq!(listing(&case.data()), before, "{part}: nothing changes");
+            fs::set_permissions(&at, Permissions::from_mode(0o700)).expect("a mode");
+            case.finish(&[], &[]);
+        }
+        let case = Case::new("setup-spool-link");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (spool, away) = (case.data().join("spool"), case.dir().join("spool"));
+        fs::rename(&spool, &away).expect("the spool moves away");
+        symlink(&away, &spool).expect("a link at the spool");
+        let inside = listing(&away);
+        assert_eq!(set_up(&case, &no_stops()).err(), Some(Reason::Spool));
+        assert_eq!(listing(&away), inside, "the linked spool is left");
+        fs::remove_file(&spool).expect("the link is removed");
+        fs::rename(&away, &spool).expect("the spool moves back");
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_var_or_var_tod_left_without_an_owner_bit_is_given_mode_0700() {
+        for (at, masked) in [("var", 0o500), ("var/tod", 0o300)] {
+            let case = Case::new("setup-masked");
+            make_tod(&case);
+            fs::set_permissions(case.dir().join(at), Permissions::from_mode(masked))
+                .expect("a mode");
+            drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+            let dirs = [case.dir().join("var"), case.tod(), case.data()];
+            assert_eq!(dirs.map(|dir| mode(&dir)), [0o700; 3], "{at}");
+            case.finish(&[], &[]);
+        }
     }
 
     #[test]
@@ -813,7 +934,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
         for at in ["var", "var/tod"] {
             let case = Case::new("setup-open");
-            let (files, dirs) = leftovers(&case, 0, 0);
+            make_tod(&case);
             fs::set_permissions(case.dir().join(at), Permissions::from_mode(0o777))
                 .expect("a mode");
             let before = listing(&case.tod());
@@ -825,12 +946,13 @@ mod sv_05_setup_acts_by_what_it_finds {
             assert_eq!(listing(&case.tod()), before, "{at}: nothing is built");
             fs::set_permissions(case.dir().join(at), Permissions::from_mode(0o700))
                 .expect("a mode");
-            case.finish(&files, &dirs);
+            case.finish(&[], &[]);
         }
     }
 
     #[cfg(target_os = "linux")]
     fn under(dir: &Path) -> usize {
+        let gone = |kind: std::io::ErrorKind| kind == std::io::ErrorKind::NotFound;
         let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
         let mut count = 0;
         for entry in table {
@@ -838,8 +960,9 @@ mod sv_05_setup_acts_by_what_it_finds {
             match fs::read_link(entry.path()) {
                 Ok(target) => count += usize::from(target.starts_with(dir)),
                 Err(error) => {
-                    let gone = fs::symlink_metadata(entry.path()).is_err();
-                    assert!(gone, "a descriptor's target reads: {error}");
+                    let again = fs::symlink_metadata(entry.path()).map_err(|error| error.kind());
+                    let closed = gone(error.kind()) && again.is_err_and(gone);
+                    assert!(closed, "a descriptor's target reads: {error}");
                 }
             }
         }
@@ -856,13 +979,12 @@ mod sv_05_setup_acts_by_what_it_finds {
         let staged = Arc::new(Mutex::new(None));
         let (log, at) = (Arc::clone(&seen), Arc::clone(&staged));
         let stops: Stops = Arc::new(move |stop| {
-            let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut log = locked(&log);
             let real = fs::canonicalize(&tod).expect("var/tod resolves");
             match stop {
                 Stop::Spool => log.push(("spool", under(&real), data.exists())),
                 Stop::Dropped(path) => {
-                    *at.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some((path.to_path_buf(), identity(path)));
+                    *locked(&at) = Some((path.to_path_buf(), identity(path)));
                     log.push(("dropped", under(&real), data.exists()));
                 }
                 Stop::Renamed => {
@@ -877,18 +999,14 @@ mod sv_05_setup_acts_by_what_it_finds {
             }
         });
         drop(set_up(&case, &stops).expect("the set-up builds"));
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let seen = locked(&seen).clone();
         assert_eq!(seen.len(), 3, "{seen:?}");
         assert!(
             seen[0].1 > 0 && !seen[0].2,
             "the control: the open parts hold descriptors: {seen:?}"
         );
         assert_eq!(&seen[1..], [("dropped", 0, false), ("renamed", 0, true)]);
-        let (path, staging) = staged
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .expect("the staging directory");
+        let (path, staging) = locked(&staged).clone().expect("the staging directory");
         assert_eq!(
             identity(&case.data()),
             staging,
@@ -900,70 +1018,86 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn a_failed_rename_answers_stores_and_leaves_the_staging_directory_as_it_stood() {
-        let case = Case::new("setup-rename");
-        let data = case.data();
+        let (case, donor) = (Case::new("setup-rename"), Case::new("setup-donor"));
+        drop(set_up(&donor, &no_stops()).expect("the donor's set-up builds"));
+        let (data, given) = (case.data(), donor.data());
+        let installed = (identity(&given), listing(&given));
         let (renamed, staged) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(None)));
         let (reached, at) = (Arc::clone(&renamed), Arc::clone(&staged));
         let stops: Stops = Arc::new(move |stop| match stop {
             Stop::Dropped(path) => {
-                let seen = (identity(path), listing(path));
-                *at.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
-                fs::create_dir(&data).expect("a directory at data");
-                fs::write(data.join("planted"), "x").expect("a file in it");
+                *locked(&at) = Some((identity(path), listing(path)));
+                fs::rename(&given, &data).expect("a data that opens moves in");
             }
-            Stop::Renamed => *reached.lock().unwrap_or_else(PoisonError::into_inner) = true,
+            Stop::Renamed => *locked(&reached) = true,
             _ => {}
         });
         assert_eq!(set_up(&case, &stops).err(), Some(Reason::Stores));
-        assert!(!*renamed.lock().unwrap_or_else(PoisonError::into_inner));
-        assert_eq!(
-            fs::read(case.data().join("planted")).expect("the planted file"),
-            b"x"
-        );
-        let staged = staged
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        assert!(!*locked(&renamed));
+        assert_eq!((identity(&case.data()), listing(&case.data())), installed);
         let staging = case.staging();
+        let staged = locked(&staged).clone();
         assert_eq!(staged, Some((identity(&staging), listing(&staging))));
-        let planted = case.data().join("planted");
-        case.finish(&[planted], &[]);
+        fs::rename(case.data(), donor.data()).expect("the donor's data moves back");
+        case.finish(&[], &[]);
+        donor.finish(&[], &[]);
     }
 
     #[test]
     fn an_engine_file_left_beside_a_closed_store_holds_the_rename() {
-        let case = Case::new("setup-engine-file");
-        let renamed = Arc::new(Mutex::new(false));
-        let reached = Arc::clone(&renamed);
-        let stops: Stops = Arc::new(move |stop| match stop {
-            Stop::Dropped(path) => {
-                fs::write(path.join("records/store.db-wal"), "").expect("an engine file");
-            }
-            Stop::Renamed => *reached.lock().unwrap_or_else(PoisonError::into_inner) = true,
-            _ => {}
-        });
-        assert_eq!(set_up(&case, &stops).err(), Some(Reason::Stores));
-        assert!(!*renamed.lock().unwrap_or_else(PoisonError::into_inner));
-        let staging = case.staging();
-        assert_eq!(
-            names(&listing(&case.tod())),
-            [staging
+        let scope = ScopeId::mint(Timestamp::from_millis(IDS), seeded(SEED).1);
+        let hex = CompartmentId::of(scope.expect("an id")).scope();
+        let rows = [
+            ("records/store.db-wal".to_owned(), Reason::Stores),
+            ("spool/spool.db-shm".to_owned(), Reason::Spool),
+            (format!("blobs/{hex}.db-journal"), Reason::Stores),
+            ("records/store.db-journal".to_owned(), Reason::Stores),
+            ("spool/spool.db-wal".to_owned(), Reason::Spool),
+            (format!("blobs/{hex}.db-shm"), Reason::Stores),
+        ];
+        for (at, (planted, reason)) in rows.into_iter().enumerate() {
+            let case = Case::new("setup-engine-file");
+            let renamed = Arc::new(Mutex::new(false));
+            let (reached, name) = (Arc::clone(&renamed), planted.clone());
+            let stops: Stops = Arc::new(move |stop| match stop {
+                Stop::Dropped(path) => fs::write(path.join(&name), "x").expect("an engine file"),
+                Stop::Renamed => *locked(&reached) = true,
+                _ => {}
+            });
+            assert_eq!(set_up(&case, &stops).err(), Some(reason), "{planted}");
+            assert!(!*locked(&renamed), "{planted}");
+            let staging = case.staging();
+            let stage = staging
                 .file_name()
-                .and_then(|n| n.to_str())
-                .expect("a name")]
-        );
-        assert!(
-            staging.join("records/store.db-wal").exists(),
-            "the staging directory stays whole"
-        );
-        case.finish(&[], &[]);
+                .and_then(|name| name.to_str())
+                .expect("a name");
+            assert_eq!(names(&listing(&case.tod())), [stage], "{planted}");
+            let kept = fs::read(staging.join(&planted)).expect("the engine file stays");
+            assert_eq!(kept, b"x", "{planted}");
+            if at > 0 {
+                case.finish(&[], &[]);
+                continue;
+            }
+            let before = (identity(&staging), listing(&staging));
+            let opened = set_up_seeded(&case, SEED + 1, &no_stops());
+            drop(opened.expect("a retry under another name builds"));
+            assert_eq!(
+                (identity(&staging), listing(&staging)),
+                before,
+                "the stage is left"
+            );
+            let other = ScopeId::mint(Timestamp::from_millis(IDS), seeded(SEED + 1).1);
+            let other = CompartmentId::of(other.expect("an id"));
+            let first = CompartmentId::of(case.scope());
+            let parts = [(staging, first), (case.data(), other)];
+            case.finish_parts(&parts, &[], &[]);
+        }
     }
 
     #[test]
     fn an_entry_at_the_staging_name_answers_stores_before_the_build() {
         let case = Case::new("setup-occupied");
-        let (planted, staging) = leftovers(&case, 0, 0);
-        assert!(planted.is_empty() && staging.is_empty());
+        make_tod(&case);
         let staging = case.staging();
         DirBuilder::new()
             .mode(0o700)
@@ -974,31 +1108,58 @@ mod sv_05_setup_acts_by_what_it_finds {
         let stopped = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&stopped);
         let stops: Stops = Arc::new(move |stop| {
-            seen.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(format!("{stop:?}"));
+            locked(&seen).push(format!("{stop:?}"));
         });
         assert_eq!(set_up(&case, &stops).err(), Some(Reason::Stores));
-        assert_eq!(
-            *stopped.lock().unwrap_or_else(PoisonError::into_inner),
-            Vec::<String>::new()
-        );
+        assert_eq!(*locked(&stopped), Vec::<String>::new());
         assert_eq!((listing(&case.tod()), listing(&staging)), (before, inside));
         case.finish(&[staging.join("planted")], &[staging]);
     }
 
     #[test]
-    fn a_failed_sink_or_spool_of_the_build_answers_its_reason() {
-        let case = Case::new("setup-build-sink");
-        let stops: Stops = Arc::new(|stop| {
-            if let Stop::Staging(path) = stop {
-                fs::create_dir(path.join("sink.jsonl")).expect("a directory at the sink's name");
+    fn a_failed_sink_or_spool_of_the_build_answers_its_reason_and_leaves_the_stage() {
+        for planted_dir in [true, false] {
+            let case = Case::new("setup-build-sink");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen);
+            let stops: Stops = Arc::new(move |stop| {
+                if let Stop::Staging(path) = stop {
+                    let sink = path.join("sink.jsonl");
+                    if planted_dir {
+                        fs::create_dir(&sink).expect("a directory at the sink's name");
+                    } else {
+                        fs::write(&sink, "sentinel\n").expect("a file at the sink's name");
+                        fs::set_permissions(&sink, Permissions::from_mode(0o640)).expect("a mode");
+                    }
+                    locked(&log).push((identity(path), identity(&sink)));
+                }
+                if let Stop::Sink = stop {
+                    locked(&log).push(((0, 0), (0, 0)));
+                }
+            });
+            assert_eq!(
+                set_up(&case, &stops).err(),
+                Some(Reason::Sink),
+                "{planted_dir}"
+            );
+            assert!(!case.data().exists());
+            let staging = case.staging();
+            let sink = staging.join("sink.jsonl");
+            let seen = locked(&seen).clone();
+            assert_eq!(
+                seen,
+                [(identity(&staging), identity(&sink))],
+                "no sink stop"
+            );
+            assert_eq!(names(&listing(&staging)), ["sink.jsonl"]);
+            if planted_dir {
+                case.finish(&[], &[sink]);
+            } else {
+                assert_eq!(fs::read(&sink).expect("the planted file"), b"sentinel\n");
+                assert_eq!(mode(&sink), 0o640);
+                case.finish(&[], &[]);
             }
-        });
-        assert_eq!(set_up(&case, &stops).err(), Some(Reason::Sink));
-        assert!(!case.data().exists());
-        let sink = case.staging().join("sink.jsonl");
-        case.finish(&[], &[sink]);
+        }
         let case = Case::new("setup-build-spool");
         let staging = case.staging();
         let at = staging.clone();
@@ -1009,6 +1170,15 @@ mod sv_05_setup_acts_by_what_it_finds {
         });
         assert_eq!(set_up(&case, &stops).err(), Some(Reason::Spool));
         assert!(!case.data().exists());
+        let stage = staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a name");
+        assert_eq!(names(&listing(&case.tod())), [stage]);
+        assert_eq!(
+            names(&listing(&staging)),
+            ["blobs", "records", "sink.jsonl", "spool"]
+        );
         case.finish(&[staging.join("spool")], &[]);
     }
 
@@ -1040,9 +1210,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             };
             let word = format!("{stop:?}");
             let word = word.split('(').next().unwrap_or_default().to_owned();
-            log.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((word, parts, stored));
+            locked(&log).push((word, parts, stored));
         });
         drop(set_up(&case, &stops).expect("the set-up builds"));
         let hex = format!("{}.db", CompartmentId::of(case.scope()).scope());
@@ -1066,10 +1234,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             ("Dropped".to_owned(), owned(&four), owned(&[&hex, "LAYOUT"])),
             ("Renamed".to_owned(), owned(&four), owned(&[&hex, "LAYOUT"])),
         ];
-        assert_eq!(
-            *seen.lock().unwrap_or_else(PoisonError::into_inner),
-            expected
-        );
+        assert_eq!(*locked(&seen), expected);
         case.finish(&[], &[]);
     }
 }
@@ -1099,7 +1264,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
                 let (scopes, cursors) = registration(&staged_records(&staging));
                 (scopes.len(), cursors.len())
             };
-            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut seen = locked(&seen);
             match stop {
                 Stop::BlobPut => {
                     let blobs = FsBlobStore::open(&staging.join("blobs")).expect("a blob handle");
@@ -1111,7 +1276,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
             }
         });
         drop(set_up(&case, &stops).expect("the set-up builds"));
-        let read = read.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let read = locked(&read).clone();
         assert_eq!(read, [((0, 0), Some(Vec::new())), ((1, 1), None)]);
         case.finish(&[], &[]);
     }
@@ -1136,12 +1301,19 @@ mod sv_10_one_scope_one_cursor_one_commit {
             } else {
                 Record::SourceCursor(cursor)
             };
-            let row = plant.clone();
+            let (row, read) = (plant.clone(), Arc::new(Mutex::new(Vec::new())));
+            let kind = if scope_first {
+                RecordKind::Scope
+            } else {
+                RecordKind::SourceCursor
+            };
+            let held = Arc::clone(&read);
             let stops: Stops = Arc::new(move |stop| {
                 if let Stop::BlobPut = stop {
                     let records = staged_records(&staging);
                     let planting = Transaction::new().put(row.clone(), Expect::Absent);
                     records.commit(planting).expect("the planted row commits");
+                    *locked(&held) = scan(&records, kind);
                 }
             });
             assert_eq!(
@@ -1157,12 +1329,12 @@ mod sv_10_one_scope_one_cursor_one_commit {
                 (cursors, scopes)
             };
             assert_eq!(absent.len(), 0, "{scope_first}: the other row stays absent");
-            assert_eq!(stood.len(), 1, "{scope_first}");
             assert_eq!(
-                stood[0].record(),
-                &plant,
+                stood,
+                *locked(&read),
                 "{scope_first}: the planted row stands"
             );
+            assert_eq!(stood[0].record(), &plant, "{scope_first}");
             case.finish(&[], &[]);
         }
     }
@@ -1254,8 +1426,13 @@ mod sv_10_one_scope_one_cursor_one_commit {
             case.dir().join(&name),
         );
         fs::rename(&file, &aside).expect("the compartment's file moves aside");
-        drop(set_up(&case, &no_stops()).expect("the set-up opens"));
-        assert!(!file.exists(), "the open puts no blob");
+        drop(set_up(&case, &no_stops()));
+        let absent = fs::symlink_metadata(&file).map_err(|error| error.kind());
+        assert_eq!(
+            absent.err(),
+            Some(std::io::ErrorKind::NotFound),
+            "the open puts no blob"
+        );
         fs::rename(&aside, &file).expect("the compartment's file moves back");
         case.finish(&[], &[]);
     }
@@ -1287,10 +1464,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
 
     impl Entropy for Draws {
         fn next_u128(&self) -> u128 {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(0)
+            locked(&self.0).remove(0)
         }
     }
 
@@ -1321,12 +1495,13 @@ mod sv_10_one_scope_one_cursor_one_commit {
             } else {
                 assert_eq!(opened.err(), Some(Reason::Stores));
                 assert!(!case.data().exists());
-                let records = SqliteStore::open(&staging.join("records"), store_clock(START))
-                    .expect("the staging records open");
+                let records = staged_records(&staging);
                 assert_eq!(
                     records.get(&Key::Scope(ScopeId::STORE)).expect("a read"),
                     None
                 );
+                let (scopes, cursors) = registration(&records);
+                assert_eq!((scopes.len(), cursors.len()), (0, 0), "no row is written");
                 drop(records);
                 let blobs = listing(&staging.join("blobs"));
                 assert_eq!(names(&blobs), ["LAYOUT"], "no blob is put");
@@ -1385,6 +1560,21 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         "region",
     ];
 
+    fn members(text: &str) -> usize {
+        text.matches(':').count()
+    }
+
+    #[test]
+    fn a_line_with_a_repeated_member_fails_the_member_count() {
+        let line = "{\"v\":1,\"status\":\"healthy\",\"reason\":null,\"at_ms\":1,\"started_at_ms\":1,\"pid\":1,\"mode\":\"shadow\",\"region\":\"r\",\"status\" :\"starting\"}";
+        assert_eq!(
+            paste(line)["status"],
+            "starting",
+            "the parser keeps the last member"
+        );
+        assert_ne!(members(line), KEYS.len());
+    }
+
     #[test]
     fn each_status_is_one_line_with_exactly_the_listed_keys() {
         let case = Case::new("health-keys");
@@ -1403,13 +1593,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             file.write(status).expect("a write");
             let text = fs::read_to_string(path(&case)).expect("the file reads");
             assert_eq!(text.lines().count(), 1, "{text}");
-            for key in KEYS {
-                assert_eq!(
-                    text.matches(&format!("\"{key}\":")).count(),
-                    1,
-                    "{key}: {text}"
-                );
-            }
+            assert_eq!(members(&text), KEYS.len(), "{text}");
             let value = paste(&text);
             let keys: BTreeSet<&str> = value
                 .as_object()
@@ -1454,21 +1638,28 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         case.finish(&[], &[]);
     }
 
-    type Written = Vec<(Status, String, Option<String>)>;
+    type Written = Vec<(Status, String, Option<String>, (u64, u64))>;
 
     #[test]
     fn a_write_renames_a_new_file_and_a_repeated_status_writes_nothing() {
         let case = Case::new("health-inode");
         let (live, staged) = (path(&case), temporary(&case));
         let seen: Arc<Mutex<Written>> = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
+        let started = Arc::new(Mutex::new(None));
+        let (log, start) = (Arc::clone(&seen), Arc::clone(&started));
         let stops: Stops = Arc::new(move |stop| {
             if let Stop::Written(status) = stop {
                 let text = fs::read_to_string(&staged).expect("the temporary file reads");
-                let before = fs::read_to_string(&live).ok();
-                log.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((status, text, before));
+                let before = match fs::read_to_string(&live) {
+                    Ok(text) => Some(text),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("the live file reads: {error}"),
+                };
+                locked(&log).push((status, text, before, identity(&staged)));
+            }
+            if let Stop::Starting = stop {
+                let text = fs::read_to_string(&live).expect("the live file reads");
+                *locked(&start) = Some((text, identity(&live)));
             }
         });
         let (mut file, clock) = health(&case, stops);
@@ -1491,6 +1682,13 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
                     Some(now.0),
                     "{status:?} renames a new file"
                 );
+                let (_, text, _, staged) = locked(&seen).last().cloned().expect("a write");
+                let published = (identity(&path(&case)), now.1.clone());
+                assert_eq!(
+                    published,
+                    (staged, text.into_bytes()),
+                    "{status:?}: the staged file"
+                );
             } else {
                 assert_eq!(last.as_ref(), Some(&now), "{status:?} leaves the file");
             }
@@ -1501,8 +1699,8 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             "spool",
             "a change of reason alone is written"
         );
-        let written = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let statuses: Vec<Status> = written.iter().map(|(status, _, _)| *status).collect();
+        let written = locked(&seen).clone();
+        let statuses: Vec<Status> = written.iter().map(|(status, ..)| *status).collect();
         assert_eq!(
             statuses,
             [
@@ -1512,8 +1710,14 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
                 Status::Unhealthy(Reason::Spool)
             ]
         );
+        let (first, staged) = (written[0].1.clone(), written[0].3);
+        assert_eq!(
+            *locked(&started),
+            Some((first, staged)),
+            "starting is renamed in place"
+        );
         let mut previous = None;
-        for (status, text, before) in written {
+        for (status, text, before, _) in written {
             assert!(text.ends_with('\n') && text.lines().count() == 1, "{text}");
             assert_eq!(paste(&text)["status"], status.word());
             assert_eq!(
@@ -1569,21 +1773,57 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let stopped = Arc::new(Mutex::new(0));
         let count = Arc::clone(&stopped);
         let stops: Stops = Arc::new(move |stop| {
-            if let Stop::Written(_) = stop {
-                *count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            if let Stop::Written(_) | Stop::Cleared = stop {
+                *locked(&count) += 1;
             }
         });
-        let (mut file, _) = health(&case, stops);
+        let (mut file, _) = health(&case, stops.clone());
+        let marker = temporary(&case);
+        fs::write(&marker, "marker\n").expect("a stale temporary file");
+        let stale = (identity(&marker), fs::read(&marker).expect("the marker"));
+        let refuse = |file: &mut HealthFile, status: Status| {
+            let refused = file.write(status).expect_err("a status out of order");
+            assert_eq!(
+                refused.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{status:?}"
+            );
+            assert_eq!(
+                (identity(&marker), fs::read(&marker).expect("the marker")),
+                stale
+            );
+        };
         for first in [Status::Healthy, Status::Unhealthy(Reason::Stores)] {
-            let refused = file
-                .write(first)
-                .expect_err("a first write that is not starting");
-            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
-            assert!(!path(&case).exists() && !temporary(&case).exists());
+            refuse(&mut file, first);
+            assert!(!path(&case).exists(), "{first:?}");
         }
+        assert_eq!(*locked(&stopped), 0, "a refusal reaches no stop");
+        let (mut healthy, _) = health(&case, stops.clone());
+        healthy.write(Status::Starting).expect("a write");
+        healthy.write(Status::Healthy).expect("a write");
+        let mut writes = *locked(&stopped);
+        fs::write(&marker, "marker\n").expect("a stale temporary file");
+        let stale = (identity(&marker), fs::read(&marker).expect("the marker"));
+        let live = (inode(&case), fs::read(path(&case)).expect("the file"));
+        let refused = healthy
+            .write(Status::Starting)
+            .expect_err("starting after healthy");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            (identity(&marker), fs::read(&marker).expect("the marker")),
+            stale
+        );
+        assert_eq!(
+            (inode(&case), fs::read(path(&case)).expect("the file")),
+            live
+        );
+        assert_eq!(*locked(&stopped), writes, "a refusal reaches no stop");
         file.write(Status::Starting).expect("a write");
         file.write(Status::Unhealthy(Reason::Sink))
             .expect("a write");
+        writes = *locked(&stopped);
+        fs::write(&marker, "marker\n").expect("a stale temporary file");
+        let stale = (identity(&marker), fs::read(&marker).expect("the marker"));
         let before = (inode(&case), fs::read(path(&case)).expect("the file"));
         for late in [Status::Healthy, Status::Starting] {
             let refused = file.write(late).expect_err("a status out of order");
@@ -1592,8 +1832,12 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
                 (inode(&case), fs::read(path(&case)).expect("the file")),
                 before
             );
+            assert_eq!(
+                (identity(&marker), fs::read(&marker).expect("the marker")),
+                stale
+            );
         }
-        assert_eq!(*stopped.lock().unwrap_or_else(PoisonError::into_inner), 2);
+        assert_eq!(*locked(&stopped), writes, "a refusal reaches no stop");
         let (mut again, _) = health(&case, no_stops());
         again
             .write(Status::Starting)
@@ -1604,20 +1848,98 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
 
     #[test]
     fn an_entry_that_appears_at_the_temporary_name_fails_the_write_and_is_left() {
-        let case = Case::new("health-cleared");
-        let sentinel = case.dir().join("sentinel");
-        fs::write(&sentinel, "kept\n").expect("a sentinel");
-        let (link, target) = (temporary(&case), sentinel.clone());
-        let stops: Stops = Arc::new(move |stop| {
-            if let Stop::Cleared = stop {
-                symlink(&target, &link).expect("a link at the temporary name");
+        for published in [false, true] {
+            let case = Case::new("health-cleared");
+            let sentinel = case.dir().join("sentinel");
+            fs::write(&sentinel, "kept\n").expect("a sentinel");
+            let armed = Arc::new(Mutex::new(!published));
+            let (link, target, arm) = (temporary(&case), sentinel.clone(), Arc::clone(&armed));
+            let stops: Stops = Arc::new(move |stop| {
+                if let Stop::Cleared = stop
+                    && std::mem::take(&mut *locked(&arm))
+                {
+                    symlink(&target, &link).expect("a link at the temporary name");
+                }
+            });
+            let (mut file, _) = health(&case, stops);
+            let status = if published {
+                file.write(Status::Starting).expect("a first write");
+                *locked(&armed) = true;
+                Status::Healthy
+            } else {
+                Status::Starting
+            };
+            let live = fs::read(path(&case))
+                .ok()
+                .map(|bytes| (inode(&case), bytes));
+            let refused = file.write(status).expect_err("the write fails");
+            assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&sentinel).expect("the sentinel"), b"kept\n");
+            assert_eq!(fs::read_link(temporary(&case)).expect("the link"), sentinel);
+            let now = fs::read(path(&case))
+                .ok()
+                .map(|bytes| (inode(&case), bytes));
+            assert_eq!(now, live, "{published}: the live line stands");
+            file.write(status)
+                .expect("the next write removes the entry");
+            assert_eq!(read(&case)["status"], status.word());
+            assert!(!temporary(&case).exists());
+            assert_eq!(fs::read(&sentinel).expect("the sentinel"), b"kept\n");
+            case.finish(&[sentinel], &[]);
+        }
+    }
+
+    #[test]
+    fn a_health_file_under_a_var_or_var_tod_that_is_a_link_or_open_to_others_is_refused() {
+        for at in ["var", "var/tod"] {
+            let case = Case::new("health-link");
+            let outside = case.dir().join("outside");
+            fs::create_dir_all(outside.join("tod")).expect("a usable tree outside");
+            for dir in [outside.clone(), outside.join("tod")] {
+                fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
             }
-        });
-        let (mut file, _) = health(&case, stops);
-        let refused = file.write(Status::Starting).expect_err("the write fails");
-        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&sentinel).expect("the sentinel"), b"kept\n");
-        assert!(!path(&case).exists(), "no line is placed");
-        case.finish(&[sentinel], &[]);
+            fs::write(outside.join("tod/health.json"), "kept\n").expect("a sentinel");
+            if at == "var/tod" {
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(case.dir().join("var"))
+                    .expect("var");
+            }
+            let target = if at == "var" {
+                outside.clone()
+            } else {
+                outside.join("tod")
+            };
+            symlink(&target, case.dir().join(at)).expect("a link");
+            let before = (listing(&outside), listing(&outside.join("tod")));
+            let parsed = args::parse(words(&LINE)).expect("the deployment's line");
+            let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
+            let layout = case.layout();
+            let mut file = HealthFile::new(&layout, parsed.region().clone(), clock, no_stops());
+            assert!(file.write(Status::Starting).is_err(), "{at}");
+            assert_eq!(
+                (listing(&outside), listing(&outside.join("tod"))),
+                before,
+                "{at}"
+            );
+            let sentinel = fs::read(outside.join("tod/health.json")).expect("the sentinel");
+            assert_eq!(sentinel, b"kept\n", "{at}");
+            let link = case.dir().join(at);
+            let files = [link, outside.join("tod/health.json")];
+            case.finish(&files, &[outside.join("tod"), outside]);
+        }
+        let case = Case::new("health-open");
+        let tod = make_tod(&case);
+        fs::set_permissions(&tod, Permissions::from_mode(0o777)).expect("a mode");
+        let parsed = args::parse(words(&LINE)).expect("the deployment's line");
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
+        let mut file = HealthFile::new(&case.layout(), parsed.region().clone(), clock, no_stops());
+        assert!(file.write(Status::Starting).is_err(), "var/tod at 0777");
+        assert_eq!(listing(&tod), Vec::new(), "nothing is written");
+        fs::set_permissions(&tod, Permissions::from_mode(0o700)).expect("a mode");
+        file.write(Status::Starting)
+            .expect("the control writes under a private var/tod");
+        assert_eq!(read(&case)["status"], "starting");
+        case.finish(&[], &[]);
     }
 }

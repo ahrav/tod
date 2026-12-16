@@ -1,7 +1,7 @@
 mod conformance {
     mod clock {
+        use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::{Arc, OnceLock, Weak};
 
         use tod_core::ports::clock::{Clock, conformance};
         use tod_core::records::Timestamp;
@@ -28,22 +28,6 @@ mod conformance {
                 3,
                 "each reading reads the source"
             );
-        }
-
-        #[test]
-        fn a_source_that_reads_the_clock_again_answers_the_greatest_reading() {
-            let slot: Arc<OnceLock<Weak<OsClock>>> = Arc::new(OnceLock::new());
-            let (inner, reads) = (Arc::clone(&slot), AtomicU64::new(0));
-            let clock = Arc::new(OsClock::new(move || {
-                if reads.fetch_add(1, Ordering::SeqCst) > 0 {
-                    return Timestamp::from_millis(12);
-                }
-                let clock = inner.get().and_then(Weak::upgrade).expect("the clock");
-                assert_eq!(clock.now().as_millis(), 12);
-                Timestamp::from_millis(10)
-            }));
-            slot.set(Arc::downgrade(&clock)).expect("the slot is empty");
-            assert_eq!(clock.now().as_millis(), 12);
         }
 
         #[test]

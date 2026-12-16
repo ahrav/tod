@@ -35,20 +35,13 @@ impl Reference {
 }
 
 pub struct Args {
-    mode: Mode,
     bind: Ipv4Addr,
     port: u16,
-    destination: Destination,
     region: Region,
     secret: Option<Reference>,
 }
 
 impl Args {
-    #[must_use]
-    pub const fn mode(&self) -> Mode {
-        self.mode
-    }
-
     #[must_use]
     pub const fn bind(&self) -> Ipv4Addr {
         self.bind
@@ -57,11 +50,6 @@ impl Args {
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
-    }
-
-    #[must_use]
-    pub const fn destination(&self) -> Destination {
-        self.destination
     }
 
     #[must_use]
@@ -126,10 +114,8 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
     let (mode, destination) = (seen.mode.ok_or(Usage)?, seen.destination.ok_or(Usage)?);
     admitted(mode, destination).then_some(()).ok_or(Usage)?;
     Ok(Args {
-        mode,
         bind: seen.bind.unwrap_or(Ipv4Addr::LOCALHOST),
         port: seen.port.ok_or(Usage)?,
-        destination,
         region: seen.region.ok_or(Usage)?,
         secret: seen.secret,
     })
