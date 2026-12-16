@@ -4616,4 +4616,75 @@ mod first_use {
             peer.dir.finish();
         }
     }
+
+    #[test]
+    fn a_rollback_that_the_engine_skips_is_run_again_by_the_write_path() {
+        use rusqlite::hooks::TransactionOperation;
+
+        let peer = peer("a_skipped_rollback_is_run_again", 90, Durability::NoSync);
+        let armed = Arc::new(AtomicBool::new(false));
+        let rollbacks = Arc::new(AtomicUsize::new(0));
+        let (active, seen) = (Arc::clone(&armed), Arc::clone(&rollbacks));
+        let store = adopted(&peer, |connection| {
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    let AuthAction::Transaction { operation } = context.action else {
+                        return Authorization::Allow;
+                    };
+                    let skipped = active.load(Ordering::SeqCst)
+                        && match operation {
+                            TransactionOperation::Rollback => {
+                                seen.fetch_add(1, Ordering::SeqCst) == 0
+                            }
+                            TransactionOperation::Unknown => true,
+                            _ => false,
+                        };
+                    if skipped {
+                        Authorization::Ignore
+                    } else {
+                        Authorization::Allow
+                    }
+                }))
+                .expect("install the authorizer");
+        });
+        armed.store(true, Ordering::SeqCst);
+        let error = store
+            .put(peer.at, b"staged")
+            .expect_err("a skipped commit fails");
+        assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
+        let fault = store.fault().expect("the handle is quarantined");
+        assert_eq!(fault.step, "commit the payload", "{fault}");
+        assert_eq!(
+            rollbacks.load(Ordering::SeqCst),
+            2,
+            "the write path runs the skipped rollback again"
+        );
+        assert_eq!(
+            store.adopt(
+                peer.at,
+                open_file(&peer.path).expect("open a second connection")
+            ),
+            Err(OpenError::AlreadyOpen),
+            "the handle keeps the connection that the second rollback freed"
+        );
+        insert(&peer.connection, b"the peer writes behind the rollback");
+        assert_eq!(store.get(peer.at, &ContentHash::of(b"staged")), Ok(None));
+        drop((store, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
+    fn a_log_that_holds_bytes_at_0700_is_admitted() {
+        let peer = peer("a_log_that_holds_bytes_at_0700", 91, Durability::Full);
+        let log = sidecar(&peer.path, "-wal");
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o700)).expect("set the log to 0700");
+        let store = open(&peer.root);
+        assert_eq!(
+            store.get(peer.at, &ContentHash::of(B)),
+            Ok(Some(B.to_vec())),
+            "a log that holds bytes under its owner's write bit opens"
+        );
+        drop((store, peer.connection));
+        peer.dir.finish();
+    }
 }
