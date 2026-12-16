@@ -119,8 +119,8 @@ pub fn suite<R: AsRef<[bool]>>(cases: &[R], seed: u64) -> Option<Interval> {
         .iter()
         .map(|case| case.as_ref().iter().filter(|run| **run).count())
         .sum::<usize>();
-    let drawn = bootstrap(cases, seed)?;
     let wilson = over_cases(wide(passes), count, runs)?;
+    let drawn = bootstrap(cases, seed)?;
     Some(Interval {
         lower: drawn.lower.min(wilson.lower),
         upper: drawn.upper.max(wilson.upper),
