@@ -3,9 +3,10 @@
 //!
 //! A case runs a store's workload in two processes under the sync-fault library. The first process makes
 //! the store and commits. In the `Dirty` and `Clean` cases the selected put returns an error when its
-//! commit's log sync fails, and the process ends with its handle open. The second process opens the store
-//! and puts. The case then builds the image a power loss leaves and reads every acknowledged put through
-//! the store's own `open` of that image.
+//! commit's log sync fails. The process then ends with its handle open, or in one scenario closes its
+//! handle while the device still fails. The second process opens the store and puts. The case then builds
+//! the image a power loss leaves and reads every acknowledged put through the store's own `open` of that
+//! image.
 //!
 //! Each case asserts the stores' promise: the image opens, and every put that answered `Ok` is present.
 //!
@@ -32,11 +33,12 @@ enum Pages {
 }
 
 /// `Span` selects how long the device fails: for one sync call, or from that call to the first process's
-/// end.
+/// end. With `RestThenClose` the first process also closes its handle and exits cleanly.
 #[derive(Clone, Copy, PartialEq)]
 enum Span {
     Call,
     Rest,
+    RestThenClose,
 }
 
 /// `put` identifies the commit whose log sync the harness targets in the `store` workload.
@@ -138,15 +140,21 @@ impl Case {
         } else {
             "drop"
         };
-        let shape = if scenario.span == Span::Rest && fail > 0 {
+        let shape = if scenario.span != Span::Call && fail > 0 {
             "rest"
         } else {
             "once"
+        };
+        let exit = if scenario.span == Span::RestThenClose {
+            "clean"
+        } else {
+            "kill"
         };
         let settings = [
             ("SYNCFAULT_FAIL", fail.to_string()),
             ("SYNCFAULT_DATA", data.to_owned()),
             ("SYNCFAULT_SHAPE", shape.to_owned()),
+            ("SYNCFAULT_EXIT", exit.to_owned()),
         ];
         self.process("first", &settings);
         let acks = self.text("acks");
@@ -387,6 +395,13 @@ scenario!(
     "records-idle",
     "m7",
     Call
+);
+scenario!(
+    record_store_opens_where_the_failed_process_closed_its_handle,
+    behind_the_second_process,
+    "records-idle",
+    "m7",
+    RestThenClose
 );
 scenario!(
     record_store_opens_behind_the_next_handles_close,
