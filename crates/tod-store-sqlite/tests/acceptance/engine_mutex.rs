@@ -2,19 +2,14 @@
 //! function in `.init_array` installs the counting method ahead of `main`. On every other target `entries()`
 //! returns `None`.
 
-/// The variable that lists waived arm keys separated by commas.
-pub const WAIVED_ARMS: &str = "TOD_P1_WAIVED_ARMS";
-
 /// Whether a comma-separated field of `TOD_P1_WAIVED_ARMS`, trimmed, equals `key`.
 #[cfg_attr(
     target_os = "linux",
-    allow(
-        dead_code,
-        reason = "the record store's cases judge no arm by this list on Linux"
-    )
+    allow(dead_code, reason = "unused by the record store on Linux")
 )]
 pub fn waives(key: &str) -> bool {
-    std::env::var(WAIVED_ARMS).is_ok_and(|keys| keys.split(',').any(|listed| listed.trim() == key))
+    std::env::var("TOD_P1_WAIVED_ARMS")
+        .is_ok_and(|keys| keys.split(',').any(|listed| listed.trim() == key))
 }
 
 #[cfg(target_os = "linux")]
@@ -118,7 +113,7 @@ macro_rules! engine_count {
             panic!(concat!(
                 "TOD_P1_WAIVED_ARMS does not list the key engine-count: ",
                 $case,
-                ": the count of the engine's mutex entries: the count stands on Linux targets alone"
+                ": the count of the engine's mutex entries"
             ));
         }
     };

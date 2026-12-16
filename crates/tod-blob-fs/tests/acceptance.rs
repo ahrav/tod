@@ -48,8 +48,7 @@ mod acceptance {
                         eprintln!($line);
                     } else {
                         panic!(
-                            "{} does not list the key {}: {}",
-                            crate::engine_mutex::WAIVED_ARMS,
+                            "TOD_P1_WAIVED_ARMS does not list the key {}: {}",
                             $key,
                             $line.trim_start_matches("passed over: ")
                         );
