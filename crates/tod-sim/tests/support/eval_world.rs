@@ -223,6 +223,7 @@ pub enum RowFault {
     ScanFails(PortError),
     Get(Record),
     ScanAdds(Record),
+    ScanReversed,
 }
 
 pub struct Rows<'a> {
@@ -269,6 +270,11 @@ impl RecordStore for Rows<'_> {
             RowFault::ScanAdds(record) => {
                 let mut rows = self.inner.scan(kind)?;
                 rows.push(Versioned::new(record.clone(), 1));
+                Ok(rows)
+            }
+            RowFault::ScanReversed => {
+                let mut rows = self.inner.scan(kind)?;
+                rows.reverse();
                 Ok(rows)
             }
             _ => self.inner.scan(kind),

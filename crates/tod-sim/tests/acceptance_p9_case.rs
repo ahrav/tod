@@ -504,6 +504,11 @@ mod acceptance {
                     let refused = call(RowFault::ScanAdds(row), &quiet, &ATLAS);
                     assert_eq!(refused, Err(RecordError::BadRow));
                 }
+                let mut pairs = scanned.windows(2);
+                let rises = pairs.all(|pair| pair[0].record().key() < pair[1].record().key());
+                assert!(rises, "the store's scan rises");
+                let reversed = call(RowFault::ScanReversed, &quiet, &ATLAS);
+                assert_eq!(reversed, Err(RecordError::BadRow));
                 let unfinished = RowFault::Get(Record::Task(world.task(other)));
                 let unread = world.blobs(&quiet);
                 let refused = recorded_with(&world, unfinished, &unread, other, (&ATLAS, &ROOM));
