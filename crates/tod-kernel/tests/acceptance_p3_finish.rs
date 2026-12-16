@@ -953,6 +953,8 @@ mod acceptance {
             );
             let walks = probe.reads_of(&IndexEntry::ResultOf(finding));
             assert_eq!(walks, 2, "the conflict starts a fresh judgment");
+            let plans = probe.reads_of(&IndexEntry::OperationTask(lease.task));
+            assert_eq!(plans, 2, "the conflict runs the finish's plan again");
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
             let commits = commits.lock().unwrap();
             let [commit] = &commits[..] else {
