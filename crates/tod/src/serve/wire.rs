@@ -7,7 +7,7 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::model_access::InMemoryModelAccess;
-use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
@@ -110,7 +110,15 @@ fn open(
     Ok((opened, entropy))
 }
 
+const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
+
 fn registered(opened: &Opened) -> Result<(), Reason> {
+    let sources = opened
+        .records
+        .records_with(&IndexEntry::Source, None, SOURCES);
+    if !sources.is_ok_and(|sources| sources.len() == 1) {
+        return Err(Reason::Stores);
+    }
     let found = |key: &Key| match opened.records.get(key) {
         Ok(Some(row)) => Ok(row.into_record()),
         _ => Err(Reason::Stores),

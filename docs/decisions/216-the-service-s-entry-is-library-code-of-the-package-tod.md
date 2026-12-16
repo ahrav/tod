@@ -38,8 +38,9 @@ directory during the start moves no write. It makes `var` and `var/tod` ahead of
 the `starting` write, since the health file stands in `var/tod`; a root where they cannot be made ends the start
 at status 1 with no file written. A random device that does not open ends the start `unhealthy` with the reason
 `stores`. After the set-up, whose open checks that the blob store's handle holds its root's descriptor, the
-start reads the registration on every start and writes nothing: the cursor of the source `intake` and the scope
-it names stand; the scope is not the store's own row, is well formed and has no parent; the two share the
+start reads the registration on every start and writes nothing: the cursor of the source `intake` is the record
+store's one source cursor, and it and the scope it names stand; the scope is not the store's own row, is well
+formed and has no parent; the two share the
 compartment of the scope's id, the scope holds a read grant on it, and the blob of no bytes reads back from it
 through the handle the worker uses. Where a read fails the start ends `unhealthy` with the reason `stores`, and
 the root keeps its bytes for a person to read.

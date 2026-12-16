@@ -2495,6 +2495,50 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         refused(&case);
         case.finish();
     }
+
+    #[test]
+    fn a_second_registered_source_ends_the_start_unhealthy_until_its_cursor_is_removed() {
+        use tod_core::ports::record_store::RecordKind;
+        use tod_core::records::{SourceCursor, SourceId};
+        let case = Case::new("serve-second-source");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&case.layout(), &clock);
+        let scope = support::registered(&records);
+        let other = SourceId::new("other").expect("a source");
+        let (compartment, at) = (CompartmentId::of(scope), Timestamp::from_millis(START));
+        let cursor = SourceCursor::new(other.clone(), 60_000, scope, compartment, at);
+        records
+            .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent))
+            .expect("the planted cursor");
+        let rows =
+            |records: &dyn RecordStore| RecordKind::ALL.map(|kind| support::rows(records, kind));
+        let planted = rows(&records);
+        let cursors = support::rows(&records, RecordKind::SourceCursor);
+        assert_eq!(cursors.len(), 2, "the intake's cursor and the planted one");
+        drop(records);
+        refused(&case);
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(
+            rows(&records),
+            planted,
+            "the refused start writes no record"
+        );
+        drop(records);
+        let file = case.layout().data().join("records");
+        let connection = rusqlite::Connection::open(file.join(tod_store_sqlite::FILE_NAME));
+        let removed = connection.expect("a connection of the case").execute(
+            "DELETE FROM record WHERE kind = ?1 AND key = ?2",
+            rusqlite::params![
+                RecordKind::SourceCursor.code(),
+                Key::SourceCursor(other).to_bytes()
+            ],
+        );
+        assert_eq!(removed.expect("the delete"), 1, "the planted cursor's row");
+        assert_eq!(start(&case), 0);
+        assert_eq!(support::status(&case.layout()).0, "healthy");
+        case.finish();
+    }
 }
 
 mod the_guard_of_a_test_child {

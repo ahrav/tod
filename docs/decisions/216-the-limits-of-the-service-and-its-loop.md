@@ -20,6 +20,11 @@ Beside them:
   strands the root until a person removes one; a `data` that stands and fails to open is opened again by the next
   start, whatever the count.
 - A second process over one root is unguarded (CQ-17 of the catalog of `tod serve`).
+- The worker claims each claimable task of its record store, whatever source bound it, so every start requires
+  `intake` to be the store's one registered source: a root whose record store holds a second source cursor ends
+  the start `unhealthy` with the reason `stores`, before the worker is built. The read holds for the cursors that
+  stand at the start, and a job with a source of its own takes a record store of its own until a later ticket
+  scopes claims to a job.
 - The start line's write is pending while standard output blocks. A process that ends in that time ends without
   the line, and a caller that holds standard output's lock across the entry delays the first step by one idle
   period and the line until it releases the lock.
