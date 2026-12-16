@@ -10,9 +10,10 @@ repeat with that answer, and past the bound the repeat answers the kernel's own 
 the two mints and `jobs` run once, as before: `jobs` checks no version and answers no `Contended`, and a wait
 that settles between `jobs` and `begin_run` is judged again inside `begin_run`.
 
-The reason: since ticket 174 a settlement of a wait of a running task puts the task's row (row C11 of
-`174-one-stored-bit-on-the-task-turns-a-park-behind-a-settlement.md`), so `wake_context` answers `Contended`
-where the settlement lands between its read of the task and its version check (row C14). The waking pass called
+The reason: since ticket 174 a settlement of a wait of a running task whose woken bit is clear puts the task's
+row and sets the bit (row C11 of `174-one-stored-bit-on-the-task-turns-a-park-behind-a-settlement.md`), so
+`wake_context` answers `Contended` where that put lands between its read of the task and its version check (row
+C14). The waking pass called
 `wake_context` once, and `begin_run`, which reads the wake context again for the checkpoint, once. Such a
 settlement ended the wake `NotStarted`, and the task stayed `Running` under its lease with no run until the
 lease expired, up to one term of 30,000 ms. Both calls are repeated because both reach the same one-pass read; a
@@ -20,20 +21,33 @@ repeat of `wake_context` alone leaves the same window open inside `begin_run`. A
 a `Contended` answer of its inner read comes ahead of its blob put and its commit, and the first committed
 checkpoint of a run stands. `begin_run` answers `Contended` at one more place, behind its blob put and its
 commit, where the store refuses the commit on the checkpoint's key and a second read finds no checkpoint; a repeat
-from there puts and commits again under the same id. A repeat of the whole waking pass would also repeat the
-destination lookups of `reconcile_task`, two id draws and the sandbox probes of `jobs`.
+from there puts and commits again under the same id, and it can leave one more blob that no entry names, since
+only equal bytes in one compartment make one blob. Where the store refuses that commit at every call, the pass
+makes eight blob puts and eight refused commits. The waking pass meets the two other `Contended` answers of
+`begin_run` only past their premises. Its lease read answers `Contended` where the token it reads differs from
+the lease's and the fence then finds them equal; the pass's lease comes from the same wake's claim and tokens
+only rise, so a moved token answers `LeaseLost`. The admission of a stored checkpoint, which takes up to eight
+snapshots of its own, runs where a checkpoint of the task stands at the run's id; the pass mints that id just
+ahead of `begin_run`, and every `Contended` exit of `begin_run` leaves no checkpoint at its key. The eight calls
+bound the calls of `begin_run`, and the admission's snapshots inside one call keep the admission's own bound. A
+repeat of the whole waking pass would also repeat the destination lookups of `reconcile_task`, two id draws and
+the sandbox probes of `jobs`.
 
 What a repeat costs, on a context of one scope and one page for each part: a repeat of `wake_context` makes 3
 point reads (the task, its scope, and the task again at the check that finds it moved) and 3 page reads (the
 operations, the waits and the pending events), and a repeat of `begin_run` makes 5 point reads (its lease read
 and its lookup of the run's checkpoint ahead of those of its `wake_context`) and 3 page reads. These counts hold
-where the task's row moved: the check stops at the task. Where the task's row holds and only its scope's row
-moved, the check reads the scope again as well, and each repeat makes one point read more, 4 and 6. A repeat
-reads the whole context again, so on a larger context its page reads grow with the rows of each part, at most 64
-rows a page, and its point reads with the scopes of the chain. A repeat that fails inside the context read
-commits nothing and puts no blob, and the two mints and the probes of `jobs` stand outside the repeated calls. A
-settlement moves the task's row once, since a second settlement finds the bit set, so one settlement costs one
-repeat; a cancel or a put of a scope row costs one each. Past the bound the wake ends `NotStarted`, as every
+where the task's row moved: the check stops at the task. They are the reads of the attempt that fails, which the
+first case counts as the pass's reads beyond those of an uncontended twin. The figures that follow are read from
+the code, and no case counts them. Where the task's row holds and only its scope's row moved, the check reads the
+scope again as well, and each repeat makes one point read more, 4 and 6. A repeat reads the whole context again,
+so on a larger context its page reads grow with the rows of each part, at most 64 rows a page and one page more
+where a part ends on a full page, and its point reads with the scopes of the chain. A repeat that fails inside
+the context read commits nothing and puts no blob, and the two mints and the probes of `jobs` stand outside the
+repeated calls. A settlement puts the task's row where it finds the bit clear, and a second settlement finds the
+bit set, so the settlements of one wake cost one repeat at most, and that one only where the put lands between a
+read of the task and the check; a cancel or a put of a scope row in that window costs one each. Past the bound
+the wake ends `NotStarted`, as every
 failed step of the waking pass does: the worker leaves the task `Running` under its lease, and while no cancel
 and no claim of another handle moves it, the task is listed one millisecond past its expiry. The relay's
 answer to a run's own request of its wake context is unchanged: a `Contended` read is answered busy, and the run
@@ -57,12 +71,13 @@ task is `Running` with its bit set under the claim's token and expiry, that the 
 is submitted and that the next pass relays the run's read. It also asserts that the pass made the point reads,
 page reads, commit attempts and blob puts of the same wake with no settlement inside its pass, the wait settled
 ahead of the pass in the first leg and left open in the second, plus the reads of one repeat and no commit attempt
-or blob put of its own. `acceptance::p5::waking_read_contended_eight_times_ends_the_wake`
+or blob put of its own; `jobs` reads the call note of each open wait, so each twin holds the wait in the state
+that `jobs` finds in its leg. `acceptance::p5::waking_read_contended_eight_times_ends_the_wake`
 has another handle put the task's row behind the first read of it by each call of the worker's own
 `wake_context`, eight times: the pass answers `Ended(NotStarted)` after 16 reads of the row, the row is equal
 but for its version, which moved by eight, the worker's store saw no commit attempt, no run was submitted and no
 stop called, and a later pass starts the run once the task is listed one millisecond past its expiry. What no
 case observes: eight contended calls of `begin_run`, an answer of `begin_run` other than `Contended` that ends its
-repeat, a `Contended` answer of `begin_run` behind its own checkpoint write, and the count of id draws of a waking
-pass that repeats. The landed case `acceptance::p5::failed_waking_read_ends_the_wake` holds that a failed read of
+repeat, a `Contended` answer of `begin_run` behind its own checkpoint write, the reads of a repeat behind a moved
+scope or on a larger context, and the count of id draws of a waking pass that repeats. The landed case `acceptance::p5::failed_waking_read_ends_the_wake` holds that a failed read of
 the worker's own `wake_context` ends the wake with no repeat.

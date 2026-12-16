@@ -2328,6 +2328,8 @@ mod acceptance {
                     world.rig.put(Record::Event(event));
                 }
                 let wake = world.rig.kernel.wake_context(task).unwrap();
+                let bound = wake.pending_events.len();
+                assert_eq!(bound, count + 1, "the goal event and {count} bound events");
                 RunReply::WakeContext(wake).fits_one_frame()
             };
             let ceiling = MAX_FRAME_BODY_LEN / 16 + 1;
