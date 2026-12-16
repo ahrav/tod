@@ -1334,6 +1334,23 @@ mod acceptance {
             assert_eq!(fx.note(id), None, "status writes no note");
             assert_eq!(fx.kernel.claim(expired), Err(KernelError::RestartBound));
             let recorded = vec![standing(expired, true)];
+            let note = Key::Note(id);
+            let rows = (fx.row(expired), fx.rig.row(&note));
+            let before = snapshot(fx.rig.observer());
+            let (status, calls) = fx.measured(|| fx.kernel.status().unwrap());
+            let what = "a reading that finds the stand's note";
+            assert_eq!(restarts_of(&status.alerts), recorded, "{what} lists it");
+            assert_eq!(
+                (calls.commits, calls.puts),
+                (vec![], vec![]),
+                "{what} attempts no commit and puts no blob"
+            );
+            assert_eq!(
+                (fx.row(expired), fx.rig.row(&note)),
+                rows,
+                "{what} leaves the task row at its version and the note as written"
+            );
+            assert_eq!(snapshot(fx.rig.observer()), before, "{what}");
             assert_eq!(fx.restart_alerts(), recorded, "recorded behind the refusal");
             let past = last.expires_at.as_millis() + fx.draw(1, 1_000);
             fx.rig.observer().set(Timestamp::from_millis(past));
