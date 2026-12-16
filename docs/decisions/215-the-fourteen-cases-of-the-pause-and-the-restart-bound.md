@@ -78,5 +78,7 @@ it gives a row of the store's own shape with its version.
 The fix of the seek's cursor added two cases beside case 14, on its listing:
 `seeking_passes_claim_behind_a_full_page_whose_last_task_renews_after_its_refusal` and
 `seeking_passes_claim_behind_a_full_page_whose_last_task_renews_inside_its_claim`. Each plants one renewal of the
-page's last task inside the first pass and reads the pending task claimed at the second pass.
-`215-the-seek-s-cursor-is-the-page-s-own-last-pair.md` states what they hold and how each read on #82's seek.
+page's last task inside the first pass and reads the pending task claimed at the second pass. A third case on that
+listing, `seeking_passes_claim_behind_a_full_page_whose_last_task_is_cancelled_in_the_pass`, plants one cancel of
+that task inside the first pass and reads the same.
+`215-the-seek-s-cursor-is-the-page-s-own-last-pair.md` states what the three hold and how each reads on #82's seek.
