@@ -272,12 +272,13 @@ mod tests {
             "{message}"
         );
         let both = "[\"store-sqlite\", \"blob-fs\"]";
-        let defaults = "[\"store-sqlite\", \"blob-fs\", \"intake-spool\", \"runner-child\", \"host-os\", \"destination-file\"]";
+        let defaults =
+            "[\"store-sqlite\", \"blob-fs\", \"intake-spool\", \"host-os\", \"destination-file\"]";
         let literal = manifest
             .replace(both, "['blob-fs', 'store-sqlite']")
             .replace(
                 defaults,
-                "['blob-fs', 'store-sqlite', 'intake-spool', 'runner-child', 'host-os', 'destination-file']",
+                "['blob-fs', 'store-sqlite', 'intake-spool', 'host-os', 'destination-file']",
             )
             .replace("name = \"hot_bytes\"", "name = 'hot_bytes'");
         assert_eq!(literal.matches("'store-sqlite'").count(), 4, "{literal}");

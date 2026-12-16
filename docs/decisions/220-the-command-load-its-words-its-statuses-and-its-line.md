@@ -20,8 +20,10 @@ each figure is a JSON number. A value that is not finite and above zero, or a li
 than the load's names, prints `"figures":{}` and `"error":"reading"` in its place. A load whose run fails prints
 `"figures":{}` and one error word of a fixed set, which holds no path:
 
-- `directory`: making or removing the load's directory, or a run's directory inside it, failed.
-- `workload`: the workload, its set-up or a read of its store returned an error.
+- `directory`: making or removing the load's own directory, which `load::within` makes, failed.
+- `workload`: the workload, its run directory inside the load's directory, its set-up or a read of its store
+  returned an error. The drivers return one text for every failure, so a failure to make or remove a driver's run
+  directory reads `workload`, and so does the same failure of `load concurrent`'s run directory.
 - `reading`: the bench's own acceptance refused the run's reading, or a value is not finite and above zero.
 - `stalled`: `load concurrent` stopped stepping while its store held fewer than 300 events `Handled` and 300
   tasks `Done`.

@@ -1,9 +1,6 @@
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Load {
@@ -77,18 +74,13 @@ impl From<io::Error> for Word {
 
 #[must_use]
 pub fn line(load: Load, figures: &Result<Vec<Figure>, Word>) -> String {
-    let names = load.figures();
-    let taken = figures.as_ref().map_err(|word| *word).and_then(|figures| {
-        let whole = figures.len() == names.len()
-            && figures.iter().all(|figure| match figure {
-                Figure::Count(_) => true,
-                Figure::Value(value) => value.is_finite() && *value > 0.0,
-            });
-        whole.then_some(figures).ok_or(Word::Reading)
-    });
-    let load = load.name();
-    match taken {
-        Ok(figures) => {
+    let (names, load) = (load.figures(), load.name());
+    let bounded = |figure: &Figure| match figure {
+        Figure::Count(_) => true,
+        Figure::Value(value) => value.is_finite() && *value > 0.0,
+    };
+    let word = match figures {
+        Ok(figures) if figures.len() == names.len() && figures.iter().all(bounded) => {
             let fields: Vec<String> = names
                 .iter()
                 .zip(figures)
@@ -98,13 +90,12 @@ pub fn line(load: Load, figures: &Result<Vec<Figure>, Word>) -> String {
                 })
                 .collect();
             let fields = fields.join(",");
-            format!(r#"{{"v":1,"load":"{load}","figures":{{{fields}}}}}"#)
+            return format!(r#"{{"v":1,"load":"{load}","figures":{{{fields}}}}}"#);
         }
-        Err(word) => {
-            let word = word.word();
-            format!(r#"{{"v":1,"load":"{load}","figures":{{}},"error":"{word}"}}"#)
-        }
-    }
+        Ok(_) => Word::Reading.word(),
+        Err(word) => word.word(),
+    };
+    format!(r#"{{"v":1,"load":"{load}","figures":{{}},"error":"{word}"}}"#)
 }
 
 pub const FALLBACK: &str = "/var/tmp";
@@ -117,31 +108,14 @@ pub fn parent(tmpdir: Option<OsString>) -> PathBuf {
     named.unwrap_or_else(|| PathBuf::from(FALLBACK))
 }
 
-pub fn within<T, E: From<io::Error>>(
-    parent: &Path,
-    run: impl FnOnce(&Path) -> Result<T, E>,
-) -> Result<T, E> {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    let nanos = since.map_err(io::Error::other)?.as_nanos();
-    let dir = parent.join(format!("tod-{}-{nanos}", std::process::id()));
-    DirBuilder::new().mode(0o700).create(&dir)?;
-    let made = fs::symlink_metadata(&dir)?;
-    if !made.is_dir() || made.mode() & 0o777 != 0o700 {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
-    }
-    let found = run(&dir)?;
-    fs::remove_dir(&dir)?;
-    Ok(found)
-}
-
 #[cfg(all(
     feature = "intake-spool",
     feature = "host-os",
     feature = "destination-file"
 ))]
 pub use workloads::{
-    ARRIVALS, KIND, STALL, burst, burst_figures, concurrent, growth, growth_figures, host_clock,
-    recovery, recovery_figures, run, set_up,
+    ARRIVALS, KIND, STALL, burst_figures, concurrent, growth, growth_figures, host_clock,
+    open_on_host, recovery_figures, run, set_up, within,
 };
 
 #[cfg(all(
@@ -151,8 +125,12 @@ pub use workloads::{
 ))]
 mod workloads {
     use std::collections::BTreeSet;
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use tod_core::ports::clock::Clock;
     use tod_core::ports::entropy::Entropy;
@@ -165,19 +143,45 @@ mod workloads {
     use tod_kernel::{EndCause, PassKind};
     use tod_store_sqlite::{HostClock, system_clock};
 
-    use super::{Figure, Load, Word, line, within};
+    use super::{Figure, Load, Word, line};
     use crate::serve::Stops;
     use crate::serve::layout::{Layout, SINK, SPOOL};
     use crate::serve::run::{Stepped, Stepper};
     use crate::serve::setup::{self, Opened};
     use crate::serve::stop::Stop;
     use crate::serve::wire::{self, Fixed};
-    use crate::stores::{ENGINE_SUFFIXES, Scratch, Unremoved};
+    use crate::stores::{self, Scratch, Unremoved};
     use crate::{Footprint, MEASURED, footprint, measured_line, mix};
 
     pub const ARRIVALS: usize = 300;
     pub const STALL: usize = 64;
     pub const KIND: &str = "load.concurrent";
+
+    pub fn within<T, E: From<io::Error>>(
+        parent: &Path,
+        run: impl FnOnce(&Path) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let nanos = since.map_err(io::Error::other)?.as_nanos();
+        let dir = parent.join(format!("tod-{}-{nanos}", std::process::id()));
+        let uid = stores::run_user()?;
+        if let Some((_, kind)) = stores::refused(&dir, &dir, uid) {
+            return Err(io::Error::from(kind).into());
+        }
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let made = fs::symlink_metadata(&dir)?;
+        if made.is_dir() && made.uid() == uid && made.mode() & 0o777 != 0o700 {
+            fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+        }
+        let now = fs::symlink_metadata(&dir)?;
+        let same = (now.dev(), now.ino(), now.uid()) == (made.dev(), made.ino(), uid);
+        if !now.is_dir() || !same || now.mode() & 0o777 != 0o700 {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        let found = run(&dir)?;
+        fs::remove_dir(&dir)?;
+        Ok(found)
+    }
 
     #[must_use]
     pub fn run(load: Load, parent: &Path) -> String {
@@ -190,7 +194,7 @@ mod workloads {
         line(load, &figures)
     }
 
-    pub fn burst(dir: &Path) -> Result<Vec<Figure>, Word> {
+    fn burst(dir: &Path) -> Result<Vec<Figure>, Word> {
         burst_figures(&crate::burst::reading(dir).map_err(|_| Word::Workload)?)
     }
 
@@ -204,7 +208,7 @@ mod workloads {
         taken.then_some(figures).ok_or(Word::Reading)
     }
 
-    pub fn recovery(dir: &Path) -> Result<Vec<Figure>, Word> {
+    fn recovery(dir: &Path) -> Result<Vec<Figure>, Word> {
         recovery_figures(&crate::recovery::reading(dir).map_err(|_| Word::Workload)?)
     }
 
@@ -253,9 +257,14 @@ mod workloads {
         steps(&set_up(root, store_clock)?)
     }
 
-    fn concurrent_in(dir: &Path) -> Result<Vec<Figure>, Word> {
-        let run = Scratch::new(dir, Load::Concurrent.name())?;
+    pub fn open_on_host(dir: &Path) -> Result<(Scratch, Opened), Word> {
+        let run = Scratch::new(dir, Load::Concurrent.name()).map_err(|_| Word::Workload)?;
         let opened = set_up(run.path(), &host_clock())?;
+        Ok((run, opened))
+    }
+
+    fn concurrent_in(dir: &Path) -> Result<Vec<Figure>, Word> {
+        let (run, opened) = open_on_host(dir)?;
         let key = Key::SourceCursor(setup::source());
         let Ok(Some(Record::SourceCursor(cursor))) = opened
             .records
@@ -264,14 +273,13 @@ mod workloads {
         else {
             return Err(Word::Workload);
         };
-        let figures = steps(&opened);
+        let figures = steps(&opened)?;
         drop(opened);
-        let figures = figures?;
-        removed(&run, cursor.compartment).map_err(|_| Word::Directory)?;
+        removed(&run, cursor.compartment).map_err(|_| Word::Workload)?;
         Ok(figures)
     }
 
-    fn steps(opened: &Opened) -> Result<Vec<Figure>, Word> {
+    fn append(opened: &Opened) -> Result<(), Word> {
         let (source, seed) = (setup::source(), footprint::SEED);
         let kind = EventKind::new(KIND).map_err(|_| Word::Workload)?;
         for event in &mix::events(seed)[..ARRIVALS] {
@@ -281,6 +289,12 @@ mod workloads {
             let appended = opened.spool.append(&source, &arrival);
             appended.map_err(|_| Word::Workload)?;
         }
+        Ok(())
+    }
+
+    fn steps(opened: &Opened) -> Result<Vec<Figure>, Word> {
+        append(opened)?;
+        let source = setup::source();
         let fixed = Fixed::default();
         let entropy = OsEntropy::system().map_err(|_| Word::Workload)?;
         let clock = Arc::new(OsClock::system());
@@ -289,9 +303,9 @@ mod workloads {
         let mut stepper = Stepper::new(ports, worker);
         let records = &*opened.records;
         let (mut finished, mut idle, mut oldest) = (0, 0, 0);
+        let end = PassKind::Ended(EndCause::Finished);
         while finished < ARRIVALS && idle < STALL {
             let stepped = stepper.step();
-            let end = PassKind::Ended(EndCause::Finished);
             finished += usize::from(matches!(&stepped, Stepped::Passed(pass) if pass.did == end));
             idle = if stepped.idle() { idle + 1 } else { 0 };
             let summary = records.pending_event_summary(&source);
@@ -326,11 +340,8 @@ mod workloads {
     fn removed(run: &Scratch, compartment: CompartmentId) -> Result<(), Unremoved> {
         let layout = Layout::new(run.path());
         let spool = layout.data.join(SPOOL);
-        let base = tod_intake_spool::FILE_NAME;
-        let suffixes = std::iter::once("").chain(ENGINE_SUFFIXES);
-        let mut files: Vec<PathBuf> = suffixes
-            .map(|suffix| spool.join(format!("{base}{suffix}")))
-            .collect();
+        let mut files: Vec<PathBuf> =
+            stores::engine_files(&spool, tod_intake_spool::FILE_NAME).collect();
         files.extend([
             spool.join(tod_intake_spool::LOCK_FILE),
             layout.data.join(SINK),

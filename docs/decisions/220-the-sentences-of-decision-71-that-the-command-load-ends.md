@@ -11,11 +11,12 @@ Each is quoted and ends here; the landed file keeps its bytes.
   line names, and a load's stores stand under the directory that `load::within` makes under `TMPDIR` or
   `/var/tmp`, which `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` states.
 - "The `tod` binary target and the test `acceptance_p8` require the two store features of the package": the binary
-  target requires `blob-fs`, `store-sqlite`, `intake-spool`, `host-os` and `destination-file`, the features of the
-  burst driver and of the service's set-up, and so do the test `acceptance_p8`, which starts the built binary,
-  and the new test `load`. The manifest test of `crates/tod/src/lib.rs` reads the bench tables' lists by their
-  text, and the three lists keep `blob-fs` ahead of `store-sqlite`, so its pins stand. The modules `cli`,
-  `operator`, `render` and the pure parts of `load` build without the store features.
+  target requires `intake-spool`, `host-os` and `destination-file`, the features of the burst driver and of the
+  service's set-up, and `intake-spool` turns on both store features. The test `acceptance_p8`, which starts the
+  built binary, and the new test `load` require the same three. The manifest test of `crates/tod/src/lib.rs`
+  reads the bench tables' lists by their text, which none of the three lists matches, so the comment of the
+  manifest that kept the two store features in the other order leaves with them. The modules `cli`, `operator`,
+  `render` and the part of `load` that no feature gates build without the store features.
 
 The rustdoc of `operator::run` keeps its sentence "The fixed worker id is enough because no command claims a
 lease": `operator::run` takes a `cli::Command`, which holds the four operator commands alone, and none of them

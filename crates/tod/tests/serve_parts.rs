@@ -336,10 +336,19 @@ mod sv_02_args_refused_line {
                     .iter()
                     .any(|call| line.contains(call))
                 {
-                    let read = |name: &&&str| line.contains(&format!("env::var_os(\"{name}\")"));
-                    match NAMES.iter().find(read) {
-                        Some(name) => _ = named.insert(*name),
-                        None => reads.push(format!("{path}:{at}: {line}")),
+                    let mut rest = line.to_owned();
+                    for name in NAMES {
+                        let read = format!("std::env::var_os(\"{name}\")");
+                        if rest.contains(&read) {
+                            named.insert(name);
+                            rest = rest.replace(&read, "");
+                        }
+                    }
+                    if ["env::", "use std::env"]
+                        .iter()
+                        .any(|call| rest.contains(call))
+                    {
+                        reads.push(format!("{path}:{at}: {line}"));
                     }
                 }
             }

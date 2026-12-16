@@ -165,7 +165,7 @@ pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     check_private_root(root).map(drop)
 }
 
-fn run_user() -> io::Result<u32> {
+pub(crate) fn run_user() -> io::Result<u32> {
     let (read, _) = io::pipe()?;
     Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
 }
@@ -350,7 +350,7 @@ impl Scratch {
     }
 }
 
-fn refused<'a>(path: &'a Path, root: &Path, uid: u32) -> Option<(&'a Path, ErrorKind)> {
+pub(crate) fn refused<'a>(path: &'a Path, root: &Path, uid: u32) -> Option<(&'a Path, ErrorKind)> {
     let chain: Vec<&Path> = path.ancestors().skip(1).collect();
     chain.into_iter().rev().find_map(|dir| {
         let above = !dir.starts_with(root);
@@ -371,7 +371,7 @@ fn closed(owner: u32, mode: u32, above: bool, uid: u32) -> bool {
 
 pub(crate) const ENGINE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
-fn engine_files(dir: &Path, base: &str) -> impl Iterator<Item = PathBuf> {
+pub(crate) fn engine_files(dir: &Path, base: &str) -> impl Iterator<Item = PathBuf> {
     let suffixes = std::iter::once("").chain(ENGINE_SUFFIXES);
     suffixes.map(move |suffix| dir.join(format!("{base}{suffix}")))
 }

@@ -11,8 +11,11 @@ runs the command as the superuser with no directory argument, so its loads stand
 of mode 1777. `tod::load::within(parent, run)` is the function that makes the directory and removes it. It makes
 `<parent>/tod-<process id>-<nanoseconds since the Unix epoch>` with mode 0700 by `DirBuilder::create`, which
 fails where the name exists, so it adopts no directory that another process or an earlier run left at the name,
-and reads the new name with no link followed: it requires a directory at mode 0700 in its permission bits and
-refuses any other with `PermissionDenied`. It then calls `run` with the path. After `run` returns `Ok`, it removes
+and reads the new name with no link followed. Where the process's umask took a bit of the mode, it sets mode
+0700 by path, which follows a link at the name, and reads the name again: it requires a directory with the same
+device and inode at mode 0700 in its permission bits and refuses any other with `PermissionDenied`. Under the
+deployment's parent, whose sticky bit keeps every other account from renaming or removing the new entry, the name
+holds the directory that the create made. It then calls `run` with the path. After `run` returns `Ok`, it removes
 the directory by `fs::remove_dir`, which walks nothing and fails where the directory still holds an entry; after
 an error of `run`, and after a failed removal, the directory stays where it is, at mode 0700, with what the run
 left in it. A load writes under that directory alone.
@@ -26,12 +29,13 @@ makes a `Scratch` named `concurrent` for the service's layout and removes that l
 burst driver removes its spool and its stores. The removal of a `Scratch` reads each directory above the scratch
 root and passes one that a group or another user can write only where its sticky bit is set, so a load under a
 parent of mode 1777 measures and its directory is gone, and a load under a parent of mode 0777 fails at the
-drivers' removal and leaves its directory with the driver's run inside.
+removal of its run directory, prints `workload`, and leaves its directory with the run inside.
 
 The cases of `ld_4_private_directory` in `crates/tod/tests/load.rs` hold the rule: the parent's table of
 `TMPDIR` values; a failed run under a parent of mode 1777 leaves one more entry, named for the process and a
 nanosecond reading between two readings of the case, at mode 0700 with its file; a measured run leaves the
 parent's listing as it found it, and a run that leaves an entry in the directory fails with `directory` and keeps
-the entry and its bytes. The built binary's cases of `ld_3_one_line_and_status` hold the listing of a parent of
-mode 1777 and of the working directory unchanged across each measured load, and one more entry at mode 0700
-under a parent of mode 0777 after a failed `load recovery`.
+the entry and its bytes; `load recovery` under the umask 0777 measures and leaves the parent as it found it. The
+built binary's cases of `ld_3_one_line_and_status` hold the listing of a parent of mode 1777 and of the working
+directory unchanged across each measured load, and one more entry at mode 0700 under a parent of mode 0777 after
+each failed `load recovery` and `load concurrent`.

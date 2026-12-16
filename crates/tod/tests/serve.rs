@@ -218,7 +218,7 @@ mod sv_02_args_refused_line {
     }
 
     /// Strips each `#[cfg(test)]` module from `text` by counting its braces.
-    pub(super) fn outside_tests(text: &str) -> String {
+    fn outside_tests(text: &str) -> String {
         let mut kept = String::new();
         let mut lines = text.lines();
         while let Some(line) = lines.next() {
@@ -275,10 +275,19 @@ mod sv_02_args_refused_line {
                     .iter()
                     .any(|call| line.contains(call))
                 {
-                    let read = |name: &&&str| line.contains(&format!("env::var_os(\"{name}\")"));
-                    match NAMES.iter().find(read) {
-                        Some(name) => _ = named.insert(*name),
-                        None => reads.push(format!("{path}:{at}: {line}")),
+                    let mut rest = line.to_owned();
+                    for name in NAMES {
+                        let read = format!("std::env::var_os(\"{name}\")");
+                        if rest.contains(&read) {
+                            named.insert(name);
+                            rest = rest.replace(&read, "");
+                        }
+                    }
+                    if ["env::", "use std::env"]
+                        .iter()
+                        .any(|call| rest.contains(call))
+                    {
+                        reads.push(format!("{path}:{at}: {line}"));
                     }
                 }
             }
@@ -729,10 +738,7 @@ mod sv_16_the_peer_asks_twice {
         let named = |names: &[&str]| {
             let mut files: Vec<String> = found
                 .iter()
-                .filter(|(_, text)| {
-                    let text = super::sv_02_args_refused_line::outside_tests(text);
-                    names.iter().any(|name| text.contains(name))
-                })
+                .filter(|(_, text)| names.iter().any(|name| text.contains(name)))
                 .map(|(path, _)| path.rsplit('/').next().unwrap_or(path).to_owned())
                 .collect();
             files.sort();

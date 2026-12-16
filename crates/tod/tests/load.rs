@@ -14,7 +14,7 @@ use tod::load::{self, Figure, Load, Word};
 use tod_core::records::Timestamp;
 use tod_store_sqlite::HostClock;
 
-use support::{Case, START};
+use support::{Case, START, words};
 
 fn binary(words: &[OsString], tmpdir: &Path, cwd: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tod"))
@@ -24,10 +24,6 @@ fn binary(words: &[OsString], tmpdir: &Path, cwd: &Path) -> Output {
         .stdin(Stdio::null())
         .output()
         .expect("the binary runs")
-}
-
-fn words(line: &[&str]) -> Vec<OsString> {
-    line.iter().map(OsString::from).collect()
 }
 
 fn at_mode(case: &Case, name: &str, mode: u32) -> PathBuf {
@@ -203,6 +199,47 @@ mod ld_3_one_line_and_status {
             growth(footprint),
             r#"{"v":1,"load":"growth","figures":{"hot_bytes":400012345,"bytes_per_event":4000.12345,"events":100000}}"#
         );
+        let benches = [
+            tod::burst::line("burst_intake", &whole),
+            tod::burst::line("oldest_pending_age", &whole),
+            tod::drained_line(&drained),
+            tod::measured_line("hot_bytes", &footprint),
+            tod::measured_line("bytes_per_event", &footprint),
+        ];
+        let values = ["531.5", "3.538", "153.6", "400012345", "4000.12345"];
+        let slower = Drained {
+            elapsed: std::time::Duration::from_secs(5),
+            ..drained
+        };
+        assert_eq!(
+            recovery(slower),
+            r#"{"v":1,"load":"recovery","figures":{"recovery_throughput":76.8,"items":384}}"#
+        );
+        let smaller = Footprint {
+            bytes: 350_000_000,
+            ..footprint
+        };
+        assert_eq!(
+            growth(smaller),
+            r#"{"v":1,"load":"growth","figures":{"hot_bytes":350000000,"bytes_per_event":3500,"events":100000}}"#
+        );
+        let other = Reading {
+            burst_intake: 12.5,
+            oldest_pending_age: 0.25,
+            ..whole
+        };
+        assert_eq!(
+            burst(other),
+            r#"{"v":1,"load":"burst","figures":{"burst_intake":12.5,"oldest_pending_age":0.25}}"#
+        );
+        for (bench, value) in benches.iter().zip(values) {
+            let bench = bench.as_deref().expect("the bench takes the reading");
+            let tail = format!(r#""value": {value}}}"#);
+            assert!(
+                bench.ends_with(&tail),
+                "each figure is its bench's value: {bench}"
+            );
+        }
         for part in [
             Footprint {
                 events: 99_999,
@@ -246,29 +283,20 @@ mod ld_3_one_line_and_status {
         ] {
             assert_eq!(printed(figures.clone()), refused, "{figures:?}");
         }
-        for word in [
-            Word::Directory,
-            Word::Workload,
-            Word::Reading,
-            Word::Stalled,
+        for (word, said) in [
+            (Word::Directory, "directory"),
+            (Word::Workload, "workload"),
+            (Word::Reading, "reading"),
+            (Word::Stalled, "stalled"),
         ] {
             for load in Load::ALL {
-                let (name, said) = (load.name(), word.word());
+                let name = load.name();
                 let line = format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"{said}"}}"#);
                 assert_eq!(load::line(load, &Err(word)), line);
                 let parsed: serde_json::Value = serde_json::from_str(&line).expect("JSON");
                 assert_eq!(parsed["figures"], serde_json::json!({}));
             }
         }
-        let said: Vec<&str> = [
-            Word::Directory,
-            Word::Workload,
-            Word::Reading,
-            Word::Stalled,
-        ]
-        .map(Word::word)
-        .to_vec();
-        assert_eq!(said, ["directory", "workload", "reading", "stalled"]);
     }
 
     #[test]
@@ -302,26 +330,39 @@ mod ld_3_one_line_and_status {
     fn a_failed_workload_reads_status_0_with_empty_figures_and_an_error_word() {
         let case = Case::new("load-failed");
         let (open, cwd) = (at_mode(&case, "open", 0o777), at_mode(&case, "cwd", 0o700));
+        let sticky = at_mode(&case, "sticky", 0o1777);
         let file = case.root().join("file");
         fs::write(&file, b"a file").expect("a file at TMPDIR");
-        let failed = [
-            (Load::Recovery, &open, "workload"),
-            (Load::Burst, &file, "directory"),
-        ];
-        for (load, parent, word) in failed {
+        for (load, parent) in [(Load::Recovery, &open), (Load::Burst, &file)] {
             let output = binary(&words(&["load", load.name(), "--json"]), parent, &cwd);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let (line, value) = one_line(&output.stdout);
             let name = load.name();
-            let expected = format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"{word}"}}"#);
+            let expected =
+                format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"directory"}}"#);
             assert_eq!(line, expected);
             assert_eq!(value["figures"], serde_json::json!({}));
-            assert!(!line.contains('/'), "the line names no path: {line}");
         }
-        let left = support::listing(&open);
+        assert_eq!(
+            support::listing(&open),
+            [],
+            "a parent that others can change takes no directory"
+        );
+        let failed = load::within(&sticky, |dir| {
+            fs::create_dir(dir.join("var")).expect("the root's var");
+            fs::write(dir.join("var").join("tod"), b"a file").expect("a file at var/tod");
+            load::concurrent(dir, &load::host_clock())
+        });
+        assert_eq!(failed, Err(Word::Workload));
+        let line = load::line(Load::Concurrent, &failed);
+        assert_eq!(
+            line,
+            r#"{"v":1,"load":"concurrent","figures":{},"error":"workload"}"#
+        );
+        assert!(!line.contains('/'), "the line names no path: {line}");
+        let left = support::listing(&sticky);
         assert_eq!(left.len(), 1, "the failed load's directory stays: {left:?}");
-        let dir = open.join(&left[0].0);
-        assert_eq!(mode(&dir), 0o700, "{}", left[0].0);
+        assert_eq!(mode(&sticky.join(&left[0].0)), 0o700, "{}", left[0].0);
         assert_eq!(
             support::listing(&cwd),
             [],
@@ -387,6 +428,31 @@ mod ld_4_private_directory {
         assert_eq!(
             fs::read(dir.join("written")).expect("the file reads"),
             b"the run's bytes"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_load_under_umask_0777_makes_its_directory_at_mode_0700_and_measures() {
+        let case = Case::new("load-umask");
+        let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
+        let output = Command::new("sh")
+            .args(["-c", "umask 0777 && exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_tod"))
+            .args(["load", "recovery", "--json"])
+            .env("TMPDIR", &parent)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .output()
+            .expect("the binary runs under its own umask");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let (line, value) = one_line(&output.stdout);
+        assert!(value.get("error").is_none(), "{line}");
+        assert_eq!(value["figures"]["items"], 384, "{line}");
+        assert_eq!(
+            support::listing(&parent),
+            [],
+            "the directory is gone: {line}"
         );
         case.finish();
     }
@@ -538,13 +604,25 @@ mod ld_5_concurrent_ends_300_runs {
             ages[0].contains(":9,") && ages[1].contains(":21.25,"),
             "{ages:?}"
         );
+        let case = Case::new("load-still");
+        let clock = set_up(&case);
+        let still = store_clock(|_| START + 1_000);
+        let figures = load::concurrent(case.root(), &still);
+        assert_eq!(figures, Ok(vec![Figure::Value(0.0), Figure::Count(300)]));
+        assert_eq!(
+            load::line(Load::Concurrent, &figures),
+            r#"{"v":1,"load":"concurrent","figures":{},"error":"reading"}"#,
+            "an age of zero is no value above zero"
+        );
+        support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
     }
 
     #[test]
     fn the_store_that_the_binary_opens_reads_the_hosts_clock() {
         let case = Case::new("load-host-clock");
         let now = || tod_store_sqlite::system_clock().as_millis();
-        let opened = load::set_up(case.root(), &load::host_clock()).expect("the set-up");
+        let (_, opened) = load::open_on_host(case.root()).expect("the set-up");
         let before = now();
         let read = opened.records.now().expect("the store's clock").as_millis();
         let after = now();

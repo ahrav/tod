@@ -9,19 +9,17 @@ description = "Tod's binary and library: the operator's commands status, pause, 
 [package.metadata.tod]
 layer = "bin"
 
-# The manifest test of `src/lib.rs` counts the bench tables' feature lists by their text, so the lists of
-# the binary and of the test `acceptance_p8` name the two features in the other order.
 [[bin]]
 name = "tod"
-required-features = ["blob-fs", "store-sqlite", "intake-spool", "host-os", "destination-file"]
+required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
 name = "acceptance_p8"
-required-features = ["blob-fs", "store-sqlite", "intake-spool", "host-os", "destination-file"]
+required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
 name = "load"
-required-features = ["blob-fs", "store-sqlite", "intake-spool", "host-os", "destination-file"]
+required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
 name = "start"
@@ -73,7 +71,7 @@ name = "cost_per_accepted_report"
 harness = false
 
 [features]
-default = ["store-sqlite", "blob-fs", "intake-spool", "runner-child", "host-os", "destination-file"]
+default = ["store-sqlite", "blob-fs", "intake-spool", "host-os", "destination-file"]
 store-sqlite = ["dep:tod-store-sqlite"]
 blob-fs = ["dep:tod-blob-fs"]
 intake-spool = ["dep:tod-intake-spool", "store-sqlite", "blob-fs"]

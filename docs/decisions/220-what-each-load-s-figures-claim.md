@@ -33,10 +33,17 @@ bench would print: `burst::reading`, `recovery::reading` and `footprint::reading
   greatest age in seconds. `runs` is the count of tasks `Done`, and both figures print only where the store holds
   300 events, each `Handled`, and 300 tasks, each `Done`; otherwise the word is `stalled`. An age of 0 is no
   value above zero and prints `reading`. The command opens the record store on the host's clock,
-  `load::host_clock`, the system clock, through `load::set_up`; the library function `load::concurrent` takes a
+  `load::host_clock`, the system clock, through `load::open_on_host`, which makes the run directory `concurrent`
+  in the load's directory and calls `load::set_up` there; the library function `load::concurrent` takes a
   root that its caller set up and a store clock, so a case pauses the store or moves the clock before it calls.
   Under the store's pause the step function takes the arrivals in and makes no task, and the load ends with
   `stalled`.
+
+The cases of `concurrent`'s age hold that it is read from the store's clock: under two schedules of a store clock
+that stands at one reading and then jumps once, by 9 and by 21.25 seconds, while the first events taken in still
+stand pending, the figure equals the jump, and a store clock that stands still gives an age of 0, which prints
+`reading`. Those schedules hold no second jump, so they hold the store's clock as the age's source and leave the
+maximum over the passes to the code and this entry.
 
 Each figure holds for one run of its workload on the host and the disk the command runs on. `concurrent`'s figures
 hold for one worker in one process over a spool that holds the 300 arrivals before the first step; its age counts
