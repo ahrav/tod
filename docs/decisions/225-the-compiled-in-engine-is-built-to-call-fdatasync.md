@@ -125,8 +125,8 @@ and the engine's open of it fails in a process of the owner, in each store. By t
 `ask:pr234-c18-index-mode-repair`, the repair of the index's mode in the record store and the spool is a ticket of
 its own, ahead of the ticket that deploys Tod. Both entries of ticket 38 keep their bytes.
 
-Recovery reads 397.016 items/s at `3b4e5962`, the commit of this ticket whose code lines are the final head's, and
-357.726 items/s at its base `9479c911`: the medians of five runs a side on one aarch64 host outside the hardware
+Recovery reads 397.831 items/s at `db8644d7`, the commit of this ticket whose code lines are the final head's, and
+358.722 items/s at its base `f11809ee`: the medians of five runs a side on one aarch64 host outside the hardware
 class, so neither reading gives a distance from the derived limit of 3,000 items/s of the entry "Recovery's derived
 limit is 384 synced commits". The distance at the head is that limit over the measure gate's median for the head on
 the hardware class, which the pull request's description states once the gate has run there. The specification's
@@ -137,10 +137,11 @@ counts 384.
 
 The evidence of the change's reach is a system-call trace of each of two benches at both ends, from binaries that
 cargo built at the root of each commit's tree with `LIBSQLITE3_FLAGS` unset. A whole run of the recovery bench reads
-1,730 `fsync` calls at `9479c911`, and 1,726 `fdatasync` and 4 `fsync` calls at `3b4e5962`; a whole run of the burst
-bench reads 4,807 `fsync` calls, and 4,783 `fdatasync` and 24 `fsync` calls. Each file and each directory holds the
-same number of syncs at both ends, and each `fsync` call at the head is one that `File::sync_all` makes, as the same
-call is at the base. Every sync call of the four traces returned 0.
+1,730 `fsync` calls at `f11809ee`, and 1,726 `fdatasync` and 4 `fsync` calls at `db8644d7`; a whole run of the burst
+bench reads 4,807 `fsync` calls, and 4,783 `fdatasync` and 24 `fsync` calls. The ticket's first base `9479c911` and
+its first code head `3b4e5962` read the same counts on every file. Each file and each directory holds the same number
+of syncs at both ends, and each `fsync` call at the head is one that `File::sync_all` makes, as the same call is at
+the base. Every sync call of the four traces returned 0.
 
 The terms of recovery that remain, each `owed` but the last, with their sizes from the specification's term table,
 read at `ee1c63a` on the hardware class:
