@@ -284,3 +284,53 @@ pub fn records_under_rule(root: &Path) -> Option<SqliteStore> {
     let adopted = SqliteStore::from_connection(connection, Arc::new(system_clock));
     Some(adopted.expect("the store adopts the connection"))
 }
+
+pub const SYNC_LOAD: &str = "TOD_WHOLE_SYNC_LOAD";
+pub const LOAD_STOP: &str = "load.stop";
+
+/// The role `load` shares the volume with the store: `TOD_WHOLE_SYNC_LOAD` threads each append 4 KiB to a file
+/// of their own under `dir` and sync it, until the file `load.stop` stands in `dir`. Beside them the role
+/// times 200 such appends with their syncs, 2 ms apart, and prints `load: sync p50_us=<n> p90_us=<n> max_us=<n>`.
+pub fn load(dir: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    let threads = number(SYNC_LOAD).unwrap_or(0);
+    let stop = dir.join(LOAD_STOP);
+    let append_and_sync = |file: &mut std::fs::File, block: &[u8]| {
+        file.write_all(block).expect("the load file takes a block");
+        file.sync_all().expect("the load file syncs");
+    };
+    std::thread::scope(|scope| {
+        for nth in 0..threads {
+            let (stop, path) = (&stop, dir.join(format!("load-{nth}")));
+            scope.spawn(move || {
+                let mut file = std::fs::File::create(&path).expect("a load file");
+                let mut blocks = 0_u64;
+                while !stop.exists() {
+                    append_and_sync(&mut file, &[b'x'; 4096]);
+                    blocks += 1;
+                    if blocks.is_multiple_of(2_000) {
+                        file.set_len(0).expect("the load file is cut");
+                        file.seek(SeekFrom::Start(0))
+                            .expect("the load file rewinds");
+                    }
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let mut file = std::fs::File::create(dir.join("load-timed")).expect("the timed file");
+        let mut took: Vec<u128> = (0..200)
+            .map(|_| {
+                let started = Instant::now();
+                append_and_sync(&mut file, &[b'y'; 4096]);
+                let took = started.elapsed().as_micros();
+                std::thread::sleep(Duration::from_millis(2));
+                took
+            })
+            .collect();
+        took.sort_unstable();
+        println!(
+            "load: sync p50_us={} p90_us={} max_us={}",
+            took[100], took[180], took[199]
+        );
+    });
+}
