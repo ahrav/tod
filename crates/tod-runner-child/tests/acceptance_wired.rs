@@ -264,7 +264,10 @@ mod acceptance {
                         });
                         let asked = REPLY_MARK.repeat(site as usize) + KILL_MARK;
                         let marks = receipt.map(|receipt| {
-                            let read = receipt.read(asked.len());
+                            let read = AssertUnwindSafe(|| receipt.read(asked.len()));
+                            let read = std::panic::catch_unwind(read).unwrap_or_else(|_| {
+                                panic!("run {at} site {site}: its receipt did not end, fresh host {fresh_host}")
+                            });
                             read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                         });
                         starts += wired.starts;
