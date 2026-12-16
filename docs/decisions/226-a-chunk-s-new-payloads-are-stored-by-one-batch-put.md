@@ -315,7 +315,9 @@ distinguishes the transaction guard's rollback from the write path's final rollb
 the first rollback, the write path must still release the write lock and discard the staged rows. Three mutants
 of `write.rs` also stopped a page-fill loop of a case of the base from making progress: `holds` read as
 `Ok(true)` (line 140 in that revision), its `==` read as `!=` (line 145), and `!held` read as `held` in `write`
-(line 101). That loop fails at 1,024 puts, and the run with the bound caught all three.
+(line 101). The run at the probe's head `5865fb3c` read each of the three as a timeout. The run at `41c25f1e`,
+whose tree held a bound of 1,024 puts in that loop, caught all three. The case stands here as the default branch
+has it, with no bound in its loop, so the three stand as timeouts, outside the missed count.
 
 The five equivalent mutants remain in the raw count:
 
