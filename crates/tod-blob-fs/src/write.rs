@@ -2,6 +2,7 @@ use std::fs::File;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, ffi, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
@@ -23,6 +24,7 @@ const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
+const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -69,10 +71,17 @@ impl FsBlobStore {
                         .quarantine(PortErrorKind::Unavailable)
                 };
                 let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
-                if log.metadata().map_err(failed)?.len() > 0 {
-                    empty(&entry.connection)?;
+                let held = log.metadata().map_err(failed)?.len() > 0;
+                let step = if held {
+                    empty(&entry.connection)
+                } else {
+                    Ok(())
+                };
+                let step = step.and_then(|()| log.sync_all().map_err(failed));
+                if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
+                    drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
                 }
-                log.sync_all().map_err(failed)?;
+                step?;
             }
             entry.synced = true;
         }
@@ -138,7 +147,11 @@ fn empty(connection: &Connection) -> Result<(), Failure> {
             })
             .map_err(failed)?;
         match answer {
-            (0, 0, 0) => return connection.release_memory().map_err(failed),
+            (0, 0, 0) => {
+                return connection.release_memory().map_err(|error| {
+                    Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable)
+                });
+            }
             UNCOUNTED => {}
             (1, _, _) => return Err(busy.usable()),
             _ => return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),

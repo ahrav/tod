@@ -11,14 +11,21 @@ lock, and a log of no frames. The engine gives that answer to this statement onl
 left to copy and the log is truncated to no bytes (`sqlite3.c` 69315 to 69338 of SQLite 3.54.1, the engine that
 the workspace's binding compiles in; the columns at 71356 to 71360 and 104484 to 104488). Where frames were left
 to copy, this statement copied them and synced the file through the connection's own descriptor before the engine
-stored the copied count (69256 to 69291). Where a peer's checkpoint had copied every frame already, this statement
-copies nothing and syncs nothing (69176), and the rows rest on that peer's sync of the file, which the engine
+stored the copied count (69256 to 69291). Where the index marks every frame as copied, by a peer's checkpoint,
+this statement copies nothing and syncs nothing (69176), and the rows rest on that peer's sync of the file, which the engine
 makes before it stores a copied count at the log's end; they then rest on the condition of "Two durability
-modes" that every connection that checkpoints the file runs at the store's level. Behind that answer the handle
-releases the pages of its connection's cache that no statement holds, so its probe reads the payload from the
-file as the checkpoint left it. Then the handle syncs the log
+modes" that every connection that checkpoints the file runs at the store's level. An index that the engine
+rebuilt starts its copied count at 0, so this statement then copies and syncs the file again, though the file
+holds every frame. Behind that answer the handle
+releases the pages of its connection's cache that no statement holds, through the engine's call
+`sqlite3_db_release_memory`, which is no statement, reaches no authorizer and sets no setting. With the engine's
+built-in page cache its probe then reuses no page cached ahead of the checkpoint and reads the current committed
+view: the checkpointed file, or a peer's frames committed since; a page cache that the process installs in place
+of the engine's keeps what its own shrink keeps. Then the handle syncs the log
 through the descriptor it opened ahead of the checkpoint, which makes the truncation durable, and sets the mark of
-the first use behind that sync alone. The step sets no setting of the connection. Under `NoSync` the step does not
+the first use behind that sync alone. The step sets no setting of the connection, except that a failure of the
+step or of that sync that quarantines the handle turns the connection's checkpoint on close off: its close then
+copies no frame and keeps the log, and a later open rebuilds the index and checks each frame. Under `NoSync` the step does not
 run, as the log's sync does not, and a `get` runs no step.
 
 The step closes a hole. After a failed sync of a compartment's log inside `COMMIT`, or after any writer that died
@@ -75,8 +82,9 @@ answered as an engine error of the statement. Each run prepares the statement an
 timeout has passed. A checkpoint that started and ended short, behind a writer or a reader, has waited the busy
 timeout inside the engine already, so that answer is busy for the handle with no second run; so no copy, no commit
 and no sync is tried twice. The pause between two runs is one named constant, `PAUSE` of 1 millisecond, and the
-loop reads a monotonic clock and nothing else: a peer's checkpoint at the engine's default threshold writes up to
-about 1 MiB and syncs up to twice, so a shorter pause buys runs that meet the same lock, and a longer one adds up
+loop reads a monotonic clock and nothing else: a peer's checkpoint at the engine's default threshold of 1,000
+frames writes about 1 MiB with the store's 1 KiB pages and syncs up to twice, so a shorter pause buys runs that
+meet the same lock, and a longer one adds up
 to its length to a first put behind a checkpoint that has ended. The intake spool waits by the same bound at its `BEGIN IMMEDIATE`,
 one step of 100 microseconds between two tries until the connection's busy timeout has passed
 (`161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md`); adapters share no code, so the loop is this
@@ -109,10 +117,12 @@ runs the first use again: the root's sync, its comparison with the root's path, 
 for the root's sync would save one sync of a directory behind a busy step and add a field to the handle's
 compartment. An engine error of the statement whose class is busy is the same answer, with the engine's own code
 in its detail, such as code 6 where a peer of a shared cache stands inside a transaction. A busy step has
-acknowledged nothing. A busy step can have written the file. Beside a reader at the log's end the engine copies
-every frame and syncs the file under the write lock, and then answers busy at the log's restart. Beside a writer
-its passive pass does the same wherever it reaches the log's end, and ends short with no sync where a reader's
-mark or a commit stops it. The step that runs next copies what is left, which can be nothing, and a failed sync of
+acknowledged nothing. A busy step can have written the file. A pass that copies any frame syncs the log first,
+and it syncs the file only where its copy reaches the log's live end. Beside a reader at the log's end the engine
+copies every frame and syncs the file under both locks, and then answers busy at the log's restart. Beside a
+writer the pass falls back to a passive one under the checkpoint lock alone: it copies and syncs the file wherever
+it reaches the log's end, and ends short, with the file unsynced, where a reader's mark or a commit stops it. A busy
+step runs no sync of the handle's own. The step that runs next copies what is left, which can be nothing, and a failed sync of
 either run is an error of the statement and quarantines. The first limit below says what that state means under
 a power loss.
 
@@ -127,9 +137,11 @@ copy leaves the file ahead of the log, as the first limit states, and a caller t
 arm "A compartment" of decision 192, as the table below reads it.
 
 On an adopted connection the step runs the checkpoint statement and, behind each answer of a peer's checkpoint, a
-read of the busy timeout, and sets no setting: the caller's checkpoint settings, its automatic checkpoint's
+read of the busy timeout, and behind an answer of 0, 0 and 0 it releases the connection's unpinned cached pages
+through the engine's call, which no authorizer sees. It sets no setting behind a step that passed or was busy: the caller's checkpoint settings, its automatic checkpoint's
 threshold and its checkpoint on close among them, read as the caller set them behind a step that passed, and the
-caller's busy timeout or busy handler decides the waits. An authorizer that refuses or ignores the statement fails
+caller's busy timeout or busy handler decides the waits. Behind a failure that quarantines, the checkpoint on close
+reads as off. An authorizer that refuses or ignores the statement fails
 the step and quarantines the handle.
 
 What changes for a caller:
@@ -140,9 +152,11 @@ What changes for a caller:
   answered a first repeat there `Ok` with no lock.
 - Behind a busy step the first use has not ended: the next put into the compartment runs the root's sync and its
   comparison again, and then the step.
-- That first put pays, under the checkpoint lock and the write lock, the copy of the log's frames that the file
-  lacks (up to about 1,000 frames or 1 MiB at the engine's default checkpoint threshold, or the largest
-  transaction; a log that an earlier run retained has no bound, which is the admission bound below) and up to two
+- A step that answers 0, 0 and 0 pays, under the checkpoint lock and the write lock, the copy of the log's frames
+  that the index has not marked as copied (about 1 MiB at the engine's default threshold of 1,000 frames with the
+  store's 1 KiB pages, more on an admitted file of larger pages, or the largest transaction; a live log that a
+  reader held back past the threshold, and a log that an earlier run retained, have no bound, which is the
+  admission bound below) and up to two
   syncs of files, the engine's of the log and of the file; the engine's first sync through the connection's log
   descriptor can also sync the root directory. Behind the engine's locks the handle syncs the emptied log under
   the handle's lock alone, which makes three syncs of files. A live peer's next commit starts its log again, with
@@ -152,8 +166,10 @@ What changes for a caller:
   other writer of the compartment waits at its `BEGIN IMMEDIATE` and answers `Unavailable` where its own busy
   timeout passes first. The earlier build held no writer behind a reader at a first use.
 - The step rewrites the log index's header where it truncates the log, even where it copied no frame, so each
-  other connection on the compartment drops its page cache at its next read, as it does behind a commit, and
-  reloads the pages it reads, which the operating system's cache can serve.
+  other connection with a pager of its own drops its page cache at its next read transaction, as it does behind
+  a commit, and reloads the pages it reads again, which the operating system's cache can serve; a reader inside a
+  snapshot of the file alone keeps its cache until that transaction ends. The handle's own connection, and a
+  connection of its shared cache, lose their unpinned cached pages through the handle's release.
 - The handle's lock is held through the step, so a step that waits delays the handle's calls in its other
   compartments, as a `BEGIN IMMEDIATE` that waits does, for up to about twice the connection's busy timeout in
   its waits, beside the copy and its syncs, which the timeout does not bound; a first put of a new payload can
@@ -164,7 +180,7 @@ What changes for a caller:
 The figures of this list come from the engine's code and its default threshold. No measure of the repository
 reaches a first use beside a log that holds bytes.
 
-Six limits stay.
+Seven limits stay.
 
 1. The file ahead of the log. A power loss, or a kill inside the step followed by a reboot of the host, or a kill
    of the file's last connection where the kernel has dropped a page of the log that the failed sync left clean,
@@ -182,15 +198,13 @@ Six limits stay.
    the engine checks a frame's checksum when it rebuilds the index and not again when it copies the frame, so a
    clean page of the log that the kernel dropped between the two is read back from the disk and copied into the
    file, and the handle's probe, behind the release of the connection's cached pages, compares the payload it is
-   asked for as the file holds it and no other row; a page that another connection of a shared cache holds stays
-   cached. The form that avoids the
+   asked for in the current committed view and no other row; a page that another connection of a shared cache
+   holds stays cached. Damage to a frame behind a sync that passed, which the engine reads back with no check of
+   its checksum while the index stands, is copied into the file over the page's earlier copy in the same way, as
+   the earlier build's own checkpoints copy it. The form that avoids the
    first of these, a rewrite of the log's frames in place, is not taken, for the reasons below. A checkpoint that
    fails after its copy began (a failed write or sync of the file, or a failed truncation of the log) quarantines
    the handle and leaves the file ahead of the log after `put` returns, until a later first use empties the log.
-   A second handle whose first use reads the log's length while a peer's step truncates the log can read 0 bytes
-   ahead of the truncation's record in the file system's journal, as XFS shows a file's new length ahead of its
-   transaction; its own sync of the log then need not cover the truncation, and it acknowledges inside the peer's
-   window.
 2. An index rebuilt while the handle is open, by a peer killed inside its write of the index's header: frames can
    become visible behind a first use that the handle has already made. A process killed inside the engine's reset
    of the log's header, behind the published header and ahead of the cleared copied count, beside a live peer,
@@ -209,13 +223,20 @@ Six limits stay.
    error target or a fault-injecting file system would; the crate has neither. The images take the file and the
    log as the running kernel shows them behind the put: they assume that every page the checkpoint wrote and the
    log's truncation reached the disk, so a case finds a copy that never happened and models no copy or
-   truncation that the disk lost. No case kills a process inside the step. With the kernel running, such a kill
-   leaves a log that the engine had truncated, which the next first use reads as 0 bytes and syncs, or a log that
-   holds bytes, which the next first use checkpoints again: from the log's start where the engine rebuilds the
-   index, and past the stored copied count where a peer kept the index.
+   truncation that the disk lost. No case kills a process inside the step. With the kernel running, the next
+   first use under `Full` after such a kill decides by the length it reads then: 0 bytes, where the engine had
+   truncated the log and no peer wrote since, and it syncs the log; or bytes, and it checkpoints again, from the
+   log's start where the engine rebuilds the index, and past the copied count where a peer kept the index, which
+   can already mark every frame.
 6. A failed sync of the emptied log. The handle is quarantined and has acknowledged nothing. A later handle reads a
    log of 0 bytes and runs no step; that its own sync of the log then fails rests on the file system, which stops
    after a failed commit of its journal, and on no act of the adapter.
+7. A second handle beside a peer's truncation. The rule's promise does not hold for a second handle whose first
+   use reads the log's length while a peer's step truncates the log. It can read 0 bytes ahead of the
+   truncation's record in the file system's journal, as XFS shows a file's new length ahead of its transaction;
+   its own sync of the log then need not cover the truncation, and it can acknowledge a row that the log's older
+   prefix hides after a power loss. Closing it orders the length's read behind every peer's truncation and its
+   sync, which takes a lock beside an empty log; the lead holds that question.
 
 Two neighbouring findings stay with later work. The admission bound (admission lets the engine recover a retained
 log before any frame bound) lies in the checks of a compartment's file, and the step does not move the point
@@ -245,14 +266,14 @@ The landed entries keep their bytes, and these sentences of theirs narrow:
 
 | Landed sentence, at `b2966e7` | How it reads now |
 |---|---|
-| `38-two-durability-modes.md` 36 to 37: "where an earlier sync of that log failed, the kernel can have marked its pages clean, and a new sync then covers nothing; a checkpoint that rewrites the recovered frames would take a write lock on every first repeat." | "where an earlier sync of that log failed, a new sync of the log covers nothing; so under `Full` a handle's first use of a compartment whose log holds bytes runs a truncating checkpoint of its own, which copies every frame that the file lacks and syncs the file, and then syncs the emptied log; that checkpoint holds the write lock, on that first use alone." |
+| `38-two-durability-modes.md` 36 to 37: "where an earlier sync of that log failed, the kernel can have marked its pages clean, and a new sync then covers nothing; a checkpoint that rewrites the recovered frames would take a write lock on every first repeat." | "where an earlier sync of that log failed, a new sync of the log covers nothing; so under `Full` a handle's first use of a compartment whose log holds bytes runs a truncating checkpoint of its own, which copies every frame that the index has not marked as copied and then syncs the file, and then syncs the emptied log; that checkpoint holds the write lock, on that first use alone." |
 | The same entry, 29 to 31: "so a row that recovery of a killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat acknowledges it while it stands in the log" | "so a row that recovery of a killed writer's log made visible, and that no sync covered, rests on a sync of the file, the checkpoint's own for every frame it copied, before a repeat acknowledges it" |
 | The same entry, 43: "The adapter observes no result of the engine's automatic checkpoint and runs none of its own" | "The adapter observes no result of the engine's automatic checkpoint and runs one on a compartment's published file, at a first use under `Full`, beside the building's checkpoint of its private file; it sets no checkpoint setting" |
-| `38-after-a-failed-sync-inside-commit.md` 7: "the first put of each handle into the compartment syncs the log before it acknowledges anything" | "the first put of each handle into the compartment empties the log into the file by a checkpoint, behind the file's sync, and syncs the log before it acknowledges anything" |
-| `38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md` 10: "An equal row is a repeat: the put takes no write lock, writes nothing and returns the hash." | It holds for the put's own probe and row. A handle's first use beside a log that holds bytes takes the write lock once, ahead of any probe, writes the file's pages and truncates the log. |
+| `38-after-a-failed-sync-inside-commit.md` 7: "the first put of each handle into the compartment syncs the log before it acknowledges anything" | "the first put of each handle into the compartment empties the log into the file by a checkpoint, behind the file's sync where the checkpoint copied frames, and syncs the log before it acknowledges anything" |
+| `38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md` 10: "An equal row is a repeat: the put takes no write lock, writes nothing and returns the hash." | It holds for the put's own probe and row. A handle's first use beside a log that holds bytes takes the write lock once, ahead of any probe, writes the file's pages where the index has frames not marked as copied, and truncates the log. |
 | The same entry, 27 to 29: "A busy probe or a busy `BEGIN` after the 5-second timeout is `Unavailable` and leaves the handle usable, since neither has begun a write; every other engine error of the probe, the upsert, the second probe and `COMMIT` quarantines." | A busy step is a third such answer, where the step is busy by one of the three causes above; every other failure of the step quarantines. |
-| `38-a-compartment-s-file-is-checked-as-the-record-store-s-file-i.md` 89 to 90: "the sync before a handle's first put covers the log alone" | "the sync before a handle's first put covers the log, and the file where the log holds bytes" |
-| `38-a-restore-places-the-marker-last-behind-the-syncs.md` 24 to 25: "The first put of a handle syncs the root and the log alone, and a repeat acknowledges a row it finds in the file with no sync of that file", and the same words in `38-the-root-s-namespace-and-the-engine-files-that-travel-togeth.md` 22 to 24 | "The first put of a handle syncs the root and the log, and its checkpoint syncs the file where the log holds frames that the file lacks; a repeat beside an empty log, beside a log whose frames the file holds, or behind the first use acknowledges a row it finds in the file with no sync of that file". The restore's syncs stay the caller's duty. |
+| `38-a-compartment-s-file-is-checked-as-the-record-store-s-file-i.md` 89 to 90: "the sync before a handle's first put covers the log alone" | "the sync before a handle's first put covers the log, and the file where the index has frames not marked as copied" |
+| `38-a-restore-places-the-marker-last-behind-the-syncs.md` 24 to 25: "The first put of a handle syncs the root and the log alone, and a repeat acknowledges a row it finds in the file with no sync of that file", and the same words in `38-the-root-s-namespace-and-the-engine-files-that-travel-togeth.md` 22 to 24 | "The first put of a handle syncs the root and the log, and its checkpoint syncs the file where the index has frames not marked as copied, an index the engine rebuilt among them; a repeat beside an empty log, beside a log whose frames the index marks as copied, or behind the first use acknowledges a row it finds in the file with no sync of that file". The restore's syncs stay the caller's duty. |
 | `38-a-handle-s-lock-and-its-open-compartments.md` 4 to 5 and 8 to 9: the handle's lock is "held through a building's syncs and through a `BEGIN IMMEDIATE` that can wait the 5-second busy timeout"; the log "is reused from its start after a checkpoint rather than truncated" | The lock is held through the step and its waits too, and the step truncates the log at a first use. |
 | `38-the-quarantine-and-its-results.md` 4 to 5: "a handle whose put met an engine error other than a busy `BEGIN` or an oversized payload" | A busy step is no such error. |
 | `192-a-writer-stores-the-two-connections-and-their-manifests.md` 104 to 105, the arm "A compartment": "A fault at "sync the compartment's log" or "sync the compartment's file", or an engine error at "commit the payload" answered `OutcomeUnknown`, leaves in doubt the bytes that sync covered"; 110, the arm "No fault": "A busy probe or `BEGIN` quarantines nothing" | A fault at `empty the compartment's log` takes the arm "A compartment": the checkpoint can have copied frames or synced the file before it failed, and a caller cannot tell an error behind the copy from an interrupt or a refusal ahead of it. A busy step takes the arm "No fault": it acknowledged nothing and the next put runs the step again, though a busy step can have copied frames. A failed sync of the emptied log keeps the step `sync the compartment's log` and its arm. |

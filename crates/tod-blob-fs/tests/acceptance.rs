@@ -1172,19 +1172,15 @@ mod acceptance {
                 let mut log_name = path.clone().into_os_string();
                 log_name.push("-wal");
                 let log = PathBuf::from(log_name);
-                let log_len = |absent_reads_zero: bool| match fs::symlink_metadata(&log) {
-                    Err(error)
-                        if absent_reads_zero && error.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        0
-                    }
+                let log_len = || match fs::symlink_metadata(&log) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     found => {
                         let found = found.expect("read the log's entry");
                         assert!(found.is_file(), "the log is a regular file");
-                        found.len()
+                        Some(found.len())
                     }
                 };
-                let cut = log_len(true);
+                let cut = log_len().unwrap_or(0);
                 assert_eq!(cut, 0, "the creating handle's close left no log");
                 let bytes = &plan.activations[0].1;
                 let mut running = Running::start(CASE, &dir, "first-use", Stdio::piped());
@@ -1194,14 +1190,17 @@ mod acceptance {
                 let status = running.wait();
                 assert_eq!(status.signal(), Some(9), "the child died of signal 9");
                 protocol.finish(&running.what);
-                assert!(log_len(false) > cut, "the log holds the child's frames");
+                assert!(
+                    log_len().is_some_and(|len| len > cut),
+                    "the log holds the child's frames"
+                );
                 let store = open(&root);
                 assert_eq!(
                     store.put(plan.home, bytes),
                     Ok(hash_of(bytes)),
                     "the put again"
                 );
-                assert_eq!(log_len(false), 0, "the log holds no byte");
+                assert_eq!(log_len(), Some(0), "the log holds no byte");
                 let image = dir.owner_dir(dir.join("image"));
                 let copy = dir.made_database(file_of(&image, plan.home));
                 owner_file(
@@ -1232,11 +1231,6 @@ mod acceptance {
                 assert_eq!(found, pairs, "the image holds each payload under its hash");
                 drop(read);
                 drop(engine);
-                assert_eq!(
-                    rows(&image, plan.home),
-                    model_rows([&plan.warm, bytes]),
-                    "the image holds the payload and the payload acknowledged before it"
-                );
                 drop(store);
                 dir.finish();
             }
