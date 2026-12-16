@@ -596,13 +596,7 @@ mod acceptance {
             let mut case = shared::case("killed-append-image");
             let dir = case.spool("spool");
             drop(IntakeSpool::create(&dir, Timestamp::from_millis(plan.now)).expect("create"));
-            let log = dir.join("spool.db-wal");
-            let length = || match fs::symlink_metadata(&log) {
-                Ok(found) => found.len(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-                Err(error) => panic!("read the log's length: {error}"),
-            };
-            let saved = length();
+            let saved = log_len(&dir);
             assert_eq!(saved, 0, "a clean close removes the log");
             let mut tally = Tally {
                 planned: 1,
@@ -621,7 +615,7 @@ mod acceptance {
                 "the child reported its position"
             );
             assert!(
-                length() > saved,
+                log_len(&dir) > saved,
                 "the killed child's commit stands in the log"
             );
             let spool = IntakeSpool::open(&dir).expect("open behind the kill");
@@ -640,7 +634,7 @@ mod acceptance {
                 "the image holds the killed child's delivery"
             );
             drop(imaged);
-            assert_eq!(length(), 0, "the open emptied the log");
+            assert_eq!(log_len(&dir), 0, "the open emptied the log");
             tally.checked += 1;
             drop(spool);
             tally.close();
