@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tod::stores::{self, BLOBS, RECORDS};
 use tod_blob_fs::FsBlobStore;
@@ -57,7 +58,13 @@ pub fn worker(seed: u64) -> WorkerId {
     WorkerId::mint(Timestamp::from_millis(1), draw).expect("a worker id")
 }
 
+/// `CASES` serializes the cases of a test process from `Case::under` to the case's drop, so only the case's own
+/// children inherit its descriptors. The kernel queues `close-nowrite` when the last reference to the listing's open
+/// file description closes.
+static CASES: Mutex<()> = Mutex::new(());
+
 pub struct Case {
+    _turn: MutexGuard<'static, ()>,
     scratch: Scratch,
     pub spool: PathBuf,
     pub root: PathBuf,
@@ -73,6 +80,7 @@ impl Case {
         let spool = scratch.path().join(SPOOL);
         let root = scratch.path().join(STORES);
         Self {
+            _turn: CASES.lock().unwrap_or_else(PoisonError::into_inner),
             scratch,
             spool,
             root,
@@ -216,16 +224,15 @@ impl StoreWatch {
         b"sparc" | b"sparc64" => 0x4000 | 0x40_0000,
         _ => 0o4000 | 0o2_000_000,
     };
-    /// `KINDS` names mask bits 0 to 15; bits 0 to 11 form `ALL_EVENTS`, and the kernel reports bits 13 to 15 unasked.
-    const KINDS: &str = "access modify attrib close-write close-nowrite open moved-from moved-to create delete delete-self move-self open-exec unmount overflow ignored";
+    /// `KINDS` names mask bits 0 to 15, with bit 12 unused; bits 0 to 11 form `ALL_EVENTS`, the kernel reports bits 13
+    /// to 15 unasked, and `events` drops the higher bits, `IN_ISDIR` among them, so a directory's open reads `["open"]`.
+    const KINDS: &str = "access modify attrib close-write close-nowrite open moved-from moved-to create delete delete-self move-self unused unmount overflow ignored";
     const ALL_EVENTS: u32 = 0xfff;
 
     /// `new` makes the three watches and lists each store's directory once as a positive control. The listing
-    /// requires regular files alone, so the three watches cover every entry of the stores. `new` reads until a close
-    /// follows each open of the directory, since a child that a sibling test forks during the listing holds it open
-    /// until its `exec`. The distinct events must then be exactly `open`, `access` and `close-nowrite` on both the
-    /// root's watch and the directory's, so a watch that reports nothing fails the case. Listing a directory
-    /// preserves the process's database locks.
+    /// requires regular files alone, so the three watches cover every entry of the stores. The root's watch and the
+    /// directory's own must each report the listing's `open` and `close-nowrite` once, with any count of `access`,
+    /// and every other event fails the case. Listing a directory preserves the process's database locks.
     pub fn new(case: &Case) -> Self {
         use std::{ffi::CString, os::fd::FromRawFd, os::unix::ffi::OsStrExt};
         let fd = inotify_init1(Self::QUEUE_FLAGS);
@@ -243,21 +250,20 @@ impl StoreWatch {
             let shown = dir.strip_prefix(case.dir()).expect("a path in the case");
             dirs.push((wd, shown.to_path_buf()));
         }
-        let [top, records, blobs] = [0, 1, 2].map(|index| dirs[index].0);
+        let (top, records, blobs) = (dirs[0].0, dirs[1].0, dirs[2].0);
         let mut watch = Self { queue, dirs };
         for (name, own) in [(RECORDS, records), (BLOBS, blobs)] {
             for entry in fs::read_dir(root.join(name)).expect("a listing") {
                 let kind = entry.and_then(|at| at.file_type()).expect("a type");
                 assert!(kind.is_file(), "{name} holds files alone");
             }
-            let mut seen = BTreeSet::from_iter(watch.events());
             let of = |kind| [top, own].map(|wd| (wd, Path::new(STORES).join(name), vec![kind]));
-            let (opens, closes) = (of("open"), of("close-nowrite"));
-            while (0..2).any(|at| seen.contains(&opens[at]) && !seen.contains(&closes[at])) {
-                seen.extend(watch.events());
-            }
-            let want = BTreeSet::from_iter(["open", "access", "close-nowrite"].map(of).concat());
-            assert_eq!(seen, want, "the watches report the listing of {name}");
+            let [opens, access, closes] = ["open", "access", "close-nowrite"].map(of);
+            let (mut seen, mut want) = (watch.events(), [opens, closes].concat());
+            seen.retain(|event| !access.contains(event));
+            seen.sort();
+            want.sort();
+            assert_eq!(seen, want, "each watch reports the listing of {name} once");
         }
         watch
     }
