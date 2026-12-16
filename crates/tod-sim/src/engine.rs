@@ -188,7 +188,9 @@ struct Core {
     first_claims: BTreeMap<TaskId, (FencingToken, WorkerId)>,
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
+    /// `behind_crash` holds every task that `taken_over` gained in this run.
     behind_crash: BTreeSet<TaskId>,
+    /// `parked` retains each task's parker until `shown.grant` next names that task.
     parked: BTreeMap<TaskId, WorkerId>,
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
@@ -1642,6 +1644,13 @@ impl Engine for Run {
             if shown.lone {
                 core.count(witness::ROW_7);
             }
+            let mut outcomes = call
+                .operations
+                .iter()
+                .filter(|put| witness::stores_an_outcome(put));
+            if applied && outcomes.any(|put| core.behind_crash.contains(&put.task)) {
+                core.count(witness::FACT_AFTER_TAKEOVER);
+            }
             if let Some((task, claimant, predecessor)) = &shown.grant {
                 core.granted = Some((slot, task.id));
                 let first = (task.fencing_token, *claimant);
@@ -1657,13 +1666,6 @@ impl Engine for Run {
                 {
                     core.count(witness::WAIT_RESUMED_ELSEWHERE);
                 }
-            }
-            let mut outcomes = call
-                .operations
-                .iter()
-                .filter(|put| witness::stores_an_outcome(put));
-            if applied && outcomes.any(|put| core.behind_crash.contains(&put.task)) {
-                core.count(witness::FACT_AFTER_TAKEOVER);
             }
             if let Some(task) = shown.done
                 && core.taken_over.remove(&task)

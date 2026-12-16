@@ -71,7 +71,9 @@ alone; a map that takes the event of a later `bind`; that the map and the set fe
 comparison of report lines shows; that the rule builds no snapshot and holds no loop over causes; the walk's
 faults for a dangling key and a cycle, which reach `I11.W7` by the arm the planted case reaches for an entry
 with no cause; a path that reaches the right event through another task's entries; an entry put by an earlier
-call than the one that stored the fact; an error's entry once its `Unknown` is replaced outside the set; and a
+call than the one that stored the fact; an error's entry once its `Unknown` is replaced outside the set; a
+send again of another slot whose own mark applied inside the marking call and that joins the set at its own end
+mark, since the scripted case of a nested `dispatch` holds one that commits nothing; and a
 missing entry in a committed run, which only the recorded scratch run without the writer of ticket 205 shows.
 The rule's unit cases build each missing entry by hand. The other entries of that list stand with their
 subjects: the plant's in `194-a-planted-writer-that-records-no-cause.md`, the witnesses' and the plans' in
@@ -80,6 +82,12 @@ A crash grant marks a slot dead and its wrappers answer each later call `Unavail
 behind its mark returns and its end mark runs, as the scripted case of episode 1 shows; a dead slot's call past
 the bound of 64 panics past the end mark, and an attempt cut that way joins no set.
 No rule of the rig reads an entry's `run`, `trace`, times, component, fault class or code.
+
+The seed list. The scripted case of a nested `dispatch` holds seed 35, at which a planted wrong set failed it.
+Seed 31 failed the case's first draft, whose search took it; the case holds no seed 31 since, and its line in
+`sim/seeds.txt` records that failure under the rule of
+`29-the-tod-sim-binary-its-command-line-and-the-seed-list.md`, at which the seed run replays the binary's
+listed cases.
 
 The rule stands in the rig and not in the core: it needs two facts that no snapshot holds, which event a `bind`
 made a task from and which attempt a call left open, and the engine knows both from its marks.

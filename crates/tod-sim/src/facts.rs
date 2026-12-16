@@ -25,8 +25,8 @@ fn failed(entry: &TraceEntry) -> bool {
 /// Each operation with a receipt contributes one receipt fact. Each operation that is `Failed` or `Unknown`, or
 /// that stands in `paths.open` outside `Dispatched`, contributes one error fact. A fact with no standing entry
 /// fails `I11.W5` for a receipt or `I11.W6` for an error at the operation's key. A standing entry fails `I11.W7`
-/// unless it traces to the event recorded in `paths.starts` for its task and the snapshot associates that event
-/// with the same task.
+/// at the entry's key unless it traces to the event recorded in `paths.starts` for its task and the snapshot
+/// associates that event with the same task.
 pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
     let mut violations = Vec::new();
     let mut facts = 0;
@@ -60,14 +60,9 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
         }
     }
     for (entry, task) in standing {
-        let root = paths
-            .starts
-            .get(&task)
-            .map(|event| Root::Record(Key::Event(*event)));
-        let owner = paths
-            .starts
-            .get(&task)
-            .and_then(|event| after.event(*event)?.task);
+        let start = paths.starts.get(&task);
+        let root = start.map(|event| Root::Record(Key::Event(*event)));
+        let owner = start.and_then(|event| after.event(*event)?.task);
         if causal_root(after, entry).ok() != root || owner != Some(task) {
             let concern = Concern::Key(Key::TraceEntry(entry));
             violations.push(Violation::new(NAME, "I11.W7", concern));
@@ -190,9 +185,10 @@ mod tests {
 
         fn operation(&mut self, n: u128, change: impl FnOnce(&mut Operation)) {
             let key = Key::Operation(operation_id(n));
-            if let Some(Record::Operation(held)) = self.records.get_mut(&key) {
-                change(held);
-            }
+            let Some(Record::Operation(held)) = self.records.get_mut(&key) else {
+                panic!("operation {n} is stored")
+            };
+            change(held);
         }
 
         fn entry(
@@ -228,16 +224,18 @@ mod tests {
 
         fn traced(&mut self, n: u128, change: impl FnOnce(&mut TraceEntry)) {
             let key = Key::TraceEntry(entry_id(n));
-            if let Some(Record::TraceEntry(held)) = self.records.get_mut(&key) {
-                change(held);
-            }
+            let Some(Record::TraceEntry(held)) = self.records.get_mut(&key) else {
+                panic!("entry {n} is stored")
+            };
+            change(held);
         }
 
-        fn bound(&mut self, n: u128, to: u128) {
+        fn bound(&mut self, n: u128, to: Option<u128>) {
             let key = Key::Event(event(n));
-            if let Some(Record::Event(held)) = self.records.get_mut(&key) {
-                held.task = Some(task(to));
-            }
+            let Some(Record::Event(held)) = self.records.get_mut(&key) else {
+                panic!("event {n} is stored")
+            };
+            held.task = to.map(task);
         }
 
         fn unwrite(&mut self, n: u128) {
@@ -291,7 +289,7 @@ mod tests {
         let receipt = || Concern::Key(Key::Operation(operation_id(1)));
         let error = || Concern::Key(Key::Operation(operation_id(2)));
         let entry = |n| Concern::Key(Key::TraceEntry(entry_id(n)));
-        let edits: [(&str, Edit, &str, Concern); 19] = [
+        let edits: [(&str, Edit, &str, Concern); 23] = [
             ("no receipt entry", |f| f.unwrite(21), "I11.W5", receipt()),
             (
                 "another task",
@@ -425,9 +423,39 @@ mod tests {
             ),
             (
                 "the mapped event stored for another task",
-                |f| f.bound(1, 2),
+                |f| f.bound(1, Some(2)),
                 "I11.W7",
                 entry(21),
+            ),
+            (
+                "the mapped event stored for no task",
+                |f| f.bound(1, None),
+                "I11.W7",
+                entry(21),
+            ),
+            (
+                "an error entry of another task",
+                |f| {
+                    let by = Cause::By(Key::TraceEntry(entry_id(11)));
+                    f.traced(22, |e| (e.task, e.cause) = (task(1), by));
+                },
+                "I11.W6",
+                error(),
+            ),
+            (
+                "an error entry of another operation",
+                |f| f.traced(22, |e| e.inputs = ops(1)),
+                "I11.W6",
+                error(),
+            ),
+            (
+                "a receipt outside Confirmed with no entry",
+                |f| {
+                    f.operation(1, |held| held.state = OperationState::Dispatched);
+                    f.unwrite(21);
+                },
+                "I11.W5",
+                receipt(),
             ),
         ];
         for (name, edit, clause, concern) in edits {
@@ -440,17 +468,19 @@ mod tests {
     /// Each edit preserves a complete path for each fact.
     #[test]
     fn each_legal_edit_judges_two_facts_and_rejects_nothing() {
-        let edits: [(&str, Edit); 4] = [
+        let edits: [(&str, Edit); 6] = [
             (
-                "a receipt entry with a stored key ahead of the operation",
+                "a receipt entry with the operation between two stored keys",
                 |f| {
-                    f.traced(21, |e| e.inputs.insert(0, Key::Task(task(1))));
+                    let inputs = [ops(2), ops(1), vec![Key::Task(task(1))]].concat();
+                    f.traced(21, |e| e.inputs = inputs);
                 },
             ),
             (
-                "an error entry with a stored key ahead of the operation",
+                "an error entry with the operation between two stored keys",
                 |f| {
-                    f.traced(22, |e| e.inputs.insert(0, Key::Task(task(2))));
+                    let inputs = [ops(1), ops(2), vec![Key::Task(task(2))]].concat();
+                    f.traced(22, |e| e.inputs = inputs);
                 },
             ),
             ("an error entry under another label", |f| {
@@ -458,8 +488,16 @@ mod tests {
                     e.kind = TraceKind::new("reconcile").expect("a label");
                 });
             }),
+            ("a failed error entry under the receipt label", |f| {
+                f.traced(22, |e| {
+                    e.kind = TraceKind::new("receipt").expect("a label");
+                });
+            }),
             ("a failed operation with its failed entry", |f| {
                 f.operation(2, |held| held.state = OperationState::Failed);
+            }),
+            ("a receipt outside Confirmed with its entry", |f| {
+                f.operation(1, |held| held.state = OperationState::Dispatched);
             }),
         ];
         for (name, edit) in edits {

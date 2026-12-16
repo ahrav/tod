@@ -491,18 +491,22 @@ fn an_outcome_is_a_confirmed_put_with_its_receipt_or_an_unknown_or_failed_put() 
         assert_eq!(call.operations.len(), 1);
         witness::stores_an_outcome(&call.operations[0])
     };
-    let found: Vec<bool> = [
-        (Confirmed, true),
-        (Confirmed, false),
-        (Unknown, false),
-        (Failed, false),
-        (Dispatched, false),
-        (Intended, false),
-    ]
-    .into_iter()
-    .map(|(state, receipt)| outcome(state, receipt))
-    .collect();
-    assert_eq!(found, [true, false, true, true, false, false]);
+    let rows = [
+        (Confirmed, true, true),
+        (Confirmed, false, false),
+        (Unknown, false, true),
+        (Unknown, true, true),
+        (Failed, false, true),
+        (Failed, true, true),
+        (Dispatched, false, false),
+        (Dispatched, true, false),
+        (Intended, false, false),
+        (Intended, true, false),
+    ];
+    for (state, receipt, expected) in rows {
+        let got = outcome(state, receipt);
+        assert_eq!(got, expected, "{state:?} with a receipt: {receipt}");
+    }
 }
 
 /// The role attempts one dispatch on the first `Dispatched` operation using its task's stored lease credentials.
@@ -533,52 +537,62 @@ fn second_dispatch(ended: Arc<Mutex<Option<bool>>>) -> Box<dyn Role> {
     })
 }
 
-/// Slot 1 finishes dispatching the marked operation before slot 0's dispatch returns.
+/// At seed 35 slot 1 finishes dispatching the marked operation before slot 0's dispatch returns.
 #[test]
-fn a_dispatch_that_ends_inside_the_marking_dispatch_leaves_no_attempt_open() {
-    let found = (0..512).find_map(|seed| {
-        let ended = Arc::new(Mutex::new(None));
-        let second = second_dispatch(Arc::clone(&ended));
-        let (nested, spoiled) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let (seen, own) = (Arc::clone(&nested), Arc::clone(&spoiled));
-        let mut hooks = Hooks {
-            watch: Some(Box::new(
-                move |slot, call: &Call, outcome, stack: &[SlotId]| {
-                    let applied = call.method == Method::Commit && *outcome == Outcome::Done;
-                    if slot == SlotId(1) {
-                        let inside = stack == [SlotId(0), SlotId(1)];
-                        seen.fetch_or(inside, Ordering::Relaxed);
-                        own.fetch_or(applied || !inside, Ordering::Relaxed);
-                    }
-                },
-            )),
-            forced: Some(Box::new(|slot, _: &Call| {
-                (slot == SlotId(0)).then_some(Grant::Proceed)
-            })),
-            ..Hooks::default()
-        };
-        let opened = watch_open(&mut hooks);
-        let scenario = Scenario {
-            profile: Profile {
-                episodes: &[],
-                drawn_crashes: false,
-                all_words: false,
+fn a_dispatch_that_commits_nothing_inside_the_marking_dispatch_leaves_no_attempt_open() {
+    let seed = 35;
+    let ended = Arc::new(Mutex::new(None));
+    let second = second_dispatch(Arc::clone(&ended));
+    let (nested, spoiled) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (seen, own) = (Arc::clone(&nested), Arc::clone(&spoiled));
+    let mut hooks = Hooks {
+        watch: Some(Box::new(
+            move |slot, call: &Call, outcome, stack: &[SlotId]| {
+                let applied = call.method == Method::Commit && *outcome == Outcome::Done;
+                if slot == SlotId(1) {
+                    let inside = stack == [SlotId(0), SlotId(1)];
+                    seen.fetch_or(inside, Ordering::Relaxed);
+                    own.fetch_or(applied || !inside, Ordering::Relaxed);
+                }
             },
-            ..scenario(vec![vec![pump(), worker(SENDS)], vec![second]], arrivals())
-        };
-        let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
-        let inside = nested.load(Ordering::Relaxed) && !spoiled.load(Ordering::Relaxed);
-        let inside = inside && *hold(&ended, "ended") == Some(true);
-        inside.then(|| (seed, report, hold(&opened, "the open set").clone()))
-    });
-    let (seed, report, (open, operations)) =
-        found.expect("a seed whose second dispatch ends inside the marking one");
+        )),
+        forced: Some(Box::new(|slot, _: &Call| {
+            (slot == SlotId(0)).then_some(Grant::Proceed)
+        })),
+        ..Hooks::default()
+    };
+    let opened = watch_open(&mut hooks);
+    let scenario = Scenario {
+        profile: Profile {
+            episodes: &[],
+            drawn_crashes: false,
+            all_words: false,
+        },
+        ..scenario(vec![vec![pump(), worker(SENDS)], vec![second]], arrivals())
+    };
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    let line = report.line();
+    assert!(
+        nested.load(Ordering::Relaxed),
+        "seed {seed}: slot 1 nested: {line}"
+    );
+    assert!(
+        !spoiled.load(Ordering::Relaxed),
+        "seed {seed}: slot 1 applied a commit: {line}"
+    );
+    let stood = *hold(&ended, "ended");
+    assert_eq!(
+        stood,
+        Some(true),
+        "seed {seed}: Dispatched at slot 1's return: {line}"
+    );
     passed(&report);
-    assert_eq!(operations.len(), 1, "seed {seed}: {}", report.line());
-    assert_eq!(open, BTreeSet::new(), "seed {seed}: {}", report.line());
+    let (open, operations) = hold(&opened, "the open set").clone();
+    assert_eq!(operations.len(), 1, "seed {seed}: {line}");
+    assert_eq!(open, BTreeSet::new(), "seed {seed}: {line}");
 }
 
 const REGISTERS: Work = Work {

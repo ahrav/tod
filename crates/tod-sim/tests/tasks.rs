@@ -315,63 +315,63 @@ mod plan {
     }
 
     /// Each `Profile` describes one wait-row case.
-    type Profile = (
-        &'static str,
-        Shape,
-        bool,
-        bool,
-        usize,
-        &'static [u8],
-        bool,
-        (usize, usize),
-        (usize, usize),
-    );
+    struct Profile {
+        name: &'static str,
+        shape: Shape,
+        mixed: bool,
+        ahead: bool,
+        cancels: usize,
+        episodes: &'static [u8],
+        crashes: bool,
+        slots: (usize, usize),
+        tasks: (usize, usize),
+    }
 
     const PROFILES: [Profile; 4] = [
-        (
-            waits::I3,
-            waits::I3_SHAPE,
-            false,
-            false,
-            0,
-            &[],
-            true,
-            (2, 3),
-            (1, 4),
-        ),
-        (
-            waits::I6_CRASH,
-            waits::I6_CRASH_SHAPE,
-            true,
-            false,
-            0,
-            &[3],
-            true,
-            (2, 2),
-            (1, 4),
-        ),
-        (
-            waits::I6_STALE,
-            waits::I6_STALE_SHAPE,
-            true,
-            true,
-            1,
-            &[2],
-            false,
-            (2, 2),
-            (1, 4),
-        ),
-        (
-            waits::I11,
-            waits::I11_SHAPE,
-            true,
-            false,
-            0,
-            &[3],
-            true,
-            (2, 2),
-            (2, 4),
-        ),
+        Profile {
+            name: waits::I3,
+            shape: waits::I3_SHAPE,
+            mixed: false,
+            ahead: false,
+            cancels: 0,
+            episodes: &[],
+            crashes: true,
+            slots: (2, 3),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I6_CRASH,
+            shape: waits::I6_CRASH_SHAPE,
+            mixed: true,
+            ahead: false,
+            cancels: 0,
+            episodes: &[3],
+            crashes: true,
+            slots: (2, 2),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I6_STALE,
+            shape: waits::I6_STALE_SHAPE,
+            mixed: true,
+            ahead: true,
+            cancels: 1,
+            episodes: &[2],
+            crashes: false,
+            slots: (2, 2),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I11,
+            shape: waits::I11_SHAPE,
+            mixed: true,
+            ahead: false,
+            cancels: 0,
+            episodes: &[3],
+            crashes: true,
+            slots: (2, 2),
+            tasks: (2, 4),
+        },
     ];
 
     #[test]
@@ -381,7 +381,18 @@ mod plan {
         use tod_sim::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE, KIND_PLAN_ROW, KIND_PLAN_TASK};
         let codes = [Class::Early, Class::Racing, Class::Late, Class::Never];
         let registered = waits::cases();
-        for (name, shape, mixed, ahead, cancels, episodes, crashes, slots, tasks) in PROFILES {
+        for profile in PROFILES {
+            let Profile {
+                name,
+                shape,
+                mixed,
+                ahead,
+                cancels,
+                episodes,
+                crashes,
+                slots,
+                tasks,
+            } = profile;
             let case = registered.iter().find(|case| case.name == name);
             let case = case.unwrap_or_else(|| panic!("{name} is registered"));
             assert_eq!(shape.profile.episodes, episodes, "{name}");
@@ -391,6 +402,12 @@ mod plan {
             for seed in 0..64 {
                 let at = format!("{name} seed {seed}");
                 let report = (case.run)(seed, Oracle::Off);
+                let cohort_words = COHORTS[usize::from(cohort(seed))].iter().copied();
+                assert_eq!(
+                    report.enabled_words,
+                    cohort_words.collect(),
+                    "{at}: enabled words"
+                );
                 let digit = (seed / 8) % 8;
                 let number: u8 = match digit {
                     1 => 1,
@@ -690,7 +707,7 @@ mod plan {
             };
             assert_eq!(count(other), 0, "seed {seed}");
         }
-        for case in [waits::I3, waits::I6_CRASH, waits::I6_STALE] {
+        for case in [waits::I3, waits::I6_CRASH, waits::I6_STALE, waits::I11] {
             let run = registered(case).run;
             let mut repeated = false;
             for seed in 0..64 {
@@ -706,7 +723,7 @@ mod plan {
 
     #[test]
     fn a_run_without_reorder_reports_no_reorder() {
-        for case in [waits::I3, waits::I6_CRASH] {
+        for case in [waits::I3, waits::I6_CRASH, waits::I11] {
             let run = registered(case).run;
             let mut reported = false;
             for seed in 0..64 {

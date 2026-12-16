@@ -647,37 +647,63 @@ mod tests {
 
     #[test]
     fn the_planted_case_passes_exactly_where_its_run_failed_by_i11_w7() {
-        let failed = |id: &str| {
-            let mut report = Report::new(NO_CAUSE, 3);
-            report.enabled_words = [Word::Crash, Word::Delay].into();
-            report.words = [Word::Crash].into();
-            report.witnesses.insert("row9", 1);
-            report.premises.insert("fact_paths", 4);
-            report.accepted.insert("claim", 2);
-            (report.fault_calls, report.liveness_calls) = (5, 6);
-            report.trace.push(crate::report::Decision {
-                kind: 1,
-                slot: 0,
-                call: 2,
-                value: 3,
-            });
+        let mut clean = Report::new(NO_CAUSE, 3);
+        clean.enabled_words = [Word::Crash, Word::Delay].into();
+        clean.words = [Word::Crash].into();
+        clean.witnesses.insert("row9", 1);
+        clean.premises.insert("fact_paths", 4);
+        clean.accepted.insert("claim", 2);
+        (clean.fault_calls, clean.liveness_calls) = (5, 6);
+        clean.trace.push(crate::report::Decision {
+            kind: 1,
+            slot: 0,
+            call: 2,
+            value: 3,
+        });
+        let failed = |id: FailureId| {
+            let mut report = clean.clone();
             report.failure = Some(Failure {
-                id: FailureId::Clause(id.into()),
+                id,
                 detail: "a hand-built failure".into(),
             });
             report
         };
-        let cleared = |mut report: Report| {
-            report.failure = None;
-            report
-        };
-        assert_eq!(turned(failed("I11.W7")), cleared(failed("I11.W7")));
-        let mut passed = turned(cleared(failed("I11.W7")));
+        let clause = |id: &str| FailureId::Clause(id.into());
+        assert_eq!(turned(failed(clause("I11.W7"))), clean);
+        let mut passed = turned(clean.clone());
         let id = passed.failure.take().map(|failure| failure.id);
-        assert_eq!(id, Some(FailureId::Clause("plant.unrejected".into())));
-        assert_eq!(passed, cleared(failed("I11.W7")));
-        for id in ["I6.c", "I11.W5", "I11.W6"] {
-            assert_eq!(turned(failed(id)), failed(id), "{id}");
+        assert_eq!(id, Some(clause("plant.unrejected")));
+        assert_eq!(passed, clean);
+        let end = FailureId::End {
+            name: "end_work".into(),
+            clauses: vec!["I6.i".into()],
+        };
+        let others = [
+            clause("I6.c"),
+            clause("I11.W5"),
+            clause("I11.W6"),
+            FailureId::Panic,
+            FailureId::LivenessBound,
+            end,
+        ];
+        for id in others {
+            assert_eq!(turned(failed(id.clone())), failed(id.clone()), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn the_planted_run_fails_by_i11_w7_and_the_control_clears_that_failure_alone() {
+        let plan = TaskPlan::new(&I11_SHAPE, NO_CAUSE, 0);
+        let mut raw = planted(scenario(&plan, &I11_SHAPE), NO_CAUSE, 0);
+        let failure = raw.failure.take().map(|failure| failure.id);
+        assert_eq!(failure, Some(FailureId::Clause("I11.W7".into())));
+        assert!(
+            raw.premises
+                .get("fact_paths")
+                .is_some_and(|count| *count > 0)
+        );
+        for oracle in [Oracle::On, Oracle::Off] {
+            assert_eq!(no_cause_control(0, oracle), raw, "{oracle:?}");
         }
     }
 
