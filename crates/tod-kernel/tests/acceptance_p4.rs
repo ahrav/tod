@@ -47,7 +47,8 @@ struct Action {
 #[derive(Default)]
 struct Expected {
     actions: Vec<Action>,
-    tasks: Vec<(TaskId, Serves)>,
+    /// Each task the fixture bound, with what it serves and the event the fixture passed to `bind`.
+    tasks: Vec<(TaskId, Serves, EventId)>,
     /// Each opening event the fixture took in, with what it serves: its first subject, or the goal.
     opened: Vec<(EventId, Serves)>,
 }
@@ -175,8 +176,8 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
             );
         }
         assert!(opened, "every stored task has its event (L-3): {task:?}");
-        let made = expected.tasks.iter().find(|(id, _)| *id == task.id);
-        if let Some(&(_, serves)) = made {
+        let made = expected.tasks.iter().find(|made| made.0 == task.id);
+        if let Some(&(_, serves, _)) = made {
             let rule = "a known task keeps what the fixture asked for (L-3)";
             assert_eq!(task.serves, serves, "{rule}: {task:?}");
         }
@@ -242,7 +243,7 @@ impl World {
         let event = self.rig.take_in(arrival);
         locked(&self.expected).opened.push((event, serves));
         let task = self.rig.kernel.bind(event).unwrap().expect("a new task");
-        locked(&self.expected).tasks.push((task, serves));
+        locked(&self.expected).tasks.push((task, serves, event));
         let view = self.rig.ports.worker();
         check(&view, self.rig.scope, &locked(&self.expected));
         task
@@ -253,7 +254,7 @@ impl World {
     fn derived(&self, task: TaskId, kind: &EffectKind, to: &DestinationId) -> OperationId {
         let serves = {
             let expected = locked(&self.expected);
-            let made = expected.tasks.iter().find(|(id, _)| *id == task);
+            let made = expected.tasks.iter().find(|made| made.0 == task);
             made.expect("a task the fixture bound").1
         };
         let mut served = match serves {
@@ -453,28 +454,35 @@ impl World {
         assert_refused(observer, caller, &handle.destination, want, call);
     }
 
+    /// The first entry of the operation's task must cite the event the fixture passed to `bind` for that task,
+    /// and that event alone among the fixture's opening events must hold the task in its stored row.
     #[track_caller]
     fn entries(&self, id: OperationId) -> Vec<String> {
         let task = self.rig.operation(id).task;
-        let opened: Vec<EventId> = locked(&self.expected)
-            .opened
-            .iter()
-            .map(|(event, _)| *event)
-            .collect();
+        let (bound, opened) = {
+            let expected = locked(&self.expected);
+            let bound = expected.tasks.iter().filter(|made| made.0 == task);
+            let bound: Vec<EventId> = bound.map(|made| made.2).collect();
+            let opened = expected.opened.iter().map(|(event, _)| *event);
+            (bound, opened.collect::<Vec<EventId>>())
+        };
+        let [bound] = bound[..] else {
+            panic!("one event the fixture bound to {task:?}: {bound:?}");
+        };
+        let first = self.rig.entry(task, "bind", &[]);
+        assert_eq!(
+            first.cause,
+            Cause::By(Key::Event(bound)),
+            "the first entry of {task:?} cites the event the fixture bound"
+        );
         let started = opened
             .into_iter()
             .filter(|event| self.rig.event(*event).task == Some(task));
         let started: Vec<EventId> = started.collect();
         assert_eq!(
-            started.len(),
-            1,
-            "one opening event of {task:?}: {started:?}"
-        );
-        let first = self.rig.entry(task, "bind", &[]);
-        assert_eq!(
-            first.cause,
-            Cause::By(Key::Event(started[0])),
-            "the first entry of {task:?}"
+            started,
+            [bound],
+            "one opening event of {task:?}, the event the fixture bound"
         );
         self.entries_in_form();
         self.rig.outcome_entries(id)
@@ -487,7 +495,7 @@ impl World {
         let bound: Vec<TaskId> = locked(&self.expected)
             .tasks
             .iter()
-            .map(|(task, _)| *task)
+            .map(|made| made.0)
             .collect();
         for entry in self.rig.trace_entries() {
             let rule = "each stored entry belongs to a task the fixture bound";
@@ -1561,9 +1569,14 @@ mod acceptance {
             world.refused(&holder, wrong, || holder.kernel.dispatch(&lease, id));
             world.rig.ports.destination().lose_next_response();
             assert_eq!(holder.kernel.dispatch(&second_lease, id), UNKNOWN);
+            let rule = "the entries stand under the task that holds the operation at the outcome";
+            let want = entry_set(&[NO_ANSWER]);
+            assert_eq!(world.entries(id), want, "{rule}: the dispatch");
             world.still(&holder, (), || world.walk(&holder, first));
             assert_eq!(world.walk(&holder, second), Ok(()));
             world.assert_confirmed(id);
+            let want = entry_set(&[NO_ANSWER, RECEIPT]);
+            assert_eq!(world.entries(id), want, "{rule}: the walk");
 
             world.expire(&lease);
             let taken = claimed(&successor.kernel, first);
@@ -2533,6 +2546,47 @@ mod oracle_controls {
             let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
             assert!(said.starts_with(rule), "{shape} fails {rule:?}: {said}");
         }
+    }
+
+    /// The exchange leaves each stored binding and the cause of its task's first entry in agreement, so only
+    /// comparison with the event the fixture passed to `bind` for each task reveals the swap.
+    #[test]
+    fn entries_refuses_two_bindings_exchanged_with_the_causes_of_their_first_entries() {
+        let world = World::new("entries_refuses_two_bindings_exchanged_with_their_causes");
+        let worker = world.handle("worker");
+        let (task, other) = (world.task(Serves::Goal), world.task(Serves::Goal));
+        let lease = claimed(&worker.kernel, task);
+        let (id, _) = world.fresh(&worker, &lease, "sent");
+        assert_eq!(worker.kernel.dispatch(&lease, id), CONFIRMED);
+        let want = entry_set(&[RECEIPT]);
+        assert_eq!(world.entries(id), want, "the store as bound");
+        let [(event, _), (other_event, _)] = locked(&world.expected).opened[..] else {
+            panic!("the fixture recorded the two opening events");
+        };
+        for (event, task) in [(event, other), (other_event, task)] {
+            let rebound = Event {
+                task: Some(task),
+                ..world.rig.event(event)
+            };
+            world.rig.put(Record::Event(rebound));
+            let mut first = world.rig.entry(task, "bind", &[]);
+            first.cause = Cause::By(Key::Event(event));
+            world.rig.put(Record::TraceEntry(first));
+        }
+        judge(&world);
+        let stored = world.rig.entry(task, "bind", &[]).cause;
+        let agrees = world.rig.event(other_event).task == Some(task);
+        let rule = "the exchanged binding and the exchanged cause agree";
+        assert_eq!(
+            (stored, agrees),
+            (Cause::By(Key::Event(other_event)), true),
+            "{rule}"
+        );
+        let read = std::panic::catch_unwind(AssertUnwindSafe(|| world.entries(id)));
+        let failed = read.expect_err("the read fails over the exchanged bindings");
+        let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
+        let rule = format!("the first entry of {task:?} cites the event the fixture bound");
+        assert!(said.contains(&rule), "the read fails {rule:?}: {said}");
     }
 }
 
