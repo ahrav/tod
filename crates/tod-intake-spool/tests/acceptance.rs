@@ -634,7 +634,12 @@ mod acceptance {
                 "the image holds the killed child's delivery"
             );
             drop(imaged);
-            assert_eq!(log_len(&dir), 0, "the open emptied the log");
+            let log = fs::symlink_metadata(dir.join(format!("{FILE_NAME}-wal")));
+            assert_eq!(
+                log.expect("the log stands").len(),
+                0,
+                "the open emptied the log"
+            );
             tally.checked += 1;
             drop(spool);
             tally.close();

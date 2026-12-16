@@ -8853,6 +8853,16 @@ fn opened_image(ack: bool, lock: &str) {
         _ => {}
     }
     let handle = IntakeSpool::open(&dir).expect("open");
+    if lock == "no lock file" {
+        let probe = File::open(&dir).expect("open the spool directory");
+        assert!(
+            matches!(
+                probe.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ) && super::absent(&dir.join(super::LOCK_FILE)),
+            "the open without a usable lock file keeps the directory's lock exclusive"
+        );
+    }
     let image = case.image(&dir, saved, "image");
     let imaged = IntakeSpool::open(&image).expect("the image opens");
     let leg = format!("acknowledged {ack}, {lock}");
@@ -8946,6 +8956,11 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
             (count.load(Ordering::Relaxed), calls.take()),
             (1, vec![("directory", length), ("log", 0)]),
             "{leg}: the next open runs the step again and empties the log"
+        );
+        assert_eq!(
+            log_length(&dir),
+            0,
+            "{leg}: the log holds 0 bytes behind the open"
         );
         assert_eq!(
             account(&handle),
@@ -9086,7 +9101,7 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
                 let event = match probe.try_lock_shared() {
                     Ok(()) => "checkpoint beside a shared lock",
                     Err(std::fs::TryLockError::WouldBlock) => "checkpoint under the exclusive lock",
-                    Err(std::fs::TryLockError::Error(error)) => panic!("probe the lock: {error}"),
+                    Err(std::fs::TryLockError::Error(_)) => "checkpoint beside a failed lock probe",
                 };
                 let mut seen = seen.lock().expect("the events' lock");
                 seen.push((event, log_length(&dir)));
@@ -9149,7 +9164,7 @@ fn the_step_refuses_a_log_with_a_second_name_or_a_link_at_the_logs_name() {
         let (dir, _) = two_commits(&mut case, false);
         let main = dir.join(FILE_NAME);
         let log = super::sidecar(&main, "-wal");
-        let other = case.file(
+        let second = case.file(
             case.path()
                 .join(if link { "log-moved" } else { "log-linked" }),
         );
@@ -9159,10 +9174,10 @@ fn the_step_refuses_a_log_with_a_second_name_or_a_link_at_the_logs_name() {
         let sync = |handle: &File| {
             if !planted.replace(true) {
                 if link {
-                    std::fs::rename(&log, &other)?;
+                    std::fs::rename(&log, &second)?;
                     std::os::unix::fs::symlink(&main, &log)?;
                 } else {
-                    std::fs::hard_link(&log, &other)?;
+                    std::fs::hard_link(&log, &second)?;
                 }
             }
             handle.sync_all()

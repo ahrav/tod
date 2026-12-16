@@ -547,7 +547,7 @@ impl IntakeSpool {
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
             if owed != Owed::Nothing {
-                empty_log(&mut connection.db, path, owed == Owed::Stood, sync)?;
+                empty_log(&mut connection.db, path, owed, sync)?;
             }
             if share {
                 let started = std::time::Instant::now();
@@ -1074,7 +1074,7 @@ fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
 fn empty_log(
     connection: &mut Connection,
     path: &Path,
-    stood: bool,
+    owed: Owed,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     use std::os::unix::fs::FileExt;
@@ -1091,7 +1091,7 @@ fn empty_log(
             Ok(Checkpoint::Failed(error)) => return failed(EMPTY, code(&error)),
             Err(error) => return failed(TIMEOUT, code(&error)),
         }
-    } else if !stood {
+    } else if owed == Owed::Made {
         return Ok(());
     }
     sync(&log).map_err(OpenError::io(LOG_SYNC))
