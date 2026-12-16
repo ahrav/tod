@@ -234,9 +234,9 @@ impl Store for Records {
 
     fn put(&self, id: &str) -> Result<String, String> {
         if id.starts_with('m') {
-            // One commit of 300 records, which writes many pages of the store file in one transaction.
+            // One commit of 64 records, the transaction bound, which writes many pages of the store file.
             let mut transaction = Transaction::new();
-            for at in 0..300 {
+            for at in 0..64 {
                 transaction = transaction.put(subject(number(id) * 1000 + at), Expect::Absent);
             }
             let done = self.0.commit(transaction);
@@ -273,7 +273,7 @@ impl Store for Records {
 
     fn present(&self, id: &str, detail: &str) -> bool {
         if id.starts_with('m') {
-            return (0..300).all(|at| {
+            return (0..64).all(|at| {
                 let key = subject(number(id) * 1000 + at).key();
                 matches!(self.0.get(&key), Ok(Some(_)))
             });
@@ -493,7 +493,10 @@ impl Store for Spool {
                 Close,
                 Open,
             ];
-            return early.into_iter().chain([Put("b7"), Put("a4")]).collect();
+            // A second handle stands beside the one that fails, so the failed handle's close leaves the
+            // log in place.
+            let late = [Op::Peer, Put("b7"), Put("a4")];
+            return early.into_iter().chain(late).collect();
         }
         let ids = ["a5001", "a5002", "a5003", "a5004", "a5005", "", "", "a5009"];
         if let Some(script) = paired(&[950, 1000, 4], None, ids).filter(|_| phase == "first") {
