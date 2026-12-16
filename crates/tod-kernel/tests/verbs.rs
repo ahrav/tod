@@ -975,6 +975,7 @@ fn a_late_answer_over_an_unknown_row_stores_nothing_and_reads_no_clock() {
             "send UnknownOutcome mark-without-outcome",
         ]);
         assert_eq!(rig.outcome_entries(operation), want, "{case}");
+        rig.entries_in_form(lease.task);
     }
 }
 
@@ -1005,6 +1006,7 @@ fn a_failed_clock_reading_in_an_outcome_s_pass_answers_unavailable_and_stores_no
         assert_eq!((stored.state, stored.receipt), marked, "{case}: {rule}");
         let none = entry_set(&[]);
         assert_eq!(rig.outcome_entries(operation), none, "{case}: {rule}");
+        rig.entries_in_form(lease.task);
         let writes = rig.ports.destination().writes(&tracker()).len();
         assert_eq!(writes, usize::from(!refused), "{case}");
         let left_open = "send UnknownOutcome mark-without-outcome";
@@ -1019,6 +1021,7 @@ fn a_failed_clock_reading_in_an_outcome_s_pass_answers_unavailable_and_stores_no
         let rule = "the call that settles the operation writes the entry of the attempt left open";
         let want = entry_set(&[own, left_open]);
         assert_eq!(rig.outcome_entries(operation), want, "{case}: {rule}");
+        rig.entries_in_form(lease.task);
         assert_eq!(store.ran().clock_faults, 1, "{case}");
     }
 }
@@ -1067,6 +1070,7 @@ fn a_refusal_whose_commit_meets_a_moved_row_plans_again_and_stores_unknown() {
     ]);
     let rule = "the second pass judges the call's own mark against the row it read again";
     assert_eq!(rig.outcome_entries(operation), want, "{rule}");
+    rig.entries_in_form(lease.task);
 }
 
 #[test]
@@ -2746,6 +2750,7 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
     let rule = "the lost answer's entry stands alone behind the cancel";
     let unknown = entry_set(&[no_answer]);
     assert_eq!(rig.outcome_entries(operation), unknown, "{rule}");
+    rig.entries_in_form(lease.task);
     let recorded = rig.kernel.record_receipt(operation, receipt.clone());
     assert_eq!(recorded, Ok(OperationState::Confirmed));
     let confirmed = rig.row(&Key::Operation(operation));
@@ -2753,6 +2758,7 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
     let rule = "a receipt over an Unknown row of a cancelled task adds the receipt's entry alone";
     let want = entry_set(&[no_answer, "receipt completed"]);
     assert_eq!(rig.outcome_entries(operation), want, "{rule}");
+    rig.entries_in_form(lease.task);
     let stored = rig.trace_entries();
     assert_eq!(
         rig.kernel.record_receipt(operation, receipt),
@@ -5387,6 +5393,7 @@ fn a_send_mark_takes_three_store_versions_so_an_unknown_outcome_still_settles() 
             entry_set(&[no_answer, receipt])
         };
         assert_eq!(rig.outcome_entries(operation), want, "{case}");
+        rig.entries_in_form(lease.task);
     }
 }
 
@@ -6218,6 +6225,7 @@ fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
                 "send UnknownOutcome mark-without-outcome",
             ]);
             assert_eq!(rig.outcome_entries(operation), want, "{left} left");
+            rig.entries_in_form(lease.task);
         }
     }
 }
@@ -6391,6 +6399,7 @@ fn a_held_write_s_confirmation_judges_its_version_room_by_the_bound_the_store_st
                 "send UnknownOutcome mark-without-outcome",
             ]);
             assert_eq!(rig.outcome_entries(operation), want, "{case}");
+            rig.entries_in_form(lease.task);
         }
     }
 }

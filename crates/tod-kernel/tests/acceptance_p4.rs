@@ -20,7 +20,7 @@ use tod_core::records::{
     Cause, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
     EffectKind, Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt,
     Scope, ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp,
-    WaitState, WorkerId,
+    TraceEntry, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -474,7 +474,26 @@ impl World {
             Cause::By(Key::Event(started[0])),
             "the first entry of {task:?}"
         );
+        self.entries_in_form();
         self.rig.outcome_entries(id)
+    }
+
+    /// Each stored trace entry must belong to a task the fixture bound, and the entries of each such task must
+    /// stand in the form `Rig::entries_in_form` requires.
+    #[track_caller]
+    fn entries_in_form(&self) {
+        let bound: Vec<TaskId> = locked(&self.expected)
+            .tasks
+            .iter()
+            .map(|(task, _)| *task)
+            .collect();
+        for entry in self.rig.trace_entries() {
+            let rule = "each stored entry belongs to a task the fixture bound";
+            assert!(bound.contains(&entry.task), "{rule}: {entry:?}");
+        }
+        for task in bound {
+            self.rig.entries_in_form(task);
+        }
     }
 
     /// `walk` requires `reconcile_task` to preserve the point-read count for `Key::Task(task)` in `handle.store`.
@@ -2450,6 +2469,52 @@ mod oracle_controls {
         let task = world.task(Serves::Goal);
         claimed(&kernel, task);
         world.checked();
+    }
+
+    #[test]
+    fn entries_refuses_a_stored_entry_out_of_form() {
+        let form = "each entry beside the bind entry holds one input, an operation of its task";
+        let unbound = "each stored entry belongs to a task the fixture bound";
+        type Plant = fn(&World, &mut TraceEntry, TaskId);
+        let plants: [(&str, &str, Plant); 6] = [
+            ("no input", form, |_, entry, _| entry.inputs.clear()),
+            ("two inputs", form, |_, entry, _| {
+                entry.inputs.push(Key::Task(entry.task));
+            }),
+            ("a task's key", form, |_, entry, _| {
+                entry.inputs = vec![Key::Task(entry.task)];
+            }),
+            ("an absent operation", form, |world, entry, _| {
+                let (kind, to) = (world.kind("absent"), tracker());
+                let (compartment, task) = (entry.compartment, entry.task);
+                let absent = OperationId::derive(compartment, task, Serves::Goal, &kind, &to);
+                entry.inputs = vec![Key::Operation(absent)];
+            }),
+            ("another task's operation", form, |_, entry, other| {
+                entry.task = other;
+            }),
+            ("an unbound task", unbound, |world, entry, _| {
+                entry.task = TaskId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
+            }),
+        ];
+        for (shape, rule, plant) in plants {
+            let world = World::new("entries_refuses_a_stored_entry_out_of_form");
+            let worker = world.handle("worker");
+            let (task, other) = (world.task(Serves::Goal), world.task(Serves::Goal));
+            let lease = claimed(&worker.kernel, task);
+            let (id, _) = world.fresh(&worker, &lease, "sent");
+            assert_eq!(worker.kernel.dispatch(&lease, id), CONFIRMED);
+            let want = entry_set(&[RECEIPT]);
+            assert_eq!(world.entries(id), want, "{shape}: the store in form");
+            let mut planted = world.rig.entry(task, "receipt", &[Key::Operation(id)]);
+            planted.id = TraceId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
+            plant(&world, &mut planted, other);
+            world.rig.put(Record::TraceEntry(planted));
+            let read = std::panic::catch_unwind(AssertUnwindSafe(|| world.entries(id)));
+            let failed = read.expect_err("the read fails over the planted entry");
+            let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(said.starts_with(rule), "{shape} fails {rule:?}: {said}");
+        }
     }
 }
 

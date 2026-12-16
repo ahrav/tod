@@ -297,6 +297,26 @@ impl Rig {
         found.sort();
         found
     }
+
+    /// Each stored trace entry of `task` must be the task's one `bind` entry or hold exactly one input, the key
+    /// of a stored operation of `task`.
+    #[track_caller]
+    pub fn entries_in_form(&self, task: TaskId) {
+        let rule = "each entry beside the bind entry holds one input, an operation of its task";
+        let first = self.entry(task, "bind", &[]).id;
+        let mut entries = self.trace_entries();
+        entries.retain(|entry| entry.task == task && entry.id != first);
+        for entry in entries {
+            let named = match &entry.inputs[..] {
+                [key @ Key::Operation(_)] => self.observer().get(key).unwrap(),
+                _ => None,
+            };
+            match named.map(Versioned::into_record) {
+                Some(Record::Operation(operation)) if operation.task == task => {}
+                named => panic!("{rule}: {entry:?} names {named:?}"),
+            }
+        }
+    }
 }
 
 /// `entry_set` sorts `entries` for comparison with `Rig::outcome_entries`.
