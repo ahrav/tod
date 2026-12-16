@@ -6,7 +6,7 @@
 //! - The case contains the payloads of the selected `Handled` events.
 //! - If the caller-selected blob store lacks an event's blob, `record` produces an input with no bytes for that
 //!   event.
-//! - Each call scans every event row of the store.
+//! - After the project and task checks pass, `record` requests a store-wide `RecordKind::Event` scan.
 //! - A later scan includes events that match the task and have reached `Handled` by that scan.
 //! - For events with equal `created_at`, `payload_hash` determines the input order.
 //! - Matching events with the same `payload_hash` produce separate inputs at the same address.
@@ -18,7 +18,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
 use tod_core::records::{ContentHash, EventStatus, Key, TaskId, TaskState};
 
-use super::case::{Case, CaseId, Label, Limits, Oversize, Refusal, Split, hex, name_holds};
+use super::case::{Case, CaseId, Label, Limits, Oversize, Refusal, Split, hex, project_holds};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordError {
@@ -42,10 +42,7 @@ pub enum RecordError {
 ///
 /// `record` requires a `Done` task with at least one matching `Handled` event. Each returned blob must hash to
 /// its event's `payload_hash`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the caller gives the case's id, split, label and project apart, and the recording's limits"
-)]
+#[allow(clippy::too_many_arguments, reason = "the case's fields and limits")]
 pub fn record(
     store: &dyn RecordStore,
     blobs: &dyn BlobStore,
@@ -56,9 +53,7 @@ pub fn record(
     project: &str,
     limits: &Limits,
 ) -> Result<Case, RecordError> {
-    if !name_holds(project) {
-        return Err(RecordError::Case(Refusal::Value("project")));
-    }
+    project_holds(project).map_err(RecordError::Case)?;
     let row = store.get(&Key::Task(task)).map_err(RecordError::Port)?;
     let row = match row.map(Versioned::into_record) {
         None => return Err(RecordError::NoTask),
@@ -68,34 +63,38 @@ pub fn record(
     if row.state != TaskState::Done {
         return Err(RecordError::NotDone(row.state));
     }
-    let mut events = Vec::new();
+    let (mut events, mut matched, mut last) = (Vec::new(), 0, None);
     for row in store.scan(RecordKind::Event).map_err(RecordError::Port)? {
         let Record::Event(event) = row.into_record() else {
             return Err(RecordError::BadRow);
         };
+        if last.is_some_and(|last| event.id <= last) {
+            return Err(RecordError::BadRow);
+        }
+        last = Some(event.id);
         if event.task == Some(task) && event.status == EventStatus::Handled {
-            events.push(event);
+            matched += 1;
+            if matched <= limits.inputs {
+                events.push(event);
+            }
         }
     }
-    if events.is_empty() {
+    if matched == 0 {
         return Err(RecordError::NoHandledEvent);
     }
-    if events.len() > limits.inputs {
-        return Err(RecordError::Oversize(Oversize::Inputs));
-    }
+    let mut left = limits.count(matched).map_err(RecordError::Oversize)?;
     events.sort_unstable_by_key(|event| (event.created_at, event.payload_hash, event.compartment));
-    let mut left = limits.bytes;
     let mut held = Vec::with_capacity(events.len());
     for event in events {
-        let bytes = blobs.get(event.compartment, &event.payload_hash);
-        let bytes = bytes.map_err(RecordError::Port)?;
+        let bytes = blobs
+            .get(event.compartment, &event.payload_hash)
+            .map_err(RecordError::Port)?;
         let address = hex(event.payload_hash.as_bytes());
         if let Some(bytes) = &bytes {
             if ContentHash::of(bytes) != event.payload_hash {
                 return Err(RecordError::Changed(address));
             }
-            let short = RecordError::Oversize(Oversize::Bytes);
-            left = left.checked_sub(bytes.len()).ok_or(short)?;
+            left = Limits::charge(left, bytes.len()).map_err(RecordError::Oversize)?;
         }
         held.push((event.created_at, address, bytes));
     }

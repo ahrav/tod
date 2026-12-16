@@ -17,7 +17,7 @@ the one checked constructor `Case::new`, because the core's `ContentHash` has no
 
 `Case::new` builds every case: the reader's, the recorder's and each builder's in code. It keeps F1's rules (an
 id, a project, one or more inputs, each address of 64 lowercase hex digits) and checks no pin, so a case whose
-bytes hash to another address is built and reaches the pin check, which names that address. A case's fields are
+bytes hash to another address is built and reaches the pin check, which names the input's own address. A case's fields are
 private, so no builder in code sets one directly. A case gives its addresses and no bytes, and `pin` is the one
 maker of `Pinned`, the value a version under test receives. `render` and the case's derived `Debug` form show
 the bytes as the case holds them, whether or not they hash to their address.
@@ -39,15 +39,24 @@ hex digits and a digit outside `0-9a-f`. The reader is a walk over `serde_json::
 at each level. It judges `v` first, read as an unsigned integer equal to 1 (`Value::as_u64() == Some(1)`), so
 `1.0`, `1e0`, `-0` and `2` are refused as a wrong version ahead of every other rule, an unknown key among them.
 A key written twice reads by its last value, as the grader's library reads it, since `serde_json`'s map keeps
-the last insert. The refusal `Refusal` names the broken rule and the key or part it concerns, and its text is
+the last insert. Behind `v` and the closed keys, the reader judges the fields in this order: `id`, `split`,
+`label`, `project` with the rule of a project, `inputs`, each input in list order with its `address` and its
+form ahead of its bytes, then `did`. The refusal `Refusal` names the broken rule and the key or part it concerns, and its text is
 its derived `Debug` form, which quotes any content of the file in Rust's debug form; ticket 1b prints it to
 standard error, where no line but a verdict line starts with `tod-verdict `.
 
 The walk sees each value as `serde_json::Value` holds it, so two of `serde_json`'s features would change what it
-accepts: under `arbitrary_precision` or `raw_value`, an object whose first key is the feature's private marker
-becomes a number or the value it wraps, and `v` could then read as 1. The declaration stays `default-features =
-false, features = ["alloc"]`, and two rows of the reader's unit table, an object under each marker as `v`, are
-refused as a wrong version in that build and turn red where a build of the workspace turns either feature on.
+accepts: under `arbitrary_precision` an object of the one member `"$serde_json::private::Number"` whose string
+the feature parses as a number becomes that number, and under `raw_value` an object of the one member
+`"$serde_json::private::RawValue"` becomes the value its string holds; `v` could then read as 1, and a wrapped
+string or list could pass a check of its type. The declaration stays `default-features = false, features =
+["alloc"]`. `read` parses both marker objects first and refuses every text as `Library` where either parses to
+another value than an object, so a build whose `serde_json` turns either feature on reads no case. That guard
+reads the `serde_json` that the rig's own code links; a feature turned on only for a build dependency or a
+host tool touches another instance. Two rows of the reader's unit table, an object under each marker as `v`,
+are refused as a wrong version in the declared build; with either feature turned on for `tod-sim`'s tests
+(`cargo test -p tod-sim --features serde_json/arbitrary_precision`, and the same with `raw_value`), the reader's
+unit tables turn red on `Library`.
 
 **The written form.** `render` is a function of the case value alone: one line of ASCII with no line end and
 no space outside a text value, the keys of each object in the order of their bytes, and in a text value `"` and
@@ -79,25 +88,45 @@ decodes it, and the input then reads as changed or the grader's run ends; the wr
 hold none. The grader merges two source files of one id, which the directory replay's name rule catches only
 where the set is replayed from its source directory.
 
-**A third limit, of the reader's library.** `serde_json` refuses three texts that the grader's library takes: a
-number beyond the range of an `f64` such as `1e400`, an escape of an unpaired surrogate such as `\ud800`, and
-nesting deeper than 128 levels. `read` gives `Json` for each, ahead of every rule of F1, so the last value of a
-key written twice and the precedence of `v` hold for texts that `serde_json` parses: a superseded `1e400` and a
-file with `"v": 2` beside `1e400` read as `Json`. The reader's unit table holds a row for each of the three.
-The writer's files hold none of them.
+**A third limit, of the reader's library.** `serde_json` refuses texts that the grader's library takes: a
+number beyond the range of an `f64` such as `1e400`, the bare words `NaN`, `Infinity` and `-Infinity`, an
+escape of an unpaired surrogate such as `\ud800`, and 128 open arrays or objects at once, the case's own object
+counted, where 127 parse. `read` gives `Json` for each, ahead of every rule of F1, so the last value of a key
+written twice and the precedence of `v` hold for texts that `serde_json` parses: a superseded `1e400` and a
+file with `"v": 2` beside `1e400` read as `Json`. The reader's unit table holds a row for each, and a row of
+126 arrays under a superseded key, which reads to A. The writer's files hold none of them.
 
 **The size of a case.** F1 sets no bound on a file's length, on a case's count of inputs or on their bytes, so
-`read`, `Case::new` and `pin` take a case of any size. `Limits` is a caller's bound, apart from F1's rules:
-`Limits::text` refuses a text longer than its figure from the length alone, before any parse and with no
-judgment of `v`, and `Limits::inputs` refuses a list of more inputs, or of more bytes together, than its
-figures, each expired and each repeated input counted. A caller that reads a file sets `text` with room for the
-written form of `bytes`, which takes up to six bytes of text for a byte (`\u00` and two digits). The recorder
-takes a `Limits` and charges each handled event against `inputs` before its first blob read and each blob's
-bytes against `bytes` as it reads them; the bound covers the bytes the recording holds, and the allocation of one
-blob read is the adapter's.
+`read`, `Case::new` and `pin` take a case of any size. `Limits` is a caller's bound, apart from F1's rules, with
+three figures: `text`, the bytes of a case file's text; `inputs`, the count of a case's inputs, each expired and
+each repeated input counted; and `bytes`, the decoded bytes of a case's inputs together, an expired input
+charging none. `Limits::count` refuses more inputs than `inputs` and gives the byte budget, and
+`Limits::charge` takes one input's bytes from it; the bounded reader and the recorder apply the same two.
+`Limits::read` is the bounded reader: it refuses a text longer than `text` from the length alone, before any
+parse and with no judgment of `v`, then runs F1's walk, which counts the inputs before it decodes the first and
+charges each `text` value's decoded length, and half the digits of each `hex` value once they hold, before it
+holds that input's bytes; its refusal `Bounded` holds an `Oversize` or a `Refusal`. The figures bound lengths, not memory: the parse into `serde_json::Value`
+takes a multiple of the text's length that the shape of the text decides, and the caller's own copy of the text
+stands outside them.
+
+A caller that wants a written case to pass its own `text` figure sets it from the other two: 233 bytes for the
+longest envelope (an id and a project of 64 characters, `holdout`, `duplicate` and the verdict `repeat`), 88
+bytes for each input with an empty `text` (78 for an expired one), one byte for each comma between two inputs,
+and six bytes for each byte of `bytes`, the width of `\u00` and two digits, the widest spelling of a byte the
+writer emits. The grader's rewrite adds one space behind each `,` and `:` outside a string: 14 for the
+envelope, 3 for the first input and 4 for each input after it.
+
+`record`'s `&Limits` argument and its refusals `Oversize(Inputs)` and `Oversize(Bytes)` extend D5 of the
+specification: they depart from D5's sentence that the caller gives the case's id, split, label and project,
+since the caller gives the bound as well, and from D5's list of three refusals. Review round 1's findings C3, C4
+and C5 asked for the bound, and the lead's ruling of 15 December keeps it. `record` reads `inputs` and `bytes`
+and never reads `text`. It counts the task's handled events during its scan
+and holds at most `inputs` of them, refuses `Oversize(Inputs)` after the scan and before its first blob read,
+and charges each blob's bytes once its hash holds, before it reads the next blob. The bound covers the bytes the
+recording holds: the event scan and the allocation of one blob read are the adapter's.
 
 **The pin check (D4).** `pin` is one total function over a case with three answers: `Replayable` with the
-inputs' bytes in input order, `Refused` with the address of the first input whose bytes hash to another
+inputs' bytes in input order, `Refused` with the recorded address of the first input whose bytes hash to another
 address, or `Unreplayable` with the addresses of every expired input. A changed input comes ahead of an expired
 one wherever each stands. A pin holds over decoded bytes, never over a file's text or its hex digits. The case's
 state is computed at each call and stored nowhere. The pinned value, `Pinned`, is the one thing a version under
@@ -106,7 +135,9 @@ constructor, field, default or conversion; its read of the bytes, `Pinned::input
 
 **The recorder (D5).** `recorder::record` takes the record store and blob store ports, a task id, the case's
 id, split, label and project, which its caller gives, and the recording's `Limits`. The caller selects both
-stores; a blob store of another world and one that lost the blob each give an input with no bytes. It reads
+stores, and the recorder checks no pairing of the two: a successful lookup that finds no blob under the event's
+compartment and address gives an input with no bytes, and returned bytes that hash to another address end the
+call. It reads
 the task row, the events bound to the task whose status is `Handled`, and
 their payload blobs, and it writes nothing through the ports: it calls `get` and `scan` of the record store and
 `get` of the blob store, and no `commit` or `put`. What an adapter does on disk inside a read, such as a
@@ -114,18 +145,23 @@ write-ahead log that a first read opens, is the adapter's. It refuses, each by i
 no row, a task that is not `Done`, and a finished task with no handled event. It judges the project by the
 rule of a project before its first read, so a refused project ends the call as `Case(Value("project"))` ahead
 of every other refusal. A store that answers a row of another kind under the task's key or in the scan of
-events, or a task row whose id is another task's or whose lease fields are not both set or both empty, ends
-the call as `BadRow`; that check finds rows that disagree with themselves or with the read, and it
-authenticates no `Done` transition. Each input's address is the event's `payload_hash` as the record holds it,
+events, a task row whose id is another task's or whose lease fields are not both set or both empty, or a scan
+of events whose ids do not rise from row to row, a repeated row among them, ends the call as `BadRow`; that
+check finds rows that disagree with themselves or with the read, and it authenticates no `Done` transition and
+no history of events, since a scan that leaves out an event is well formed. `BadRow` is a refusal beyond D5's
+three, a departure from D5's list that review round 1's finding C16 and round 2's C28 asked for and the lead's
+ruling of 15 December keeps. Each input's address is the event's `payload_hash` as the record holds it,
 never a hash of the bytes read, so wrong bytes cannot certify themselves. An absent blob gives an input with
-no bytes; bytes that hash to another address end the call with that address, or with the adapter's own
+no bytes; bytes that hash to another address end the call with the event's recorded `payload_hash`, or with the adapter's own
 refusal where the adapter checks, as the local blob store does. The inputs stand in the order of the events'
 `created_at`, then of the address, then of the bytes read, an input with no bytes ahead of one with bytes;
 the order reads no event key and no scan order, since an event's id takes its time from the worker's clock
-and its low bits from a draw. The recorder orders the events by `created_at`, address and compartment before
-its first blob read and reads and checks each blob in that order, so the first input in input order whose read
-fails or whose bytes hash to another address ends the call, and no later blob is read; where two blobs hash to
-another address it names the first in input order, as the pin check does. The recorder records no verdict,
+and its low bits from a draw. The recorder reads the blobs in an order of its own: by `created_at`, then
+address, then compartment, set before its first blob read. It differs from the input order only among events of
+one `created_at` and one address, which the input order sets by the bytes read. Each blob read ends the call at
+the first of three: the adapter's refusal, bytes that hash to another address, or bytes past what is left of
+`bytes`; no later blob is read. So where two blobs of different addresses hash to another address, the recorder
+names the first in input order, as the pin check does. The recorder records no verdict,
 since no stored record states one before the triage agent, so a recorded case's `did` is `{}`.
 
 The recorder's limits, for which the module's documentation names this entry:
@@ -147,8 +183,10 @@ The recorder's limits, for which the module's documentation names this entry:
   same answer; a blob missing from one event's compartment, or removed between the two reads, gives one input
   with bytes and one without.
 - The reads of the task row, the events and the blobs are not one snapshot.
-- Each call scans every event of the store, so its time and memory grow with the store's whole history of
-  events, and a row of any task that the store cannot read ends the call. A recorder of many tasks that shares
+- A call that passes its project check and finds a `Done` task row scans every event of the store, so its time
+  and memory grow with the store's whole history of events, and a row of any task that the store cannot read
+  ends the call before any blob read. A refused project, a failed or absent task read, a `BadRow` task row and a
+  task that is not `Done` end the call before the scan. A recorder of many tasks that shares
   one scan keeps this order of inputs and reads no scan across two live calls, since a late completion can
   become `Handled` after a task's finish.
 

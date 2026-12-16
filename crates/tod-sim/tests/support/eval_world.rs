@@ -146,30 +146,44 @@ impl World {
     }
 
     pub fn blobs(&self, replies: &[(ContentHash, Reply)]) -> Blobs {
+        let replies = replies
+            .iter()
+            .map(|(hash, reply)| (*hash, None, reply.clone()));
+        self.blobs_at(replies.collect())
+    }
+
+    pub fn blobs_in(&self, replies: &[(CompartmentId, ContentHash, Reply)]) -> Blobs {
+        let replies = replies
+            .iter()
+            .map(|(at, hash, reply)| (*hash, Some(*at), reply.clone()));
+        self.blobs_at(replies.collect())
+    }
+
+    fn blobs_at(&self, replies: Vec<(ContentHash, Option<CompartmentId>, Reply)>) -> Blobs {
         Blobs {
             inner: self.ports.ports().blob_store,
             puts: AtomicU64::new(0),
-            replies: replies.to_vec(),
+            replies,
         }
     }
 }
 
-pub fn broken() -> PortError {
-    PortError::new(PortErrorKind::Unavailable, "the read fails")
+pub fn broken(kind: PortErrorKind, detail: &str) -> PortError {
+    PortError::new(kind, detail)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Reply {
     Missing,
     Other,
-    Broken,
+    Broken(PortError),
     Forbidden,
 }
 
 pub struct Blobs {
     inner: Arc<dyn BlobStore>,
     puts: AtomicU64,
-    replies: Vec<(ContentHash, Reply)>,
+    replies: Vec<(ContentHash, Option<CompartmentId>, Reply)>,
 }
 
 impl Blobs {
@@ -189,11 +203,13 @@ impl BlobStore for Blobs {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        let reply = self.replies.iter().find(|(address, _)| address == hash);
-        match reply.map(|&(_, reply)| reply) {
+        let named = |(address, at, _): &&(ContentHash, Option<CompartmentId>, Reply)| {
+            address == hash && at.is_none_or(|at| at == compartment)
+        };
+        match self.replies.iter().find(named).map(|(_, _, reply)| reply) {
             Some(Reply::Missing) => Ok(None),
             Some(Reply::Other) => Ok(Some(b"other bytes".to_vec())),
-            Some(Reply::Broken) => Err(broken()),
+            Some(Reply::Broken(error)) => Err(error.clone()),
             Some(Reply::Forbidden) => panic!("a read of the blob {hash:?}"),
             None => self.inner.get(compartment, hash),
         }
@@ -203,8 +219,8 @@ impl BlobStore for Blobs {
 pub enum RowFault {
     None,
     Closed,
-    GetFails,
-    ScanFails,
+    GetFails(PortError),
+    ScanFails(PortError),
     Get(Record),
     ScanAdds(Record),
 }
@@ -228,6 +244,7 @@ impl Rows<'_> {
 
 impl RecordStore for Rows<'_> {
     fn max_version(&self) -> u64 {
+        self.open("max_version");
         self.inner.max_version()
     }
 
@@ -239,7 +256,7 @@ impl RecordStore for Rows<'_> {
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         self.open("get");
         match &self.fault {
-            RowFault::GetFails => Err(broken()),
+            RowFault::GetFails(error) => Err(error.clone()),
             RowFault::Get(record) => Ok(Some(Versioned::new(record.clone(), 1))),
             _ => self.inner.get(key),
         }
@@ -248,7 +265,7 @@ impl RecordStore for Rows<'_> {
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
         self.open("scan");
         match &self.fault {
-            RowFault::ScanFails => Err(broken()),
+            RowFault::ScanFails(error) => Err(error.clone()),
             RowFault::ScanAdds(record) => {
                 let mut rows = self.inner.scan(kind)?;
                 rows.push(Versioned::new(record.clone(), 1));
@@ -310,7 +327,7 @@ impl RecordStore for Rows<'_> {
         self.inner.records_due(index, through, after, limit)
     }
 
-    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        self.inner.commit(transaction)
+    fn commit(&self, _: Transaction) -> Result<(), CommitError> {
+        panic!("a commit through the recorder's store");
     }
 }

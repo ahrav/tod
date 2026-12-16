@@ -151,32 +151,38 @@ mod acceptance {
         }
 
         mod pin_check {
-            use tod_sim::eval::case::{Label, Pin, Split, Verdict, pin, read};
+            use tod_sim::eval::case::{Pin, pin, read};
 
             use crate::examples::{
-                A_WRITTEN, H1, H2, H3, H4, P1, P2, answer, case, example_a, example_b, example_c,
+                A_WRITTEN, B_WRITTEN, H1, H2, H3, H4, P1, P2, answer, example_a, example_b,
+                example_c,
             };
 
             #[test]
             fn the_pin_check_answers_each_of_seven_rows_by_precedence() {
-                let p1_changed: &[u8] = b"build 42 of atlas failed: test login_times_out";
-                let p3_changed: &[u8] = b"nightly run of cedar: test export_csv failed";
-                let a = |from: &str, to: &str| {
-                    assert_eq!(A_WRITTEN.matches(from).count(), 1, "A holds {from:?} once");
-                    read(&A_WRITTEN.replacen(from, to, 1)).expect("A with one byte changed")
+                let edited = |written: &str, from: &str, to: &str| {
+                    assert_eq!(
+                        written.matches(from).count(),
+                        1,
+                        "the text holds {from:?} once"
+                    );
+                    read(&written.replacen(from, to, 1)).expect("a text with one byte changed")
                 };
-                let b = |listed: &[(&str, Option<&[u8]>)]| {
-                    let about = (Split::Holdout, Label::Duplicate, "cedar");
-                    case("cedar-0007", about, listed, Some(Verdict::Repeat))
-                };
+                let a = |from, to| edited(A_WRITTEN, from, to);
+                let b = |from, to| edited(B_WRITTEN, from, to);
+                let b_reordered = format!(
+                    r#"{{"did":{{"verdict":"repeat"}},"id":"cedar-0007","inputs":[{{"address":"{H4}"}},{{"address":"{H1}","text":"build 42 of atlas failed: test login_times_out"}}],"label":"duplicate","project":"cedar","split":"holdout","v":1}}"#
+                );
+                let b_reordered =
+                    read(&b_reordered).expect("an expired input ahead of a changed one");
                 let refused = |address: &str| Err(Pin::Refused(address.to_owned()));
                 let rows = [
                     (example_a(), Ok(vec![P1.to_vec(), P2.to_vec()])),
                     (a("build 41", "build 42"), refused(H1)),
                     (a("6c64\"", "6c65\""), refused(H2)),
                     (example_b(), Err(Pin::Unreplayable(vec![H4.to_owned()]))),
-                    (b(&[(H3, Some(p3_changed)), (H4, None)]), refused(H3)),
-                    (b(&[(H4, None), (H1, Some(p1_changed))]), refused(H1)),
+                    (b("csv fails", "csv failz"), refused(H3)),
+                    (b_reordered, refused(H1)),
                     (example_c(), Ok(vec![Vec::new()])),
                 ];
                 for (row, (case, expected)) in rows.into_iter().enumerate() {
@@ -186,10 +192,13 @@ mod acceptance {
         }
 
         mod recorder {
-            use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
+            use tod_core::port_error::PortErrorKind;
+            use tod_core::ports::record_store::{
+                Expect, Record, RecordKind, RecordStore, Transaction,
+            };
             use tod_core::records::{
-                CancelRule, ContentHash, CorrelationId, EventId, EventStatus, TaskId, TaskState,
-                Timestamp, Trigger, WorkerId,
+                CancelRule, ContentHash, CorrelationId, EventId, EventStatus, Key, TaskId,
+                TaskState, Timestamp, Trigger, WorkerId,
             };
             use tod_core::verbs::{StepEnd, WaitRequest};
             use tod_sim::eval::case::{
@@ -198,7 +207,7 @@ mod acceptance {
             use tod_sim::eval::recorder::{RecordError, record};
             use tod_sim::seed::read_seed;
 
-            use crate::eval_world::{Reply, RowFault, Rows, World, broken};
+            use crate::eval_world::{Blobs, Reply, RowFault, Rows, World, broken};
             use crate::examples::{H1, H2, H3, H4, P1, P2, P3, P4, answer};
 
             const ROOM: Limits = Limits {
@@ -229,21 +238,20 @@ mod acceptance {
             fn recorded_with(
                 world: &World,
                 fault: RowFault,
-                replies: &[(ContentHash, Reply)],
+                blobs: &Blobs,
                 task: TaskId,
                 (about, limits): (&About, &Limits),
             ) -> Result<Case, RecordError> {
                 let handle = world.ports.record_store().worker();
                 let scans = || RecordKind::ALL.map(|kind| handle.scan(kind).expect("a scan"));
                 let (commits, before) = (handle.commits(), scans());
-                let blobs = world.blobs(replies);
                 let rows = Rows {
                     inner: &handle,
                     fault,
                 };
                 let id = CaseId::new(about.id).expect("a valid id");
                 let (split, label) = (about.split, about.label);
-                let case = record(&rows, &blobs, task, id, split, label, about.project, limits);
+                let case = record(&rows, blobs, task, id, split, label, about.project, limits);
                 assert_eq!(
                     (handle.commits(), scans()),
                     (commits, before),
@@ -259,7 +267,8 @@ mod acceptance {
                 replies: &[(ContentHash, Reply)],
                 task: TaskId,
             ) -> Result<Case, RecordError> {
-                recorded_with(world, RowFault::None, replies, task, (&ATLAS, &ROOM))
+                let blobs = world.blobs(replies);
+                recorded_with(world, RowFault::None, &blobs, task, (&ATLAS, &ROOM))
             }
 
             #[track_caller]
@@ -319,20 +328,35 @@ mod acceptance {
                     (ContentHash::of(P4), Reply::Forbidden),
                 ];
                 assert_eq!(pinned_of(recorded(&world, &left_out, task)), [P1, P3]);
+                let others = [
+                    (ContentHash::of(P1), Reply::Forbidden),
+                    (ContentHash::of(P3), Reply::Forbidden),
+                    (ContentHash::of(P4), Reply::Forbidden),
+                ];
+                let one_input = Limits {
+                    inputs: 1,
+                    bytes: P2.len(),
+                    ..ROOM
+                };
+                let blobs = world.blobs(&others);
+                let case =
+                    recorded_with(&world, RowFault::None, &blobs, other, (&ATLAS, &one_input));
+                assert_eq!(pinned_of(case), [P2]);
             }
 
             #[test]
             fn the_recorder_refuses_each_task_by_its_reason() {
                 let world = World::new(seed());
+                let never = |payload: &[u8]| [(ContentHash::of(payload), Reply::Forbidden)];
                 let pending = world.bind(one(&world.intake(vec![World::arrival("goal-1", P1)])));
-                let refused = recorded(&world, &[], pending);
+                let refused = recorded(&world, &never(P1), pending);
                 assert_eq!(refused, Err(RecordError::NotDone(TaskState::Pending)));
                 let absent =
                     TaskId::mint(Timestamp::from_millis(7), 7).expect("a time inside the id range");
                 assert_eq!(recorded(&world, &[], absent), Err(RecordError::NoTask));
                 let empty = world.bind(one(&world.intake(vec![World::arrival("goal-2", P3)])));
                 world.finish(empty, Vec::new());
-                let refused = recorded(&world, &[], empty);
+                let refused = recorded(&world, &never(P3), empty);
                 assert_eq!(refused, Err(RecordError::NoHandledEvent));
                 let goal = one(&world.intake(vec![World::arrival("goal-3", P2)]));
                 let running = world.bind(goal);
@@ -346,19 +370,27 @@ mod acceptance {
                     CancelRule::WithTask,
                 );
                 world.step(running, vec![goal], vec![wait], StepEnd::Continue);
-                let handled = world.event(goal);
-                assert_eq!(
-                    (handled.task, handled.status),
-                    (Some(running), EventStatus::Handled)
-                );
-                let refused = recorded(&world, &[], running);
-                assert_eq!(refused, Err(RecordError::NotDone(TaskState::Running)));
-                world
-                    .kernel
-                    .cancel_task(running)
-                    .expect("the cancel commits");
-                let refused = recorded(&world, &[], running);
-                assert_eq!(refused, Err(RecordError::NotDone(TaskState::Cancelled)));
+                let states = [TaskState::Running, TaskState::Waiting, TaskState::Cancelled];
+                for state in states {
+                    match state {
+                        TaskState::Waiting => {
+                            world.step(running, Vec::new(), Vec::new(), StepEnd::Park);
+                        }
+                        TaskState::Cancelled => {
+                            let cancelled = world.kernel.cancel_task(running);
+                            cancelled.expect("the cancel commits");
+                        }
+                        _ => {}
+                    }
+                    let handled = world.event(goal);
+                    assert_eq!(
+                        (handled.task, handled.status),
+                        (Some(running), EventStatus::Handled)
+                    );
+                    assert_eq!(world.task(running).state, state);
+                    let refused = recorded(&world, &never(P2), running);
+                    assert_eq!(refused, Err(RecordError::NotDone(state)));
+                }
             }
 
             #[test]
@@ -366,13 +398,19 @@ mod acceptance {
                 let world = World::new(seed());
                 let (task, [goal, _]) = two_handled(&world, P1, P3);
                 let call = |fault, replies: &[(ContentHash, Reply)], about| {
-                    recorded_with(&world, fault, replies, task, (about, &ROOM))
+                    let blobs = world.blobs(replies);
+                    recorded_with(&world, fault, &blobs, task, (about, &ROOM))
                 };
-                let port = Err(RecordError::Port(broken()));
-                assert_eq!(call(RowFault::GetFails, &[], &ATLAS), port);
-                assert_eq!(call(RowFault::ScanFails, &[], &ATLAS), port);
-                let blob = [(ContentHash::of(P3), Reply::Broken)];
-                assert_eq!(call(RowFault::None, &blob, &ATLAS), port);
+                let row_down = broken(PortErrorKind::Unavailable, "the task row read fails");
+                let scan_lost = broken(PortErrorKind::OutcomeUnknown, "the scan has no answer");
+                let blob_refused = broken(PortErrorKind::Refused, "the blob store refuses a cell");
+                let get = RowFault::GetFails(row_down.clone());
+                assert_eq!(call(get, &[], &ATLAS), Err(RecordError::Port(row_down)));
+                let scan = RowFault::ScanFails(scan_lost.clone());
+                assert_eq!(call(scan, &[], &ATLAS), Err(RecordError::Port(scan_lost)));
+                let blob = [(ContentHash::of(P3), Reply::Broken(blob_refused.clone()))];
+                let failed = call(RowFault::None, &blob, &ATLAS);
+                assert_eq!(failed, Err(RecordError::Port(blob_refused)));
                 let quiet = [
                     (ContentHash::of(P1), Reply::Forbidden),
                     (ContentHash::of(P3), Reply::Forbidden),
@@ -397,12 +435,15 @@ mod acceptance {
                 }
                 let added = RowFault::ScanAdds(Record::Task(row));
                 assert_eq!(call(added, &quiet, &ATLAS), Err(RecordError::BadRow));
+                let again = RowFault::ScanAdds(Record::Event(world.event(goal)));
+                assert_eq!(call(again, &quiet, &ATLAS), Err(RecordError::BadRow));
                 let project = About {
                     project: "Atlas",
                     ..ATLAS
                 };
                 let refused = Err(RecordError::Case(Refusal::Value("project")));
                 assert_eq!(call(RowFault::Closed, &quiet, &project), refused);
+                let quiet = world.blobs(&quiet);
                 let pending =
                     recorded_with(&world, RowFault::Closed, &quiet, other, (&project, &ROOM));
                 assert_eq!(pending, refused);
@@ -420,7 +461,7 @@ mod acceptance {
                 assert_eq!(pinned(&world, task), [P3, P1]);
             }
 
-            fn one_call(seed: u64, pair: [&[u8]; 2]) -> (World, TaskId) {
+            fn one_call(seed: u64, pair: [&[u8]; 2]) -> (World, TaskId, [EventId; 2]) {
                 let world = World::new(seed);
                 let goal = one(&world.intake(vec![World::arrival("goal-1", P2)]));
                 let task = world.bind(goal);
@@ -441,11 +482,7 @@ mod acceptance {
                 );
                 assert!(world.event(goal).created_at < step_1.created_at);
                 world.finish(task, [vec![goal], events].concat());
-                (world, task)
-            }
-
-            fn ids(world: &World) -> [EventId; 2] {
-                [world.delivered("step-1").id, world.delivered("step-2").id]
+                (world, task, [step_1.id, step_2.id])
             }
 
             #[test]
@@ -453,11 +490,10 @@ mod acceptance {
                 assert!(H3 < H4, "the address order of the pair");
                 assert!(P4 < P3, "the bytes of the pair stand in the other order");
                 let seed = seed();
-                let (first, first_task) = one_call(seed, [P3, P4]);
-                let (swapped, swapped_task) = one_call(seed, [P4, P3]);
+                let (first, first_task, first_ids) = one_call(seed, [P3, P4]);
+                let (swapped, swapped_task, swapped_ids) = one_call(seed, [P4, P3]);
                 assert_eq!(
-                    ids(&first),
-                    ids(&swapped),
+                    first_ids, swapped_ids,
                     "the two worlds mint equal event ids"
                 );
                 assert_eq!(
@@ -480,30 +516,45 @@ mod acceptance {
 
             #[test]
             fn two_arrivals_of_equal_payload_give_two_equal_inputs() {
-                let (world, task) = one_call(seed(), [P1, P1]);
+                let (world, task, _) = one_call(seed(), [P1, P1]);
                 assert_eq!(pinned(&world, task), [P2, P1, P1]);
             }
 
             #[test]
             fn the_limits_bound_the_inputs_and_bytes_a_recording_holds() {
-                let (world, task) = one_call(seed(), [P1, P1]);
+                let (world, task, _) = one_call(seed(), [P1, P1]);
                 let fits = Limits {
                     text: 0,
                     inputs: 3,
                     bytes: P2.len() + 2 * P1.len(),
                 };
-                let call = |limits: &Limits| {
-                    recorded_with(&world, RowFault::None, &[], task, (&ATLAS, limits))
+                let call = |limits: &Limits, replies: &[(ContentHash, Reply)]| {
+                    let blobs = world.blobs(replies);
+                    recorded_with(&world, RowFault::None, &blobs, task, (&ATLAS, limits))
                 };
-                let case = call(&fits).expect("a case at its limits");
+                let case = call(&fits, &[]).expect("a case at its limits");
                 assert_eq!(case.addresses().collect::<Vec<_>>(), [H2, H1, H1]);
+                let all = vec![P2.to_vec(), P1.to_vec(), P1.to_vec()];
+                assert_eq!(answer(pin(&case)), Ok(all));
+                let never = [
+                    (ContentHash::of(P1), Reply::Forbidden),
+                    (ContentHash::of(P2), Reply::Forbidden),
+                ];
                 let inputs = Limits { inputs: 2, ..fits };
-                assert_eq!(call(&inputs), Err(RecordError::Oversize(Oversize::Inputs)));
-                let bytes = Limits {
+                let over = Err(RecordError::Oversize(Oversize::Inputs));
+                assert_eq!(call(&inputs, &never), over);
+                let last = Limits {
                     bytes: fits.bytes - 1,
                     ..fits
                 };
-                assert_eq!(call(&bytes), Err(RecordError::Oversize(Oversize::Bytes)));
+                let over = Err(RecordError::Oversize(Oversize::Bytes));
+                assert_eq!(call(&last, &[]), over);
+                let first = Limits {
+                    bytes: P2.len() - 1,
+                    ..fits
+                };
+                let after = [(ContentHash::of(P1), Reply::Forbidden)];
+                assert_eq!(call(&first, &after), over);
             }
 
             #[test]
@@ -530,9 +581,10 @@ mod acceptance {
                     id: "case-0042",
                     split: Split::Holdout,
                     label: Label::Duplicate,
-                    project: "cedar",
+                    project: "memory",
                 };
-                let case = recorded_with(&world, RowFault::None, &[], task, (&other, &ROOM));
+                let blobs = world.blobs(&[]);
+                let case = recorded_with(&world, RowFault::None, &blobs, task, (&other, &ROOM));
                 let case = case.expect("a case of other names");
                 let about = (
                     case.id().as_str(),
@@ -542,7 +594,7 @@ mod acceptance {
                 );
                 assert_eq!(
                     about,
-                    ("case-0042", Split::Holdout, Label::Duplicate, "cedar")
+                    ("case-0042", Split::Holdout, Label::Duplicate, "memory")
                 );
             }
 
@@ -564,13 +616,83 @@ mod acceptance {
                 let world = World::new(seed());
                 let (task, _) = two_handled(&world, P1, P3);
                 let changed = Err(RecordError::Changed(H1.to_owned()));
-                for later in [Reply::Broken, Reply::Forbidden] {
+                let down = broken(PortErrorKind::Unavailable, "the blob store is down");
+                for later in [Reply::Broken(down.clone()), Reply::Forbidden] {
                     let replies = [
                         (ContentHash::of(P1), Reply::Other),
                         (ContentHash::of(P3), later),
                     ];
                     assert_eq!(recorded(&world, &replies, task), changed);
                 }
+                assert!(H1 < H3, "the address order of the two");
+                let world = World::new(seed());
+                let (task, [older, newer]) = two_handled(&world, P3, P1);
+                assert!(world.event(older).created_at < world.event(newer).created_at);
+                let changed = Err(RecordError::Changed(H3.to_owned()));
+                for later in [Reply::Broken(down.clone()), Reply::Forbidden] {
+                    let replies = [
+                        (ContentHash::of(P3), Reply::Other),
+                        (ContentHash::of(P1), later),
+                    ];
+                    assert_eq!(recorded(&world, &replies, task), changed);
+                }
+            }
+
+            #[test]
+            fn inputs_of_one_time_and_one_address_stand_with_no_bytes_first() {
+                let world = World::new(seed());
+                let goal = one(&world.intake(vec![World::arrival("goal-1", P2)]));
+                let task = world.bind(goal);
+                world.ports.record_store().advance(1_000);
+                let here = World::arrival("step-1", P1).with_task(task);
+                let here = world.event(one(&world.intake(vec![here])));
+                let there = World::arrival("step-1", P1).with_task(task);
+                let there = world.event(one(&world.intake_elsewhere(vec![there])));
+                assert_eq!(here.created_at, there.created_at, "one clock reading");
+                assert_eq!(here.payload_hash, there.payload_hash, "one address");
+                let (low, high) = (here.compartment, there.compartment);
+                assert!(low < high, "the task's compartment sorts first");
+                world.finish(task, vec![goal, here.id, there.id]);
+                let written = format!(
+                    r#"{{"did":{{}},"id":"atlas-0003","inputs":[{{"address":"{H2}","hex":"ff006275696c64"}},{{"address":"{H1}"}},{{"address":"{H1}","text":"build 41 of atlas failed: test login_times_out"}}],"label":"distinct","project":"atlas","split":"dev","v":1}}"#
+                );
+                let p1 = ContentHash::of(P1);
+                let call = |replies: &[_]| {
+                    let blobs = world.blobs_in(replies);
+                    recorded_with(&world, RowFault::None, &blobs, task, (&ATLAS, &ROOM))
+                };
+                for missing in [low, high] {
+                    let case = call(&[(missing, p1, Reply::Missing)]).expect("a case");
+                    assert_eq!(render(&case), written);
+                }
+                let down = broken(PortErrorKind::Unavailable, "the compartment is down");
+                let first = [
+                    (low, p1, Reply::Other),
+                    (high, p1, Reply::Broken(down.clone())),
+                ];
+                assert_eq!(call(&first), Err(RecordError::Changed(H1.to_owned())));
+                let first = [
+                    (low, p1, Reply::Broken(down.clone())),
+                    (high, p1, Reply::Other),
+                ];
+                assert_eq!(call(&first), Err(RecordError::Port(down)));
+            }
+
+            #[test]
+            fn a_done_task_with_no_lease_records_its_case() {
+                let world = World::new(seed());
+                let (task, _) = two_handled(&world, P1, P3);
+                let store = world.ports.record_store();
+                let row = store.get(&Key::Task(task)).expect("a read").expect("a row");
+                let Record::Task(mut cleared) = row.record().clone() else {
+                    panic!("a task row under a task key");
+                };
+                (cleared.lease_holder, cleared.lease_expires_at) = (None, None);
+                assert_eq!(cleared.state, TaskState::Done);
+                let put =
+                    Transaction::new().put(Record::Task(cleared), Expect::Version(row.version()));
+                assert_eq!(store.commit(put), Ok(()), "the row with no lease");
+                assert_eq!(pinned(&world, task), [P1, P3]);
             }
 
             #[test]
