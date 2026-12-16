@@ -176,8 +176,14 @@ pub fn feed(root: &Path) {
         .append(true)
         .open(root.join(FEED_LOG))
         .expect("the feeder's log opens");
+    let limit = Duration::from_millis(crate::number(crate::LIMIT_MS).unwrap_or(150_000) as u64);
+    let started = Instant::now();
     let mut push = |producer: &mut Producer, goal: usize| -> String {
         loop {
+            if started.elapsed() > limit {
+                eprintln!("feed: goal {goal} stays unappended at the limit");
+                std::process::exit(1);
+            }
             match producer.append(&crate::fixture::goal_arrival(goal)) {
                 Ok((name, at)) => {
                     writeln!(log, "{name} {} {goal}", at.get())
