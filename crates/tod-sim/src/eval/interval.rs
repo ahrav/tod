@@ -24,10 +24,35 @@ const D: u128 = 625;
 const PLACES: (usize, usize) = (24, 974);
 
 /// `Interval` holds a rate's two ends in parts per million, `lower <= upper`.
+///
+/// ```compile_fail,E0451
+/// use tod_sim::eval::interval::Interval;
+/// let _ = Interval { lower: 700_000, upper: 300_000 };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
-    pub lower: u32,
-    pub upper: u32,
+    lower: u32,
+    upper: u32,
+}
+
+impl Interval {
+    /// Returns an interval for ordered bounds within zero to one million parts per million.
+    #[must_use]
+    pub fn new(lower: u32, upper: u32) -> Option<Self> {
+        (lower <= upper && upper <= MILLION).then_some(Self { lower, upper })
+    }
+
+    /// The inclusive lower bound in parts per million.
+    #[must_use]
+    pub const fn lower(self) -> u32 {
+        self.lower
+    }
+
+    /// The inclusive upper bound in parts per million.
+    #[must_use]
+    pub const fn upper(self) -> u32 {
+        self.upper
+    }
 }
 
 /// `wilson` returns the Wilson interval of `passes` of `runs` runs of one case, or none where `runs` is 0, is
@@ -222,6 +247,17 @@ mod tests {
 
     fn at(lower: u32, upper: u32) -> Option<Interval> {
         Some(Interval { lower, upper })
+    }
+
+    #[test]
+    fn interval_construction_checks_order_and_scale() {
+        assert_eq!(Interval::new(700000, 300000), None);
+        assert_eq!(Interval::new(0, 1000001), None);
+        for (lo, hi) in [(0, 0), (0, 1000000), (300000, 700000), (1000000, 1000000)] {
+            let interval = Interval::new(lo, hi).expect("ordered bounds in parts per million");
+            assert_eq!((interval.lower(), interval.upper()), (lo, hi));
+            assert!(!differ(Some(interval), Some(interval)));
+        }
     }
 
     fn flat(passes: u64, cases: u64) -> Vec<[bool; 1]> {

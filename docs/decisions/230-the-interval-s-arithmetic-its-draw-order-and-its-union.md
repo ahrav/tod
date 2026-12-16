@@ -9,7 +9,9 @@ and its form F3 for that module, as one list.
 - **Integers alone.** A bound is parts per million in a `u32`, the lower end rounded down and the upper end
   rounded up, so each rule errs toward no decision. A rate is its two counts, and a threshold enters in whole
   parts per million. Counts are `u64` and products `u128`. Every function of the module computes in integers,
-  and its source holds no float type, comments included.
+  and its source holds no float type, comments included. Callers read the inclusive ends through `lower()` and
+  `upper()`. `Interval::new` admits supplied bounds only when `lower <= upper <= 1000000`, so the three rules
+  can rely on that ordering for caller-supplied intervals as well as computed ones.
 - **The Wilson interval of one case.** `wilson(k, n)` is the uncorrected Wilson score interval of `k` passes of
   `n` runs at z = 1.96 = 49/25, so z squared is `c / d` with `c = 2401` and `d = 625`. For `k` passes of
   `n = N*r` runs over a sample of `N` (one case over its runs: `N = n`, `r = 1`): `centre = N*(2*k*d +
