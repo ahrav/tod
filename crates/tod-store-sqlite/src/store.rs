@@ -287,6 +287,34 @@ impl Inner {
         Err(PortError::new(PortErrorKind::Unavailable, detail))
     }
 
+    /// `copy` copies the log into the store file where the log holds `COPY_FRAMES` frames or more, every
+    /// frame or none. Where the log's length reaches that count of the engine's smallest frames, it reads
+    /// the log's frame count and copied count with the NOOP mode, which copies nothing, and runs a FULL
+    /// checkpoint through `pass`. A complete pass syncs the store file behind its copy. The commit's answer
+    /// stands whatever `copy` meets: the commit's frames are synced in the log.
+    fn copy(&mut self) {
+        let Some(connection) = &mut self.connection else {
+            return;
+        };
+        let log = connection.path().map(|main| format!("{main}-wal"));
+        let long = log
+            .and_then(|log| std::fs::symlink_metadata(log).ok())
+            .is_some_and(|found| found.len() >= crate::COPY_FRAMES.unsigned_abs() * 536);
+        if !long {
+            return;
+        }
+        let number = |row: &rusqlite::Row<'_>, at| row.get::<_, i64>(at);
+        let reading = connection.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+            Ok((number(row, 0)?, number(row, 1)?, number(row, 2)?))
+        });
+        let Ok((0, log, copied)) = reading else {
+            return;
+        };
+        if log >= crate::COPY_FRAMES && log > copied {
+            let _ = pass(connection, "PRAGMA main.wal_checkpoint(FULL)");
+        }
+    }
+
     /// `commit` validates the transaction and encodes its puts before `apply` takes the write lock.
     fn apply(
         &mut self,
@@ -771,6 +799,38 @@ impl RecordStore for SqliteStore {
         let encoded = transaction.puts().iter().map(Encoded::of);
         let encoded = encoded.collect::<Result<Vec<_>, _>>()?;
         let mark = i64::try_from(inner.last).map_err(|_| CommitError::Unavailable)?;
-        inner.apply(&transaction, &encoded, mark)
+        let done = inner.apply(&transaction, &encoded, mark);
+        if done.is_ok() {
+            inner.copy();
+        }
+        done
     }
+}
+
+/// `pass` runs one checkpoint statement under a busy handler that interrupts the connection at its first
+/// call, and answers the statement's row: the busy field, the log's frame count and the copied count. The
+/// engine's copy loop tests the interrupt ahead of each frame, so a checkpoint that a reader behind the
+/// log's end or a writer holds back copies nothing and leaves the copied count as it stood. The timeout
+/// call behind the statement puts the engine's own handler back, and the reading behind it clears a pending
+/// interrupt.
+pub(crate) fn pass(
+    connection: &mut rusqlite::Connection,
+    sql: &str,
+) -> rusqlite::Result<(i64, i64, i64)> {
+    let number = |row: &rusqlite::Row<'_>, at| row.get::<_, i64>(at);
+    let wait = connection.query_row("PRAGMA busy_timeout", [], |row| number(row, 0))?;
+    let interrupt = connection.get_interrupt_handle();
+    let handler = move |_| {
+        interrupt.interrupt();
+        false
+    };
+    let answer = connection.busy_handler(Some(handler)).and_then(|()| {
+        connection.query_row(sql, [], |row| {
+            Ok((number(row, 0)?, number(row, 1)?, number(row, 2)?))
+        })
+    });
+    let wait = std::time::Duration::from_millis(u64::try_from(wait).unwrap_or(0));
+    connection.busy_timeout(wait)?;
+    connection.query_row("PRAGMA busy_timeout", [], |row| number(row, 0))?;
+    answer
 }

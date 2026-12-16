@@ -70,6 +70,9 @@ const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
 const HOLD_LOG: &str = "set the close checkpoint";
+const AUTO_OFF: &str = "turn the automatic checkpoint off";
+/// The handle copies the log into the store file behind a commit that leaves this many frames or more.
+pub(crate) const COPY_FRAMES: i64 = 1_000;
 const CHUNK: &str = "clear the store file's chunk size";
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -355,9 +358,10 @@ impl SqliteStore {
         }
         compared?;
         let held = open(dir);
-        let connection = open_file(&path)?;
+        let mut connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
-            .and_then(|()| validate(&connection, layout::STEPS, &path));
+            .and_then(|()| validate(&connection, layout::STEPS, &path))
+            .and_then(|found| empty_log(&mut connection, &path).map(|()| found));
         Self::settle(connection, clock, false, true, Some(&path), checked)
             .map(|store| store.synced(held, sync))
     }
@@ -517,6 +521,14 @@ impl SqliteStore {
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
+        // The engine's automatic checkpoint can mark a prefix of the log copied ahead of the store file's
+        // sync, so a connection that `open` or `create` made turns it off and runs `Inner::copy` behind
+        // each commit. An adopted connection keeps the checkpoint setting and the log hook of its caller.
+        if main.is_some() {
+            connection
+                .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+                .map_err(OpenError::engine(AUTO_OFF))?;
+        }
         Ok(Self::new(connection, clock, meta, schema))
     }
 
@@ -721,6 +733,81 @@ fn migrate(
             }
         },
     )
+}
+
+/// `empty_log` is the step of a handle's first use. Frames that a failed or killed writer left in the log can
+/// stand in pages the device never received, and a later commit's sync covers the new pages alone. Where the
+/// log holds bytes, `empty_log` runs a truncating checkpoint through `store::pass`, the handle's own
+/// checkpoint, and accepts the answer of a pass that copied every frame and emptied the log. A held-back
+/// pass copies nothing, and `empty_log` runs the next one a millisecond later until the busy timeout has
+/// passed, after which it refuses the open. It then syncs the log through a descriptor of its own. The
+/// one-byte read waits for a truncation that another handle has in flight.
+fn empty_log(connection: &mut Connection, main: &Path) -> Result<(), OpenError> {
+    use std::os::unix::fs::FileExt;
+    const EMPTY: &str = "empty the log into the store file";
+    let path = sidecar(main, "-wal");
+    let log = match File::options().read(true).write(true).open(&path) {
+        Ok(log) => log,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(OpenError::io(EMPTY)(error)),
+    };
+    if log.read_at(&mut [0], 0).map_err(OpenError::io(EMPTY))? > 0 {
+        const REWRITE: &str = "write the log again";
+        let written = rewrite(connection, &log).map_err(OpenError::engine(REWRITE))?;
+        written.map_err(OpenError::io(REWRITE))?;
+    }
+    let held = OpenError::Failed {
+        step: EMPTY,
+        class: ErrorClass::Busy,
+        code: rusqlite::ffi::SQLITE_BUSY,
+    };
+    let started = std::time::Instant::now();
+    while log.read_at(&mut [0], 0).map_err(OpenError::io(EMPTY))? > 0 {
+        match store::pass(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)") {
+            Ok((0, 0, 0)) => break,
+            Ok(_) => {}
+            Err(error) if matches!(error::extended_code(&error) & 0xff, 5 | 9) => {}
+            Err(error) => return Err(OpenError::engine(EMPTY)(error)),
+        }
+        if started.elapsed() >= BUSY_TIMEOUT {
+            return Err(held);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    log.sync_all().map_err(OpenError::io("sync the log"))
+}
+
+/// `rewrite` writes the log's header and frames again and syncs them, under the write lock, ahead of the
+/// first-use checkpoint. Behind a failed sync the kernel can hold the log's pages clean while the device
+/// never received them. A write of the same bytes marks the pages dirty, so the sync behind it covers every
+/// frame that the checkpoint then copies, and a power loss inside the copy leaves a log that repairs the
+/// main file. The frame count is the engine's reading ahead of the lock; a frame that another handle appends
+/// behind that reading is covered by that handle's own sync.
+fn rewrite(connection: &Connection, log: &File) -> rusqlite::Result<std::io::Result<()>> {
+    use std::os::unix::fs::FileExt;
+    let number = |sql: &str, at: usize| connection.query_row(sql, [], |row| row.get::<_, i64>(at));
+    let frames = u64::try_from(number("PRAGMA main.wal_checkpoint(NOOP)", 1)?).unwrap_or(0);
+    let page = u64::try_from(number("PRAGMA main.page_size", 0)?).unwrap_or(0);
+    let end = 32 + frames * (page + 24);
+    connection.execute_batch("BEGIN IMMEDIATE")?;
+    let write = || {
+        let mut buffer = vec![0_u8; 1 << 20];
+        let mut at = 0;
+        while at < end {
+            let want =
+                usize::try_from(end - at).map_or(buffer.len(), |left| left.min(buffer.len()));
+            let got = log.read_at(&mut buffer[..want], at)?;
+            if got == 0 {
+                break;
+            }
+            log.write_all_at(&buffer[..got], at)?;
+            at += got as u64;
+        }
+        log.sync_data()
+    };
+    let written = write();
+    connection.execute_batch("ROLLBACK")?;
+    Ok(written)
 }
 
 fn up_to_date(current: usize, steps: &[&str], meta: Meta) -> bool {

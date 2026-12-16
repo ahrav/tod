@@ -280,6 +280,14 @@ impl FsBlobStore {
             self.durability.synchronous(),
             "set the synchronous level",
         )?;
+        // The engine's automatic checkpoint can mark a prefix of the log copied ahead of the file's sync,
+        // so a connection of the lazy open turns it off and a put runs `copy` behind its commit. An adopted
+        // connection keeps the checkpoint setting and the log hook of its caller.
+        if !adopted {
+            connection
+                .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+                .map_err(OpenError::engine("turn the automatic checkpoint off"))?;
+        }
         set(
             connection,
             "read_uncommitted",
