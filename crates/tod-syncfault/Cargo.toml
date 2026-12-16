@@ -24,5 +24,6 @@ test = false
 libc = { version = "0.2.191", default-features = false }
 tod-blob-fs = { path = "../tod-blob-fs" }
 tod-core = { path = "../tod-core" }
+tod-destination-file = { path = "../tod-destination-file" }
 tod-intake-spool = { path = "../tod-intake-spool" }
 tod-store-sqlite = { path = "../tod-store-sqlite" }
