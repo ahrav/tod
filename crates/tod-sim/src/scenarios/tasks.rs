@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::engine::{panic_text, run};
 use crate::faults::Profile;
 use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
+use crate::plan_waits::EFFECTS_ONLY;
 use crate::report::{Case, Failure, FailureId, Oracle, Report};
 use crate::roles::Role;
 use crate::roles::intake::Probe;
@@ -23,6 +24,7 @@ pub const I2_SHAPE: Shape = Shape {
     goal_pair: true,
     cancel: true,
     probe: false,
+    waits: EFFECTS_ONLY,
     profile: Profile {
         episodes: &[1, 3, 4],
         drawn_crashes: true,
@@ -47,7 +49,7 @@ fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
             .map(slot)
             .chain(shape.probe.then(probe))
             .collect(),
-        decisions: Vec::new(),
+        decisions: plan.decisions(),
         fixture: Fixture {
             sources: vec![source],
             destinations: (0..DESTINATIONS.len()).map(destination).collect(),

@@ -132,12 +132,16 @@ impl Snapshot {
         &self.destinations
     }
 
-    /// For each delivery id, the map keeps the last event that `events()` yields.
-    pub(super) fn events_by_delivery(&self) -> BTreeMap<(&SourceId, &DeliveryKey), &Event> {
-        let events = self.events();
-        let by_delivery =
-            events.map(|event| ((event.delivery_id.source(), event.delivery_id.key()), event));
-        by_delivery.collect()
+    /// Each delivery id with exactly one stored event maps to that event, and each id with more maps to `None`.
+    pub(super) fn events_by_delivery(&self) -> BTreeMap<(&SourceId, &DeliveryKey), Option<&Event>> {
+        let mut by_delivery = BTreeMap::new();
+        for event in self.events() {
+            let delivery = by_delivery.entry((event.delivery_id.source(), event.delivery_id.key()));
+            delivery
+                .and_modify(|one| *one = None)
+                .or_insert(Some(event));
+        }
+        by_delivery
     }
 
     pub(super) fn held_write(&self, operation: &Operation) -> Option<&HeldWrite> {
@@ -227,11 +231,11 @@ pub(super) mod fixture {
     use crate::ports::record_store::{Record, Versioned};
     use crate::predicates::{Concern, Tally};
     use crate::records::{
-        CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-        DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
+        CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveredBy,
+        DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
         FencingToken, IntakeFailure, Key, Operation, OperationId, OperationState, PayloadRef,
-        Position, Receipt, RunId, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, TaskState,
-        Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+        Position, Receipt, RunId, ScopeId, Serves, SourceCursor, SourceId, SubjectId, Task, TaskId,
+        TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
     };
 
     const IDS_AT: Timestamp = Timestamp::from_millis(1);
@@ -419,6 +423,19 @@ pub(super) mod fixture {
             event.task = task.map(task_id);
             event.correlation_id = correlated.map(correlation);
             self.put(Record::Event(event));
+        }
+
+        /// Redelivery fixture payload hash: `ContentHash::of(b"another payload")`.
+        pub fn redeliver(&mut self, n: u128) {
+            self.edit_event(n, |event| {
+                event.kind = EventKind::new("redelivery").expect("a valid label");
+                event.payload_hash = ContentHash::of(b"another payload");
+                event.subjects = vec![SubjectId::mint(IDS_AT, 9).expect(IN_RANGE)];
+                event.scope = ScopeId::mint(IDS_AT, 9).expect(IN_RANGE);
+                event.compartment = CompartmentId::of(event.scope);
+                event.created_at = at(2);
+                event.delivered_by = DeliveredBy::Internal;
+            });
         }
 
         pub fn wait(&mut self, n: u128, task: u128, deadline: u64, state: WaitState) {

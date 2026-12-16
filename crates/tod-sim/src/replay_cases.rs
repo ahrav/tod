@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::engine::{Point, STORE_START, evaluate};
 use crate::faults::Profile;
 use crate::plan_tasks::{Shape, delivery, destination, request, source};
+use crate::plan_waits::{Rows, Waits};
 use crate::ports::{SlotId, Verb};
 use crate::report::{Case, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::step_verb;
@@ -13,7 +14,7 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, SourceLog};
 use tod_core::records::{
-    CancelRule, CorrelationId, DeliveryKey, EventKind, EventStatus, FencingToken, Key,
+    CancelRule, CorrelationId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key,
     OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, Lease, Step, StepEnd, WaitRequest};
@@ -22,10 +23,14 @@ use tod_kernel::Kernel;
 pub const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
 const EDITED: &str = "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause";
 
-/// The effect rows with all four episodes and the five words, and one slot that probes the source's intake
-/// health, so the run evaluates `i5_e` on a judged answer.
+/// The intake-health probe gives `i5_e` a judged answer to evaluate.
 pub const ALL_WORDS_SHAPE: Shape = Shape {
     probe: true,
+    waits: Waits {
+        rows: Rows::Mixed,
+        ahead: false,
+        early_first: true,
+    },
     profile: Profile {
         episodes: &[1, 2, 3, 4],
         drawn_crashes: true,
@@ -66,10 +71,12 @@ fn check_coverage(report: &mut Report) {
     let held = [
         "i1_a",
         "i1_b",
+        "i1_c",
         "i6_c",
         "i2_a",
         "i5_e",
         "commit_step",
+        "registration",
         "end_intake",
         "end_operations",
         "end_work",
@@ -209,8 +216,8 @@ fn put(records: &mut BTreeMap<Key, Versioned>, key: &Key, change: impl FnOnce(&m
     records.insert(key.clone(), Versioned::new(record, version + 1));
 }
 
-/// One edit of a clean value for each of the nine predicate functions (the eight of the specification
-/// and `i2_a`), the four end conditions and the two call rules, each passed through the engine's
+/// One edit of a clean value for each of the ten predicate functions, the four end conditions and the two call
+/// rules, each passed through the engine's
 /// evaluation entry. Each is rejected with exactly its
 /// clause, and the failure text holds the seed, the words, the clause and both replay commands.
 fn edited_values(seed: u64, _: Oracle) -> Report {
@@ -253,6 +260,15 @@ fn judge_edits(
     });
     let acked = edited(&b.claimed, |_, sources| {
         sources[0].acked = sources[0].stored + 1
+    });
+    let twice = edited(&b.claimed, |records, _| {
+        let Record::Event(mut second) = records[&first].record().clone() else {
+            panic!("an event")
+        };
+        second.id = EventId::mint(STORE_START, 9).expect("an id");
+        let key = Key::Event(second.id);
+        let held = records.insert(key, Versioned::new(Record::Event(second), 1));
+        assert!(held.is_none(), "the second event under a key of its own");
     });
     let handled = edited(&b.claimed, |records, _| {
         put(records, &done, |record| {
@@ -366,6 +382,7 @@ fn judge_edits(
     let edits: Vec<(&str, &str, Point<'_>)> = vec![
         ("i1_a", "I1.a", change(None, &no_event)),
         ("i1_b", "I1.b", change(None, &acked)),
+        ("i1_c", "I1.c", change(None, &twice)),
         ("i3_a", "I3.a", change(None, &handled)),
         (
             "i5_e",
@@ -524,9 +541,9 @@ mod tests {
     fn missing_premises_return_a_failed_report() {
         let clean = all_words(19, Oracle::On);
         assert!(clean.failure.is_none(), "{}", clean.line());
-        for name in ["end_work", "end_waits", "i5_e"] {
+        for name in ["end_work", "end_waits", "i5_e", "registration"] {
             let mut report = clean.clone();
-            if name == "end_work" {
+            if name == "end_work" || name == "registration" {
                 report.premises.insert(name, 0);
             } else {
                 report.premises.remove(name);
@@ -547,6 +564,7 @@ mod tests {
         let held = [
             "i1_a",
             "i1_b",
+            "i1_c",
             "i6_c",
             "i2_a",
             "i5_e",
@@ -573,11 +591,15 @@ mod tests {
     #[test]
     fn a_cohort_only_profile_fails_even_when_premises_hold() {
         let probing = Shape {
-            probe: true,
-            ..I2_SHAPE
+            profile: Profile {
+                all_words: false,
+                ..ALL_WORDS_SHAPE.profile
+            },
+            ..ALL_WORDS_SHAPE
         };
-        let mut report = run_shape(&probing, ALL_WORDS, 0, Oracle::On);
+        let mut report = run_shape(&probing, ALL_WORDS, 1, Oracle::On);
         assert!(report.failure.is_none());
+        assert_eq!(report.enabled_words, [Word::Crash, Word::Reorder].into());
         check_coverage(&mut report);
         let text = report.failure_text().expect("missing enabled words");
         let premises_held = "no premise: []; never evaluated: []; enabled words:";
@@ -632,7 +654,7 @@ mod tests {
         assert_eq!(failure_id(&report).as_deref(), Some("acceptance.coverage"));
         check_failure(
             &report,
-            "failure: acceptance.coverage: no premise: [\"i5_e\"];",
+            "failure: acceptance.coverage: no premise: [\"i5_e\", \"registration\"];",
         );
         assert_eq!(report.digest(), plain.digest());
         assert_eq!(covered(&I2_SHAPE, 19, Oracle::Off).failure, None);
