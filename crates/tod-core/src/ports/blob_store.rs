@@ -283,12 +283,31 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::port_error::PortErrorKind;
 
-    /// An in-memory store that takes the default `put_batch` and records each `put` it receives.
+    /// `Recorded` exposes the default `put_batch` call order by recording every `put`, failed attempts included.
     #[derive(Default)]
     struct Recorded {
         inner: InMemoryBlobStore,
         puts: Mutex<Vec<(CompartmentId, Vec<u8>)>>,
+        fails: Option<(&'static [u8], PortErrorKind)>,
+    }
+
+    const FAILED: &str = "a scripted put failure";
+
+    impl Recorded {
+        fn puts(&self) -> Vec<(CompartmentId, Vec<u8>)> {
+            self.puts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    fn home() -> CompartmentId {
+        CompartmentId::of(
+            ScopeId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range"),
+        )
     }
 
     impl BlobStore for Recorded {
@@ -297,7 +316,10 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((compartment, bytes.to_vec()));
-            self.inner.put(compartment, bytes)
+            match self.fails {
+                Some((payload, kind)) if payload == bytes => Err(PortError::new(kind, FAILED)),
+                _ => self.inner.put(compartment, bytes),
+            }
         }
 
         fn get(
@@ -312,9 +334,7 @@ mod tests {
     #[test]
     fn the_default_batch_puts_each_payload_once_in_input_order() {
         let store = Recorded::default();
-        let at = CompartmentId::of(
-            ScopeId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range"),
-        );
+        let at = home();
         let batch: [&[u8]; 4] = [b"second", b"first", b"second", b""];
         assert_eq!(
             store.put_batch(at, &batch),
@@ -324,9 +344,48 @@ mod tests {
         let puts: Vec<(CompartmentId, Vec<u8>)> =
             batch.iter().map(|bytes| (at, bytes.to_vec())).collect();
         assert_eq!(
-            *store.puts.lock().unwrap_or_else(PoisonError::into_inner),
+            store.puts(),
             puts,
             "one put a payload in input order, the equal payload's again"
         );
+    }
+
+    #[test]
+    fn the_default_batch_stops_at_its_first_failed_put_and_returns_that_error() {
+        let batch: [&[u8]; 4] = [b"first", b"second", b"third", b"second"];
+        let kinds = [
+            PortErrorKind::Unavailable,
+            PortErrorKind::Refused,
+            PortErrorKind::OutcomeUnknown,
+        ];
+        for (kind, failing) in kinds.into_iter().zip(0..) {
+            let store = Recorded {
+                fails: Some((batch[failing], kind)),
+                ..Recorded::default()
+            };
+            let at = home();
+            assert_eq!(
+                store.put_batch(at, &batch),
+                Err(PortError::new(kind, FAILED)),
+                "{kind:?}: the batch returns the error of its first failed put unchanged"
+            );
+            let puts: Vec<(CompartmentId, Vec<u8>)> = batch[..=failing]
+                .iter()
+                .map(|bytes| (at, bytes.to_vec()))
+                .collect();
+            assert_eq!(
+                store.puts(),
+                puts,
+                "{kind:?}: one put a payload through the failed one, and none behind it"
+            );
+            for bytes in batch {
+                let stored = batch[..failing].contains(&bytes).then(|| bytes.to_vec());
+                assert_eq!(
+                    store.inner.get(at, &ContentHash::of(bytes)),
+                    Ok(stored),
+                    "{kind:?}: the payloads ahead of the failed put stay stored, and no other"
+                );
+            }
+        }
     }
 }

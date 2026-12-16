@@ -71,7 +71,8 @@ bytes were damaged under its own stored hash stands. Both statements fit the SQL
 statements took: the probe within the 85 bytes of the longest statement that admission runs, and the upsert within
 the base upsert's 137, so an adopted connection that ran the base's put runs these. The case
 `a_batch_over_a_hash_index_that_names_another_row_fails_and_keeps_that_row` builds three forms of such an index, a
-row of another payload, a row of another key and a row of another payload past an adopted length limit, and reads
+row of another payload, a row of another key and a row of another payload past an adopted length limit, sends the
+payload first, second and last among two new ones, and reads
 the row by its id and the payload by `get`; `a_batch_runs_within_the_sql_text_length_of_the_base_statements`
 holds the two lengths.
 
@@ -207,17 +208,22 @@ of issue 53 admits for one payload ("a payload may stand unreferenced after a pu
 
 A kill case reads the files back on the same running kernel, whose page cache keeps every write the killed process
 made, so it cannot tell a synced commit from an unsynced one. The sync of each commit is shown by the trace below,
-by the read-back of the store's sync level behind a batch, and by the review of the changed lines. A trace shows
+by the read-back of the store's sync level behind a batch, by the commit-count case's authorizer, which lists every
+PRAGMA statement its connection prepares and reads none inside a batch, and by the review of the changed lines. A
+trace shows
 which sync calls were made, on which file and in which order, for the workload the bench runs; it does not show
 that the storage made the bytes durable. No check observes: a power loss; a missing sync; a kill inside the
 engine's commit, a checkpoint or the build of a file; a kill of a writer that started beside a killed writer's
 frames, since each killed child starts from an empty log and the parent's batch beside that log runs to its end;
-a put that fails under the default body; another writer
+a put of an adapter that fails under the default body, where the port's unit case fails the put of a recording
+double alone; another writer
 between a batch's probe and its write lock, where a row that writer removes stays absent behind the batch's `Ok`,
 as behind a put's repeat; a busy lock, the page cap, an engine error of a later row's second probe and a failed
 sync met by a batch of several rows, and that a first batch of stored payloads in the mode with no sync makes no sync of the
-log, all of which `put`'s cases hold only while the write path is shared; a plan narrowed behind a refused
-arrival; that an empty batch makes no call on a sound handle; that a wiring hands the kernel a store whose batch
+log, all of which `put`'s cases hold only while the write path is shared; a failed batch of a plan narrowed
+behind a refused arrival, where the kernel's case reads the batch calls of a sound store; a call of an empty batch
+on a sound handle that opens no compartment and leaves the root's names as they stand, such as a sync of the root;
+that a wiring hands the kernel a store whose batch
 reaches the override, which the trace's 88 payload commits show for the bench's wiring alone; a hash index that
 misses a stored hash, or holds two entries for one hash. A second probe that finds the payload unwritten is
 observed over a hash index that names a row of another stored hash, and a log hook's error behind the commit by

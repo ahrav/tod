@@ -15,9 +15,11 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
 use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordStore};
 use tod_core::records::{
-    CompartmentId, ContentHash, Key, ScopeId, SourceCursor, SourceId, Timestamp, WorkerId,
+    CompartmentId, ContentHash, DeliveryKey, EventId, EventKind, Key, MAX_BODY_LEN, ScopeId,
+    SourceCursor, SourceId, SubjectId, Timestamp, WorkerId,
 };
 use tod_kernel::{Kernel, KernelError};
 
@@ -147,6 +149,36 @@ fn push(rig: &Rig, keys: &[&str]) {
     }
 }
 
+/// The 16-byte subject ids alone exceed `MAX_BODY_LEN`, so `intake` refuses the arrival.
+fn oversized(rig: &Rig, key: &str) -> Arrival {
+    let subjects = (0..=MAX_BODY_LEN / 16)
+        .map(|_| SubjectId::mint(rig.at(), rig.draw()).unwrap())
+        .collect();
+    let kind = EventKind::new("build").unwrap();
+    Arrival::new(DeliveryKey::new(key).unwrap(), kind, subjects, key.into())
+}
+
+/// `arrival` uses the delivery key's bytes as the payload.
+#[track_caller]
+fn names_its_payload(rig: &Rig, id: EventId, at: CompartmentId) -> String {
+    let event = rig.event(id);
+    let key = event.delivery_id.key().as_str().to_owned();
+    assert_eq!(
+        event.payload_hash,
+        ContentHash::of(key.as_bytes()),
+        "the event of delivery {key} names its own payload's hash"
+    );
+    assert_eq!(
+        event.compartment, at,
+        "the event of delivery {key} names the cursor's compartment"
+    );
+    assert_eq!(
+        event.created_at, LATER,
+        "the event of delivery {key} is dated behind the batch"
+    );
+    key
+}
+
 #[test]
 fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
     let Fixture {
@@ -194,22 +226,7 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
     );
     let mut keys = Vec::new();
     for id in &outcome.stored {
-        let event = rig.event(*id);
-        let key = event.delivery_id.key().as_str().to_owned();
-        assert_eq!(
-            event.payload_hash,
-            ContentHash::of(key.as_bytes()),
-            "the event of delivery {key} names its own payload's hash"
-        );
-        assert_eq!(
-            event.compartment, compartment,
-            "the event of delivery {key} names the cursor's compartment"
-        );
-        assert_eq!(
-            event.created_at, LATER,
-            "the event of delivery {key} is dated behind the batch"
-        );
-        keys.push(key);
+        keys.push(names_its_payload(&rig, *id, compartment));
     }
     keys.sort();
     assert_eq!(keys, ["a", "b", "c"], "one event a distinct delivery");
@@ -223,6 +240,115 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
         1,
         "a chunk of repeats alone makes no blob call"
     );
+    push(&rig, &["d"]);
+    let outcome = kernel
+        .intake(&rig.source, 8)
+        .expect("the one new delivery is taken");
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (1, 0));
+    assert_eq!(names_its_payload(&rig, outcome.stored[0], compartment), "d");
+    push(&rig, &["a", "e", "f"]);
+    let outcome = kernel
+        .intake(&rig.source, 8)
+        .expect("the two new deliveries behind a repeat are taken");
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (2, 1));
+    let mut keys = Vec::new();
+    for id in &outcome.stored {
+        keys.push(names_its_payload(&rig, *id, compartment));
+    }
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["e", "f"],
+        "one event a new delivery behind the repeat"
+    );
+    assert_eq!(
+        locked(&batches.calls)[1..],
+        [
+            Call::Batch(compartment, vec![b"d".to_vec()], 3),
+            Call::Batch(compartment, vec![b"e".to_vec(), b"f".to_vec()], 4),
+        ],
+        "a chunk with one new payload is one batch of that payload, a chunk with a repeat ahead of two new \
+         payloads is one batch of the two, and no chunk makes a single put"
+    );
+}
+
+#[test]
+fn a_full_chunk_is_one_batch_of_the_chunk_bounds_payloads_and_the_next_chunk_a_batch_of_its_own() {
+    let Fixture {
+        rig,
+        kernel,
+        batches,
+        compartment,
+        ..
+    } = fixture();
+    assert_eq!(COMMIT_BOUND, 30, "the caller's bound of a batch");
+    let keys: Vec<String> = (0..=COMMIT_BOUND).map(|nth| format!("k{nth:02}")).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    push(&rig, &keys);
+    let outcome = kernel
+        .intake(&rig.source, keys.len())
+        .expect("the full chunk and the chunk of one commit");
+    assert_eq!(
+        (outcome.stored.len(), outcome.duplicates),
+        (COMMIT_BOUND + 1, 0)
+    );
+    let mut named = Vec::new();
+    for id in &outcome.stored {
+        named.push(names_its_payload(&rig, *id, compartment));
+    }
+    named.sort();
+    assert_eq!(named, keys, "one event a delivery");
+    let payloads = |keys: &[&str]| -> Vec<Vec<u8>> {
+        keys.iter().map(|key| key.as_bytes().to_vec()).collect()
+    };
+    assert_eq!(
+        *locked(&batches.calls),
+        vec![
+            Call::Batch(compartment, payloads(&keys[..COMMIT_BOUND]), 0),
+            Call::Batch(compartment, payloads(&keys[COMMIT_BOUND..]), COMMIT_BOUND),
+        ],
+        "a full chunk sends each of its payloads in one batch, and the chunk behind it sends its own behind the \
+         full chunk's events"
+    );
+}
+
+#[test]
+fn a_plan_narrowed_behind_a_refused_arrival_sends_its_prefix_as_a_batch_of_its_own() {
+    let Fixture {
+        rig,
+        kernel,
+        batches,
+        compartment,
+        ..
+    } = fixture();
+    push(&rig, &["a", "b"]);
+    rig.ports
+        .intake()
+        .push(&rig.source, oversized(&rig, "large"));
+    push(&rig, &["c"]);
+    let outcome = kernel
+        .intake(&rig.source, 8)
+        .expect("the prefix ahead of the refused arrival commits");
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (2, 0));
+    let mut keys = Vec::new();
+    for id in &outcome.stored {
+        keys.push(names_its_payload(&rig, *id, compartment));
+    }
+    keys.sort();
+    assert_eq!(keys, ["a", "b"], "one event a delivery of the prefix");
+    let payloads = |keys: &[&str]| -> Vec<Vec<u8>> {
+        keys.iter().map(|key| key.as_bytes().to_vec()).collect()
+    };
+    assert_eq!(
+        *locked(&batches.calls),
+        vec![
+            Call::Batch(compartment, payloads(&["a", "b", "large", "c"]), 0),
+            Call::Batch(compartment, payloads(&["a", "b"]), 0),
+            Call::Batch(compartment, payloads(&["large", "c"]), 2),
+        ],
+        "the first plan sends every pending payload, the narrowed plan sends its prefix again ahead of every \
+         stored event, and the plan at the refused head sends the rest behind the prefix's two events"
+    );
 }
 
 #[test]
@@ -233,7 +359,10 @@ fn a_failed_or_miscounted_first_batch_fails_the_call_and_commits_no_record() {
         PortErrorKind::OutcomeUnknown,
     ]
     .map(Answer::Fail);
-    for answer in failed.into_iter().chain([Answer::Short, Answer::Long]) {
+    let answers = failed.into_iter().chain([Answer::Short, Answer::Long]);
+    let chunks: [&[&str]; 2] = [&["a", "b", "c"], &["a"]];
+    for (answer, keys) in answers.flat_map(|answer| chunks.map(|keys| (answer, keys))) {
+        let pending = keys.len();
         let Fixture {
             rig,
             kernel,
@@ -245,43 +374,47 @@ fn a_failed_or_miscounted_first_batch_fails_the_call_and_commits_no_record() {
         let cursor = Key::SourceCursor(rig.source.clone());
         let before = rig.row(&cursor);
         let acked = rig.ports.intake().acked(&rig.source);
-        push(&rig, &["a", "b", "c"]);
+        push(&rig, keys);
         *locked(&batches.answer) = answer;
         assert_eq!(
             kernel.intake(&rig.source, 8),
             Err(KernelError::Unavailable),
-            "{answer:?}: the call fails"
+            "{answer:?} for {pending} pending: the call fails"
         );
         assert_eq!(
             store.clock_reads(),
             1,
-            "{answer:?}: the chunk's check is the call's one reading of the store's time"
+            "{answer:?} for {pending} pending: the chunk's check is the call's one reading of the store's time"
         );
         assert_eq!(
             store.commit_attempts(),
             Vec::new(),
-            "{answer:?}: the call attempts no commit"
+            "{answer:?} for {pending} pending: the call attempts no commit"
         );
-        assert_eq!(locked(&batches.calls).len(), 1, "{answer:?}: one batch");
+        assert_eq!(
+            locked(&batches.calls).len(),
+            1,
+            "{answer:?} for {pending} pending: one batch"
+        );
         assert_eq!(
             draws.drawn(),
             0,
-            "{answer:?}: the failed batch draws no event id"
+            "{answer:?} for {pending} pending: the failed batch draws no event id"
         );
         assert_eq!(
             kernel.pending_events(&rig.source),
             Ok(Vec::new()),
-            "{answer:?}: no event is stored"
+            "{answer:?} for {pending} pending: no event is stored"
         );
         assert_eq!(
             rig.ports.intake().acked(&rig.source),
             acked,
-            "{answer:?}: nothing is acknowledged"
+            "{answer:?} for {pending} pending: nothing is acknowledged"
         );
         assert_eq!(
             rig.row(&cursor),
             before,
-            "{answer:?}: the cursor's row is unchanged"
+            "{answer:?} for {pending} pending: the cursor's row is unchanged"
         );
         *locked(&batches.answer) = Answer::Sound;
         let outcome = kernel
@@ -289,17 +422,17 @@ fn a_failed_or_miscounted_first_batch_fails_the_call_and_commits_no_record() {
             .expect("a sound batch commits");
         assert_eq!(
             (outcome.stored.len(), outcome.duplicates),
-            (3, 0),
-            "{answer:?}: the next call stores the three deliveries"
+            (pending, 0),
+            "{answer:?} for {pending} pending: the next call stores each delivery"
         );
         assert_eq!(
             draws.drawn(),
-            3,
-            "{answer:?}: the sound batch's three events draw their ids"
+            pending,
+            "{answer:?} for {pending} pending: each event of the sound batch draws its id"
         );
         assert_eq!(
             kernel.pending_events(&rig.source).map(|ids| ids.len()),
-            Ok(3)
+            Ok(pending)
         );
     }
 }

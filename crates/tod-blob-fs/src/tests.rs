@@ -2906,9 +2906,10 @@ mod directory_sync {
 mod batch {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
 
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::records::{CompartmentId, ContentHash};
@@ -2935,9 +2936,23 @@ mod batch {
         (dir, root)
     }
 
-    /// `adopted` hands `store` a connection on `at`'s file with no busy timeout, whose commit hook counts each
-    /// commit and, where `refuse` is set, turns it into a rollback; it returns the count.
-    fn adopted(store: &FsBlobStore, at: CompartmentId, refuse: bool) -> Arc<AtomicUsize> {
+    /// `commits` counts commit-hook calls, including attempts that `refuse` vetoes. `pragmas` lists each PRAGMA
+    /// statement the connection prepared, by its name and, where the statement gives one, its value.
+    struct Hooks {
+        commits: Arc<AtomicUsize>,
+        pragmas: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Hooks {
+        /// Takes the PRAGMA statements prepared since the last call.
+        fn prepared(&self) -> Vec<String> {
+            std::mem::take(&mut *self.pragmas.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    /// `adopted` gives `store` a connection for `at` with a zero busy timeout. The hook counts each commit attempt
+    /// and forces a rollback when `refuse` is true. The authorizer records PRAGMAs at preparation time.
+    fn adopted(store: &FsBlobStore, at: CompartmentId, refuse: bool) -> Hooks {
         let mut connection = open_file(&store.path(at)).expect("open the file");
         connection
             .busy_timeout(std::time::Duration::ZERO)
@@ -2950,10 +2965,31 @@ mod batch {
                 refuse
             }))
             .expect("install the commit hook");
+        let pragmas = Arc::new(Mutex::new(Vec::new()));
+        let listed = Arc::clone(&pragmas);
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value,
+                } = context.action
+                {
+                    let statement = match pragma_value {
+                        Some(value) => format!("{pragma_name}={value}"),
+                        None => pragma_name.to_owned(),
+                    };
+                    listed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(statement);
+                }
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
         store
             .adopt(at, connection)
             .expect("adopt the hooked connection");
-        commits
+        Hooks { commits, pragmas }
     }
 
     fn hashes(batch: &[&[u8]]) -> Vec<ContentHash> {
@@ -2996,7 +3032,12 @@ mod batch {
             let (dir, root) = holding(&name, durability, at, b"stored");
             let store = open(&root);
             let refuse = false;
-            let commits = adopted(&store, at, refuse);
+            let hooks = adopted(&store, at, refuse);
+            let commits = &hooks.commits;
+            assert!(
+                !hooks.prepared().is_empty(),
+                "{durability:?}: the authorizer lists the PRAGMA statements of the adoption"
+            );
             let new: Vec<Vec<u8>> = (0..30).map(|n| numbered(n, 100 + n)).collect();
             // The batch reads new[0..5], new[4], new[5..10], the stored payload, new[10..30], new[0].
             let mut batch: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
@@ -3007,6 +3048,11 @@ mod batch {
                 store.put_batch(at, &batch),
                 Ok(hashes(&batch)),
                 "{durability:?}"
+            );
+            assert_eq!(
+                hooks.prepared(),
+                Vec::<String>::new(),
+                "{durability:?}: the batch prepares no PRAGMA statement, so none sets a sync level"
             );
             assert_eq!(
                 commits.load(Ordering::SeqCst),
@@ -3022,6 +3068,11 @@ mod batch {
                 synchronous(&store, at),
                 level,
                 "{durability:?}: the sync level reads back as the mode's"
+            );
+            assert_eq!(
+                hooks.prepared(),
+                ["synchronous"],
+                "{durability:?}: the authorizer lists the read of the sync level"
             );
             let writer = open_file(&store.path(at)).expect("open a second writer");
             writer
@@ -3047,6 +3098,11 @@ mod batch {
                 commits.load(Ordering::SeqCst),
                 1,
                 "{durability:?}: a second batch and the puts of its payloads commit nothing"
+            );
+            assert_eq!(
+                hooks.prepared(),
+                Vec::<String>::new(),
+                "{durability:?}: a second batch and the puts of its payloads prepare no PRAGMA statement"
             );
             drop(store);
             dir.finish();
@@ -3117,7 +3173,7 @@ mod batch {
         let (dir, root) = stored("a_refused_commit_of_a_batch", at, b"stored");
         let store = open(&root);
         let refuse = true;
-        let commits = adopted(&store, at, refuse);
+        let Hooks { commits, .. } = adopted(&store, at, refuse);
         let (first, second) = (numbered(1, 64), numbered(2, 64));
         let batch: [&[u8]; 3] = [&first, b"stored", &second];
         let error = store
@@ -3149,27 +3205,97 @@ mod batch {
 
     #[test]
     fn a_batch_of_stored_payloads_answers_behind_the_first_use_sync_of_the_log() {
-        let at = compartment(63);
-        let (dir, root) = stored("a_batch_behind_the_log_sync", at, b"w");
-        let store = open(&root);
+        let batches: [&[&[u8]]; 2] = [&[b"w"], &[b"w", b"x"]];
+        for batch in batches {
+            let stored_payloads = batch.len();
+            let at = compartment(63);
+            let name = format!("a_batch_of_{stored_payloads}_behind_the_log_sync");
+            let (dir, root) = stored(&name, at, b"w");
+            assert_eq!(open(&root).put(at, b"x"), Ok(ContentHash::of(b"x")));
+            let store = open(&root);
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"w")),
+                Ok(Some(b"w".to_vec()))
+            );
+            let log = crate::file::sidecar(&store.path(at), "-wal");
+            let aside = dir.made_file(dir.join("log-aside"));
+            fs::rename(&log, &aside).expect("move the log's name aside");
+            std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
+            let answer = store.put_batch(at, batch);
+            fs::remove_file(&log).expect("remove the link");
+            fs::rename(&aside, &log).expect("restore the log's name");
+            let error = answer.expect_err("a device refuses the sync");
+            assert_eq!(
+                error.kind(),
+                PortErrorKind::Unavailable,
+                "a batch of {stored_payloads} stored: {error}"
+            );
+            let fault = store
+                .fault()
+                .expect("a failed log sync quarantines the handle");
+            assert_eq!(
+                fault.step, "sync the compartment's log",
+                "a batch of {stored_payloads} stored: {fault}"
+            );
+            assert_eq!(
+                fault.code, 22,
+                "a batch of {stored_payloads} stored: {fault}"
+            );
+            drop(store);
+            dir.finish();
+        }
+    }
+
+    fn names(root: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = fs::read_dir(root)
+            .expect("list the root")
+            .map(|entry| entry.expect("read an entry of the root").file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_empty_batch_on_a_sound_handle_opens_and_builds_nothing() {
+        let at = compartment(67);
+        let dir = fresh("an_empty_batch_with_no_file");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[]);
+        let store = created(&dir, &root, Durability::Full);
+        let before = names(&root);
+        assert_eq!(store.put_batch(at, &[]), Ok(Vec::new()));
         assert_eq!(
-            store.get(at, &ContentHash::of(b"w")),
-            Ok(Some(b"w".to_vec()))
+            names(&root),
+            before,
+            "an empty batch builds no file for a compartment that has none"
         );
-        let log = crate::file::sidecar(&store.path(at), "-wal");
-        let aside = dir.made_file(dir.join("log-aside"));
-        fs::rename(&log, &aside).expect("move the log's name aside");
-        std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
-        let batch = store.put_batch(at, &[b"w"]);
-        fs::remove_file(&log).expect("remove the link");
-        fs::rename(&aside, &log).expect("restore the log's name");
-        let error = batch.expect_err("a device refuses the sync");
-        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
-        let fault = store
-            .fault()
-            .expect("a failed log sync quarantines the handle");
-        assert_eq!(fault.step, "sync the compartment's log", "{fault}");
-        assert_eq!(fault.code, 22, "{fault}");
+        assert!(
+            store.lock().open.is_empty(),
+            "an empty batch opens no compartment"
+        );
+        assert_eq!(store.fault(), None);
+        drop(store);
+        dir.finish();
+
+        let (dir, root) = stored("an_empty_batch_beside_a_file", at, b"stored");
+        let store = open(&root);
+        let before = names(&root);
+        assert_eq!(store.put_batch(at, &[]), Ok(Vec::new()));
+        assert_eq!(
+            names(&root),
+            before,
+            "an empty batch leaves the root's names as they stand"
+        );
+        assert!(
+            store.lock().open.is_empty(),
+            "an empty batch opens no compartment whose file stands"
+        );
+        assert_eq!(
+            store.put_batch(at, &[b"stored"]),
+            Ok(vec![ContentHash::of(b"stored")]),
+            "a batch of a payload opens the compartment"
+        );
+        assert!(store.lock().open.contains_key(&at));
         drop(store);
         dir.finish();
     }
@@ -3260,65 +3386,70 @@ mod batch {
             } else {
                 ContentHash::of(bytes)
             };
-            let at = compartment(64);
-            let name = format!(
-                "a_batch_over_a_misindexed_row_{}",
-                leg.replace([' ', '\''], "_")
-            );
-            let (dir, root) = stored(&name, at, named);
-            let path = open(&root).path(at);
-            let id = misindex(&path, named, &key, bytes);
-            let store = open(&root);
-            let new = numbered(1, 64);
-            match limit {
-                Some(limit) => {
-                    let connection = open_file(&path).expect("open the file");
-                    connection
-                        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
-                        .expect("lower the length limit");
-                    store.adopt(at, connection).expect("adopt the connection");
+            for (place, written) in [(0usize, 0u64), (1, 1), (2, 2)] {
+                let at = compartment(64);
+                let what = format!("{leg}, the named payload at place {place} of the batch");
+                let name = format!(
+                    "a_batch_over_a_misindexed_row_{}_{place}",
+                    leg.replace([' ', '\''], "_")
+                );
+                let (dir, root) = stored(&name, at, named);
+                let path = open(&root).path(at);
+                let id = misindex(&path, named, &key, bytes);
+                let store = open(&root);
+                let (first, second) = (numbered(1, 64), numbered(2, 64));
+                match limit {
+                    Some(limit) => {
+                        let connection = open_file(&path).expect("open the file");
+                        connection
+                            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
+                            .expect("lower the length limit");
+                        store.adopt(at, connection).expect("adopt the connection");
+                    }
+                    None => assert_eq!(store.get(at, &ContentHash::of(&first)), Ok(None)),
                 }
-                None => assert_eq!(store.get(at, &ContentHash::of(&new)), Ok(None)),
+                let (before, _) = changes(&store, at);
+                let mut batch: Vec<&[u8]> = vec![&first, &second];
+                batch.insert(place, named);
+                let error = store
+                    .put_batch(at, &batch)
+                    .expect_err("the index names another row");
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{what}: {error}");
+                let fault = store
+                    .fault()
+                    .expect("the failed check quarantines the handle");
+                assert_eq!(fault.step, "check the written payload", "{what}: {fault}");
+                let (after, outside) = changes(&store, at);
+                assert_eq!(
+                    after - before,
+                    written,
+                    "{what}: the batch writes the new rows ahead of the named payload and leaves the row the index \
+                     names unwritten"
+                );
+                assert!(outside, "{what}: the failed batch ends its transaction");
+                drop(store);
+                let row: (Vec<u8>, Vec<u8>) = open_file(&path)
+                    .expect("open the file")
+                    .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .expect("read the row by its id");
+                assert_eq!(
+                    row,
+                    (key.as_bytes().to_vec(), bytes.to_vec()),
+                    "{what}: the row the index names keeps its hash and its bytes"
+                );
+                assert_eq!(rows(&root, at), 1, "{what}: the batch stores no row");
+                none_stored(&root, at, &[&first, &second], &what);
+                assert_eq!(
+                    open(&root)
+                        .get(at, &ContentHash::of(named))
+                        .map_err(|error| error.kind()),
+                    read,
+                    "{what}: a get of the named payload reads the row the index names and checks its bytes"
+                );
+                dir.finish();
             }
-            let (before, _) = changes(&store, at);
-            let batch: [&[u8]; 2] = [&new, named];
-            let error = store
-                .put_batch(at, &batch)
-                .expect_err("the index names another row");
-            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
-            let fault = store
-                .fault()
-                .expect("the failed check quarantines the handle");
-            assert_eq!(fault.step, "check the written payload", "{leg}: {fault}");
-            let (after, outside) = changes(&store, at);
-            assert_eq!(
-                after - before,
-                1,
-                "{leg}: the batch writes its new row and leaves the row the index names unwritten"
-            );
-            assert!(outside, "{leg}: the failed batch ends its transaction");
-            drop(store);
-            let row: (Vec<u8>, Vec<u8>) = open_file(&path)
-                .expect("open the file")
-                .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .expect("read the row by its id");
-            assert_eq!(
-                row,
-                (key.as_bytes().to_vec(), bytes.to_vec()),
-                "{leg}: the row the index names keeps its hash and its bytes"
-            );
-            assert_eq!(rows(&root, at), 1, "{leg}: the batch stores no row");
-            none_stored(&root, at, &[&new], leg);
-            assert_eq!(
-                open(&root)
-                    .get(at, &ContentHash::of(named))
-                    .map_err(|error| error.kind()),
-                read,
-                "{leg}: a get of the named payload reads the row the index names and checks its bytes"
-            );
-            dir.finish();
         }
     }
 
