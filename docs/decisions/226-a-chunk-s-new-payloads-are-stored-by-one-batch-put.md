@@ -29,7 +29,10 @@ of the port. In order:
 
 - An empty batch answers `Ok` with no hash and makes no engine or filesystem call, on a quarantined handle too.
 - A quarantined handle answers `Unavailable` for every batch that holds a payload, before any engine or
-  filesystem call.
+  filesystem call and without hashing a payload: the sticky fault is read behind the empty batch's return and
+  ahead of the hashing, and the locked check of the write path stays for a fault set during the hashing (the
+  ruling on the review's finding C6). No case observes the hashing, which has no seam; the answer is the same
+  `Unavailable` either way.
 - The compartment's file is opened or built, and the handle's first-use syncs run, through the path `put` uses;
   a batch of payloads that the file all holds answers only behind them.
 - Each payload is probed outside a transaction. The probe is advice: where the file holds every payload, the
@@ -263,14 +266,11 @@ leave the span stand nowhere else in the trace.
 ## The burst pair's readings and the terms that remain
 
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
-`burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. Five alternating runs of
-each bench at the base `9479c911` and at `4ad75e38`, on an aarch64 host that is not of the hardware class, are a
-rehearsal: they carry the ratio between base and head on that host, and the limits, derived for the hardware
-class's volume, give them no distance of their own. At the median they read `burst_intake` 531.83 events/s at the
-base and 2,284.57 at the head, 4.30 times, and `oldest_pending_age` 3.548 s and 0.824 s; set against the limits
-as though read on the hardware class, they would stand 452 and then 105 times from the first and 444 and then 103
-times from the second. The measure gate's five runs of each bench on the hardware class give the readings and the
-distances that the acceptance takes. Close would be 216,436 events/s or more and 0.0088 s or less.
+`burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. The measure gate's five
+runs of each bench on the hardware class, base against this change's last code head, give the burst pair's
+readings and their distances from those limits. They are owed: a documents step behind the gate's run writes them
+here with the measured commit. Runs on a host outside the hardware class are a rehearsal that grades nothing, and
+this entry takes no distance from them. Close would be 216,436 events/s or more and 0.0088 s or less.
 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of

@@ -99,7 +99,8 @@
 //! compartment through the write path of `put`. Of a batch's payloads that are new at the write lock, all are
 //! stored or none, and no earlier blob changes; the sentence is scoped as a put's "whole or absent", to a failed
 //! step and a killed process. An empty batch answers `Ok` with no hash and makes no engine or filesystem call, on a
-//! quarantined handle too. A batch that holds a payload opens or builds the compartment's file and runs the
+//! quarantined handle too. A quarantined handle answers a batch that holds a payload with the same `Unavailable`
+//! without hashing a payload. A batch that holds a payload opens or builds the compartment's file and runs the
 //! handle's first-use syncs through the path `put` uses, then probes each payload outside a transaction. The probe
 //! is advice: where the file holds every payload, the batch takes no write lock, commits nothing and answers the
 //! hashes. Otherwise the payloads the probe found unstored, in input order, take one `BEGIN IMMEDIATE` transaction

@@ -37,6 +37,9 @@ impl FsBlobStore {
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(fault) = self.lock().fault {
+            return Err(quarantined(fault));
+        }
         let rows: Vec<(ContentHash, &[u8])> = payloads
             .iter()
             .map(|bytes| (ContentHash::of(bytes), *bytes))
@@ -54,10 +57,7 @@ impl FsBlobStore {
     ) -> Result<(), PortError> {
         let mut state = self.lock();
         if let Some(fault) = state.fault {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                &format!("the handle is quarantined by its first fault: {fault}"),
-            ));
+            return Err(quarantined(fault));
         }
         let mut written = self.write(&mut state, compartment, rows);
         if let Err(failure) = &mut written
@@ -143,6 +143,13 @@ fn holds(
         })
         .optional()
         .map(|found| found == Some(Some(true)))
+}
+
+fn quarantined(fault: Fault) -> PortError {
+    PortError::new(
+        PortErrorKind::Unavailable,
+        &format!("the handle is quarantined by its first fault: {fault}"),
+    )
 }
 
 fn retire(state: &mut State, compartment: CompartmentId) -> bool {
