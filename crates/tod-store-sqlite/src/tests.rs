@@ -4322,6 +4322,7 @@ mod directory_sync {
                     [("log", Some(0))],
                     "no directory sync follows"
                 );
+                assert_eq!(len(&dir), None, "the refusal's cleanup removed the emptied log");
                 remove(&dir);
             }
         }
