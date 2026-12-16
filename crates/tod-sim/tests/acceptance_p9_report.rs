@@ -1,0 +1,1092 @@
+mod fixture {
+    use tod_core::records::{ContentHash, ContentHasher};
+    use tod_sim::eval::case::{Case, CaseId, CaseSet, Label, Split, Verdict, hex, render};
+
+    pub type Inputs = Vec<(String, Option<Vec<u8>>)>;
+
+    pub struct Spec {
+        pub id: String,
+        pub split: Split,
+        pub label: Label,
+        pub project: &'static str,
+    }
+
+    pub fn address(bytes: &[u8]) -> String {
+        hex(ContentHash::of(bytes).as_bytes())
+    }
+
+    pub fn specs() -> Vec<Spec> {
+        let placed: [(&str, u32, u32, Split, Label); 9] = [
+            ("alder", 1, 10, Split::Dev, Label::Duplicate),
+            ("alder", 11, 16, Split::Dev, Label::Distinct),
+            ("alder", 17, 20, Split::Dev, Label::Quiet),
+            ("alder", 21, 25, Split::Holdout, Label::Duplicate),
+            ("alder", 26, 28, Split::Holdout, Label::Distinct),
+            ("alder", 29, 30, Split::Holdout, Label::Quiet),
+            ("birch", 1, 5, Split::Holdout, Label::Duplicate),
+            ("birch", 6, 8, Split::Holdout, Label::Distinct),
+            ("birch", 9, 10, Split::Holdout, Label::Quiet),
+        ];
+        let mut specs = Vec::new();
+        for (project, first, last, split, label) in placed {
+            for number in first..=last {
+                let id = format!("{project}-{number:02}");
+                specs.push(Spec {
+                    id,
+                    split,
+                    label,
+                    project,
+                });
+            }
+        }
+        specs
+    }
+
+    pub fn finding(spec: &Spec) -> Vec<u8> {
+        let (project, number) = spec
+            .id
+            .split_once('-')
+            .expect("an id of a project and a number");
+        match spec.label {
+            Label::Quiet => Vec::new(),
+            Label::Duplicate | Label::Distinct => {
+                format!("{project} finding {number}").into_bytes()
+            }
+        }
+    }
+
+    pub fn inputs(spec: &Spec, specs: &[Spec]) -> Inputs {
+        let first = finding(spec);
+        let known: Vec<Vec<u8>> = specs
+            .iter()
+            .filter(|other| other.project == spec.project && other.split == spec.split)
+            .filter(|other| other.label == Label::Duplicate)
+            .map(finding)
+            .collect();
+        let second = known.join(&b'\n');
+        [first, second]
+            .into_iter()
+            .map(|bytes| (address(&bytes), Some(bytes)))
+            .collect()
+    }
+
+    pub const fn word(label: Label) -> Verdict {
+        match label {
+            Label::Distinct => Verdict::New,
+            Label::Duplicate => Verdict::Repeat,
+            Label::Quiet => Verdict::Quiet,
+        }
+    }
+
+    pub fn as_recorded(spec: &Spec) -> Option<Verdict> {
+        match spec.label {
+            Label::Duplicate => Some(Verdict::New),
+            Label::Distinct => Some(Verdict::Quiet),
+            Label::Quiet => ["alder-17", "alder-29"]
+                .contains(&spec.id.as_str())
+                .then_some(Verdict::Quiet),
+        }
+    }
+
+    pub fn right(spec: &Spec) -> Option<Verdict> {
+        Some(word(spec.label))
+    }
+
+    pub fn as_the_candidate_said(spec: &Spec) -> Option<Verdict> {
+        match spec.label {
+            Label::Duplicate | Label::Distinct => Some(Verdict::New),
+            Label::Quiet => Some(Verdict::Quiet),
+        }
+    }
+
+    pub fn case(spec: &Spec, inputs: Inputs, recorded: Option<Verdict>) -> Case {
+        let id = CaseId::new(&spec.id).expect("a valid id");
+        let built = Case::new(id, spec.split, spec.label, spec.project, inputs, recorded);
+        built.expect("a case")
+    }
+
+    pub fn built(
+        recorded: impl Fn(&Spec) -> Option<Verdict>,
+        alter: impl Fn(&Spec, &mut Inputs),
+    ) -> Vec<Case> {
+        let specs = specs();
+        let build = |spec: &Spec| {
+            let mut held = inputs(spec, &specs);
+            alter(spec, &mut held);
+            case(spec, held, recorded(spec))
+        };
+        specs.iter().map(build).collect()
+    }
+
+    pub fn kept(_: &Spec, _: &mut Inputs) {}
+
+    pub fn expire(_: &Spec, inputs: &mut Inputs) {
+        for (_, bytes) in inputs {
+            *bytes = None;
+        }
+    }
+
+    pub fn expire_at(id: &str) -> impl Fn(&Spec, &mut Inputs) {
+        move |spec, inputs| {
+            if spec.id == id {
+                expire(spec, inputs);
+            }
+        }
+    }
+
+    pub fn set(cases: Vec<Case>) -> CaseSet {
+        CaseSet::new(cases).expect("a set of distinct ids")
+    }
+
+    pub fn recorded() -> CaseSet {
+        set(built(as_recorded, kept))
+    }
+
+    pub fn digest(cases: &[Case]) -> String {
+        let mut in_id_order: Vec<&Case> = cases.iter().collect();
+        in_id_order.sort_by(|one, other| one.id().cmp(other.id()));
+        let mut hasher = ContentHasher::default();
+        for case in in_id_order {
+            hasher.update(render(case).as_bytes());
+            hasher.update(b"\n");
+        }
+        hex(hasher.finish().as_bytes())
+    }
+}
+
+mod versions {
+    use std::cell::{Cell, RefCell};
+
+    use tod_sim::eval::case::{Pinned, Verdict};
+    use tod_sim::eval::version::{Condition, Design, Scripted, Version};
+
+    #[derive(Default)]
+    pub struct Counting {
+        calls: Cell<u32>,
+        conditions: RefCell<Vec<Condition>>,
+    }
+
+    impl Counting {
+        pub fn calls(&self) -> u32 {
+            self.calls.get()
+        }
+
+        pub fn conditions(&self) -> Vec<Condition> {
+            self.conditions.borrow().clone()
+        }
+    }
+
+    impl Version for Counting {
+        fn design(&self) -> Design {
+            Design::default()
+        }
+
+        fn attempt(&self, _: &Pinned, memory: &Condition) -> Option<Verdict> {
+            self.calls.set(self.calls.get() + 1);
+            self.conditions.borrow_mut().push(memory.clone());
+            Some(Verdict::New)
+        }
+    }
+
+    pub struct Designed(pub Design);
+
+    impl Version for Designed {
+        fn design(&self) -> Design {
+            self.0.clone()
+        }
+
+        fn attempt(&self, pinned: &Pinned, memory: &Condition) -> Option<Verdict> {
+            Scripted::IgnoreKnown.attempt(pinned, memory)
+        }
+    }
+
+    pub struct WrongOnAlder11;
+
+    impl Version for WrongOnAlder11 {
+        fn design(&self) -> Design {
+            let rule = Some("match-known-but-alder-11".to_owned());
+            Design {
+                rule,
+                ..Design::default()
+            }
+        }
+
+        fn attempt(&self, pinned: &Pinned, memory: &Condition) -> Option<Verdict> {
+            match pinned.inputs() {
+                [first, ..] if first.as_slice() == b"alder finding 11" => Some(Verdict::Repeat),
+                _ => Scripted::MatchKnown.attempt(pinned, memory),
+            }
+        }
+    }
+}
+
+mod hand {
+    use tod_sim::eval::case::{CaseSet, Label, Split, Verdict};
+    use tod_sim::eval::interval::RESAMPLES;
+    use tod_sim::eval::report::{ATTEMPTS, Design, Outcomes, Report, SCORER, assemble};
+    use tod_sim::eval::version::{Scripted, Version};
+
+    use crate::fixture::{recorded, word};
+    use crate::t9::DEV_THRESHOLD;
+
+    pub fn breached(id: &str, arm: usize, said: Option<Verdict>) -> (CaseSet, Report) {
+        let set = recorded();
+        let mut found = false;
+        let mut outcomes: Vec<Option<Outcomes>> = Vec::new();
+        for case in set.cases() {
+            let right = Some(word(case.label()));
+            let wrong = case.split() == Split::Dev && case.label() == Label::Duplicate;
+            let candidate = if wrong { Some(Verdict::New) } else { right };
+            let mut stated = [right, candidate, None, right, case.verdict()];
+            if case.id().as_str() == id {
+                stated[arm] = said;
+                found = true;
+            }
+            outcomes.push(Some(stated));
+        }
+        assert!(found, "{id} is a case of the fixture");
+        let design = Design {
+            cases: set.digest(),
+            scorer: SCORER,
+            attempts: ATTEMPTS,
+            seed: 0,
+            resamples: RESAMPLES,
+            thresholds: DEV_THRESHOLD,
+            current: Scripted::MatchKnown.design(),
+            candidate: Scripted::IgnoreKnown.design(),
+        };
+        let made = assemble(&set, design, &outcomes);
+        (set, made)
+    }
+}
+
+mod t9 {
+    use tod_sim::eval::case::CaseSet;
+    use tod_sim::eval::render::text;
+    use tod_sim::eval::report::report;
+    use tod_sim::eval::version::{Scripted, Version};
+
+    pub const DEV_THRESHOLD: [Option<u32>; 3] = [Some(250_000), None, None];
+
+    pub fn read(
+        set: &CaseSet,
+        seed: u64,
+        thresholds: [Option<u32>; 3],
+        candidate: &dyn Version,
+    ) -> String {
+        let made = report(set, seed, thresholds, &Scripted::MatchKnown, candidate);
+        text(&made.expect("a report"))
+    }
+
+    pub fn whole(cases: &str) -> String {
+        let lines = [
+            "report valid=yes usable=yes change=controlled",
+            &format!("design cases={cases} scorer=label-map/1 attempts=1 seed=0 resamples=999"),
+            "threshold split=dev least=0.250000",
+            "version arm=current prompt= rule=match-known model=",
+            "version arm=candidate prompt= rule=ignore-known model=",
+            "change field=rule from=match-known to=ignore-known",
+            "holdouts projects-held-out=1 cases-in-held-out-projects=10 cases-in-dev-projects=10",
+            "paired split=dev wins=0 losses=10 pairs=20",
+            "regressed case=alder-01 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-02 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-03 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-04 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-05 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-06 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-07 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-08 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-09 expected=repeat current=repeat candidate=new",
+            "regressed case=alder-10 expected=repeat current=repeat candidate=new",
+            "paired split=holdout wins=0 losses=10 pairs=20",
+            "split name=dev cases=20 unreplayable=0 reading=differs",
+            "row split=dev arm=current passes=20/20 interval=0.838869..1.000000 threshold=met",
+            "row split=dev arm=candidate passes=10/20 interval=0.250000..0.750000 threshold=met",
+            "row split=dev arm=do-nothing passes=0/20 interval=0.000000..0.161131",
+            "row split=dev arm=reference passes=20/20 interval=0.838869..1.000000",
+            "row split=dev arm=replay passes=1/20 interval=0.000000..0.236136",
+            "split name=holdout cases=20 unreplayable=0 reading=differs",
+            "row split=holdout arm=current passes=20/20 interval=0.838869..1.000000",
+            "row split=holdout arm=candidate passes=10/20 interval=0.299294..0.700706",
+            "row split=holdout arm=do-nothing passes=0/20 interval=0.000000..0.161131",
+            "row split=holdout arm=reference passes=20/20 interval=0.838869..1.000000",
+            "row split=holdout arm=replay passes=1/20 interval=0.000000..0.236136",
+        ];
+        assert_eq!(lines.len(), 31);
+        lines.into_iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    pub fn regressed() -> Vec<String> {
+        let line =
+            |n| format!("regressed case=alder-{n:02} expected=repeat current=repeat candidate=new");
+        (1..=10).map(line).collect()
+    }
+
+    pub fn starting<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
+        text.lines()
+            .filter(|line| line.starts_with(prefix))
+            .collect()
+    }
+}
+
+mod acceptance {
+    mod p9 {
+        mod score {
+            use tod_sim::eval::case::{Label, Verdict};
+            use tod_sim::eval::render::text;
+            use tod_sim::eval::report::{Arm, passes, report};
+            use tod_sim::eval::version::Scripted;
+
+            use crate::fixture::recorded;
+
+            #[test]
+            fn the_pass_rule_passes_three_of_twelve_cells() {
+                let labels = [Label::Distinct, Label::Duplicate, Label::Quiet];
+                let words = [Verdict::New, Verdict::Repeat, Verdict::Quiet];
+                let outcomes = words.map(Some).into_iter().chain([None]);
+                let cells = labels
+                    .iter()
+                    .flat_map(|label| outcomes.clone().map(move |said| (*label, said)));
+                let passing: Vec<_> = cells
+                    .filter(|(label, said)| passes(*label, *said))
+                    .collect();
+                let expected = labels.into_iter().zip(words.map(Some));
+                assert_eq!(passing, expected.collect::<Vec<_>>());
+            }
+
+            #[test]
+            fn each_arm_reads_its_count_on_each_split_of_the_fixture_as_recorded() {
+                let made = report(
+                    &recorded(),
+                    0,
+                    [None; 3],
+                    &Scripted::MatchKnown,
+                    &Scripted::IgnoreKnown,
+                );
+                let made = made.expect("a report");
+                let expected = [
+                    (Arm::Current, 20),
+                    (Arm::Candidate, 10),
+                    (Arm::DoNothing, 0),
+                    (Arm::Reference, 20),
+                    (Arm::Replay, 1),
+                ];
+                let dev = made.dev.as_ref().map(|dev| &dev.tally);
+                for tally in [dev, made.holdout.as_ref()] {
+                    let tally = tally.expect("a split of the fixture");
+                    let read: Vec<_> = tally.rows.iter().map(|row| (row.arm, row.passes)).collect();
+                    assert_eq!(
+                        (tally.cases, tally.unreplayable, read),
+                        (20, 0, expected.to_vec())
+                    );
+                }
+                let first = text(&made).lines().next().map(str::to_owned);
+                assert_eq!(
+                    first.as_deref(),
+                    Some("report valid=yes usable=yes change=controlled")
+                );
+            }
+        }
+
+        mod summary {
+            use tod_sim::eval::case::Verdict;
+            use tod_sim::eval::render::text;
+            use tod_sim::eval::replay::{Outcome, replay};
+            use tod_sim::eval::report::report;
+            use tod_sim::eval::version::{Condition, Scripted};
+
+            use crate::fixture::{as_recorded, built, digest, kept, recorded};
+            use crate::t9::{DEV_THRESHOLD, read, regressed, starting, whole};
+
+            fn t9(seed: u64, thresholds: [Option<u32>; 3]) -> String {
+                read(&recorded(), seed, thresholds, &Scripted::IgnoreKnown)
+            }
+
+            #[test]
+            fn the_whole_report_at_seed_0_reads_31_literal_lines() {
+                let expected = whole(&digest(&built(as_recorded, kept)));
+                assert_eq!(t9(0, DEV_THRESHOLD), expected);
+            }
+
+            #[test]
+            fn the_summary_names_the_one_change_and_the_ten_regressions_of_dev() {
+                let rendered = t9(0, [None; 3]);
+                let summary: Vec<&str> = rendered.lines().take(19).collect();
+                assert_eq!(summary[0], "report valid=yes usable=yes change=controlled");
+                assert_eq!(
+                    summary[4],
+                    "change field=rule from=match-known to=ignore-known"
+                );
+                assert_eq!(summary[6], "paired split=dev wins=0 losses=10 pairs=20");
+                assert_eq!(summary[7..17], regressed());
+                assert_eq!(
+                    summary[17],
+                    "paired split=holdout wins=0 losses=10 pairs=20"
+                );
+                assert!(
+                    summary[18].starts_with("split name=dev "),
+                    "{}",
+                    summary[18]
+                );
+                assert!(starting(&rendered, "recovered ").is_empty());
+                assert_eq!(
+                    starting(&rendered, "split "),
+                    [
+                        "split name=dev cases=20 unreplayable=0 reading=differs",
+                        "split name=holdout cases=20 unreplayable=0 reading=differs"
+                    ]
+                );
+                assert_eq!(starting(&rendered, "row ").len(), 10);
+            }
+
+            #[test]
+            fn the_test_replays_the_ten_regressed_cases_through_the_current_version() {
+                let cases = built(as_recorded, kept);
+                let ids = [
+                    "alder-01", "alder-02", "alder-03", "alder-04", "alder-05", "alder-06",
+                    "alder-07", "alder-08", "alder-09", "alder-10",
+                ];
+                let replayed = ids.map(|id| {
+                    let case = cases.iter().find(|case| case.id().as_str() == id);
+                    replay(
+                        case.expect("a case of the fixture"),
+                        &Scripted::MatchKnown,
+                        &Condition::Reset,
+                    )
+                });
+                assert_eq!(
+                    replayed,
+                    ids.map(|_| Outcome::Attempted(Some(Verdict::Repeat)))
+                );
+            }
+
+            #[test]
+            fn the_arms_reversed_give_ten_recoveries_and_no_regression() {
+                let reversed = report(
+                    &recorded(),
+                    0,
+                    [None; 3],
+                    &Scripted::IgnoreKnown,
+                    &Scripted::MatchKnown,
+                );
+                let rendered = text(&reversed.expect("a report"));
+                let line = |n| {
+                    format!(
+                        "recovered case=alder-{n:02} expected=repeat current=new candidate=repeat"
+                    )
+                };
+                let recovered: Vec<String> = (1..=10).map(line).collect();
+                assert_eq!(starting(&rendered, "recovered "), recovered);
+                assert!(starting(&rendered, "regressed ").is_empty());
+                assert_eq!(
+                    starting(&rendered, "paired split=dev"),
+                    ["paired split=dev wins=10 losses=0 pairs=20"]
+                );
+            }
+
+            #[test]
+            fn the_candidate_s_dev_row_meets_0_250000_and_misses_0_250001() {
+                let candidate =
+                    "row split=dev arm=candidate passes=10/20 interval=0.250000..0.750000";
+                for (least, reading) in [(250_000, "met"), (250_001, "not-met")] {
+                    let row = format!("{candidate} threshold={reading}");
+                    assert_eq!(
+                        starting(&t9(0, [Some(least), None, None]), candidate),
+                        [row.as_str()]
+                    );
+                }
+            }
+
+            #[test]
+            fn at_seed_7_the_design_and_the_candidate_s_dev_row_move() {
+                let rendered = t9(7, [None; 3]);
+                let design = starting(&rendered, "design ");
+                assert!(
+                    design.len() == 1 && design[0].ends_with(" seed=7 resamples=999"),
+                    "{design:?}"
+                );
+                assert_eq!(
+                    starting(&rendered, "row split=dev arm=candidate"),
+                    ["row split=dev arm=candidate passes=10/20 interval=0.299294..0.700706"]
+                );
+            }
+        }
+
+        mod denominator {
+            use tod_core::ports::entropy::InMemoryEntropy;
+            use tod_sim::eval::case::Case;
+            use tod_sim::eval::report::report;
+            use tod_sim::eval::version::{Condition, Scripted};
+            use tod_sim::seed::{below, read_seed};
+
+            use crate::fixture::{as_recorded, built, digest, expire_at, kept, set};
+            use crate::t9::{DEV_THRESHOLD, read, regressed, starting, whole};
+            use crate::versions::Counting;
+
+            #[test]
+            fn an_expired_input_of_alder_20_leaves_one_denominator_of_19_replayable_cases() {
+                let rendered = read(
+                    &set(built(as_recorded, expire_at("alder-20"))),
+                    0,
+                    [None; 3],
+                    &Scripted::IgnoreKnown,
+                );
+                assert!(rendered.starts_with("report valid=yes usable=yes change=controlled\n"));
+                assert_eq!(
+                    starting(&rendered, "split name=dev"),
+                    ["split name=dev cases=20 unreplayable=1 reading=differs"]
+                );
+                assert_eq!(
+                    starting(&rendered, "row split=dev"),
+                    [
+                        "row split=dev arm=current passes=19/19 interval=0.831815..1.000000",
+                        "row split=dev arm=candidate passes=9/19 interval=0.263157..0.684211",
+                        "row split=dev arm=do-nothing passes=0/19 interval=0.000000..0.168185",
+                        "row split=dev arm=reference passes=19/19 interval=0.831815..1.000000",
+                        "row split=dev arm=replay passes=1/19 interval=0.000000..0.246393",
+                    ]
+                );
+                assert_eq!(
+                    starting(&rendered, "paired split=dev"),
+                    ["paired split=dev wins=0 losses=10 pairs=19"]
+                );
+            }
+
+            #[test]
+            fn each_version_runs_once_on_each_of_39_replayable_cases_under_reset() {
+                let (current, candidate) = (Counting::default(), Counting::default());
+                let made = report(
+                    &set(built(as_recorded, expire_at("alder-20"))),
+                    0,
+                    [None; 3],
+                    &current,
+                    &candidate,
+                );
+                assert!(made.is_ok(), "a report");
+                for version in [current, candidate] {
+                    assert_eq!(
+                        (version.calls(), version.conditions()),
+                        (39, vec![Condition::Reset; 39])
+                    );
+                }
+            }
+
+            #[test]
+            fn the_fixed_hand_over_order_at_seed_0_gives_the_whole_report() {
+                let cases = built(as_recorded, kept);
+                let blocks = [
+                    ("alder", 1, 5),
+                    ("alder", 11, 15),
+                    ("alder", 6, 10),
+                    ("alder", 16, 20),
+                    ("alder", 21, 25),
+                    ("birch", 1, 5),
+                    ("alder", 26, 30),
+                    ("birch", 6, 10),
+                ];
+                let ids = blocks.iter().flat_map(|&(project, first, last)| {
+                    (first..=last).map(move |number| format!("{project}-{number:02}"))
+                });
+                let pick = |id: String| cases.iter().find(|case| case.id().as_str() == id).cloned();
+                let handed: Vec<Case> = ids
+                    .map(|id| pick(id).expect("a case of the fixture"))
+                    .collect();
+                assert_eq!(handed.len(), 40);
+                assert_ne!(handed, cases, "a hand-over order apart from id order");
+                let rendered = read(&set(handed), 0, DEV_THRESHOLD, &Scripted::IgnoreKnown);
+                assert_eq!(rendered, whole(&digest(&cases)));
+            }
+
+            #[test]
+            fn a_drawn_hand_over_order_at_the_grader_s_seed_gives_the_text_of_id_order() {
+                let seed = read_seed().expect("TOD_SEED reads as a seed");
+                let cases = built(as_recorded, kept);
+                let mut handed: Vec<Case> = cases.iter().rev().cloned().collect();
+                let count = below(&InMemoryEntropy::new(seed), 40);
+                handed.rotate_left(usize::try_from(count).expect("a count below 40"));
+                assert_ne!(handed, cases, "a hand-over order apart from id order");
+                let rendered = read(&set(handed), seed, [None; 3], &Scripted::IgnoreKnown);
+                assert_eq!(
+                    rendered,
+                    read(&set(cases), seed, [None; 3], &Scripted::IgnoreKnown)
+                );
+                assert_eq!(starting(&rendered, "regressed "), regressed());
+                assert!(starting(&rendered, "recovered ").is_empty());
+                let paired = [
+                    "paired split=dev wins=0 losses=10 pairs=20",
+                    "paired split=holdout wins=0 losses=10 pairs=20",
+                ];
+                assert_eq!(starting(&rendered, "paired "), paired);
+                for split in ["dev", "holdout"] {
+                    let fixed = [
+                        "arm=current passes=20/20 interval=0.838869..1.000000",
+                        "arm=do-nothing passes=0/20 interval=0.000000..0.161131",
+                        "arm=reference passes=20/20 interval=0.838869..1.000000",
+                    ];
+                    for row in fixed.map(|row| format!("row split={split} {row}")) {
+                        assert_eq!(starting(&rendered, &row), [row.as_str()]);
+                    }
+                    let counted = [
+                        format!("split name={split} cases=20 unreplayable=0 reading="),
+                        format!("row split={split} arm=candidate passes=10/20 interval="),
+                        format!("row split={split} arm=replay passes=1/20 interval="),
+                    ];
+                    for prefix in counted {
+                        assert_eq!(starting(&rendered, &prefix).len(), 1, "{prefix}");
+                    }
+                }
+            }
+        }
+
+        mod refusal {
+            use tod_sim::eval::report::{Refused, report};
+
+            use crate::fixture::{address, as_recorded, built, inputs, set, specs};
+            use crate::versions::Counting;
+
+            #[test]
+            fn a_changed_input_late_in_id_order_is_the_refusal_with_its_address_alone() {
+                let specs = specs();
+                let late = specs
+                    .iter()
+                    .find(|spec| spec.id == "birch-09")
+                    .expect("a late case");
+                let (known, bytes) = inputs(late, &specs).remove(1);
+                assert_eq!(known, address(&bytes.expect("the known findings")));
+                let cases = built(as_recorded, |spec, held| {
+                    if spec.id == "birch-09" {
+                        held[1].1.as_mut().expect("the known findings")[0] ^= 0x20;
+                    }
+                });
+                let (current, candidate) = (Counting::default(), Counting::default());
+                let made = report(&set(cases), 0, [None; 3], &current, &candidate);
+                let refused = made.expect_err("the refusal of a changed input");
+                assert_eq!(refused, Refused { address: known });
+                assert!(!format!("{refused:?}").contains("birch"));
+                assert_eq!((current.calls(), candidate.calls()), (0, 0));
+            }
+        }
+
+        mod breaches {
+            use tod_sim::eval::case::{CaseSet, Split, Verdict, hex};
+            use tod_sim::eval::render::text;
+            use tod_sim::eval::report::{Arm, Breach, Breached, Report, Validity};
+
+            use crate::hand::breached;
+            use crate::t9::starting;
+
+            #[track_caller]
+            fn withheld(set: &CaseSet, made: &Report, invalid: &str, row: &str) {
+                let rendered = text(made);
+                let cases = hex(set.digest().as_bytes());
+                let kept = [
+                    "report valid=no change=controlled",
+                    &format!(
+                        "design cases={cases} scorer=label-map/1 attempts=1 seed=0 resamples=999"
+                    ),
+                    "threshold split=dev least=0.250000",
+                    "version arm=current prompt= rule=match-known model=",
+                    "version arm=candidate prompt= rule=ignore-known model=",
+                    "change field=rule from=match-known to=ignore-known",
+                    "holdouts projects-held-out=1 cases-in-held-out-projects=10 cases-in-dev-projects=10",
+                    invalid,
+                    "split name=dev cases=20 unreplayable=0",
+                ];
+                assert_eq!(rendered.lines().take(9).collect::<Vec<_>>(), kept);
+                assert_eq!(starting(&rendered, row), [row]);
+                let arms: Vec<&str> = rendered
+                    .lines()
+                    .skip(8)
+                    .map(|line| line.split(" passes=").next().unwrap_or(line))
+                    .collect();
+                let baselines = ["arm=do-nothing", "arm=reference", "arm=replay"];
+                let mut expected = Vec::new();
+                for split in ["dev", "holdout"] {
+                    expected.push(format!("split name={split} cases=20 unreplayable=0"));
+                    expected.extend(baselines.map(|arm| format!("row split={split} {arm}")));
+                }
+                assert_eq!(arms, expected);
+                for case in set.cases() {
+                    assert!(!rendered.contains(case.id().as_str()), "{:?}", case.id());
+                }
+                let dev = made.dev.as_ref().expect("the dev split");
+                assert!(dev.recovered.is_empty() && dev.regressed.is_empty());
+                for tally in [
+                    &dev.tally,
+                    made.holdout.as_ref().expect("the holdout split"),
+                ] {
+                    assert_eq!((tally.reading, tally.paired), (None, None));
+                    let arms: Vec<Arm> = tally.rows.iter().map(|row| row.arm).collect();
+                    assert_eq!(arms, [Arm::DoNothing, Arm::Reference, Arm::Replay]);
+                }
+            }
+
+            #[test]
+            fn a_do_nothing_pass_on_dev_makes_the_set_invalid_and_withholds_the_versions() {
+                let (set, made) = breached("alder-17", 2, Some(Verdict::Quiet));
+                let (kind, split) = (Breached::DoNothingPassed, Split::Dev);
+                assert_eq!(
+                    made.validity,
+                    Validity::Invalid(vec![Breach {
+                        kind,
+                        split,
+                        count: 1
+                    }])
+                );
+                let invalid = "invalid kind=do-nothing-passed split=dev count=1";
+                let row = "row split=dev arm=do-nothing passes=1/20 interval=0.000000..0.236136";
+                withheld(&set, &made, invalid, row);
+            }
+
+            #[test]
+            fn a_reference_failure_on_holdout_makes_the_set_invalid_and_withholds_the_versions() {
+                let (set, made) = breached("birch-01", 3, Some(Verdict::New));
+                let (kind, split) = (Breached::ReferenceFailed, Split::Holdout);
+                assert_eq!(
+                    made.validity,
+                    Validity::Invalid(vec![Breach {
+                        kind,
+                        split,
+                        count: 1
+                    }])
+                );
+                let invalid = "invalid kind=reference-failed split=holdout count=1";
+                let row =
+                    "row split=holdout arm=reference passes=19/20 interval=0.763864..1.000000";
+                withheld(&set, &made, invalid, row);
+            }
+        }
+
+        mod states {
+            use tod_sim::eval::case::{Case, Split};
+            use tod_sim::eval::version::{Scripted, Version};
+
+            use crate::fixture::{
+                Spec, as_recorded, as_the_candidate_said, built, expire, kept, right, set,
+            };
+            use crate::t9::{read, regressed, starting};
+            use crate::versions::WrongOnAlder11;
+
+            const BOTH: [Option<u32>; 3] = [Some(250_000), Some(250_000), None];
+
+            #[track_caller]
+            fn states(
+                cases: Vec<Case>,
+                candidate: &dyn Version,
+                first: &str,
+                splits: [&str; 2],
+            ) -> String {
+                let rendered = read(&set(cases), 0, BOTH, candidate);
+                assert_eq!(rendered.lines().next(), Some(first));
+                let splits = ["dev", "holdout"].into_iter().zip(splits);
+                let splits: Vec<String> = splits
+                    .map(|(name, rest)| format!("split name={name} {rest}"))
+                    .collect();
+                assert_eq!(starting(&rendered, "split "), splits);
+                rendered
+            }
+
+            const USABLE: &str = "report valid=yes usable=yes change=controlled";
+            const MARKED: &str = "report valid=yes usable=no change=controlled";
+            const DIFFERS: &str = "cases=20 unreplayable=0 reading=differs";
+            const NOT_USABLE: &str = "cases=20 unreplayable=0 reading=not-usable";
+
+            #[test]
+            fn the_fixture_as_recorded_differs_on_both_splits() {
+                let rendered = states(
+                    built(as_recorded, kept),
+                    &Scripted::IgnoreKnown,
+                    USABLE,
+                    [DIFFERS; 2],
+                );
+                assert_eq!(starting(&rendered, "row ").len(), 10);
+                assert_eq!(rendered.matches(" threshold=met\n").count(), 4);
+            }
+
+            #[test]
+            fn every_recording_right_marks_both_splits_on_the_current_s_upper_end() {
+                let rendered = states(
+                    built(right, kept),
+                    &Scripted::IgnoreKnown,
+                    MARKED,
+                    [NOT_USABLE; 2],
+                );
+                for split in ["dev", "holdout"] {
+                    let replay = format!(
+                        "row split={split} arm=replay passes=20/20 interval=0.838869..1.000000"
+                    );
+                    assert_eq!(starting(&rendered, &replay), [replay.as_str()]);
+                    assert_eq!(starting(&rendered, &format!("row split={split} ")).len(), 5);
+                }
+                assert_eq!(
+                    starting(&rendered, "paired split=dev"),
+                    ["paired split=dev wins=0 losses=10 pairs=20"]
+                );
+                assert_eq!(starting(&rendered, "regressed "), regressed());
+                assert!(!rendered.contains("threshold="));
+            }
+
+            #[test]
+            fn recordings_equal_to_the_candidate_s_verdicts_mark_both_splits() {
+                let rendered = states(
+                    built(as_the_candidate_said, kept),
+                    &Scripted::IgnoreKnown,
+                    MARKED,
+                    [NOT_USABLE; 2],
+                );
+                for split in ["dev", "holdout"] {
+                    let replay = format!("row split={split} arm=replay passes=10/20 interval=");
+                    assert_eq!(starting(&rendered, &replay).len(), 1, "{split}");
+                }
+                assert!(!rendered.contains("threshold="));
+            }
+
+            #[test]
+            fn recordings_right_in_holdout_alone_mark_holdout_alone() {
+                let in_holdout = |spec: &Spec| {
+                    if spec.split == Split::Holdout {
+                        right(spec)
+                    } else {
+                        as_recorded(spec)
+                    }
+                };
+                let rendered = states(
+                    built(in_holdout, kept),
+                    &Scripted::IgnoreKnown,
+                    MARKED,
+                    [DIFFERS, NOT_USABLE],
+                );
+                assert_eq!(
+                    starting(&rendered, "row split=dev arm=c"),
+                    [
+                        "row split=dev arm=current passes=20/20 interval=0.838869..1.000000 threshold=met",
+                        "row split=dev arm=candidate passes=10/20 interval=0.250000..0.750000 threshold=met",
+                    ]
+                );
+                let holdout = starting(&rendered, "row split=holdout ");
+                assert!(
+                    holdout.len() == 5 && holdout.iter().all(|row| !row.contains("threshold=")),
+                    "{holdout:?}"
+                );
+            }
+
+            #[test]
+            fn every_input_expired_marks_both_splits_and_keeps_the_set_valid() {
+                let expired = "cases=20 unreplayable=20 reading=not-usable";
+                let rendered = states(
+                    built(as_recorded, expire),
+                    &Scripted::IgnoreKnown,
+                    MARKED,
+                    [expired; 2],
+                );
+                assert!(starting(&rendered, "row ").is_empty());
+            }
+
+            #[test]
+            fn a_candidate_wrong_on_alder_11_alone_reads_not_different() {
+                let same = "cases=20 unreplayable=0 reading=not-different";
+                let rendered = states(built(as_recorded, kept), &WrongOnAlder11, USABLE, [same; 2]);
+                assert_eq!(
+                    starting(&rendered, "row split=dev arm=candidate"),
+                    [
+                        "row split=dev arm=candidate passes=19/20 interval=0.763864..1.000000 threshold=met"
+                    ]
+                );
+                let paired = [
+                    "paired split=dev wins=0 losses=1 pairs=20",
+                    "paired split=holdout wins=0 losses=0 pairs=20",
+                ];
+                assert_eq!(starting(&rendered, "paired "), paired);
+                let regressed = "regressed case=alder-11 expected=new current=new candidate=repeat";
+                assert_eq!(starting(&rendered, "regressed "), [regressed]);
+                assert!(starting(&rendered, "recovered ").is_empty());
+            }
+        }
+
+        mod change {
+            use tod_sim::eval::version::{Design, Scripted, Version};
+
+            use crate::fixture::{built, kept, recorded, right, set};
+            use crate::t9::{DEV_THRESHOLD, read, starting};
+            use crate::versions::Designed;
+
+            fn two_fields() -> Designed {
+                let (rule, model) = (Some("ignore-known".to_owned()), Some("model-2".to_owned()));
+                Designed(Design {
+                    prompt: None,
+                    rule,
+                    model,
+                })
+            }
+
+            #[track_caller]
+            fn no_difference(rendered: &str, first: &str, candidate: &str) {
+                assert_eq!(rendered.lines().next(), Some(first));
+                assert_eq!(starting(rendered, "version arm=candidate"), [candidate]);
+                for prefix in ["change ", "paired", "recovered", "regressed"] {
+                    assert!(starting(rendered, prefix).is_empty(), "{prefix}");
+                }
+                let splits = starting(rendered, "split ");
+                let reading = " reading=no-controlled-comparison";
+                assert!(
+                    splits.len() == 2 && splits.iter().all(|split| split.ends_with(reading)),
+                    "{splits:?}"
+                );
+            }
+
+            #[test]
+            fn two_changed_fields_state_no_difference_and_keep_every_row() {
+                let set = recorded();
+                let rendered = read(&set, 0, DEV_THRESHOLD, &two_fields());
+                let candidate = "version arm=candidate prompt= rule=ignore-known model=model-2";
+                no_difference(
+                    &rendered,
+                    "report valid=yes usable=yes change=uncontrolled",
+                    candidate,
+                );
+                let controlled = read(&set, 0, DEV_THRESHOLD, &Scripted::IgnoreKnown);
+                assert_eq!(starting(&rendered, "row "), starting(&controlled, "row "));
+                assert_eq!(starting(&rendered, "row ").len(), 10);
+            }
+
+            #[test]
+            fn equal_designs_with_unequal_outcomes_state_no_difference() {
+                let set = recorded();
+                let rendered = read(
+                    &set,
+                    0,
+                    DEV_THRESHOLD,
+                    &Designed(Scripted::MatchKnown.design()),
+                );
+                let candidate = "version arm=candidate prompt= rule=match-known model=";
+                no_difference(
+                    &rendered,
+                    "report valid=yes usable=yes change=none",
+                    candidate,
+                );
+                let controlled = read(&set, 0, DEV_THRESHOLD, &Scripted::IgnoreKnown);
+                assert_eq!(starting(&rendered, "row "), starting(&controlled, "row "));
+                assert_eq!(
+                    starting(&rendered, "row split=dev arm=candidate passes=10/20").len(),
+                    1
+                );
+            }
+
+            #[test]
+            fn two_changed_fields_over_right_recordings_read_no_threshold() {
+                let rendered = read(&set(built(right, kept)), 0, DEV_THRESHOLD, &two_fields());
+                let candidate = "version arm=candidate prompt= rule=ignore-known model=model-2";
+                no_difference(
+                    &rendered,
+                    "report valid=yes usable=no change=uncontrolled",
+                    candidate,
+                );
+                let rows = starting(&rendered, "row ");
+                assert!(
+                    rows.len() == 10 && rows.iter().all(|row| !row.contains("threshold=")),
+                    "{rows:?}"
+                );
+            }
+        }
+
+        mod reserved {
+            use tod_sim::eval::case::{Split, Verdict, render};
+            use tod_sim::eval::render::text;
+            use tod_sim::eval::report::report;
+            use tod_sim::eval::version::Scripted;
+
+            use crate::fixture::recorded;
+            use crate::hand::breached;
+            use crate::t9::DEV_THRESHOLD;
+
+            #[test]
+            fn no_reserved_id_address_or_held_out_project_stands_in_two_reports() {
+                let set = recorded();
+                let controlled = report(
+                    &set,
+                    0,
+                    DEV_THRESHOLD,
+                    &Scripted::MatchKnown,
+                    &Scripted::IgnoreKnown,
+                );
+                let controlled = controlled.expect("a report");
+                let (_, invalid) = breached("birch-01", 3, Some(Verdict::New));
+                let first = text(&controlled);
+                assert!(first.contains("alder-01"));
+                let forms = [
+                    first,
+                    format!("{controlled:?}"),
+                    text(&invalid),
+                    format!("{invalid:?}"),
+                ];
+                let reserved: Vec<_> = set
+                    .cases()
+                    .iter()
+                    .filter(|case| case.split() != Split::Dev)
+                    .collect();
+                assert_eq!(reserved.len(), 20);
+                for case in reserved {
+                    let written = render(case);
+                    let mut needles = vec![case.id().as_str()];
+                    for address in case.addresses() {
+                        assert!(written.contains(address), "{address}");
+                        needles.push(address);
+                    }
+                    for (needle, form) in needles
+                        .iter()
+                        .flat_map(|needle| forms.iter().map(move |form| (needle, form)))
+                    {
+                        assert!(!form.contains(needle), "{needle}");
+                    }
+                }
+                assert!(forms.iter().all(|form| !form.contains("birch")));
+            }
+        }
+
+        mod projects {
+            use tod_sim::eval::case::{Case, Label, Split};
+            use tod_sim::eval::version::Scripted;
+
+            use crate::fixture::{
+                Spec, as_recorded, built, case, expire, inputs, kept, set, specs,
+            };
+            use crate::t9::{read, starting};
+
+            fn holdouts(cases: Vec<Case>) -> String {
+                let rendered = read(&set(cases), 0, [None; 3], &Scripted::IgnoreKnown);
+                starting(&rendered, "holdouts ").join("\n")
+            }
+
+            #[test]
+            fn the_holdouts_line_counts_projects_held_out_whole_over_four_sets() {
+                let line = |held: u32, cases: u32, in_dev: u32| {
+                    format!(
+                        "holdouts projects-held-out={held} cases-in-held-out-projects={cases} cases-in-dev-projects={in_dev}"
+                    )
+                };
+                assert_eq!(holdouts(built(as_recorded, kept)), line(1, 10, 10));
+                let (id, split, label, project) =
+                    ("birch-11".to_owned(), Split::Dev, Label::Distinct, "birch");
+                let extra = Spec {
+                    id,
+                    split,
+                    label,
+                    project,
+                };
+                let mut with_birch_in_dev = built(as_recorded, kept);
+                with_birch_in_dev.push(case(&extra, inputs(&extra, &specs()), None));
+                assert_eq!(holdouts(with_birch_in_dev), line(0, 0, 20));
+                let mut without = built(as_recorded, kept);
+                without.retain(|case| case.project() != "alder" || case.split() != Split::Holdout);
+                assert_eq!(without.len(), 30);
+                assert_eq!(holdouts(without), line(1, 10, 0));
+                let birch_expired = built(as_recorded, |spec, held| {
+                    if spec.project == "birch" {
+                        expire(spec, held);
+                    }
+                });
+                assert_eq!(holdouts(birch_expired), line(1, 10, 10));
+            }
+        }
+    }
+}
