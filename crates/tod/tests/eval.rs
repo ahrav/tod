@@ -144,6 +144,7 @@ mod acceptance {
         }
 
         mod child_runs {
+            use std::io::ErrorKind;
             use std::path::Path;
             use std::process::{Command, Output};
 
@@ -166,29 +167,44 @@ mod acceptance {
 
             struct Streams {
                 cases: Vec<String>,
-                result: String,
+                results: Vec<String>,
                 out_verdicts: Vec<String>,
                 err_verdicts: Vec<String>,
                 errors: Vec<String>,
             }
 
+            impl Streams {
+                #[track_caller]
+                fn one_result(&self, counts: &str, run: &str) {
+                    let [result] = &self.results[..] else {
+                        panic!(
+                            "{run}: one result line, and the child wrote {:?}",
+                            self.results
+                        );
+                    };
+                    assert!(result.starts_with(counts), "{run}: {result}");
+                }
+            }
+
             fn streams(child: &Output) -> Streams {
-                let lines = |bytes: &[u8]| {
-                    let text = String::from_utf8_lossy(bytes);
+                let lines = |stream: &str, bytes: &[u8]| {
+                    let text = std::str::from_utf8(bytes);
+                    let text = text.unwrap_or_else(|error| panic!("{stream} is no UTF-8: {error}"));
                     text.lines().map(str::to_owned).collect::<Vec<_>>()
                 };
-                let (out, errors) = (lines(&child.stdout), lines(&child.stderr));
+                let out = lines("standard output", &child.stdout);
+                let errors = lines("standard error", &child.stderr);
                 let verdicts = |lines: &[String]| {
                     let lines = lines.iter().filter(|line| line.starts_with("tod-verdict "));
                     lines.cloned().collect::<Vec<_>>()
                 };
-                let result = out.iter().find(|line| line.starts_with("test result: "));
+                let results = out.iter().filter(|line| line.starts_with("test result: "));
                 let cases = out
                     .iter()
                     .filter(|line| line.starts_with("test ") && !line.starts_with("test result: "));
                 Streams {
                     cases: cases.cloned().collect(),
-                    result: result.cloned().unwrap_or_default(),
+                    results: results.cloned().collect(),
                     out_verdicts: verdicts(&out),
                     err_verdicts: verdicts(&errors),
                     errors,
@@ -208,14 +224,11 @@ mod acceptance {
                 let errors = seen.errors.join("\n");
                 assert_eq!(child.status.code(), Some(0), "{run}: {errors}");
                 assert_eq!(seen.cases, [format!("test {name} ... ok")], "{run}");
-                let passed = seen
-                    .result
-                    .starts_with("test result: ok. 1 passed; 0 failed;");
-                assert!(passed, "{run}: {}", seen.result);
+                seen.one_result("test result: ok. 1 passed; 0 failed;", &run);
                 assert_eq!(seen.out_verdicts, Vec::<String>::new(), "{run}");
                 let lines = verdicts.iter().chain([&summary]);
                 let written: String = lines.map(|line| format!("\n{line}\n")).collect();
-                assert_eq!(String::from_utf8_lossy(&child.stderr), written, "{run}");
+                assert_eq!(child.stderr, written.as_bytes(), "{run}: {errors}");
             }
 
             #[test]
@@ -258,16 +271,22 @@ mod acceptance {
             #[test]
             fn eval_replay_over_an_absent_path_fails_with_the_path() {
                 let absent = dir().join("absent");
-                assert!(!absent.exists(), "the path is absent");
+                let lookup = std::fs::symlink_metadata(&absent).map_err(|error| error.kind());
+                assert_eq!(
+                    lookup.err(),
+                    Some(ErrorKind::NotFound),
+                    "the path is absent"
+                );
                 for threads in [1, 2] {
                     let child = child(REPLAY, threads, Some((&absent, "reset")));
                     let seen = streams(&child);
                     assert_eq!(child.status.code(), Some(101));
                     assert_eq!(seen.cases, [format!("test {REPLAY} ... FAILED")]);
+                    seen.one_result("test result: FAILED. 0 passed; 1 failed;", "an absent path");
                     let verdicts = [seen.out_verdicts, seen.err_verdicts];
                     assert_eq!(verdicts, [Vec::<String>::new(), Vec::new()]);
-                    let path = format!("{absent:?}");
-                    let named = seen.errors.iter().any(|line| line.contains(&path));
+                    let refusal = format!("{absent:?} does not read: entity not found");
+                    let named = seen.errors.iter().any(|line| line.contains(&refusal));
                     assert!(named, "{:?}", seen.errors);
                 }
             }

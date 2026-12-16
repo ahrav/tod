@@ -286,7 +286,12 @@ mod acceptance {
             #[test]
             fn an_absent_path_and_the_empty_path_are_refusals_that_name_the_path() {
                 let absent = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/no-cases-here");
-                assert!(!absent.exists(), "the path is absent");
+                let lookup = std::fs::symlink_metadata(&absent).map_err(|error| error.kind());
+                assert_eq!(
+                    lookup.err(),
+                    Some(ErrorKind::NotFound),
+                    "the path is absent"
+                );
                 for path in [absent.as_path(), Path::new("")] {
                     let counting = Counting::default();
                     let replayed = read_directory(path, Memory::Reset, &counting);
