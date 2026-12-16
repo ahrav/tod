@@ -606,16 +606,22 @@ mod ld_5_concurrent_ends_300_runs {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, PoisonError};
     use tod::serve::layout::{Layout, SPOOL};
     use tod::serve::setup::Opened;
     use tod::serve::wire::{self, Fixed};
     use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::record_store::{
+        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
+        Transaction, Versioned,
+    };
     use tod_core::ports::runner::{RunPoll, Runner, Submitted};
     use tod_core::ports::wiring::Ports;
     use tod_core::records::{
-        ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventStatus, Position, SourceId,
-        TaskId, TaskState,
+        ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key, Position,
+        SourceId, TaskId, TaskState,
     };
     use tod_core::run::RunReply;
     use tod_host_os::{OsClock, OsEntropy};
@@ -1042,6 +1048,133 @@ mod ld_5_concurrent_ends_300_runs {
         drop(records);
         let (last, acked) = positions(&case);
         assert_eq!(acked, last, "the intake is drained");
+        case.finish();
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Get(Key),
+        Scan(RecordKind),
+        Other(&'static str),
+    }
+
+    /// `Watched` passes each call to `store` and keeps the calls in their order.
+    struct Watched {
+        store: Arc<dyn RecordStore>,
+        calls: Mutex<Vec<Call>>,
+    }
+
+    impl Watched {
+        fn log(&self, call: Call) {
+            let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+            calls.push(call);
+        }
+    }
+
+    macro_rules! passed {
+        ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {$(
+            fn $name(&self, $($arg: $ty),*) -> $ret {
+                self.log(Call::Other(stringify!($name)));
+                self.store.$name($($arg),*)
+            }
+        )*};
+    }
+
+    impl RecordStore for Watched {
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.log(Call::Get(key.clone()));
+            self.store.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.log(Call::Scan(kind));
+            self.store.scan(kind)
+        }
+
+        passed! {
+            fn max_version() -> u64;
+            fn now() -> Result<Timestamp, PortError>;
+            fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+            fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+            fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+            fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+            fn records_with(index: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+            fn records_due(index: DueIndex, through: Timestamp, after: Option<&(Timestamp, Key)>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+            fn commit(transaction: Transaction) -> Result<(), CommitError>;
+        }
+    }
+
+    /// Runs `load::drive` over the service's ports of `opened` with a `Watched` record store and, where
+    /// `unminted` is set, a worker clock past the range of an id. Answers the figures and the store's calls.
+    fn watched(opened: &Opened, unminted: bool) -> (Result<Vec<Figure>, Word>, Vec<Call>) {
+        let fixed = Fixed::default();
+        let mut ports = host_ports(opened, &fixed);
+        let store = Arc::new(Watched {
+            store: ports.record_store.clone(),
+            calls: Mutex::default(),
+        });
+        ports.record_store = store.clone();
+        if unminted {
+            ports.clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1 << 48)));
+        }
+        let figures = load::drive(opened, ports, fixed.runner.clone());
+        let calls = store.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        (figures, calls.clone())
+    }
+
+    #[test]
+    fn a_root_that_a_service_ran_on_is_refused_by_the_read_of_its_cursor_ahead_of_each_scan() {
+        let cursor = Call::Get(Key::SourceCursor(support::source()));
+        let refused = |ids: &[&str]| {
+            let case = Case::new("load-served");
+            let clock = support::StoreClock::at(START);
+            let serve = || {
+                let wait = support::done_at_first_wait();
+                let host = support::host(&clock, wait, support::no_stops());
+                tod::serve::entry(support::line(), case.root(), host)
+            };
+            assert_eq!(serve(), 0, "the service sets the root up and steps");
+            if !ids.is_empty() {
+                support::append(&case.layout(), ids);
+                assert_eq!(serve(), 0, "the service takes the arrivals in");
+            }
+            support::delivered(&case.layout(), &clock, ids);
+            let before = positions(&case);
+            assert_eq!(before.0, before.1, "{ids:?}: the spool is drained");
+            let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
+            let (figures, calls) = watched(&opened, false);
+            drop(opened);
+            assert_eq!(figures, Err(Word::Workload), "{ids:?}");
+            assert_eq!(
+                calls,
+                std::slice::from_ref(&cursor),
+                "{ids:?}: the read of the cursor refuses"
+            );
+            assert_eq!(positions(&case), before, "{ids:?}: no append");
+            support::ended(&support::open_records(&case.layout(), &clock), ids.len());
+            case.finish();
+        };
+        refused(&["a", "b", "c"]);
+        refused(&[]);
+        let case = Case::new("load-unminted");
+        let clock = set_up(&case);
+        let before = positions(&case);
+        let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
+        let (figures, calls) = watched(&opened, true);
+        drop(opened);
+        assert_eq!(figures, Err(Word::Workload), "no worker id is minted");
+        let scans = [RecordKind::Event, RecordKind::Task].map(Call::Scan);
+        assert_eq!(
+            calls,
+            [cursor, scans[0].clone(), scans[1].clone()],
+            "a root that passes the reads is scanned behind them"
+        );
+        let after = positions(&case);
+        assert_eq!(
+            after.0 - before.0,
+            300,
+            "the root passed and took the appends"
+        );
         case.finish();
     }
 

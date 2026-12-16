@@ -58,9 +58,16 @@ of one of them judges the reading itself; `load` passes each reading through the
   service's ports of that root and a runner, so a case replaces one port; `load::concurrent` and the command
   build the ports on the host's clock and entropy with the fixed peer's runner and call it. An age of 0 is no
   value above zero and prints `reading`, and `drive` returns that word ahead of the removal of the layout, so
-  the load's directory and its stores stay. Ahead of its first append the load refuses
-  with `workload` a root whose store holds an event or a task, or whose spool holds a delivery of `intake` past
-  its acknowledgement; a set-up root, paused or not, passes. The check reads the root once, ahead of the append,
+  the load's directory and its stores stay. Ahead of its first append the load refuses with `workload` a root
+  whose stored cursor of `intake` stands past `Position::START`, whose spool holds a delivery of `intake` past
+  its acknowledgement, or whose store holds an event or a task. By the decision panel's ruling on this pull
+  request it reads the cursor first and the spool's two positions second, each a read of one row, and scans
+  the events and the tasks only of a root that passes both, so a root that a worker stepped on is refused with
+  no scan of its rows. A take-in sets the cursor to the position its read of the spool answers, which for an
+  empty spool is the spool's base, so a root on which a service or a load stepped once, over an empty spool
+  too, is refused by the cursor's read; before this ruling such a root with no event and no task passed. A root
+  that the service's set-up made and that no worker stepped on, paused or not, passes, and the scans read its
+  two kinds whole. The check reads the root once, ahead of the append,
   so the figures count the load's own work where the caller of `load::concurrent` holds the root for the load
   alone until it returns, as `load concurrent` does with the directory it makes. The command opens the record
   store on the host's clock, `load::host_clock`, the system clock, through

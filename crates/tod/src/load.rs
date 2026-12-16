@@ -146,7 +146,8 @@ mod workloads {
     use tod_core::ports::runner::Runner;
     use tod_core::ports::wiring::Ports;
     use tod_core::records::{
-        CompartmentId, DeliveryKey, EventKind, EventStatus, Key, ScopeId, SourceCursor, TaskState,
+        CompartmentId, DeliveryKey, EventKind, EventStatus, Key, Position, ScopeId, SourceCursor,
+        TaskState,
     };
     use tod_host_os::{OsClock, OsEntropy};
     use tod_kernel::{EndCause, PassKind};
@@ -329,20 +330,20 @@ mod workloads {
         Ok(())
     }
 
-    /// `unused` returns `Workload` for a root whose store holds an event or a task, or whose spool holds a
-    /// pending delivery for `setup::source()`.
-    fn unused(opened: &Opened) -> Result<(), Word> {
-        let source = setup::source();
+    /// `unused` returns `Workload` for a root whose cursor of `setup::source()` stands past `Position::START`,
+    /// whose spool holds a delivery past its acknowledgement, or whose store holds an event or a task. It reads
+    /// the cursor, then the spool's positions, and scans the events and the tasks of a root that passes both.
+    fn unused(opened: &Opened, records: &dyn RecordStore) -> Result<(), Word> {
+        if cursor(records)?.position != Position::START || !drained(opened) {
+            return Err(Word::Workload);
+        }
         for kind in [RecordKind::Event, RecordKind::Task] {
-            let rows = opened.records.scan(kind).map_err(|_| Word::Workload)?;
+            let rows = records.scan(kind).map_err(|_| Word::Workload)?;
             if !rows.is_empty() {
                 return Err(Word::Workload);
             }
         }
-        let spool = &opened.spool;
-        let acked = spool.acked(&source).map_err(|_| Word::Workload)?;
-        let last = spool.last(&source).map_err(|_| Word::Workload)?;
-        (acked == last).then_some(()).ok_or(Word::Workload)
+        Ok(())
     }
 
     fn steps(opened: &Opened) -> Result<Vec<Figure>, Word> {
@@ -354,20 +355,21 @@ mod workloads {
     }
 
     /// `drive` appends the arrivals to the spool of `opened` and steps a worker over `ports` and `runner`. The
-    /// caller passes the service's ports of `opened`. `drive` returns figures where 300 steps answered a
-    /// finished run, the store holds 300 events `Handled` and 300 tasks `Done`, and the spool's acknowledged
-    /// position, read after the last step, equals its last position.
+    /// caller passes the service's ports of `opened`, and `drive` reads the record store of `ports`. `drive`
+    /// returns figures where 300 steps answered a finished run, the store holds 300 events `Handled` and 300
+    /// tasks `Done`, and the spool's acknowledged position, read after the last step, equals its last position.
     pub fn drive(
         opened: &Opened,
         ports: Ports,
         runner: Arc<dyn Runner>,
     ) -> Result<Vec<Figure>, Word> {
-        unused(opened)?;
+        let store = ports.record_store.clone();
+        let records = &*store;
+        unused(opened, records)?;
         append(opened)?;
         let source = setup::source();
         let stepper = Stepper::new(ports, runner);
         let mut stepper = stepper.map_err(|_| Word::Workload)?;
-        let records = &*opened.records;
         let (mut finished, mut idle, mut oldest) = (0, 0, 0);
         let (end, mut unread) = (PassKind::Ended(EndCause::Finished), false);
         let mut taken = cursor(records)?.position;
