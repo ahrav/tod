@@ -714,6 +714,47 @@ mod sv_16_the_peer_asks_twice {
         ));
     }
 
+    /// The service's modules name no item of the child-process runner, so the service builds and runs its
+    /// cases with the feature `runner-child` off.
+    #[test]
+    fn the_service_names_no_item_of_the_child_process_runner() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        super::sv_02_args_refused_line::sources(&src.join("serve"), &mut found);
+        let entry = std::fs::read_to_string(src.join("serve.rs")).expect("the entry's module");
+        found.push(("serve.rs".to_owned(), entry));
+        assert!(
+            found.len() >= 9,
+            "{:?}",
+            found.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+        let named: Vec<&str> = found
+            .iter()
+            .filter(|(_, text)| {
+                [
+                    "tod_runner_child",
+                    "ChildRunner",
+                    "child_runner",
+                    "runner-child",
+                ]
+                .iter()
+                .any(|name| text.contains(name))
+            })
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(named, Vec::<&str>::new());
+        let manifest = include_str!("../Cargo.toml");
+        let tables: Vec<&str> = manifest
+            .split("[[")
+            .filter(|table| table.contains("name = \"serve") || table.contains("name = \"shadow\""))
+            .collect();
+        assert_eq!(tables.len(), 4, "the service's four test tables");
+        assert!(
+            tables.iter().all(|table| !table.contains("runner-child")),
+            "{tables:?}"
+        );
+    }
+
     #[test]
     fn the_entry_takes_no_runner_and_no_peer() {
         let entry: fn(Vec<OsString>, &Path, tod::serve::Host) -> u8 = tod::serve::entry;
