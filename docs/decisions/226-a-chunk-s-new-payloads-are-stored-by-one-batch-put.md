@@ -218,8 +218,9 @@ its own case.
 
 A system-call trace of one run of the burst bench, from the binary that `cargo bench -p tod --bench
 burst_intake --no-run` names, built with cargo started at the root of the commit's tree and `LIBSQLITE3_FLAGS`
-unset, at the base `9479c911` and at `a64d66df`, the last commit of this change whose code lines equal the final
-head's. The span starts behind the sync of the commit that
+unset, at the base `9479c911` and at `4ad75e38`, the last commit of this change whose code lines equal the final
+head's; a trace at `a64d66df`, ahead of the second review round's change of two statements' text, read the same
+counts call for call. The span starts behind the sync of the commit that
 stores the cursors and ends ahead of the stores' close, as issue 213 defines it; a commit is a sync of a log
 directly behind a write of frames to that log. Every sync of the bench's process is an `fsync` call at both ends.
 
@@ -263,18 +264,18 @@ leave the span stand nowhere else in the trace.
 
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
 `burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. Five alternating runs of
-each bench at the base `9479c911` and at `a64d66df`, on an aarch64 host that is not of the hardware class, are a
+each bench at the base `9479c911` and at `4ad75e38`, on an aarch64 host that is not of the hardware class, are a
 rehearsal: they carry the ratio between base and head on that host, and the limits, derived for the hardware
-class's volume, give them no distance of their own. At the median they read `burst_intake` 532.30 events/s at the
-base and 2,280.90 at the head, 4.29 times, and `oldest_pending_age` 3.546 s and 0.823 s; set against the limits
-as though read on the hardware class, they would stand 452 and then 105 times from the first and 443 and then 103
+class's volume, give them no distance of their own. At the median they read `burst_intake` 531.83 events/s at the
+base and 2,284.57 at the head, 4.30 times, and `oldest_pending_age` 3.548 s and 0.824 s; set against the limits
+as though read on the hardware class, they would stand 452 and then 105 times from the first and 444 and then 103
 times from the second. The measure gate's five runs of each bench on the hardware class give the readings and the
 distances that the acceptance takes. Close would be 216,436 events/s or more and 0.0088 s or less.
 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of
 issue 213's ladder that shows it. In the Size column, the counts of syncs and commits in B2, B4, B5 and B6 are
-this change's trace at `a64d66df`; every time, share and frame count, B2's times per sync and those of B3, B4,
+this change's trace at `4ad75e38`; every time, share and frame count, B2's times per sync and those of B3, B4,
 B5, B7 and B8, is issue 213's reading at `ee1c63a` on the hardware class, taken before the batch, with shares of
 rung 6's span of 3.600 s, and none of them was read behind the batch:
 
