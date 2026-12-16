@@ -4,7 +4,7 @@ use std::time::Duration;
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Timestamp, WorkerId};
+use tod_core::records::Timestamp;
 use tod_kernel::{Kernel, PassKind, RunLimits, TakeIn, Worker, WorkerPass};
 use tod_store_sqlite::SqliteStore;
 
@@ -12,6 +12,7 @@ use super::Stops;
 use super::health::{HealthFile, Reason, Status};
 use super::setup::{Opened, source};
 use super::stop::Stop;
+use crate::operator;
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
@@ -43,12 +44,13 @@ pub struct Stepper {
 }
 
 impl Stepper {
-    /// `worker` is a worker that no pass has stepped, which seeks.
+    /// The caller supplies `worker` in its initial seeking state, built over `ports`. `Stepper` must read the
+    /// scope row from the same record store that `worker` claims from.
     #[must_use]
     pub fn new(ports: Ports, worker: Worker) -> Self {
         Self {
             worker,
-            reader: Kernel::new(ports, reader()),
+            reader: operator::kernel(&ports),
             seeking: true,
         }
     }
@@ -71,10 +73,6 @@ impl Stepper {
         }
         Stepped::Passed(pass)
     }
-}
-
-fn reader() -> WorkerId {
-    WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,8 +101,7 @@ impl Faults {
     }
 }
 
-/// `run` returns 0 when `wait` returns `Woke::Done`. When `faults.any()` is true, `run` attempts to write
-/// `Status::Unhealthy(Reason::Stores)` and returns 1 even if the write fails.
+#[must_use]
 pub fn run(
     ports: Ports,
     faults: &Faults,
@@ -119,7 +116,7 @@ pub fn run(
     loop {
         let stepped = stepper.step();
         if let Ok(now) = store.now()
-            && called.is_none_or(|at| now.as_millis() >= at.as_millis().saturating_add(ALERTS_MS))
+            && due(called, now)
         {
             let _ = stepper.reader.raise_alerts(&source);
             called = Some(now);
@@ -129,18 +126,48 @@ pub fn run(
             return unhealthy(health);
         }
         if stepped.idle() {
-            if wait(IDLE) == Woke::Done {
-                return 0;
-            }
+            let woke = wait(IDLE);
             if faults.any() {
                 return unhealthy(health);
+            }
+            if woke == Woke::Done {
+                return 0;
             }
         }
     }
 }
 
+fn due(called: Option<Timestamp>, now: Timestamp) -> bool {
+    called.is_none_or(|at| now.as_millis().saturating_sub(at.as_millis()) >= ALERTS_MS)
+}
+
 /// Writes `unhealthy` with the reason `stores` and answers 1, whatever the write answers.
+#[must_use]
 pub fn unhealthy(health: &mut HealthFile) -> u8 {
     let _ = health.write(Status::Unhealthy(Reason::Stores));
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ALERTS_MS, due};
+    use tod_core::records::Timestamp;
+
+    fn at(millis: u64) -> Timestamp {
+        Timestamp::from_millis(millis)
+    }
+
+    #[test]
+    fn the_period_counts_elapsed_store_time_up_to_the_clock_ceiling() {
+        assert!(due(None, at(0)));
+        assert!(due(None, at(u64::MAX)));
+        assert!(due(Some(at(5)), at(5 + ALERTS_MS)));
+        assert!(!due(Some(at(5)), at(4 + ALERTS_MS)));
+        assert!(!due(Some(at(5)), at(5)));
+        assert!(!due(Some(at(5)), at(4)));
+        let below = u64::MAX - ALERTS_MS;
+        assert!(due(Some(at(below)), at(u64::MAX)));
+        assert!(!due(Some(at(below + 1)), at(u64::MAX)));
+        assert!(!due(Some(at(u64::MAX)), at(u64::MAX)));
+    }
 }

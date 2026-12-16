@@ -5,31 +5,45 @@ pub mod peer;
 pub mod run;
 pub mod setup;
 pub mod stop;
+#[cfg(feature = "host-os")]
 pub mod wire;
 
-use std::ffi::OsString;
-use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "host-os")]
+use std::{ffi::OsString, io::Write, path::Path};
+
+#[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
-use self::health::Status;
-use self::run::{Faults, Wait};
 use self::stop::Stop;
+#[cfg(feature = "host-os")]
+use self::{
+    health::Status,
+    run::{Faults, Wait},
+};
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
+/// `Host` lets the caller supply the store clock, the loop's wait, and the stop callback.
+#[cfg(feature = "host-os")]
 pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
     pub stops: Stops,
 }
 
+/// After writing `healthy`, `entry` attempts to write `STARTED` to standard output before the loop's first step.
+#[cfg(feature = "host-os")]
 pub const STARTED: &str = "tod serve: started";
 
-/// If parsing fails or `args::admitted` rejects the mode and destination, `entry` attempts to write
-/// `args::USAGE` to stderr and returns 2 before accessing `root`.
+/// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
+///
+/// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
+/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `wire::worker` fails, `entry` returns the status
+/// of `run::unhealthy`. If the write of `healthy` fails, `entry` returns 1. Otherwise `entry` attempts to write
+/// `STARTED` to standard output once and returns the status of `run::run`.
+#[cfg(feature = "host-os")]
 #[must_use]
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
     let Ok(args) = args::parse(words) else {

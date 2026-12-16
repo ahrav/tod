@@ -75,7 +75,7 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
-fn kernel(ports: &Ports) -> Kernel {
+pub(crate) fn kernel(ports: &Ports) -> Kernel {
     let worker =
         WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
     Kernel::new(ports.clone(), worker)
