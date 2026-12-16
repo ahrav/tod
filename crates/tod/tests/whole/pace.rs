@@ -182,6 +182,16 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
 }
 
+/// This process's user and system time in milliseconds: fields 14 and 15 of `/proc/self/stat`, at the
+/// kernel's 100 clock ticks a second.
+pub fn cpu_ms() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+    let times = fields.split_whitespace().skip(11).take(2);
+    let ticks: u64 = times.filter_map(|ticks| ticks.parse::<u64>().ok()).sum();
+    ticks * 10
+}
+
 /// Opens a connection of this process's own on the root's record store file. The connection leaves the log
 /// in place at its close.
 pub fn connect(root: &Path) -> Connection {
