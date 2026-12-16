@@ -1,7 +1,6 @@
 //! A descriptor with close-on-exec clear stays open across exec, so a child started from this process holds it.
-//! On supported Linux architectures, `check` reads the calling thread's descriptor table from
-//! `/proc/thread-self/fd` and descriptor flags from `/proc/thread-self/fdinfo`. `child_runner` refuses
-//! construction if a descriptor above 2 has close-on-exec clear or if the flags cannot be verified.
+//! The host lists descriptors in `/proc/thread-self/fd` and reads their flags from `/proc/thread-self/fdinfo`.
+//! Before each submit, the host must close or set close-on-exec on every inheritable descriptor above 2.
 
 use std::fmt;
 
@@ -96,7 +95,7 @@ pub fn child_runner(
     Ok(tod_runner_child::ChildRunner::new(launch))
 }
 
-/// Refuses the lowest open descriptor above 2 whose close-on-exec bit is clear.
+/// Refuses the lowest descriptor returned by `inherited`.
 ///
 /// # Errors
 ///
@@ -108,7 +107,7 @@ pub fn check() -> Result<(), Refusal> {
     }
 }
 
-/// Lists open descriptors above 2 with close-on-exec clear, in ascending order.
+/// Lists descriptor numbers above 2 whose fdinfo flags lack `O_CLOEXEC`, in ascending order.
 ///
 /// # Errors
 ///
