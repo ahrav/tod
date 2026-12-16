@@ -529,7 +529,7 @@ impl ScriptedPeer for PanicsOnReply {
     }
 }
 
-/// The test expects the pass to propagate the `assert!` message from `PanicsOnReply::next`.
+/// The panic test expects the caught payload to equal the `assert!` message from `PanicsOnReply::next`.
 const PLACED_PANIC: &str = "the peer panics on its first reply";
 
 fn limits(turns: u32, deadline_ms: u64, page: u64) -> RunLimits {
