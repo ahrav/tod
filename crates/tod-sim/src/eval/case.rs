@@ -1236,6 +1236,20 @@ mod tests {
             let wrong = build(ABOUT_A, &[(address, None)], None);
             assert_eq!(wrong, Err(Refusal::Value("address")), "{address}");
         }
+        let wide = format!("{}\u{e9}", &H1[..62]);
+        let digits = [
+            H1.to_uppercase(),
+            H1.replacen('f', "F", 1),
+            H1.replacen('f', "g", 1),
+            wide,
+        ];
+        for address in &digits {
+            assert_eq!(address.len(), 64, "{address} has the width of an address");
+            let alone = build(ABOUT_A, &[(address, Some(P1))], None);
+            assert_eq!(alone, Err(Refusal::Value("address")), "{address}");
+            let second = build(ABOUT_A, &[(H1, Some(P1)), (address, None)], None);
+            assert_eq!(second, Err(Refusal::Value("address")), "{address}");
+        }
         let changed = build(
             ABOUT_A,
             &[(H1, Some(b"build 42 of atlas failed: test login_times_out"))],
