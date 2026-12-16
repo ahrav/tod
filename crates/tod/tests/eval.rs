@@ -196,6 +196,7 @@ mod acceptance {
                 cases: Vec<String>,
                 results: Vec<String>,
                 out_verdicts: Vec<String>,
+                only_harness_stdout: bool,
                 err_verdicts: Vec<String>,
                 errors: Vec<String>,
             }
@@ -229,13 +230,26 @@ mod acceptance {
                 let cases = out
                     .iter()
                     .filter(|line| line.starts_with("test ") && !line.starts_with("test result: "));
+                let only_harness_stdout = matches!(out.as_slice(), [start, header, case, gap, result, end]
+                    if start.is_empty() && header == "running 1 test" && case.starts_with("test ")
+                        && gap.is_empty() && result.starts_with("test result: ") && end.is_empty());
                 Streams {
+                    only_harness_stdout,
                     cases: cases.cloned().collect(),
                     results: results.cloned().collect(),
                     out_verdicts: verdicts(&out),
                     err_verdicts: verdicts(&errors),
                     errors,
                 }
+            }
+
+            #[test]
+            fn a_successful_child_cannot_echo_its_summary_to_stdout() {
+                let mut output = child(REPLAY, 2, None);
+                assert!(output.status.success());
+                output.stdout.extend_from_slice(&output.stderr);
+                let seen = streams(&output);
+                assert!(!seen.only_harness_stdout);
             }
 
             #[track_caller]
@@ -252,7 +266,7 @@ mod acceptance {
                 assert_eq!(child.status.code(), Some(0), "{run}: {errors}");
                 assert_eq!(seen.cases, [format!("test {name} ... ok")], "{run}");
                 seen.one_result("test result: ok. 1 passed; 0 failed;", &run);
-                assert_eq!(seen.out_verdicts, Vec::<String>::new(), "{run}");
+                assert!(seen.only_harness_stdout, "{run}: {:?}", child.stdout);
                 let lines = verdicts.iter().chain([&summary]);
                 let written: String = lines.map(|line| format!("\n{line}\n")).collect();
                 assert_eq!(child.stderr, written.as_bytes(), "{run}: {errors}");

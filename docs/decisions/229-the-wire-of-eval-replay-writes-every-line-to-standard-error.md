@@ -56,7 +56,8 @@ directory with `fs::read_dir`, which lists one level, reads the text of each ent
 that exact name gives `None`. Under `reset` the memory file is not read. A failed listing or read is
 `Refusal::Path` with the path and the error's kind: an absent path, the empty path, a file that is no UTF-8,
 an entry such as a directory named `nested.json` and a listed `memory.json` whose read fails, a dangling link
-among them, each fail their read and name their path. The listing's entries and the reads go through one
+among them, each fail their read and name their path. A case filename outside UTF-8 is refused with its native
+path before the files are read. The listing's entries and the reads go through one
 private function, `replay::listed`, over the entries as the listing gives them and a reader; its unit table
 hands it a failed entry and read results as values.
 

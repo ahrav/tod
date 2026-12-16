@@ -176,22 +176,32 @@ pub fn read_directory(
     version: &dyn Version,
 ) -> Result<Replayed, Refusal> {
     let entries = fs::read_dir(dir).map_err(failed(dir))?;
-    let name = |entry: &fs::DirEntry| entry.file_name().to_string_lossy().into_owned();
-    let names = entries.map(|entry| entry.map(|entry| (name(&entry), entry.path())));
-    listed(dir, names, memory, version, |path| fs::read(path))
+    let paths = entries.map(|entry| entry.map(|entry| entry.path()));
+    listed(dir, paths, memory, version, |path| fs::read(path))
 }
 
 /// `listed` completes all reads before `version` runs.
 fn listed(
     dir: &Path,
-    names: impl Iterator<Item = io::Result<(String, PathBuf)>>,
+    paths: impl Iterator<Item = io::Result<PathBuf>>,
     memory: Memory,
     version: &dyn Version,
     read: impl Fn(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Replayed, Refusal> {
-    let names: Vec<_> = names.collect::<io::Result<_>>().map_err(failed(dir))?;
+    let paths: Vec<_> = paths.collect::<io::Result<_>>().map_err(failed(dir))?;
+    let mut names = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if let Some(name) = name.to_str() {
+            names.push((name, path));
+        } else if name.as_encoded_bytes().ends_with(b".json") {
+            return Err(Refusal::Path(path.clone(), ErrorKind::InvalidData));
+        }
+    }
     let read = |path: &Path| read(path).map_err(failed(path));
-    let selected = cases(names.iter().map(|(name, path)| (name.as_str(), path)));
+    let selected = cases(names.iter().copied());
     let mut texts = Vec::with_capacity(selected.len());
     for (name, path) in selected {
         let text = String::from_utf8(read(path)?)
@@ -202,7 +212,7 @@ fn listed(
         Memory::Reset => None,
         Memory::Frozen | Memory::Updating => names
             .iter()
-            .find(|(name, _)| name == MEMORY_FILE)
+            .find(|(name, _)| *name == MEMORY_FILE)
             .map(|(_, path)| read(path))
             .transpose()?,
     };
@@ -349,6 +359,24 @@ mod tests {
 
     type Read<'a> = (&'a str, Result<&'a [u8], ErrorKind>);
 
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_case_name_is_refused_with_its_native_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = Path::new("cases");
+        let name = OsStr::from_bytes(b"a\xff.json");
+        let path = dir.join(name);
+        let names = [Ok(path.clone())];
+        let version = Counting::default();
+        let result = listed(dir, names.into_iter(), Memory::Reset, &version, |_| {
+            Ok(vec![])
+        });
+        assert_eq!(result, Err(Refusal::Path(path, ErrorKind::InvalidData)));
+        assert_eq!(version.0.get(), 0);
+    }
+
     #[test]
     fn the_shell_reads_the_listed_memory_file_and_refuses_each_failed_read() {
         let text = format!(
@@ -472,9 +500,7 @@ mod tests {
             ),
         ];
         for (number, (listing, memory, files, seen)) in rows.into_iter().enumerate() {
-            let names = listing
-                .iter()
-                .map(|name| Ok(((*name).to_owned(), path(name))));
+            let names = listing.iter().map(|name| Ok(path(name)));
             let reads = RefCell::new(Vec::new());
             let read = |at: &Path| {
                 let (name, bytes) = files
@@ -493,10 +519,7 @@ mod tests {
                 "row {number}"
             );
         }
-        let listing = [
-            Ok(("a-0.json".to_owned(), path("a-0.json"))),
-            Err(io::Error::from(denied)),
-        ];
+        let listing = [Ok(path("a-0.json")), Err(io::Error::from(denied))];
         let conditions = Conditions::default();
         let unread = |_: &Path| Err(io::Error::from(ErrorKind::Unsupported));
         let dir = Path::new("cases");
