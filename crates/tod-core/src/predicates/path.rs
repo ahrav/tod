@@ -82,7 +82,8 @@ const fn starts_a_path(kind: RecordKind) -> bool {
         | RecordKind::Claim
         | RecordKind::SourceCursor
         | RecordKind::Note
-        | RecordKind::Spend => false,
+        | RecordKind::Spend
+        | RecordKind::Connection => false,
     }
 }
 
@@ -257,6 +258,7 @@ mod tests {
         for kind in RecordKind::ALL {
             assert_eq!(starts_a_path(kind), kind == RecordKind::Event, "{kind:?}");
         }
+        assert!(!starts_a_path(RecordKind::Connection));
         let mut fixture = with_event();
         fixture.wait(1, 1, 50, WaitState::Open);
         fixture.cursor("alpha", 1, None, None);
