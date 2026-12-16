@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -17,7 +18,7 @@ use tod_core::ports::sandbox::{
 };
 use tod_core::records::{CorrelationId, Cost, ModelVersion, TaskId, Timestamp};
 
-use crate::{FAULT, INSTANCES, JOBS, MODEL_LOG};
+use crate::{FAULT, INSTANCES, JOBS, LOSE_SUBMIT, MODEL_LOG};
 
 fn unavailable(error: &std::io::Error) -> PortError {
     PortError::new(PortErrorKind::Unavailable, &error.to_string())
@@ -208,6 +209,9 @@ impl Compute for FileCompute {
 pub struct FileSandbox {
     dir: PathBuf,
     compute: FileCompute,
+    /// True until the first submit, where `TOD_WHOLE_LOSE_SUBMIT` is set: that submit accepts nothing and
+    /// answers `OutcomeUnknown`.
+    loses: AtomicBool,
 }
 
 impl FileSandbox {
@@ -215,6 +219,7 @@ impl FileSandbox {
         Self {
             dir: root.join(JOBS),
             compute: FileCompute::new(root),
+            loses: AtomicBool::new(std::env::var_os(LOSE_SUBMIT).is_some()),
         }
     }
 
@@ -249,6 +254,12 @@ impl Sandbox for FileSandbox {
         correlation: CorrelationId,
         command: &[u8],
     ) -> Result<Submitted, PortError> {
+        if self.loses.swap(false, Ordering::SeqCst) {
+            return Err(PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "the answer was lost",
+            ));
+        }
         let dir = self.dir.join(correlation.to_string());
         if dir.exists() {
             return Ok(Submitted::Duplicate);
