@@ -44,9 +44,11 @@ ticket 63, and the nextest profile stays as it was. Two stand on lines this tick
 than its limit does not end the walk and each further read returns an empty page, so `status` does not return,
 and each case that calls it over a store with no cap on its page reads runs to the run's time limit. Case 13's
 store that bends the walk's pages caps the reads, and its readings stand behind the first `status` of the case,
-which hangs. The timeouts on lines this ticket leaves as they were are among those of ticket 63's entry, as
+which hangs. Six stand on lines this ticket leaves as they were. Five are among those of ticket 63's entry, as
 "What the mutation runs of ticket 70 added" lists them: the loop ends of `visit_rows` in `lib.rs` and of
-`completion_of` in `tasks/mod.rs`.
+`completion_of` in `tasks/mod.rs`. The sixth is `||` read as `&&` at the end of the walk in `scope_chain` of
+`gate/mod.rs`: `paused_chain_binds_no_new_task` and `status_reads_by_the_stores_clock` fail under it, and
+`denial_names_the_rule_and_what_is_allowed` walks a parent cycle to the run's time limit.
 
 **What the tool generates no mutant for.** cargo-mutants 27.1.0 replaces a function's body, a binary or unary
 operator, and a match arm or guard. On this ticket's lines it generates no mutant of the constant
