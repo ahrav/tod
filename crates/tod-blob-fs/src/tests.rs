@@ -4687,4 +4687,45 @@ mod first_use {
         drop((store, peer.connection));
         peer.dir.finish();
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_engine_file_name_past_the_path_bound_answers_the_metadata_step() {
+        const PATH_BOUND: usize = 4095;
+        const UNREAD: &str =
+            "the compartment's file: read a compartment file's metadata failed: I/O error, code 36";
+        let at = compartment(92);
+        let dir = fresh("an_engine_file_name_past_the_path_bound");
+        let name = crate::hex(at) + ".db";
+        let fitted = PATH_BOUND - name.len() - 3;
+        let mut root = dir.to_path_buf();
+        while root.as_os_str().len() < fitted {
+            let room = fitted - root.as_os_str().len() - 1;
+            let part = if room > 200 { 200.min(room - 2) } else { room };
+            root.push("d".repeat(part));
+            fs::create_dir(&root).expect("make a directory of the long root");
+            dir.made_dir(&root);
+        }
+        let path = root.join(&name);
+        assert_eq!(path.as_os_str().len(), PATH_BOUND - 2);
+        dir.made_file(root.join(crate::root::MARKER));
+        let store = created(&dir, &root, Durability::Full);
+        let unread = |leg: &str| {
+            let error = store
+                .get(at, &ContentHash::of(A))
+                .expect_err("an engine file's entry cannot be read");
+            assert_eq!(
+                (error.kind(), error.detail()),
+                (PortErrorKind::Unavailable, UNREAD),
+                "{leg}"
+            );
+        };
+        unread("beside no file at the compartment's name");
+        File::create_new(dir.made_file(&path)).expect("make a file at the compartment's name");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .expect("set the file to 0600");
+        unread("beside a file at the compartment's name");
+        drop(store);
+        dir.finish();
+    }
 }
