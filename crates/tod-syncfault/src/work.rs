@@ -239,7 +239,7 @@ impl Store for Records {
             // One commit of 64 records, the transaction bound, which writes many pages of the store file.
             let mut transaction = Transaction::new();
             for at in 0..64 {
-                transaction = transaction.put(subject(number(id) * 1000 + at), Expect::Absent);
+                transaction = transaction.put(subject(number(id) * 1_000_000 + at), Expect::Absent);
             }
             let done = self.0.commit(transaction);
             return done
@@ -276,7 +276,7 @@ impl Store for Records {
     fn present(&self, id: &str, detail: &str) -> bool {
         if id.starts_with('m') {
             return (0..64).all(|at| {
-                let key = subject(number(id) * 1000 + at).key();
+                let key = subject(number(id) * 1_000_000 + at).key();
                 matches!(self.0.get(&key), Ok(Some(_)))
             });
         }
