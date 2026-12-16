@@ -59,8 +59,9 @@ The rig returns both as text and writes nothing (R17). The text of `replay::Refu
 entry and address in Rust's debug form, so no line of a refusal starts with `tod-verdict `.
 
 **Every line goes to standard error.** The one function `run` of `crates/tod/tests/eval.rs` takes the version
-and holds the one write: each verdict line and then the summary line, each as a line end, the line and a line
-end in one `eprint!`, the form of `Score::emit`. The grader counts the case lines on standard output against
+and holds the one write: each verdict line and then the summary line, each built as one string of a line end,
+the line and a line end and handed whole to one `eprint!`, the form of `Score::emit`, so each line leaves in
+one write. The grader counts the case lines on standard output against
 the figures of its result lines, and with one test thread a write to standard output lands inside the case
 line `test eval::replay ... ok`, so the grader refuses the run. Standard error keeps the case lines whole at
 one test thread and at several.

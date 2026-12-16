@@ -22,10 +22,11 @@ fn run(version: &dyn Version) {
     let (dir, memory) = (cases_dir(), memory());
     let replayed = read_directory(&dir, memory, version);
     let replayed = replayed.unwrap_or_else(|refusal| panic!("{refusal}"));
-    for line in &replayed.lines {
-        eprint!("\n{line}\n");
+    let summary = summary(&dir, memory, &replayed);
+    for line in replayed.lines.iter().chain([&summary]) {
+        let text = format!("\n{line}\n");
+        eprint!("{text}");
     }
-    eprint!("\n{}\n", summary(&dir, memory, &replayed));
 }
 
 mod eval {
