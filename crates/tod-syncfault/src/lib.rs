@@ -15,6 +15,16 @@
 //!   `pending.names`. With `SYNCFAULT_NAMES` set to `strict`, a passed sync of that directory makes them
 //!   durable. With `journal`, any passed sync makes every waiting name durable.
 //!
+//! `SYNCFAULT_SKIP` numbers a sync call that returns 0 and covers nothing: the kernel's sync is left out and
+//! the model keeps the file's dirty marks and the waiting names. `SYNCFAULT_CUT` numbers a sync call at which
+//! the process ends, ahead of the call with `SYNCFAULT_SIDE` set to `ahead` and behind it otherwise, so the
+//! shadow directory holds the image of a power loss at that instant.
+//!
+//! The gate stops one thread inside one call. `hold.arm` of the shadow directory names a thread id and a
+//! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
+//! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. The
+//! stopped thread removes `hold.arm`, writes `hold.reached` and goes on once `hold.release` stands.
+//!
 //! The state lives in files, so a later process on the same shadow directory continues from it. The
 //! tracking covers `write`, `pwrite`, `ftruncate`, `fallocate` and `posix_fallocate`. A bookkeeping error
 //! aborts the process with its message.
@@ -46,6 +56,12 @@ struct Config {
     crash: bool,
     kernel: bool,
     rest: bool,
+    /// The number of the sync call that is left out; 0 leaves none out.
+    skip: usize,
+    /// The number of the sync call at which the process ends; 0 ends at none.
+    cut: usize,
+    /// When `ahead` is true, the process ends before call `cut` runs.
+    ahead: bool,
     /// When set, `around` disables failure injection. Its programs bracket call `fail`, which returns the
     /// kernel's result when `kernel` is true and 0 otherwise.
     around: Option<(PathBuf, PathBuf)>,
@@ -74,6 +90,9 @@ fn load() -> Option<Config> {
         crash: text("SYNCFAULT_EXIT") == "crash",
         kernel: text("SYNCFAULT_KERNEL") != "skip",
         rest: text("SYNCFAULT_SHAPE") == "rest",
+        skip: text("SYNCFAULT_SKIP").parse().unwrap_or(0),
+        cut: text("SYNCFAULT_CUT").parse().unwrap_or(0),
+        ahead: text("SYNCFAULT_SIDE") == "ahead",
         around: std::env::var_os("SYNCFAULT_BEFORE")
             .zip(std::env::var_os("SYNCFAULT_AFTER"))
             .map(|(before, after)| (PathBuf::from(before), PathBuf::from(after))),
@@ -292,23 +311,38 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
     let tracked = track(|config| {
         let (fid, dir) = config.fid_of_fd(fd)?;
         let number = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        let what = if dir { "dir" } else { "file" };
+        let record = |result: &str| {
+            let (name, step) = (descriptor_name(fd), config.step());
+            config.append(
+                "sync.log",
+                &format!("{number}\t{kind}\t{what}\t{name}\t{step}\t{result}\n"),
+            );
+        };
+        if number == config.cut && config.ahead {
+            record("CUT ahead");
+            unsafe { libc::_exit(0) };
+        }
         let around = config.around.as_ref().filter(|_| number == config.fail);
         let failed = config.around.is_none()
             && (number == config.fail || (config.rest && config.fail > 0 && number > config.fail));
+        let skipped = !failed && number == config.skip;
         if let Some((before, _)) = around {
             run(before);
         }
-        let answer = match (failed, config.kernel) {
+        let answer = match (failed, skipped || !config.kernel) {
             (true, _) => -1,
-            (false, true) => unsafe { real(fd) },
-            (false, false) => 0,
+            (false, false) => unsafe { real(fd) },
+            (false, true) => 0,
         };
         let errno = unsafe { *libc::__errno_location() };
         if let Some((_, after)) = around {
             run(after);
         }
         let passed = answer == 0;
-        if dir {
+        if skipped {
+            // A sync that is left out covers nothing: the marks and the waiting names stay.
+        } else if dir {
             if passed {
                 config.settle(if config.journal { None } else { Some(fid) });
             }
@@ -320,18 +354,13 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         } else if config.drop {
             let _ = fs::remove_file(config.shadow.join(format!("dirty/{fid}")));
         }
-        let result = match (failed, passed) {
-            (true, _) => "FAIL",
-            (false, true) => "ok",
-            (false, false) => "FAIL by the kernel",
-        };
-        let (name, step) = (descriptor_name(fd), config.step());
-        let what = if dir { "dir" } else { "file" };
-        config.append(
-            "sync.log",
-            &format!("{number}\t{kind}\t{what}\t{name}\t{step}\t{result}\n"),
-        );
-        if failed && config.crash {
+        record(match (failed, skipped, passed) {
+            (true, ..) => "FAIL",
+            (false, true, _) => "SKIP",
+            (false, false, true) => "ok",
+            (false, false, false) => "FAIL by the kernel",
+        });
+        if (failed && config.crash) || number == config.cut {
             unsafe { libc::_exit(0) };
         }
         Some((answer, if failed { libc::EIO } else { errno }))
@@ -345,6 +374,65 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         }
         None => unsafe { real(fd) },
     }
+}
+
+/// Stops the calling thread where `hold.arm` names it and `kind`, until `hold.release` stands.
+fn gate(fd: c_int, kind: &str) {
+    if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+        return;
+    }
+    if let Some(config) = CONFIG.get_or_init(load).as_ref() {
+        let arm = config.shadow.join("hold.arm");
+        let named = fs::read_to_string(&arm).unwrap_or_default();
+        let mut fields = named.split_whitespace();
+        let thread = fields.next().and_then(|text| text.parse::<i64>().ok());
+        let own = i64::from(unsafe { libc::gettid() });
+        let log = || {
+            let name = descriptor_name(fd);
+            name.ends_with("-wal") || name.ends_with("-journal") || name.ends_with("-shm")
+        };
+        if thread == Some(own)
+            && fields.next() == Some(kind)
+            && matches!(config.fid_of_fd(fd), Some((_, false)))
+            && (kind == "read" || !log())
+        {
+            let release = config.shadow.join("hold.release");
+            let _ = fs::remove_file(&arm);
+            fs::write(config.shadow.join("hold.reached"), descriptor_name(fd))
+                .unwrap_or_else(fatal("write the gate's mark"));
+            while !release.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = fs::remove_file(release);
+        }
+    }
+    let _ = BUSY.try_with(|busy| busy.set(false));
+}
+
+type ReadAt = unsafe extern "C" fn(c_int, *mut c_void, size_t, off_t) -> ssize_t;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pread(
+    fd: c_int,
+    buffer: *mut c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    gate(fd, "read");
+    let call = real!("pread", ReadAt);
+    unsafe { call(fd, buffer, count, at) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pread64(
+    fd: c_int,
+    buffer: *mut c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    gate(fd, "read");
+    let call = real!("pread64", ReadAt);
+    unsafe { call(fd, buffer, count, at) }
 }
 
 fn run(program: &Path) {
@@ -428,6 +516,7 @@ pub unsafe extern "C" fn pwrite(
     count: size_t,
     at: off_t,
 ) -> ssize_t {
+    gate(fd, "copy");
     wrote_at(
         {
             let call = real!("pwrite", WriteAt);
@@ -445,6 +534,7 @@ pub unsafe extern "C" fn pwrite64(
     count: size_t,
     at: off_t,
 ) -> ssize_t {
+    gate(fd, "copy");
     wrote_at(
         {
             let call = real!("pwrite64", WriteAt);
