@@ -1,7 +1,7 @@
 mod conformance {
     mod clock {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, OnceLock, Weak};
 
         use tod_core::ports::clock::{Clock, conformance};
         use tod_core::records::Timestamp;
@@ -31,6 +31,22 @@ mod conformance {
         }
 
         #[test]
+        fn a_source_that_reads_the_clock_again_answers_the_greatest_reading() {
+            let slot: Arc<OnceLock<Weak<OsClock>>> = Arc::new(OnceLock::new());
+            let (inner, reads) = (Arc::clone(&slot), AtomicU64::new(0));
+            let clock = Arc::new(OsClock::new(move || {
+                if reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Timestamp::from_millis(12);
+                }
+                let clock = inner.get().and_then(Weak::upgrade).expect("the clock");
+                assert_eq!(clock.now().as_millis(), 12);
+                Timestamp::from_millis(10)
+            }));
+            slot.set(Arc::downgrade(&clock)).expect("the slot is empty");
+            assert_eq!(clock.now().as_millis(), 12);
+        }
+
+        #[test]
         fn a_source_that_goes_back_passes_the_suite() {
             let next = AtomicU64::new(1_000);
             let clock =
@@ -41,7 +57,8 @@ mod conformance {
     }
 
     mod entropy {
-        use std::io::{Cursor, Read};
+        use std::any::Any;
+        use std::io::{self, Cursor, Read};
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         use tod_core::ports::entropy::{Entropy, conformance};
@@ -81,13 +98,40 @@ mod conformance {
             assert_eq!(OsEntropy::new(Trickle(0)).next_u128(), counted(1));
         }
 
-        #[test]
-        fn a_device_that_ends_after_fifteen_bytes_panics() {
-            let entropy = OsEntropy::new(Cursor::new(vec![7; 15]));
+        fn message(refused: &(dyn Any + Send)) -> Option<&str> {
+            let owned = refused.downcast_ref::<String>().map(String::as_str);
+            owned.or_else(|| refused.downcast_ref::<&str>().copied())
+        }
+
+        fn short(entropy: &OsEntropy) {
             let refused = catch_unwind(AssertUnwindSafe(|| entropy.next_u128()))
                 .expect_err("a short read panics");
-            let message = refused.downcast_ref::<String>().cloned();
-            assert_eq!(message.as_deref(), Some(SHORT_READ));
+            assert_eq!(message(&*refused), Some(SHORT_READ));
+        }
+
+        #[test]
+        fn a_device_that_ends_after_fifteen_bytes_panics() {
+            short(&OsEntropy::new(Cursor::new(vec![7; 15])));
+        }
+
+        /// Device failures after 0 or 5 bytes trigger the same panic message.
+        #[test]
+        fn a_device_that_fails_panics() {
+            struct Failing(usize);
+            impl Read for Failing {
+                fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                    if self.0 == 0 {
+                        return Err(io::ErrorKind::Other.into());
+                    }
+                    let given = self.0.min(out.len());
+                    out[..given].fill(3);
+                    self.0 -= given;
+                    Ok(given)
+                }
+            }
+            for bytes in [0, 5] {
+                short(&OsEntropy::new(Failing(bytes)));
+            }
         }
     }
 }

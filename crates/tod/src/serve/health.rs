@@ -1,6 +1,6 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -67,8 +67,8 @@ impl HealthFile {
     pub fn new(layout: &Layout, region: Region, clock: Arc<dyn Clock>, stops: Stops) -> Self {
         let started_at_ms = clock.now().as_millis();
         Self {
-            path: layout.health.clone(),
-            new: layout.health_new.clone(),
+            path: layout.health().to_path_buf(),
+            new: layout.health_new().to_path_buf(),
             clock,
             started_at_ms,
             region,
@@ -77,22 +77,25 @@ impl HealthFile {
         }
     }
 
-    /// Readers of the health file see each status update as a complete line of mode 0600.
     pub fn write(&mut self, status: Status) -> io::Result<()> {
         if self.last == Some(status) {
             return Ok(());
+        }
+        if !follows(self.last, status) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
         let line = self.line(status, self.clock.now().as_millis());
         match fs::remove_file(&self.new) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
+        (self.stops)(Stop::Cleared);
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&self.new)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
         file.write_all(line.as_bytes())?;
         drop(file);
         (self.stops)(Stop::Written(status));
@@ -116,5 +119,16 @@ impl HealthFile {
             std::process::id(),
             self.region.as_str(),
         )
+    }
+}
+
+const fn follows(last: Option<Status>, next: Status) -> bool {
+    match (last, next) {
+        (None, Status::Starting)
+        | (Some(Status::Starting | Status::Healthy), Status::Healthy | Status::Unhealthy(_))
+        | (Some(Status::Unhealthy(_)), Status::Unhealthy(_)) => true,
+        (None, Status::Healthy | Status::Unhealthy(_))
+        | (Some(_), Status::Starting)
+        | (Some(Status::Unhealthy(_)), Status::Healthy) => false,
     }
 }

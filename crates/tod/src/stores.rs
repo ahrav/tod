@@ -165,6 +165,20 @@ pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     check_private_root(root).map(drop)
 }
 
+pub(crate) fn make_owned_dir(dir: &Path) -> io::Result<()> {
+    make_private_root(dir)?;
+    let owner = fs::symlink_metadata(dir)?.uid();
+    (owner == run_user()?)
+        .then_some(())
+        .ok_or_else(|| ErrorKind::PermissionDenied.into())
+}
+
+pub(crate) fn make_new_private_dir(dir: &Path) -> io::Result<()> {
+    let uid = run_user()?;
+    DirBuilder::new().mode(0o700).create(dir)?;
+    restore_private(dir, uid, |dir, mode| fs::set_permissions(dir, mode)).map(drop)
+}
+
 fn run_user() -> io::Result<u32> {
     let (read, _) = io::pipe()?;
     Ok(File::from(OwnedFd::from(read)).metadata()?.uid())

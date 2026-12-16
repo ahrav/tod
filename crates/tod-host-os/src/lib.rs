@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::sync::{Mutex, PoisonError};
@@ -20,6 +21,8 @@ pub const SHORT_READ: &str = "the random device gave fewer than 16 bytes for one
 
 type Source = Box<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// The readings of one `OsClock` never decrease over the value's life; a new value starts again from its
+/// source's first reading.
 pub struct OsClock {
     source: Source,
     last: Mutex<Timestamp>,
@@ -40,6 +43,15 @@ impl OsClock {
     }
 }
 
+impl fmt::Debug for OsClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let last = *self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("OsClock")
+            .field("last", &last)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Milliseconds since the Unix epoch: 0 before the epoch, `u64::MAX` past its range.
 #[must_use]
 pub fn system_millis() -> Timestamp {
@@ -50,9 +62,11 @@ pub fn system_millis() -> Timestamp {
 }
 
 impl Clock for OsClock {
+    /// Concurrent `now` calls can call the source at the same time.
     fn now(&self) -> Timestamp {
+        let read = (self.source)();
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        *last = (*last).max((self.source)());
+        *last = (*last).max(read);
         *last
     }
 }
@@ -76,6 +90,12 @@ impl OsEntropy {
     /// The error of the device's open.
     pub fn system() -> std::io::Result<Self> {
         File::open(RANDOM_DEVICE).map(Self::new)
+    }
+}
+
+impl fmt::Debug for OsEntropy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsEntropy").finish_non_exhaustive()
     }
 }
 

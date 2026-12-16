@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use super::Stops;
 use super::health::Reason;
 use super::layout::{LEFTOVERS, Layout, SINK, SPOOL};
 use super::stop::Stop;
-use crate::stores::{self, Stores};
+use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Stores};
 
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
@@ -47,7 +47,7 @@ pub fn set_up(
     stops: &Stops,
 ) -> Result<Opened, Reason> {
     layout.make().map_err(|_| Reason::Stores)?;
-    if !stores::stands(&layout.data).map_err(|_| Reason::Stores)? {
+    if !stores::stands(layout.data()).map_err(|_| Reason::Stores)? {
         let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;
         if leftovers >= LEFTOVERS {
             return Err(Reason::Stores);
@@ -64,11 +64,11 @@ fn build(
     ids: (&dyn Clock, &dyn Entropy),
     stops: &Stops,
 ) -> Result<(), Reason> {
-    let staging = layout.tod.join(format!("setup-{:032x}", ids.1.next_u128()));
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&staging)
-        .map_err(|_| Reason::Stores)?;
+    let (_, entropy) = ids;
+    let staging = layout
+        .tod()
+        .join(format!("setup-{:032x}", entropy.next_u128()));
+    stores::make_new_private_dir(&staging).map_err(|_| Reason::Stores)?;
     stops(Stop::Staging(&staging));
     make_sink(&staging).map_err(|_| Reason::Sink)?;
     stops(Stop::Sink);
@@ -80,7 +80,10 @@ fn build(
     register(&made, publish, ids, stops)?;
     drop((spool, made));
     stops(Stop::Dropped(&staging));
-    fs::rename(&staging, &layout.data).map_err(|_| Reason::Stores)?;
+    if !closed(&staging).map_err(|_| Reason::Stores)? {
+        return Err(Reason::Stores);
+    }
+    fs::rename(&staging, layout.data()).map_err(|_| Reason::Stores)?;
     stops(Stop::Renamed);
     Ok(())
 }
@@ -91,8 +94,22 @@ fn make_sink(staging: &Path) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(staging.join(SINK))?;
+    sink.set_permissions(Permissions::from_mode(0o600))?;
     sink.sync_all()?;
     File::open(staging)?.sync_all()
+}
+
+fn closed(staging: &Path) -> io::Result<bool> {
+    for part in [RECORDS, SPOOL, BLOBS] {
+        for entry in fs::read_dir(staging.join(part))? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if ENGINE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn register(
@@ -102,7 +119,9 @@ fn register(
     stops: &Stops,
 ) -> Result<(), Reason> {
     let now = made.records.now().map_err(|_| Reason::Stores)?;
-    let scope = ScopeId::mint(clock.now(), entropy.next_u128()).ok_or(Reason::Stores)?;
+    let scope = ScopeId::mint(clock.now(), entropy.next_u128())
+        .filter(|scope| *scope != ScopeId::STORE)
+        .ok_or(Reason::Stores)?;
     let compartment = CompartmentId::of(scope);
     let authority = publish.iter().fold(
         Authority::empty().with_read(compartment),
@@ -131,13 +150,24 @@ fn register(
 }
 
 fn open(layout: &Layout, store_clock: &HostClock) -> Result<Opened, Reason> {
-    File::open(&layout.tod)
+    File::open(layout.tod())
         .and_then(|dir| dir.sync_all())
         .map_err(|_| Reason::Stores)?;
-    let data = &layout.data;
+    let data = layout.data();
     let opened = stores::open_on(data, store_clock.clone()).map_err(|_| Reason::Stores)?;
-    let spool = IntakeSpool::open(&data.join(SPOOL)).map_err(|_| Reason::Spool)?;
-    let sink = FileDestination::open(&data.join(SINK)).map_err(|_| Reason::Sink)?;
+    File::open(data.join(BLOBS)).map_err(|_| Reason::Stores)?;
+    let spool = data.join(SPOOL);
+    let main = fs::symlink_metadata(spool.join(tod_intake_spool::FILE_NAME));
+    if main.map_or(true, |main| main.mode() & 0o200 == 0) {
+        return Err(Reason::Spool);
+    }
+    let spool = IntakeSpool::open(&spool).map_err(|_| Reason::Spool)?;
+    let sink = data.join(SINK);
+    let found = fs::symlink_metadata(&sink).map_err(|_| Reason::Sink)?;
+    if !found.is_file() || found.nlink() != 1 || found.mode() & 0o077 != 0 {
+        return Err(Reason::Sink);
+    }
+    let sink = FileDestination::open(&sink).map_err(|_| Reason::Sink)?;
     Ok(Opened {
         records: Arc::new(opened.records),
         blobs: Arc::new(opened.blobs),

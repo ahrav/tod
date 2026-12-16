@@ -1,7 +1,8 @@
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+
+use crate::stores;
 
 pub const HEALTH: &str = "health.json";
 pub const HEALTH_NEW: &str = "health.json.new";
@@ -12,13 +13,14 @@ pub const LEFTOVERS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
-    pub tod: PathBuf,
-    pub health: PathBuf,
-    pub health_new: PathBuf,
-    pub data: PathBuf,
+    tod: PathBuf,
+    health: PathBuf,
+    health_new: PathBuf,
+    data: PathBuf,
 }
 
 impl Layout {
+    #[must_use]
     pub fn new(root: &Path) -> Self {
         let tod = root.join("var").join("tod");
         Self {
@@ -29,11 +31,30 @@ impl Layout {
         }
     }
 
+    #[must_use]
+    pub fn tod(&self) -> &Path {
+        &self.tod
+    }
+
+    #[must_use]
+    pub fn health(&self) -> &Path {
+        &self.health
+    }
+
+    #[must_use]
+    pub fn health_new(&self) -> &Path {
+        &self.health_new
+    }
+
+    #[must_use]
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
     pub fn make(&self) -> io::Result<()> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.tod)
+        let var = self.tod.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        stores::make_owned_dir(var)?;
+        stores::make_owned_dir(&self.tod)
     }
 
     pub fn leftovers(&self) -> io::Result<usize> {
