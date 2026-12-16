@@ -1,3 +1,5 @@
+//! `load` runs one of four workloads in a private directory and prints one JSON line of its figures.
+
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -40,12 +42,14 @@ impl Load {
     }
 }
 
+/// `line` accepts every `Count` and requires each `Value` to be finite and greater than zero.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Figure {
     Count(u64),
     Value(f64),
 }
 
+/// The error word of a line with empty figures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Word {
     Directory,
@@ -72,6 +76,9 @@ impl From<io::Error> for Word {
     }
 }
 
+/// `line` returns `{"v":1,"load":NAME,"figures":{...}}` and pairs each figure with its key in `Load::figures`
+/// by position. If the counts differ or a `Value` is nonfinite or at most zero, `line` returns empty figures
+/// with `reading`; for an error it returns empty figures with the error's word.
 #[must_use]
 pub fn line(load: Load, figures: &Result<Vec<Figure>, Word>) -> String {
     let (names, load) = (load.figures(), load.name());
@@ -163,6 +170,7 @@ mod workloads {
     ) -> Result<T, E> {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let nanos = since.map_err(io::Error::other)?.as_nanos();
+        let parent = stores::resolve(parent)?;
         let dir = parent.join(format!("tod-{}-{nanos}", std::process::id()));
         let uid = stores::run_user()?;
         if let Some((_, kind)) = stores::refused(&dir, &dir, uid) {
@@ -170,13 +178,21 @@ mod workloads {
         }
         DirBuilder::new().mode(0o700).create(&dir)?;
         let made = fs::symlink_metadata(&dir)?;
-        if made.is_dir() && made.uid() == uid && made.mode() & 0o777 != 0o700 {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        if !made.is_dir() || made.uid() != uid {
+            return Err(denied().into());
+        }
+        if made.mode() & 0o077 != 0 {
+            fs::remove_dir(&dir)?;
+            return Err(denied().into());
+        }
+        if made.mode() & 0o7777 != 0o700 {
             fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
         }
         let now = fs::symlink_metadata(&dir)?;
         let same = (now.dev(), now.ino(), now.uid()) == (made.dev(), made.ino(), uid);
-        if !now.is_dir() || !same || now.mode() & 0o777 != 0o700 {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        if !now.is_dir() || !same || now.mode() & 0o7777 != 0o700 {
+            return Err(denied().into());
         }
         let found = run(&dir)?;
         fs::remove_dir(&dir)?;
@@ -219,8 +235,9 @@ mod workloads {
     }
 
     pub fn growth(dir: &Path, events: usize) -> Result<Vec<Figure>, Word> {
+        let dir = private(dir)?;
         let take = |run: &Path| footprint::footprint(run, events);
-        let taken = footprint::reading(Load::Growth.name(), dir, take);
+        let taken = footprint::reading(Load::Growth.name(), &dir, take);
         growth_figures(&taken.map_err(|_| Word::Workload)?)
     }
 
@@ -258,9 +275,25 @@ mod workloads {
     }
 
     pub fn open_on_host(dir: &Path) -> Result<(Scratch, Opened), Word> {
-        let run = Scratch::new(dir, Load::Concurrent.name()).map_err(|_| Word::Workload)?;
+        let dir = private(dir)?;
+        let run = Scratch::new(&dir, Load::Concurrent.name()).map_err(|_| Word::Workload)?;
         let opened = set_up(run.path(), &host_clock())?;
         Ok((run, opened))
+    }
+
+    /// `private` returns the resolved directory if the run's user owns it, write permission is restricted to
+    /// the owner, and `stores::refused` accepts the resolved path for the run's user.
+    fn private(dir: &Path) -> Result<PathBuf, Word> {
+        let refused = |_| Word::Workload;
+        let (dir, uid) = (
+            stores::resolve(dir).map_err(refused)?,
+            stores::run_user().map_err(refused)?,
+        );
+        let found = stores::check_private_root(&dir).map_err(refused)?;
+        let above = stores::refused(&dir, &dir, uid);
+        (found.uid() == uid && above.is_none())
+            .then_some(dir)
+            .ok_or(Word::Workload)
     }
 
     fn concurrent_in(dir: &Path) -> Result<Vec<Figure>, Word> {
@@ -292,7 +325,27 @@ mod workloads {
         Ok(())
     }
 
+    /// `unused` returns `Workload` for a root whose store holds an event or a task, or whose spool holds a
+    /// pending delivery for `setup::source()`.
+    fn unused(opened: &Opened) -> Result<(), Word> {
+        let source = setup::source();
+        for kind in [RecordKind::Event, RecordKind::Task] {
+            let rows = opened.records.scan(kind).map_err(|_| Word::Workload)?;
+            if !rows.is_empty() {
+                return Err(Word::Workload);
+            }
+        }
+        let spool = &opened.spool;
+        let (acked, last) = (spool.acked(&source), spool.last(&source));
+        let drained = acked
+            .ok()
+            .zip(last.ok())
+            .is_some_and(|(acked, last)| acked == last);
+        drained.then_some(()).ok_or(Word::Workload)
+    }
+
     fn steps(opened: &Opened) -> Result<Vec<Figure>, Word> {
+        unused(opened)?;
         append(opened)?;
         let source = setup::source();
         let fixed = Fixed::default();
@@ -303,11 +356,12 @@ mod workloads {
         let mut stepper = Stepper::new(ports, worker);
         let records = &*opened.records;
         let (mut finished, mut idle, mut oldest) = (0, 0, 0);
-        let end = PassKind::Ended(EndCause::Finished);
+        let (end, mut unread) = (PassKind::Ended(EndCause::Finished), false);
         while finished < ARRIVALS && idle < STALL {
             let stepped = stepper.step();
             finished += usize::from(matches!(&stepped, Stepped::Passed(pass) if pass.did == end));
             idle = if stepped.idle() { idle + 1 } else { 0 };
+            unread = stepped == Stepped::Unread;
             let summary = records.pending_event_summary(&source);
             let pending = summary.map_err(|_| Word::Workload)?.oldest();
             let now = records.now().map_err(|_| Word::Workload)?;
@@ -315,8 +369,18 @@ mod workloads {
                 oldest = now.as_millis().saturating_sub(at.as_millis()).max(oldest);
             }
         }
+        if unread {
+            return Err(Word::Workload);
+        }
+        let runs = ended(records)?;
+        if finished < ARRIVALS {
+            return Err(Word::Stalled);
+        }
+        if oldest == 0 {
+            return Err(Word::Reading);
+        }
         let age = oldest as f64 / 1_000.0;
-        Ok(vec![Figure::Value(age), Figure::Count(ended(records)?)])
+        Ok(vec![Figure::Value(age), Figure::Count(runs)])
     }
 
     /// `ended` returns the count of `Done` tasks where the store holds `ARRIVALS` events, each `Handled`, and

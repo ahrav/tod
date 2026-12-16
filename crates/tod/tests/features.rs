@@ -1,0 +1,151 @@
+//! `tod` requires the feature closure seeded by `default` and the kept targets' `required-features` to be
+//! disjoint from the child-process runner's feature and crate names.
+
+use std::collections::BTreeSet;
+
+fn list(text: &str) -> Option<Vec<String>> {
+    let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let items = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty());
+    items.map(unquoted).collect()
+}
+
+fn unquoted(text: &str) -> Option<String> {
+    let text = text.trim();
+    ['"', '\''].into_iter().find_map(|quote| {
+        let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!inner.contains(['"', '\''])).then(|| inner.to_owned())
+    })
+}
+
+fn reached(manifest: &str, kept: &[&str]) -> Result<BTreeSet<String>, String> {
+    let unread = |line: &str| format!("an unread line: {line}");
+    let section = manifest
+        .split("\n[features]\n")
+        .nth(1)
+        .ok_or("no features table")?;
+    let mut features = Vec::new();
+    for line in section.lines().take_while(|line| !line.starts_with('[')) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (name, items) = line.split_once('=').ok_or_else(|| unread(line))?;
+        let name = name.trim().to_owned();
+        features.push((name, list(items).ok_or_else(|| unread(line))?));
+    }
+    let named = |feature: &str| features.iter().find(|(name, _)| name == feature);
+    let mut open = named("default").ok_or("no default features")?.1.clone();
+    let tables = manifest
+        .split("[[")
+        .filter(|table| table.starts_with("bin]]") || table.starts_with("test]]"));
+    let mut found = 0;
+    for table in tables {
+        let name = table.lines().find_map(|line| line.strip_prefix("name ="));
+        let name = name.and_then(unquoted).ok_or_else(|| unread(table))?;
+        if !kept.contains(&name.as_str()) {
+            continue;
+        }
+        found += 1;
+        for line in table
+            .lines()
+            .filter(|line| line.contains("required-features"))
+        {
+            let items = line
+                .strip_prefix("required-features =")
+                .ok_or_else(|| unread(line))?;
+            open.extend(list(items).ok_or_else(|| unread(line))?);
+        }
+    }
+    if found != kept.len() {
+        return Err(format!("{found} of the {} kept tables", kept.len()));
+    }
+    let mut reached = BTreeSet::new();
+    while let Some(feature) = open.pop() {
+        if reached.insert(feature.clone()) {
+            open.extend(
+                named(&feature)
+                    .map(|(_, items)| items.clone())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    Ok(reached)
+}
+
+fn runner(reached: &BTreeSet<String>) -> Vec<&String> {
+    let names = ["runner-child", "dep:tod-runner-child", "tod-runner-child"];
+    let names_runner = |item: &&String| {
+        let feature = item.split('/').next().unwrap_or(item).trim_end_matches('?');
+        names.contains(&feature)
+    };
+    reached.iter().filter(names_runner).collect()
+}
+
+const KEPT: [&str; 6] = [
+    "tod",
+    "load",
+    "serve_parts",
+    "serve",
+    "serve_kill",
+    "shadow",
+];
+
+#[test]
+fn no_default_build_and_no_kept_table_reaches_the_child_process_runner() {
+    let manifest = include_str!("../Cargo.toml");
+    let reached = reached(manifest, &KEPT).expect("the manifest reads");
+    assert!(
+        reached.contains("intake-spool") && reached.contains("dep:tod-host-os"),
+        "{reached:?}"
+    );
+    assert_eq!(runner(&reached), Vec::<&String>::new(), "{reached:?}");
+}
+
+#[test]
+fn the_reader_refuses_a_runner_edge_in_each_form_and_a_line_it_cannot_read() {
+    let base = "[[bin]]\nname = \"tod\"\nrequired-features = [\"host-os\"]\n\n[[test]]\nname = 'serve'\nrequired-features = ['host-os']\n\n[features]\ndefault = [\"host-os\"]\nhost-os = [\"dep:tod-host-os\"]\nrunner-child = [\"dep:tod-runner-child\"]\n\n[dependencies]\n";
+    let kept = ["tod", "serve"];
+    let clean = reached(base, &kept).expect("the planted manifest reads");
+    assert_eq!(runner(&clean), Vec::<&String>::new(), "{clean:?}");
+    for (from, to) in [
+        (
+            "host-os = [\"dep:tod-host-os\"]",
+            "host-os = ['dep:tod-host-os', 'runner-child']",
+        ),
+        (
+            "default = [\"host-os\"]",
+            "default = [\"host-os\", \"tod-runner-child/x\"]",
+        ),
+        (
+            "required-features = ['host-os']",
+            "required-features = ['host-os', 'runner-child']",
+        ),
+    ] {
+        let planted = base.replace(from, to);
+        assert_ne!(planted, base, "{from}");
+        let found = reached(&planted, &kept).expect("the planted manifest reads");
+        assert!(!runner(&found).is_empty(), "{to}: {found:?}");
+    }
+    for (from, to) in [
+        (
+            "host-os = [\"dep:tod-host-os\"]",
+            "host-os = [\n  \"dep:tod-host-os\",\n  \"runner-child\",\n]",
+        ),
+        (
+            "host-os = [\"dep:tod-host-os\"]",
+            "host-os = [\"dep:tod-host-os\"] # runner-child",
+        ),
+        (
+            "required-features = ['host-os']",
+            "required-features = [\n  'runner-child',\n]",
+        ),
+        ("name = 'serve'", "name = serve"),
+    ] {
+        let planted = base.replace(from, to);
+        assert_ne!(planted, base, "{from}");
+        assert!(reached(&planted, &kept).is_err(), "{to}");
+    }
+    assert!(reached(base, &["tod", "serve", "load"]).is_err());
+}

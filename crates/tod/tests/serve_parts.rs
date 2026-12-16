@@ -314,8 +314,36 @@ mod sv_02_args_refused_line {
         }
     }
 
-    /// The closed list of environment names that `tod`'s sources read outside their test modules.
-    const NAMES: [&str; 1] = ["TMPDIR"];
+    /// `READS` pairs each permitted environment read outside test modules with its required file.
+    const READS: [(&str, &str); 1] = [("src/main.rs", "std::env::var_os(\"TMPDIR\")")];
+
+    /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
+    /// matches, and the count of each entry's matches in its file.
+    fn judged(found: &[(String, String)]) -> (Vec<String>, Vec<usize>) {
+        let (mut reads, mut counts) = (Vec::new(), vec![0; READS.len()]);
+        for (path, text) in found {
+            for (at, line) in outside_tests(text).lines().enumerate() {
+                let mut rest = line.to_owned();
+                for (count, (file, read)) in counts.iter_mut().zip(READS) {
+                    if path.ends_with(file) {
+                        *count += rest.matches(read).count();
+                        rest = rest.replace(read, "");
+                    }
+                }
+                let calls = [
+                    "env::var",
+                    "env::vars",
+                    "use std::env",
+                    "env::temp_dir",
+                    "env::home_dir",
+                ];
+                if calls.iter().any(|call| rest.contains(call)) {
+                    reads.push(format!("{path}:{at}: {line}"));
+                }
+            }
+        }
+        (reads, counts)
+    }
 
     #[test]
     fn the_sources_read_the_environment_by_the_closed_list_alone() {
@@ -329,32 +357,33 @@ mod sv_02_args_refused_line {
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
         );
-        let (mut reads, mut named) = (Vec::new(), std::collections::BTreeSet::new());
-        for (path, text) in &found {
-            for (at, line) in outside_tests(text).lines().enumerate() {
-                if ["env::var", "env::vars", "use std::env", "env::temp_dir"]
-                    .iter()
-                    .any(|call| line.contains(call))
-                {
-                    let mut rest = line.to_owned();
-                    for name in NAMES {
-                        let read = format!("std::env::var_os(\"{name}\")");
-                        if rest.contains(&read) {
-                            named.insert(name);
-                            rest = rest.replace(&read, "");
-                        }
-                    }
-                    if ["env::", "use std::env"]
-                        .iter()
-                        .any(|call| rest.contains(call))
-                    {
-                        reads.push(format!("{path}:{at}: {line}"));
-                    }
-                }
-            }
-        }
+        let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
-        assert_eq!(named, NAMES.into(), "each name of the list is read");
+        assert_eq!(counts, [1], "each read of the list stands once in its file");
+        let read = "std::env::var_os(\"TMPDIR\")";
+        let planted = [
+            (
+                "src/main.rs",
+                format!("fn main() {{ f({read}); }}\nfn g() {{ f({read}); }}\n"),
+            ),
+            (
+                "src/serve/args.rs",
+                format!("fn parse() {{ f({read}); }}\n"),
+            ),
+            (
+                "src/load.rs",
+                "fn h() { f(std::env::home_dir()); }\n".to_owned(),
+            ),
+        ];
+        let planted: Vec<(String, String)> = planted
+            .into_iter()
+            .map(|(path, text)| (path.to_owned(), text))
+            .collect();
+        let (reads, counts) = judged(&planted);
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(reads[0].starts_with("src/serve/args.rs"), "{reads:?}");
+        assert!(reads[1].starts_with("src/load.rs"), "{reads:?}");
+        assert_eq!(counts, [2], "a second read in its file counts");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");

@@ -2,8 +2,10 @@
 Area: Drills and loads
 
 Each load calls a workload that the package already holds, and a figure stands in its line only where that
-workload's own acceptance takes the run's reading. Each driver gains one function that returns the reading the
-bench would print: `burst::reading`, `recovery::reading` and `footprint::reading`.
+workload's own acceptance takes the run's reading. Each driver gains one function that returns the driver's
+reading ahead of the bench's acceptance: `burst::reading`, `recovery::reading` and `footprint::reading`. A caller
+of one of them judges the reading itself; `load` passes each reading through the bench's own validator,
+`burst::line`, `drained_line` or `measured_line`, before a figure prints.
 
 - `load burst` runs the burst driver once, with the bench's workload at seed 0 and its checks, in a run directory
   `burst-0-...` under the load's directory. `burst_intake` is the stored events over the host's time of the
@@ -28,22 +30,31 @@ bench would print: `burst::reading`, `recovery::reading` and `footprint::reading
   `serve::wire::service_ports` and `serve::wire::worker`. It steps until 300 steps answered a finished run, or
   until 64 steps in a row answered idle by `Stepped::idle`: a paused take-in that stored nothing, an unread row,
   an idle or a quiet pass. 64 (`load::STALL`) is a working figure, which a later decision replaces where a
-  reading needs another. After each step it reads the store's clock and the oldest pending event of `intake`,
-  whose time is the store's time of its take-in, and keeps the greatest difference: `oldest_pending_age` is that
-  greatest age in seconds. `runs` is the count of tasks `Done`, and both figures print only where the store holds
-  300 events, each `Handled`, and 300 tasks, each `Done`; otherwise the word is `stalled`. An age of 0 is no
-  value above zero and prints `reading`. The command opens the record store on the host's clock,
-  `load::host_clock`, the system clock, through `load::open_on_host`, which makes the run directory `concurrent`
-  in the load's directory and calls `load::set_up` there; the library function `load::concurrent` takes a
-  root that its caller set up and a store clock, so a case pauses the store or moves the clock before it calls.
+  reading needs another. A load whose last step answered an unread row, `Stepped::Unread`, prints `workload`:
+  the store's scope row stayed unreadable through 64 steps. After each step it reads the oldest pending event of
+  `intake`, whose time is the store's time of its take-in, and then the store's clock, and keeps the greatest
+  difference: `oldest_pending_age` is that greatest age in seconds, and the summary's own query time stands
+  inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300 events,
+  each `Handled`, and 300 tasks, each `Done`, and 300 steps answered a finished run; otherwise the word is
+  `stalled`. An age of 0 is no value above zero and prints `reading`, and `steps` returns that word ahead of the
+  removal of the layout, so the load's directory and its stores stay. Ahead of its first append the load refuses
+  with `workload` a root whose store holds an event or a task, or whose spool holds a delivery of `intake` past
+  its acknowledgement, so the figures count the load's own work; a set-up root, paused or not, passes. The
+  command opens the record store on the host's clock, `load::host_clock`, the system clock, through
+  `load::open_on_host`, which checks the directory it is given, makes a run directory whose name starts
+  `concurrent-` in it and calls `load::set_up` there; the library function `load::concurrent` takes a root that
+  its caller set up and a store clock, so a case pauses the store or moves the clock before it calls.
   Under the store's pause the step function takes the arrivals in and makes no task, and the load ends with
   `stalled`.
 
 The cases of `concurrent`'s age hold that it is read from the store's clock: under two schedules of a store clock
 that stands at one reading and then jumps once, by 9 and by 21.25 seconds, while the first events taken in still
 stand pending, the figure equals the jump, and a store clock that stands still gives an age of 0, which prints
-`reading`. Those schedules hold no second jump, so they hold the store's clock as the age's source and leave the
-maximum over the passes to the code and this entry.
+`reading`. A third schedule jumps twice, by 9 seconds and then by 12.25 more, while the first events still stand
+pending, and the figure is the greatest sample, 21.25 seconds, so a figure kept from the first sample that is
+above zero reads 9 there. On the binary's path the store's clock is the system's time behind the store's
+high-water mark: a forward step of the system's time during the run adds its size to the age, a backward step
+holds the clock at its mark, and the load refuses neither.
 
 Each figure holds for one run of its workload on the host and the disk the command runs on. `concurrent`'s figures
 hold for one worker in one process over a spool that holds the 300 arrivals before the first step; its age counts

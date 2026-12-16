@@ -252,8 +252,36 @@ mod sv_02_args_refused_line {
         }
     }
 
-    /// The closed list of environment names that `tod`'s sources read outside their test modules.
-    const NAMES: [&str; 1] = ["TMPDIR"];
+    /// `READS` pairs each permitted environment read outside test modules with its required file.
+    const READS: [(&str, &str); 1] = [("src/main.rs", "std::env::var_os(\"TMPDIR\")")];
+
+    /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
+    /// matches, and the count of each entry's matches in its file.
+    fn judged(found: &[(String, String)]) -> (Vec<String>, Vec<usize>) {
+        let (mut reads, mut counts) = (Vec::new(), vec![0; READS.len()]);
+        for (path, text) in found {
+            for (at, line) in outside_tests(text).lines().enumerate() {
+                let mut rest = line.to_owned();
+                for (count, (file, read)) in counts.iter_mut().zip(READS) {
+                    if path.ends_with(file) {
+                        *count += rest.matches(read).count();
+                        rest = rest.replace(read, "");
+                    }
+                }
+                let calls = [
+                    "env::var",
+                    "env::vars",
+                    "use std::env",
+                    "env::temp_dir",
+                    "env::home_dir",
+                ];
+                if calls.iter().any(|call| rest.contains(call)) {
+                    reads.push(format!("{path}:{at}: {line}"));
+                }
+            }
+        }
+        (reads, counts)
+    }
 
     #[test]
     fn the_sources_read_the_environment_by_the_closed_list_alone() {
@@ -267,33 +295,33 @@ mod sv_02_args_refused_line {
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
         );
-        let (mut reads, mut named) = (Vec::new(), std::collections::BTreeSet::new());
-        for (path, text) in &found {
-            let text = outside_tests(text);
-            for (at, line) in text.lines().enumerate() {
-                if ["env::var", "env::vars", "use std::env", "env::temp_dir"]
-                    .iter()
-                    .any(|call| line.contains(call))
-                {
-                    let mut rest = line.to_owned();
-                    for name in NAMES {
-                        let read = format!("std::env::var_os(\"{name}\")");
-                        if rest.contains(&read) {
-                            named.insert(name);
-                            rest = rest.replace(&read, "");
-                        }
-                    }
-                    if ["env::", "use std::env"]
-                        .iter()
-                        .any(|call| rest.contains(call))
-                    {
-                        reads.push(format!("{path}:{at}: {line}"));
-                    }
-                }
-            }
-        }
+        let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
-        assert_eq!(named, NAMES.into(), "each name of the list is read");
+        assert_eq!(counts, [1], "each read of the list stands once in its file");
+        let read = "std::env::var_os(\"TMPDIR\")";
+        let planted = [
+            (
+                "src/main.rs",
+                format!("fn main() {{ f({read}); }}\nfn g() {{ f({read}); }}\n"),
+            ),
+            (
+                "src/serve/args.rs",
+                format!("fn parse() {{ f({read}); }}\n"),
+            ),
+            (
+                "src/load.rs",
+                "fn h() { f(std::env::home_dir()); }\n".to_owned(),
+            ),
+        ];
+        let planted: Vec<(String, String)> = planted
+            .into_iter()
+            .map(|(path, text)| (path.to_owned(), text))
+            .collect();
+        let (reads, counts) = judged(&planted);
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(reads[0].starts_with("src/serve/args.rs"), "{reads:?}");
+        assert!(reads[1].starts_with("src/load.rs"), "{reads:?}");
+        assert_eq!(counts, [2], "a second read in its file counts");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -765,74 +793,6 @@ mod sv_16_the_peer_asks_twice {
         ];
         assert_eq!(named(&items), ["descriptors.rs"]);
         assert_eq!(named(&["descriptors::", "mod descriptors"]), ["lib.rs"]);
-        let manifest = include_str!("../Cargo.toml");
-        let tables: Vec<&str> = manifest
-            .split("[[")
-            .filter(|table| table.starts_with("bin]]") || table.starts_with("test]]"))
-            .filter(|table| {
-                [
-                    "name = \"serve",
-                    "name = \"shadow\"",
-                    "name = \"tod\"",
-                    "name = \"load\"",
-                ]
-                .iter()
-                .any(|name| table.contains(name))
-            })
-            .collect();
-        assert_eq!(
-            tables.len(),
-            6,
-            "the binary's table and the five tables of its cases"
-        );
-        assert!(
-            tables.iter().all(|table| !table.contains("runner-child")),
-            "{tables:?}"
-        );
-        let list = |text: &str| -> Vec<String> {
-            let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
-            let items = inner.split(',').map(|item| item.trim().trim_matches('"'));
-            items
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let section = manifest
-            .split("\n[features]\n")
-            .nth(1)
-            .expect("a features table");
-        let features: Vec<(String, Vec<String>)> = section
-            .lines()
-            .take_while(|line| !line.starts_with('['))
-            .filter_map(|line| line.split_once('='))
-            .map(|(name, items)| (name.trim().to_owned(), list(items)))
-            .collect();
-        let named = |feature: &str| features.iter().find(|(name, _)| name == feature);
-        let mut open = named("default").expect("the default features").1.clone();
-        for table in &tables {
-            let required = table
-                .lines()
-                .find_map(|line| line.strip_prefix("required-features ="));
-            open.extend(required.map(list).unwrap_or_default());
-        }
-        let mut reached = std::collections::BTreeSet::new();
-        while let Some(feature) = open.pop() {
-            if reached.insert(feature.clone()) {
-                open.extend(
-                    named(&feature)
-                        .map(|(_, items)| items.clone())
-                        .unwrap_or_default(),
-                );
-            }
-        }
-        assert!(
-            reached.contains("intake-spool") && reached.contains("dep:tod-host-os"),
-            "{reached:?}"
-        );
-        assert!(
-            !reached.contains("runner-child") && !reached.contains("dep:tod-runner-child"),
-            "a default build or a kept table reaches the child-process runner: {reached:?}"
-        );
     }
 
     #[test]
@@ -1100,13 +1060,24 @@ mod sv_19_the_step_reads_the_pause_first {
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
             &mut found,
         );
-        for call in [".pass()", ".take_in()"] {
+        let named = |text: &str, name: &str| {
+            let method = text.matches(&format!(".{name}()")).count();
+            let call = format!("::{name}");
+            let path = text.match_indices(&call).filter(|(at, call)| {
+                let next = text[at + call.len()..].chars().next();
+                !next.is_some_and(|next| next.is_alphanumeric() || next == '_')
+            });
+            method + path.count()
+        };
+        let planted = "w.pass(); Worker::pass(&mut w); let f = Worker::take_in; x::passed(); x::take_in_all();";
+        assert_eq!((named(planted, "pass"), named(planted, "take_in")), (2, 1));
+        for name in ["pass", "take_in"] {
             let sites: Vec<&str> = found
                 .iter()
-                .flat_map(|(path, text)| text.matches(call).map(move |_| path.as_str()))
+                .flat_map(|(path, text)| (0..named(text, name)).map(move |_| path.as_str()))
                 .collect();
-            assert_eq!(sites.len(), 1, "{call}: {sites:?}");
-            assert!(sites[0].ends_with("serve/run.rs"), "{call}: {sites:?}");
+            assert_eq!(sites.len(), 1, "{name}: {sites:?}");
+            assert!(sites[0].ends_with("serve/run.rs"), "{name}: {sites:?}");
         }
     }
 }

@@ -115,9 +115,14 @@ mod tests {
         use super::{LOAD_USAGE, Line, USAGE, line};
         use crate::load::Load;
 
-        for load in Load::ALL {
-            let words = args(&["load", load.name(), "--json"]);
-            assert_eq!(line(words), Ok(Line::Load(load)));
+        for (word, load) in [
+            ("burst", Load::Burst),
+            ("concurrent", Load::Concurrent),
+            ("growth", Load::Growth),
+            ("recovery", Load::Recovery),
+        ] {
+            let words = args(&["load", word, "--json"]);
+            assert_eq!(line(words), Ok(Line::Load(load)), "{word}");
         }
         let root = PathBuf::from("load");
         assert_eq!(

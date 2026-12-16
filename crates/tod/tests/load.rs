@@ -336,6 +336,7 @@ mod ld_3_one_line_and_status {
         for (load, parent) in [(Load::Recovery, &open), (Load::Burst, &file)] {
             let output = binary(&words(&["load", load.name(), "--json"]), parent, &cwd);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(output.stderr, b"", "{output:?}");
             let (line, value) = one_line(&output.stdout);
             let name = load.name();
             let expected =
@@ -354,16 +355,27 @@ mod ld_3_one_line_and_status {
             fs::create_dir(&long).expect("a long name");
         }
         fs::set_permissions(&long, Permissions::from_mode(0o1777)).expect("the mode is set");
-        let output = binary(&words(&["load", "recovery", "--json"]), &long, &cwd);
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let (line, _) = one_line(&output.stdout);
-        assert_eq!(
-            line, r#"{"v":1,"load":"recovery","figures":{},"error":"workload"}"#,
-            "a store path past the record store's bound fails the workload"
-        );
+        for load in [Load::Recovery, Load::Burst] {
+            let output = binary(&words(&["load", load.name(), "--json"]), &long, &cwd);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(output.stderr, b"", "{output:?}");
+            let (line, _) = one_line(&output.stdout);
+            let name = load.name();
+            assert_eq!(
+                line,
+                format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"workload"}}"#),
+                "a store path past the record store's bound fails the workload"
+            );
+        }
         let left = support::listing(&long);
-        assert_eq!(left.len(), 1, "the failed load's directory stays: {left:?}");
-        assert_eq!(mode(&long.join(&left[0].0)), 0o700, "{}", left[0].0);
+        assert_eq!(
+            left.len(),
+            2,
+            "each failed load's directory stays: {left:?}"
+        );
+        for (name, _) in &left {
+            assert_eq!(mode(&long.join(name)), 0o700, "{name}");
+        }
         let failed = load::within(&sticky, |dir| {
             fs::create_dir(dir.join("var")).expect("the root's var");
             fs::write(dir.join("var").join("tod"), b"a file").expect("a file at var/tod");
@@ -462,6 +474,7 @@ mod ld_4_private_directory {
             .output()
             .expect("the binary runs under its own umask");
         assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stderr, b"", "{output:?}");
         let (line, value) = one_line(&output.stdout);
         assert!(value.get("error").is_none(), "{line}");
         assert_eq!(value["figures"]["items"], 384, "{line}");
@@ -469,6 +482,68 @@ mod ld_4_private_directory {
             support::listing(&parent),
             [],
             "the directory is gone: {line}"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_relative_parent_takes_the_directory_beneath_it() {
+        let case = Case::new("load-relative");
+        let parent = at_mode(&case, "tmp", 0o1777);
+        let cwd = std::env::current_dir().expect("the working directory");
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(parent.strip_prefix("/").expect("an absolute parent"));
+        assert!(relative.is_relative(), "{relative:?}");
+        let made = load::within(&relative, |dir| {
+            assert_eq!(
+                support::listing(&parent).len(),
+                1,
+                "the directory stands beneath the parent"
+            );
+            Ok::<_, Word>(dir.to_path_buf())
+        });
+        let made = made.expect("the run measures");
+        assert!(made.is_absolute(), "{made:?}");
+        assert_eq!(support::listing(&parent), [], "the directory is gone");
+        case.finish();
+    }
+
+    #[test]
+    fn a_directory_under_a_set_group_id_parent_holds_mode_0700() {
+        let case = Case::new("load-setgid");
+        let parent = at_mode(&case, "tmp", 0o2700);
+        assert_eq!(
+            mode(&parent),
+            0o2700,
+            "the parent holds the set-group-id bit"
+        );
+        let failed: Result<(), Word> = load::within(&parent, |_| Err(Word::Workload));
+        assert_eq!(failed, Err(Word::Workload));
+        let listed = support::listing(&parent);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(mode(&parent.join(&listed[0].0)), 0o700, "{}", listed[0].0);
+        case.finish();
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_written_reads_status_1_and_one_line_on_standard_error() {
+        let case = Case::new("load-unwritten");
+        let cwd = at_mode(&case, "cwd", 0o700);
+        let file = case.root().join("file");
+        fs::write(&file, b"a file").expect("a file at TMPDIR");
+        let full = fs::OpenOptions::new().write(true).open("/dev/full");
+        let output = Command::new(env!("CARGO_BIN_EXE_tod"))
+            .args(["load", "burst", "--json"])
+            .env("TMPDIR", &file)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(full.expect("the full device"))
+            .output()
+            .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "tod load: standard output failed\n"
         );
         case.finish();
     }
@@ -519,10 +594,9 @@ mod ld_4_private_directory {
 
 mod ld_5_concurrent_ends_300_runs {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use tod::serve::layout::SPOOL;
-    use tod_core::ports::intake::Intake;
-    use tod_core::records::{DeliveryId, DeliveryKey, EventStatus};
+    use tod_core::records::{ContentHash, DeliveryId, DeliveryKey, EventStatus};
     use tod_intake_spool::IntakeSpool;
 
     fn set_up(case: &Case) -> support::StoreClock {
@@ -535,6 +609,12 @@ mod ld_5_concurrent_ends_300_runs {
     fn concurrent_leaves_300_events_handled_300_tasks_done_and_a_drained_spool() {
         let case = Case::new("load-concurrent");
         let clock = set_up(&case);
+        let layout = case.layout();
+        let spool = IntakeSpool::open(&layout.data.join(SPOOL)).expect("the spool opens");
+        let first = spool
+            .last(&support::source())
+            .expect("the spool's last position");
+        drop(spool);
         let figures = load::concurrent(case.root(), &load::host_clock());
         let line = load::line(Load::Concurrent, &figures);
         let figures = figures.expect("the runs end");
@@ -544,23 +624,27 @@ mod ld_5_concurrent_ends_300_runs {
             "{line}"
         );
         assert_eq!(figures[1], Figure::Count(300), "{line}");
-        let layout = case.layout();
         let records = support::open_records(&layout, &clock);
         support::ended(&records, load::ARRIVALS);
         let events = support::events(&records);
-        let mix = tod::mix::events(tod::footprint::SEED);
-        let keys: BTreeSet<DeliveryId> = mix[..load::ARRIVALS]
+        let (seed, mix) = (tod::footprint::SEED, tod::mix::events(tod::footprint::SEED));
+        let keys: BTreeMap<DeliveryId, ContentHash> = mix[..load::ARRIVALS]
             .iter()
             .map(|event| {
                 let key = DeliveryKey::new(&event.delivery_key).expect("a key");
-                DeliveryId::new(support::source(), key)
+                let payload = tod::mix::payload(seed, event.payload, event.len);
+                let id = DeliveryId::new(support::source(), key);
+                (id, ContentHash::of(&payload))
             })
             .collect();
-        let stored: BTreeSet<DeliveryId> = events
+        let stored: BTreeMap<DeliveryId, ContentHash> = events
             .iter()
-            .map(|event| event.delivery_id.clone())
+            .map(|event| (event.delivery_id.clone(), event.payload_hash))
             .collect();
-        assert_eq!(stored, keys, "each arrival is a mix event's delivery key");
+        assert_eq!(
+            stored, keys,
+            "each arrival is a mix event's delivery key with its payload"
+        );
         for event in &events {
             assert_eq!(event.kind.as_str(), load::KIND);
             assert_eq!(event.status, EventStatus::Handled);
@@ -568,18 +652,14 @@ mod ld_5_concurrent_ends_300_runs {
         }
         drop(records);
         let spool = IntakeSpool::open(&layout.data.join(SPOOL)).expect("the spool opens");
-        let read = spool
-            .read(&support::source(), tod_core::records::Position::START, 1)
-            .expect("the spool reads");
-        assert!(read.arrivals().is_empty(), "the spool is drained");
+        let last = spool
+            .last(&support::source())
+            .expect("the spool's last position");
         let acked = spool
             .acked(&support::source())
             .expect("the spool's acknowledgement");
-        assert_eq!(
-            read.position(),
-            acked,
-            "the acknowledgement covers every append"
-        );
+        assert_eq!(last.get() - first.get(), 300, "one append for each arrival");
+        assert_eq!(acked, last, "the acknowledgement covers every append");
         drop(spool);
         case.finish();
     }
@@ -639,13 +719,108 @@ mod ld_5_concurrent_ends_300_runs {
         let clock = set_up(&case);
         let still = store_clock(|_| START + 1_000);
         let figures = load::concurrent(case.root(), &still);
-        assert_eq!(figures, Ok(vec![Figure::Value(0.0), Figure::Count(300)]));
+        assert_eq!(figures, Err(Word::Reading));
         assert_eq!(
             load::line(Load::Concurrent, &figures),
             r#"{"v":1,"load":"concurrent","figures":{},"error":"reading"}"#,
             "an age of zero is no value above zero"
         );
         support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
+    }
+
+    #[test]
+    fn the_age_is_the_greatest_sample_of_two_jumps() {
+        let case = Case::new("load-two-jumps");
+        let clock = set_up(&case);
+        let at = START + 1_000;
+        let schedule = store_clock(move |reads| match reads {
+            0..100 => at,
+            100..200 => at + 9_000,
+            _ => at + 21_250,
+        });
+        let figures = load::concurrent(case.root(), &schedule);
+        assert_eq!(figures, Ok(vec![Figure::Value(21.25), Figure::Count(300)]));
+        support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
+    }
+
+    #[test]
+    fn a_root_that_holds_work_takes_no_append() {
+        let case = Case::new("load-used");
+        let clock = set_up(&case);
+        let ran = load::concurrent(case.root(), &load::host_clock());
+        assert!(ran.is_ok(), "{ran:?}");
+        let again = load::concurrent(case.root(), &load::host_clock());
+        assert_eq!(
+            again,
+            Err(Word::Workload),
+            "the root holds the first load's work"
+        );
+        support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
+        let case = Case::new("load-queued");
+        let clock = set_up(&case);
+        support::append(&case.layout(), &["queued"]);
+        let spool = IntakeSpool::open(&case.layout().data.join(SPOOL)).expect("the spool opens");
+        let last = spool
+            .last(&support::source())
+            .expect("the spool's last position");
+        drop(spool);
+        let queued = load::concurrent(case.root(), &load::host_clock());
+        assert_eq!(queued, Err(Word::Workload), "the spool holds a delivery");
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(support::events(&records).len(), 0);
+        assert_eq!(support::tasks(&records).len(), 0);
+        drop(records);
+        let spool = IntakeSpool::open(&case.layout().data.join(SPOOL)).expect("the spool opens");
+        assert_eq!(spool.last(&support::source()), Ok(last), "no append");
+        drop(spool);
+        case.finish();
+    }
+
+    #[test]
+    fn a_store_row_that_stays_unread_ends_the_load_as_workload() {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::{Budget, Cost, Scope};
+
+        let case = Case::new("load-unread");
+        let clock = set_up(&case);
+        let records = support::open_records(&case.layout(), &clock);
+        let mut row = Scope::store(Timestamp::from_millis(START));
+        row.budget = Budget::capped_at(Cost::from_billionths(1));
+        records
+            .commit(Transaction::new().put(Record::Scope(row), Expect::Absent))
+            .expect("the planted row");
+        drop(records);
+        let figures = load::concurrent(case.root(), &load::host_clock());
+        assert_eq!(figures, Err(Word::Workload));
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(
+            support::events(&records).len(),
+            0,
+            "no step takes an arrival in"
+        );
+        assert_eq!(support::tasks(&records).len(), 0);
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_directory_that_others_can_change_takes_no_run() {
+        let case = Case::new("load-open-dir");
+        let open = at_mode(&case, "open", 0o777);
+        assert!(matches!(load::open_on_host(&open), Err(Word::Workload)));
+        assert_eq!(load::growth(&open, 90), Err(Word::Workload));
+        assert_eq!(
+            support::listing(&open),
+            [],
+            "a refused directory takes no run"
+        );
+        let file = case.root().join("file");
+        fs::write(&file, b"a file").expect("a file as the directory");
+        assert_eq!(load::growth(&file, 90), Err(Word::Workload));
+        assert!(matches!(load::open_on_host(&file), Err(Word::Workload)));
         case.finish();
     }
 

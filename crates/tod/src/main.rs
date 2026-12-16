@@ -27,7 +27,10 @@ fn main() -> ExitCode {
             let line = load::run(name, &load::parent(std::env::var_os("TMPDIR")));
             match writeln!(out, "{line}").and_then(|()| out.flush()) {
                 Ok(()) => Exit::Ran,
-                Err(_) => Exit::Failed,
+                Err(_) => {
+                    let _ = writeln!(err, "tod load: standard output failed");
+                    Exit::Failed
+                }
             }
         }
         Ok(Line::Operator(command)) => match stores::open(command.root()) {

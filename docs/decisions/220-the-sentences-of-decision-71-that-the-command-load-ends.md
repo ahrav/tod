@@ -1,12 +1,17 @@
 # The sentences of decision 71 that the command load ends
 Area: Drills and loads
 
-The command `load` turns false three sentences of `71-the-binary-wires-four-in-memory-ports-beside-the-two-stores.md`.
+The command `load` turns false four sentences of `71-the-binary-wires-four-in-memory-ports-beside-the-two-stores.md`.
 Each is quoted and ends here; the landed file keeps its bytes.
 
+- "`main` parses the command line, opens the two stores through `stores::open`, builds `Ports` over them with the
+  core's in-memory clock, entropy, intake and destination, calls `operator::run` and converts its `Exit` once":
+  `main` reads the line through `cli::line`, which routes it to one of two arms. An operator line takes the path
+  that sentence names; a load line calls `load::run` and writes its line. `main` converts the one `Exit` of
+  either arm once.
 - "No command mints an id or opens the spool": `load concurrent` mints the ids of the service's set-up and of its
   worker from the host's clock and entropy and appends to the spool of the root it set up. The four operator
-  commands still mint no id and open no spool, and the binary opens no listener.
+  commands still draw no entropy, read no worker clock and open no spool, and the binary opens no listener.
 - "a store's path comes from the command line alone": an operator command's stores stand at the root its command
   line names, and a load's stores stand under the directory that `load::within` makes under `TMPDIR` or
   `/var/tmp`, which `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` states.
@@ -19,6 +24,9 @@ Each is quoted and ends here; the landed file keeps its bytes.
   `render` and the part of `load` that no feature gates build without the store features.
 
 The rustdoc of `operator::run` keeps its sentence "The fixed worker id is enough because no command claims a
-lease": `operator::run` takes a `cli::Command`, which holds the four operator commands alone, and none of them
-claims a lease. A load is a `cli::Line::Load` and never reaches `operator::run`; the drivers and the worker of the
-loads mint worker ids of their own.
+lease", by the lead's ruling on this ticket: the sentence is true of the type the function takes. `operator::run`
+takes a `cli::Command`, which holds the four operator commands alone, and none of them claims a lease;
+`load recovery` and `load concurrent` claim leases and never reach `operator::run`. A load is a
+`cli::Line::Load`. The burst and recovery drivers and the worker of `load concurrent` hold worker ids of their
+own; the footprint's run builds no kernel; and the step function's reader kernel holds a fixed id of its own and
+reads the store's scope row alone.

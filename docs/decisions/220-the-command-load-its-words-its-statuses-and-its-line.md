@@ -10,8 +10,8 @@ nothing on standard output and the usage line of `load` on standard error,
 `usage: tod load burst|concurrent|growth|recovery --json`; a name outside UTF-8 is such a line. Every other refused
 line ends at status 2 with the existing usage line, the deployment's line of `serve` among them.
 
-A load writes one line to standard output and nothing to standard error:
-`{"v":1,"load":NAME,"figures":{...}}`. `tod::load::line` prints it by hand, as the bench lines are printed, with
+A load writes one line to standard output and nothing to standard error, except where the write of that line
+fails: `{"v":1,"load":NAME,"figures":{...}}`. `tod::load::line` prints it by hand, as the bench lines are printed, with
 the figures in the order the load names them: `burst_intake` and `oldest_pending_age` for `burst`,
 `oldest_pending_age` and `runs` for `concurrent`, `hot_bytes`, `bytes_per_event` and `events` for `growth`, and
 `recovery_throughput` and `items` for `recovery`. A count prints as its decimal digits; a value prints by Rust's
@@ -23,11 +23,14 @@ than the load's names, prints `"figures":{}` and `"error":"reading"` in its plac
 - `directory`: making or removing the load's own directory, which `load::within` makes, failed.
 - `workload`: the workload, its run directory inside the load's directory, its set-up or a read of its store
   returned an error. The drivers return one text for every failure, so a failure to make or remove a driver's run
-  directory reads `workload`, and so does the same failure of `load concurrent`'s run directory.
-- `reading`: the bench's own acceptance refused the run's reading, or a value is not finite and above zero.
+  directory reads `workload`, and so does the same failure of `load concurrent`'s run directory, a directory
+  handed to `load::growth` or `load::open_on_host` that fails their check, a root that holds work ahead of
+  `load concurrent`'s first append, and a store row that stays unread through the last step of `load concurrent`.
+- `reading`: the bench's own acceptance refused the run's reading, a value is not finite and above zero, or
+  `load concurrent` read an age of 0.
 - `stalled`: `load concurrent` stopped stepping while its store held fewer than 300 events `Handled` and 300
-  tasks `Done`.
+  tasks `Done`, or before 300 of its steps answered a finished run.
 
 The status is 0 whenever the line was written, whatever its figures, and 1 where the write to standard output
-failed. The deployment's stress stage reads the figures of the last line, so a failed workload reads as empty
-figures with its word on a status of 0.
+failed, with the one line `tod load: standard output failed` on standard error. The deployment's stress stage
+reads the figures of the last line, so a failed workload reads as empty figures with its word on a status of 0.
