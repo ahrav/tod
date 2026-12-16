@@ -12,7 +12,7 @@ use tod_core::records::{
 use tod_core::verbs::{Settlement, Step, StepEnd};
 
 use super::{
-    CASE, Hooks, arrival, execute, one_arrival, passed, pump, run, scenario, taken, witness,
+    CASE, Hooks, arrival, execute, failed, one_arrival, passed, pump, run, scenario, taken, witness,
 };
 use crate::faults::{KIND_FIRED, KIND_STEP_CLOCK, Profile};
 use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb, hold};
@@ -20,6 +20,7 @@ use crate::report::{Failure, FailureId, Oracle, Report};
 use crate::roles::fixture::send_request;
 use crate::roles::{Did, Role, attempt, classify, fenced};
 use crate::scenarios::{Push, Scenario};
+use crate::search::{Reach, ensure};
 use crate::slot::{Attempt, Phase, SlotContext};
 use crate::world::testing::to;
 
@@ -384,10 +385,10 @@ fn seeds_of(digit: u8) -> impl Iterator<Item = u64> {
     (seed_of(digit)..SEARCH_BOUND).step_by(64)
 }
 
-/// The search form of `row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash`. The premise: a
-/// passing run of a seed aimed at `register_wait` whose episode 2 fires there and counts row 13 once.
-#[test]
-fn row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash_at_a_searched_seed() {
+/// One run of the scenario of `row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash`. The premise:
+/// a passing run whose episode 2 fires at the first holder's `register_wait` and counts row 13 once. The value
+/// is the report with the state of each task behind the run's last change.
+fn see_a_fenced_first_holder(seed: u64) -> Reach<(Report, Vec<TaskState>)> {
     let registers = Work {
         registers: When::Always,
         finish: When::Never,
@@ -397,25 +398,58 @@ fn row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash_at_a_searched
         claims: false,
         ..PLAIN
     };
-    let fenced = |seed: u64| {
-        let (report, states) = ended(working(vec![registers, given], &[2], false), seed);
-        let reached =
-            report.failure.is_none() && count(&report, witness::ROW_13_REGISTER_WAIT) == 1;
-        reached.then_some((report, states))
+    let (report, states) = ended(working(vec![registers, given], &[2], false), seed);
+    if let Some(text) = failed(&report) {
+        return Reach::Failed(text);
+    }
+    if count(&report, witness::ROW_13_REGISTER_WAIT) == 1 {
+        Reach::Reached((report, states))
+    } else {
+        Reach::Missed
+    }
+}
+
+/// The conclusion of `row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash`: row 9 counts nothing,
+/// whether the slot that was given the task finishes it or the first holder claims it back.
+fn judge_a_fenced_first_holder(
+    seed: u64,
+    (report, states): (Report, Vec<TaskState>),
+) -> Result<(), String> {
+    let counted = count(&report, witness::ROW_9);
+    ensure!(
+        counted == 0,
+        "seed {seed}: row 9 counts {counted} with the task as {states:?}"
+    );
+    Ok(())
+}
+
+const FENCED_FIRST_HOLDER: &str =
+    "episode 2 fires at the first holder's register_wait and counts row 13 once";
+
+/// The search form of `row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash`: the first aimed seed
+/// that reaches the premise in a run whose other slot finishes the task it was given.
+#[test]
+fn row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash_at_a_searched_seed() {
+    let finished = |seed: u64| {
+        let reached = see_a_fenced_first_holder(seed).reached()?;
+        (reached.1 == [TaskState::Done]).then_some(reached)
     };
-    let premise = "episode 2 fires at the first holder's register_wait and counts row 13 once";
-    let (seed, (report, states)) = crate::search::first_seed(seeds_of(2), premise, fenced);
-    assert_eq!(
-        states,
-        [TaskState::Done],
-        "seed {seed}: the other slot finishes the task it was given"
+    let premise = format!("{FENCED_FIRST_HOLDER}, and the other slot finishes the task");
+    let (seed, reached) = crate::search::first_seed(seeds_of(2), &premise, finished);
+    judge_a_fenced_first_holder(seed, reached).unwrap_or_else(|text| panic!("{text}"));
+}
+
+/// The sweep form of `row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash`.
+#[test]
+fn row_9_counts_no_takeover_from_a_first_holder_that_did_not_crash_at_every_seed_that_reaches_it() {
+    let seeds = 0..crate::search::bound(4096);
+    let swept = crate::search::sweep(
+        seeds,
+        FENCED_FIRST_HOLDER,
+        see_a_fenced_first_holder,
+        judge_a_fenced_first_holder,
     );
-    assert_eq!(
-        count(&report, witness::ROW_9),
-        0,
-        "seed {seed}: {}",
-        report.line()
-    );
+    swept.holds();
 }
 
 const SENDS: Work = Work {
@@ -560,125 +594,229 @@ fn a_lost_registration_reply_still_counts_the_durable_wait() {
     assert_eq!((on.digest(), on.witnesses), (off.digest(), off.witnesses));
 }
 
-/// The search form of `a_lost_registration_reply_still_counts_the_durable_wait`. The hooks count each commit
-/// of a `register_wait` that puts its wait, is granted `ApplyAndFail` and applies. The premise is such a
-/// commit in a passing run that counts two registrations and two premises of the registration rule.
-#[test]
-fn a_lost_registration_reply_still_counts_the_durable_wait_at_a_searched_seed() {
-    use crate::roles::waits::witness::ROW_5_REGISTER;
-    use crate::scenarios::tasks::{run_shape, run_shape_with};
-    use crate::scenarios::waits::{I3, I3_SHAPE};
-    const SEARCH_BOUND: u64 = 4096;
-    let lost_reply = |seed: u64| {
-        let (mut hooks, cell) = super::run_handle();
-        let armed: Arc<Mutex<Vec<SlotId>>> = Arc::default();
-        let lost = Arc::new(AtomicU64::new(0));
-        let puts_a_wait = |call: &Call| matches!(&call.keys, Keys::Puts(puts) if puts.iter().any(|key| matches!(key, Key::Wait(_))));
-        let arms = Arc::clone(&armed);
-        hooks.grant = Some(Box::new(move |slot, call: &Call, grant| {
-            let mut armed = hold(&arms, "armed");
-            armed.retain(|held| *held != slot);
-            if grant == Grant::ApplyAndFail && puts_a_wait(call) {
-                armed.push(slot);
-            }
-        }));
-        let counted = Arc::clone(&lost);
-        hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, _| {
-            let run = hold(&cell, "run").upgrade().expect("the run stands");
-            let verb = run.core().flights.get(&slot).map(|f| f.mark.verb.clone());
-            let registers = matches!(verb, Some(Verb::RegisterWait(_)));
-            let armed = hold(&armed, "armed").contains(&slot);
-            if armed && registers && puts_a_wait(call) && *outcome == Outcome::Done {
-                counted.fetch_add(1, Ordering::Relaxed);
-            }
-        }));
-        // The oracle switch moves no witness, so the search runs with the oracle off and judges a candidate
-        // once.
-        let off = run_shape_with(&I3_SHAPE, I3, seed, Oracle::Off, hooks);
-        let candidate = off.failure.is_none()
-            && lost.load(Ordering::Relaxed) > 0
-            && count(&off, ROW_5_REGISTER) == 2;
-        let on = candidate.then(|| run_shape(&I3_SHAPE, I3, seed, Oracle::On))?;
-        (on.failure.is_none() && premises(&on, "registration") == 2).then_some(on)
-    };
-    let premise = "a registration whose applied commit lost its reply, in a run that counts two";
-    let (seed, on) = crate::search::first_seed(0..SEARCH_BOUND, premise, lost_reply);
-    let off = run_shape(&I3_SHAPE, I3, seed, Oracle::Off);
-    passed(&on);
-    passed(&off);
-    assert_eq!(premises(&on, "registration"), 2, "seed {seed}");
-    assert_eq!(count(&on, ROW_5_REGISTER), 2, "seed {seed}");
-    assert_eq!(
-        (on.digest(), on.witnesses),
-        (off.digest(), off.witnesses),
-        "seed {seed}"
-    );
+/// What the hooks of `see_a_lost_registration_reply` counted: the applied commits of a `register_wait` that
+/// create its wait with a completion pending at the verb's start, and those of them that the fault plan
+/// granted `ApplyAndFail`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Registered {
+    durable: u64,
+    lost: u64,
 }
 
-/// The search form of the seed list's entry 1351, which failed `sim::i3::` by I6.c and I6.d with the lease's
-/// fence taken out of the kernel's further look. The premise: a `register_wait` or `commit_step` in flight,
-/// behind its first applied commit, sends a commit that puts a wait the store already holds, the further
-/// look's settlement, while the stored token of the lease's task differs from the lease's. The kernel's fence
-/// refuses that commit, and the run passes.
-#[test]
-fn a_further_look_under_a_lost_lease_is_fenced_at_a_searched_seed() {
-    use tod_core::ports::record_store::CommitError;
-
+/// One run of `sim::i3::` with the oracle off. The premise: a passing run in which a `register_wait` that
+/// starts with a completion pending creates its wait in a commit that applies and loses its reply.
+fn see_a_lost_registration_reply(seed: u64) -> Reach<(Report, Registered)> {
     use crate::scenarios::tasks::run_shape_with;
     use crate::scenarios::waits::{I3, I3_SHAPE};
-    const SEARCH_BOUND: u64 = 8192;
-    let stale_look = |seed: u64| {
-        let (mut hooks, cell) = super::run_handle();
-        let sent: Arc<Mutex<Option<(SlotId, TaskId)>>> = Arc::default();
-        let outcomes: Arc<Mutex<Vec<(TaskId, Outcome)>>> = Arc::default();
-        let (run_at_grant, sends) = (Arc::clone(&cell), Arc::clone(&sent));
-        hooks.grant = Some(Box::new(move |slot, call: &Call, grant| {
-            let run = hold(&run_at_grant, "run")
-                .upgrade()
-                .expect("the run stands");
-            // A commit behind the verb's first applied commit is a further look's.
-            let flight = run
-                .core()
-                .flights
-                .get(&slot)
-                .map(|f| (f.mark.clone(), f.has_applied));
-            let looks =
-                |verb: &Verb| matches!(verb, Verb::RegisterWait(_) | Verb::CommitStep { .. });
-            let mark = flight.filter(|(mark, applied)| *applied && looks(&mark.verb));
-            let lease = mark.and_then(|(mark, _)| mark.lease);
-            let (Some(lease), Keys::Puts(puts)) = (lease, &call.keys) else {
-                return;
-            };
-            let stored =
-                |key: &&Key| matches!(key, Key::Wait(_)) && run.world.stored(key).is_some();
-            let token = run.world.task(lease.task).map(|task| task.fencing_token);
-            let reaches = matches!(grant, Grant::Proceed | Grant::ApplyAndFail);
-            if reaches && puts.iter().any(|key| stored(&key)) && token != Some(lease.token) {
-                *hold(&sends, "sent") = Some((slot, lease.task));
-            }
-        }));
-        let seen = Arc::clone(&outcomes);
-        hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, _| {
-            let sent = hold(&sent, "sent").take_if(|(from, _)| *from == slot);
-            if let (Some((_, task)), Method::Commit) = (sent, call.method) {
-                hold(&seen, "outcomes").push((task, outcome.clone()));
-            }
-        }));
-        let report = run_shape_with(&I3_SHAPE, I3, seed, Oracle::On, hooks);
-        let outcomes = std::mem::take(&mut *hold(&outcomes, "outcomes"));
-        (!outcomes.is_empty()).then_some((report, outcomes))
+    let (mut hooks, cell) = super::run_handle();
+    // The slots whose commit in flight creates the wait of their `register_wait`, each with whether its
+    // grant loses the reply.
+    let creating: Arc<Mutex<Vec<(SlotId, bool)>>> = Arc::default();
+    let counts: Arc<Mutex<Registered>> = Arc::default();
+    let (creates, at_grant) = (Arc::clone(&creating), Arc::clone(&cell));
+    hooks.grant = Some(Box::new(move |slot, call: &Call, grant| {
+        let run = hold(&at_grant, "run").upgrade().expect("the run stands");
+        let verb = run.core().flights.get(&slot).map(|f| f.mark.verb.clone());
+        let mut creating = hold(&creates, "creating");
+        creating.retain(|(held, _)| *held != slot);
+        let (Some(Verb::RegisterWait(id)), Keys::Puts(puts)) = (verb, &call.keys) else {
+            return;
+        };
+        let key = Key::Wait(id);
+        if puts.contains(&key) && run.world.stored(&key).is_none() {
+            creating.push((slot, grant == Grant::ApplyAndFail));
+        }
+    }));
+    let counted = Arc::clone(&counts);
+    hooks.watch = Some(Box::new(move |slot, _: &Call, outcome, _| {
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        let mut creating = hold(&creating, "creating");
+        let Some(at) = creating.iter().position(|(held, _)| *held == slot) else {
+            return;
+        };
+        let (_, lost) = creating.remove(at);
+        let pending = run.core().flights.get(&slot).map(|f| f.pending_completion);
+        if *outcome == Outcome::Done && pending == Some(true) {
+            let mut counted = hold(&counted, "counts");
+            counted.durable += 1;
+            counted.lost += u64::from(lost);
+        }
+    }));
+    // The oracle switch moves no witness, so the premise is read with the oracle off.
+    let off = run_shape_with(&I3_SHAPE, I3, seed, Oracle::Off, hooks);
+    if let Some(text) = failed(&off) {
+        return Reach::Failed(text);
+    }
+    let registered = *hold(&counts, "counts");
+    if registered.lost > 0 {
+        Reach::Reached((off, registered))
+    } else {
+        Reach::Missed
+    }
+}
+
+/// The conclusion of `a_lost_registration_reply_still_counts_the_durable_wait` over the run `off` of the
+/// premise: the run passes with the oracle on, row 5 counts each registration the hooks counted, the one
+/// with its reply lost among them, each count has its premise of the registration rule, and the oracle
+/// switch moves neither the digest nor a witness.
+fn judge_a_lost_registration_reply(
+    seed: u64,
+    (off, registered): (Report, Registered),
+) -> Result<(), String> {
+    use crate::roles::waits::witness::ROW_5_REGISTER;
+    use crate::scenarios::tasks::run_shape;
+    use crate::scenarios::waits::{I3, I3_SHAPE};
+    let on = run_shape(&I3_SHAPE, I3, seed, Oracle::On);
+    let text = failed(&on).unwrap_or_default();
+    ensure!(
+        on.failure.is_none(),
+        "seed {seed}: the oracle fails the run: {text}"
+    );
+    let (premises, counted) = (premises(&on, "registration"), count(&on, ROW_5_REGISTER));
+    ensure!(
+        counted == registered.durable,
+        "seed {seed}: row 5 counts {counted} of the {} durable registrations, {} of them with a lost reply",
+        registered.durable,
+        registered.lost
+    );
+    ensure!(
+        premises == counted,
+        "seed {seed}: {premises} premises of the registration rule against {counted} counts of row 5"
+    );
+    ensure!(
+        (on.digest(), &on.witnesses) == (off.digest(), &off.witnesses),
+        "seed {seed}: the oracle switch moves the digest or a witness"
+    );
+    Ok(())
+}
+
+const LOST_REGISTRATION_REPLY: &str =
+    "a registration with a pending completion whose applied commit lost its reply";
+
+/// The search form of `a_lost_registration_reply_still_counts_the_durable_wait`: the first seed that reaches
+/// the premise in a run with two durable registrations.
+#[test]
+fn a_lost_registration_reply_still_counts_the_durable_wait_at_a_searched_seed() {
+    const SEARCH_BOUND: u64 = 4096;
+    let registers_two = |seed: u64| {
+        let reached = see_a_lost_registration_reply(seed).reached()?;
+        (reached.1.durable == 2).then_some(reached)
     };
-    let premise = "a further look's settlement commit sent under a lost lease";
-    let (seed, (report, outcomes)) =
-        crate::search::first_seed(0..SEARCH_BOUND, premise, stale_look);
+    let premise = format!("{LOST_REGISTRATION_REPLY}, in a run with two such registrations");
+    let (seed, reached) = crate::search::first_seed(0..SEARCH_BOUND, &premise, registers_two);
+    judge_a_lost_registration_reply(seed, reached).unwrap_or_else(|text| panic!("{text}"));
+}
+
+/// The sweep form of `a_lost_registration_reply_still_counts_the_durable_wait`.
+#[test]
+fn a_lost_registration_reply_still_counts_the_durable_wait_at_every_seed_that_reaches_it() {
+    let seeds = 0..crate::search::bound(4096);
+    let swept = crate::search::sweep(
+        seeds,
+        LOST_REGISTRATION_REPLY,
+        see_a_lost_registration_reply,
+        judge_a_lost_registration_reply,
+    );
+    swept.runs_pass();
+    swept.holds();
+}
+
+/// One run of `sim::i3::` with the oracle on. The premise: a `register_wait` or `commit_step` in flight,
+/// behind its first applied commit, sends a commit that puts a wait the store already holds, the further
+/// look's settlement, while the stored token of the lease's task differs from the lease's. The value is the
+/// report with the outcome of each such commit.
+fn see_a_stale_further_look(seed: u64) -> Reach<(Report, Vec<(TaskId, Outcome)>)> {
+    use crate::scenarios::tasks::run_shape_with;
+    use crate::scenarios::waits::{I3, I3_SHAPE};
+    let (mut hooks, cell) = super::run_handle();
+    let sent: Arc<Mutex<Option<(SlotId, TaskId)>>> = Arc::default();
+    let outcomes: Arc<Mutex<Vec<(TaskId, Outcome)>>> = Arc::default();
+    let (run_at_grant, sends) = (Arc::clone(&cell), Arc::clone(&sent));
+    hooks.grant = Some(Box::new(move |slot, call: &Call, grant| {
+        let run = hold(&run_at_grant, "run")
+            .upgrade()
+            .expect("the run stands");
+        // A commit behind the verb's first applied commit is a further look's.
+        let flight = run
+            .core()
+            .flights
+            .get(&slot)
+            .map(|f| (f.mark.clone(), f.has_applied));
+        let looks = |verb: &Verb| matches!(verb, Verb::RegisterWait(_) | Verb::CommitStep { .. });
+        let mark = flight.filter(|(mark, applied)| *applied && looks(&mark.verb));
+        let lease = mark.and_then(|(mark, _)| mark.lease);
+        let (Some(lease), Keys::Puts(puts)) = (lease, &call.keys) else {
+            return;
+        };
+        let stored = |key: &&Key| matches!(key, Key::Wait(_)) && run.world.stored(key).is_some();
+        let token = run.world.task(lease.task).map(|task| task.fencing_token);
+        let reaches = matches!(grant, Grant::Proceed | Grant::ApplyAndFail);
+        if reaches && puts.iter().any(|key| stored(&key)) && token != Some(lease.token) {
+            *hold(&sends, "sent") = Some((slot, lease.task));
+        }
+    }));
+    let seen = Arc::clone(&outcomes);
+    hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, _| {
+        let sent = hold(&sent, "sent").take_if(|(from, _)| *from == slot);
+        if let (Some((_, task)), Method::Commit) = (sent, call.method) {
+            hold(&seen, "outcomes").push((task, outcome.clone()));
+        }
+    }));
+    let report = run_shape_with(&I3_SHAPE, I3, seed, Oracle::On, hooks);
+    let outcomes = std::mem::take(&mut *hold(&outcomes, "outcomes"));
+    match (outcomes.is_empty(), failed(&report)) {
+        (false, _) => Reach::Reached((report, outcomes)),
+        (true, Some(text)) => Reach::Failed(text),
+        (true, None) => Reach::Missed,
+    }
+}
+
+/// The conclusion for the seed list's entry 1351: the lease's fence refuses each further look's commit that
+/// the premise names, and the run passes.
+fn judge_a_stale_further_look(
+    seed: u64,
+    (report, outcomes): (Report, Vec<(TaskId, Outcome)>),
+) -> Result<(), String> {
+    use tod_core::ports::record_store::CommitError;
     for (task, outcome) in outcomes {
-        assert_eq!(
-            outcome,
-            Outcome::Refused(CommitError::Fenced(task)),
-            "seed {seed}: the lease's fence refuses the look's commit"
+        ensure!(
+            outcome == Outcome::Refused(CommitError::Fenced(task)),
+            "seed {seed}: the look's commit under a lost lease ends as {outcome:?}"
         );
     }
-    passed(&report);
+    let text = failed(&report).unwrap_or_default();
+    ensure!(
+        report.failure.is_none(),
+        "seed {seed}: the run fails: {text}"
+    );
+    Ok(())
+}
+
+const STALE_FURTHER_LOOK: &str = "a further look's settlement commit sent under a lost lease";
+
+/// The search form of the seed list's entry 1351, which failed `sim::i3::` by I6.c and I6.d with the lease's
+/// fence taken out of the kernel's further look.
+#[test]
+fn a_further_look_under_a_lost_lease_is_fenced_at_a_searched_seed() {
+    const SEARCH_BOUND: u64 = 8192;
+    let stale_look = |seed: u64| see_a_stale_further_look(seed).reached();
+    let (seed, reached) =
+        crate::search::first_seed(0..SEARCH_BOUND, STALE_FURTHER_LOOK, stale_look);
+    judge_a_stale_further_look(seed, reached).unwrap_or_else(|text| panic!("{text}"));
+}
+
+/// The sweep form of the seed list's entry 1351.
+#[test]
+fn a_further_look_under_a_lost_lease_is_fenced_at_every_seed_that_reaches_it() {
+    let seeds = 0..crate::search::bound(8192);
+    let swept = crate::search::sweep(
+        seeds,
+        STALE_FURTHER_LOOK,
+        see_a_stale_further_look,
+        judge_a_stale_further_look,
+    );
+    swept.runs_pass();
+    swept.holds();
 }
 
 fn puts_wait(call: &Call) -> bool {
@@ -1443,10 +1581,9 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
     );
 }
 
-/// The search form of `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`. The premise: a passing
-/// run of a seed aimed at `register_wait` whose episode 2 fires on the kernel's own expiry.
-#[test]
-fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_seed() {
+/// The scenario of `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`: with `edited`, the
+/// registering worker first stretches the stored expiry of its lease's task out of its slot clock's reach.
+fn stretched(edited: bool) -> Scenario {
     let far = Timestamp::from_millis(1 << 50);
     let stretch = move |ctx: &mut SlotContext| {
         let (task, version) = stored_task(ctx)?;
@@ -1459,30 +1596,73 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
         }
         None
     };
-    let scenario = move |edited: bool| {
-        let mut scenario = working(vec![IDLE, IDLE], &[2], false);
-        let registers = worker(REGISTERS);
-        scenario.slots[0][1] = if edited {
-            behind(stretch, registers)
-        } else {
-            registers
-        };
-        scenario
+    let mut scenario = working(vec![IDLE, IDLE], &[2], false);
+    let registers = worker(REGISTERS);
+    scenario.slots[0][1] = if edited {
+        behind(stretch, registers)
+    } else {
+        registers
     };
-    let armed = |seed: u64| {
-        let stored = run(scenario(false), CASE, seed, Oracle::On);
-        (stored.failure.is_none() && fired(&stored) == Some(2)).then_some(())
-    };
-    let premise = "the kernel's own expiry arms episode 2 at register_wait";
-    let (seed, ()) = crate::search::first_seed(seeds_of(2), premise, armed);
-    let edited = run(scenario(true), CASE, seed, Oracle::On);
-    passed(&edited);
-    assert_eq!(fired(&edited), None, "seed {seed}: {}", edited.line());
-    assert_eq!(
-        count(&edited, witness::ROW_13_REGISTER_WAIT),
-        0,
-        "seed {seed}"
+    scenario
+}
+
+/// One run of the unedited scenario. The premise: a passing run whose episode 2 fires on the kernel's own
+/// expiry.
+fn see_an_armed_episode_2(seed: u64) -> Reach<()> {
+    let stored = run(stretched(false), CASE, seed, Oracle::On);
+    if let Some(text) = failed(&stored) {
+        return Reach::Failed(text);
+    }
+    if fired(&stored) == Some(2) {
+        Reach::Reached(())
+    } else {
+        Reach::Missed
+    }
+}
+
+/// The conclusion of `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`: with the stored expiry
+/// stretched, the run passes, no episode fires and row 13 counts nothing.
+fn judge_a_stretched_expiry(seed: u64, (): ()) -> Result<(), String> {
+    let edited = run(stretched(true), CASE, seed, Oracle::On);
+    let text = failed(&edited).unwrap_or_default();
+    ensure!(
+        edited.failure.is_none(),
+        "seed {seed}: the edited run fails: {text}"
     );
+    let episode = fired(&edited);
+    ensure!(
+        episode.is_none(),
+        "seed {seed}: episode {episode:?} fires in the edited run"
+    );
+    let counted = count(&edited, witness::ROW_13_REGISTER_WAIT);
+    ensure!(
+        counted == 0,
+        "seed {seed}: row 13 counts {counted} in the edited run"
+    );
+    Ok(())
+}
+
+const ARMED_EPISODE_2: &str = "the kernel's own expiry arms episode 2 at register_wait";
+
+/// The search form of `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`.
+#[test]
+fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_seed() {
+    let armed = |seed: u64| see_an_armed_episode_2(seed).reached();
+    let (seed, ()) = crate::search::first_seed(seeds_of(2), ARMED_EPISODE_2, armed);
+    judge_a_stretched_expiry(seed, ()).unwrap_or_else(|text| panic!("{text}"));
+}
+
+/// The sweep form of `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`.
+#[test]
+fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_every_seed_that_reaches_it() {
+    let seeds = 0..crate::search::bound(4096);
+    let swept = crate::search::sweep(
+        seeds,
+        ARMED_EPISODE_2,
+        see_an_armed_episode_2,
+        judge_a_stretched_expiry,
+    );
+    swept.holds();
 }
 
 #[test]

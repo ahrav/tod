@@ -157,6 +157,8 @@ mod witness {
     use tod_sim::report::Oracle;
     use tod_sim::roles::intake::{PROBE_FAILURE_STORED, ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
 
+    use crate::search::{Reach, ensure};
+
     /// A9's list for this file: rows 1 and 8 of decision 12 with two counters each, row 7, a failed store read
     /// inside `intake`, a failed source read, a failed acknowledgement, and an acknowledgement lost after its
     /// commit that a later `intake` makes again; beside them, five profile items of the first case: a crash
@@ -259,45 +261,82 @@ mod witness {
         }
     }
 
-    /// The search form of `i1_crashes_before_ack_and_recovers_at_seed_1761`: the first seed below
-    /// `SEARCH_BOUND` at which I1 passes and counts one crash between an `intake` commit and its `ack`, one
-    /// acknowledgement made again, no failed acknowledgement and no applied commit answered `Unavailable`.
-    #[test]
-    fn i1_crashes_before_ack_and_recovers_at_a_searched_seed() {
-        const SEARCH_BOUND: u64 = 16_384;
+    /// The witnesses of an acknowledgement lost for another cause than a crash.
+    const LOST: [&str; 2] = [FAILED_ACK, tod_sim::engine::witness::APPLIED_UNAVAILABLE];
+
+    /// One run of case I1 with the oracle off. The premise: a passing run that counts one crash between an
+    /// `intake` commit and its `ack`, no failed acknowledgement and no applied commit answered `Unavailable`.
+    /// The value is the run's witnesses.
+    fn see_a_crash_before_ack(seed: u64) -> Reach<tod_sim::report::Counts> {
         let cases = crate::cases();
         let case = cases
             .iter()
             .find(|case| case.name == tod_sim::scenarios::burst::I1);
         let case = case.expect("a case of the burst scenario");
-        let lost = [FAILED_ACK, tod_sim::engine::witness::APPLIED_UNAVAILABLE];
-        let recovers = |seed: u64| {
-            let off = (case.run)(seed, Oracle::Off);
-            let count = |item: &&str| off.witnesses.get(*item).copied().unwrap_or(0);
-            let reached = off.failure.is_none()
-                && [CRASH_BEFORE_ACK, ACK_AGAIN]
-                    .iter()
-                    .all(|item| count(item) == 1)
-                && lost.iter().all(|item| count(item) == 0);
-            reached.then_some(())
-        };
-        let premise =
-            "one crash between an intake commit and its ack, made again by a later intake";
-        let (seed, ()) = crate::search::first_seed(0..SEARCH_BOUND, premise, recovers);
-        let report = tod_sim::report::run_case(
-            &cases,
+        let off = (case.run)(seed, Oracle::Off);
+        if let Some(failure) = &off.failure {
+            return Reach::Failed(failure.id.to_string());
+        }
+        let count = |item: &&str| off.witnesses.get(*item).copied().unwrap_or(0);
+        if count(&CRASH_BEFORE_ACK) == 1 && LOST.iter().all(|item| count(item) == 0) {
+            Reach::Reached(off.witnesses)
+        } else {
+            Reach::Missed
+        }
+    }
+
+    /// The conclusion of `i1_crashes_before_ack_and_recovers_at_seed_1761`: the case passes with the oracle
+    /// on, whose end condition reads every pushed arrival as acknowledged, and counts the witnesses of the
+    /// run with the oracle off.
+    fn judge_a_crash_before_ack(seed: u64, off: tod_sim::report::Counts) -> Result<(), String> {
+        let mut text = Vec::new();
+        let ran = tod_sim::report::run_case(
+            &crate::cases(),
             tod_sim::scenarios::burst::I1,
             Ok(seed),
-            &mut std::io::stderr(),
-        )
-        .unwrap_or_else(|text| panic!("{text}"));
-        for item in [CRASH_BEFORE_ACK, ACK_AGAIN] {
-            assert_eq!(report.witnesses.get(item), Some(&1), "seed {seed}: {item}");
-        }
-        for item in lost {
-            let counted = report.witnesses.get(item).copied().unwrap_or(0);
-            assert_eq!(counted, 0, "seed {seed}: {item}");
-        }
+            &mut text,
+        );
+        let report = ran.map_err(|text| {
+            let first = text.lines().nth(1).unwrap_or_default();
+            format!("seed {seed}: the case fails with the oracle on: {first}")
+        })?;
+        ensure!(
+            report.witnesses == off,
+            "seed {seed}: the oracle switch moves a witness"
+        );
+        Ok(())
+    }
+
+    const CRASH_BEFORE_ACK_RECOVERS: &str =
+        "one crash between an intake commit and its ack, and no acknowledgement lost another way";
+
+    /// The search form of `i1_crashes_before_ack_and_recovers_at_seed_1761`: the first seed that reaches the
+    /// premise in a run whose later `intake` makes the acknowledgement again.
+    #[test]
+    fn i1_crashes_before_ack_and_recovers_at_a_searched_seed() {
+        const SEARCH_BOUND: u64 = 16_384;
+        let recovers = |seed: u64| {
+            let off = see_a_crash_before_ack(seed).reached()?;
+            (off.get(ACK_AGAIN) == Some(&1)).then_some(off)
+        };
+        let premise = format!("{CRASH_BEFORE_ACK_RECOVERS}, made again by a later intake");
+        let (seed, off) = crate::search::first_seed(0..SEARCH_BOUND, &premise, recovers);
+        judge_a_crash_before_ack(seed, off).unwrap_or_else(|text| panic!("{text}"));
+    }
+
+    /// The sweep form of `i1_crashes_before_ack_and_recovers_at_seed_1761`, over both ways the lost
+    /// acknowledgement is made: again by a later `intake`, or by the acknowledgement of a later chunk.
+    #[test]
+    fn i1_crashes_before_ack_and_recovers_at_every_seed_that_reaches_it() {
+        let seeds = 0..crate::search::bound(4096);
+        let swept = crate::search::sweep(
+            seeds,
+            CRASH_BEFORE_ACK_RECOVERS,
+            see_a_crash_before_ack,
+            judge_a_crash_before_ack,
+        );
+        swept.runs_pass();
+        swept.holds();
     }
 
     /// Case I5 alone reaches each item of `I5_PROFILE` somewhere in seeds 0 to 63: the witnesses of rows 7 and 8

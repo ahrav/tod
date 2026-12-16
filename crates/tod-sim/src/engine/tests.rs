@@ -18,6 +18,7 @@ use crate::roles::fixture::send_request;
 use crate::roles::intake::Pump;
 use crate::roles::{Did, Role, attempt, classify};
 use crate::scenarios::{Push, Scenario};
+use crate::search::{Reach, ensure};
 use crate::slot::{Attempt, Phase, SlotContext};
 use crate::world::testing::{arrival, fixture, source, to};
 
@@ -137,6 +138,13 @@ fn passed(report: &Report) {
         "{}",
         report.failure_text().unwrap_or_default()
     );
+}
+
+/// The id of a failed run's failure with the first line of its detail.
+fn failed(report: &Report) -> Option<String> {
+    let failure = report.failure.as_ref()?;
+    let detail = failure.detail.lines().next().unwrap_or_default();
+    Some(format!("{}: {detail}", failure.id))
 }
 
 #[test]
@@ -490,6 +498,9 @@ struct NestedStep {
     host: Option<(SlotId, Method)>,
     /// Whether the read fault the nested step armed stands behind the outer verb.
     armed: Option<bool>,
+    /// Whether the fault plan granted slot 0 other than `Proceed` at the hosting call or behind it, inside the
+    /// outer verb.
+    faulted: bool,
 }
 
 /// Slot 0 runs one `intake`; slot 1's step, nested inside it, takes a snapshot, arms a read fault and, with
@@ -500,6 +511,7 @@ fn nested_step(seed: u64, fail: bool) -> NestedStep {
 
     let snapshots = Arc::new(Mutex::new(Vec::new()));
     let inside = Arc::new(AtomicBool::new(false));
+    let within = Arc::clone(&inside);
     let armed = Arc::new(Mutex::new(None));
     let (mark, behind) = (Arc::clone(&inside), Arc::clone(&snapshots));
     let left = Arc::clone(&armed);
@@ -546,10 +558,23 @@ fn nested_step(seed: u64, fail: bool) -> NestedStep {
         })
     });
     let case = scenario(vec![vec![outer], vec![nested]], arrivals(4));
+    let faulted = Arc::new(AtomicBool::new(false));
+    let (cut, hosted_by, taken) = (
+        Arc::clone(&faulted),
+        Arc::clone(&within),
+        Arc::clone(&snapshots),
+    );
     let hooks = Hooks {
         forced: Some(Box::new(move |slot, call: &Call| {
             hold(&calls, "calls").push((slot, call.method));
             None
+        })),
+        // The engine runs a nested step ahead of this hook, so the hosting call's own grant is read here.
+        grant: Some(Box::new(move |slot, _: &Call, grant| {
+            let behind = hosted_by.load(Ordering::Relaxed) && hold(&taken, "snapshots").len() == 1;
+            if slot == SlotId(0) && behind && grant != crate::ports::Grant::Proceed {
+                cut.store(true, Ordering::Relaxed);
+            }
         })),
         ..Hooks::default()
     };
@@ -559,35 +584,44 @@ fn nested_step(seed: u64, fail: bool) -> NestedStep {
         snapshots: std::mem::take(&mut *hold(&snapshots, "snapshots")),
         host: *hold(&host, "host"),
         armed: *hold(&armed, "armed"),
+        faulted: faulted.load(Ordering::Relaxed),
     }
 }
 
 /// The assertions of one nested step that ran inside the outer call `hosting`.
-fn judge_nested_step(seed: u64, hosting: Method, fail: bool, seen: &NestedStep) {
-    assert_eq!(
-        seen.failure,
-        fail.then_some(FailureId::UnclassifiedError),
-        "seed {seed}"
+fn judge_nested_step(
+    seed: u64,
+    hosting: Method,
+    fail: bool,
+    seen: &NestedStep,
+) -> Result<(), String> {
+    let at = format!("seed {seed}, {hosting:?}, nested failure = {fail}");
+    ensure!(
+        seen.failure == fail.then_some(FailureId::UnclassifiedError),
+        "{at}: the run ends as {:?}",
+        seen.failure
     );
     let [at_failure, after_outer] = seen.snapshots.as_slice() else {
-        panic!("seed {seed}: expected snapshots inside and after the outer call");
+        return Err(format!(
+            "{at}: expected snapshots inside and after the outer call, {} stand",
+            seen.snapshots.len()
+        ));
     };
-    assert_eq!(
-        at_failure == after_outer,
-        fail,
-        "seed {seed}: nested failure = {fail}"
+    ensure!(
+        (at_failure == after_outer) == fail,
+        "{at}: whether the outer call left the world as the nested step saw it"
     );
-    assert_eq!(
-        seen.host,
-        Some((SlotId(0), hosting)),
-        "seed {seed}: the outer call that the nested step runs inside"
+    ensure!(
+        seen.host == Some((SlotId(0), hosting)),
+        "{at}: the outer call that the nested step runs inside: {:?}",
+        seen.host
     );
-    assert_eq!(
-        seen.armed,
-        Some(fail || hosting != Method::Read),
-        "seed {seed}, nested failure = {fail}: whether the read fault armed inside the outer call \
-         stands behind the outer verb"
+    ensure!(
+        seen.armed == Some(fail || hosting != Method::Read),
+        "{at}: whether the read fault armed inside the outer call stands behind the outer verb: {:?}",
+        seen.armed
     );
+    Ok(())
 }
 
 #[test]
@@ -598,27 +632,64 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
         (54, Method::Read, false),
         (54, Method::Read, true),
     ] {
-        judge_nested_step(seed, hosting, fail, &nested_step(seed, fail));
+        judge_nested_step(seed, hosting, fail, &nested_step(seed, fail))
+            .unwrap_or_else(|text| panic!("{text}"));
     }
 }
 
-/// The search form of `a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter`. The premise,
-/// for the commit and for the read of slot 0's `intake`: a passing run whose nested step runs inside that call.
+/// One run of `nested_step` with no failure in the nested step. The premise: a passing run whose nested step
+/// runs inside a port call of slot 0. The value is that call's method, and whether the fault plan cut slot 0's
+/// verb at that call or behind it.
+fn see_a_nested_step(seed: u64) -> Reach<(Method, bool)> {
+    let seen = nested_step(seed, false);
+    // At most seeds the scenario's one `intake` leaves an arrival behind, and the run fails.
+    if let Some(failure) = seen.failure {
+        return Reach::Failed(failure.to_string());
+    }
+    match seen.host {
+        Some((SlotId(0), hosting)) => Reach::Reached((hosting, seen.faulted)),
+        _ => Reach::Missed,
+    }
+}
+
+/// The conclusion of `a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter` for a nested step
+/// that runs inside slot 0's `hosting` call. With the failure, every hosting call is kept from its adapter.
+/// Without it, a hosting commit or read that the fault plan leaves uncut reaches its adapter.
+fn judge_a_nested_step(seed: u64, (hosting, faulted): (Method, bool)) -> Result<(), String> {
+    judge_nested_step(seed, hosting, true, &nested_step(seed, true))?;
+    if !faulted && matches!(hosting, Method::Commit | Method::Read) {
+        judge_nested_step(seed, hosting, false, &nested_step(seed, false))?;
+    }
+    Ok(())
+}
+
+const NESTED_STEP: &str = "slot 1's step nests inside a port call of slot 0's intake";
+
+/// The search form of `a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter`, for the commit
+/// and for the read of slot 0's `intake`: the first seed whose nested step runs inside that call of a verb the
+/// fault plan leaves uncut from there on.
 #[test]
 fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter_at_a_searched_seed() {
     const SEARCH_BOUND: u64 = 4096;
     for hosting in [Method::Commit, Method::Read] {
         let hosted = |seed: u64| {
-            let seen = nested_step(seed, false);
-            // At some seeds the scenario ends with an arrival unpushed; such a run reaches no premise.
-            (seen.failure.is_none() && seen.host == Some((SlotId(0), hosting))).then_some(())
+            let reached = see_a_nested_step(seed).reached();
+            reached.filter(|(at, faulted)| *at == hosting && !faulted)
         };
-        let premise = format!("slot 1's step nests inside slot 0's {hosting:?}");
-        let (seed, ()) = crate::search::first_seed(0..SEARCH_BOUND, &premise, hosted);
-        for fail in [false, true] {
-            judge_nested_step(seed, hosting, fail, &nested_step(seed, fail));
-        }
+        let premise = format!("slot 1's step nests inside slot 0's {hosting:?}, uncut behind it");
+        let (seed, reached) = crate::search::first_seed(0..SEARCH_BOUND, &premise, hosted);
+        judge_a_nested_step(seed, reached).unwrap_or_else(|text| panic!("{text}"));
     }
+}
+
+/// The sweep form of `a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter`, over every port
+/// call of slot 0's `intake` that hosts the nested step.
+#[test]
+fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter_at_every_seed_that_reaches_it()
+ {
+    let seeds = 0..crate::search::bound(4096);
+    let swept = crate::search::sweep(seeds, NESTED_STEP, see_a_nested_step, judge_a_nested_step);
+    swept.holds();
 }
 
 fn correlation() -> CorrelationId {
@@ -2710,65 +2781,102 @@ fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_ex
     assert_eq!(report.premises.get("end_work"), Some(&1));
 }
 
-/// The search form of `a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry`.
-/// The premise: slot 1's claim applied under an apply-and-fail grant and returned no lease, the fault plan
-/// moved the store clock onto the stored expiry, and the liveness phase starts at that expiry with one task
-/// and no wait.
-#[test]
-fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry_at_a_searched_seed()
- {
+/// One run of `lost_claim_scenario`. The premise: a passing run in which slot 1's claim applied under an
+/// apply-and-fail grant and returned no lease, the fault plan moved the store clock onto the stored expiry,
+/// and the liveness phase starts at that expiry with one task and no wait.
+fn see_a_lost_claim(seed: u64) -> Reach<(Report, LostClaim)> {
     use crate::faults::{ANSWERED, KIND_MOVE};
-    const SEARCH_BOUND: u64 = 131_072;
-    let lost_onto_expiry = |seed: u64| {
-        let (scenario, seen) = lost_claim_scenario();
-        let report = run(scenario, CASE, seed, Oracle::On);
-        let seen = std::mem::take(&mut *hold(&seen, "seen"));
-        let (slot, _, _, expiry) = seen.lost?;
-        let records = report.trace.records();
-        let apply_and_fail = (ANSWERED << 48) | 1;
-        let granted = |d: &crate::report::Decision| {
-            d.kind == KIND_GRANT && d.slot == 1 && d.value == apply_and_fail
-        };
-        let onto =
-            |d: &crate::report::Decision| d.kind == KIND_MOVE && d.value == expiry.as_millis();
-        let reached = report.failure.is_none()
-            && slot == 1
-            && records.iter().any(granted)
-            && records.iter().any(onto)
-            && seen.first_liveness_step == Some((expiry, 1, 0));
-        reached.then_some((report, seen))
+    let (scenario, seen) = lost_claim_scenario();
+    let report = run(scenario, CASE, seed, Oracle::On);
+    let seen = std::mem::take(&mut *hold(&seen, "seen"));
+    if let Some(text) = failed(&report) {
+        return Reach::Failed(text);
+    }
+    let Some((slot, _, _, expiry)) = seen.lost else {
+        return Reach::Missed;
     };
-    let premise =
-        "a claim whose reply is lost, with the store clock moved onto its expiry at the stop";
-    let cohort = (2..SEARCH_BOUND).step_by(8);
-    let (seed, (report, seen)) = crate::search::first_seed(cohort, premise, lost_onto_expiry);
-    passed(&report);
-    let (_, holder, token, expiry) = seen.lost.expect("the premise");
-    assert_eq!(
-        clock_moves(&report),
-        [expiry.as_millis() + 1],
-        "seed {seed}: one move, one millisecond past the expiry: {}",
-        report.line()
+    let records = report.trace.records();
+    let apply_and_fail = (ANSWERED << 48) | 1;
+    let granted = |d: &crate::report::Decision| {
+        d.kind == KIND_GRANT && d.slot == 1 && d.value == apply_and_fail
+    };
+    let onto = |d: &crate::report::Decision| d.kind == KIND_MOVE && d.value == expiry.as_millis();
+    let reached = slot == 1
+        && records.iter().any(granted)
+        && records.iter().any(onto)
+        && seen.first_liveness_step == Some((expiry, 1, 0));
+    if reached {
+        Reach::Reached((report, seen))
+    } else {
+        Reach::Missed
+    }
+}
+
+/// The conclusion of `a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry`.
+fn judge_a_lost_claim(seed: u64, (report, seen): (Report, LostClaim)) -> Result<(), String> {
+    let Some((_, holder, token, expiry)) = seen.lost else {
+        return Err(format!("seed {seed}: no claim lost its reply"));
+    };
+    let moves = clock_moves(&report);
+    ensure!(
+        moves == [expiry.as_millis() + 1],
+        "seed {seed}: one move, one millisecond past the expiry {}: {moves:?}",
+        expiry.as_millis()
     );
     let [(claimer, worker, next, at)] = seen.leased[..] else {
-        panic!("seed {seed}: one claim returned a lease: {:?}", seen.leased);
+        return Err(format!(
+            "seed {seed}: one claim returned a lease: {:?}",
+            seen.leased
+        ));
     };
-    assert_eq!(
-        claimer, 0,
-        "seed {seed}: slot 0 runs first in the liveness round"
+    ensure!(
+        claimer == 0,
+        "seed {seed}: slot {claimer} claims in the liveness round, not slot 0"
     );
-    assert_eq!(at, crate::roles::fixture::past(expiry), "seed {seed}");
-    assert_ne!(worker, holder, "seed {seed}: another worker takes the task");
-    assert!(
+    ensure!(
+        at == crate::roles::fixture::past(expiry),
+        "seed {seed}: the claim returns at {at:?}"
+    );
+    ensure!(
+        worker != holder,
+        "seed {seed}: another worker takes the task"
+    );
+    ensure!(
         next > token,
         "seed {seed}: the claim raises the fencing token"
     );
-    assert_eq!(
-        seen.finished,
-        Some((0, worker)),
-        "seed {seed}: the new holder finishes the task"
+    ensure!(
+        seen.finished == Some((0, worker)),
+        "seed {seed}: the new holder finishes the task: {:?}",
+        seen.finished
     );
-    assert_eq!(report.premises.get("end_work"), Some(&1), "seed {seed}");
+    let ends = report.premises.get("end_work").copied();
+    ensure!(ends == Some(1), "seed {seed}: end_work counts {ends:?}");
+    Ok(())
+}
+
+const LOST_CLAIM: &str =
+    "a claim whose reply is lost, with the store clock moved onto its expiry at the stop";
+
+/// The search form of `a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry`,
+/// over the seeds of cohort 2.
+#[test]
+fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry_at_a_searched_seed()
+ {
+    const SEARCH_BOUND: u64 = 131_072;
+    let lost_onto_expiry = |seed: u64| see_a_lost_claim(seed).reached();
+    let cohort = (2..SEARCH_BOUND).step_by(8);
+    let (seed, reached) = crate::search::first_seed(cohort, LOST_CLAIM, lost_onto_expiry);
+    judge_a_lost_claim(seed, reached).unwrap_or_else(|text| panic!("{text}"));
+}
+
+/// The sweep form of `a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry`.
+#[test]
+fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry_at_every_seed_that_reaches_it()
+ {
+    let seeds = 0..crate::search::bound(32_768);
+    let swept = crate::search::sweep(seeds, LOST_CLAIM, see_a_lost_claim, judge_a_lost_claim);
+    swept.holds();
 }
 
 #[test]

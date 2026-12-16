@@ -19,6 +19,7 @@ use super::defining_commit::{
 use super::*;
 use crate::faults::KIND_FIRED;
 use crate::roles::step_verb;
+use crate::search::{Reach, ensure};
 
 #[derive(Debug, Clone, Default)]
 struct Shown {
@@ -1525,39 +1526,73 @@ const SHARED_OPERATION_SEED: u64 = 25;
 fn shared_operation(oracle: Oracle) -> Shown {
     let seed = seed_of(1, 3, SHARED_OPERATION_SEED);
     let (report, schedule) = shared_operation_at(oracle, seed);
-    judge_shared_operation(seed, oracle, &report, &schedule)
+    judge_shared_operation(seed, oracle, &report, &schedule).unwrap_or_else(|text| panic!("{text}"))
 }
 
-/// The search form of the row of `shared_operation`. The premise: a passing run of a seed aimed at
-/// `request_effect` in which slot 1's nested step stores the one operation ahead of slot 0's first commit,
-/// slot 0 commits twice inside its mark, and episode 2 fires.
+/// One run of `shared_operation_at`. The premise: a passing run in which slot 1's nested step stores the one
+/// operation ahead of slot 0's first commit, slot 0 commits twice inside its mark, and episode 2 fires.
+fn see_a_shared_operation(oracle: Oracle, seed: u64) -> Reach<(Report, Schedule)> {
+    let (report, schedule) = shared_operation_at(oracle, seed);
+    if let Some(text) = failed(&report) {
+        return Reach::Failed(text);
+    }
+    let reached = schedule.nested
+        && schedule.stored.len() == 1
+        && schedule.commits.len() == 2
+        && fired(&report) == Some(2);
+    if reached {
+        Reach::Reached((report, schedule))
+    } else {
+        Reach::Missed
+    }
+}
+
+/// The conclusion of the row of `shared_operation`, with the row's two readings of the table.
+fn judge_a_shared_operation(
+    oracle: Oracle,
+    seed: u64,
+    (report, schedule): (Report, Schedule),
+) -> Result<(), String> {
+    let own = judge_shared_operation(seed, oracle, &report, &schedule)?;
+    ensure!(
+        !own.armed && own.behind == 0,
+        "seed {seed}, {oracle:?}: the conflict on the shared id earns something: {own:?}"
+    );
+    ensure!(
+        (own.fired, own.counted) == (Some(2), 1),
+        "seed {seed}, {oracle:?}: the kernel's own commit fires the episode and counts once: {own:?}"
+    );
+    Ok(())
+}
+
+const SHARED_OPERATION: &str =
+    "slot 1 stores the shared operation inside slot 0's request, and episode 2 fires";
+
+/// The search form of the row of `shared_operation`, over the seeds aimed at `request_effect`.
 #[test]
 fn a_shared_operation_s_conflict_earns_nothing_and_the_retry_counts_once_at_a_searched_seed() {
     const SEARCH_BOUND: u64 = 4096;
     for oracle in [Oracle::On, Oracle::Off] {
-        let shared = |seed: u64| {
-            let (report, schedule) = shared_operation_at(oracle, seed);
-            let reached = report.failure.is_none()
-                && schedule.nested
-                && schedule.stored.len() == 1
-                && schedule.commits.len() == 2
-                && fired(&report) == Some(2);
-            reached.then_some((report, schedule))
-        };
-        let premise =
-            "slot 1 stores the shared operation inside slot 0's request, and episode 2 fires";
+        let shared = |seed: u64| see_a_shared_operation(oracle, seed).reached();
         let aimed = (SHARED_OPERATION_SEED..SEARCH_BOUND).step_by(64);
-        let (seed, (report, schedule)) = crate::search::first_seed(aimed, premise, shared);
-        let own = judge_shared_operation(seed, oracle, &report, &schedule);
-        assert!(
-            !own.armed && own.behind == 0,
-            "seed {seed}, {oracle:?}: the conflict on the shared id earns nothing: {own:?}"
+        let (seed, reached) = crate::search::first_seed(aimed, SHARED_OPERATION, shared);
+        judge_a_shared_operation(oracle, seed, reached).unwrap_or_else(|text| panic!("{text}"));
+    }
+}
+
+/// The sweep form of the row of `shared_operation`.
+#[test]
+fn a_shared_operation_s_conflict_earns_nothing_and_the_retry_counts_once_at_every_seed_that_reaches_it()
+ {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let seeds = 0..crate::search::bound(4096);
+        let swept = crate::search::sweep(
+            seeds,
+            SHARED_OPERATION,
+            |seed| see_a_shared_operation(oracle, seed),
+            |seed, reached| judge_a_shared_operation(oracle, seed, reached),
         );
-        assert_eq!(
-            (own.fired, own.counted),
-            (Some(2), 1),
-            "seed {seed}, {oracle:?}: the kernel's own commit fires the episode and counts once"
-        );
+        swept.holds();
     }
 }
 
@@ -1567,54 +1602,60 @@ fn judge_shared_operation(
     oracle: Oracle,
     report: &Report,
     schedule: &Schedule,
-) -> Shown {
-    passed(report);
-    assert!(
-        schedule.nested,
-        "slot 1's step stores the operation inside slot 0's request, ahead of slot 0's first commit"
-    );
+) -> Result<Shown, String> {
     let at = format!("seed {seed}, {oracle:?}");
-    let (task, answer, returned) = schedule.returned.clone().expect("the kernel answered");
+    let text = failed(report).unwrap_or_default();
+    ensure!(report.failure.is_none(), "{at}: the run fails: {text}");
+    ensure!(
+        schedule.nested,
+        "{at}: slot 1's step stores the operation inside slot 0's request, ahead of slot 0's first commit"
+    );
+    let Some((task, answer, returned)) = schedule.returned.clone() else {
+        return Err(format!("{at}: the kernel answered no request"));
+    };
     let [(shared, other)] = schedule.stored.as_slice() else {
-        panic!(
+        return Err(format!(
             "{at}: slot 1's nested step stores one operation: {:?}",
             schedule.stored
-        );
+        ));
     };
-    assert_ne!(
-        *other, task,
+    ensure!(
+        *other != task,
         "{at}: slot 1 stores the operation for its own task"
     );
     let absent = vec![(*shared, task, Expect::Absent)];
     let stored = vec![(*shared, task, Expect::Version(1))];
-    assert_eq!(
-        schedule.proposed,
-        [absent, stored],
-        "{at}: slot 0 proposes the id that slot 1 stored: as absent, then at its first version"
+    ensure!(
+        schedule.proposed == [absent, stored],
+        "{at}: slot 0 proposes the id that slot 1 stored: as absent, then at its first version: {:?}",
+        schedule.proposed
     );
     let conflict = Outcome::Refused(CommitError::Conflict(Key::Operation(*shared)));
     let fenced = Outcome::Refused(CommitError::Fenced(task));
-    assert_eq!(
-        schedule.commits,
-        [(conflict, false, 0), (fenced, true, 0)],
+    ensure!(
+        schedule.commits == [(conflict, false, 0), (fenced, true, 0)],
         "{at}: the conflict on the shared id fires nothing, the retry meets the fence behind the \
-         fired episode, and no count stands when either commit is answered"
+         fired episode, and no count stands when either commit is answered: {:?}",
+        schedule.commits
     );
-    assert_eq!(
-        (schedule.trailing.as_slice(), answer, returned),
-        ([].as_slice(), Err(KernelError::LeaseLost), 1),
+    ensure!(
+        (schedule.trailing.as_slice(), &answer, returned)
+            == ([].as_slice(), &Err(KernelError::LeaseLost), 1),
         "{at}: the request makes no port call behind the fenced retry, and the one count stands when \
-         the kernel answers, inside the mark"
+         the kernel answers, inside the mark: {:?}, {answer:?}, {returned}",
+        schedule.trailing
     );
-    let (_, armed, _) = schedule.commits.first().expect("slot 0's first commit");
+    let Some((_, armed, _)) = schedule.commits.first() else {
+        return Err(format!("{at}: slot 0 commits nothing"));
+    };
     let counted = report.witnesses.get(witness::ROW_13_REQUEST_EFFECT);
     let counted = counted.copied().unwrap_or(0);
     let behind = schedule.commits.get(1).map_or(counted, |retry| retry.2);
-    shown(
+    Ok(shown(
         report,
         witness::ROW_13_REQUEST_EFFECT,
         Some((*armed, behind)),
-    )
+    ))
 }
 
 type Overtaken = Arc<Mutex<Option<(bool, bool)>>>;
@@ -1670,39 +1711,72 @@ fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant() {
     }
 }
 
-/// The search form of `a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant`. The watch reads the
-/// premise, a store clock past the stored expiry behind the claim's applied commit, and the test takes the
-/// first two seeds below `SEARCH_BOUND` that reach it.
+/// One run of `claimed_under_a_clock_move` with what its watch saw.
+fn overtaken(seed: u64, oracle: Oracle) -> (Report, Option<(bool, bool)>) {
+    let (scenario, hooks, seen) = claimed_under_a_clock_move();
+    let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+    let seen = *hold(&seen, "seen");
+    (report, seen)
+}
+
+/// One run with the oracle off. The premise: a passing run whose watch reads a store clock past the stored
+/// expiry behind the claim's applied commit.
+fn see_a_claim_overtaken(seed: u64) -> Reach<()> {
+    let (report, seen) = overtaken(seed, Oracle::Off);
+    if let Some(text) = failed(&report) {
+        return Reach::Failed(text);
+    }
+    if seen.is_some_and(|(lapsed, _)| lapsed) {
+        Reach::Reached(())
+    } else {
+        Reach::Missed
+    }
+}
+
+/// The conclusion of `a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant`: under either oracle
+/// setting the run passes and the claim is the task's first grant.
+fn judge_a_claim_overtaken(seed: u64, (): ()) -> Result<(), String> {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (report, seen) = overtaken(seed, oracle);
+        let text = failed(&report).unwrap_or_default();
+        ensure!(
+            report.failure.is_none(),
+            "seed {seed}, {oracle:?}: the run fails: {text}"
+        );
+        ensure!(
+            seen == Some((true, true)),
+            "seed {seed}, {oracle:?}: the clock passed the expiry, and the claim is the first grant: {seen:?}"
+        );
+    }
+    Ok(())
+}
+
+const CLAIM_OVERTAKEN: &str = "a clock move past the new lease's expiry at the claim's commit";
+
+/// The search form of `a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant`: the first two seeds
+/// below `SEARCH_BOUND` that reach the premise.
 #[test]
 fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant_at_a_searched_seed() {
     const SEARCH_BOUND: u64 = 4096;
-    let overtaken = |seed: u64, oracle: Oracle| {
-        let (scenario, hooks, seen) = claimed_under_a_clock_move();
-        let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
-        let seen = *hold(&seen, "seen");
-        (report, seen)
-    };
-    // A run that fails reaches no premise: this scenario plans no task, and at some seeds its liveness phase
-    // ends at the bound of a taskless run.
-    let lapsed = |seed: u64| {
-        let (report, seen) = overtaken(seed, Oracle::Off);
-        let lapsed = seen.is_some_and(|(lapsed, _)| lapsed);
-        (report.failure.is_none() && lapsed).then_some(())
-    };
-    let premise = "a clock move past the new lease's expiry at the claim's commit";
-    let (first, ()) = crate::search::first_seed(0..SEARCH_BOUND, premise, lapsed);
-    let (second, ()) = crate::search::first_seed(first + 1..SEARCH_BOUND, premise, lapsed);
+    let lapsed = |seed: u64| see_a_claim_overtaken(seed).reached();
+    let (first, ()) = crate::search::first_seed(0..SEARCH_BOUND, CLAIM_OVERTAKEN, lapsed);
+    let (second, ()) = crate::search::first_seed(first + 1..SEARCH_BOUND, CLAIM_OVERTAKEN, lapsed);
     for seed in [first, second] {
-        for oracle in [Oracle::On, Oracle::Off] {
-            let (report, seen) = overtaken(seed, oracle);
-            passed(&report);
-            assert_eq!(
-                seen,
-                Some((true, true)),
-                "seed {seed}, {oracle:?}: the clock passed the expiry, and the claim is the first grant"
-            );
-        }
+        judge_a_claim_overtaken(seed, ()).unwrap_or_else(|text| panic!("{text}"));
     }
+}
+
+/// The sweep form of `a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant`.
+#[test]
+fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant_at_every_seed_that_reaches_it() {
+    let seeds = 0..crate::search::bound(4096);
+    let swept = crate::search::sweep(
+        seeds,
+        CLAIM_OVERTAKEN,
+        see_a_claim_overtaken,
+        judge_a_claim_overtaken,
+    );
+    swept.holds();
 }
 
 #[test]

@@ -166,6 +166,7 @@ mod tests {
     use crate::plan::{Hold, Shape, burst};
     use crate::report::{Decision, Oracle, Report, Word};
     use crate::roles::intake::{PROBE, PUMP};
+    use crate::search::{Reach, ensure};
     use crate::seed::{Stream, stream};
 
     fn report(name: &str, seed: u64) -> Report {
@@ -774,66 +775,103 @@ mod tests {
         );
     }
 
-    /// The search form of `an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe`. The premise:
-    /// a passing run with one failed source read whose failure record a pump's nested step stores inside the
-    /// other pump's read, behind which the outer pump commits twice, meets a conflict at the first commit while
-    /// the failure stands, and alone calls a port up to the second. At the default branch's kernel 42 seeds
-    /// below 4096 reach the premise without that last condition; at 28 of them another slot's call comes
-    /// between, and at 17 a probe judges the stored failure.
-    #[test]
-    fn an_intake_in_flight_clears_a_nested_pump_s_failure_at_a_searched_seed() {
+    /// One run of `nested_read_failure`. The premise: a passing run with one failed source read whose failure
+    /// record a pump's nested step stores inside the other pump's read, behind which the outer pump commits
+    /// twice, meets a conflict at the first commit while the failure stands, and alone calls a port up to the
+    /// second. The value is the report, the log and the place of the second commit in the log.
+    fn see_a_nested_failure(seed: u64) -> Reach<(Report, Vec<Entry>, usize)> {
         use tod_core::ports::record_store::CommitError;
 
         use crate::engine::witness::FAILED_SOURCE_READ;
         use crate::ports::{Method, Outcome};
+
+        let (report, log) = nested_read_failure(seed);
+        if let Some(failure) = &report.failure {
+            return Reach::Failed(failure.id.to_string());
+        }
+        let counted = report.witnesses.get(FAILED_SOURCE_READ).copied();
+        let Some(stored) = log.iter().position(|entry| entry.4) else {
+            return Reach::Missed;
+        };
+        let (nested, method, outcome, stack, _) = &log[stored];
+        let [outer, top] = stack.as_slice() else {
+            return Reach::Missed;
+        };
+        let later = log[stored + 1..].iter().enumerate();
+        let commits = later.filter(|(_, entry)| entry.0 == *outer && entry.1 == Method::Commit);
+        let commits: Vec<usize> = commits.map(|(at, _)| stored + 1 + at).take(2).collect();
+        let [conflict, cleared] = commits[..] else {
+            return Reach::Missed;
+        };
+        let refused = matches!(log[conflict].2, Outcome::Refused(CommitError::Conflict(_)));
+        let alone = log[stored + 1..=cleared]
+            .iter()
+            .all(|entry| entry.0 == *outer);
+        let reached = alone
+            && counted == Some(1)
+            && (top, method, outcome) == (nested, &Method::Commit, &Outcome::Done)
+            && outer != nested
+            && outer.0 < 2
+            && nested.0 < 2
+            && refused
+            && log[conflict].4;
+        if reached {
+            Reach::Reached((report, log, cleared))
+        } else {
+            Reach::Missed
+        }
+    }
+
+    /// The conclusion of `an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe`: the retry
+    /// inside the same verb clears the failure, and no probe judged the stored failure.
+    fn judge_a_nested_failure(
+        seed: u64,
+        (report, log, cleared): (Report, Vec<Entry>, usize),
+    ) -> Result<(), String> {
+        use crate::ports::Outcome;
         use crate::roles::intake::PROBE_FAILURE_STORED;
 
-        const SEARCH_BOUND: u64 = 4096;
-        let nested_failure = |seed: u64| {
-            let (report, log) = nested_read_failure(seed);
-            let counted = report.witnesses.get(FAILED_SOURCE_READ).copied();
-            let stored = log.iter().position(|entry| entry.4)?;
-            let (nested, method, outcome, stack, _) = &log[stored];
-            let [outer, top] = stack.as_slice() else {
-                return None;
-            };
-            let later = log[stored + 1..].iter().enumerate();
-            let commits = later.filter(|(_, entry)| entry.0 == *outer && entry.1 == Method::Commit);
-            let commits: Vec<usize> = commits.map(|(at, _)| stored + 1 + at).take(2).collect();
-            let [conflict, cleared] = commits[..] else {
-                return None;
-            };
-            let refused = matches!(log[conflict].2, Outcome::Refused(CommitError::Conflict(_)));
-            let alone = log[stored + 1..=cleared]
-                .iter()
-                .all(|entry| entry.0 == *outer);
-            let reached = report.failure.is_none()
-                && alone
-                && counted == Some(1)
-                && (top, method, outcome) == (nested, &Method::Commit, &Outcome::Done)
-                && outer != nested
-                && outer.0 < 2
-                && nested.0 < 2
-                && refused
-                && log[conflict].4;
-            reached.then_some((report, log, cleared))
-        };
-        let premise = "a pump's failure record stored inside the other pump's read, the outer intake's \
-                       commit behind it refused by a conflict, and no other slot's call up to its retry";
-        let (seed, (report, log, cleared)) =
-            crate::search::first_seed(0..SEARCH_BOUND, premise, nested_failure);
-        assert_eq!(
-            (&log[cleared].2, log[cleared].4),
-            (&Outcome::Done, false),
-            "seed {seed}: the retry inside the same verb clears the failure"
+        ensure!(
+            (&log[cleared].2, log[cleared].4) == (&Outcome::Done, false),
+            "seed {seed}: the retry inside the same verb ends as {:?} and leaves the failure stored: {}",
+            log[cleared].2,
+            log[cleared].4
         );
         let probed = report.witnesses.get(PROBE_FAILURE_STORED).copied();
-        assert_eq!(
-            probed.unwrap_or(0),
-            0,
-            "seed {seed}: no probe judged the stored failure: {}",
-            report.line()
+        let probed = probed.unwrap_or(0);
+        ensure!(
+            probed == 0,
+            "seed {seed}: {probed} probes judged the stored failure"
         );
+        Ok(())
+    }
+
+    const NESTED_FAILURE: &str = "a pump's failure record stored inside the other pump's read, the outer \
+                                  intake's commit behind it refused by a conflict, and no other slot's call \
+                                  up to its retry";
+
+    /// The search form of `an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe`.
+    #[test]
+    fn an_intake_in_flight_clears_a_nested_pump_s_failure_at_a_searched_seed() {
+        const SEARCH_BOUND: u64 = 4096;
+        let nested_failure = |seed: u64| see_a_nested_failure(seed).reached();
+        let (seed, reached) =
+            crate::search::first_seed(0..SEARCH_BOUND, NESTED_FAILURE, nested_failure);
+        judge_a_nested_failure(seed, reached).unwrap_or_else(|text| panic!("{text}"));
+    }
+
+    /// The sweep form of `an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe`.
+    #[test]
+    fn an_intake_in_flight_clears_a_nested_pump_s_failure_at_every_seed_that_reaches_it() {
+        let seeds = 0..crate::search::bound(4096);
+        let swept = crate::search::sweep(
+            seeds,
+            NESTED_FAILURE,
+            see_a_nested_failure,
+            judge_a_nested_failure,
+        );
+        swept.runs_pass();
+        swept.holds();
     }
 
     /// The registered digest case at seeds 0 and 64, which share their cohort and their episode digit, records two
