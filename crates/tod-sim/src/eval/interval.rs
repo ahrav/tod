@@ -318,7 +318,8 @@ mod tests {
 
     #[test]
     fn the_pick_over_the_sorted_values_0_to_998_is_24_and_974() {
-        let sorted: [u64; RESAMPLES] = std::array::from_fn(|place| u64::try_from(place).unwrap());
+        let sorted: [u64; 999] = std::array::from_fn(|place| u64::try_from(place).unwrap());
+        assert_eq!(RESAMPLES, 999);
         assert_eq!(places(&sorted), (24, 974));
     }
 
@@ -353,10 +354,25 @@ mod tests {
     }
 
     #[test]
+    fn the_union_moves_with_the_seed_where_the_bootstrap_gives_an_end() {
+        assert_eq!(suite(&NESTED, 7), at(260090, 888889));
+        assert_eq!(suite(&flat(20, 40), 7), at(350000, 650000));
+        let flipped = NESTED.map(|case| case.map(|run| !run));
+        assert_eq!(suite(&flipped, 0), at(55555, 739910));
+        assert_eq!(suite(&flipped, 7), at(111111, 739910));
+    }
+
+    #[test]
     fn the_wilson_interval_over_cases_gives_the_pinned_vectors() {
         assert_eq!(over_cases(11, 6, 3), at(260090, 875389));
         assert_eq!(over_cases(500000, 4000, 250), at(484512, 515488));
         assert_eq!(over_cases(500000, 1, 1000000), at(54619, 945381));
+    }
+
+    #[test]
+    fn the_wilson_interval_over_cases_takes_the_least_root_of_f3() {
+        assert_eq!(over_cases(1126, 1, 2743), at(37609, 925420));
+        assert_eq!(over_cases(1617, 1, 2743), at(74580, 962391));
     }
 
     #[test]
@@ -365,12 +381,19 @@ mod tests {
         assert_eq!(suite::<[bool; 1]>(&[], 0), None);
         assert_eq!(suite(&[[F; 0]], 0), None);
         assert_eq!(suite(&[vec![T], vec![T, F]], 0), None);
+        assert_eq!(suite(&[vec![T, F], vec![T]], 0), None);
         assert_eq!(bootstrap(&vec![[F]; 1000001], 0), None);
         assert_eq!(over_cases(0, 1000001, 1), None);
         assert_eq!(over_cases(0, 0, 1), None);
         assert_eq!(over_cases(0, 1, 0), None);
         assert_eq!(over_cases(4, 1, 3), None);
         assert_eq!(shape(&vec![[F]; 1000000]), Some((1000000, 1)));
+        let (thousand, longer) = ([F; 1000], [F; 1001]);
+        assert_eq!(shape(&vec![&thousand[..]; 1000]), Some((1000, 1000)));
+        assert_eq!(shape(&vec![&longer[..]; 1000]), None);
+        assert_eq!(shape(&vec![&thousand[..]; 1001]), None);
+        assert_eq!(over_cases(0, 1000, 1001), None);
+        assert_eq!(over_cases(0, 1001, 1000), None);
     }
 
     #[test]
@@ -410,6 +433,7 @@ mod tests {
             (33, 40, true),
             (615, 1127, true),
             (412, 755, false),
+            (82519, 100023, false),
         ];
         for (passes, runs, expected) in rows {
             assert_eq!(inside(interval, passes, runs), expected, "{passes}/{runs}");
@@ -442,6 +466,8 @@ mod tests {
         assert!(!differ(at(500000, 800000), at(200000, 500000)));
         assert!(differ(at(200000, 499999), at(500000, 800000)));
         assert!(differ(at(500000, 800000), at(200000, 499999)));
+        assert!(!differ(flat_20, at(250000, 750000)));
+        assert!(!differ(at(250000, 750000), flat_20));
     }
 
     #[test]
@@ -474,6 +500,11 @@ mod tests {
         let vectors = [vec![F, T], vec![T, T], vec![F, T]];
         let mixed = pairs(&[[T, F], [T, T], [F, F]], &vectors).map(counts);
         assert_eq!(mixed, Some((2, 1, 6, vec![0, 2], vec![0])));
+        let ragged = [vec![T, F, T], vec![T], vec![F, F]];
+        let uneven = pairs(&ragged, &[vec![F, T, T], vec![T], vec![F, T]]).map(counts);
+        assert_eq!(uneven, Some((2, 1, 6, vec![0, 2], vec![0])));
+        let doubled = pairs(&[[F, F], [T, T], [T, F]], &[[T, T], [F, F], [F, F]]).map(counts);
+        assert_eq!(doubled, Some((2, 3, 6, vec![0], vec![1, 2])));
         let none: [[bool; 1]; 0] = [];
         let empty = pairs(&none, &none).map(counts);
         assert_eq!(empty, Some((0, 0, 0, vec![], vec![])));
@@ -482,6 +513,8 @@ mod tests {
     #[test]
     fn pairs_refuse_unequal_counts_of_cases_or_of_one_case_s_runs() {
         assert_eq!(pairs(&flat(2, 3), &flat(2, 4)), None);
+        assert_eq!(pairs(&flat(2, 4), &flat(2, 3)), None);
+        assert_eq!(pairs(&[vec![T, F]], &[vec![T]]), None);
         assert_eq!(
             pairs(&[vec![T, F], vec![T]], &[vec![T, F], vec![T, T]]),
             None
