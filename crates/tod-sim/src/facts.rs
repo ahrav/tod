@@ -1,6 +1,6 @@
 //! `fact_paths` checks invariant 11 for one snapshot. It derives receipt and error facts from the snapshot's
 //! operations and `Paths::open`, finds the trace entries that stand for each fact, and walks each such entry's
-//! causal path with the core's `causal_root`.
+//! causal path once with the core's `causal_root`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,12 +9,12 @@ use tod_core::records::{EventId, Key, OperationId, OperationState, Outcome, Task
 
 pub const NAME: &str = "fact_paths";
 
-/// `Paths` supplies the expected causal roots and the operation IDs used to classify errors.
+/// `Paths` holds the expected causal roots and the attempts left open. `fact_paths` takes both as given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Paths {
-    /// The event at which each entry's path must end, keyed by the entry's task.
+    /// `starts` identifies the expected causal root event for each task.
     pub starts: BTreeMap<TaskId, EventId>,
-    /// The attempts left open. `fact_paths` uses `open` and the snapshot's operations to derive error facts.
+    /// An operation in `open` contributes an error fact when its state differs from `Dispatched`.
     pub open: BTreeSet<OperationId>,
 }
 
@@ -25,8 +25,8 @@ fn failed(entry: &TraceEntry) -> bool {
 /// Each operation with a receipt contributes one receipt fact. Each operation that is `Failed` or `Unknown`, or
 /// that stands in `paths.open` outside `Dispatched`, contributes one error fact. A fact with no standing entry
 /// fails `I11.W5` for a receipt or `I11.W6` for an error at the operation's key. A standing entry fails `I11.W7`
-/// at its own key when `causal_root` returns an error, when the root differs from the event in `paths.starts`
-/// for the entry's task, or when `paths.starts` lacks that task. The premise counts the facts.
+/// unless it traces to the event recorded in `paths.starts` for its task and the snapshot associates that event
+/// with the same task.
 pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
     let mut violations = Vec::new();
     let mut facts = 0;
@@ -60,11 +60,17 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
         }
     }
     for (entry, task) in standing {
-        let root = paths
-            .starts
-            .get(&task)
-            .map(|event| Root::Record(Key::Event(*event)));
-        if root.is_none() || causal_root(after, entry).ok() != root {
+        let start = paths.starts.get(&task);
+        let bound = |event: &EventId| {
+            after
+                .event(*event)
+                .is_some_and(|held| held.task == Some(task))
+        };
+        let ends = match causal_root(after, entry) {
+            Ok(Root::Record(Key::Event(event))) => start == Some(&event) && bound(&event),
+            _ => false,
+        };
+        if !ends {
             let concern = Concern::Key(Key::TraceEntry(entry));
             violations.push(Violation::new(NAME, "I11.W7", concern));
         }
@@ -229,6 +235,13 @@ mod tests {
             }
         }
 
+        fn bound(&mut self, n: u128, to: u128) {
+            let key = Key::Event(event(n));
+            if let Some(Record::Event(held)) = self.records.get_mut(&key) {
+                held.task = Some(task(to));
+            }
+        }
+
         fn unwrite(&mut self, n: u128) {
             self.records.remove(&Key::TraceEntry(entry_id(n)));
         }
@@ -280,7 +293,7 @@ mod tests {
         let receipt = || Concern::Key(Key::Operation(operation_id(1)));
         let error = || Concern::Key(Key::Operation(operation_id(2)));
         let entry = |n| Concern::Key(Key::TraceEntry(entry_id(n)));
-        let edits: [(&str, Edit, &str, Concern); 17] = [
+        let edits: [(&str, Edit, &str, Concern); 19] = [
             ("no receipt entry", |f| f.unwrite(21), "I11.W5", receipt()),
             (
                 "another task",
@@ -403,12 +416,77 @@ mod tests {
                 "I11.W7",
                 entry(22),
             ),
+            (
+                "an unmapped task whose entry has no cause",
+                |f| {
+                    f.paths.starts.remove(&task(2));
+                    f.traced(22, |e| e.cause = Cause::Unrecorded);
+                },
+                "I11.W7",
+                entry(22),
+            ),
+            (
+                "the mapped event stored for another task",
+                |f| f.bound(1, 2),
+                "I11.W7",
+                entry(21),
+            ),
         ];
         for (name, edit, clause, concern) in edits {
             let mut fixture = Fixture::new();
             edit(&mut fixture);
             assert_eq!(found(&fixture.judged()), [(clause, concern)], "{name}");
         }
+    }
+
+    /// Each edit preserves a complete path for each fact.
+    #[test]
+    fn each_legal_edit_judges_two_facts_and_rejects_nothing() {
+        let edits: [(&str, Edit); 4] = [
+            (
+                "a receipt entry with a stored key ahead of the operation",
+                |f| {
+                    f.traced(21, |e| e.inputs.insert(0, Key::Task(task(1))));
+                },
+            ),
+            (
+                "an error entry with a stored key ahead of the operation",
+                |f| {
+                    f.traced(22, |e| e.inputs.insert(0, Key::Task(task(2))));
+                },
+            ),
+            ("an error entry under another label", |f| {
+                f.traced(22, |e| {
+                    e.kind = TraceKind::new("reconcile").expect("a label");
+                });
+            }),
+            ("a failed operation with its failed entry", |f| {
+                f.operation(2, |held| held.state = OperationState::Failed);
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut fixture = Fixture::new();
+            edit(&mut fixture);
+            let tally = fixture.judged();
+            assert_eq!(found(&tally), [], "{name}");
+            assert_eq!(tally.premise_count(NAME), 2, "{name}");
+        }
+    }
+
+    /// Operation 1 has separate receipt and error obligations; failed entry 23 stands for its error.
+    #[test]
+    fn a_receipt_and_an_error_of_one_operation_are_judged_apart() {
+        let mut fixture = Fixture::new();
+        fixture.paths.open.insert(operation_id(1));
+        let by = Cause::By(Key::TraceEntry(entry_id(11)));
+        fixture.entry(23, 1, "send", by, ops(1), Some(failure()));
+        let tally = fixture.judged();
+        assert_eq!((found(&tally), tally.premise_count(NAME)), (Vec::new(), 3));
+        fixture.unwrite(21);
+        let tally = fixture.judged();
+        let receipt = Concern::Key(Key::Operation(operation_id(1)));
+        assert_eq!(found(&tally), [("I11.W5", receipt)]);
+        assert_eq!(tally.premise_count(NAME), 3);
     }
 
     /// Failed send entry 22 satisfies `I11.W6` for operation 2 in state `Unknown` in `open`.

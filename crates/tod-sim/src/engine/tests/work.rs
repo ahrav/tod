@@ -469,15 +469,54 @@ fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_s
     assert_eq!(behind, 0, "an outcome with no takeover: {}", plain.line());
 }
 
+/// `Call::commit` preserves receipt presence so `witness::stores_an_outcome` can distinguish `Confirmed` puts with
+/// receipts from those without.
+#[test]
+fn an_outcome_is_a_confirmed_put_with_its_receipt_or_an_unknown_or_failed_put() {
+    use OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
+    use tod_core::records::{CompartmentId, ContentHash, EffectKind, Receipt, ScopeId, Serves};
+    let at = super::super::STORE_START;
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let compartment = CompartmentId::of(scope);
+    let task = TaskId::mint(at, 2).expect("an id");
+    let kind = EffectKind::new("send").expect("a label");
+    let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &to(0));
+    let outcome = |state, receipt: bool| {
+        let hash = ContentHash::of(b"x");
+        let mut held = Operation::new(id, task, hash, to(0), scope, compartment, at);
+        held.state = state;
+        held.receipt = receipt.then(|| Receipt::new("r").expect("a receipt"));
+        let transaction = Transaction::new().put(Record::Operation(held), Expect::Absent);
+        let call = Call::commit(&transaction);
+        assert_eq!(call.operations.len(), 1);
+        witness::stores_an_outcome(&call.operations[0])
+    };
+    let found: Vec<bool> = [
+        (Confirmed, true),
+        (Confirmed, false),
+        (Unknown, false),
+        (Failed, false),
+        (Dispatched, false),
+        (Intended, false),
+    ]
+    .into_iter()
+    .map(|(state, receipt)| outcome(state, receipt))
+    .collect();
+    assert_eq!(found, [true, false, true, true, false, false]);
+}
+
 /// The role attempts one dispatch on the first `Dispatched` operation using its task's stored lease credentials.
 /// `ended` keeps whether the operation stood `Dispatched` when that dispatch returned.
 fn second_dispatch(ended: Arc<Mutex<Option<bool>>>) -> Box<dyn Role> {
     super::script(move |ctx: &mut SlotContext| {
+        if hold(&ended, "ended").is_some() {
+            return Ok(Did::Idle);
+        }
         let snapshot = ctx.world().snapshot();
         let marked = snapshot
             .operations()
             .find(|held| held.state == OperationState::Dispatched);
-        let (Some(held), None) = (marked, *hold(&ended, "ended")) else {
+        let Some(held) = marked else {
             return Ok(Did::Idle);
         };
         let task = snapshot.task(held.task).expect("the operation's task");
@@ -487,12 +526,14 @@ fn second_dispatch(ended: Arc<Mutex<Option<bool>>>) -> Box<dyn Role> {
         let _ = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
             kernel.dispatch(&lease, id)
         });
-        let stored = ctx.world().snapshot().operation(id).map(|held| held.state);
-        *hold(&ended, "ended") = Some(stored == Some(OperationState::Dispatched));
+        let stored = ctx.world().read(&Key::Operation(id));
+        let still = matches!(stored, Some(Record::Operation(held)) if held.state == OperationState::Dispatched);
+        *hold(&ended, "ended") = Some(still);
         Ok(Did::Acted)
     })
 }
 
+/// Slot 1 finishes dispatching the marked operation before slot 0's dispatch returns.
 #[test]
 fn a_dispatch_that_ends_inside_the_marking_dispatch_leaves_no_attempt_open() {
     let found = (0..512).find_map(|seed| {

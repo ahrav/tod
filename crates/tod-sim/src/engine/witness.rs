@@ -59,6 +59,11 @@ pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
 
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 
+pub(crate) fn stores_an_outcome(put: &OperationPut) -> bool {
+    use OperationState::{Confirmed, Failed, Unknown};
+    matches!(put.state, Unknown | Failed) || put.state == Confirmed && put.receipt
+}
+
 pub(crate) fn defines(
     verb: &Verb,
     lease: &Lease,

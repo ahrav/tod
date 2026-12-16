@@ -57,12 +57,12 @@ pub const CASES: [Case; 3] = [
     Case {
         name: NO_CAUSE,
         invariant: 11,
-        run: no_cause,
+        run: no_cause_control,
     },
 ];
 
 /// The control verifies that the oracle rejects a writer that records no cause under clause `I11.W7`.
-fn no_cause(seed: u64, _: Oracle) -> Report {
+fn no_cause_control(seed: u64, _: Oracle) -> Report {
     let report = captured(NO_CAUSE, seed, || {
         let plan = TaskPlan::new(&I11_SHAPE, NO_CAUSE, seed);
         planted(scenario(&plan, &I11_SHAPE), NO_CAUSE, seed)
@@ -377,11 +377,7 @@ fn judge_edits(
         records.insert(first, Versioned::new(Record::Event(event), held.version()));
     });
     let mut control = Report::new(path, seed);
-    let bound = b.claimed.events().find(|event| event.task == Some(task));
-    let paths = Paths {
-        starts: BTreeMap::from([(task, bound.expect("the bound event").id)]),
-        open: BTreeSet::new(),
-    };
+    let paths = Paths::default();
     evaluate(
         &mut control,
         1,
@@ -614,6 +610,7 @@ mod tests {
             "end_intake",
             "end_operations",
             "end_work",
+            "fact_paths",
         ];
         for name in held {
             for count in [Some(0), None] {
@@ -652,8 +649,12 @@ mod tests {
     fn the_planted_case_passes_exactly_where_its_run_failed_by_i11_w7() {
         let failed = |id: &str| {
             let mut report = Report::new(NO_CAUSE, 3);
+            report.enabled_words = [Word::Crash, Word::Delay].into();
             report.words = [Word::Crash].into();
             report.witnesses.insert("row9", 1);
+            report.premises.insert("fact_paths", 4);
+            report.accepted.insert("claim", 2);
+            (report.fault_calls, report.liveness_calls) = (5, 6);
             report.trace.push(crate::report::Decision {
                 kind: 1,
                 slot: 0,
@@ -666,23 +667,17 @@ mod tests {
             });
             report
         };
-        let (before, rejected) = (failed("I11.W7"), turned(failed("I11.W7")));
-        assert_eq!(rejected.failure, None);
-        assert_eq!(rejected.digest(), before.digest());
-        assert_eq!(
-            (rejected.words, rejected.witnesses),
-            (before.words, before.witnesses)
-        );
-        let passed = turned(Report::new(NO_CAUSE, 3))
-            .failure
-            .map(|failure| failure.id);
-        assert_eq!(passed, Some(FailureId::Clause("plant.unrejected".into())));
+        let cleared = |mut report: Report| {
+            report.failure = None;
+            report
+        };
+        assert_eq!(turned(failed("I11.W7")), cleared(failed("I11.W7")));
+        let mut passed = turned(cleared(failed("I11.W7")));
+        let id = passed.failure.take().map(|failure| failure.id);
+        assert_eq!(id, Some(FailureId::Clause("plant.unrejected".into())));
+        assert_eq!(passed, cleared(failed("I11.W7")));
         for id in ["I6.c", "I11.W5", "I11.W6"] {
-            let (before, other) = (failed(id), turned(failed(id)));
-            assert_eq!(other.digest(), before.digest(), "{id}");
-            assert_eq!(other.witnesses, before.witnesses, "{id}");
-            let other = other.failure.map(|failure| failure.id);
-            assert_eq!(other, Some(FailureId::Clause(id.into())));
+            assert_eq!(turned(failed(id)), failed(id), "{id}");
         }
     }
 

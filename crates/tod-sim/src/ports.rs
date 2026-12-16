@@ -153,6 +153,7 @@ pub struct OperationPut {
     pub task: TaskId,
     pub compartment: CompartmentId,
     pub state: OperationState,
+    pub receipt: bool,
     pub destination: DestinationId,
     pub expect: Expect,
 }
@@ -225,6 +226,7 @@ impl Call {
                     task: held.task,
                     compartment: held.compartment,
                     state: held.state,
+                    receipt: held.receipt.is_some(),
                     destination: held.destination.clone(),
                     expect,
                 }),
@@ -431,9 +433,9 @@ fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
     Arc::new(Wrapper { gate, inner })
 }
 
-/// `no_cause` changes only the `cause` field of each `Record::TraceEntry`, setting it to `Cause::Unrecorded`,
+/// `uncaused` changes only the `cause` field of each `Record::TraceEntry`, setting it to `Cause::Unrecorded`,
 /// preserving guard and put order and expectations.
-fn no_cause(transaction: &Transaction) -> Transaction {
+fn uncaused(transaction: &Transaction) -> Transaction {
     let guarded = transaction
         .guards()
         .iter()
@@ -537,7 +539,7 @@ impl RecordStore for Wrapper<dyn RecordStore> {
             return Err(CommitError::Unavailable);
         };
         let transaction = if self.gate.no_cause {
-            no_cause(&transaction)
+            uncaused(&transaction)
         } else {
             transaction
         };
@@ -2673,6 +2675,7 @@ mod tests {
             task: held.task,
             compartment: compartment(),
             state,
+            receipt: false,
             destination: to(),
             expect: Expect::Absent,
         };

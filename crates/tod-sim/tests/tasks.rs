@@ -155,6 +155,7 @@ mod plan {
             (waits::I3_SHAPE, waits::I3),
             (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
             (waits::I6_STALE_SHAPE, waits::I6_STALE),
+            (waits::I11_SHAPE, waits::I11),
         ];
         for (shape, case) in shapes {
             let mut forced_rows = BTreeSet::new();
@@ -323,9 +324,10 @@ mod plan {
         &'static [u8],
         bool,
         (usize, usize),
+        (usize, usize),
     );
 
-    const PROFILES: [Profile; 3] = [
+    const PROFILES: [Profile; 4] = [
         (
             waits::I3,
             waits::I3_SHAPE,
@@ -335,6 +337,7 @@ mod plan {
             &[],
             true,
             (2, 3),
+            (1, 4),
         ),
         (
             waits::I6_CRASH,
@@ -345,6 +348,7 @@ mod plan {
             &[3],
             true,
             (2, 2),
+            (1, 4),
         ),
         (
             waits::I6_STALE,
@@ -355,6 +359,18 @@ mod plan {
             &[2],
             false,
             (2, 2),
+            (1, 4),
+        ),
+        (
+            waits::I11,
+            waits::I11_SHAPE,
+            true,
+            false,
+            0,
+            &[3],
+            true,
+            (2, 2),
+            (2, 4),
         ),
     ];
 
@@ -365,7 +381,7 @@ mod plan {
         use tod_sim::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE, KIND_PLAN_ROW, KIND_PLAN_TASK};
         let codes = [Class::Early, Class::Racing, Class::Late, Class::Never];
         let registered = waits::cases();
-        for (name, shape, mixed, ahead, cancels, episodes, crashes, slots) in PROFILES {
+        for (name, shape, mixed, ahead, cancels, episodes, crashes, slots, tasks) in PROFILES {
             let case = registered.iter().find(|case| case.name == name);
             let case = case.unwrap_or_else(|| panic!("{name} is registered"));
             assert_eq!(shape.profile.episodes, episodes, "{name}");
@@ -466,7 +482,7 @@ mod plan {
                 assert_eq!(cancelled, cancels, "{at}");
             }
             assert_eq!(slot_counts, (slots.0..=slots.1).collect(), "{name}: slots");
-            assert_eq!(task_counts, (1..=4).collect(), "{name}: tasks");
+            assert_eq!(task_counts, (tasks.0..=tasks.1).collect(), "{name}: tasks");
             assert_eq!(
                 selected,
                 episodes.iter().copied().collect(),
@@ -906,7 +922,7 @@ mod witness {
 
     /// Each tuple names a wait case. The first list identifies oracle functions that must record a premise for
     /// every seed in `0..64`; the second list identifies those that must record one for one seed at least.
-    const JUDGED: [(&str, &[&str], &[&str]); 3] = [
+    const JUDGED: [(&str, &[&str], &[&str]); 4] = [
         (
             wait_cases::I3,
             &["i3_c", "end_waits", "commit_step", "end_work"],
@@ -921,6 +937,11 @@ mod witness {
             wait_cases::I6_STALE,
             &["i6_c", "commit_step", "end_work"],
             &["i6_h"],
+        ),
+        (
+            wait_cases::I11,
+            &["fact_paths", "i6_c", "commit_step", "end_work"],
+            &[],
         ),
     ];
 

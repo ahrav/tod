@@ -404,8 +404,7 @@ pub fn run(scenario: Scenario, case: &'static str, seed: u64, oracle: Oracle) ->
     execute(scenario, case, seed, oracle, Hooks::default()).0
 }
 
-/// `planted` runs `scenario` with the oracle on and `no_cause` set in every slot's store wrapper. That switch
-/// changes only the `cause` field of each `Record::TraceEntry`, setting it to `Cause::Unrecorded`.
+/// `planted` runs `scenario` with the oracle enabled and `no_cause` set on every slot's gate.
 pub(crate) fn planted(scenario: Scenario, case: &'static str, seed: u64) -> Report {
     launch(scenario, case, seed, Oracle::On, Hooks::default(), true).0
 }
@@ -1659,11 +1658,10 @@ impl Engine for Run {
                     core.count(witness::WAIT_RESUMED_ELSEWHERE);
                 }
             }
-            let settled = |put: &&OperationPut| {
-                use OperationState::{Confirmed, Failed, Unknown};
-                matches!(put.state, Confirmed | Unknown | Failed)
-            };
-            let mut outcomes = call.operations.iter().filter(settled);
+            let mut outcomes = call
+                .operations
+                .iter()
+                .filter(|put| witness::stores_an_outcome(put));
             if applied && outcomes.any(|put| core.behind_crash.contains(&put.task)) {
                 core.count(witness::FACT_AFTER_TAKEOVER);
             }
@@ -1897,7 +1895,7 @@ pub enum Point<'a> {
         /// The `register_wait` or `commit_step` mark whose applied commit created a wait the mark names in this
         /// change, with the run's last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
-        /// When the engine supplies `paths`, the oracle evaluates `fact_paths(after, paths)`.
+        /// When `paths` is `Some(paths)`, the oracle evaluates `fact_paths(after, paths)`, even if `paths` is empty.
         paths: Option<&'a Paths>,
     },
     Probe {

@@ -10,19 +10,30 @@ of `crates/tod-sim/tests/tasks.rs` run it, and a graded test under `sim::i11::` 
 Its shape, `I11_SHAPE`, is the crash case's (`sim::i6::two_workers_crash_one_other_finishes`) with two tasks at
 least: exactly two slots, two to four tasks, wait rows beside effect rows, drawn crashes with refill, and
 episode 3. It adds one shape constant and one entry of the case list, and no scenario, role step, plan rule or
-fault. The case arms the whole oracle, `fact_paths` among the rules.
+fault. The case arms the whole oracle, `fact_paths` among the rules. In `crates/tod-sim/tests/tasks.rs` the
+profile table of `each_wait_case_records_its_plan_and_runs_its_profile` holds the case to two slots, mixed rows,
+episode 3, drawn crashes and the task counts two to four over the seeds 0 to 63, so a plan of one task fails
+there; the table of `each_wait_case_judges_the_functions_of_its_invariant` asks a premise of `fact_paths`,
+`i6_c`, `commit_step` and `end_work` at each of those seeds.
 
 T1 has four parts. Two workers: the shape fixes two slots and two tasks at least. One killed and a takeover:
 row 9 counts them. The two other parts take a witness each, which the engine counts from the applied commits and
-the marks it already observes, equal with the oracle on and off, printed in the report line:
+the marks it already observes and prints in the report line. Neither draws from a stream or records a
+decision, so a run that the oracle passes holds equal counts with the oracle on and off:
 
-- `fact.after_takeover` counts an applied commit that puts an operation `Confirmed`, `Unknown` or `Failed`, the
-  operation's task being one that a claim took over behind its crashed first holder. The takeover is read as
-  row 9 reads it: the claim's grant names another worker than the task's first holder, that first holder held
-  the task last and crashed. The commit counts once, whatever number of operations it settles.
+- `fact.after_takeover` counts an applied commit that puts an operation `Confirmed` with its receipt, `Unknown`
+  or `Failed`, the operation's task being one that a claim took over behind its crashed first holder. The
+  takeover is read as row 9 reads it: the claim's grant names another worker than the task's first holder, that
+  first holder held the task last and crashed. The commit counts once, whatever number of operations it settles.
+  The engine keeps these tasks in a set of their own for the whole run: row 9 takes a task out of its own set at
+  the task's finish, and an outcome that a kernel stores on a finished task still counts here.
 - `wait.resumed_elsewhere` counts an applied claim of a task that was `Pending` ahead of the claim's commit,
   where the worker whose `commit_step` parked the task held it last and the claimant is another worker. The
-  engine keeps each parked task with the worker that parked it until a claim of the task applies.
+  engine keeps each parked task with the worker that parked it until a claim of the task applies. The parker is
+  the worker of the applied `commit_step` with `StepEnd::Park` that put the task, read from that mark; the
+  stored lease holder names the task's last holder, which is the worker of a later claim as well. A park that
+  the kernel stores `Pending`, a task woken while it ran, counts as a park: a stored wait of the task settled,
+  and another worker that claims the task resumes it behind that wait.
 
 The sweep asks one at least of each in a case under `sim::i11::` (rows `fact.after_takeover`,
 `wait.resumed_elsewhere` and row 9 under the first case's prefix) and one premise of `fact_paths` in such a case
@@ -34,4 +45,7 @@ stands at 26 seeds, `wait.resumed_elsewhere` at 18, row 9 at 28, and both witnes
 A fact stored behind a resumed wait is not asked: the writer of ticket 205 puts no entry at a resumption, so no
 fact's path passes through it in this increment. The sweep's rows and the zero counts of the two scripted cases
 of `engine/tests/work.rs` are the whole check of the two witnesses here; neither takes a row of the table test
-`engine/tests/witness_table.rs`.
+`engine/tests/witness_table.rs`. No committed case observes the following, which a reviewer's reading holds: a
+witness that counts more than once at the commit that owes it, since the sweep asks one at least and the
+scripted cases ask zero; and a plan whose effect rows all stand ahead of its wait rows, which only the probe
+stage's scratch writer shows.
