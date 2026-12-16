@@ -72,6 +72,13 @@ pub fn case() {
         "the killed writer's commit stands in the log"
     );
     let store = SqliteStore::open(&dir, clock()).expect("open beside the killed writer's log");
+    let emptied =
+        fs::symlink_metadata(dir.join(format!("{FILE_NAME}-wal"))).map(|found| found.len());
+    assert_eq!(
+        emptied.ok(),
+        Some(0),
+        "the open emptied the killed writer's log"
+    );
     let image = scratch.store("image");
     harness::owner_dir(&image);
     let main = fs::read(dir.join(FILE_NAME)).expect("read the store file");

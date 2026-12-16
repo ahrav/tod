@@ -74,7 +74,7 @@ const CHUNK: &str = "clear the store file's chunk size";
 const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
 const PAUSE: Duration = Duration::from_millis(1);
-/// When another checkpoint holds the checkpoint lock, the engine reports busy and uses `-1` for both frame counts.
+/// When another connection holds the checkpoint lock, the engine reports busy with `-1` for both frame counts.
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -364,13 +364,7 @@ impl SqliteStore {
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| gate(&path, stood, sync))
-            .and_then(|filled| {
-                let checked = validate(&connection, layout::STEPS, &path)?;
-                if filled {
-                    empty_log(&connection, &path, sync)?;
-                }
-                Ok(checked)
-            });
+            .and_then(|filled| validated(&connection, layout::STEPS, &path, filled, sync));
         Self::settle(connection, clock, false, true, Some(&path), checked)
             .map(|store| store.synced(held, sync))
     }
@@ -475,8 +469,9 @@ impl SqliteStore {
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
-        let stood = connection.path().map(Path::new).is_some_and(stands);
-        let held = match connection.path().map(Path::new).and_then(Path::parent) {
+        let named = connection.path().map(Path::new);
+        let stood = named.is_some_and(stands);
+        let held = match named.and_then(Path::parent) {
             Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
             _ => Err(ErrorKind::NotFound.into()),
         };
@@ -488,11 +483,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            let checked = validate(&connection, steps, &main)?;
-            if filled {
-                empty_log(&connection, &main, sync)?;
-            }
-            Ok(checked)
+            validated(&connection, steps, &main, filled, sync)
         });
         Self::settle(connection, clock, keep, full, None, checked)
             .map(|store| store.synced(held, sync))
@@ -890,34 +881,38 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
     match regular(&sidecar(main, "-wal"))? {
         Some(found) if has_second_link(&found) => Err(OpenError::NotRegularFile),
         Some(found) if found.len() > 0 => Ok(true),
-        Some(_) if stood => sync_log(main, sync, || Ok(())).map(|()| false),
+        Some(_) if stood => File::open(sidecar(main, "-wal"))
+            .and_then(|log| sync(&log))
+            .map_err(OpenError::io(SYNC_LOG))
+            .map(|()| false),
         _ => Ok(false),
     }
 }
 
+fn validated(
+    connection: &Connection,
+    steps: &[&str],
+    main: &Path,
+    filled: bool,
+    sync: SyncDir<'_>,
+) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
+    let checked = validate(connection, steps, main)?;
+    if filled {
+        empty_log(connection, main, sync)?;
+    }
+    Ok(checked)
+}
+
 fn empty_log(connection: &Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
-    let filled = match fs::symlink_metadata(sidecar(main, "-wal")) {
+    let holds = match fs::symlink_metadata(sidecar(main, "-wal")) {
         Ok(found) => found.len() > 0,
         Err(error) if absent(&error) => return Ok(()),
         Err(error) => return Err(OpenError::io(EMPTY_LOG)(error)),
     };
-    sync_log(main, sync, || {
-        if filled {
-            checkpoint(connection)
-        } else {
-            Ok(())
-        }
-    })
-}
-
-/// `sync_log` holds the log's read-only descriptor across `before`, so `sync` runs on the file it opened.
-fn sync_log(
-    main: &Path,
-    sync: SyncDir<'_>,
-    before: impl FnOnce() -> Result<(), OpenError>,
-) -> Result<(), OpenError> {
     let log = File::open(sidecar(main, "-wal")).map_err(OpenError::io(SYNC_LOG))?;
-    before()?;
+    if holds {
+        checkpoint(connection)?;
+    }
     sync(&log).map_err(OpenError::io(SYNC_LOG))
 }
 
