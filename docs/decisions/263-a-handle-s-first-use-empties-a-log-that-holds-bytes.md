@@ -208,8 +208,10 @@ the step reads them so:
   Scope item 7 that sets a checkpoint setting is a wrong build behind a step that passed alone.
 - Scope item 4, "for every `get`, the calls, the locks and the syncs are the landed ones": admission, at a lazy
   open and at `adopt`, a first `get`'s open among them, runs one more statement behind its checks,
-  `PRAGMA main.wal_checkpoint(NOOP)`, which takes no lock and copies nothing. Where the engine holds the log
-  read-only, as it does where a peer writer under a umask that masks the owner's write bit made the log at 0400
+  `PRAGMA main.wal_checkpoint(NOOP)`. It skips the checkpoint lock on a valid log index and copies no frames into
+  the database. If the index header cannot be read consistently, SQLite tries to take the writer lock to reread it
+  and acquires recovery locks if it must rebuild the index (`sqlite3.c` 69654 to 69685 and 68310 to 68311).
+  Where the engine holds the log read-only, as it does where a peer writer made the log at 0400
   ahead of its mode's repair, the statement answers `SQLITE_READONLY` (`sqlite3.c` 71284), and admission refuses
   the connection at the step "check that the connection writes" with the handle usable, so the next call opens the
   compartment again (finding C43 of the first round).

@@ -313,7 +313,9 @@ impl FsBlobStore {
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
         }
-        scalar::<i64>(connection, "PRAGMA main.wal_checkpoint(NOOP)", WRITABLE)?;
+        connection
+            .query_one("PRAGMA main.wal_checkpoint(NOOP)", [], |_| Ok(()))
+            .map_err(OpenError::engine(WRITABLE))?;
         let page: i64 = scalar(connection, "PRAGMA main.page_size", CAP)?;
         self.bound.holds(
             fs::symlink_metadata(self.path(compartment))

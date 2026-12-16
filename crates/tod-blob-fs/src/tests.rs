@@ -4271,39 +4271,84 @@ mod first_use {
     }
 
     #[test]
-    fn admission_refuses_a_log_the_engine_holds_read_only() {
+    fn admission_reports_an_interrupt_at_the_end_of_the_writable_log_check() {
         let peer = peer(
-            "admission_refuses_a_log_the_engine_holds_read_only",
-            84,
+            "interrupt_at_the_end_of_the_writable_log_check",
+            93,
             Durability::Full,
         );
-        let log = sidecar(&peer.path, "-wal");
-        fs::set_permissions(&log, fs::Permissions::from_mode(0o400)).expect("set the log to 0400");
-        let connection = open_file(&peer.path).expect("open the handle's connection");
-        let rows: i64 = connection
-            .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
-            .expect("read through a log the engine opened read-only");
-        assert_eq!(rows, 3, "the connection reads the peer's rows");
-        fs::set_permissions(&log, fs::Permissions::from_mode(0o600))
-            .expect("restore the log's mode");
         let store = open(&peer.root);
+        let mut connection = open_file(&peer.path).expect("open the handle's connection");
+        let counts = Arc::new(Counts::default());
+        counting(&mut connection, &counts);
+        let interrupt = connection.get_interrupt_handle();
+        let armed = AtomicBool::new(true);
+        connection
+            .progress_handler(
+                1,
+                Some(move || {
+                    if counts.read().0 != 0 && armed.swap(false, Ordering::SeqCst) {
+                        interrupt.interrupt();
+                    }
+                    false
+                }),
+            )
+            .expect("interrupt the writable log check");
         assert_eq!(
             store.adopt(peer.at, connection),
             Err(OpenError::Failed {
                 step: "check that the connection writes",
                 class: ErrorClass::Other,
-                code: 8,
+                code: 9,
             })
         );
-        assert_eq!(store.fault(), None, "a refused adopt quarantines nothing");
-        assert_eq!(
-            store.put(peer.at, B),
-            Ok(ContentHash::of(B)),
-            "a lazy open on the same handle puts"
-        );
-        assert_eq!(log_len(&peer.path), 0, "the step empties the log");
+        assert_eq!(store.fault(), None);
+        assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
         drop((store, peer.connection));
         peer.dir.finish();
+    }
+
+    #[test]
+    fn admission_checks_the_log_access_held_by_the_engine() {
+        for mode in [0o400, 0o600] {
+            let peer = peer(
+                "admission_refuses_a_log_the_engine_holds_read_only",
+                84,
+                Durability::Full,
+            );
+            let log = sidecar(&peer.path, "-wal");
+            fs::set_permissions(&log, fs::Permissions::from_mode(mode))
+                .expect("set the log's mode");
+            let expected = match File::options().read(true).write(true).open(&log) {
+                Ok(_) => Ok(()),
+                Err(error) if mode == 0o400 && error.kind() == ErrorKind::PermissionDenied => {
+                    Err(OpenError::Failed {
+                        step: "check that the connection writes",
+                        class: ErrorClass::Other,
+                        code: 8,
+                    })
+                }
+                Err(error) => panic!("open the log at mode {mode:o}: {error}"),
+            };
+            let connection = open_file(&peer.path).expect("open the handle's connection");
+            let rows: i64 = connection
+                .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
+                .expect("read through the open log");
+            assert_eq!(rows, 3, "the connection reads the peer's rows");
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o600))
+                .expect("restore the log's mode");
+            let store = open(&peer.root);
+            assert_eq!(store.adopt(peer.at, connection), expected);
+            assert_eq!(store.fault(), None, "a refused adopt quarantines nothing");
+            assert_eq!(
+                store.put(peer.at, B),
+                Ok(ContentHash::of(B)),
+                "the same handle puts after the mode is restored"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the step empties the log");
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
     }
 
     #[test]
