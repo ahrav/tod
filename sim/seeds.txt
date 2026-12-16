@@ -77,7 +77,7 @@
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
-27 # starter: cohort 3, episode digit 3; also failed the dropped-guards control above (T07), I1.f, reorder,delay,skew
+27 # starter: cohort 3, episode digit 3; also failed: sim::i11::a_writer_that_records_no_cause_is_rejected, I1.f, under the words reorder,delay,skew, with T07, the probe's planted rewrite that drops a transaction's guards, in a scratch copy of the tree of 7b7ff72a; the control passes at 7b7ff72a (ticket 194)
 36 # starter: cohort 4, episode digit 4
 45 # starter: cohort 5, episode digit 5
 54 # starter: cohort 6, episode digit 6
