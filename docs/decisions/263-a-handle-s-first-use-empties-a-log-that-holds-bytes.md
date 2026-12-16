@@ -57,9 +57,10 @@ write transaction holds the write lock, and a peer inside a read of the log hold
 the log's restart. For both the engine calls the connection's busy handler, so the statement waits as long as the
 connection's busy timeout allows (5 seconds on a connection the store opens itself, the caller's on an adopted
 one) and then answers busy 1 with the log's frame counts. A peer's running checkpoint, an automatic one or another
-handle's step, holds the checkpoint lock. For that lock the engine calls no busy handler and answers at once
-(71291 to 71303): busy 1 with -1 and -1, which says that the engine read no frame count, so it copied no frame and
-tried no sync. The engine gives that answer where it did not get the checkpoint lock, and also where it held that
+handle's step, holds the checkpoint lock, and so does a peer's recovery of the index (68310 to 68311). For that
+lock the engine, as the binding compiles it with no `SQLITE_ENABLE_SETLK_TIMEOUT`, calls no busy handler and
+answers at once (71291 to 71303): busy 1 with -1 and -1, which says that the engine read no frame count, so it
+copied no frame and tried no sync. The engine gives that answer where it did not get the checkpoint lock, and also where it held that
 lock, gave up the write lock after the busy timeout and could not read the index's header beside the writer
 (71316 to 71340).
 
@@ -136,14 +137,17 @@ What changes for a caller:
   the log and of the file, and the handle's of the emptied log. A live peer's next commit starts its log again,
   with one sync of the log's header.
 - The handle's lock is held through the step, so a step that waits delays the handle's calls in its other
-  compartments, as a `BEGIN IMMEDIATE` that waits does, for up to about twice the connection's busy timeout.
+  compartments, as a `BEGIN IMMEDIATE` that waits does, for up to about twice the connection's busy timeout in
+  its waits, beside the copy and its syncs, which the timeout does not bound.
 - Beside an empty log, behind the first use, under `NoSync` and for every `get`, the calls, the locks and the
   syncs are the earlier ones, with one metadata read more at a first use under `Full`.
 
 Six limits stay.
 
-1. The file ahead of the log. A power loss, or a kill inside the step followed by a reboot of the host, between the
-   checkpoint's first write to the file and the sync of the emptied log, beside a log that no passed sync covered,
+1. The file ahead of the log. A power loss, or a kill inside the step followed by a reboot of the host, or a kill
+   of the file's last connection where the kernel has dropped a page of the log that the failed sync left clean,
+   between the checkpoint's first write to the file and the sync of the emptied log, beside a log that no passed
+   sync covered,
    can leave the lost rows gone again or, where the lost commit grew the file, the whole compartment unreadable
    until a restore, as the middle column of the table above shows. The deployment keeps no copy of a store. The
    handle has acknowledged nothing on the step by then. Where the step ends in one call, that window is the inside
@@ -168,7 +172,8 @@ Six limits stay.
 4. Other connections. A handle of an older build and another program run no step, and a `get` answers recovered
    rows with no sync; a `get` acknowledges no intake.
 5. The evidence. No case observes a sync, a page that the kernel marked clean or a power loss. A device-mapper
-   error target or a fault-injecting file system would; the crate has neither.
+   error target or a fault-injecting file system would; the crate has neither. No case kills a process inside the
+   step; with the kernel running, the next first use recovers such a log from its start and copies it again.
 6. A failed sync of the emptied log. The handle is quarantined and has acknowledged nothing. A later handle reads a
    log of 0 bytes and runs no step; that its own sync of the log then fails rests on the file system, which stops
    after a failed commit of its journal, and on no act of the adapter.

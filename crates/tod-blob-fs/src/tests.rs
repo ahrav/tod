@@ -3196,6 +3196,10 @@ mod first_use {
         log.truncate(peer.cut);
         fs::write(sidecar(&path, "-wal"), log).expect("write the image's log");
         let connection = Connection::open(&path).expect("open the image");
+        let check: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("check the image");
+        assert_eq!(check, "ok", "the image is whole");
         let mut statement = connection
             .prepare("SELECT data FROM blob ORDER BY data")
             .expect("prepare the image's read");
@@ -3254,6 +3258,13 @@ mod first_use {
             .db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
             .expect("read the checkpoint on close");
         assert!(held, "the checkpoint on close stays off");
+        let fresh = b"a payload the file lacks";
+        assert_eq!(store.put(peer.at, fresh), Ok(ContentHash::of(fresh)));
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            1,
+            "the hook counts the commit of a new payload"
+        );
         drop((store, peer.connection));
         peer.dir.finish();
     }
@@ -3337,6 +3348,12 @@ mod first_use {
             pragmas.load(Ordering::SeqCst),
             0,
             "the first use prepares no PRAGMA"
+        );
+        assert_eq!(super::busy_timeout(&store, at), 0);
+        assert_eq!(
+            pragmas.load(Ordering::SeqCst),
+            1,
+            "the authorizer counts a PRAGMA of the handle's connection"
         );
         writer
             .execute_batch("ROLLBACK")

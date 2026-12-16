@@ -1190,6 +1190,7 @@ mod acceptance {
                     Ok(hash_of(bytes)),
                     "the put again"
                 );
+                assert_eq!(log_len(), 0, "the log holds no byte");
                 let image = dir.made_dir(dir.join("image"));
                 DirBuilder::new()
                     .mode(0o700)
@@ -1201,11 +1202,13 @@ mod acceptance {
                     &copy,
                     &fs::read(&path).expect("read the compartment's file"),
                 );
-                let mut frames = fs::read(&log).expect("read the log");
-                frames.truncate(usize::try_from(cut).expect("a length fits usize"));
                 let mut copy_log = copy.clone().into_os_string();
                 copy_log.push("-wal");
-                owner_file(Path::new(&copy_log), &frames);
+                owner_file(Path::new(&copy_log), &[]);
+                let check: String = engine_open(&copy)
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .expect("check the image");
+                assert_eq!(check, "ok", "the image is whole");
                 assert_eq!(
                     rows(&image, plan.home),
                     model_rows([&plan.warm, bytes]),
