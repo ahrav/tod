@@ -173,7 +173,11 @@ pub struct Pairs {
 ///
 /// The caller must supply `current` and `candidate` in the same case order.
 #[must_use]
-pub fn pairs<R: AsRef<[bool]>>(current: &[R], candidate: &[R]) -> Option<Pairs> {
+pub fn pairs<A, B>(current: &[A], candidate: &[B]) -> Option<Pairs>
+where
+    A: AsRef<[bool]>,
+    B: AsRef<[bool]>,
+{
     if current.len() != candidate.len() {
         return None;
     }
@@ -467,6 +471,9 @@ mod tests {
         assert_eq!(swap, Some((1, 1, 40, vec![30], vec![3])));
         let two_runs = pairs(&[[T, F], [T, T], [F, F]], &[[F, T], [T, T], [F, T]]).map(counts);
         assert_eq!(two_runs, Some((2, 1, 6, vec![0, 2], vec![0])));
+        let vectors = [vec![F, T], vec![T, T], vec![F, T]];
+        let mixed = pairs(&[[T, F], [T, T], [F, F]], &vectors).map(counts);
+        assert_eq!(mixed, Some((2, 1, 6, vec![0, 2], vec![0])));
         let none: [[bool; 1]; 0] = [];
         let empty = pairs(&none, &none).map(counts);
         assert_eq!(empty, Some((0, 0, 0, vec![], vec![])));
