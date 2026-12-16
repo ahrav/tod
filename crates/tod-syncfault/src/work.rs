@@ -203,8 +203,11 @@ impl Store for Records {
         if phase == "first" {
             let (r1, r2, r3, r4, r5) = (Put("r1"), Put("r2"), Put("r3"), Put("r4"), Put("r5"));
             vec![Create, r1, r2, Close, Open, r3, r4, Close, Open, r5]
-        } else {
+        } else if variant().is_empty() {
             vec![Open, Put("r101"), Put("r102")]
+        } else {
+            // The schedules of two handles generate r101 themselves.
+            vec![Open, Put("r7001"), Put("r7002")]
         }
     }
 }
@@ -395,8 +398,11 @@ impl Store for Spool {
                 .into_iter()
                 .chain([Put("a4"), Put("a5"), Put("k4")])
                 .collect()
-        } else {
+        } else if variant().is_empty() {
             vec![Open, Put("a101"), Put("a102"), Put("k101")]
+        } else {
+            // The schedules of two handles generate a101 themselves.
+            vec![Open, Put("a7001"), Put("a7002"), Put("k7001")]
         }
     }
 }
