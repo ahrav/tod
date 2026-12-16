@@ -3,7 +3,8 @@ Area: Local blob store
 
 Under `Full`, a handle's first put into a compartment runs one step behind the root's sync and the comparison of
 the root's handle with the root's path, and ahead of its first probe. The handle opens the compartment's log by
-its name, as before, and reads the log's length through that descriptor. Where the length is 0, the handle syncs
+its name, as before, and reads one byte at the log's start through that descriptor, a buffered read. Where it
+reads no byte, the handle syncs
 the log, as before, and the first use goes on: it prepares no statement and takes no lock of the engine. Where the
 log holds bytes, the handle runs one truncating checkpoint on the compartment's connection, the statement
 `PRAGMA main.wal_checkpoint(TRUNCATE)`, and goes on only where the answer's one row reads 0, 0 and 0: no busy
@@ -40,7 +41,8 @@ committed later stands in the log behind its commit's sync.
 
 The handle can tell a recovered log from a live peer's by nothing it may read: the lock that marks a live peer
 stands on the index, which the adapter does not open, and a live peer that only reads can itself have recovered a
-dead writer's frames. So the gate is the log's length alone, and a live peer's log that holds bytes is emptied too.
+dead writer's frames. So the gate is whether the log holds a byte at its start, and a live peer's log that holds
+bytes is emptied too.
 The engine's answer decides, and the step reads no length again behind the checkpoint, since a peer can commit
 between the truncation and such a read. The statement names the main schema, as the admission's statements do;
 admission refuses an attached database, so the main file is the connection's one database.
@@ -132,7 +134,7 @@ statement that is not busy (an interrupt, an error of the checkpoint's own write
 authorizer denies), an answer that is not busy and does not read 0, 0 and 0, and a statement that returns no row,
 as one that an authorizer ignores does. The fault's step is a new value of the public field `Fault::step`,
 `empty the compartment's log`, which names a step and no path. A failed open of the log, a failed read of its
-length and a failed sync of it keep the step `sync the compartment's log`. A failure of the statement behind its
+first byte and a failed sync of it keep the step `sync the compartment's log`. A failure of the statement behind its
 copy leaves the file ahead of the log, as the first limit states, and a caller takes a fault at the step in the
 arm "A compartment" of decision 192, as the table below reads it.
 
@@ -174,13 +176,28 @@ What changes for a caller:
   compartments, as a `BEGIN IMMEDIATE` that waits does, for up to about twice the connection's busy timeout in
   its waits, beside the copy and its syncs, which the timeout does not bound; a first put of a new payload can
   wait the timeout once more at its `BEGIN IMMEDIATE`.
+- Behind an accepted checkpoint the handle makes one more call of the engine, `sqlite3_db_release_memory`, which
+  walks the connection's cache and frees each page no statement holds; the probe and the reads behind it load each
+  page they touch again, from the operating system's cache or the disk. It runs once a compartment a handle.
 - Beside an empty log, behind the first use, under `NoSync` and for every `get`, the calls, the locks and the
-  syncs are the earlier ones, with one metadata read more at a first use under `Full`.
+  syncs are the earlier ones, with one read of one byte more at a first use under `Full`.
 
 The figures of this list come from the engine's code and its default threshold. No measure of the repository
 reaches a first use beside a log that holds bytes.
 
-Seven limits stay.
+The lead's rulings of 16 December on the review panel's findings narrow three sentences of the ticket's Scope, and
+the step reads them so:
+
+- Scope item 1, "The handle opens the log by its name, as today, and reads the log's length through that
+  descriptor" and "Where the length is 0": the handle reads one byte at the log's start through that descriptor,
+  and no byte stands for a length of 0 (finding C41 of the first round).
+- Scope item 4, "with one metadata read more at a first use under the full mode": one read of one byte more.
+- Scope item 1, "The step sets no setting of the connection": it holds for a step that passed or was busy.
+  Behind a failure of the step, or of the emptied log's sync, that quarantines the handle, the connection's
+  checkpoint on close reads as off (finding C40 of the first round, C9 of the second), and the wrong build of
+  Scope item 7 that sets a checkpoint setting is a wrong build behind a step that passed alone.
+
+Six limits stay.
 
 1. The file ahead of the log. A power loss, or a kill inside the step followed by a reboot of the host, or a kill
    of the file's last connection where the kernel has dropped a page of the log that the failed sync left clean,
@@ -205,6 +222,12 @@ Seven limits stay.
    first of these, a rewrite of the log's frames in place, is not taken, for the reasons below. A checkpoint that
    fails after its copy began (a failed write or sync of the file, or a failed truncation of the log) quarantines
    the handle and leaves the file ahead of the log after `put` returns, until a later first use empties the log.
+   A second handle whose first use comes while a peer's step truncates the log reads one byte at the log's start
+   through its own descriptor. On XFS a buffered read waits for a truncation in flight, which holds the file's
+   I/O lock through its transaction, so the sync that follows covers the truncation; a read of the length from the
+   file's metadata waits for nothing, since XFS shows a file's new length ahead of its transaction. This rests on
+   the decision panel's reading of the source of Linux 6.18 at XFS and is unmeasured; on another file system it
+   rests on that system's order of a truncation and a read.
 2. An index rebuilt while the handle is open, by a peer killed inside its write of the index's header: frames can
    become visible behind a first use that the handle has already made. A process killed inside the engine's reset
    of the log's header, behind the published header and ahead of the cleared copied count, beside a live peer,
@@ -230,19 +253,15 @@ Seven limits stay.
    can already mark every frame.
 6. A failed sync of the emptied log. The handle is quarantined and has acknowledged nothing. A later handle reads a
    log of 0 bytes and runs no step; that its own sync of the log then fails rests on the file system, which stops
-   after a failed commit of its journal, and on no act of the adapter.
-7. A second handle beside a peer's truncation. The rule's promise does not hold for a second handle whose first
-   use reads the log's length while a peer's step truncates the log. It can read 0 bytes ahead of the
-   truncation's record in the file system's journal, as XFS shows a file's new length ahead of its transaction;
-   its own sync of the log then need not cover the truncation, and it can acknowledge a row that the log's older
-   prefix hides after a power loss. Closing it orders the length's read behind every peer's truncation and its
-   sync, which takes a lock beside an empty log; the lead holds that question.
+   after a failed commit of its journal, and on no act of the adapter. A handle quarantined at another step, a
+   failed `COMMIT` among them, keeps its connection's checkpoint on close until a ticket of the stores' next cycle
+   gives every quarantine that rule.
 
 Two neighbouring findings stay with later work. The admission bound (admission lets the engine recover a retained
 log before any frame bound) lies in the checks of a compartment's file, and the step does not move the point
 where the engine recovers; it now prices the step, since a log with no bound is a copy with no bound under the
 write lock, and it follows as a ticket of its own. The log opened by name, links followed, is the line the step
-keeps, and the descriptor it opens now also gives the length that gates the step; closing it turns the landed
+keeps, and the descriptor it opens now also gives the byte that gates the step; closing it turns the landed
 case of a failing log sync red, which needs the link, so it takes a decision of its own.
 
 The forms weighed. A checkpoint at every first use takes the write lock on every first repeat and prepares a

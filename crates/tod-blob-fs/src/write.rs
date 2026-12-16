@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -71,7 +72,7 @@ impl FsBlobStore {
                         .quarantine(PortErrorKind::Unavailable)
                 };
                 let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
-                let held = log.metadata().map_err(failed)?.len() > 0;
+                let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
                 let step = if held {
                     empty(&entry.connection)
                 } else {
