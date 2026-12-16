@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::formal::Verdict;
+use crate::formal::{Verdict, plain};
 
 /// The probe of a Kani lane's tools, run as `cargo kani --version` at the root.
 pub const PROBE: [&str; 2] = ["kani", "--version"];
@@ -26,18 +26,15 @@ const ROOT_MANIFEST: &str = "Cargo.toml";
 const CORE_MANIFEST: &str = "crates/tod-core/Cargo.toml";
 
 /// Rule 1 requires both manifests to be readable UTF-8 regular files reached by symlink-free paths below
-/// canonical `root`.
+/// canonical `root`; the core's manifest is read only where the root manifest was.
 pub fn table(root: &Path) -> Option<String> {
-    let read = |path: &str| {
-        let file = root.canonicalize().ok()?.join(path);
-        let plain = file.canonicalize().ok()? == file && file.metadata().ok()?.is_file();
-        plain.then(|| std::fs::read_to_string(&file).ok()).flatten()
+    let Some(root_text) = plain(root, ROOT_MANIFEST) else {
+        return Some(format!("kani table: {ROOT_MANIFEST} unreadable"));
     };
-    match (read(ROOT_MANIFEST), read(CORE_MANIFEST)) {
-        (Some(root_text), Some(core_text)) => table_cause(&root_text, &core_text),
-        (None, _) => Some(format!("kani table: {ROOT_MANIFEST} unreadable")),
-        (_, None) => Some(format!("kani table: {CORE_MANIFEST} unreadable")),
-    }
+    let Some(core_text) = plain(root, CORE_MANIFEST) else {
+        return Some(format!("kani table: {CORE_MANIFEST} unreadable"));
+    };
+    table_cause(&root_text, &core_text)
 }
 
 /// Decision 2's text rule over the two manifests: the cause of rule 1 at the first line that breaks it.
@@ -466,19 +463,126 @@ mod tests {
     const ROOT: &str = include_str!("../../../Cargo.toml");
     const CORE: &str = include_str!("../../tod-core/Cargo.toml");
 
+    /// The first refusal of a scan that keeps each string literal of the harness file on one line with no
+    /// control character, or `None`. The harness file holds no backslash, character literal, block comment or
+    /// raw string, so the scan refuses every backslash, naming each escape that can spell a line break or a
+    /// control character (`\n`, `\r`, `\t`, `\0`, any `\x` or `\u{` escape), and the raw-string opener
+    /// `r#`; a hashless raw string then reads as a cooked one. Outside a string and a line comment it refuses a
+    /// `'` and a `/*`, whose text it does not read; inside a string it refuses a line feed and any other control
+    /// character, and a string still open at the end. The
+    /// reader matches a failed check's message on one line. With no control character in a message, a detail
+    /// from the harness file prints as the message's own bytes. `Verdict::text` escapes a control character of
+    /// any other detail. The launcher answers 2 for a line of another program with a raw control character
+    /// in a FAIL detail. The scan reads the harness file's source alone: a message that a macro builds or that
+    /// called code prints stands outside it.
+    fn message_break(text: &str) -> Option<String> {
+        let spellings = ["\\n", "\\r", "\\t", "\\0", "\\x", "\\u{", "r#"];
+        if let Some(spelling) = spellings.iter().find(|s| text.contains(**s)) {
+            return Some(format!("the spelling {spelling}"));
+        }
+        if text.contains('\\') {
+            return Some("a backslash".to_string());
+        }
+        let (mut chars, mut line, mut string) = (text.chars().peekable(), 1, false);
+        while let Some(c) = chars.next() {
+            let at = |what: &str| Some(format!("{what} on line {line}"));
+            match c {
+                '"' => string = !string,
+                '\n' if string => return at("a string open at the line feed"),
+                '\n' => line += 1,
+                c if string && c.is_control() => return at("a control character"),
+                '/' if !string && chars.peek() == Some(&'/') => {
+                    while chars.next_if(|next| *next != '\n').is_some() {}
+                }
+                '/' if !string && chars.peek() == Some(&'*') => return at("a block comment"),
+                '\'' if !string => return at("a character quote"),
+                _ => {}
+            }
+        }
+        string.then(|| format!("a string open at the end, line {line}"))
+    }
+
     #[test]
     fn every_assertion_message_of_the_harness_file_stands_on_one_line() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
-        assert!(!proofs.contains("\\n") && !proofs.contains("r#\""));
-        for (n, line) in proofs.lines().enumerate() {
-            let quotes = line.matches('"').count() - line.matches("\\\"").count();
-            assert_eq!(quotes % 2, 0, "line {}: {line}", n + 1);
+        assert_eq!(message_break(proofs), None);
+        let message = "        assert!(ok, \"i3: settled wait refuses every move\");\n";
+        assert_eq!(message_break(message), None);
+        let indented = "\tassert!(ok, \"i3: settled wait refuses every move\"); // it's \"x\n";
+        assert_eq!(
+            message_break(indented),
+            None,
+            "a tab and quotes outside a string"
+        );
+        for (escape, spelling) in [
+            ("\\n", "\\n"),
+            ("\\r", "\\r"),
+            ("\\t", "\\t"),
+            ("\\0", "\\0"),
+            ("\\x0a", "\\x"),
+            ("\\x0D", "\\x"),
+            ("\\u{a}", "\\u{"),
+            ("\\u{A}", "\\u{"),
+            ("\\u{00a}", "\\u{"),
+            ("\\u{0000a}", "\\u{"),
+            ("\\u{d}", "\\u{"),
+            ("\\u{a_}", "\\u{"),
+        ] {
+            let broken = message.replace("refuses ", &format!("refuses{escape}"));
+            assert_eq!(
+                message_break(&broken),
+                Some(format!("the spelling {spelling}")),
+                "{broken}"
+            );
         }
+        let raw = Some("the spelling r#".to_string());
+        for opener in ["r#\"", "r##\""] {
+            let one = message.replace("\"i3", &format!("{opener}i3"));
+            assert_eq!(message_break(&one), raw, "{one}");
+        }
+        let two_hashes = "        assert!(ok, r##\"i3: \"a\"\n            refuses \"b\" \"##);\n";
+        assert_eq!(message_break(two_hashes), raw);
+        let open = "        assert!(ok, \"i3: settled wait\n            refuses every move\");\n";
+        let at_feed = |line: u32| Some(format!("a string open at the line feed on line {line}"));
+        assert_eq!(message_break(open), at_feed(1));
+        assert_eq!(
+            message_break(&format!("\n{}", open.replace("\"i3", "r\"i3"))),
+            at_feed(2)
+        );
+        let balanced = "        assert!(c == '\"', \"i3: settled wait\n\n            refuses every move\"); // \"\n";
+        let quote = Some("a character quote on line 1".to_string());
+        assert_eq!(message_break(balanced), quote);
+        let commented =
+            "        assert!(ok, /* \" */ \"i3: settled wait\n            refuses\"); // \"\n";
+        assert_eq!(
+            message_break(commented),
+            Some("a block comment on line 1".to_string())
+        );
+        let continued = "        assert!(ok, \"i3: settled wait \\\n            refuses\");\n";
+        let backslash = Some("a backslash".to_string());
+        assert_eq!(message_break(continued), backslash);
+        let raw_ended = "        let _ = r\"\\\"; assert!(ok, \"i3: a\n b\"); // \"\n";
+        assert_eq!(message_break(raw_ended), backslash);
+        let raw_tab = "        assert!(ok, r\"i3: a\\\tb\");\n";
+        assert_eq!(message_break(raw_tab), backslash);
+        for control in ['\t', '\r', '\u{1b}', '\u{85}'] {
+            let held = message.replace("wait ", &format!("wait{control}"));
+            let found = Some("a control character on line 1".to_string());
+            assert_eq!(message_break(&held), found, "{control:?}");
+        }
+        let unclosed = "        assert!(ok, \"i3: settled wait";
+        let end = Some("a string open at the end, line 1".to_string());
+        assert_eq!(message_break(unclosed), end);
     }
 
     #[test]
     fn the_two_manifests_keep_the_text_rule() {
         assert_eq!(table_cause(ROOT, CORE), None);
+        for indent in [" ", "\t"] {
+            let indented = CORE.replacen("[lints.rust]", &format!("{indent}[lints.rust]"), 1);
+            assert_ne!(indented, CORE);
+            assert_eq!(table_cause(ROOT, &indented), None, "{indent:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -789,11 +893,11 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("CBMC appears"))
             .unwrap();
+        let memory = unrun("CBMC appears to have run out of memory");
         for line in ["CBMC appears to have run out of memory. Rerun.", marker] {
             let err = format!("{line}\n");
             assert_eq!(verdict(7, Some(0), PASS, &err), Verdict::Pass, "{line}");
             let out = format!("{line}\n{PASS}");
-            let memory = unrun("CBMC appears to have run out of memory");
             assert_eq!(verdict(7, Some(0), &out, ""), memory, "{line}");
         }
         let listed = "Failed Checks: \"i3: settled wait refuses every move\"\n";
@@ -806,6 +910,12 @@ mod tests {
             verdict(7, Some(1), &format!("{listed}{unlisted}"), ""),
             fail("\"i3: settled wait refuses every move\"")
         );
+        // Rule 10's exact block on standard error beside a passing standard output decides nothing, as the
+        // exact memory line there does in the loop above. On standard output beside a listed failed check at
+        // exit 1, the memory line is rule 5 and comes before rule 7.
+        assert_eq!(verdict(7, Some(0), PASS, UNREACHABLE), Verdict::Pass);
+        let killed_beside_listed = format!("{marker}\n{FAILED_CHECK}");
+        assert_eq!(verdict(7, Some(1), &killed_beside_listed, ""), memory);
     }
 
     #[test]
