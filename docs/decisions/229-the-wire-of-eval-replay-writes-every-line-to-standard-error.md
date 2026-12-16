@@ -18,9 +18,9 @@ its `prompt` and its `model` are absent.
 
 **The replay of a case (D4).** `replay::replay` runs `case::pin` on a case and hands the `Pinned` value and the
 condition to the version on a replayable answer alone. Its `Outcome` is `Attempted` with the stated verdict or
-`None`, `Refused` with the changed input's address, or `Unreplayable` with the expired addresses. The count
-`judged` of a directory's result counts the stated verdicts alone. It holds the rig's one call site of
-`Version::attempt`; ticket 3's report calls this function and adds no second one.
+`None`, `Refused` with the changed input's address, or `Unreplayable` with the expired addresses.
+`replay::replay` holds the rig's one call site of `Version::attempt`; ticket 3's report calls this function
+and adds no second one. The count `judged` of a directory's result counts the stated verdicts alone.
 
 **The check of every pin (D7, D14).** `replay::check` takes a `CaseSet` and gives the first case, in the set's
 order, that holds a changed input, as `Changed` with the case's id and the input's address. A set knows no file
@@ -29,17 +29,21 @@ hands back the address alone.
 
 **The two phases (D7, F2).** `replay::directory` is one pure function over values: each entry as a name with
 its text, the memory file as its bytes or `None`, the memory word and the version. `replay::cases` gives the
-entries whose names end in `.json`, `memory.json` aside, in the order of the ids' bytes; the shell calls it on
-the names it lists, and `directory` calls it on the entries it is handed. A directory with no case gives the
-counts 0, 0, 0 before any set is built. The first phase reads each case with `case::read`, refuses an entry
-whose case's id differs from its name without `.json`, builds the `CaseSet` and calls `check`; it returns one
-refusal and nothing else, and no version has run. Where several faults stand, the first phase names the one
-its passes meet first: the shell's reads of the cases in id order and then of the memory file, then each
-entry's form and name rule in id order, then the set, then the pins in the set's order. So a fault of a
-later entry's read, form or name is named ahead of an earlier entry's changed input. Within one text F1's
-order holds and within one case D4's, and F2 leaves the order across faults open. The second phase calls
-`replay` once for each case in id order. A case with an expired input gives no line and counts as unreplayable, and its version is
-never called. The result, `Replayed`, holds the verdict lines in id order and the counts `cases`, `judged` (the
+entries whose names end in `.json`, `memory.json` aside, in the order of the bytes of the name without
+`.json`, which the first phase then requires to equal the case's id; the shell calls it on the names it
+lists, and `directory` calls it on the entries it is handed. A directory with no case gives the
+counts 0, 0, 0 before any set is built; through the shell under `frozen` and `updating` a listed `memory.json`
+is read ahead of that, so its failed read refuses a directory with no case too. The first phase reads each
+case with `case::read`, refuses an entry whose case's id differs from its name without `.json`, builds the
+`CaseSet` and calls `check`; it returns one refusal and nothing else, and no version has run. Where several
+faults stand, the wire names the one it meets first: the memory word, then the directory's listing, then the
+shell's reads of the cases in the order `cases` gives and of the memory file, then each entry's form and name
+rule in that order, then the set, then the pins in the set's order. So a fault of a later entry's read, form or name is
+named ahead of an earlier entry's changed input. Within one text F1's order holds for a text that the
+reader's library parses, and decision 228 states the texts that read as `Json` ahead of it; within one case
+D4's order holds. F2 leaves the order across faults open. The second phase calls `replay` once for each case
+in id order. A case with an expired input gives no line and counts as unreplayable, and its version is never
+called. The result, `Replayed`, holds the verdict lines in id order and the counts `cases`, `judged` (the
 count of lines) and `unreplayable`.
 
 The directory replay reads each case with `case::read`, which takes a case file of any size, as F1 states. The
@@ -56,11 +60,17 @@ among them, each fail their read and name their path. The reads go through one p
 listing and a reader, `replay::listed`, whose unit table hands it read results as values.
 
 **The shell's limits.** The listing and the reads are separate calls by path, so a directory that changes
-during a replay gives the replay of what each path holds at its read; every case that is read still passes
-the name rule and the check of its pins. The replay holds every case text, every parsed case and the memory
+during a replay gives the replay of what each path holds at its read. Every case text that is read is still
+checked for its form, its name rule and its pins, and a fault refuses the directory before any version runs.
+The replay holds every case text, every parsed case and the memory
 bytes at once, with no bound on a file's size or on the count of the cases, and an exhausted memory ends the
 test with no verdict line. An entry whose open or read never ends, such as a FIFO with no writer, holds the
 test with no refusal and no verdict line.
+
+**The fixture's memory file.** `crates/tod/tests/eval_cases/memory.json` holds its JSON list and ends at the
+closing bracket, with no line end, so a checkout that converts line ends leaves its bytes as the row's literal
+types them. The form belongs to this fixture alone: a memory file of another directory holds any bytes, line
+ends among them, and the shell hands them on as read.
 
 **The lines (F2).** `replay::line` takes a `CaseId` and a `Verdict`, never a text, and gives exactly
 `tod-verdict {"case": "<id>", "verdict": "<word>"}`; the id's alphabet needs no escape. `replay::summary` gives
