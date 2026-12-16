@@ -52,13 +52,15 @@ pub const INSTANCES: &str = "instances";
 pub const JOBS: &str = "jobs";
 
 /// `Model`: each run makes two model turns ahead of its effect. `Tool`: each task runs one tool, parks behind
-/// the call's wait and takes its effect once the job's completion has settled that wait.
+/// the call's wait and takes its effect once the job's completion has settled that wait. `Agent`: the tool
+/// plan with one model turn ahead of the tool call and one behind the job's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plan {
     Effect,
     Wait,
     Model,
     Tool,
+    Agent,
 }
 
 impl Plan {
@@ -68,7 +70,18 @@ impl Plan {
             Self::Wait => "wait",
             Self::Model => "model",
             Self::Tool => "tool",
+            Self::Agent => "agent",
         }
+    }
+
+    /// True for a plan whose runs make model turns.
+    pub const fn models(self) -> bool {
+        matches!(self, Self::Model | Self::Agent)
+    }
+
+    /// True for a plan whose tasks run a tool.
+    pub const fn tools(self) -> bool {
+        matches!(self, Self::Tool | Self::Agent)
     }
 }
 
@@ -77,6 +90,7 @@ pub fn plan() -> Plan {
         Ok("wait") => Plan::Wait,
         Ok("model") => Plan::Model,
         Ok("tool") => Plan::Tool,
+        Ok("agent") => Plan::Agent,
         _ => Plan::Effect,
     }
 }
@@ -98,7 +112,7 @@ pub fn fed() -> usize {
 
 /// True for a plan whose task parks behind one wait that a completion from the spool settles.
 pub fn waits() -> bool {
-    matches!(plan(), Plan::Wait | Plan::Tool)
+    plan() == Plan::Wait || plan().tools()
 }
 
 pub fn source() -> SourceId {
@@ -142,7 +156,7 @@ impl Shape {
 
     fn settled(self) -> Vec<String> {
         let n = self.goals;
-        let parks = matches!(self.plan, Plan::Wait | Plan::Tool);
+        let parks = self.plan == Plan::Wait || self.plan.tools();
         let (events, waits) = if parks { (2 * n, n) } else { (n, 0) };
         let mut lines = vec![
             format!("tasks total={n} done={n} cancelled=0"),
@@ -155,10 +169,11 @@ impl Shape {
             "blobs event=true operation=true".to_owned(),
             "oracle state=[] end=[]".to_owned(),
         ];
-        match self.plan {
-            Plan::Model => lines.push("money rule=[]".to_owned()),
-            Plan::Tool => lines.push("tool rule=[]".to_owned()),
-            Plan::Effect | Plan::Wait => {}
+        if self.plan.models() {
+            lines.push("money rule=[]".to_owned());
+        }
+        if self.plan.tools() {
+            lines.push("tool rule=[]".to_owned());
         }
         lines
     }

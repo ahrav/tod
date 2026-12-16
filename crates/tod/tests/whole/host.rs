@@ -31,9 +31,8 @@ use crate::fixture::completion_key;
 use crate::sites::{Sited, Sites};
 use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
 use crate::{
-    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, KILL_NAME, LIMIT_MS, NAP_MS, PLAN, Plan,
-    REFUSE_SPEND, RETOOL, ROLE, ROOT, SITE_LOG, SPOOL, STORES, SUBMIT_AGAIN, goals, plan, source,
-    waits,
+    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, KILL_NAME, LIMIT_MS, NAP_MS, PLAN, REFUSE_SPEND,
+    RETOOL, ROLE, ROOT, SITE_LOG, SPOOL, STORES, SUBMIT_AGAIN, goals, plan, source, waits,
 };
 
 pub const OPEN_STORES: i32 = 20;
@@ -86,7 +85,7 @@ fn produce(root: &Path, records: &Arc<dyn RecordStore>, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         // Under the tool plan the producer stands for the sandbox: it publishes a completion for each job the
         // sandbox accepted.
-        let due: Vec<CorrelationId> = if plan() == Plan::Tool {
+        let due: Vec<CorrelationId> = if plan().tools() {
             let accepted = jobs.accepted();
             let ids = accepted.iter().filter_map(|(job, _)| job.parse().ok());
             ids.collect()

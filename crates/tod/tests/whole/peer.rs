@@ -87,28 +87,31 @@ pub fn play(root: &Path) -> ! {
         note(root, "napped");
     }
     let mut pending = context.pending_events;
-    if plan() == Plan::Model && stored.is_none() {
-        for turn in 1..=2 {
-            let question = format!("question {turn} of the task").into_bytes();
-            // A turn answered `Busy` sent nothing, so the peer asks again, up to 20 times.
-            let mut busy = 0;
-            loop {
-                match ask(root, &RunRequest::ModelCall(question.clone())) {
-                    RunReply::Model(answer) => {
-                        note(root, &format!("model turn {turn}: {} bytes", answer.len()));
-                        break;
-                    }
-                    RunReply::Refused(RunRefusal::Busy) if busy < 20 => {
-                        busy += 1;
-                        note(root, &format!("model turn {turn}: busy {busy}"));
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    other => refused(root, "model", &other),
+    let model_turn = |turn: u32| {
+        let question = format!("question {turn} of the task").into_bytes();
+        // A turn answered `Busy` sent nothing, so the peer asks again, up to 20 times.
+        let mut busy = 0;
+        loop {
+            match ask(root, &RunRequest::ModelCall(question.clone())) {
+                RunReply::Model(answer) => {
+                    note(root, &format!("model turn {turn}: {} bytes", answer.len()));
+                    break;
                 }
+                RunReply::Refused(RunRefusal::Busy) if busy < 20 => {
+                    busy += 1;
+                    note(root, &format!("model turn {turn}: busy {busy}"));
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => refused(root, "model", &other),
             }
         }
+    };
+    let agent = plan() == Plan::Agent;
+    if plan() == Plan::Model && stored.is_none() {
+        model_turn(1);
+        model_turn(2);
     }
-    if plan() == Plan::Tool && stored.is_none() {
+    if plan().tools() && stored.is_none() {
         let park = |at: &str, handled| {
             step(root, at, Step::new(handled, vec![], vec![], StepEnd::Park));
             std::process::exit(0);
@@ -127,6 +130,9 @@ pub fn play(root: &Path) -> ! {
             .find(|call| call.state != WaitState::Open);
         match settled.or(context.waits.first()) {
             None => {
+                if agent {
+                    model_turn(1);
+                }
                 call_tool();
                 park("park", std::mem::take(&mut pending));
             }
@@ -158,6 +164,9 @@ pub fn play(root: &Path) -> ! {
                         note(root, &format!("job log {} bytes, next {next}", bytes.len()));
                     }
                     other => refused(root, "log", &other),
+                }
+                if agent {
+                    model_turn(2);
                 }
             }
         }
