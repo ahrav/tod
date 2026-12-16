@@ -976,6 +976,7 @@ pub(crate) mod tests {
             task,
             compartment: CompartmentId::of(scope),
             state,
+            receipt: false,
             destination: to,
             expect,
         }
