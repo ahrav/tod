@@ -24,9 +24,15 @@ fn failed_building_waives_a_shell_exec_failure() {
     let case = "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files";
     let arm = format!("{case}: the failed building and its cleanup: no shell starts the child");
     // The stub's `exec` ends its shell with 127 while `program` is absent and with 126 once `program` is
-    // a file without an execute bit. Each run of the stub adds one byte to `ran`.
-    for (code, runs) in [(127, 3), (126, 6)] {
-        if code == 126 {
+    // a file without an execute bit. Each run of the stub adds one byte to `ran`. In the last row the stub
+    // runs the limited child before returning 126, and each run of the case ends with status 101 at the
+    // parent's assertion that the child succeeds.
+    for (code, child, runs) in [(127, false, 3), (126, false, 6), (126, true, 9)] {
+        if child {
+            let stub =
+                b"#!/bin/sh\necho >> \"$PATH/ran\"\n[ $# = 0 ] || shift 2\n\"$@\"\nexit 126\n";
+            fs::write(&sh, stub).unwrap();
+        } else if code == 126 {
             fs::write(&program, b"").unwrap();
         }
         let alone = Command::new("sh")
@@ -45,16 +51,19 @@ fn failed_building_waives_a_shell_exec_failure() {
             }
             let output = run.output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if waived {
+            if waived && !child {
                 assert!(output.status.success(), "{stderr}");
                 assert!(stderr.contains(&format!("passed over: {arm}")), "{stderr}");
                 continue;
             }
             assert_eq!(output.status.code(), Some(101), "{stderr}");
+            let message = if child {
+                "role limited: the child succeeds (exit status: 126)".to_owned()
+            } else {
+                format!("TOD_P1_WAIVED_ARMS does not list the key failed-building: {arm}")
+            };
             assert!(
-                stderr.contains(&format!(
-                    "TOD_P1_WAIVED_ARMS does not list the key failed-building: {arm}"
-                )) && !stderr.contains("passed over: "),
+                stderr.contains(&message) && !stderr.contains("passed over: "),
                 "{stderr}"
             );
             let left = stderr
