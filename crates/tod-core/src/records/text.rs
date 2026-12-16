@@ -110,6 +110,9 @@ kind_label! {
     ComponentVersion;
     FaultCode;
     ConnectionId;
+    ConnectorName;
+    ConnectorVersion;
+    CredentialRef;
 }
 
 /// A minted id encodes the 16 bytes from [`ScopeId::to_bytes`] as 32 lowercase hexadecimal digits, most
@@ -378,9 +381,10 @@ pub(super) mod tests {
     use super::ScopeId;
     use super::{
         Alias, AliasSet, AliasSetError, CommitId, ComponentName, ComponentVersion, ConnectionId,
-        DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, FaultCode,
-        InstructionVersion, LinkKind, Locator, ModelVersion, Purpose, Receipt, ScopeName, SourceId,
-        Statement, SubjectKind, TextError, TraceKind, id_text, is_hidden,
+        ConnectorName, ConnectorVersion, CredentialRef, DeliveryId, DeliveryKey, DestinationId,
+        EffectKind, EventKind, FaultCode, InstructionVersion, LinkKind, Locator, ModelVersion,
+        Purpose, Receipt, ScopeName, SourceId, Statement, SubjectKind, TextError, TraceKind,
+        id_text, is_hidden,
     };
 
     #[test]
@@ -448,6 +452,11 @@ pub(super) mod tests {
             ComponentVersion = 64,
             FaultCode = 64,
             ConnectionId = 64
+        );
+        holds!(
+            ConnectorName = 64,
+            ConnectorVersion = 64,
+            CredentialRef = 64
         );
     }
 

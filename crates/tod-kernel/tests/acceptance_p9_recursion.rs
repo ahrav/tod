@@ -453,17 +453,17 @@ struct Host<'a> {
 
 impl Host<'_> {
     fn serve(&mut self) {
-        let run = self.fixture.run;
+        let (run, task) = (self.fixture.run, self.fixture.task);
         for _ in 0..=self.fixture.slices.len() {
             match self
                 .world
                 .runner
-                .poll(run)
+                .poll(run, task)
                 .expect("a poll of the accepted run")
             {
                 RunPoll::Asked { seq, request } => {
                     let reply = self.subcall(seq, &request);
-                    let answered = self.world.runner.answer(run, seq, reply);
+                    let answered = self.world.runner.answer(run, task, seq, reply);
                     answered.expect("the runner takes the reply");
                 }
                 RunPoll::Ended(end) => {
