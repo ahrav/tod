@@ -620,7 +620,7 @@ mod ld_5_concurrent_ends_300_runs {
         let case = Case::new("load-concurrent");
         let clock = set_up(&case);
         let layout = case.layout();
-        let spool = IntakeSpool::open(&layout.data.join(SPOOL)).expect("the spool opens");
+        let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the spool opens");
         let first = spool
             .last(&support::source())
             .expect("the spool's last position");
@@ -662,7 +662,7 @@ mod ld_5_concurrent_ends_300_runs {
             assert!(event.subjects.is_empty() && event.correlation_id.is_none());
         }
         drop(records);
-        let spool = IntakeSpool::open(&layout.data.join(SPOOL)).expect("the spool opens");
+        let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the spool opens");
         let last = spool
             .last(&support::source())
             .expect("the spool's last position");
@@ -764,7 +764,7 @@ mod ld_5_concurrent_ends_300_runs {
     }
 
     fn positions(case: &Case) -> (u64, u64) {
-        let spool = IntakeSpool::open(&case.layout().data.join(SPOOL)).expect("the spool opens");
+        let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
         let last = spool
             .last(&support::source())
             .expect("the spool's last position");
@@ -823,7 +823,7 @@ mod ld_5_concurrent_ends_300_runs {
         let case = Case::new("load-queued");
         let clock = set_up(&case);
         support::append(&case.layout(), &["queued"]);
-        let spool = IntakeSpool::open(&case.layout().data.join(SPOOL)).expect("the spool opens");
+        let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
         let last = spool
             .last(&support::source())
             .expect("the spool's last position");
@@ -834,7 +834,7 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(support::events(&records).len(), 0);
         assert_eq!(support::tasks(&records).len(), 0);
         drop(records);
-        let spool = IntakeSpool::open(&case.layout().data.join(SPOOL)).expect("the spool opens");
+        let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
         assert_eq!(spool.last(&support::source()), Ok(last), "no append");
         drop(spool);
         case.finish();

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::serve::run::Woke;
 use tod::serve::setup::Opened;
-use tod::serve::wire::{self, Fixed, Wired};
+use tod::serve::wire::{Fixed, Wired};
 use tod_core::records::Timestamp;
 use tod_intake_spool::IntakeSpool;
 
@@ -59,7 +59,7 @@ fn outside(before: &Held, tod: &Path) -> Vec<(PathBuf, bool)> {
         .collect()
 }
 
-fn listing(root: &Path, tod: &Path, found: &mut Vec<(PathBuf, u64, u64, i64)>) {
+fn listing(root: &Path, tod: &Path, found: &mut Vec<(PathBuf, u64, u64, i64, i64)>) {
     for entry in fs::read_dir(root).expect("a listing") {
         let path = entry.expect("an entry").path();
         if path == tod {
@@ -67,15 +67,21 @@ fn listing(root: &Path, tod: &Path, found: &mut Vec<(PathBuf, u64, u64, i64)>) {
         }
         let meta = fs::symlink_metadata(&path).expect("the name reads");
         if meta.is_dir() {
-            found.push((path.clone(), meta.ino(), 0, 0));
+            found.push((path.clone(), meta.ino(), 0, 0, 0));
             listing(&path, tod, found);
         } else {
-            found.push((path.clone(), meta.ino(), meta.size(), meta.mtime_nsec()));
+            found.push((
+                path.clone(),
+                meta.ino(),
+                meta.size(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+            ));
         }
     }
 }
 
-fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64)> {
+fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64, i64)> {
     let mut found = Vec::new();
     listing(root, tod, &mut found);
     found.sort();
@@ -87,12 +93,6 @@ fn admitted(outside: &[(PathBuf, bool)]) -> bool {
     outside.len() <= 1 && outside.iter().all(|held| *held == device)
 }
 
-fn wired(case: &Case, clock: &StoreClock) -> Wired {
-    let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &support::no_stops());
-    wired.expect("the root wires")
-}
-
 #[test]
 fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let case = Case::new("shadow");
@@ -100,10 +100,12 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     fs::create_dir(case.root().join("var")).expect("var");
     fs::write(case.root().join("planted"), "a file of the root").expect("a planted file");
     fs::write(case.root().join("var").join("planted"), "a file of var").expect("a planted file");
-    let tod = case.layout().tod;
+    let tod = case.layout().tod().to_path_buf();
     let (before, listed) = (descriptors(), observed(case.root(), &tod));
 
-    drop(wired(&case, &clock));
+    let fresh = support::wired(&case, &clock);
+    let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
+    drop(fresh);
     let Wired {
         layout,
         health,
@@ -123,8 +125,18 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
             },
         clock: host_clock,
         entropy,
-    } = wired(&case, &clock);
-    assert_eq!(layout.tod, tod);
+    } = support::wired(&case, &clock);
+    let mut live = live;
+    live.push((outside(&before, &tod), observed(case.root(), &tod)));
+    for (held, listing) in &live {
+        assert!(admitted(held), "a live wiring: {held:?}");
+        assert_eq!(held.len(), 1, "the random device's descriptor: {held:?}");
+        assert_eq!(
+            *listing, listed,
+            "the root outside var/tod beside a live wiring"
+        );
+    }
+    assert_eq!(layout.tod(), tod);
     drop((health, records, blobs, spool, sink));
     drop((runner, model_access, sandbox, compute, host_clock, entropy));
     assert_eq!(
@@ -152,7 +164,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     });
     let host = support::host(&clock, wait, support::no_stops());
     assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
-    support::ended(&support::open_records(&case.layout(), &clock), 1);
+    support::delivered(&case.layout(), &clock, &["a"]);
 
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let [clean @ .., (control_held, control_listing)] = &seen[..] else {

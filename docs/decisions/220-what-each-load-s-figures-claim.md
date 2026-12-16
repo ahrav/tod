@@ -26,8 +26,8 @@ of one of them judges the reading itself; `load` passes each reading through the
   an arrival under the source `intake` with the event's delivery key and payload, the kind `load.concurrent`
   (`load::KIND`) and no subject, task or correlation id, and appends them to the spool of a root that the
   service's set-up made with the empty publish set. It then steps the service's step function,
-  `serve::run::Stepper::step`, over the service's ports with the fixed peer's runner, built by
-  `serve::wire::service_ports` and `serve::wire::worker`. It steps until 300 steps answered a finished run, or
+  `serve::run::Stepper::step`, over the service's ports, which `serve::wire::service_ports` builds, and the
+  fixed peer's runner, from which `serve::run::Stepper::new` builds the worker. It steps until 300 steps answered a finished run, or
   until 64 steps in a row answered idle by `Stepped::idle`: a paused take-in that stored nothing, an unread row,
   an idle or a quiet pass. 64 (`load::STALL`) is a working figure, which a later decision replaces where a
   reading needs another. A load whose last step answered an unread row, `Stepped::Unread`, prints `workload`:

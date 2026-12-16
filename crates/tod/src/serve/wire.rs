@@ -2,15 +2,17 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
+use tod_core::records::{CompartmentId, ContentHash, Key, ScopeId};
 use tod_host_os::{OsClock, OsEntropy};
-use tod_kernel::{KernelError, Worker};
 use tod_store_sqlite::HostClock;
 
 use super::Stops;
@@ -18,7 +20,6 @@ use super::args::Args;
 use super::health::{HealthFile, Reason, Status};
 use super::layout::Layout;
 use super::peer;
-use super::run::LIMITS;
 use super::setup::{self, Opened};
 
 pub struct Fixed {
@@ -69,24 +70,19 @@ pub fn service_ports(
     }
 }
 
-/// Answers `None` where the `starting` line cannot be written, or after it writes `unhealthy` with the reason
-/// of the part that failed, so no start that returns `None` leaves `starting`.
 pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) -> Option<Wired> {
-    let layout = Layout::new(root);
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let layout = Layout::new(&std::path::absolute(root).ok()?);
     let clock = Arc::new(OsClock::system());
     layout.make().ok()?;
-    let mut health = HealthFile::new(&layout, args.region.clone(), clock.clone(), stops.clone());
+    let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
-    let entropy = OsEntropy::system().map(Arc::new);
-    let opened = entropy
-        .as_ref()
-        .map_err(|_| Reason::Stores)
-        .and_then(|entropy| {
-            let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &**entropy);
-            setup::set_up(&layout, store_clock, &BTreeSet::new(), ids, stops)
-        });
-    match (opened, entropy) {
-        (Ok(opened), Ok(entropy)) => Some(Wired {
+    match open(&layout, store_clock, &clock, stops) {
+        Ok((opened, entropy)) => Some(Wired {
             layout,
             health,
             opened,
@@ -94,24 +90,53 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
             clock,
             entropy,
         }),
-        (Err(reason), _) => {
+        Err(reason) => {
             let _ = health.write(Status::Unhealthy(reason));
             None
         }
-        (Ok(_), Err(_)) => None,
     }
 }
 
-/// The service's worker over `ports`, with the fixed runner, the source `intake` and the run limits.
-///
-/// # Errors
-///
-/// The error of `Worker::new`.
-pub fn worker(ports: &Ports, fixed: &Fixed) -> Result<Worker, KernelError> {
-    Worker::new(
-        ports.clone(),
-        fixed.runner.clone(),
-        vec![setup::source()],
-        LIMITS,
-    )
+fn open(
+    layout: &Layout,
+    store_clock: &HostClock,
+    clock: &Arc<OsClock>,
+    stops: &Stops,
+) -> Result<(Opened, Arc<OsEntropy>), Reason> {
+    let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
+    let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
+    let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops)?;
+    registered(&opened)?;
+    Ok((opened, entropy))
+}
+
+const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
+
+fn registered(opened: &Opened) -> Result<(), Reason> {
+    let sources = opened
+        .records
+        .records_with(&IndexEntry::Source, None, SOURCES);
+    if !sources.is_ok_and(|sources| sources.len() == 1) {
+        return Err(Reason::Stores);
+    }
+    let found = |key: &Key| match opened.records.get(key) {
+        Ok(Some(row)) => Ok(row.into_record()),
+        _ => Err(Reason::Stores),
+    };
+    let Record::SourceCursor(cursor) = found(&Key::SourceCursor(setup::source()))? else {
+        return Err(Reason::Stores);
+    };
+    let Record::Scope(scope) = found(&Key::Scope(cursor.scope))? else {
+        return Err(Reason::Stores);
+    };
+    let compartment = CompartmentId::of(scope.id);
+    let placed = scope.id != ScopeId::STORE
+        && scope.is_well_formed()
+        && scope.parent.is_none()
+        && cursor.compartment == compartment
+        && scope.compartment == compartment
+        && scope.authority.can_read(compartment);
+    let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
+    let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
+    (placed && stored).then_some(()).ok_or(Reason::Stores)
 }

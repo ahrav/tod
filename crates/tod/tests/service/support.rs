@@ -4,20 +4,24 @@
 )]
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tod::operator;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
+use tod::serve::wire::{self, Wired};
 use tod::serve::{Host, Stops};
 use tod::stores;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::InMemoryDestination;
@@ -28,7 +32,8 @@ use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState, Timestamp,
+    ContentHash, DeliveryId, DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState,
+    Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::{HostClock, SqliteStore};
@@ -48,6 +53,8 @@ pub const LINE: [&str; 10] = [
 
 pub const START: u64 = 1_750_000_000_000;
 
+pub const DEADLINE: Duration = Duration::from_secs(60);
+
 pub fn words(line: &[&str]) -> Vec<OsString> {
     line.iter().map(OsString::from).collect()
 }
@@ -58,27 +65,20 @@ pub fn line() -> Vec<OsString> {
 
 pub struct Case {
     dir: PathBuf,
+    made: (u64, u64),
 }
 
 impl Case {
     pub fn new(name: &str) -> Self {
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("a time after the epoch")
-            .as_nanos();
-        let count = MADE.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .expect("a new case directory");
-        Self { dir }
-    }
-
-    pub fn at(dir: PathBuf) -> Self {
-        Self { dir }
+        let root =
+            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root resolves");
+        let scratch = stores::Scratch::new(&root, name).expect("a new case directory");
+        let dir = scratch.path().to_path_buf();
+        let made = fs::symlink_metadata(&dir).expect("the case directory reads");
+        Self {
+            dir,
+            made: (made.dev(), made.ino()),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -90,6 +90,12 @@ impl Case {
     }
 
     pub fn finish(self) {
+        let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
+        assert!(
+            found.is_dir() && (found.dev(), found.ino()) == self.made,
+            "{} is another directory than the one the case made",
+            self.dir.display()
+        );
         fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
     }
 }
@@ -142,9 +148,16 @@ pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
         }
         stops(stop);
     });
+    let done = Arc::new(AtomicBool::new(false));
     let reset: Wait = Box::new(move |period| {
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the loop waited again after its wait answered done"
+        );
         steps.store(0, Ordering::SeqCst);
-        wait(period)
+        let woke = wait(period);
+        done.store(woke == Woke::Done, Ordering::SeqCst);
+        woke
     });
     (reset, guarded)
 }
@@ -227,7 +240,7 @@ pub fn arrival(id: &str) -> Arrival {
 }
 
 pub fn append(layout: &Layout, ids: &[&str]) {
-    let spool = IntakeSpool::open(&layout.data.join(SPOOL)).expect("the case's spool handle");
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's spool handle");
     for id in ids {
         spool
             .append(&source(), &arrival(id))
@@ -236,7 +249,7 @@ pub fn append(layout: &Layout, ids: &[&str]) {
 }
 
 pub fn open_records(layout: &Layout, clock: &StoreClock) -> SqliteStore {
-    stores::open_on(&layout.data, clock.host())
+    stores::open_on(layout.data(), clock.host())
         .expect("the stores open")
         .records
 }
@@ -281,8 +294,40 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
     );
 }
 
+pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
+    let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
+    ended(&opened.records, ids.len());
+    let (events, tasks) = (events(&opened.records), tasks(&opened.records));
+    for id in ids {
+        let expected = arrival(id);
+        let key = DeliveryKey::new(id).expect("a delivery key");
+        let delivery = DeliveryId::new(SourceId::new("intake").expect("a source"), key);
+        let found: Vec<&Event> = events
+            .iter()
+            .filter(|event| event.delivery_id == delivery)
+            .collect();
+        assert_eq!(found.len(), 1, "{id}: {events:?}");
+        let event = found[0];
+        assert_eq!(event.kind.as_str(), "feed.mail", "{id}");
+        assert_eq!(
+            event.payload_hash,
+            ContentHash::of(expected.payload()),
+            "{id}"
+        );
+        let task = event.task.expect("a bound event");
+        let bound: Vec<&Task> = tasks.iter().filter(|done| done.id == task).collect();
+        assert_eq!(bound.len(), 1, "{id}: the event's own task: {tasks:?}");
+        let stored = opened.blobs.get(event.compartment, &event.payload_hash);
+        assert_eq!(
+            stored.expect("a read").as_deref(),
+            Some(expected.payload()),
+            "{id}: the payload's bytes"
+        );
+    }
+}
+
 pub fn health(layout: &Layout) -> serde_json::Value {
-    let text = fs::read_to_string(&layout.health).expect("the health file reads");
+    let text = fs::read_to_string(layout.health()).expect("the health file reads");
     let pasted = text.lines().collect::<Vec<_>>().join(" ");
     serde_json::from_str(&pasted).expect("the pasted line parses as JSON")
 }
@@ -311,11 +356,11 @@ pub fn listing(dir: &Path) -> Vec<(String, u64)> {
 }
 
 pub fn source() -> SourceId {
-    tod::serve::setup::source()
+    SourceId::new("intake").expect("the source's name")
 }
 
 pub fn operator_ports(layout: &Layout, clock: &StoreClock) -> Ports {
-    let opened = stores::open_on(&layout.data, clock.host()).expect("the stores open");
+    let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
     let compute = Arc::new(InMemoryCompute::default());
     Ports {
         record_store: Arc::new(opened.records),
@@ -338,30 +383,306 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
 }
 
+pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
+    let args = tod::serve::args::parse(line()).expect("the deployment's line");
+    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops());
+    wired.expect("the root wires")
+}
+
 const ROLE: &str = "TOD_SERVE_ROLE";
 const WORDS: &str = "TOD_SERVE_WORDS";
+const PARENT: &str = "TOD_SERVE_PARENT";
 
-/// `role` returns the role and words that `spawn` passed to the child process.
 pub fn role() -> Option<(String, Vec<OsString>)> {
     let role = std::env::var(ROLE).ok()?;
+    let parent = std::os::unix::process::parent_id().to_string();
+    assert!(
+        std::env::var(PARENT).is_ok_and(|marker| marker == parent),
+        "the role {role} is inherited: {PARENT} names another process than the parent {parent}"
+    );
+    let dir = std::env::current_dir().expect("the child's working directory");
+    assert!(
+        case_dir(&dir, &parent),
+        "the child refuses the directory {}: it is no case directory of its parent",
+        dir.display()
+    );
     let words = std::env::var(WORDS).expect("the parent names the words");
     let words: Vec<String> = serde_json::from_str(&words).expect("a list of words");
     Some((role, words.into_iter().map(OsString::from).collect()))
 }
 
-pub fn spawn(test: &str, role: &str, dir: &Path, words: &[&str]) -> Output {
+fn case_dir(dir: &Path, parent: &str) -> bool {
+    let (Ok(dir), Ok(root)) = (
+        fs::canonicalize(dir),
+        fs::canonicalize(env!("CARGO_TARGET_TMPDIR")),
+    ) else {
+        return false;
+    };
+    let Ok(rest) = dir.strip_prefix(&root) else {
+        return false;
+    };
+    let parts: Vec<Component<'_>> = rest.components().collect();
+    let [Component::Normal(name)] = parts[..] else {
+        return false;
+    };
+    let mut fields = name.to_str().unwrap_or("").rsplitn(4, '-');
+    let (_, _, process) = (fields.next(), fields.next(), fields.next());
+    process == Some(parent) && fields.next().is_some_and(|name| !name.is_empty())
+}
+
+#[derive(Debug)]
+pub struct Ran {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub fn spawn(test: &str, role: &str, dir: &Path, words: &[&str]) -> Ran {
+    ran(rerun(test, role, dir, words), role)
+}
+
+pub fn rerun(test: &str, role: &str, dir: &Path, words: &[&str]) -> Command {
+    let mut command = command(test, role, words);
+    command
+        .env(PARENT, std::process::id().to_string())
+        .current_dir(dir);
+    command
+}
+
+pub fn command(test: &str, role: &str, words: &[&str]) -> Command {
     let exe = std::env::current_exe().expect("the test binary's path");
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(ROLE, role)
         .env(
             WORDS,
             serde_json::to_string(words).expect("the words encode"),
         )
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .expect("the child runs")
+        .env_remove(PARENT)
+        .stdin(Stdio::null());
+    command
+}
+
+pub fn ran(mut command: Command, role: &str) -> Ran {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    Child::start(command, role).ended()
+}
+
+/// `within` applies `CAPTURE` as a separate byte limit to each piped stream.
+pub const CAPTURE: usize = 64 * 1024;
+
+pub const OUT: usize = 0;
+pub const ERR: usize = 1;
+
+enum Piped {
+    Bytes(usize, Vec<u8>),
+    End(usize),
+    Over(usize),
+    Failed(usize, ErrorKind),
+}
+
+#[derive(Default)]
+struct Pipe {
+    bytes: Vec<u8>,
+    taken: usize,
+    open: bool,
+}
+
+#[derive(Debug)]
+pub struct Stopped {
+    pub why: String,
+    pub status: ExitStatus,
+}
+
+/// `Child` guards one child process of a case. `attach` gives each pipe it reads a bound in bytes, and `within`
+/// sets the child's deadline after `spawn` returns. When the guard stops the child, it waits for the exit status.
+pub struct Child {
+    process: std::process::Child,
+    role: String,
+    end: Instant,
+    sender: Sender<Piped>,
+    events: Receiver<Piped>,
+    pipes: [Pipe; 2],
+}
+
+impl Child {
+    pub fn start(command: Command, role: &str) -> Self {
+        Self::within(command, role, DEADLINE)
+    }
+
+    pub fn within(mut command: Command, role: &str, deadline: Duration) -> Self {
+        let mut process = command.spawn().expect("the child runs");
+        let (out, err) = (process.stdout.take(), process.stderr.take());
+        let (sender, events) = mpsc::channel();
+        let mut child = Self {
+            process,
+            role: role.to_owned(),
+            end: Instant::now() + deadline,
+            sender,
+            events,
+            pipes: Default::default(),
+        };
+        if let Some(out) = out {
+            child.attach(OUT, out, CAPTURE);
+        }
+        if let Some(err) = err {
+            child.attach(ERR, err, CAPTURE);
+        }
+        child
+    }
+
+    pub fn attach(&mut self, at: usize, mut stream: impl Read + Send + 'static, bound: usize) {
+        self.pipes[at].open = true;
+        let events = self.sender.clone();
+        std::thread::spawn(move || {
+            let (mut left, mut chunk) = (bound, [0_u8; 4096]);
+            loop {
+                let event = match stream.read(&mut chunk) {
+                    Ok(0) => Piped::End(at),
+                    Ok(count) if count > left => Piped::Over(at),
+                    Ok(count) => {
+                        left -= count;
+                        Piped::Bytes(at, chunk[..count].to_vec())
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => Piped::Failed(at, error.kind()),
+                };
+                let more = matches!(event, Piped::Bytes(..));
+                if events.send(event).is_err() || !more {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn stop(&mut self, why: &str) -> Stopped {
+        let _ = self.process.kill();
+        let status = self.process.wait().expect("the child is reaped");
+        let err = String::from_utf8_lossy(&self.pipes[ERR].bytes);
+        let why = format!(
+            "the child of the role {} {why}; its standard error: {err}",
+            self.role
+        );
+        Stopped { why, status }
+    }
+
+    fn next(&mut self) -> Result<(), Stopped> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        match self.events.recv_timeout(left) {
+            Ok(Piped::Bytes(at, bytes)) => self.pipes[at].bytes.extend(bytes),
+            Ok(Piped::End(at)) => self.pipes[at].open = false,
+            Ok(Piped::Over(at)) => {
+                return Err(self.stop(&format!("wrote past the bound of pipe {at}")));
+            }
+            Ok(Piped::Failed(at, kind)) => {
+                return Err(self.stop(&format!("left pipe {at} unread: {kind}")));
+            }
+            Err(_) => return Err(self.stop("ran past its deadline")),
+        }
+        Ok(())
+    }
+
+    pub fn read_line(&mut self, at: usize, token: &str) -> Result<String, Stopped> {
+        loop {
+            let pipe = &mut self.pipes[at];
+            while let Some(len) = pipe.bytes[pipe.taken..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
+                let line = String::from_utf8_lossy(&pipe.bytes[pipe.taken..pipe.taken + len]);
+                let line = line.into_owned();
+                pipe.taken += len + 1;
+                if line.starts_with(token) {
+                    return Ok(line);
+                }
+            }
+            if !pipe.open {
+                return Err(self.stop(&format!("ended pipe {at} before a line of {token}")));
+            }
+            self.next()?;
+        }
+    }
+
+    pub fn line(&mut self, at: usize, token: &str) -> String {
+        let line = self.read_line(at, token);
+        line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
+    }
+
+    pub fn signal(&self, number: i32) -> bool {
+        signal(self.process.id(), number)
+    }
+
+    pub fn close_input(&mut self) {
+        drop(self.process.stdin.take());
+    }
+
+    pub fn settled(mut self) -> Result<Ran, Stopped> {
+        while self.pipes.iter().any(|pipe| pipe.open) {
+            self.next()?;
+        }
+        let _ = self.process.kill();
+        let status = self.process.wait().expect("the child is reaped");
+        let [out, err] = std::mem::take(&mut self.pipes);
+        Ok(Ran {
+            status,
+            stdout: out.bytes,
+            stderr: err.bytes,
+        })
+    }
+
+    pub fn ended(self) -> Ran {
+        let settled = self.settled();
+        settled.unwrap_or_else(|stopped| panic!("{}", stopped.why))
+    }
+
+    pub fn kill(mut self) -> Ran {
+        self.process.kill().expect("the signal is sent");
+        self.ended()
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A separate non-blocking handle preserves the blocking mode of file descriptor 1.
+#[cfg(target_os = "linux")]
+pub fn fill_standard_output() -> usize {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    const NONBLOCK: i32 = 0o4000;
+    let mut pipe = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(NONBLOCK)
+        .open("/proc/self/fd/1")
+        .expect("standard output opens again");
+    let mut filled = 0;
+    loop {
+        match pipe.write(b"\n") {
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return filled,
+            Err(error) => panic!("standard output fills: {error}"),
+        }
+    }
+}
+
+pub const SIGTERM: i32 = 15;
+
+unsafe extern "C" {
+    /// For `pid > 0`, POSIX `kill` targets one process. The declaration is `safe`: the call takes two integers by
+    /// value, reads no memory of the caller and reports a refusal through its return value. `pid_t` and `int`
+    /// must be ABI-compatible with `i32`.
+    safe fn kill(pid: i32, signal: i32) -> i32;
+}
+
+pub fn signal(pid: u32, number: i32) -> bool {
+    let pid = i32::try_from(pid).expect("a process id");
+    assert!(pid > 0, "a signal goes to one process");
+    kill(pid, number) == 0
 }
 
 pub fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -416,6 +737,11 @@ pub fn idle(stepped: &Stepped) -> bool {
     match stepped {
         Stepped::Paused(took) => took.stored == 0,
         Stepped::Unread => true,
-        Stepped::Passed(pass) => matches!(pass.did, PassKind::Idle | PassKind::Quiet),
+        Stepped::Passed(pass) => match pass.did {
+            PassKind::Idle | PassKind::Quiet => true,
+            PassKind::Claimed | PassKind::Started | PassKind::Relayed(_) | PassKind::Ended(_) => {
+                false
+            }
+        },
     }
 }

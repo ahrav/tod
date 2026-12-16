@@ -2,16 +2,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
-use tod_core::ports::record_store::PageLimit;
+use tod_core::ports::record_store::{PageLimit, RecordStore};
+use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Timestamp, WorkerId};
-use tod_kernel::{Kernel, PassKind, RunLimits, TakeIn, Worker, WorkerPass};
+use tod_core::records::Timestamp;
+use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, TakeIn, Worker, WorkerPass};
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
 use super::health::{HealthFile, Reason, Status};
 use super::setup::{Opened, source};
 use super::stop::Stop;
+use crate::operator;
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
@@ -31,7 +33,13 @@ impl Stepped {
         match self {
             Self::Paused(took) => took.stored == 0,
             Self::Unread => true,
-            Self::Passed(pass) => matches!(pass.did, PassKind::Idle | PassKind::Quiet),
+            Self::Passed(pass) => match pass.did {
+                PassKind::Idle | PassKind::Quiet => true,
+                PassKind::Claimed
+                | PassKind::Started
+                | PassKind::Relayed(_)
+                | PassKind::Ended(_) => false,
+            },
         }
     }
 }
@@ -39,18 +47,25 @@ impl Stepped {
 pub struct Stepper {
     worker: Worker,
     reader: Kernel,
+    store: Arc<dyn RecordStore>,
     seeking: bool,
 }
 
 impl Stepper {
-    /// `worker` is a worker that no pass has stepped, which seeks.
-    #[must_use]
-    pub fn new(ports: Ports, worker: Worker) -> Self {
-        Self {
+    /// The caller supplies `worker` in its initial seeking state, built over `ports`. `Stepper` must read the
+    /// scope row from the same record store that `worker` claims from.
+    ///
+    /// # Errors
+    ///
+    /// The error of `Worker::new`.
+    pub fn new(ports: Ports, runner: Arc<dyn Runner>) -> Result<Self, KernelError> {
+        let worker = Worker::new(ports.clone(), runner, vec![source()], LIMITS)?;
+        Ok(Self {
             worker,
-            reader: Kernel::new(ports, reader()),
+            reader: operator::kernel(&ports),
+            store: ports.record_store,
             seeking: true,
-        }
+        })
     }
 
     pub fn step(&mut self) -> Stepped {
@@ -73,10 +88,6 @@ impl Stepper {
     }
 }
 
-fn reader() -> WorkerId {
-    WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range")
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Woke {
     Again,
@@ -86,8 +97,8 @@ pub enum Woke {
 pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 
 pub struct Faults {
-    pub records: Arc<SqliteStore>,
-    pub blobs: Arc<FsBlobStore>,
+    records: Arc<SqliteStore>,
+    blobs: Arc<FsBlobStore>,
 }
 
 impl Faults {
@@ -103,23 +114,20 @@ impl Faults {
     }
 }
 
-/// `run` returns 0 when `wait` returns `Woke::Done`. When `faults.any()` is true, `run` attempts to write
-/// `Status::Unhealthy(Reason::Stores)` and returns 1 even if the write fails.
+#[must_use]
 pub fn run(
-    ports: Ports,
+    mut stepper: Stepper,
     faults: &Faults,
-    worker: Worker,
     mut wait: Wait,
     stops: &Stops,
     health: &mut HealthFile,
 ) -> u8 {
-    let (source, store) = (source(), ports.record_store.clone());
+    let (source, store) = (source(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
-    let mut stepper = Stepper::new(ports, worker);
     loop {
         let stepped = stepper.step();
         if let Ok(now) = store.now()
-            && called.is_none_or(|at| now.as_millis() >= at.as_millis().saturating_add(ALERTS_MS))
+            && due(called, now)
         {
             let _ = stepper.reader.raise_alerts(&source);
             called = Some(now);
@@ -129,18 +137,48 @@ pub fn run(
             return unhealthy(health);
         }
         if stepped.idle() {
-            if wait(IDLE) == Woke::Done {
-                return 0;
-            }
+            let woke = wait(IDLE);
             if faults.any() {
                 return unhealthy(health);
+            }
+            if woke == Woke::Done {
+                return 0;
             }
         }
     }
 }
 
+fn due(called: Option<Timestamp>, now: Timestamp) -> bool {
+    called.is_none_or(|at| now.as_millis().saturating_sub(at.as_millis()) >= ALERTS_MS)
+}
+
 /// Writes `unhealthy` with the reason `stores` and answers 1, whatever the write answers.
+#[must_use]
 pub fn unhealthy(health: &mut HealthFile) -> u8 {
     let _ = health.write(Status::Unhealthy(Reason::Stores));
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ALERTS_MS, due};
+    use tod_core::records::Timestamp;
+
+    fn at(millis: u64) -> Timestamp {
+        Timestamp::from_millis(millis)
+    }
+
+    #[test]
+    fn the_period_counts_elapsed_store_time_up_to_the_clock_ceiling() {
+        assert!(due(None, at(0)));
+        assert!(due(None, at(u64::MAX)));
+        assert!(due(Some(at(5)), at(5 + ALERTS_MS)));
+        assert!(!due(Some(at(5)), at(4 + ALERTS_MS)));
+        assert!(!due(Some(at(5)), at(5)));
+        assert!(!due(Some(at(5)), at(4)));
+        let below = u64::MAX - ALERTS_MS;
+        assert!(due(Some(at(below)), at(u64::MAX)));
+        assert!(!due(Some(at(below + 1)), at(u64::MAX)));
+        assert!(!due(Some(at(u64::MAX)), at(u64::MAX)));
+    }
 }

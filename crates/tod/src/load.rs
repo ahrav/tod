@@ -349,8 +349,8 @@ mod workloads {
         let entropy = OsEntropy::system().map_err(|_| Word::Workload)?;
         let clock = Arc::new(OsClock::system());
         let ports = wire::service_ports(opened, &fixed, clock, Arc::new(entropy));
-        let worker = wire::worker(&ports, &fixed).map_err(|_| Word::Workload)?;
-        let mut stepper = Stepper::new(ports, worker);
+        let stepper = Stepper::new(ports, fixed.runner.clone());
+        let mut stepper = stepper.map_err(|_| Word::Workload)?;
         let records = &*opened.records;
         let (mut finished, mut idle, mut oldest) = (0, 0, 0);
         let (end, mut unread) = (PassKind::Ended(EndCause::Finished), false);
@@ -400,17 +400,20 @@ mod workloads {
 
     fn removed(run: &Scratch, compartment: CompartmentId) -> Result<(), Unremoved> {
         let layout = Layout::new(run.path());
-        let spool = layout.data.join(SPOOL);
+        let spool = layout.data().join(SPOOL);
         let mut files: Vec<PathBuf> =
             stores::engine_files(&spool, tod_intake_spool::FILE_NAME).collect();
         files.extend([
             spool.join(tod_intake_spool::LOCK_FILE),
-            layout.data.join(SINK),
+            layout.data().join(SINK),
         ]);
         run.remove(&files, &[spool])?;
         let compartments = [compartment, CompartmentId::of(ScopeId::STORE)];
-        run.remove_stores(&layout.data, &compartments)?;
+        run.remove_stores(layout.data(), &compartments)?;
         let var = run.path().join("var");
-        run.remove(&[], &[layout.tod, var, run.path().to_path_buf()])
+        run.remove(
+            &[],
+            &[layout.tod().to_path_buf(), var, run.path().to_path_buf()],
+        )
     }
 }
