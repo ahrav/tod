@@ -8,29 +8,71 @@ mod scratch;
 fn failed_building_waives_a_shell_exec_failure() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     let dir = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "shell-exec", None);
     let sh = dir.made_file(dir.join("sh"));
-    fs::write(&sh, b"#!/bin/sh\nexec \"$PATH\"\n").unwrap();
+    let ran = dir.made_file(dir.join("ran"));
+    let program = dir.made_file(dir.join("program"));
+    fs::write(
+        &sh,
+        b"#!/bin/sh\necho >> \"$PATH/ran\"\nexec \"$PATH/program\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&sh, fs::Permissions::from_mode(0o700)).unwrap();
     let case = "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files";
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", case, "--nocapture"])
-        .env("PATH", &*dir)
-        .env_remove("TOD_BLOB_FS_ROLE")
-        .env("TOD_P1_WAIVED_ARMS", "failed-building")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "passed over: {case}: the failed building and its cleanup: no shell starts the child"
-        )),
-        "{stderr}"
-    );
+    let arm = format!("{case}: the failed building and its cleanup: no shell starts the child");
+    // The stub's `exec` ends its shell with 127 while `program` is absent and with 126 once `program` is
+    // a file without an execute bit. Each run of the stub adds one byte to `ran`.
+    for (code, runs) in [(127, 3), (126, 6)] {
+        if code == 126 {
+            fs::write(&program, b"").unwrap();
+        }
+        let alone = Command::new("sh")
+            .env("PATH", &*dir)
+            .output()
+            .expect("the host starts the stub shell");
+        assert_eq!(alone.status.code(), Some(code), "the stub shell's status");
+        for waived in [true, false] {
+            let mut run = Command::new(std::env::current_exe().unwrap());
+            run.args(["--exact", case, "--nocapture"])
+                .env("PATH", &*dir)
+                .env_remove("TOD_BLOB_FS_ROLE")
+                .env_remove("TOD_P1_WAIVED_ARMS");
+            if waived {
+                run.env("TOD_P1_WAIVED_ARMS", "failed-building");
+            }
+            let output = run.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if waived {
+                assert!(output.status.success(), "{stderr}");
+                assert!(stderr.contains(&format!("passed over: {arm}")), "{stderr}");
+                continue;
+            }
+            assert_eq!(output.status.code(), Some(101), "{stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "TOD_P1_WAIVED_ARMS does not list the key failed-building: {arm}"
+                )) && !stderr.contains("passed over: "),
+                "{stderr}"
+            );
+            let left = stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("the failed case's directory stays at "))
+                .map(|quoted| PathBuf::from(quoted.trim_matches('"')))
+                .expect("the failed case names the directory it leaves");
+            assert!(left.starts_with(env!("CARGO_TARGET_TMPDIR")), "{left:?}");
+            fs::remove_file(left.join("root/LAYOUT")).unwrap();
+            fs::remove_dir(left.join("root")).unwrap();
+            fs::remove_dir(&left).unwrap();
+        }
+        assert_eq!(
+            fs::read(&ran).unwrap().len(),
+            runs,
+            "the stub shell ran alone and in each run of the case"
+        );
+    }
     dir.finish();
 }
 
