@@ -163,6 +163,8 @@ enum Op {
     /// and lets the second process read again, which the library stops ahead of its first read of a store
     /// file.
     HoldProcess(&'static str),
+    /// Reads once through the first handle.
+    Peek,
     /// Starts a second process that opens the store, puts one id of its own and waits.
     PeerProcess,
     /// Lets the second process put a second id of its own, and waits for that process's end.
@@ -377,7 +379,14 @@ impl Store for Blobs {
             "c1:p5001", "c1:p5002", "c1:p5003", "c1:p5004", "c1:p5005", "c1:p5006", "c1:p5007",
             "c1:p5009",
         ];
-        if let Some(script) = paired(&[], Some("c1:big5000"), ids).filter(|_| phase == "first") {
+        if variant() == "getter" && phase != "first" {
+            // The second process reads and closes, so its handle never reaches a first put.
+            return vec![Open, Op::Peek, Close];
+        }
+        let getter = variant() == "getter";
+        if let Some(script) =
+            paired(&[], Some("c1:big5000"), ids).filter(|_| phase == "first" && !getter)
+        {
             return script;
         }
         if phase == "first" {
@@ -824,6 +833,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::HoldProcess(id) => ("hold process", id),
             Op::PeerProcess => ("peer process", ""),
             Op::PeerGo => ("peer go", ""),
+            Op::Peek => ("read", ""),
         };
         log.step(&format!("{name} {id}"));
         let answer = match op {
@@ -917,6 +927,12 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 };
                 answer.map(|()| format!("the second process {state}; frames {}", frames::<S>(dir)))
             }
+            Op::Peek => {
+                if let Some(held) = &handle {
+                    held.peek();
+                }
+                Ok(String::new())
+            }
             Op::PeerProcess => {
                 for name in ["hold.ready", "hold.go"] {
                     let _ = gate(name).map(fs::remove_file);
@@ -992,6 +1008,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                         | Op::HoldProcess(_)
                         | Op::PeerProcess
                         | Op::PeerGo
+                        | Op::Peek
                 ) =>
             {
                 log.line(name, id, "NOTE", &detail);
@@ -1071,6 +1088,7 @@ fn held<S: Store>(dir: &Path) -> ! {
 fn base(store: &str) -> &str {
     for kind in [
         "popener", "pwriter", "reader", "writer", "plain", "opener", "process", "rewrite", "torn",
+        "getter",
     ] {
         if let Some(short) = store
             .strip_suffix(kind)
