@@ -925,6 +925,20 @@ fn a_put_over_a_missing_row_under_a_text_limit_below_the_upsert_is_refused_at_th
 }
 
 #[test]
+fn a_put_over_a_misindexed_row_whose_hash_cell_passes_the_length_limit_is_refused_at_the_probe() {
+    put_that_ends_before_its_check(
+        "a_put_over_a_hash_cell_past_the_length_limit",
+        Some("UPDATE blob SET hash = zeroblob(2000) WHERE id = ?1"),
+        Some((rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)),
+        (
+            PortErrorKind::Refused,
+            "probe for the payload failed: other error, code 18",
+        ),
+        None,
+    );
+}
+
+#[test]
 fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
     use rusqlite::limits::Limit;
     let payload = b"stored";
