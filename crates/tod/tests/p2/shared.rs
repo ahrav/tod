@@ -309,7 +309,11 @@ impl StoreWatch {
     pub fn quiet(mut self, site: &str) {
         let events = self.events();
         let shown: Vec<_> = events.iter().map(|(_, at, kinds)| (at, kinds)).collect();
-        assert!(events.is_empty(), "{site} touched the stores: {shown:?}");
+        assert!(
+            events.is_empty(),
+            "{site} touched the stores (an open by another process under the same root reads the same); \
+             the path and mask kinds of each event: {shown:?}"
+        );
     }
 
     fn events(&mut self) -> Vec<(i32, PathBuf, Vec<&'static str>)> {
