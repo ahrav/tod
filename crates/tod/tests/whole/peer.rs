@@ -102,6 +102,11 @@ pub fn play(root: &Path) -> ! {
                     note(root, &format!("model turn {turn}: busy {busy}"));
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
+                // A fault whose recovery permits a new call is followed by one.
+                RunReply::Refused(RunRefusal::Recover(recovery)) if busy < 20 => {
+                    busy += 1;
+                    note(root, &format!("model turn {turn}: fault, {recovery:?}"));
+                }
                 other => refused(root, "model", &other),
             }
         }

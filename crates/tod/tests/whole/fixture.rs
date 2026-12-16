@@ -129,7 +129,7 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut held, mut ids, mut pushed, mut owners) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut spends, mut holds, mut settled, mut reserved) = (0, 0, 0_u64, 0_u64);
-    let (mut labels, mut traced) = (std::collections::BTreeMap::new(), 0_u64);
+    let (mut labels, mut traced, mut faulted) = (std::collections::BTreeMap::new(), 0_u64, 0_u64);
     let (mut wait_ids, mut wait_lines) = (Vec::new(), Vec::new());
     let now = store.now().map_or(0, |now| now.as_millis());
     for goal in 1..=goals() {
@@ -192,8 +192,11 @@ pub fn report(root: &Path) -> Vec<String> {
             Record::TraceEntry(entry) => {
                 traces += 1;
                 let label = entry.kind.as_str().to_owned();
-                if label == "output" || label == "late-output" || label == "fault" {
+                if label == "output" || label == "late-output" {
                     traced += entry.cost.billionths();
+                }
+                if label == "fault" {
+                    faulted += entry.cost.billionths();
                 }
                 *labels.entry(label).or_insert(0_usize) += 1;
             }
@@ -284,12 +287,13 @@ pub fn report(root: &Path) -> Vec<String> {
     if plan().models() {
         let (calls, bill) = billed(root);
         let mut broken = Vec::new();
-        // The spend row covers what the model answered and settles no more than that.
+        // The spend row covers what the model answered, and settles no more than that and the charges of
+        // the stored faults.
         if settled + reserved < bill {
             broken.push("the row covers less than the bill");
         }
-        if settled > bill {
-            broken.push("settled above the bill");
+        if settled > bill + faulted {
+            broken.push("settled above the bill and the faults' charges");
         }
         if traced > bill {
             broken.push("stored outcomes above the bill");
@@ -300,8 +304,8 @@ pub fn report(root: &Path) -> Vec<String> {
         lines.insert(judged, format!("money rule={broken:?}"));
         judged += 1;
         lines.push(format!(
-            "~ money calls={calls} bill={bill} traced={traced} settled={settled} holds={holds} \
-             reserved={reserved} entries={labels:?}"
+            "~ money calls={calls} bill={bill} traced={traced} faulted={faulted} settled={settled} \
+             holds={holds} reserved={reserved} entries={labels:?}"
         ));
     }
     if plan().tools() {
