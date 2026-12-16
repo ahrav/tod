@@ -954,9 +954,9 @@ mod tests {
     }
 
     /// The old holder's dispatch meets a dropped request inside the contender's claim, behind the role's
-    /// selection, with the holder's lease past its expiry. The dispatch puts the operation alone, so the task
-    /// keeps its version and the claim's first commit applies: the contender holds a lease on a task whose one
-    /// row is passed. `finish` then sets the lease value aside.
+    /// selection, with the holder's lease past its expiry. The dispatch puts the operation and its failed entry,
+    /// so the task keeps its version and the claim's first commit applies: the contender holds a lease on a task
+    /// whose one row is passed. `finish` then sets the lease value aside.
     #[test]
     fn a_claim_commits_over_a_nested_dispatch_that_blocked_its_task() {
         for (nth, method) in CLAIM_CALLS.into_iter().enumerate() {
@@ -1024,10 +1024,22 @@ mod tests {
             let written = keys
                 .filter(moved)
                 .collect::<std::collections::BTreeSet<_>>();
+            let failed = claimed.records().iter().filter(|(_, row)| {
+                let Record::TraceEntry(entry) = row.record() else {
+                    return false;
+                };
+                let outcome = entry.outcome.as_ref();
+                let failed = matches!(outcome, Some(tod_core::records::Outcome::Failed { .. }));
+                entry.task == task && entry.inputs == [Key::Operation(operation)] && failed
+            });
+            let failed: Vec<&Key> = failed.map(|(key, _)| key).collect();
+            let [entry] = failed[..] else {
+                panic!("the store holds one failed entry of the operation: {failed:?}");
+            };
             assert_eq!(
                 written.into_iter().collect::<Vec<_>>(),
-                [&Key::Task(task), &Key::Operation(operation)],
-                "the claim put the task, and the dispatch the operation"
+                [&Key::Task(task), &Key::Operation(operation), entry],
+                "the claim put the task, and the dispatch the operation and its failed entry"
             );
             let calls = before_calls(&rig, B);
             assert_eq!(
