@@ -527,6 +527,9 @@ pub fn run(test: &str) {
         let (wave, side) = self::role(&role);
         producer(&kill::dir(), &plan.deliveries(wave, side));
     }
+    if cfg!(not(target_os = "linux")) {
+        crate::shared::unwatched(test);
+    }
     let case = Case::new("burst");
     let now = Timestamp::from_millis(plan.now);
     let spool = Arc::new(IntakeSpool::create(&case.spool, now).expect("the spool is made"));

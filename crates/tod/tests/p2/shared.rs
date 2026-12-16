@@ -79,6 +79,20 @@ const _: () = {
     movable::<Case>();
 };
 
+/// On Linux, `store-watch` monitors the stores while a producer runs.
+pub fn unwatched(case: &str) {
+    let arm = "the watch of the stores while a producer runs: it stands on Linux targets alone";
+    let keys = std::env::var("TOD_P2_WAIVED_ARMS").unwrap_or_default();
+    let waived = keys.split(',').any(|key| key.trim() == "store-watch");
+    assert!(
+        waived,
+        "TOD_P2_WAIVED_ARMS does not list the key store-watch: {case}: {arm}"
+    );
+    // Preformatting the line limits opportunities for child output to interleave on stderr.
+    let line = format!("passed over: {case}: {arm}\n");
+    eprint!("{line}");
+}
+
 impl Case {
     pub fn new(name: &str) -> Self {
         Self::under(Path::new(SCRATCH_ROOT), name)
