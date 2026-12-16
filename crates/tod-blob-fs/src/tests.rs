@@ -714,6 +714,7 @@ fn misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {
 
 const NAMED: &[u8] = b"named payload";
 const TWIN: &[u8] = b"twin payload";
+const LATER: &[u8] = b"later payload";
 const MISMATCH: (PortErrorKind, &str) = (
     PortErrorKind::Refused,
     "the stored bytes do not match their hash",
@@ -739,6 +740,9 @@ fn put_over_a_misindexed_row(
     if twin {
         rows.push((misindex(&path, TWIN, &named, NAMED), &named, NAMED));
     }
+    let (beside, unbuilt) = (compartment(70), compartment(71));
+    dir.made_database(open(&root).path(beside));
+    assert_eq!(open(&root).put(beside, NAMED), Ok(named));
     let store = open(&root);
     let mut connection = open_file(&path).expect("open the file");
     let progress_calls = Arc::new(AtomicU64::new(0));
@@ -796,6 +800,41 @@ fn put_over_a_misindexed_row(
         ),
         "the later put returns the quarantine error without SQLite VM progress"
     );
+    let refusal = format!("the handle is quarantined by its first fault: {fault}");
+    let refused = |behind: &str| {
+        for (put, compartment, bytes) in [
+            ("the named payload", at, NAMED),
+            ("another payload", at, LATER),
+            ("the named payload into a sound compartment", beside, NAMED),
+            ("another payload into a sound compartment", beside, LATER),
+            ("a payload into a compartment with no file", unbuilt, LATER),
+        ] {
+            let (held, progress) = (store.fault(), progress_calls.load(Ordering::SeqCst));
+            let answer = store.put(compartment, bytes);
+            assert_eq!(
+                (
+                    held,
+                    answer
+                        .as_ref()
+                        .map_err(|error| (error.kind(), error.detail())),
+                    progress_calls.load(Ordering::SeqCst),
+                    store.fault()
+                ),
+                (
+                    Some(fault),
+                    Err((PortErrorKind::Unavailable, &*refusal)),
+                    progress,
+                    Some(fault)
+                ),
+                "{behind}, the quarantined handle refuses {put} and keeps its fault"
+            );
+        }
+        assert!(
+            !store.path(unbuilt).exists(),
+            "{behind}, the quarantined handle builds no file"
+        );
+    };
+    refused("behind the failed check");
     let over_the_limit = (
         PortErrorKind::Refused,
         "read the payload failed: other error, code 18",
@@ -816,6 +855,12 @@ fn put_over_a_misindexed_row(
         progress_calls.load(Ordering::SeqCst) > before_retry,
         "the quarantined handle's get ran on the counted connection"
     );
+    assert_eq!(
+        store.get(beside, &named),
+        Ok(Some(NAMED.to_vec())),
+        "the quarantined handle answers the bytes of a sound row"
+    );
+    refused("behind a get that answered its bytes");
     {
         let state = store.lock();
         let connection = &state.open[&at].connection;
@@ -841,6 +886,13 @@ fn put_over_a_misindexed_row(
             row,
             (key.as_bytes().to_vec(), bytes.to_vec()),
             "row {id} keeps its hash and its bytes"
+        );
+    }
+    for compartment in [at, beside] {
+        assert_eq!(
+            open(&root).get(compartment, &ContentHash::of(LATER)),
+            Ok(None),
+            "the refused puts stored nothing"
         );
     }
     drop(store);
@@ -969,6 +1021,22 @@ fn put_that_ends_before_its_check(
         expected_fault,
         "{name}"
     );
+    if let Some(fault) = store.fault() {
+        let refusal = format!("the handle is quarantined by its first fault: {fault}");
+        for (put, bytes) in [("the named payload", NAMED), ("another payload", LATER)] {
+            let answer = store.put(at, bytes);
+            assert_eq!(
+                (
+                    answer
+                        .as_ref()
+                        .map_err(|error| (error.kind(), error.detail())),
+                    store.fault()
+                ),
+                (Err((PortErrorKind::Unavailable, &*refusal)), Some(fault)),
+                "{name}: the quarantined handle refuses {put} and keeps its fault"
+            );
+        }
+    }
     {
         let state = store.lock();
         let connection = &state.open[&at].connection;
