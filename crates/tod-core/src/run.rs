@@ -125,6 +125,15 @@ pub enum RunReply {
     },
 }
 
+impl RunReply {
+    /// `true` where the reply's `postcard` form, the body of its frame, is at most `MAX_FRAME_BODY_LEN` bytes.
+    /// `fits_one_frame` returns `false` if serialization fails.
+    #[must_use]
+    pub fn fits_one_frame(&self) -> bool {
+        postcard::experimental::serialized_size(self).is_ok_and(|len| len <= MAX_FRAME_BODY_LEN)
+    }
+}
+
 /// Why the host refused a request. A refusal is a tag that holds no text, so a run learns the class of the
 /// refusal and its retry rule from the tag; `Recover` adds the recovery that the model path named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -813,5 +822,36 @@ mod tests {
         let bytes = postcard::to_allocvec(&longest).expect("a string encodes");
         let question = postcard::from_bytes::<Question>(&bytes).expect("the longest text decodes");
         assert_eq!(question.text.as_str().len(), Statement::MAX_LEN);
+    }
+
+    #[test]
+    fn a_reply_fits_one_frame_up_to_the_encoded_bound() {
+        let encoded = |len: usize| {
+            let reply = RunReply::Model(vec![0; len]);
+            let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+            (reply, bytes.len())
+        };
+        let envelope = encoded(MAX_FRAME_BODY_LEN).1 - MAX_FRAME_BODY_LEN;
+        let payload = MAX_FRAME_BODY_LEN - envelope;
+        let ends = [
+            (payload, MAX_FRAME_BODY_LEN, true),
+            (payload + 1, MAX_FRAME_BODY_LEN + 1, false),
+        ];
+        for (len, want, fits) in ends {
+            let (reply, bytes) = encoded(len);
+            assert_eq!(bytes, want, "the encoder's bytes of a payload of {len}");
+            assert_eq!(reply.fits_one_frame(), fits, "{bytes} encoded bytes");
+        }
+        let mut later = task();
+        later.schema_version = SchemaVersion::new(2).expect("a version");
+        let refused = RunReply::Record(Record::Task(later));
+        assert!(
+            postcard::to_allocvec(&refused).is_err(),
+            "the reply fails to encode"
+        );
+        assert!(
+            !refused.fits_one_frame(),
+            "a reply that fails to encode fits no frame"
+        );
     }
 }

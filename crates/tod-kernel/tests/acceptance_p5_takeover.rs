@@ -2275,6 +2275,107 @@ mod acceptance {
             }
         }
 
+        #[test]
+        fn wake_context_whose_reply_passes_the_frame_bound_is_too_large() {
+            let name = "wake_context_whose_reply_passes_the_frame_bound_is_too_large";
+            let mut draws = Stream::new(tod_seed(), name);
+            let under = usize::try_from(draws.between(1, 64)).unwrap();
+            let effects = draws.between(1, 3);
+            let world = World::new();
+            let task = world.task("reply");
+            let mut hand = world.plain(64);
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let asks = vec![context.clone(), context];
+            hand.play_with(move |_| {
+                Box::new(Reader {
+                    asks: asks.clone(),
+                    own: None,
+                    at: 0,
+                })
+            });
+            hand.start();
+            let (row, _) = world.rig.task(task);
+            let mut sum = stored_len(&Record::Task(row.clone()));
+            for n in 0..effects {
+                let operation = confirmed_operation(&world, &row, n);
+                sum += stored_len(&operation);
+                world.rig.put(operation);
+            }
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            for _ in 0..(MAX_FRAME_BODY_LEN - sum) / short - under {
+                let wait = padded_wait(&world, &row, 0);
+                sum += stored_len(&wait);
+                world.rig.put(wait);
+            }
+            let below = MAX_FRAME_BODY_LEN - sum;
+            assert!(
+                (under * short..(under + 1) * short).contains(&below),
+                "the stored sum stands {under} waits under the bound: {below} bytes"
+            );
+
+            let (mut arrived, mut bound) = (Vec::new(), 0);
+            let mut fits_with = |count: usize| {
+                while arrived.len() < count {
+                    let key = format!("pending-{}", arrived.len());
+                    arrived.push(world.rig.take_in(arrival(&key)));
+                }
+                let moved = count.min(bound)..count.max(bound);
+                for (at, id) in arrived.iter().enumerate().take(moved.end).skip(moved.start) {
+                    let mut event = world.rig.event(*id);
+                    event.task = (at < count).then_some(task);
+                    world.rig.put(Record::Event(event));
+                }
+                bound = count;
+                let wake = world.rig.kernel.wake_context(task).unwrap();
+                RunReply::WakeContext(wake).fits_one_frame()
+            };
+            assert!(fits_with(0), "the context with its goal event alone fits");
+            let mut high = 1;
+            while fits_with(high) {
+                high *= 2;
+            }
+            let mut low = high / 2;
+            while high - low > 1 {
+                let mid = low + (high - low) / 2;
+                if fits_with(mid) {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            assert!(fits_with(low), "the greatest count that fits");
+            let verb = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(
+                verb.pending_events.len(),
+                low + 1,
+                "the goal event and {low}"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            assert!(
+                hand.answered(1) == RunReply::WakeContext(verb),
+                "the longest context that the function admits is the verb's own"
+            );
+
+            assert!(
+                !fits_with(low + 1),
+                "one more pending event passes one frame"
+            );
+            assert_eq!(MAX_FRAME_BODY_LEN - sum, below, "the stored sum stands");
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the verb's answer"
+            );
+            let answered = hand.answered(2);
+            assert!(
+                !matches!(answered, RunReply::WakeContext(_)),
+                "a reply one pending event past one frame is not replied"
+            );
+            assert_eq!(answered, RunReply::Refused(RunRefusal::TooLarge));
+            assert_eq!(snapshot(world.rig.observer()), before, "the store is equal");
+        }
+
         /// The relay sums the stored bodies of the context's task, operations and waits against the frame
         /// bound. The relay returns a too-large response when the wake context exceeds the frame bound.
         #[test]
