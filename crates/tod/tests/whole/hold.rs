@@ -32,6 +32,7 @@ use crate::pace::connect;
 pub const HOLD_AT: &str = "TOD_WHOLE_HOLD_AT";
 pub const HOLD_CURSOR: &str = "TOD_WHOLE_HOLD_CURSOR";
 pub const HOLD_MS: &str = "TOD_WHOLE_HOLD_MS";
+pub const HOLD_WAIT: &str = "TOD_WHOLE_HOLD_WAIT";
 pub const ASK_AGAIN: &str = "TOD_WHOLE_ASK_AGAIN";
 pub const OP_ARGS: &str = "TOD_WHOLE_OP_ARGS";
 
@@ -95,6 +96,9 @@ pub struct HoldRule {
     /// The ordinal of the idle cursor commit that runs under a hold.
     pub cursor: Option<u64>,
     pub ms: u64,
+    /// The host's commit returns once the hold is released. With `TOD_WHOLE_HOLD_WAIT=0` it returns with
+    /// its answer, and the host runs on under the rest of the hold.
+    pub waits: bool,
 }
 
 impl HoldRule {
@@ -104,6 +108,7 @@ impl HoldRule {
             at: number(HOLD_AT),
             cursor: number(HOLD_CURSOR),
             ms: number(HOLD_MS).unwrap_or(HOLD_DEFAULT_MS),
+            waits: number(HOLD_WAIT) != Some(0),
         }
     }
 }
@@ -219,8 +224,9 @@ impl Held {
     }
 }
 
-/// Runs `commit` under a hold and prints one line `host: hold ...`: the commit's class, answer and time, and
-/// the store's digest before the hold, at the release, and after both the answer and the release.
+/// Runs `commit` under a hold and prints one line `host: hold ...` at the release: the commit's class, answer
+/// and time, and the store's digest before the hold and at the release. Where the host waits for the
+/// release, the line also holds the digest read after both the answer and the release.
 pub fn commit_under_hold(
     rule: &HoldRule,
     name: &str,
@@ -231,15 +237,23 @@ pub fn commit_under_hold(
     let before = held.before;
     let started = Instant::now();
     let answer = commit();
-    let took = started.elapsed();
-    let (at_release, held_for) = held.released();
-    let after = digest_of(&rule.root);
-    eprintln!(
-        "host: hold {name} class={class} held_ms={} answer={answer:?} took_ms={} before={before} \
-         at_release={at_release} after={after} unchanged={}",
-        held_for.as_millis(),
-        took.as_millis(),
-        before == at_release && before == after,
-    );
+    let took = started.elapsed().as_millis();
+    let line = format!("host: hold {name} class={class} answer={answer:?} took_ms={took}");
+    let root = rule.root.clone();
+    let report = move |waited: bool| {
+        let (at_release, held_for) = held.released();
+        let after = waited.then(|| digest_of(&root));
+        let shown = after.map_or_else(|| "-".to_owned(), |after| after.to_string());
+        eprintln!(
+            "{line} held_ms={} before={before} at_release={at_release} after={shown} unchanged={}",
+            held_for.as_millis(),
+            before == at_release && after.is_none_or(|after| after == before),
+        );
+    };
+    if rule.waits {
+        report(true);
+    } else {
+        std::thread::spawn(move || report(false));
+    }
     answer
 }

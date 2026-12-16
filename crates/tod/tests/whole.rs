@@ -247,6 +247,7 @@ fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<(u64, bool)>
         .env_remove(KILL_NAME)
         .env_remove(hold::HOLD_AT)
         .env_remove(hold::HOLD_CURSOR)
+        .env_remove(hold::HOLD_WAIT)
         .stdin(Stdio::null());
     match shape.cap {
         Some(cap) => command.env(CAP, cap.to_string()),
@@ -309,6 +310,10 @@ enum Cut {
     Hold(u64),
     /// The host's idle cursor commit of this ordinal runs under a hold of the store's write lock.
     HoldCursor(u64),
+    /// The host's commit at this site runs under a hold of `TOD_WHOLE_HOLD_MS` milliseconds, 35,000 where
+    /// unset, which outlasts the task's lease of 30,000 ms. The host runs on once the commit has answered,
+    /// and a second host starts on the root 1,000 ms into the hold.
+    HoldBeside(u64),
 }
 
 #[derive(Debug)]
@@ -393,7 +398,7 @@ fn run_host_with(
     let site = match cut {
         Cut::Site(site) | Cut::Stall(site) | Cut::Cancel(site) | Cut::Pause(site) => Some(*site),
         Cut::None | Cut::Named(_) | Cut::After(_) | Cut::Limit(_) | Cut::Starved(..) => None,
-        Cut::Hold(_) | Cut::HoldCursor(_) => None,
+        Cut::Hold(_) | Cut::HoldCursor(_) | Cut::HoldBeside(_) => None,
     };
     if let Some(site) = site {
         command.env(KILL_AT, site.to_string());
@@ -403,6 +408,13 @@ fn run_host_with(
         Cut::HoldCursor(nth) => {
             command.env(hold::HOLD_CURSOR, nth.to_string());
             command.env(pace::STAY_MS, "8000");
+        }
+        Cut::HoldBeside(site) => {
+            command.env(hold::HOLD_AT, site.to_string());
+            if std::env::var_os(hold::HOLD_MS).is_none() {
+                command.env(hold::HOLD_MS, "35000");
+            }
+            command.env(hold::HOLD_WAIT, "0");
         }
         _ => {}
     }
@@ -451,6 +463,11 @@ fn run_host_with(
         Cut::After(delay) => {
             std::thread::sleep(*delay);
             let _ = child.kill();
+        }
+        Cut::HoldBeside(_) => {
+            std::thread::sleep(Duration::from_secs(1));
+            let mut none = (None, Vec::new());
+            beside.0 = Some(run_host(root, shape, &Cut::None, "second", &mut none));
         }
         Cut::Stall(_) => {
             if at_site() {
@@ -909,8 +926,14 @@ fn cut_run(run: &Path, shape: Shape, name: &str, label: String, cut: &Cut) -> Ou
     if !killed && first.code != Some(0) {
         differing.insert(0, "the first host's status".to_owned());
     }
-    if matches!(cut, Cut::Hold(_) | Cut::HoldCursor(_)) {
+    if matches!(cut, Cut::Hold(_) | Cut::HoldCursor(_) | Cut::HoldBeside(_)) {
         beside.1.extend(held_lines(&root.join("host-first.err")));
+    }
+    if matches!(cut, Cut::HoldBeside(_)) {
+        let second = held_lines(&root.join("host-second.err")).into_iter();
+        beside
+            .1
+            .extend(second.map(|line| format!("second: {line}")));
     }
     let paths = |line: &&String| line.starts_with("~ money") || line.starts_with("~ tool");
     beside.1.extend(report.iter().filter(paths).cloned());
@@ -942,7 +965,7 @@ fn sweep(shape: Shape, kinds: &str) {
             "stall" => by_site("stall", Cut::Stall),
             "cancel" => by_site("cancel", Cut::Cancel),
             "pause" => by_site("pause", Cut::Pause),
-            "timed" | "limit" | "hold" | "hold-cursor" => {}
+            "timed" | "limit" | "hold" | "hold-cursor" | "hold-beside" => {}
             other => panic!("no cut is named {other}"),
         }
     }
@@ -960,6 +983,16 @@ fn sweep(shape: Shape, kinds: &str) {
                 let ordinal = at as u64 + 1;
                 let label = format!("hold {site}");
                 cuts.push((format!("hold-{ordinal:03}"), label, Cut::Hold(ordinal)));
+            }
+        }
+    }
+    if kinds.split(',').any(|kind| kind == "hold-beside") {
+        for (at, site) in sites.iter().enumerate() {
+            if site.ends_with(" records.commit:before") {
+                let ordinal = at as u64 + 1;
+                let label = format!("hold-beside {site}");
+                let name = format!("hold-beside-{ordinal:03}");
+                cuts.push((name, label, Cut::HoldBeside(ordinal)));
             }
         }
     }
@@ -1036,7 +1069,7 @@ fn kill_sweep_matches_the_clean_run() {
 /// The hold of `TOD_WHOLE_HOLD_MS` milliseconds, 5,500 where unset, falls on each commit of the clean run in
 /// turn, and on the first idle cursor commit of a host that stays 8,000 ms. With
 /// `TOD_WHOLE_ASK_AGAIN=<rounds>` each host's record store starts a commit again that many times after a
-/// busy start.
+/// busy start. `TOD_WHOLE_CUTS=hold-beside` gives each commit a hold of 35,000 ms with a second host beside.
 fn hold_sweep_matches_the_clean_run() {
     let kinds = std::env::var(CUTS).unwrap_or_else(|_| "hold,hold-cursor".to_owned());
     sweep(Shape::of_env(), &kinds);
