@@ -347,6 +347,13 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_with_a_failed_item_among_its_names_refuses() {
+        let denied = Err(Error::from(ErrorKind::PermissionDenied));
+        let names = [Ok("3".into()), denied, Ok("5".into())];
+        assert_eq!(listed_fds(names.into_iter()), Err(Refusal::Unreadable));
+    }
+
+    #[test]
     fn a_tail_that_is_not_text_leaves_the_flags_line_to_judge() {
         let mut set = b"pos:\t0\nflags:\t02100002\n".to_vec();
         set.extend([0xff, 0xfe, b'\n', 0xe2, 0x82]);
@@ -361,6 +368,12 @@ mod tests {
         assert_eq!(judged(Ok(cut), gone, MASK), Err(Refusal::Unreadable));
         assert_eq!(judged(Ok(none), gone, MASK), Err(Refusal::Unreadable));
         assert_eq!(judged(unread, gone, MASK), Err(Refusal::Unreadable));
+    }
+
+    #[test]
+    fn a_complete_flags_line_whose_value_is_no_octal_number_refuses() {
+        let invalid = b"pos:\t0\nflags:\t02100008\nmnt_id:\t1\n".to_vec();
+        assert_eq!(judged(Ok(invalid), gone, MASK), Err(Refusal::Unreadable));
     }
 
     #[test]
