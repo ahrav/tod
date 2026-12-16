@@ -88,8 +88,10 @@ impl Memory {
     }
 }
 
+const MEMORY_FILE: &str = "memory.json";
+
 fn id(name: &str) -> Option<&str> {
-    name.strip_suffix(".json").filter(|_| name != "memory.json")
+    name.strip_suffix(".json").filter(|_| name != MEMORY_FILE)
 }
 
 /// `cases` reserves `memory.json` for memory data and sorts the selected case files by case ID (the filename
@@ -204,7 +206,7 @@ fn listed(
         Memory::Reset => None,
         Memory::Frozen | Memory::Updating => names
             .iter()
-            .find(|(name, _)| name == "memory.json")
+            .find(|(name, _)| name == MEMORY_FILE)
             .map(|(_, path)| read(path))
             .transpose()?,
     };
