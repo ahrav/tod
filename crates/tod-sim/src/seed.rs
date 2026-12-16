@@ -30,6 +30,16 @@ pub fn below(stream: &InMemoryEntropy, bound: u64) -> u64 {
     u64::try_from(draw).expect("a remainder by a 64-bit bound fits in 64 bits")
 }
 
+/// A draw below a small bound as an index.
+///
+/// # Panics
+///
+/// Where `value` does not fit in `usize`.
+#[must_use]
+pub(crate) fn index(value: u64) -> usize {
+    usize::try_from(value).expect("a draw below a small bound fits in usize")
+}
+
 /// An absent value is seed 0. A present value is ASCII decimal digits alone and parses as a `u64`, or gives
 /// the standard library's text of why it does not; a leading `+` gives the text of an invalid digit.
 ///

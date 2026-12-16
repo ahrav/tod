@@ -46,7 +46,9 @@ pub enum Recovery {
 /// live. `Live`: it reached the authority, the instance has not ended and, for a job, a submit under the id was
 /// accepted. A probe that gets no valid answer from the authority, declined, lost or late, is `Unknown`; a valid
 /// answer that the handle is not live is `Gone`. The derived order is `Unknown < Gone < Live`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Presence {
     Unknown,
     Gone,

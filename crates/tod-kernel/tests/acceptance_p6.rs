@@ -941,6 +941,18 @@ fn assert_put_kinds(commits: &[Commit], what: &str) {
     }
 }
 
+/// The held sweep uses `run_puts` as an upper bound on the puts of `kind` across all commits of one call to
+/// `verb`.
+fn run_puts(verb: &str, kind: RecordKind) -> usize {
+    match (verb, kind) {
+        ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
+        ("model_call", RecordKind::Spend) => 2,
+        ("begin_run", RecordKind::TraceEntry) => 1,
+        ("model_call", RecordKind::TraceEntry) => 3,
+        _ => 0,
+    }
+}
+
 fn compartment_of(record: &Record) -> CompartmentId {
     match record {
         Record::Scope(record) => record.compartment,
@@ -1065,6 +1077,20 @@ mod acceptance {
                 swept.len(),
                 "each commit of the held sweep stands in a verb's answer"
             );
+            let mut applied = swept.iter();
+            for answer in &answers {
+                let verb = answer.verb;
+                let own = applied.by_ref().take(answer.commits as usize);
+                let own: Vec<&RecordKind> = own.flat_map(|(_, kinds)| kinds).collect();
+                for kind in [RecordKind::Spend, RecordKind::TraceEntry] {
+                    let rows = own.iter().filter(|put| ***put == kind).count();
+                    let most = run_puts(verb, kind);
+                    assert!(
+                        rows <= most,
+                        "{verb} of the held sweep puts {rows} rows of {kind:?}, and the verb puts {most}"
+                    );
+                }
+            }
             assert_eq!(
                 puts_of(&swept, "begin_run"),
                 [[RecordKind::TraceEntry]],
@@ -3058,7 +3084,7 @@ mod acceptance {
             );
             for answer in &sweep.answers {
                 let commits = match answer.verb {
-                    "model_call" => 5,
+                    "model_call" => 6,
                     _ => 1,
                 };
                 assert_eq!(answer.commits, commits, "{} commits", answer.verb);
@@ -3069,12 +3095,12 @@ mod acceptance {
                 [entry.clone(), entry.clone()],
                 "each run starts with one commit of its checkpoint"
             );
-            let spend = vec![RecordKind::Spend];
-            let turn = [&spend, &entry, &entry, &entry, &spend].map(Clone::clone);
+            let (spend, guard) = (vec![RecordKind::Spend], Vec::new());
+            let turn = [&spend, &entry, &entry, &entry, &spend, &guard].map(Clone::clone);
             assert_eq!(
                 puts_of(&puts, "model_call"),
                 [turn.clone(), turn].concat(),
-                "each turn commits five times: a Spend, three times a TraceEntry, a Spend"
+                "each turn commits six times: a Spend, three times a TraceEntry, a Spend, the release guard"
             );
         }
 
