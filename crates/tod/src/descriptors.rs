@@ -294,6 +294,20 @@ mod tests {
         assert_eq!(entry, (Err(Refusal::Unreadable), 1, 1));
         let lineless = scripted([missing(), Ok(none)], [Ok(())]);
         assert_eq!(lineless, (Err(Refusal::Unreadable), 2, 1));
+        let later_record = scripted([missing(), Err(denied())], [Ok(())]);
+        assert_eq!(later_record, (Err(Refusal::Unreadable), 2, 1));
+        let later_entry = scripted([missing(), missing()], [Ok(()), Err(denied())]);
+        assert_eq!(later_entry, (Err(Refusal::Unreadable), 2, 2));
+    }
+
+    #[test]
+    fn a_record_that_reads_at_the_first_read_takes_one_round() {
+        let clear = scripted([Ok(CLEAR.to_vec())], []);
+        assert_eq!(clear, (Ok(Some(true)), 1, 0));
+        let set = scripted([Ok(SET.to_vec())], []);
+        assert_eq!(set, (Ok(Some(false)), 1, 0));
+        let closed = scripted([missing()], [gone()]);
+        assert_eq!(closed, (Ok(None), 1, 1));
     }
 
     #[test]
