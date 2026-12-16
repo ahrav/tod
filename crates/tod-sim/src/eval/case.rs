@@ -1212,6 +1212,28 @@ mod tests {
         };
         let over = Err(Bounded::Oversize(Oversize::Bytes));
         assert_eq!(narrow.read(&escaped), over);
+        let raw = with_input(&format!(
+            r#"{{"address":"{H4}","text":"caf{} build {}"}}"#,
+            '\u{e9}', '\u{1f600}'
+        ));
+        assert_eq!(
+            raw.len(),
+            raw.chars().count() + 4,
+            "the text holds one character of two bytes and one of four"
+        );
+        let exact = Limits {
+            text: raw.len(),
+            inputs: 1,
+            bytes: P4.len(),
+        };
+        let pinned = exact.read(&raw).map(|case| pin(&case));
+        assert_eq!(pinned, Ok(Pin::Replayable(Pinned(vec![P4.to_vec()]))));
+        let one_past = Limits {
+            text: raw.len() - 1,
+            ..exact
+        };
+        let over = Err(Bounded::Oversize(Oversize::Text));
+        assert_eq!(one_past.read(&raw), over, "the text's bytes are counted");
         let malformed = "{".repeat(B.len() + 1);
         assert_eq!(
             fits.read(&malformed),
