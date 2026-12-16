@@ -390,6 +390,17 @@ mod acceptance {
                 );
                 assert_eq!(pinned(&world, task), [P1, P3, P2]);
                 assert_eq!(wait(), settled, "the wait and its version stand");
+                let world = World::new(seed());
+                let goal = one(&world.intake(vec![World::arrival("goal-1", P3)]));
+                world.ports.record_store().advance(1_000);
+                let task = world.bind(goal);
+                let (taken, bound) = (world.event(goal).created_at, world.task(task).created_at);
+                assert!(taken < bound, "the goal is older than its task's row");
+                world.ports.record_store().advance(1_000);
+                let next = World::arrival("step-1", P1).with_task(task);
+                let next = one(&world.intake(vec![next]));
+                world.finish(task, vec![goal, next]);
+                assert_eq!(pinned(&world, task), [P3, P1]);
             }
 
             #[test]
