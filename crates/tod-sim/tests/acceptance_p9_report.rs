@@ -341,19 +341,29 @@ mod t9 {
             .filter(|line| line.starts_with(prefix))
             .collect()
     }
+
+    pub fn holdouts(cases: Vec<tod_sim::eval::case::Case>) -> String {
+        let rendered = read(
+            &crate::fixture::set(cases),
+            0,
+            [None; 3],
+            &Scripted::IgnoreKnown,
+        );
+        starting(&rendered, "holdouts ").join("\n")
+    }
 }
 
 mod further {
     use tod_sim::eval::case::{Case, Label, Split, Verdict};
     use tod_sim::eval::render::text;
-    use tod_sim::eval::report::report;
+    use tod_sim::eval::report::{Change, Holdouts, report};
     use tod_sim::eval::version::{DoNothing, Scripted, Version};
 
     use crate::fixture::{
         Spec, as_recorded, built, case, digest, expire, expire_at, inputs, kept, recorded, set,
         specs,
     };
-    use crate::t9::{CURRENT, read, starting};
+    use crate::t9::{CURRENT, holdouts, read, starting};
 
     fn extra(id: &str, split: Split, project: &'static str) -> Case {
         let spec = Spec {
@@ -430,6 +440,29 @@ mod further {
     }
 
     #[test]
+    fn a_passing_recording_on_an_expired_case_stays_out_of_the_replay_s_count() {
+        let four = |spec: &Spec| match spec.split {
+            Split::Dev => match spec.id.as_str() {
+                "alder-11" | "alder-12" | "alder-13" | "alder-14" => Some(Verdict::New),
+                "alder-20" => Some(Verdict::Quiet),
+                _ => None,
+            },
+            Split::Holdout | Split::Probe => as_recorded(spec),
+        };
+        let cases = built(four, expire_at("alder-20"));
+        let text = read(&set(cases), 0, [None; 3], &Scripted::IgnoreKnown);
+        let first = "report valid=yes usable=yes change=controlled";
+        assert_eq!(text.lines().next(), Some(first));
+        let splits = [
+            "split name=dev cases=20 unreplayable=1 reading=differs",
+            "split name=holdout cases=20 unreplayable=0 reading=differs",
+        ];
+        assert_eq!(starting(&text, "split "), splits);
+        let replay = starting(&text, "row split=dev arm=replay passes=4/19 ");
+        assert_eq!(replay.len(), 1);
+    }
+
+    #[test]
     fn an_expired_dev_case_ahead_of_listed_cases_keeps_each_name_on_its_case() {
         let mut cases = built(as_recorded, expire_at("alder-05"));
         cases.push(extra("acorn-01", Split::Holdout, "acorn"));
@@ -455,37 +488,46 @@ mod further {
     }
     #[test]
     fn two_splits_read_their_own_thresholds() {
-        let thresholds = [Some(300_000), Some(850_000), None];
-        let made = report(&recorded(), 0, thresholds, &CURRENT, &Scripted::IgnoreKnown);
-        let text = text(&made.expect("a report"));
-        let declared = [
-            "threshold split=dev least=0.300000",
-            "threshold split=holdout least=0.850000",
+        let rows = [
+            (
+                [Some(275_000), Some(850_000), None],
+                [
+                    "threshold split=dev least=0.275000",
+                    "threshold split=holdout least=0.850000",
+                    "row split=dev arm=current passes=20/20 interval=0.838869..1.000000 threshold=met",
+                    "row split=dev arm=candidate passes=10/20 interval=0.250000..0.750000 threshold=not-met",
+                    "row split=holdout arm=current passes=20/20 interval=0.838869..1.000000 threshold=not-met",
+                    "row split=holdout arm=candidate passes=10/20 interval=0.299294..0.700706 threshold=not-met",
+                ],
+            ),
+            (
+                [Some(250_000), Some(850_000), None],
+                [
+                    "threshold split=dev least=0.250000",
+                    "threshold split=holdout least=0.850000",
+                    "row split=dev arm=current passes=20/20 interval=0.838869..1.000000 threshold=met",
+                    "row split=dev arm=candidate passes=10/20 interval=0.250000..0.750000 threshold=met",
+                    "row split=holdout arm=current passes=20/20 interval=0.838869..1.000000 threshold=not-met",
+                    "row split=holdout arm=candidate passes=10/20 interval=0.299294..0.700706 threshold=not-met",
+                ],
+            ),
         ];
-        assert_eq!(starting(&text, "threshold "), declared);
-        let rows: Vec<&str> = text
-            .lines()
-            .filter(|line| line.contains(" arm=current ") || line.contains(" arm=candidate "))
-            .filter(|line| line.starts_with("row "))
-            .collect();
-        let expected = [
-            "row split=dev arm=current passes=20/20 interval=0.838869..1.000000 threshold=met",
-            "row split=dev arm=candidate passes=10/20 interval=0.250000..0.750000 threshold=not-met",
-            "row split=holdout arm=current passes=20/20 interval=0.838869..1.000000 threshold=not-met",
-            "row split=holdout arm=candidate passes=10/20 interval=0.299294..0.700706 threshold=not-met",
-        ];
-        assert_eq!(rows, expected);
-    }
-
-    fn holdouts(cases: Vec<Case>) -> String {
-        let text = read(&set(cases), 0, [None; 3], &Scripted::IgnoreKnown);
-        starting(&text, "holdouts ").join("\n")
+        for (thresholds, expected) in rows {
+            let text = read(&recorded(), 0, thresholds, &Scripted::IgnoreKnown);
+            let versions = |line: &&str| {
+                line.starts_with("threshold ")
+                    || (line.starts_with("row ")
+                        && (line.contains(" arm=current ") || line.contains(" arm=candidate ")))
+            };
+            let read: Vec<&str> = text.lines().filter(versions).collect();
+            assert_eq!(read, expected, "{thresholds:?}");
+        }
     }
 
     #[test]
     fn the_holdouts_line_over_an_expired_dev_case_and_a_probe_case() {
         let spec = Spec {
-            id: "birch-11".to_owned(),
+            id: "chestnut-11".to_owned(),
             split: Split::Dev,
             label: Label::Distinct,
             project: "birch",
@@ -518,8 +560,45 @@ mod further {
         let mut cases = built(as_recorded, kept);
         cases.push(extra("quince-01", Split::Probe, "birch"));
         cases.push(extra("zelkova-01", Split::Probe, "zelkova"));
-        cases.push(extra("elm-01", Split::Holdout, "elm"));
-        let text = read(&set(cases), 0, [None; 3], &Scripted::IgnoreKnown);
+        cases.push(extra("birch-99", Split::Holdout, "elm"));
+        let thresholds = [Some(500_000), Some(850_000), Some(250_000)];
+        let made = report(&set(cases), 0, thresholds, &CURRENT, &Scripted::IgnoreKnown);
+        let made = made.expect("a report");
+        let counts = |tally: Option<&tod_sim::eval::report::Tally>| tally.map(|tally| tally.cases);
+        assert_eq!(
+            (counts(made.holdout()), counts(made.probe())),
+            (Some(21), Some(2))
+        );
+        let held = Holdouts {
+            projects: 2,
+            held_out: 11,
+            in_dev: 10,
+        };
+        assert_eq!(made.holdouts(), held);
+        assert_eq!(made.design().thresholds, thresholds);
+        let rule = |word: &str| word.to_owned();
+        let change = Change::One("rule", rule("match-known"), rule("ignore-known"));
+        assert_eq!(made.change(), &change);
+        let text = text(&made);
+        let declared = [
+            "threshold split=dev least=0.500000",
+            "threshold split=holdout least=0.850000",
+            "threshold split=probe least=0.250000",
+        ];
+        assert_eq!(starting(&text, "threshold "), declared);
+        let probe: Vec<&str> = text
+            .lines()
+            .skip_while(|line| !line.starts_with("split name=probe "))
+            .collect();
+        let block = [
+            "split name=probe cases=2 unreplayable=0 reading=not-different",
+            "row split=probe arm=current passes=2/2 interval=0.342371..1.000000 threshold=met",
+            "row split=probe arm=candidate passes=2/2 interval=0.342371..1.000000 threshold=met",
+            "row split=probe arm=do-nothing passes=0/2 interval=0.000000..0.657629",
+            "row split=probe arm=reference passes=2/2 interval=0.342371..1.000000",
+            "row split=probe arm=replay passes=0/2 interval=0.000000..0.657629",
+        ];
+        assert_eq!(probe, block);
         let line =
             "holdouts projects-held-out=2 cases-in-held-out-projects=11 cases-in-dev-projects=10";
         assert_eq!(starting(&text, "holdouts "), [line]);
@@ -545,7 +624,9 @@ mod further {
             "row split=probe arm=replay",
         ];
         assert_eq!(arms, expected);
-        assert!(!text.contains("quince") && !text.contains("zelkova"));
+        for name in ["quince", "zelkova", "birch"] {
+            assert!(!text.contains(name), "{name}");
+        }
     }
 }
 
@@ -1357,18 +1438,10 @@ mod acceptance {
         }
 
         mod projects {
-            use tod_sim::eval::case::{Case, Label, Split};
-            use tod_sim::eval::version::Scripted;
+            use tod_sim::eval::case::{Label, Split};
 
-            use crate::fixture::{
-                Spec, as_recorded, built, case, expire, inputs, kept, set, specs,
-            };
-            use crate::t9::{read, starting};
-
-            fn holdouts(cases: Vec<Case>) -> String {
-                let rendered = read(&set(cases), 0, [None; 3], &Scripted::IgnoreKnown);
-                starting(&rendered, "holdouts ").join("\n")
-            }
+            use crate::fixture::{Spec, as_recorded, built, case, expire, inputs, kept, specs};
+            use crate::t9::holdouts;
 
             #[test]
             fn the_holdouts_line_counts_projects_held_out_whole_over_four_sets() {

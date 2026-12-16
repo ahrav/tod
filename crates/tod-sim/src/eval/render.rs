@@ -167,9 +167,9 @@ pub fn text(report: &Report) -> String {
         ] {
             for listed in list {
                 let (case, expected) = (listed.case.as_str(), listed.expected.word());
-                let (current, candidate) = (said(listed.current), said(listed.candidate));
+                let (was, now) = (said(listed.current), said(listed.candidate));
                 lines.push(format!(
-                    "{kind} case={case} expected={expected} current={current} candidate={candidate}"
+                    "{kind} case={case} expected={expected} current={was} candidate={now}"
                 ));
             }
         }
@@ -178,13 +178,13 @@ pub fn text(report: &Report) -> String {
         let Some(tally) = tally else {
             continue;
         };
-        let (name, cases, unreplayable) = (split.word(), tally.cases, tally.unreplayable);
+        let (name, total, unreplayable) = (split.word(), tally.cases, tally.unreplayable);
         let word = tally.reading.map(reading_word);
         let reading = word.map_or_else(String::new, |word| format!(" reading={word}"));
         lines.push(format!(
-            "split name={name} cases={cases} unreplayable={unreplayable}{reading}"
+            "split name={name} cases={total} unreplayable={unreplayable}{reading}"
         ));
-        let runs = cases - unreplayable;
+        let runs = total - unreplayable;
         for row in &tally.rows {
             let (arm, passes) = (arm_word(row.arm), row.passes);
             let (lower, upper) = (bound(row.interval.lower()), bound(row.interval.upper()));

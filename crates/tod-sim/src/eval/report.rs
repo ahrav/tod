@@ -1,7 +1,3 @@
-//! [`report`] checks every pin of the set, replays each replayable case once under `Reset` through the current,
-//! the candidate and the do-nothing version, reads the reference and the replay baseline from the case itself,
-//! and hands the outcomes of the five arms to [`assemble`]. [`assemble`] is pure: it scores each outcome by
-//! [`passes`] and computes every state of the report from the set, the design and the outcomes.
 //! `docs/decisions/231-the-report-s-states-and-what-each-withholds.md` defines what each report state withholds.
 
 use std::collections::BTreeSet;
@@ -43,10 +39,7 @@ pub enum Arm {
 const _: () = {
     let mut slot = 0;
     while slot < ARMS.len() {
-        assert!(
-            ARMS[slot] as usize == slot,
-            "each arm stands at its own slot"
-        );
+        assert!(ARMS[slot] as usize == slot, "an arm at its slot");
         slot += 1;
     }
 };
@@ -172,15 +165,63 @@ pub struct Dev {
 }
 
 /// A split's part is `Some` where the set holds a case of that split. `holdout` and `probe` are tallies alone,
-/// so the report's text and its debug form hold ids of `dev` cases alone. [`report`] and [`assemble`] make a
-/// report. Callers outside the rig have read-only access to its parts: `holdouts` returns its value by copy,
-/// and the other accessors borrow their data.
+/// so every case id in the report's text and debug output identifies a `dev` case. A `dev` id can spell an
+/// input's address. [`report`] and [`assemble`] make a report. Callers outside the rig have read-only access to
+/// its parts: `holdouts` returns its value by copy, and the other accessors borrow their data:
+///
+/// ```
+/// use tod_sim::eval::report::Report;
+///
+/// fn copy(made: &Report) -> Option<Report> {
+///     made.holdout().map(|_| made.clone())
+/// }
+/// ```
+///
+/// Direct field assignment requires code within the rig:
 ///
 /// ```compile_fail,E0616
 /// fn edit(made: &mut tod_sim::eval::report::Report) {
-///     made.holdout = None;
+///     made.validity = made.validity().clone();
 /// }
 /// ```
+///
+/// ```compile_fail,E0616
+/// fn edit(made: &mut tod_sim::eval::report::Report) {
+///     made.design = made.design().clone();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn edit(made: &mut tod_sim::eval::report::Report) {
+///     made.change = made.change().clone();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn edit(made: &mut tod_sim::eval::report::Report) {
+///     made.holdouts = made.holdouts();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn edit(made: &mut tod_sim::eval::report::Report) {
+///     made.dev = made.dev().cloned();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn edit(made: &mut tod_sim::eval::report::Report) {
+///     made.holdout = made.holdout().cloned();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn edit(made: &mut tod_sim::eval::report::Report) {
+///     made.probe = made.probe().cloned();
+/// }
+/// ```
+///
+/// A report literal requires code within the rig:
 ///
 /// ```compile_fail,E0451
 /// use tod_sim::eval::report::Report;
@@ -323,8 +364,8 @@ pub fn report(
         current: current.design(),
         candidate: candidate.design(),
     };
-    let mut outcomes = Vec::with_capacity(set.cases().len());
-    for case in set.cases() {
+    let versions: [&dyn Version; 3] = [current, candidate, &DoNothing];
+    let attempted = |case: &Case| {
         let mut said = [
             None,
             None,
@@ -332,22 +373,18 @@ pub fn report(
             Some(expected(case.label())),
             case.verdict(),
         ];
-        let mut replayable = true;
-        let versions: [&dyn Version; 3] = [current, candidate, &DoNothing];
         for (slot, version) in said.iter_mut().zip(versions) {
             match replay::replay(case, version, &Condition::Reset) {
                 Outcome::Attempted(verdict) => *slot = verdict,
                 Outcome::Refused(_) => {
                     unreachable!("the check of every pin refuses a changed input")
                 }
-                Outcome::Unreplayable(_) => {
-                    replayable = false;
-                    break;
-                }
+                Outcome::Unreplayable(_) => return None,
             }
         }
-        outcomes.push(replayable.then_some(said));
-    }
+        Some(said)
+    };
+    let outcomes: Vec<Option<Outcomes>> = set.cases().iter().map(attempted).collect();
     Ok(scored(set, design, &outcomes))
 }
 
@@ -396,18 +433,23 @@ fn listed(replayed: &[(&Case, &Outcomes)], positions: &[usize]) -> Vec<Listed> {
 /// [`ATTEMPTS`] and [`RESAMPLES`], when the set holds a changed input, and when an entry is `Some` for an
 /// unreplayable case or `None` for a replayable one.
 #[must_use]
+#[track_caller]
 pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) -> Report {
     assert_eq!(outcomes.len(), set.cases().len(), "one outcome a case");
-    let constants = (design.scorer, design.attempts, design.resamples);
-    assert_eq!(design.cases, set.digest(), "the set's digest");
-    assert_eq!(constants, (SCORER, ATTEMPTS, RESAMPLES), "the constants");
-    if let Err(Changed { address, .. }) = replay::check(set) {
-        panic!("the changed input {address}");
-    }
+    let mut follow = true;
     for (case, said) in set.cases().iter().zip(outcomes) {
-        let replayable = matches!(pin(case), Pin::Replayable(_));
-        assert_eq!(said.is_some(), replayable, "outcomes follow the pins");
+        let replayable = match pin(case) {
+            Pin::Replayable(_) => true,
+            Pin::Unreplayable(_) => false,
+            Pin::Refused(address) => panic!("the changed input {address}"),
+        };
+        let recorded = said.is_none_or(|said| said[Arm::Replay as usize] == case.verdict());
+        follow &= said.is_some() == replayable && recorded;
     }
+    assert!(follow, "outcomes follow the pins and the recordings");
+    let constants = (design.scorer, design.attempts, design.resamples);
+    assert_eq!(constants, (SCORER, ATTEMPTS, RESAMPLES), "the constants");
+    assert_eq!(design.cases, set.digest(), "the set's digest");
     scored(set, design, outcomes)
 }
 
@@ -454,13 +496,12 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
         let rows: Vec<Row> = ARMS
             .into_iter()
             .zip(intervals)
-            .filter_map(|(arm, interval)| {
+            .filter_map(|(arm, drawn)| {
                 let read = least.filter(|_| !marked && of_version(arm));
-                let threshold = read.map(|parts| interval::meets(interval, parts));
-                let passes = count(arm);
-                interval.map(|interval| Row {
+                let threshold = read.map(|parts| interval::meets(drawn, parts));
+                drawn.map(|interval| Row {
                     arm,
-                    passes,
+                    passes: count(arm),
                     interval,
                     threshold,
                 })
@@ -476,13 +517,13 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
             Reading::NotDifferent
         });
         let [before, after, ..] = &suites;
-        let pairs = (valid && controlled)
+        let found = (valid && controlled)
             .then(|| interval::pairs(before, after))
             .flatten();
-        let paired = pairs.as_ref().map(|pairs| Paired {
-            wins: pairs.wins,
-            losses: pairs.losses,
-            pairs: pairs.pairs,
+        let paired = found.as_ref().map(|found| Paired {
+            wins: found.wins,
+            losses: found.losses,
+            pairs: found.pairs,
         });
         let unreplayable = all.len() - replayed.len();
         let tally = Tally {
@@ -494,9 +535,9 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
         };
         match split {
             Split::Dev => {
-                let lists = pairs.map(|pairs| Lists {
-                    recovered: listed(&replayed, &pairs.recovered),
-                    regressed: listed(&replayed, &pairs.regressed),
+                let lists = found.map(|found| Lists {
+                    recovered: listed(&replayed, &found.recovered),
+                    regressed: listed(&replayed, &found.regressed),
                 });
                 dev = Some(Dev { tally, lists });
             }
@@ -523,6 +564,8 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use tod_core::records::ContentHash;
 
     use super::{
@@ -540,12 +583,26 @@ mod tests {
         Some([NEW, NEW, None, NEW, None]),
     ];
 
-    fn case(id: &str, bytes: Option<&[u8]>) -> Case {
-        let address = hex(ContentHash::of(FINDING).as_bytes());
+    fn address(bytes: &[u8]) -> String {
+        hex(ContentHash::of(bytes).as_bytes())
+    }
+
+    fn held(id: &str, claimed: &[u8], bytes: Option<&[u8]>, recorded: Option<Verdict>) -> Case {
         let id = CaseId::new(id).expect("a valid id");
-        let inputs = vec![(address, bytes.map(<[u8]>::to_vec))];
-        let case = Case::new(id, Split::Probe, Label::Distinct, "quartz", inputs, None);
+        let inputs = vec![(address(claimed), bytes.map(<[u8]>::to_vec))];
+        let case = Case::new(
+            id,
+            Split::Probe,
+            Label::Distinct,
+            "quartz",
+            inputs,
+            recorded,
+        );
         case.expect("a case")
+    }
+
+    fn case(id: &str, bytes: Option<&[u8]>) -> Case {
+        held(id, FINDING, bytes, None)
     }
 
     fn quartz(first: Option<&[u8]>, second: Option<&[u8]>) -> CaseSet {
@@ -570,6 +627,13 @@ mod tests {
         }
     }
 
+    fn panicked(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) -> String {
+        let run = catch_unwind(AssertUnwindSafe(|| assemble(set, design, outcomes)));
+        let payload = run.expect_err("a panic of the assembler");
+        let message = payload.downcast_ref::<String>().cloned();
+        message.expect("a formatted panic message")
+    }
+
     #[test]
     fn a_probe_split_with_one_loss_holds_its_counts_and_no_name() {
         let set = quartz(Some(FINDING), Some(FINDING));
@@ -588,26 +652,78 @@ mod tests {
         assert_eq!((made.dev.as_ref(), made.holdout.as_ref()), (None, None));
         let rendered = text(&made);
         assert!(rendered.contains("paired split=probe wins=0 losses=1 pairs=2\n"));
-        let address = hex(ContentHash::of(FINDING).as_bytes());
         for form in [format!("{probe:?}"), format!("{made:?}"), rendered] {
             assert!(!form.contains("quartz"), "{form}");
-            assert!(!form.contains(&address), "{form}");
+            assert!(!form.contains(&address(FINDING)), "{form}");
         }
     }
 
     #[test]
+    fn an_expired_case_with_no_outcome_counts_in_its_split_alone() {
+        let set = quartz(Some(FINDING), None);
+        let made = assemble(&set, design(&set), &[ONE_LOSS[0], None]);
+        assert!(matches!(made.validity, Validity::Valid { .. }));
+        let probe = made.probe.as_ref().expect("the probe split");
+        let paired = Paired {
+            wins: 0,
+            losses: 1,
+            pairs: 1,
+        };
+        assert_eq!(
+            (probe.cases, probe.unreplayable, probe.paired),
+            (2, 1, Some(paired))
+        );
+        let passes: Vec<(Arm, usize)> =
+            probe.rows.iter().map(|row| (row.arm, row.passes)).collect();
+        let expected = [
+            (Arm::Current, 1),
+            (Arm::Candidate, 0),
+            (Arm::DoNothing, 0),
+            (Arm::Reference, 1),
+            (Arm::Replay, 0),
+        ];
+        assert_eq!(passes, expected);
+        assert!(text(&made).contains("row split=probe arm=current passes=1/1 "));
+    }
+
+    #[test]
     fn a_baseline_breach_on_a_probe_case_makes_the_set_invalid() {
-        let set = quartz(Some(FINDING), Some(FINDING));
+        let first = held("quartz-01", FINDING, Some(FINDING), NEW);
+        let set = CaseSet::new(vec![first, case("quartz-02", Some(FINDING))]).expect("a set");
+        let mut control = ONE_LOSS;
+        if let Some(stated) = control[0].as_mut() {
+            stated[Arm::Replay as usize] = NEW;
+        }
+        let made = assemble(&set, design(&set), &control);
+        assert!(matches!(made.validity, Validity::Valid { .. }));
         let edits = [
-            (Arm::DoNothing, NEW, Breached::DoNothingPassed),
+            (
+                Arm::DoNothing,
+                NEW,
+                Breached::DoNothingPassed,
+                [
+                    "invalid kind=do-nothing-passed split=probe count=1",
+                    "split name=probe cases=2 unreplayable=0",
+                    "row split=probe arm=do-nothing passes=1/2 interval=0.000000..1.000000",
+                    "row split=probe arm=reference passes=2/2 interval=0.342371..1.000000",
+                    "row split=probe arm=replay passes=1/2 interval=0.000000..1.000000",
+                ],
+            ),
             (
                 Arm::Reference,
                 Some(Verdict::Quiet),
                 Breached::ReferenceFailed,
+                [
+                    "invalid kind=reference-failed split=probe count=1",
+                    "split name=probe cases=2 unreplayable=0",
+                    "row split=probe arm=do-nothing passes=0/2 interval=0.000000..0.657629",
+                    "row split=probe arm=reference passes=1/2 interval=0.000000..1.000000",
+                    "row split=probe arm=replay passes=1/2 interval=0.000000..1.000000",
+                ],
             ),
         ];
-        for (arm, said, kind) in edits {
-            let mut outcomes = ONE_LOSS;
+        for (arm, said, kind, lines) in edits {
+            let mut outcomes = control;
             if let Some(stated) = outcomes[0].as_mut() {
                 stated[arm as usize] = said;
             }
@@ -623,19 +739,48 @@ mod tests {
             let arms: Vec<Arm> = probe.rows.iter().map(|row| row.arm).collect();
             assert_eq!(arms, [Arm::DoNothing, Arm::Reference, Arm::Replay]);
             assert_eq!((probe.reading, probe.paired), (None, None));
+            let rendered = text(&made);
+            let tail: Vec<&str> = rendered
+                .lines()
+                .skip_while(|line| !line.starts_with("invalid "))
+                .collect();
+            assert_eq!(tail, lines);
+        }
+    }
+
+    fn versions(design: &mut Design, arm: Arm) -> &mut version::Design {
+        match arm {
+            Arm::Current => &mut design.current,
+            _ => &mut design.candidate,
+        }
+    }
+
+    fn field(version: &mut version::Design, at: usize) -> &mut Option<String> {
+        match at {
+            0 => &mut version.prompt,
+            1 => &mut version.rule,
+            _ => &mut version.model,
         }
     }
 
     #[test]
     fn an_absent_version_field_and_an_empty_one_give_one_report() {
         let set = quartz(Some(FINDING), Some(FINDING));
-        let reports = [None, Some(String::new())].map(|prompt| {
-            let mut design = design(&set);
-            design.candidate.prompt = prompt;
-            assemble(&set, design, &ONE_LOSS)
-        });
-        assert_eq!(reports[0], reports[1]);
-        assert_eq!(reports[1].design.candidate.prompt, None);
+        for arm in [Arm::Current, Arm::Candidate] {
+            for at in 0..3 {
+                let mut made = [None, Some(String::new()), Some(" ".to_owned())].map(|value| {
+                    let mut design = design(&set);
+                    *field(versions(&mut design, arm), at) = value;
+                    assemble(&set, design, &ONE_LOSS)
+                });
+                assert_eq!(made[0], made[1], "{arm:?} {at}");
+                assert_ne!(made[0], made[2], "{arm:?} {at}");
+                let [_, empty, space] = &mut made;
+                assert_eq!(field(versions(&mut empty.design, arm), at), &None);
+                let kept = Some(" ".to_owned());
+                assert_eq!(field(versions(&mut space.design, arm), at), &kept);
+            }
+        }
     }
 
     #[test]
@@ -689,10 +834,29 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the changed input")]
-    fn assemble_refuses_a_changed_input_behind_an_expired_one() {
+    fn assemble_names_the_changed_input_alone_behind_an_expired_one() {
+        let expired = held("quartz-01", b"quartz finding 00", None, None);
+        let changed = held("quartz-02", FINDING, Some(b"quartz finding 02"), None);
+        let set = CaseSet::new(vec![expired, changed]).expect("a set");
+        let expected = format!("the changed input {}", address(FINDING));
+        for second in [ONE_LOSS[1], None] {
+            assert_eq!(panicked(&set, design(&set), &[None, second]), expected);
+        }
+    }
+
+    #[test]
+    fn a_changed_input_comes_ahead_of_a_stale_digest() {
+        let intact = quartz(Some(FINDING), Some(FINDING));
+        let changed = quartz(Some(FINDING), Some(b"quartz finding 02"));
+        let expected = format!("the changed input {}", address(FINDING));
+        assert_eq!(panicked(&changed, design(&intact), &ONE_LOSS), expected);
+    }
+
+    #[test]
+    fn a_changed_input_comes_ahead_of_an_earlier_outcome_that_follows_no_pin() {
         let set = quartz(None, Some(b"quartz finding 02"));
-        let _ = assemble(&set, design(&set), &[None, ONE_LOSS[1]]);
+        let expected = format!("the changed input {}", address(FINDING));
+        assert_eq!(panicked(&set, design(&set), &ONE_LOSS), expected);
     }
 
     #[test]
@@ -707,5 +871,16 @@ mod tests {
     fn assemble_refuses_no_outcome_for_a_replayable_case() {
         let set = quartz(Some(FINDING), Some(FINDING));
         let _ = assemble(&set, design(&set), &[ONE_LOSS[0], None]);
+    }
+
+    #[test]
+    #[should_panic(expected = "the recordings")]
+    fn assemble_refuses_a_replay_verdict_apart_from_the_recording() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let mut outcomes = ONE_LOSS;
+        if let Some(stated) = outcomes[1].as_mut() {
+            stated[Arm::Replay as usize] = NEW;
+        }
+        let _ = assemble(&set, design(&set), &outcomes);
     }
 }
