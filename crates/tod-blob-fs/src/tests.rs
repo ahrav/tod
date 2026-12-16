@@ -4698,6 +4698,12 @@ mod first_use {
         let dir = fresh("an_engine_file_name_past_the_path_bound");
         let name = crate::hex(at) + ".db";
         let fitted = PATH_BOUND - name.len() - 3;
+        let scratch = dir.as_os_str().len();
+        assert!(
+            scratch + 2 <= fitted,
+            "the scratch directory's path holds {scratch} bytes and leaves no room for a root of {fitted} bytes, \
+             under which the compartment's file name fits the path bound of {PATH_BOUND} bytes"
+        );
         let mut root = dir.to_path_buf();
         while root.as_os_str().len() < fitted {
             let room = fitted - root.as_os_str().len() - 1;
