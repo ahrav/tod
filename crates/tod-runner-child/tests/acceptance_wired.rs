@@ -109,9 +109,6 @@ mod acceptance {
                     peer::kill9_self();
                 }));
             }
-            let Some(Part::Script(script, _)) = world::role(TASK_ROLE, seed) else {
-                unreachable!("the task role is scripted");
-            };
             let hook: Hook = Box::new(move |replies, _| {
                 mark(replies, REPLY_MARK.as_bytes());
                 if replies == site {
@@ -119,7 +116,7 @@ mod acceptance {
                     peer::kill9_self();
                 }
             });
-            Part::Script(script, hook)
+            Part::Script(Box::new(world::TaskPeer::new(seed)), hook)
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +253,7 @@ mod acceptance {
                             fresh_host,
                         };
                         let receipt = kills.then(peer::Receipt::new);
+                        // A site that kills runs the marked role under a receipt; the control keeps the launch above.
                         if let Some(receipt) = &receipt {
                             let role = format!("{MARKED_KILL_ROLE}{site}");
                             arm.launch = receipt.named(launch(SWEEP, &role, seed));
@@ -264,8 +262,7 @@ mod acceptance {
                         let seen = std::panic::catch_unwind(played).unwrap_or_else(|_| {
                             panic!("run {at} site {site} did not finish, fresh host {fresh_host}")
                         });
-                        let replies = usize::try_from(site).expect("a site fits usize");
-                        let asked = REPLY_MARK.repeat(replies) + KILL_MARK;
+                        let asked = REPLY_MARK.repeat(site as usize) + KILL_MARK;
                         let marks = receipt.map(|receipt| {
                             let read = receipt.read(asked.len());
                             read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -284,9 +281,7 @@ mod acceptance {
                                     relayed: site,
                                     end: EndCause::PeerGone,
                                 }
-                                && marks.as_ref().is_some_and(|read| {
-                                    read.as_ref().is_ok_and(|marks| *marks == asked)
-                                })
+                                && matches!(&marks, Some(Ok(read)) if *read == asked)
                         } else {
                             armed == *unarmed_run
                         };

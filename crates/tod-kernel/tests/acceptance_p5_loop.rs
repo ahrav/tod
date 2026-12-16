@@ -522,15 +522,15 @@ impl RecordStore for Clocked {
 
 struct PanicsOnReply(RunRequest);
 
-/// The test expects the pass to propagate the `assert!` message from `PanicsOnReply::next`.
-const PLACED_PANIC: &str = "the peer panics on its first reply";
-
 impl ScriptedPeer for PanicsOnReply {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
         assert!(reply.is_none(), "the peer panics on its first reply");
         PeerMove::Ask(self.0.clone())
     }
 }
+
+/// The test expects the pass to propagate the `assert!` message from `PanicsOnReply::next`.
+const PLACED_PANIC: &str = "the peer panics on its first reply";
 
 fn limits(turns: u32, deadline_ms: u64, page: u64) -> RunLimits {
     let page = PageLimit::new(usize::try_from(page).unwrap()).unwrap();
