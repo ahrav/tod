@@ -15,6 +15,16 @@ struct Setting {
     shape: String,
 }
 
+/// What one run of the first process does to its sync calls: call `fail` fails, call `skip` is left out,
+/// and the process ends at call `cut`, ahead of it where `ahead` is true.
+#[derive(Clone, Copy, Default)]
+struct Fault {
+    fail: usize,
+    skip: usize,
+    cut: usize,
+    ahead: bool,
+}
+
 struct Tools {
     exe: PathBuf,
     library: PathBuf,
@@ -49,7 +59,8 @@ impl Scratch {
         Self { dir }
     }
 
-    fn work(&self, tools: &Tools, setting: &Setting, phase: &str, fail: usize) -> String {
+    fn work(&self, tools: &Tools, setting: &Setting, phase: &str, fault: Fault) -> String {
+        let fail = fault.fail;
         let status = Command::new(&tools.exe)
             .args(["work", &setting.store, phase])
             .arg(self.dir.join("world"))
@@ -66,6 +77,12 @@ impl Scratch {
                 if fail == 0 { "once" } else { &setting.shape },
             )
             .env("SYNCFAULT_KERNEL", &tools.kernel)
+            .env("SYNCFAULT_SKIP", fault.skip.to_string())
+            .env("SYNCFAULT_CUT", fault.cut.to_string())
+            .env(
+                "SYNCFAULT_SIDE",
+                if fault.ahead { "ahead" } else { "behind" },
+            )
             .status()
             .expect("start the workload");
         if status.success() {
@@ -152,15 +169,18 @@ fn place(shadow: &Path, fid: &str, into: &Path, placed: &mut BTreeMap<String, Pa
     }
 }
 
-fn row(tools: &Tools, setting: &Setting, fail: usize) -> (usize, String) {
+fn row(tools: &Tools, setting: &Setting, fault: Fault) -> (usize, String) {
+    let fail = fault.fail;
     let one = Scratch::new(tools);
-    let mut trouble = one.work(tools, setting, "first", fail);
+    let mut trouble = one.work(tools, setting, "first", fault);
     let log = one.read("shadow/sync.log");
     let calls = log.lines().count();
     let failed = log.lines().find(|line| line.ends_with("\tFAIL"));
-    let call = failed.map_or_else(
+    let marked = |end: &str| log.lines().find(|line| line.contains(end));
+    let touched = failed.or(marked("\tSKIP")).or(marked("\tCUT"));
+    let call = touched.map_or_else(
         || {
-            if fail == 0 {
+            if fail + fault.skip + fault.cut == 0 {
                 "-\t-".to_owned()
             } else {
                 "call not reached\t-".to_owned()
@@ -227,12 +247,12 @@ fn row(tools: &Tools, setting: &Setting, fail: usize) -> (usize, String) {
     let image = one.image();
     let power1 = one.check(tools, setting, &image);
     let live = one.check(tools, setting, &one.dir.join("world"));
-    let power2 = if setting.exit == "live" {
+    let power2 = if setting.exit == "live" || fault.cut > 0 {
         "-".to_owned()
     } else {
         let two = Scratch::new(tools);
-        trouble.push_str(&two.work(tools, setting, "first", fail));
-        trouble.push_str(&two.work(tools, setting, "second", 0));
+        trouble.push_str(&two.work(tools, setting, "first", fault));
+        trouble.push_str(&two.work(tools, setting, "second", Fault::default()));
         let image = two.image();
         let answer = two.check(tools, setting, &image);
         let second = two.read("acks");
@@ -257,8 +277,15 @@ fn row(tools: &Tools, setting: &Setting, fail: usize) -> (usize, String) {
         exit,
         shape,
     } = setting;
+    let side = if fault.ahead { "ahead of" } else { "behind" };
+    let number = match (fault.skip, fault.cut) {
+        (0, 0) => fail.to_string(),
+        (0, cut) => format!("cut {side} {cut}"),
+        (skip, 0) => format!("left out {skip}"),
+        (skip, cut) => format!("left out {skip}, cut {side} {cut}"),
+    };
     let line = format!(
-        "{store}\t{data}\t{names}\t{exit}\t{shape}\t{fail}\t{call}\t{answer}\t{before}\t{}\t{live}\t{power1}\t{power2}\t{trouble}",
+        "{store}\t{data}\t{names}\t{exit}\t{shape}\t{number}\t{call}\t{answer}\t{before}\t{}\t{live}\t{power1}\t{power2}\t{trouble}",
         total - before
     );
     (calls, line)
@@ -317,13 +344,41 @@ pub fn run(args: &[&str]) -> ExitCode {
     println!(
         "store\tdata\tnames\texit\tshape\tn\tfailed call\tstep\tanswer at the fault\tacked before\tacked after\tlive\tpower1\tpower2\tharness"
     );
+    let cuts = option(args, "--cut", &[]);
+    let window: Option<usize> = option(args, "--skip", &[])
+        .first()
+        .and_then(|text| text.parse().ok());
     let mut cases = Vec::new();
     for setting in &settings {
-        let (calls, line) = row(&tools, setting, 0);
+        let (calls, line) = row(&tools, setting, Fault::default());
         println!("{line}");
         let first = tail.map_or(1, |tail| calls.saturating_sub(tail) + 1);
         let range = only.map_or(first..=calls, |fail| fail..=fail);
-        cases.extend(range.map(|fail| (setting.clone(), fail)));
+        for at in range {
+            let mut add = |fault| cases.push((setting.clone(), fault));
+            let none = Fault::default();
+            if let Some(window) = window {
+                // The mutant: call `at` is left out, and power is lost at the workload's end or ahead of
+                // one of the next `window` calls.
+                add(Fault { skip: at, ..none });
+                for cut in at + 1..=calls.min(at + window) {
+                    let ahead = true;
+                    add(Fault {
+                        skip: at,
+                        cut,
+                        ahead,
+                        ..none
+                    });
+                }
+            } else if cuts.is_empty() {
+                add(Fault { fail: at, ..none });
+            } else {
+                for side in &cuts {
+                    let (cut, ahead) = (at, *side == "ahead");
+                    add(Fault { cut, ahead, ..none });
+                }
+            }
+        }
     }
     let (next, lines) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
     let workers = std::thread::available_parallelism().map_or(4, |count| count.get().min(16));
@@ -332,10 +387,10 @@ pub fn run(args: &[&str]) -> ExitCode {
             scope.spawn(|| {
                 loop {
                     let at = next.fetch_add(1, Ordering::SeqCst);
-                    let Some((setting, fail)) = cases.get(at) else {
+                    let Some((setting, fault)) = cases.get(at) else {
                         break;
                     };
-                    let (_, line) = row(&tools, setting, *fail);
+                    let (_, line) = row(&tools, setting, *fault);
                     lines.lock().expect("the lines' lock").insert(at, line);
                 }
             });

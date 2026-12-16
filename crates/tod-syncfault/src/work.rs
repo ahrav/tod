@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::ports::blob_store::BlobStore;
@@ -19,6 +21,51 @@ use tod_store_sqlite::SqliteStore;
 const AT: u64 = 1_700_000_000_000;
 
 static LONG: AtomicBool = AtomicBool::new(false);
+/// The schedule of two handles that the store's name asked for: `reader`, `writer`, `plain` or none.
+static VARIANT: Mutex<&'static str> = Mutex::new("");
+
+fn variant() -> &'static str {
+    *VARIANT.lock().expect("the variant's lock")
+}
+
+/// The script of a schedule of two handles. `fill` holds the log's frame counts ahead of the second handle's
+/// open and at the checkpoint's bound, then a count of further puts, or is empty where `big` alone carries
+/// the log past the engine's bound.
+/// `reader` stops a read of the second handle while the checkpoint runs. `writer` stops the first handle
+/// inside the checkpoint's copy while the second handle commits `ids[7]`. `plain` runs the same puts with
+/// no stop.
+fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Option<Vec<Op>> {
+    use Op::{Busy, Create, Fill, Hold, Peer, PeerPut, Put, Puts, Release};
+    let kind = variant();
+    if kind.is_empty() {
+        return None;
+    }
+    let mut script = vec![Create];
+    match fill.first() {
+        Some(&frames) => script.push(Fill(frames)),
+        None => script.extend([Put(ids[5]), Put(ids[6])]),
+    }
+    script.extend([Peer, Put(ids[0])]);
+    let grow = |script: &mut Vec<Op>| match (big, fill.get(1)) {
+        (Some(id), _) => script.push(Put(id)),
+        (None, Some(&frames)) => {
+            script.push(Fill(frames));
+            script.extend(fill.get(2).map(|&more| Puts(more)));
+        }
+        (None, None) => {}
+    };
+    match kind {
+        "reader" => {
+            script.push(Hold);
+            grow(&mut script);
+            script.push(Release);
+        }
+        "writer" => script.extend([Busy(big), PeerPut(ids[7]), Release]),
+        _ => grow(&mut script),
+    }
+    script.extend(ids[1..5].iter().copied().map(Put));
+    Some(script)
+}
 
 fn long(prefix: &str, count: usize, second: [&'static str; 2]) -> Option<Vec<Op>> {
     if !LONG.load(Ordering::SeqCst) {
@@ -48,9 +95,30 @@ enum Op {
     Open,
     Close,
     Put(&'static str),
+    /// Puts generated ids until the log holds at least this many frames.
+    Fill(u32),
+    /// Puts this many generated ids.
+    Puts(u32),
+    /// Opens a second handle on the store and reads once through it.
+    Peer,
+    /// A thread reads through the second handle and stops ahead of its first read of a store file.
+    Hold,
+    /// A thread puts through the first handle, the named id or generated ids, and stops ahead of its first
+    /// write to a main file: the first write of a checkpoint's copy.
+    Busy(Option<&'static str>),
+    /// Puts through the second handle.
+    PeerPut(&'static str),
+    /// Lets the stopped thread go on and waits for its end.
+    Release,
 }
 
-trait Store: Sized {
+trait Store: Sized + Send + Sync + 'static {
+    /// The prefix of a generated id.
+    const FILL: &'static str;
+    /// The store's page size in bytes, by which the log's length gives its frame count.
+    const PAGE: u64;
+    /// One read through the handle.
+    fn peek(&self);
     fn create(dir: &Path) -> Result<(Self, String), String>;
     fn open(dir: &Path) -> Result<(Self, String), String>;
     fn put(&self, id: &str) -> Result<String, String>;
@@ -88,6 +156,12 @@ impl Records {
 
 impl Store for Records {
     const PROBE: &'static str = "r900";
+    const FILL: &'static str = "r";
+    const PAGE: u64 = 4096;
+
+    fn peek(&self) {
+        let _ = self.0.get(&subject(1).key());
+    }
 
     fn create(dir: &Path) -> Result<(Self, String), String> {
         let clock = Arc::new(tod_store_sqlite::system_clock);
@@ -120,6 +194,10 @@ impl Store for Records {
     fn script(phase: &str) -> Vec<Op> {
         use Op::{Close, Create, Open, Put};
         if let Some(script) = split(long("r", 740, ["r1001", "r1002"]), phase) {
+            return script;
+        }
+        let ids = ["r5001", "r5002", "r5003", "r5004", "r5005", "", "", "r5009"];
+        if let Some(script) = paired(&[950, 1000], None, ids).filter(|_| phase == "first") {
             return script;
         }
         if phase == "first" {
@@ -155,6 +233,13 @@ fn payload(id: &str) -> Vec<u8> {
 
 impl Store for Blobs {
     const PROBE: &'static str = "c1:p900";
+    const FILL: &'static str = "c1:p";
+    const PAGE: u64 = 1024;
+
+    fn peek(&self) {
+        let id = "c1:p5006";
+        let _ = self.0.get(compartment(id), &ContentHash::of(&payload(id)));
+    }
 
     fn create(dir: &Path) -> Result<(Self, String), String> {
         let made = FsBlobStore::create(&dir.join("blobs"), Durability::Full);
@@ -183,6 +268,13 @@ impl Store for Blobs {
 
     fn script(phase: &str) -> Vec<Op> {
         use Op::{Close, Create, Open, Put};
+        let ids = [
+            "c1:p5001", "c1:p5002", "c1:p5003", "c1:p5004", "c1:p5005", "c1:p5006", "c1:p5007",
+            "c1:p5009",
+        ];
+        if let Some(script) = paired(&[], Some("c1:big5000"), ids).filter(|_| phase == "first") {
+            return script;
+        }
         if phase == "first" {
             let early = [
                 Create,
@@ -218,6 +310,13 @@ impl Spool {
 
 impl Store for Spool {
     const PROBE: &'static str = "a900";
+    const FILL: &'static str = "a";
+    const PAGE: u64 = 4096;
+
+    fn peek(&self) {
+        let _ = self.spool.acked(&source());
+        let _ = self.spool.read(&source(), Position::START, 1);
+    }
 
     fn create(dir: &Path) -> Result<(Self, String), String> {
         let made = IntakeSpool::create(&dir.join("spool"), Timestamp::from_millis(AT));
@@ -278,6 +377,10 @@ impl Store for Spool {
         if let Some(script) = split(long("a", 325, ["a1001", "a1002"]), phase) {
             return script;
         }
+        let ids = ["a5001", "a5002", "a5003", "a5004", "a5005", "", "", "a5009"];
+        if let Some(script) = paired(&[950, 1000, 4], None, ids).filter(|_| phase == "first") {
+            return script;
+        }
         if phase == "first" {
             let early = [
                 Create,
@@ -322,27 +425,198 @@ impl Log {
     }
 }
 
-fn drive<S: Store>(dir: &Path, log: &Log, mode: &str) {
-    let mut handle: Option<S> = None;
+/// The number of frames in the fullest log under `dir`, read from the log's length alone: opening a store
+/// file here and closing it would release the engine's locks on it.
+fn frames<S: Store>(dir: &Path) -> u64 {
+    let mut most = 0;
+    let mut waiting = vec![dir.to_owned()];
+    while let Some(at) = waiting.pop() {
+        for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
+            let Ok(found) = entry.metadata() else {
+                continue;
+            };
+            if found.is_dir() {
+                waiting.push(entry.path());
+            } else if entry.file_name().to_string_lossy().ends_with("-wal") {
+                most = most.max(found.len().saturating_sub(32) / (S::PAGE + 24));
+            }
+        }
+    }
+    most
+}
+
+fn fresh<S: Store>(next: &AtomicUsize) -> &'static str {
+    let number = next.fetch_add(1, Ordering::SeqCst) + 1;
+    Box::leak(format!("{}{number}", S::FILL).into_boxed_str())
+}
+
+fn put<S: Store>(held: Option<&Arc<S>>, log: &Log, id: &str) -> Result<(), String> {
+    let answer = held.map_or_else(|| Err("no handle".to_owned()), |held| held.put(id));
+    match answer {
+        Ok(detail) => {
+            log.line("put", id, "OK", &detail);
+            Ok(())
+        }
+        Err(text) if text.starts_with("SKIP") => {
+            log.line("put", id, "SKIP", &text);
+            Ok(())
+        }
+        Err(text) => Err(text),
+    }
+}
+
+/// The gate's files in the shadow directory, or `None` where no library is loaded.
+fn gate(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("SYNCFAULT_SHADOW")?).join(name))
+}
+
+/// Starts `body` on a thread that names itself and `kind` to the gate, and returns once the thread stands
+/// stopped inside the gate or has ended.
+fn stop(
+    kind: &'static str,
+    log: &Arc<Log>,
+    body: impl FnOnce() + Send + 'static,
+) -> JoinHandle<()> {
+    for name in ["hold.reached", "hold.release", "hold.arm"] {
+        let _ = gate(name).map(fs::remove_file);
+    }
+    let thread = std::thread::spawn(move || {
+        if let Some(arm) = gate("hold.arm") {
+            let own = fs::read_link("/proc/thread-self").expect("the thread's own entry");
+            let own = own.file_name().expect("a thread id").to_string_lossy();
+            fs::write(&arm, format!("{own} {kind}")).expect("arm the gate");
+        }
+        body();
+        let _ = gate("hold.arm").map(fs::remove_file);
+    });
+    let started = Instant::now();
+    let reached = loop {
+        if gate("hold.reached").is_some_and(|mark| mark.exists()) {
+            break true;
+        }
+        if thread.is_finished() {
+            break false;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the stopped thread neither stopped nor ended"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let at = gate("hold.reached").and_then(|mark| fs::read_to_string(mark).ok());
+    let detail = at.map_or_else(
+        || "the thread ended with no stop".to_owned(),
+        |file| format!("stopped ahead of a {kind} of {file}"),
+    );
+    log.line(
+        "stop",
+        kind,
+        if reached { "NOTE" } else { "MISSED" },
+        &detail,
+    );
+    thread
+}
+
+fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
+    let mut handle: Option<Arc<S>> = None;
+    let mut peer: Option<Arc<S>> = None;
+    let mut stopped: Option<JoinHandle<()>> = None;
+    let next = Arc::new(AtomicUsize::new(0));
     for op in S::script(&log.phase) {
         let (name, id) = match op {
             Op::Create => ("create", ""),
             Op::Open => ("open", ""),
             Op::Close => ("close", ""),
             Op::Put(id) => ("put", id),
+            Op::Fill(_) | Op::Puts(_) => ("fill", ""),
+            Op::Peer => ("peer", ""),
+            Op::Hold => ("hold", ""),
+            Op::Busy(id) => ("busy", id.unwrap_or("")),
+            Op::PeerPut(id) => ("peer put", id),
+            Op::Release => ("release", ""),
         };
         log.step(&format!("{name} {id}"));
         let answer = match op {
-            Op::Create => S::create(dir).map(|(made, note)| (handle = Some(made), note).1),
-            Op::Open => S::open(dir).map(|(opened, note)| (handle = Some(opened), note).1),
+            Op::Create => {
+                S::create(dir).map(|(made, note)| (handle = Some(Arc::new(made)), note).1)
+            }
+            Op::Open => {
+                S::open(dir).map(|(opened, note)| (handle = Some(Arc::new(opened)), note).1)
+            }
             Op::Close => Ok((handle = None, String::new()).1),
-            Op::Put(id) => handle
-                .as_ref()
-                .map_or_else(|| Err("no handle".to_owned()), |held| held.put(id)),
+            Op::Put(id) => put(handle.as_ref(), log, id).map(|()| String::new()),
+            Op::Fill(target) => {
+                let mut answer = Ok(String::new());
+                while answer.is_ok() && frames::<S>(dir) < u64::from(target) {
+                    answer = put(handle.as_ref(), log, fresh::<S>(&next)).map(|()| String::new());
+                }
+                answer
+            }
+            Op::Puts(count) => {
+                let mut answer = Ok(String::new());
+                for _ in 0..count {
+                    if answer.is_ok() {
+                        answer =
+                            put(handle.as_ref(), log, fresh::<S>(&next)).map(|()| String::new());
+                    }
+                }
+                answer
+            }
+            Op::Peer => S::open(dir).map(|(opened, note)| {
+                opened.peek();
+                peer = Some(Arc::new(opened));
+                note
+            }),
+            Op::Hold => {
+                let reader = peer.clone();
+                stopped = Some(stop("read", log, move || {
+                    if let Some(reader) = reader {
+                        reader.peek();
+                    }
+                }));
+                Ok(format!("frames {}", frames::<S>(dir)))
+            }
+            Op::Busy(id) => {
+                let (writer, lines, ids) = (handle.clone(), Arc::clone(log), Arc::clone(&next));
+                stopped = Some(stop("copy", log, move || {
+                    let armed = || gate("hold.arm").is_some_and(|arm| arm.exists());
+                    let mut left = if id.is_some() { 1 } else { 3000 };
+                    while left > 0 && armed() {
+                        let id = id.unwrap_or_else(|| fresh::<S>(&ids));
+                        lines.step(&format!("busy put {id}"));
+                        if let Err(text) = put(writer.as_ref(), &lines, id) {
+                            lines.line("put", id, "ERR", &text);
+                            return;
+                        }
+                        left -= 1;
+                    }
+                }));
+                Ok(format!("frames {}", frames::<S>(dir)))
+            }
+            Op::PeerPut(id) => {
+                // A refused put of the second handle beside the stopped first one is a busy answer
+                // of the schedule and no fault.
+                if let Err(text) = put(peer.as_ref(), log, id) {
+                    log.line("peer put", id, "BUSY", &text);
+                }
+                Ok(String::new())
+            }
+            Op::Release => {
+                if let Some(thread) = stopped.take() {
+                    if !thread.is_finished() {
+                        let _ = gate("hold.release").map(|release| fs::write(release, ""));
+                    }
+                    thread.join().expect("the stopped thread");
+                }
+                Ok(format!("frames {}", frames::<S>(dir)))
+            }
         };
         match answer {
+            Ok(_) if matches!(op, Op::Put(_) | Op::PeerPut(_) | Op::Fill(_) | Op::Puts(_)) => {}
+            Ok(detail) if matches!(op, Op::Hold | Op::Busy(_) | Op::Release) => {
+                log.line(name, id, "NOTE", &detail);
+            }
             Ok(detail) => log.line(name, id, "OK", &detail),
-            Err(text) if text.starts_with("SKIP") => log.line(name, id, "SKIP", &text),
             Err(text) => {
                 log.line(name, id, "ERR", &text);
                 match mode {
@@ -359,7 +633,8 @@ fn drive<S: Store>(dir: &Path, log: &Log, mode: &str) {
                         log.step("open after the error");
                         match S::open(dir) {
                             Ok((opened, note)) => {
-                                (handle = Some(opened), log.line("open", "", "OK", &note)).1
+                                handle = Some(Arc::new(opened));
+                                log.line("open", "", "OK", &note);
                             }
                             Err(text) => {
                                 log.line("open", "", "ERR", &text);
@@ -373,12 +648,22 @@ fn drive<S: Store>(dir: &Path, log: &Log, mode: &str) {
         }
     }
     log.step("end");
+    log.line("end", "", "NOTE", &format!("frames {}", frames::<S>(dir)));
     if mode != "clean" {
         std::process::exit(0);
     }
 }
 
 fn base(store: &str) -> &str {
+    for kind in ["reader", "writer", "plain"] {
+        if let Some(short) = store
+            .strip_suffix(kind)
+            .and_then(|short| short.strip_suffix('-'))
+        {
+            *VARIANT.lock().expect("the variant's lock") = kind;
+            return short;
+        }
+    }
     let short = store.strip_suffix("-long");
     LONG.store(short.is_some(), Ordering::SeqCst);
     short.unwrap_or(store)
@@ -391,11 +676,11 @@ pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
     } else {
         "kill"
     };
-    let log = Log {
+    let log = Arc::new(Log {
         acks: acks.to_owned(),
         step: std::env::var_os("SYNCFAULT_STEP").map(PathBuf::from),
         phase: phase.to_owned(),
-    };
+    });
     match base(store) {
         "records" => drive::<Records>(dir, &log, mode),
         "blobs" => drive::<Blobs>(dir, &log, mode),
