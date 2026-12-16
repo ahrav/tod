@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::process::Command;
 
 use tod_sim::eval::replay::{Memory, read_directory, summary};
 use tod_sim::eval::version::{DoNothing, Scripted, Version};
@@ -26,6 +27,13 @@ fn run(version: &dyn Version) {
         let text = format!("\n{line}\n");
         eprint!("{text}");
     }
+}
+
+fn child(name: &str, threads: u8) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+    let threads = format!("--test-threads={threads}");
+    command.args(["--exact", name, "--nocapture", &threads]);
+    command
 }
 
 mod eval {
@@ -65,6 +73,50 @@ mod wire {
     fn a_version_that_states_its_condition_writes_through_the_same_function() {
         super::run(&ByCondition);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_line_leaves_the_child_in_one_write() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixDatagram;
+        use std::process::Stdio;
+
+        const SIBLING: &str =
+            "wire::the_scripted_version_writes_its_lines_through_the_same_function";
+        const END: &[u8] = b"\0";
+        let (ours, theirs) = UnixDatagram::pair().expect("a pair of datagram sockets");
+        let end = theirs
+            .try_clone()
+            .expect("a second handle of the child's socket");
+        let mut command = super::child(SIBLING, 1);
+        command.env_remove("TOD_CASES").env_remove("TOD_MEMORY");
+        command.stdout(Stdio::piped()).stderr(OwnedFd::from(theirs));
+        let child = command.spawn().expect("the child runs");
+        let (status, writes) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let (mut writes, mut datagram) = (Vec::new(), vec![0; 1 << 16]);
+                loop {
+                    let length = ours.recv(&mut datagram).expect("a datagram");
+                    if &datagram[..length] == END {
+                        return writes;
+                    }
+                    writes.push(String::from_utf8_lossy(&datagram[..length]).into_owned());
+                }
+            });
+            let output = child.wait_with_output();
+            end.send(END).expect("the end mark");
+            let status = output.expect("the child ends").status;
+            (status, reader.join().expect("the reader ends"))
+        });
+        assert_eq!(status.code(), Some(0), "{writes:?}");
+        let lines = [
+            r#"tod-verdict {"case": "dev-d0", "verdict": "new"}"#,
+            r#"tod-verdict {"case": "dev-q0", "verdict": "quiet"}"#,
+            r#"tod-verdict {"case": "dev-r0", "verdict": "repeat"}"#,
+            r#"eval::replay: dir="tests/eval_cases" memory=reset cases=3 judged=3 unreplayable=0"#,
+        ];
+        assert_eq!(writes, lines.map(|line| format!("\n{line}\n")));
+    }
 }
 
 mod acceptance {
@@ -84,7 +136,7 @@ mod acceptance {
         mod fixtures {
             use std::cell::RefCell;
 
-            use tod_sim::eval::case::{Pinned, Verdict};
+            use tod_sim::eval::case::{Label, Pinned, Split, Verdict, read};
             use tod_sim::eval::replay::{Memory, Replayed, read_directory};
             use tod_sim::eval::version::{Condition, Design, DoNothing, Scripted, Version};
 
@@ -150,6 +202,26 @@ mod acceptance {
             }
 
             #[test]
+            fn each_fixture_holds_its_split_its_label_and_its_recording() {
+                let rows = [
+                    ("dev-d0", Label::Distinct, "atlas", Some(Verdict::Quiet)),
+                    ("dev-q0", Label::Quiet, "atlas", None),
+                    ("dev-r0", Label::Duplicate, "cedar", Some(Verdict::Repeat)),
+                ];
+                for (id, label, project, recorded) in rows {
+                    let text = std::fs::read_to_string(dir().join(format!("{id}.json")));
+                    let case = read(&text.expect("the fixture reads")).expect("a case");
+                    let held = (case.id().as_str(), case.split(), case.label());
+                    assert_eq!(held, (id, Split::Dev, label));
+                    assert_eq!(
+                        (case.project(), case.verdict()),
+                        (project, recorded),
+                        "{id}"
+                    );
+                }
+            }
+
+            #[test]
             fn each_fixture_receives_the_memory_file_as_its_word_reads_it() {
                 let rows = [
                     (Memory::Reset, Condition::Reset),
@@ -171,7 +243,7 @@ mod acceptance {
         mod child_runs {
             use std::io::ErrorKind;
             use std::path::Path;
-            use std::process::{Command, Output};
+            use std::process::Output;
 
             use super::{SCRIPTED, dir};
 
@@ -180,16 +252,43 @@ mod acceptance {
                 "wire::the_scripted_version_writes_its_lines_through_the_same_function";
             const BY_CONDITION: &str =
                 "wire::a_version_that_states_its_condition_writes_through_the_same_function";
+            const SOUND: &str = r#"{"v": 1, "id": "a-0", "split": "dev", "label": "distinct", "project": "atlas", "inputs": [{"address": "16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c", "text": "build 41 of atlas failed: test login_times_out"}], "did": {}}"#;
+            const EXPIRED: &str = r#"{"v": 1, "id": "b-1", "split": "dev", "label": "distinct", "project": "atlas", "inputs": [{"address": "16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c", "text": "build 41 of atlas failed: test login_times_out"}, {"address": "830769eee6342a032a27ee66d06dfed7df956b07874e764340fc3f9bb5f4c73e"}], "did": {"verdict": "new"}}"#;
 
-            fn child(name: &str, threads: u8, vars: Option<(&Path, &str)>) -> Output {
-                let mut command = Command::new(std::env::current_exe().expect("the test binary"));
-                let threads = format!("--test-threads={threads}");
-                command.args(["--exact", name, "--nocapture", &threads]);
-                match vars {
-                    Some((dir, word)) => command.env("TOD_CASES", dir).env("TOD_MEMORY", word),
-                    None => command.env_remove("TOD_CASES").env_remove("TOD_MEMORY"),
+            #[derive(Debug, Clone, Copy, Default)]
+            struct Setting<'a> {
+                cases: Option<&'a Path>,
+                memory: Option<&'a str>,
+                cwd: Option<&'a Path>,
+            }
+
+            fn both<'a>(dir: &'a Path, word: &'a str) -> Setting<'a> {
+                Setting {
+                    cases: Some(dir),
+                    memory: Some(word),
+                    cwd: None,
+                }
+            }
+
+            fn child(name: &str, threads: u8, vars: Setting) -> Output {
+                let mut command = crate::child(name, threads);
+                match vars.cases {
+                    Some(dir) => command.env("TOD_CASES", dir),
+                    None => command.env_remove("TOD_CASES"),
                 };
+                match vars.memory {
+                    Some(word) => command.env("TOD_MEMORY", word),
+                    None => command.env_remove("TOD_MEMORY"),
+                };
+                if let Some(cwd) = vars.cwd {
+                    command.current_dir(cwd);
+                }
                 command.output().expect("the child runs")
+            }
+
+            fn stated(verdict: &str) -> [String; 3] {
+                ["dev-d0", "dev-q0", "dev-r0"]
+                    .map(|id| format!(r#"tod-verdict {{"case": "{id}", "verdict": "{verdict}"}}"#))
             }
 
             struct Streams {
@@ -198,6 +297,7 @@ mod acceptance {
                 out_verdicts: Vec<String>,
                 only_harness_stdout: bool,
                 err_verdicts: Vec<String>,
+                summaries: [Vec<String>; 2],
                 errors: Vec<String>,
             }
 
@@ -226,6 +326,12 @@ mod acceptance {
                     let lines = lines.iter().filter(|line| line.starts_with("tod-verdict "));
                     lines.cloned().collect::<Vec<_>>()
                 };
+                let summaries = [&out, &errors].map(|lines| {
+                    let lines = lines
+                        .iter()
+                        .filter(|line| line.starts_with("eval::replay: "));
+                    lines.cloned().collect::<Vec<_>>()
+                });
                 let results = out.iter().filter(|line| line.starts_with("test result: "));
                 let cases = out
                     .iter()
@@ -239,14 +345,17 @@ mod acceptance {
                     results: results.cloned().collect(),
                     out_verdicts: verdicts(&out),
                     err_verdicts: verdicts(&errors),
+                    summaries,
                     errors,
                 }
             }
 
             #[test]
             fn a_successful_child_cannot_echo_its_summary_to_stdout() {
-                let mut output = child(REPLAY, 2, None);
+                let mut output = child(REPLAY, 2, Setting::default());
                 assert!(output.status.success());
+                let unaltered = streams(&output);
+                assert!(unaltered.only_harness_stdout, "{:?}", output.stdout);
                 output.stdout.extend_from_slice(&output.stderr);
                 let seen = streams(&output);
                 assert!(!seen.only_harness_stdout);
@@ -255,7 +364,7 @@ mod acceptance {
             #[track_caller]
             fn ends_zero(
                 (name, threads): (&str, u8),
-                vars: Option<(&Path, &str)>,
+                vars: Setting,
                 verdicts: &[&str],
                 summary: &str,
             ) {
@@ -280,7 +389,7 @@ mod acceptance {
                         let summary = format!(
                             "eval::replay: dir={dir:?} memory={word} cases=3 judged=3 unreplayable=0"
                         );
-                        let vars = Some((dir.as_path(), word));
+                        let vars = both(&dir, word);
                         ends_zero((SIBLING, threads), vars, &SCRIPTED, &summary);
                     }
                 }
@@ -295,16 +404,83 @@ mod acceptance {
                         ("frozen", "repeat"),
                         ("updating", "quiet"),
                     ] {
-                        let lines = ["dev-d0", "dev-q0", "dev-r0"].map(|id| {
-                            format!(r#"tod-verdict {{"case": "{id}", "verdict": "{verdict}"}}"#)
-                        });
+                        let lines = stated(verdict);
                         let lines = lines.each_ref().map(String::as_str);
                         let summary = format!(
                             "eval::replay: dir={dir:?} memory={word} cases=3 judged=3 unreplayable=0"
                         );
-                        let vars = Some((dir.as_path(), word));
+                        let vars = both(&dir, word);
                         ends_zero((BY_CONDITION, threads), vars, &lines, &summary);
                     }
+                }
+            }
+
+            #[test]
+            fn each_variable_is_read_where_the_other_is_removed() {
+                let dir = dir();
+                for threads in [1, 2] {
+                    for (word, verdict) in [("frozen", "repeat"), ("updating", "quiet")] {
+                        let lines = stated(verdict);
+                        let lines = lines.each_ref().map(String::as_str);
+                        let summary = format!(
+                            r#"eval::replay: dir="tests/eval_cases" memory={word} cases=3 judged=3 unreplayable=0"#
+                        );
+                        let vars = Setting {
+                            memory: Some(word),
+                            ..Setting::default()
+                        };
+                        ends_zero((BY_CONDITION, threads), vars, &lines, &summary);
+                    }
+                    let lines = stated("new");
+                    let lines = lines.each_ref().map(String::as_str);
+                    let summary = format!(
+                        "eval::replay: dir={dir:?} memory=reset cases=3 judged=3 unreplayable=0"
+                    );
+                    let vars = Setting {
+                        cases: Some(&dir),
+                        ..Setting::default()
+                    };
+                    ends_zero((BY_CONDITION, threads), vars, &lines, &summary);
+                }
+            }
+
+            #[test]
+            fn a_child_in_another_directory_replays_it_and_counts_its_expired_case() {
+                let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let root = base.join(format!("tod-eval-child-{}", std::process::id()));
+                let made = [root.join("tests/eval_cases"), root.join("tests"), root];
+                for dir in made.iter().rev() {
+                    std::fs::create_dir(dir).unwrap_or_else(|error| panic!("{dir:?}: {error}"));
+                }
+                let [cases, _, root] = &made;
+                let files = [("a-0.json", SOUND), ("b-1.json", EXPIRED)];
+                let files = files.map(|(name, text)| (cases.join(name), text));
+                for (file, text) in &files {
+                    std::fs::write(file, text).expect("the case file is written");
+                }
+                let line = r#"tod-verdict {"case": "a-0", "verdict": "new"}"#;
+                for threads in [1, 2] {
+                    let vars = Setting {
+                        cwd: Some(root),
+                        ..Setting::default()
+                    };
+                    let summary = r#"eval::replay: dir="tests/eval_cases" memory=reset cases=2 judged=1 unreplayable=1"#;
+                    ends_zero((SIBLING, threads), vars, &[line], summary);
+                    let summary = format!(
+                        "eval::replay: dir={cases:?} memory=updating cases=2 judged=1 unreplayable=1"
+                    );
+                    ends_zero(
+                        (SIBLING, threads),
+                        both(cases, "updating"),
+                        &[line],
+                        &summary,
+                    );
+                }
+                for (file, _) in &files {
+                    std::fs::remove_file(file).expect("the case file leaves by its name");
+                }
+                for dir in &made {
+                    std::fs::remove_dir(dir).expect("the directory leaves by its name");
                 }
             }
 
@@ -326,7 +502,11 @@ mod acceptance {
                         ),
                         None => r#"eval::replay: dir="tests/eval_cases" memory=reset cases=3 judged=0 unreplayable=0"#.to_owned(),
                     };
-                    let vars = word.map(|word| (dir.as_path(), word));
+                    let vars = Setting {
+                        cases: word.map(|_| dir.as_path()),
+                        memory: word,
+                        cwd: None,
+                    };
                     ends_zero((REPLAY, threads), vars, &[], &summary);
                 }
             }
@@ -341,13 +521,14 @@ mod acceptance {
                     "the path is absent"
                 );
                 for threads in [1, 2] {
-                    let child = child(REPLAY, threads, Some((&absent, "reset")));
+                    let child = child(REPLAY, threads, both(&absent, "reset"));
                     let seen = streams(&child);
                     assert_eq!(child.status.code(), Some(101));
                     assert_eq!(seen.cases, [format!("test {REPLAY} ... FAILED")]);
                     seen.one_result("test result: FAILED. 0 passed; 1 failed;", "an absent path");
                     let verdicts = [seen.out_verdicts, seen.err_verdicts];
                     assert_eq!(verdicts, [Vec::<String>::new(), Vec::new()]);
+                    assert_eq!(seen.summaries, [Vec::<String>::new(), Vec::new()]);
                     let refusal = format!("{absent:?} does not read: entity not found");
                     let named = seen.errors.iter().any(|line| line.contains(&refusal));
                     assert!(named, "{:?}", seen.errors);
