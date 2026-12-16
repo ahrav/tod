@@ -854,6 +854,77 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
     );
 }
 
+/// When `paused` is true, the role models a kernel that commits the dispatch mark against the operation's
+/// version alone while the task's scope is paused.
+fn marked(paused: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, OperationState};
+    let (mut sent, mut done) = (None, false);
+    let role = holder(move |ctx, _, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        if !paused {
+            let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+                kernel.dispatch(&lease, id)
+            });
+            return Some(taken(answer.map(|_| ())));
+        }
+        let host = ctx.world().host().record_store();
+        let row = |key: &Key| host.get(key).expect("a read").expect("a stored row");
+        let task = ctx.world().task(lease.task).expect("the leased task");
+        let scope = row(&Key::Scope(task.scope));
+        let Record::Scope(mut held) = scope.record().clone() else {
+            panic!("a scope row");
+        };
+        held.paused_at = Some(ctx.world().store_time());
+        let pause = Transaction::new().put(Record::Scope(held), Expect::Version(scope.version()));
+        host.commit(pause).expect("the pause");
+        let intent = row(&Key::Operation(id));
+        let Record::Operation(mut operation) = intent.record().clone() else {
+            panic!("an operation row");
+        };
+        operation.state = OperationState::Dispatched;
+        let expect = Expect::Version(intent.version());
+        let mark = Transaction::new().put(Record::Operation(operation), expect);
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |_| {
+            store.commit(mark).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
+    let report = run(marked(true), CASE, 0, Oracle::On);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the call rule fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("admitted.mark".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(report.premises["admitted"], 2, "the bind and the mark");
+    let granted = run(marked(false), CASE, 0, Oracle::On);
+    assert_eq!(granted.premises["admitted"], 2, "the bind and the mark");
+    let failed = granted.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("admitted.mark".to_owned())));
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.

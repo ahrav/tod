@@ -1,0 +1,355 @@
+//! One slot pauses, narrows and restores the fixture's scope rows while the other slots bind, dispatch and
+//! finish. Each move is one commit through the slot's wrapped store: it puts the row as read, with one field
+//! changed, under the version read. The move stands outside every verb mark.
+
+use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
+use tod_core::predicates::Snapshot;
+use tod_core::records::{
+    Authority, CompartmentId, DestinationId, Event, EventStatus, Key, Operation, OperationState,
+    Scope, ScopeId, Timestamp,
+};
+
+use crate::report::Failure;
+use crate::roles::{Did, Role, attempt};
+use crate::slot::{Attempt, Phase, SlotContext};
+
+/// The operator's pick records the candidate count and the move's ordinal: `target * forms + form`. Target 0
+/// is the store's scope, and the stored scopes follow in key order. Form 0 pauses, form `1 + d` takes the
+/// fixture's destination `d` out of the publish set, and the last form restores.
+pub const KIND_OPERATE: u16 = 0x0600;
+
+/// An operator pauses or narrows at most `MOVES` times in the fault phase.
+pub const MOVES: u32 = 6;
+
+/// Each counter counts a move that a read after the commit finds stored.
+pub mod witness {
+    pub const PAUSED: &str = "authority.paused";
+    pub const NARROWED: &str = "authority.narrowed";
+    pub const RESTORED: &str = "authority.restored";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Pause,
+    /// The ordinal indexes the fixture's destinations.
+    Narrow(usize),
+    Restore,
+}
+
+/// In the fault phase the operator moves a row only while a bind or a send is open and every scope row holds
+/// the fixture's grant. Its next step restores the moved row. In the liveness phase it restores only, so the
+/// run ends on the fixture's grant.
+pub struct Operator {
+    left: u32,
+}
+
+impl Default for Operator {
+    fn default() -> Self {
+        Self { left: MOVES }
+    }
+}
+
+fn moved(scope: &Scope, destinations: &[DestinationId]) -> bool {
+    let narrowed = || {
+        destinations
+            .iter()
+            .any(|to| !scope.authority.can_publish(to))
+    };
+    scope.paused_at.is_some() || (scope.id != ScopeId::STORE && narrowed())
+}
+
+/// Callers must include in `compartments` every compartment whose read grant they need to preserve.
+fn without(scope: &Scope, to: &DestinationId, compartments: &[CompartmentId]) -> Authority {
+    let reads = compartments.iter().copied();
+    let reads = reads.filter(|compartment| scope.authority.can_read(*compartment));
+    let authority = reads.fold(Authority::empty(), Authority::with_read);
+    let kept = scope.authority.publish_set().filter(|held| *held != to);
+    kept.cloned().fold(authority, Authority::with_publish)
+}
+
+fn changed(
+    form: Form,
+    id: ScopeId,
+    held: Option<Scope>,
+    at: Timestamp,
+    destinations: &[DestinationId],
+    compartments: &[CompartmentId],
+) -> Option<Scope> {
+    let mut scope = match held {
+        Some(scope) => scope,
+        None if id == ScopeId::STORE => Scope::store(at),
+        None => return None,
+    };
+    match form {
+        Form::Pause => scope.paused_at = Some(at),
+        Form::Narrow(to) => scope.authority = without(&scope, &destinations[to], compartments),
+        Form::Restore => {
+            scope.paused_at = None;
+            if id != ScopeId::STORE {
+                let publish = destinations.iter().cloned();
+                scope.authority = publish.fold(scope.authority, Authority::with_publish);
+            }
+        }
+    }
+    Some(scope)
+}
+
+fn open_work(snapshot: &Snapshot) -> bool {
+    let unbound = |event: &Event| {
+        event.status == EventStatus::Pending
+            && event.task.is_none()
+            && event.correlation_id.is_none()
+    };
+    let unsent = |operation: &Operation| {
+        matches!(
+            operation.state,
+            OperationState::Intended | OperationState::Dispatched
+        )
+    };
+    snapshot.events().any(unbound) || snapshot.operations().any(unsent)
+}
+
+impl Operator {
+    /// Returns `true` where a host read after the commit finds the row as written, which also covers an
+    /// applied commit whose answer was lost.
+    fn put(ctx: &mut SlotContext, id: ScopeId, form: Form, compartments: &[CompartmentId]) -> bool {
+        let key = Key::Scope(id);
+        let Ok(read) = ctx.store().get(&key) else {
+            return false;
+        };
+        let expect = read
+            .as_ref()
+            .map_or(Expect::Absent, |held| Expect::Version(held.version()));
+        let held = match read.map(Versioned::into_record) {
+            Some(Record::Scope(scope)) => Some(scope),
+            Some(_) => return false,
+            None => None,
+        };
+        let destinations = ctx.world().fixture().destinations.clone();
+        let at = ctx.world().store_time();
+        let Some(scope) = changed(form, id, held, at, &destinations, compartments) else {
+            return false;
+        };
+        let wrote = Record::Scope(scope);
+        let transaction = Transaction::new().put(wrote.clone(), expect);
+        let _ = ctx.store().commit(transaction);
+        ctx.world().read(&key) == Some(wrote)
+    }
+}
+
+impl Role for Operator {
+    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        let snapshot = ctx.world().snapshot();
+        let destinations = ctx.world().fixture().destinations.clone();
+        let rows = snapshot.records().values().map(Versioned::record);
+        let scopes: Vec<&Scope> = rows
+            .filter_map(|record| match record {
+                Record::Scope(scope) => Some(scope),
+                _ => None,
+            })
+            .collect();
+        let chain = scopes.iter().filter(|scope| scope.id != ScopeId::STORE);
+        let targets: Vec<ScopeId> = [ScopeId::STORE]
+            .into_iter()
+            .chain(chain.map(|scope| scope.id))
+            .collect();
+        let compartments: Vec<CompartmentId> = targets[1..]
+            .iter()
+            .copied()
+            .map(CompartmentId::of)
+            .collect();
+        let forms = destinations.len() + 2;
+        let ordinal = |target: usize, form: Form| {
+            let form = match form {
+                Form::Pause => 0,
+                Form::Narrow(to) => 1 + to,
+                Form::Restore => forms - 1,
+            };
+            target * forms + form
+        };
+        let mut candidates = Vec::new();
+        let standing = scopes.iter().find(|scope| moved(scope, &destinations));
+        let standing = standing.and_then(|scope| targets.iter().position(|id| *id == scope.id));
+        if let Some(target) = standing {
+            candidates.push((ordinal(target, Form::Restore), (target, Form::Restore)));
+        } else if ctx.phase() == Phase::Fault && self.left > 0 && open_work(&snapshot) {
+            for target in 0..targets.len() {
+                candidates.push((ordinal(target, Form::Pause), (target, Form::Pause)));
+                for to in (0..destinations.len()).filter(|_| target > 0) {
+                    let form = Form::Narrow(to);
+                    candidates.push((ordinal(target, form), (target, form)));
+                }
+            }
+        }
+        candidates.retain(|(at, _)| !ctx.tried(Attempt("operate", *at, 0)));
+        let Some((target, form)) = ctx.pick(KIND_OPERATE, candidates) else {
+            return Ok(Did::Idle);
+        };
+        attempt(ctx, Attempt("operate", ordinal(target, form), 0), |ctx| {
+            if Self::put(ctx, targets[target], form, &compartments) {
+                let counter = match form {
+                    Form::Pause => witness::PAUSED,
+                    Form::Narrow(_) => witness::NARROWED,
+                    Form::Restore => witness::RESTORED,
+                };
+                ctx.count(counter);
+                if form != Form::Restore {
+                    self.left = self.left.saturating_sub(1);
+                }
+            }
+            Ok(None)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tod_core::ports::record_store::{Record, Versioned};
+    use tod_core::records::{CompartmentId, EventId, Scope, ScopeId};
+
+    use super::{Form, KIND_OPERATE, MOVES, Operator, changed, moved, witness};
+    use crate::ports::Verb;
+    use crate::roles::{Did, Role};
+    use crate::slot::{Phase, SlotContext};
+    use crate::world::World;
+    use crate::world::testing::{A, START, arrival, rig, source, to};
+
+    fn scopes(world: &World) -> Vec<Scope> {
+        let snapshot = world.snapshot();
+        let rows = snapshot.records().values().map(Versioned::record);
+        rows.filter_map(|record| match record {
+            Record::Scope(scope) => Some(scope.clone()),
+            _ => None,
+        })
+        .collect()
+    }
+
+    fn granted(world: &World) -> Vec<Scope> {
+        let mut scopes = scopes(world);
+        scopes.retain(|scope| scope.id != ScopeId::STORE);
+        scopes
+    }
+
+    fn standing(world: &World) -> usize {
+        let destinations = [to(0), to(1)];
+        let scopes = scopes(world);
+        scopes
+            .iter()
+            .filter(|scope| moved(scope, &destinations))
+            .count()
+    }
+
+    fn open_bind(world: &World, slot: &mut SlotContext) -> EventId {
+        world.push(0, arrival("k0"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+        let snapshot = world.snapshot();
+        snapshot.events().next().expect("the stored event").id
+    }
+
+    #[test]
+    fn the_operator_idles_until_a_bind_or_a_send_is_open() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::default();
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle));
+        assert_eq!(rig.decisions(), []);
+        open_bind(&world, &mut slot);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(standing(&world), 1);
+        let kinds: Vec<u16> = rig.decisions().iter().map(|(_, kind, _)| *kind).collect();
+        assert_eq!(kinds, [KIND_OPERATE]);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn each_move_is_restored_by_the_next_step_and_the_moves_end_at_their_bound() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::default();
+        open_bind(&world, &mut slot);
+        let before = granted(&world);
+        for n in 0..MOVES {
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "move {n}");
+            assert_eq!(standing(&world), 1, "move {n}");
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
+            assert_eq!(standing(&world), 0, "restore {n}");
+        }
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "past the bound");
+        let counts = slot.counters();
+        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+        let moves = count(witness::PAUSED) + count(witness::NARROWED);
+        assert_eq!(moves, u64::from(MOVES));
+        assert_eq!(count(witness::RESTORED), u64::from(MOVES));
+        assert_eq!(granted(&world), before);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn in_the_liveness_phase_the_operator_restores_and_moves_no_row() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::default();
+        open_bind(&world, &mut slot);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        slot.set_phase(Phase::Liveness);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(standing(&world), 0);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle));
+        assert_eq!(standing(&world), 0);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_pause_of_the_store_s_scope_holds_a_bind_until_its_restore() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let event = open_bind(&world, &mut slot);
+        let bind = |slot: &mut SlotContext| {
+            slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event))
+        };
+        assert!(Operator::put(&mut slot, ScopeId::STORE, Form::Pause, &[]));
+        assert_eq!(bind(&mut slot), Ok(None));
+        assert!(Operator::put(&mut slot, ScopeId::STORE, Form::Restore, &[]));
+        assert!(matches!(bind(&mut slot), Ok(Some(_))));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_narrowing_takes_one_destination_and_its_restore_gives_the_row_back() {
+        let rig = rig();
+        let rows = granted(&rig.shared.world);
+        let compartments: Vec<CompartmentId> = rows
+            .iter()
+            .map(|scope| CompartmentId::of(scope.id))
+            .collect();
+        let destinations = [to(0), to(1)];
+        for held in rows {
+            let narrow = Form::Narrow(0);
+            let row = Some(held.clone());
+            let narrowed = changed(narrow, held.id, row, START, &destinations, &compartments);
+            let narrowed = narrowed.expect("a stored row");
+            let authority = &narrowed.authority;
+            assert!(!authority.can_publish(&to(0)) && authority.can_publish(&to(1)));
+            let reads = compartments.iter().filter(|at| authority.can_read(**at));
+            let kept = compartments
+                .iter()
+                .filter(|at| held.authority.can_read(**at));
+            assert_eq!(reads.count(), kept.count());
+            assert!(moved(&narrowed, &destinations));
+            let restore = Form::Restore;
+            let row = Some(narrowed);
+            let restored = changed(restore, held.id, row, START, &destinations, &compartments);
+            assert_eq!(restored, Some(held));
+        }
+        rig.engine.release();
+    }
+}

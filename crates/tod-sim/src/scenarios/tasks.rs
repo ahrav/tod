@@ -10,6 +10,7 @@ use crate::plan_waits::EFFECTS_ONLY;
 use crate::report::{Case, Failure, FailureId, Oracle, Report};
 use crate::roles::Role;
 use crate::roles::intake::Probe;
+use crate::roles::operator::Operator;
 use crate::roles::tasks::Slot;
 use crate::scenarios::Scenario;
 use crate::world::{Fixture, FixtureSource};
@@ -24,6 +25,7 @@ pub const I2_SHAPE: Shape = Shape {
     goal_pair: true,
     cancel: true,
     probe: false,
+    operator: false,
     waits: EFFECTS_ONLY,
     profile: Profile {
         episodes: &[1, 3, 4],
@@ -43,11 +45,13 @@ pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
         stale_after_ms: 60_000,
     };
     let probe = || -> Vec<Box<dyn Role>> { vec![Box::new(Probe::new(vec![0]))] };
+    let operator = || -> Vec<Box<dyn Role>> { vec![Box::new(Operator::default())] };
     Scenario {
         slots: Slot::all(&plan)
             .into_iter()
             .map(slot)
             .chain(shape.probe.then(probe))
+            .chain(shape.operator.then(operator))
             .collect(),
         decisions: plan.decisions(),
         fixture: Fixture {
