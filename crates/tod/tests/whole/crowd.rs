@@ -202,7 +202,8 @@ fn start_hosts(root: &Path, shape: Shape) -> Vec<HostEnd> {
 }
 
 /// `TOD_WHOLE_RACERS` hosts start together on each of `TOD_WHOLE_RACES` roots, with a probe of the write lock
-/// beside them. The case prints each root's end and the hosts' tallies summed over the roots.
+/// beside them. The case prints each root's end and the hosts' tallies summed over the roots, and fails where
+/// a commit of a host was answered `Unavailable`.
 pub fn hosts_load_one_store() {
     let run = new_run();
     let shape = Shape::of_env();
@@ -254,6 +255,10 @@ pub fn hosts_load_one_store() {
         sampled.samples
     );
     assert!(commits.n > 0, "the hosts' tallies were read");
+    assert_eq!(
+        commits.unavailable, 0,
+        "no commit of a host is answered Unavailable"
+    );
 }
 
 /// Runs one command of the operator's binary on the root's stores and returns its exit status, its time and
@@ -272,7 +277,8 @@ fn command(root: &Path, word: &str) -> (Option<i32>, Duration, String) {
 /// `TOD_WHOLE_RACERS` hosts run on one root while this case gives `tod status`, `tod pause`, `tod status`
 /// and `tod resume` in turn, `TOD_WHOLE_OP_GAP_MS` milliseconds apart, 20 where unset, until every host has
 /// ended. A resume follows the hosts' end until one answers status 0, at most ten. The case prints each
-/// command's count, statuses and times, and each distinct line of a command that answered another status.
+/// command's count, statuses and times, and each distinct line of a command that answered another status, and
+/// fails where a `tod pause` or a `tod resume` answered another status than 0.
 pub fn operator_commands_beside_hosts() {
     let run = new_run();
     let shape = Shape::of_env();
@@ -355,4 +361,7 @@ pub fn operator_commands_beside_hosts() {
         100.0 * sampled.share(),
         sampled.samples
     );
+    let writes = words.iter().filter(|(word, _)| *word != "status");
+    let failed: u64 = writes.map(|(_, stat)| stat.unavailable + stat.other).sum();
+    assert_eq!(failed, 0, "every tod pause and tod resume answers status 0");
 }
