@@ -1,0 +1,587 @@
+//! The host replaces spools while its worker drains them, and the producer follows `spool.at`.
+//! The host follows the spool replacement sequence in
+//! `docs/decisions/162-replace-a-spool-through-one-checked-call-on-its-handle.md`.
+//!
+//! `spool.at` lists the root's spool directory names oldest first, with the producers' spool last. A producer
+//! holds `spool.lock` shared from its reading of that list to its append's return. The host holds the lock
+//! alone while it writes the list, so each append through an older spool returns before the list names a
+//! newer one. The kernel's spool is the oldest listed spool whose `acked` differs from its `last`, and the
+//! newest where each older spool is drained.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::records::{Key, Position, SourceId};
+use tod_intake_spool::{IntakeSpool, OpenError};
+use tod_store_sqlite::system_clock;
+
+use crate::sites::Sites;
+use crate::{Cut, HostEnd, SITE_LOG, SPOOL, Shape, source};
+
+/// The host replaces the newest spool when its append count for the source reaches `TOD_WHOLE_REPLACE`.
+pub const REPLACE: &str = "TOD_WHOLE_REPLACE";
+/// `newest`: a starting host builds its kernel over the newest spool.
+pub const RESTART: &str = "TOD_WHOLE_RESTART";
+/// `early`: the kernel moves to the next spool on its first seeking pass after the host writes `spool.at`.
+pub const MOVE: &str = "TOD_WHOLE_MOVE";
+/// The feeder sleeps `TOD_WHOLE_FEED_MS` milliseconds between two goals, 40 where unset.
+pub const FEED_MS: &str = "TOD_WHOLE_FEED_MS";
+/// The feeder keeps the handle of its first append and reads the host's pointer once.
+pub const FEED_STALE: &str = "TOD_WHOLE_FEED_STALE";
+/// The feeder appends its last goal again, under the same key, on each spool the pointer newly names.
+pub const FEED_TWICE: &str = "TOD_WHOLE_FEED_TWICE";
+/// When `TOD_WHOLE_FEED_UNLOCKED` is numeric, the feeder sleeps that many milliseconds between selecting
+/// the spool handle and appending, leaving the shared producer lock available throughout.
+pub const FEED_UNLOCKED: &str = "TOD_WHOLE_FEED_UNLOCKED";
+pub const NEAR: &str = "TOD_WHOLE_NEAR";
+/// The driver waits `TOD_WHOLE_GAP_MS` milliseconds between a killed host's end and the next host's start,
+/// 300 where unset.
+const GAP_MS: &str = "TOD_WHOLE_GAP_MS";
+const POINTER: &str = "spool.at";
+const LOCK: &str = "spool.lock";
+pub const FEED_LOG: &str = "feed.log";
+
+pub fn after() -> Option<u64> {
+    std::env::var(REPLACE)
+        .ok()
+        .and_then(|text| text.parse().ok())
+}
+
+/// `chain` returns spool names oldest first and defaults to `[SPOOL]` when `spool.at` is unreadable or empty.
+pub fn chain(root: &Path) -> Vec<String> {
+    let listed = fs::read_to_string(root.join(POINTER)).unwrap_or_default();
+    let names: Vec<String> = listed.lines().map(str::to_owned).collect();
+    if names.is_empty() {
+        vec![SPOOL.to_owned()]
+    } else {
+        names
+    }
+}
+
+fn lock_file(root: &Path) -> File {
+    let opened = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(LOCK));
+    opened.expect("the producers' lock file opens")
+}
+
+fn write_chain(root: &Path, names: &[String]) {
+    let beside = root.join(format!("{POINTER}.tmp"));
+    let mut file = File::create(&beside).expect("the new list's file");
+    for name in names {
+        writeln!(file, "{name}").expect("the list takes a name");
+    }
+    file.sync_all().expect("the new list syncs");
+    fs::rename(&beside, root.join(POINTER)).expect("the list takes its place");
+    let dir = File::open(root).expect("the root opens");
+    dir.sync_all().expect("the root syncs");
+}
+
+fn drained(spool: &IntakeSpool) -> bool {
+    let (acked, last) = (spool.acked(&source()), spool.last(&source()));
+    matches!((acked, last), (Ok(acked), Ok(last)) if acked == last)
+}
+
+fn appended(spool: &IntakeSpool) -> Option<u64> {
+    let left = spool.left(&source()).ok()?;
+    Some((1_u64 << 20).saturating_sub(left))
+}
+
+fn cursor_at(records: &dyn RecordStore) -> Option<Position> {
+    let row = records.get(&Key::SourceCursor(source())).ok().flatten()?;
+    match row.record() {
+        Record::SourceCursor(cursor) => Some(cursor.position),
+        _ => None,
+    }
+}
+
+pub struct Producer {
+    root: PathBuf,
+    lock: File,
+    at: Option<(String, IntakeSpool)>,
+    stale: bool,
+    unlocked: Option<Duration>,
+}
+
+impl Producer {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            lock: lock_file(root),
+            at: None,
+            stale: std::env::var_os(FEED_STALE).is_some(),
+            unlocked: crate::number(FEED_UNLOCKED)
+                .map(|millis| Duration::from_millis(millis as u64)),
+        }
+    }
+
+    pub fn append(&mut self, arrival: &Arrival) -> Result<(String, Position), PortError> {
+        if self.unlocked.is_none() {
+            self.lock
+                .lock_shared()
+                .expect("the producer shares the lock");
+        }
+        let answer = self.append_locked(arrival);
+        if self.unlocked.is_none() {
+            self.lock.unlock().expect("the producer frees the lock");
+        }
+        if answer.is_err() {
+            self.at = None;
+        }
+        answer
+    }
+
+    fn append_locked(&mut self, arrival: &Arrival) -> Result<(String, Position), PortError> {
+        let kept = self.at.as_ref().map(|(name, _)| name.clone());
+        let newest = match kept {
+            Some(name) if self.stale => name,
+            _ => chain(&self.root).pop().expect("a list of one name or more"),
+        };
+        if self.at.as_ref().map(|(name, _)| name) != Some(&newest) {
+            let opened = IntakeSpool::open(&self.root.join(&newest)).map_err(|error| {
+                let detail = format!("the spool {newest} refused to open: {error:?}");
+                PortError::new(PortErrorKind::Unavailable, &detail)
+            })?;
+            self.at = Some((newest.clone(), opened));
+        }
+        let (_, spool) = self.at.as_ref().expect("a handle of the newest spool");
+        if let Some(delay) = self.unlocked {
+            std::thread::sleep(delay);
+        }
+        let at = spool.append(&source(), arrival)?;
+        Ok((newest, at))
+    }
+}
+
+pub fn feed(root: &Path) {
+    let pace = Duration::from_millis(crate::number(FEED_MS).unwrap_or(40) as u64);
+    let twice = std::env::var_os(FEED_TWICE).is_some();
+    let mut producer = Producer::new(root);
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(FEED_LOG))
+        .expect("the feeder's log opens");
+    let mut push = |producer: &mut Producer, goal: usize| -> String {
+        loop {
+            match producer.append(&crate::fixture::goal_arrival(goal)) {
+                Ok((name, at)) => {
+                    writeln!(log, "{name} {} {goal}", at.get())
+                        .expect("the feeder's log takes a line");
+                    return name;
+                }
+                Err(error) => {
+                    eprintln!("feed: goal {goal}: {:?} {}", error.kind(), error.detail());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    };
+    let mut last: Option<(String, usize)> = None;
+    for goal in crate::goals() - crate::fed() + 1..=crate::goals() {
+        let name = push(&mut producer, goal);
+        if let Some((before, earlier)) = &last
+            && twice
+            && *before != name
+        {
+            push(&mut producer, *earlier);
+        }
+        last = Some((name, goal));
+        std::thread::sleep(pace);
+    }
+}
+
+pub struct Steps {
+    root: PathBuf,
+    after: u64,
+    names: Vec<String>,
+    handles: Vec<IntakeSpool>,
+    kernel: usize,
+    sites: Arc<Sites>,
+    early: bool,
+}
+
+impl Steps {
+    pub fn start(root: &Path, sites: &Arc<Sites>) -> Result<Option<Self>, OpenError> {
+        let Some(after) = after() else {
+            return Ok(None);
+        };
+        let names = chain(root);
+        let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
+        let handles = opened.collect::<Result<Vec<_>, _>>()?;
+        let newest = names.len() - 1;
+        let kernel = if std::env::var(RESTART).is_ok_and(|rule| rule == "newest") {
+            newest
+        } else {
+            let behind = (0..newest).find(|at| !drained(&handles[*at]));
+            behind.unwrap_or(newest)
+        };
+        eprintln!(
+            "host: spools {names:?}, the kernel starts on {}",
+            names[kernel]
+        );
+        Ok(Some(Self {
+            root: root.to_owned(),
+            after,
+            names,
+            handles,
+            kernel,
+            sites: Arc::clone(sites),
+            early: std::env::var(MOVE).is_ok_and(|rule| rule == "early"),
+        }))
+    }
+
+    pub fn kernel_spool(&self) -> Result<IntakeSpool, OpenError> {
+        IntakeSpool::open(&self.root.join(&self.names[self.kernel]))
+    }
+
+    pub fn after_pass(&mut self, seeking: bool) -> bool {
+        let newest = self.handles.last().expect("a handle of the newest spool");
+        if appended(newest).is_some_and(|count| count >= self.after) {
+            self.replace();
+        }
+        let behind = self.kernel + 1 < self.names.len();
+        seeking && behind && (self.early || drained(&self.handles[self.kernel]))
+    }
+
+    fn replace(&mut self) {
+        let free = |name: &String| !self.root.join(name).exists();
+        let mut numbered = (2..).map(|n| format!("{SPOOL}-{n}"));
+        let name = numbered.find(free).expect("a free directory name");
+        self.sites.pass("replace.create:before");
+        let newest = self.handles.last().expect("a handle of the newest spool");
+        let made = newest.replacement(&self.root.join(&name), system_clock());
+        self.sites.pass("replace.create:after");
+        let handle = match made {
+            Ok(handle) => handle,
+            Err(OpenError::NowNotLater { .. }) => return,
+            Err(error) => {
+                eprintln!("host: the replacement at {name} answered {error:?}");
+                return;
+            }
+        };
+        self.sites.pass("replace.point:before");
+        let lock = lock_file(&self.root);
+        lock.lock().expect("the host holds the producers' lock");
+        self.sites.pass("replace.point:locked");
+        let mut names = self.names.clone();
+        names.push(name.clone());
+        write_chain(&self.root, &names);
+        self.sites.pass("replace.point:renamed");
+        lock.unlock().expect("the host frees the producers' lock");
+        self.sites.pass("replace.point:after");
+        self.names = names;
+        self.handles.push(handle);
+        eprintln!("host: producers point at {name}");
+    }
+
+    pub fn sites(&self) -> &Sites {
+        &self.sites
+    }
+
+    pub fn moved(&mut self) {
+        self.kernel += 1;
+        eprintln!("host: the kernel moves to {}", self.names[self.kernel]);
+    }
+
+    pub fn at_rest(&self, records: &dyn RecordStore) -> bool {
+        let newest = self.handles.last().expect("a handle of the newest spool");
+        let last = newest.last(&source()).ok();
+        self.kernel + 1 == self.names.len()
+            && appended(newest).is_some_and(|count| count < self.after)
+            && last.is_some()
+            && cursor_at(records) == last
+            && newest.acked(&source()).ok() == last
+    }
+}
+
+pub struct Facts {
+    pub stored: usize,
+    pub acked: usize,
+    pub appended: usize,
+    pub drained: bool,
+    pub unread: Result<usize, PortError>,
+    pub note: String,
+}
+
+fn listed(names: &[String], name: &str) -> usize {
+    let at = names.iter().position(|listed| listed == name);
+    at.unwrap_or(names.len())
+}
+
+/// `fed_order` returns the goal numbers of `feed.log` sorted by the spool's place in `spool.at` and the
+/// append's position.
+pub fn fed_order(root: &Path) -> Vec<usize> {
+    let names = chain(root);
+    let text = fs::read_to_string(root.join(FEED_LOG)).unwrap_or_default();
+    let mut appends = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split(' ');
+        let name = fields.next().unwrap_or_default();
+        let at = fields.next().and_then(|text| text.parse::<u64>().ok());
+        let goal = fields.next().and_then(|text| text.parse::<usize>().ok());
+        if let (Some(at), Some(goal)) = (at, goal) {
+            appends.push((listed(&names, name), at, goal));
+        }
+    }
+    appends.sort_unstable();
+    appends.into_iter().map(|(_, _, goal)| goal).collect()
+}
+
+pub fn facts(root: &Path, cursor: Position) -> Result<Facts, String> {
+    let names = chain(root);
+    let unfed = SourceId::new("whole-unfed").expect("a source name");
+    let mut spools = Vec::new();
+    for name in &names {
+        let opened = IntakeSpool::open(&root.join(name));
+        let spool = opened.map_err(|error| format!("spool refused={error:?} at {name}"))?;
+        let base = spool.acked(&unfed).expect("the spool's base reads").get();
+        let planted = match crate::number(NEAR) {
+            Some(near) if spools.is_empty() => (1_u64 << 20) - near as u64,
+            _ => 0,
+        };
+        let base = base + planted;
+        let acked = spool.acked(&source()).expect("the acknowledged position");
+        let last = spool.last(&source()).expect("the last position").get();
+        let read = spool.read(&source(), Position::START, 64);
+        let unread = read.map(|batch| batch.arrivals().len());
+        spools.push((base, acked.get(), last, unread));
+    }
+    let at = cursor.get();
+    let kernel = spools.iter().rposition(|(base, ..)| *base <= at);
+    let kernel = kernel.unwrap_or(0);
+    let count = |spool: &(u64, u64, u64, _)| (spool.2 - spool.0) as usize;
+    let before: usize = spools[..kernel].iter().map(count).sum();
+    let stored = before + at.saturating_sub(spools[kernel].0) as usize;
+    let acked = spools.iter().map(|spool| (spool.1 - spool.0) as usize);
+    let acked = acked.sum();
+    let total: usize = spools.iter().map(count).sum();
+    let newest = spools.last().expect("a list of one name or more").2;
+    let drained = spools.iter().all(|spool| spool.1 == spool.2) && at == newest;
+    let behind: Vec<String> = names
+        .iter()
+        .zip(&spools)
+        .map(|(name, spool)| format!("{name}:{}/{}", spool.1 - spool.0, spool.2 - spool.0))
+        .collect();
+    let unread = spools.into_iter().map(|spool| spool.3).sum();
+    let mut unused = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&format!("{SPOOL}-")) || names.contains(&name) {
+            continue;
+        }
+        let held = match IntakeSpool::open(&entry.path()) {
+            Ok(spool) => format!("{name}:appended={:?}", appended(&spool)),
+            Err(error) => format!("{name}:{error:?}"),
+        };
+        unused.push(held);
+    }
+    unused.sort();
+    let note = format!(
+        "~ spools acked/appended={behind:?} kernel={} unused={unused:?}",
+        names[kernel]
+    );
+    Ok(Facts {
+        stored,
+        acked,
+        appended: total,
+        drained,
+        unread,
+        note,
+    })
+}
+
+const STEP_SITES: [&str; 9] = [
+    "replace.create:before",
+    "replace.create:after",
+    "replace.point:before",
+    "replace.point:locked",
+    "replace.point:renamed",
+    "replace.point:after",
+    "replace.move:before",
+    "replace.move:dropped",
+    "replace.move:after",
+];
+
+struct Ran {
+    label: String,
+    hosts: Vec<HostEnd>,
+    differing: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
+    let root = crate::scratch(run, name, shape);
+    let err = File::create(root.join("feed.err")).expect("the feeder's log");
+    let mut feeder = crate::role(&root, "feed", shape)
+        .stderr(err)
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("the feeder starts");
+    let gap = Duration::from_millis(crate::number(GAP_MS).unwrap_or(300) as u64);
+    let (mut hosts, mut killed_at) = (Vec::<HostEnd>::new(), Vec::new());
+    let last = [Cut::None];
+    for (nth, cut) in cuts.iter().chain(&last).enumerate() {
+        let tag = format!("{nth}");
+        let end = crate::run_host(&root, shape, cut, &tag, &mut (None, Vec::new()));
+        let killed = end.signal == Some(9);
+        hosts.push(end);
+        if !killed {
+            break;
+        }
+        let passed = crate::lines_of(&root.join(SITE_LOG));
+        killed_at.push(passed.last().cloned().unwrap_or_default());
+        std::thread::sleep(gap);
+    }
+    let fed = feeder.wait().expect("the feeder is collected");
+    let orphans = crate::standing_peers(&root, Duration::from_secs(5));
+    let report = crate::report(&root, shape);
+    let mut differing = crate::differences(&report, &shape.settled());
+    if hosts.last().is_none_or(|end| end.code != Some(0)) {
+        differing.insert(0, "the last host's status".to_owned());
+    }
+    if !fed.success() {
+        differing.insert(0, "the feeder's status".to_owned());
+    }
+    if orphans > 0 {
+        differing.insert(0, format!("{orphans} peers stand"));
+    }
+    let noted = |line: &&String| line.starts_with("~ spools");
+    let mut notes: Vec<String> = report.iter().filter(noted).cloned().collect();
+    if !differing.is_empty() {
+        notes.push(crate::operator(&root, "status", None));
+        let told = |line: &&String| line.starts_with("spool ") || line.starts_with("events ");
+        notes.extend(report.iter().filter(told).cloned());
+    }
+    let label = match cuts {
+        [Cut::After(delay)] => format!("timed {} us", delay.as_micros()),
+        _ => format!("{name} at {killed_at:?}"),
+    };
+    Ran {
+        label,
+        hosts,
+        differing,
+        notes,
+    }
+}
+
+pub fn sweep(shape: Shape) {
+    assert!(after().is_some(), "the case reads {REPLACE}");
+    let run = crate::new_run();
+    let clean = cut_root(&run, shape, "clean", &[]);
+    let sites = crate::lines_of(&run.join("clean").join(SITE_LOG));
+    let took = clean.hosts[0].took;
+    println!(
+        "clean run of {shape:?}: {:?}, {} sites, {:?}",
+        clean.hosts,
+        sites.len(),
+        clean.notes
+    );
+    assert!(
+        clean.differing.is_empty(),
+        "the clean run differs: {:?}",
+        clean.differing
+    );
+    let mut steps: BTreeMap<&str, usize> = BTreeMap::new();
+    for site in &sites {
+        let name = site.split(' ').nth(1).unwrap_or_default();
+        if let Some(step) = STEP_SITES.iter().find(|step| **step == name) {
+            *steps.entry(step).or_default() += 1;
+        }
+    }
+    println!("clean run's step sites: {steps:?}");
+    let kinds =
+        std::env::var("TOD_WHOLE_CUTS").unwrap_or_else(|_| "step,kill,timed,drawn".to_owned());
+    let has = |kind: &str| kinds.split(',').any(|named| named == kind);
+    let mut cuts: Vec<(String, Vec<Cut>)> = Vec::new();
+    if has("step") {
+        for (nth, site) in STEP_SITES.iter().enumerate() {
+            cuts.push((format!("step-{nth}"), vec![Cut::Named(site)]));
+        }
+    }
+    if has("kill") {
+        for ordinal in 1..=sites.len() as u64 {
+            cuts.push((format!("kill-{ordinal:03}"), vec![Cut::Site(ordinal)]));
+        }
+    }
+    if has("timed") {
+        let timed = crate::number("TOD_WHOLE_TIMED").unwrap_or(48) as u32;
+        for nth in 0..timed {
+            let delay = took * 5 * nth / (4 * timed.max(1));
+            cuts.push((format!("timed-{nth:03}"), vec![Cut::After(delay)]));
+        }
+    }
+    if has("drawn") {
+        let roots = crate::number("TOD_WHOLE_RACES").unwrap_or(16) as u64;
+        let mut state = crate::number("TOD_SEED").unwrap_or(1) as u64;
+        for nth in 0..roots {
+            let mut kills = Vec::new();
+            for _ in 0..4 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let micros = (state >> 33) % (took.as_micros() as u64 / 2).max(1);
+                kills.push(Cut::After(Duration::from_micros(micros)));
+            }
+            cuts.push((format!("drawn-{nth:03}"), kills));
+        }
+    }
+    println!(
+        "replace sweep of {shape:?}: {} roots under {run:?}",
+        cuts.len()
+    );
+    let next = AtomicUsize::new(0);
+    let outcomes = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((name, kills)) = cuts.get(at) else {
+                        return;
+                    };
+                    let ran = cut_root(&run, shape, name, kills);
+                    outcomes.lock().expect("no worker panicked").push((at, ran));
+                }
+            });
+        }
+    });
+    let mut outcomes = outcomes.into_inner().expect("no worker panicked");
+    outcomes.sort_by_key(|(at, _)| *at);
+    let (mut failed, mut kills) = (0, 0);
+    for (_, ran) in &outcomes {
+        let verdict = if ran.differing.is_empty() {
+            "same".to_owned()
+        } else {
+            failed += 1;
+            format!("DIFFERS {:?}", ran.differing)
+        };
+        let ends = ran.hosts.iter().map(|end| {
+            let how = end.signal.map_or(end.code, |signal| Some(-signal));
+            (how, end.took.as_millis())
+        });
+        let ends: Vec<_> = ends.collect();
+        kills += ran.hosts.iter().filter(|end| end.signal == Some(9)).count();
+        println!("{:<60} hosts {ends:?}: {verdict}", ran.label);
+        for note in &ran.notes {
+            println!("    {note}");
+        }
+    }
+    println!(
+        "replace sweep of {shape:?}: {} roots, {kills} kills, {failed} differ",
+        outcomes.len()
+    );
+    assert_eq!(failed, 0, "every cut ends in the clean run's state");
+}

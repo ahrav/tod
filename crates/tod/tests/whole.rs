@@ -12,6 +12,8 @@ mod host;
 mod pace;
 #[path = "whole/peer.rs"]
 mod peer;
+#[path = "whole/replace.rs"]
+mod replace;
 #[path = "whole/sites.rs"]
 mod sites;
 #[path = "whole/standins.rs"]
@@ -1117,6 +1119,10 @@ fn hold_sweep_matches_the_clean_run() {
     sweep(Shape::of_env(), &kinds);
 }
 
+fn replace_sweep_matches_the_clean_run() {
+    replace::sweep(Shape::of_env());
+}
+
 fn operator_sweep_ends_in_a_judged_state() {
     let kinds = std::env::var(CUTS).unwrap_or_else(|_| "cancel,pause".to_owned());
     sweep(Shape::of_env(), &kinds);
@@ -1298,7 +1304,7 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 18] = [
+const CASES: [Case; 19] = [
     (
         "hold_sweep_matches_the_clean_run",
         true,
@@ -1380,6 +1386,11 @@ const CASES: [Case; 18] = [
         "operator_sweep_ends_in_a_judged_state",
         true,
         operator_sweep_ends_in_a_judged_state,
+    ),
+    (
+        "replace_sweep_matches_the_clean_run",
+        true,
+        replace_sweep_matches_the_clean_run,
     ),
 ];
 

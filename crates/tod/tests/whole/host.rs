@@ -96,6 +96,7 @@ fn produce(
     stop: &AtomicBool,
 ) {
     let spool = IntakeSpool::open(&root.join(SPOOL)).expect("the producer's spool handle opens");
+    let mut pointed = crate::replace::after().map(|_| crate::replace::Producer::new(root));
     let kind = EventKind::new("answer").expect("a label");
     let mut served = BTreeSet::new();
     let jobs = FileSandbox::new(root);
@@ -143,7 +144,11 @@ fn produce(
             }
             let arrival = Arrival::new(key, kind.clone(), vec![], b"answer".to_vec())
                 .with_correlation_id(correlation);
-            if spool.append(&source(), &arrival).is_err() {
+            let appended = match &mut pointed {
+                Some(producer) => producer.append(&arrival).map(|_| ()),
+                None => spool.append(&source(), &arrival).map(|_| ()),
+            };
+            if appended.is_err() {
                 served.remove(&correlation);
             }
         }
@@ -171,7 +176,18 @@ pub fn run(root: &Path) -> i32 {
             return OPEN_STORES;
         }
     };
-    let spool = match IntakeSpool::open(&root.join(SPOOL)) {
+    let mut steps = match crate::replace::Steps::start(root, &sites) {
+        Ok(steps) => steps,
+        Err(error) => {
+            eprintln!("host: a listed spool refused: {error:?}");
+            return OPEN_SPOOL;
+        }
+    };
+    let first = match &steps {
+        Some(steps) => steps.kernel_spool(),
+        None => IntakeSpool::open(&root.join(SPOOL)),
+    };
+    let spool = match first {
         Ok(spool) => spool,
         Err(error) => {
             eprintln!("host: the spool refused: {error:?}");
@@ -279,17 +295,29 @@ pub fn run(root: &Path) -> i32 {
     });
     let page = PageLimit::new(8).expect("a page of eight rows");
     let limits = RunLimits::new(16, 20_000, page);
-    let built = Worker::new(ports, runner, vec![source()], limits)
-        .map(|worker| worker.with_model(policy, Cost::from_billionths(0)));
-    let built = built.map(|worker| {
-        if std::env::var_os(SUBMIT_AGAIN).is_some() {
+    let build = |spool: Option<IntakeSpool>| -> Result<Worker, String> {
+        let mut ports = ports.clone();
+        if let Some(spool) = spool {
+            ports.intake = Arc::new(Sited::<dyn tod_core::ports::intake::Intake> {
+                inner: Arc::new(spool),
+                sites: Arc::clone(&sites),
+            });
+        }
+        let built = Worker::new(ports, Arc::clone(&runner), vec![source()], limits);
+        let worker = built.map_err(|error| error.to_string())?;
+        let worker = worker.with_model(policy.clone(), Cost::from_billionths(0));
+        let worker = if std::env::var_os(SUBMIT_AGAIN).is_some() {
             worker.submitting_again()
         } else {
             worker
-        }
-    });
-    let mut worker = match built {
-        Ok(worker) if std::env::var_os(CLAIM_WOKEN).is_some() => worker.claiming_woken(),
+        };
+        Ok(if std::env::var_os(CLAIM_WOKEN).is_some() {
+            worker.claiming_woken()
+        } else {
+            worker
+        })
+    };
+    let worker = match build(None) {
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("host: the worker refused: {error}");
@@ -306,7 +334,9 @@ pub fn run(root: &Path) -> i32 {
         let watch = IntakeSpool::open(&root.join(SPOOL)).expect("the watcher's spool handle opens");
         let tally = &sites.tally;
         let status = step(
-            &mut worker,
+            worker,
+            &build,
+            steps.as_mut(),
             root,
             records.as_ref(),
             &watch,
@@ -315,7 +345,6 @@ pub fn run(root: &Path) -> i32 {
             tally,
         );
         stop.store(true, Ordering::Relaxed);
-        drop(worker);
         tally.print();
         eprintln!("host: cpu_ms={}", pace::cpu_ms());
         eprintln!(
@@ -347,8 +376,11 @@ fn stored_states(records: &dyn RecordStore) -> String {
     states.join(", ")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step(
-    worker: &mut Worker,
+    mut worker: Worker,
+    build: &dyn Fn(Option<IntakeSpool>) -> Result<Worker, String>,
+    mut steps: Option<&mut crate::replace::Steps>,
     root: &Path,
     records: &dyn RecordStore,
     spool: &IntakeSpool,
@@ -394,10 +426,26 @@ fn step(
             PassKind::Quiet => quiet,
             _ => Duration::ZERO,
         };
-        if settled_at.is_none()
-            && matches!(pass.did, PassKind::Idle | PassKind::Ended(_))
-            && settled(root, records, spool)
+        let seeking = matches!(pass.did, PassKind::Idle | PassKind::Ended(_));
+        if let Some(steps) = steps.as_deref_mut()
+            && steps.after_pass(seeking)
         {
+            steps.sites().pass("replace.move:before");
+            drop(worker);
+            steps.sites().pass("replace.move:dropped");
+            steps.moved();
+            let next = steps.kernel_spool().map_err(|error| format!("{error:?}"));
+            worker = match next.and_then(|spool| build(Some(spool))) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    eprintln!("host: no worker over the next spool: {error}");
+                    return OPEN_SPOOL;
+                }
+            };
+            steps.sites().pass("replace.move:after");
+        }
+        let rested = steps.as_deref().is_none_or(|steps| steps.at_rest(records));
+        if settled_at.is_none() && seeking && rested && settled(root, records, spool) {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             settled_at = Some(started.elapsed());
         }

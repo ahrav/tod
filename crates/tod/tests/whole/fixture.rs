@@ -3,7 +3,7 @@ use std::path::Path;
 
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::predicates::{
     DestinationLog, ExpectedWork, HeldWrite, PlannedTask, Row, RowKind, Snapshot, SourceLog, Tally,
@@ -11,8 +11,8 @@ use tod_core::predicates::{
 };
 use tod_core::records::{
     Authority, Budget, CompartmentId, CorrelationId, Cost, DeliveryId, DeliveryKey, EventKind,
-    EventStatus, OperationState, Position, Receipt, Scope, ScopeId, SourceCursor, SourceId,
-    TaskState, WaitState,
+    EventStatus, OperationState, Position, Receipt, Scope, ScopeId, SourceCursor, TaskState,
+    WaitState,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::system_clock;
@@ -24,7 +24,7 @@ fn goal_key(goal: usize) -> DeliveryKey {
     DeliveryKey::new(&format!("goal-{goal}")).expect("a delivery key")
 }
 
-fn goal_arrival(goal: usize) -> Arrival {
+pub fn goal_arrival(goal: usize) -> Arrival {
     let kind = EventKind::new("build").expect("a label");
     let payload = format!("goal {goal}").into_bytes();
     Arrival::new(goal_key(goal), kind, vec![], payload)
@@ -33,6 +33,9 @@ fn goal_arrival(goal: usize) -> Arrival {
 /// Appends the last `fed()` goals through a spool handle of its own, one each millisecond, while the hosts
 /// run. A refused append is written to the standard error and tried again on a new handle.
 pub fn feed(root: &Path) {
+    if crate::replace::after().is_some() {
+        return crate::replace::feed(root);
+    }
     let open = || IntakeSpool::open(&root.join(SPOOL)).expect("the feeder's spool handle opens");
     let mut spool = open();
     for goal in goals() - fed() + 1..=goals() {
@@ -73,6 +76,18 @@ pub fn create(root: &Path) {
         .put(Record::SourceCursor(cursor), Expect::Absent);
     made.records.commit(setup).expect("the fixture's rows");
     let spool = IntakeSpool::create(&root.join(SPOOL), system_clock()).expect("the spool is made");
+    if let Some(near) = crate::number(crate::replace::NEAR) {
+        let base = spool.acked(&source()).expect("the spool's base reads");
+        let at = base.get() as i64 + (1 << 20) - near as i64;
+        let file = root.join(SPOOL).join("spool.db");
+        let planted = rusqlite::Connection::open(file).and_then(|connection| {
+            connection.execute(
+                "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+                rusqlite::params![source().as_str().as_bytes(), at],
+            )
+        });
+        assert_eq!(planted, Ok(1), "the source's row is stored");
+    }
     for goal in 1..=goals() - fed() {
         spool
             .append(&source(), &goal_arrival(goal))
@@ -102,19 +117,15 @@ fn violations(tally: &Tally) -> Vec<String> {
         .collect()
 }
 
-fn ordinal(position: Position, base: Position) -> u64 {
-    position.get().saturating_sub(base.get())
-}
-
 pub fn report(root: &Path) -> Vec<String> {
     let opened = match stores::open(&root.join(STORES)) {
         Ok(opened) => opened,
         Err(error) => return vec![format!("stores refused={error:?}")],
     };
-    let spool = match IntakeSpool::open(&root.join(SPOOL)) {
-        Ok(spool) => spool,
-        Err(error) => return vec![format!("spool refused={error:?}")],
-    };
+    let replacing = crate::replace::after().is_some();
+    if !replacing && let Err(error) = IntakeSpool::open(&root.join(SPOOL)) {
+        return vec![format!("spool refused={error:?}")];
+    }
     let store = &opened.records;
     let mut rows = Vec::new();
     for kind in RecordKind::ALL {
@@ -132,7 +143,13 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut labels, mut traced, mut faulted) = (std::collections::BTreeMap::new(), 0_u64, 0_u64);
     let (mut wait_ids, mut wait_lines) = (Vec::new(), Vec::new());
     let now = store.now().map_or(0, |now| now.as_millis());
-    for goal in 1..=goals() {
+    let fed_goals: Vec<usize> = if replacing {
+        let laid = 1..=goals() - fed();
+        laid.chain(crate::replace::fed_order(root)).collect()
+    } else {
+        (1..=goals()).collect()
+    };
+    for goal in fed_goals {
         pushed.push(goal_key(goal));
     }
     for row in &rows {
@@ -211,13 +228,11 @@ pub fn report(root: &Path) -> Vec<String> {
             }
         }
     }
-    let unfed = SourceId::new("whole-unfed").expect("a source name");
-    let base = spool.acked(&unfed).expect("the spool's base reads");
-    let acked = spool.acked(&source()).expect("the acknowledged position");
-    let last = spool.last(&source()).expect("the last position");
-    let unread = spool
-        .read(&source(), Position::START, 64)
-        .map(|batch| batch.arrivals().len());
+    let facts = match crate::replace::facts(root, cursor_at) {
+        Ok(facts) => facts,
+        Err(line) => return vec![line],
+    };
+    let unread = facts.unread;
     let text = fs::read_to_string(root.join(DESTINATION_FILE)).expect("the destination file");
     let whole = text.is_empty() || text.ends_with('\n');
     let (mut writes, mut unowned) = (Vec::new(), 0);
@@ -231,15 +246,15 @@ pub fn report(root: &Path) -> Vec<String> {
     }
     let line_count = text.split_terminator('\n').count();
     let sends = writes.iter().map(|write| write.operation).collect();
-    let stored = ordinal(cursor_at, base) as usize;
+    let stored = facts.stored;
     // A producer of a second or a restarted host appends a completion again under its key, and the source's
     // log lists every append.
-    let appended = ordinal(last, base) as usize;
+    let appended = facts.appended;
     let repeated = pushed.get(goals()).cloned();
     for _ in pushed.len()..appended {
         pushed.extend(repeated.clone());
     }
-    let log = SourceLog::new(source(), pushed, stored, ordinal(acked, base) as usize);
+    let log = SourceLog::new(source(), pushed, stored, facts.acked);
     let at = store.now().expect("the store's clock reads");
     let destinations = [DestinationLog::new(destination(), writes, sends)];
     let snapshot = Snapshot::new(at, rows, [log], destinations);
@@ -262,7 +277,7 @@ pub fn report(root: &Path) -> Vec<String> {
         PlannedTask::new(vec![row], cancelled > 0)
     });
     let expected = ExpectedWork::new(planned.collect());
-    let drained = cursor_at == last && acked == last;
+    let drained = facts.drained;
     let mut lines = vec![
         format!("tasks total={tasks} done={done} cancelled={cancelled}"),
         format!("events total={events} handled={handled} bound={bound}"),
@@ -277,11 +292,9 @@ pub fn report(root: &Path) -> Vec<String> {
             violations(&check_state(&snapshot)),
             violations(&check_end(&snapshot, &expected))
         ),
-        format!(
-            "~ tokens={tokens:?} traces={traces} appended={}",
-            ordinal(last, base)
-        ),
+        format!("~ tokens={tokens:?} traces={traces} appended={appended}"),
         format!("~ tasks={}", ids.join(",")),
+        facts.note,
     ];
     let mut judged = 9;
     if plan().models() {
