@@ -1,5 +1,5 @@
-//! `make` builds the root of a Tod host for the cases that run the binary `tod` under the library, and
-//! `dump` prints what a root holds.
+//! `make` builds the root of a Tod host for the cases that run the binary `tod` under the library, `dump`
+//! prints what a root holds, and `probe` runs one verb of the kernel on a root.
 //!
 //! The root comes from `tod::stores::create`, the wiring's own call. One commit then puts a scope with two
 //! source cursors, an hour-old pending event under each cursor, and a waiting task that owns an open wait
@@ -8,6 +8,17 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+
+use tod_core::ports::blob_store::InMemoryBlobStore;
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::compute::InMemoryCompute;
+use tod_core::ports::destination::InMemoryDestination;
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::InMemoryIntake;
+use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::sandbox::InMemorySandbox;
+use tod_core::ports::wiring::Ports;
 
 use tod_core::ports::record_store::{
     Expect, PageLimit, Record, RecordKind, RecordStore, Transaction, Versioned,
@@ -15,8 +26,11 @@ use tod_core::ports::record_store::{
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
     DeliveryKey, Event, EventId, EventKind, Scope, ScopeId, Serves, SourceCursor, SourceId, Task,
-    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
+    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
+use tod_core::verbs::Settlement;
+use tod_kernel::Kernel;
+use tod_store_sqlite::SqliteStore;
 
 const HOUR: u64 = 3_600_000;
 
@@ -166,4 +180,70 @@ fn integrity(file: &Path) -> String {
         Ok(rows) => rows.join("; "),
         Err(error) => format!("ERR {error}"),
     }
+}
+
+/// Runs one verb of the kernel on the root's record store and prints its answer, then the state of the
+/// fixture's task, wait and child and the handle's fault. The store's clock stands two hours ahead of the
+/// host's, so the fixture's wait is past its deadline of one hour. `verb` is `work` (the claimable tasks and
+/// due waits), `claim` (of the child), `settle` (the wait, as timed out), `cancel` or `reconcile` (of the
+/// task).
+pub fn probe(root: &Path, task: &str, verb: &str) {
+    let task: TaskId = task.parse().expect("a task id");
+    let ahead = || {
+        let host = tod_store_sqlite::system_clock();
+        Timestamp::from_millis(host.as_millis() + 2 * HOUR)
+    };
+    let opened = SqliteStore::open(&root.join(tod::stores::RECORDS), Arc::new(ahead));
+    let records = match opened {
+        Ok(records) => Arc::new(records),
+        Err(error) => return println!("open\tERR\t{error:?}"),
+    };
+    let compute = Arc::new(InMemoryCompute::default());
+    let ports = Ports {
+        record_store: records.clone(),
+        blob_store: Arc::new(InMemoryBlobStore::new()),
+        clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
+        entropy: Arc::new(InMemoryEntropy::new(0)),
+        intake: Arc::new(InMemoryIntake::new()),
+        destination: Arc::new(InMemoryDestination::new()),
+        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+        compute,
+        model_access: Arc::new(InMemoryModelAccess::default()),
+    };
+    let worker = WorkerId::mint(Timestamp::from_millis(0), 1).expect("a worker id");
+    let kernel = Kernel::new(ports, worker);
+    let scan = |kind| records.scan(kind).unwrap_or_default();
+    let tasks = scan(RecordKind::Task);
+    let child = tasks.iter().find_map(|row| match row.record() {
+        Record::Task(held) if held.parent_task == Some(task) => Some(held.id),
+        _ => None,
+    });
+    let wait = scan(RecordKind::Wait)
+        .iter()
+        .find_map(|row| match row.record() {
+            Record::Wait(held) if held.task == task => Some(held.correlation_id),
+            _ => None,
+        });
+    let answer = match (verb, child, wait) {
+        ("work", _, _) => format!("{:?}", kernel.next_work(PageLimit::MAX)),
+        ("claim", Some(child), _) => format!("{:?}", kernel.claim(child).map(|_| "a lease")),
+        ("settle", _, Some(wait)) => format!("{:?}", kernel.settle_wait(wait, Settlement::Timeout)),
+        ("cancel", _, _) => format!("{:?}", kernel.cancel_task(task)),
+        ("reconcile", _, _) => format!("{:?}", kernel.reconcile_task(task)),
+        _ => "no record for the verb".to_owned(),
+    };
+    println!("{verb}\t{answer}");
+    for row in scan(RecordKind::Task).iter().chain(&scan(RecordKind::Wait)) {
+        let state = match row.record() {
+            Record::Task(held) => format!("{:?}", held.state),
+            Record::Wait(held) => format!("{:?}", held.state),
+            _ => String::new(),
+        };
+        println!(
+            "state\t{:?}\t{state} at version {}",
+            row.record().key(),
+            row.version()
+        );
+    }
+    println!("fault\t{:?}", records.fault());
 }

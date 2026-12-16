@@ -366,6 +366,7 @@ dependencies = [
  "tod-core",
  "tod-destination-file",
  "tod-intake-spool",
+ "tod-kernel",
  "tod-store-sqlite",
 ]
 

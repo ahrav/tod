@@ -32,6 +32,10 @@ fn main() -> ExitCode {
             root::make(&PathBuf::from(dir));
             ExitCode::SUCCESS
         }
+        ["probe", dir, task, verb] => {
+            root::probe(&PathBuf::from(dir), task, verb);
+            ExitCode::SUCCESS
+        }
         ["dump", dir] => {
             root::dump(&PathBuf::from(dir));
             ExitCode::SUCCESS
@@ -40,7 +44,7 @@ fn main() -> ExitCode {
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
+                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | probe DIR TASK work|claim|settle|cancel|reconcile | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
             );
             ExitCode::from(2)
         }

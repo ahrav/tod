@@ -35,4 +35,5 @@ tod-blob-fs = { path = "../tod-blob-fs" }
 tod-core = { path = "../tod-core" }
 tod-destination-file = { path = "../tod-destination-file" }
 tod-intake-spool = { path = "../tod-intake-spool" }
+tod-kernel = { path = "../tod-kernel" }
 tod-store-sqlite = { path = "../tod-store-sqlite" }
