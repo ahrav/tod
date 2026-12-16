@@ -1,8 +1,7 @@
 # A put reads and rewrites a row only under its stored hash
 Area: Local blob store
 
-`put` reads and writes a payload's row through these two statements, which replace the two texts of
-`38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`:
+These two statements of `put` replace the two texts of `38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`:
 
 ```sql
 SELECT b.data=?2 FROM blob a, blob b WHERE a.hash=?1 AND b.id=a.id AND +b.hash=?1;
@@ -20,18 +19,18 @@ only where that row's stored hash is the payload's and its bytes differ. The eng
 table's row and compares the stored hash first, so a row of another stored hash has no bytes loaded; that order is
 the engine's code generator's, no document promises it, and the case of a row past the length limit holds it.
 
-Three answers change on a file whose hash index names, for the payload's hash, a row of another stored hash.
-Where that row holds another payload's bytes, the put rewrote them and answered `Ok`; where it holds the
-payload's own bytes, the put answered a repeat; where its bytes pass the connection's length limit, the put
-answered `Refused` at the step "probe for the payload" and left the handle usable. In each form the put now
-answers `Unavailable`, the handle is quarantined at the step "check the written payload", its connection changes
-no row, and the named row keeps its stored hash and its bytes. The second form fails on purpose: a row filed
-under the wrong key is damage, and a store that answers `Ok` over it hides the damage from the caller that could
-act on it. `get` of that hash still answers the bytes, since they hash to the key. One more damaged index moves
-its step, and no case holds it: where the index's entry for the payload's hash holds an id that the table does
-not hold, the put failed at the step "probe for the payload" with the engine's corruption error; now the probe
-answers no row, and the put takes the write lock and fails at the step "write the payload" with the same error,
-kind and quarantine.
+Three answers change on a file whose hash index names, for the payload's hash, a row of another stored hash. Where
+that row holds another payload's bytes, the put rewrote them and answered `Ok`; where it holds the payload's own
+bytes, the put answered a repeat; where its bytes pass the connection's length limit, the put answered `Refused` at
+the step "probe for the payload" and left the handle usable. In each form a put that reaches its second probe now
+answers `Unavailable` and quarantines the handle at the step "check the written payload", its connection changes no
+row, and the named row keeps its hash and its bytes. A `SQL_LENGTH` that admits the probe, not the upsert's 137 bytes,
+ends the put earlier, at the step "write the payload", with `Refused`, a usable handle and the row kept. The second
+form fails on purpose: a row filed under the wrong key is damage, and an `Ok` over it hides it from the caller that
+could act on it. `get` of that hash still answers the bytes, since they hash to the key. One more damaged index moves
+its step. Where the index's entry for the hash holds an id the table lacks, the put failed at the step "probe for the
+payload" with the engine's corruption error; now the probe answers no row and the put, under the write lock, fails at
+the step "write the payload" with that error, kind and quarantine, or under such a `SQL_LENGTH` with that `Refused`.
 
 The two landed entries keep their bytes, and these sentences of theirs narrow. In
 `38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`, its two statement texts give way to the two above.
