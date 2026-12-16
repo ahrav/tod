@@ -30,50 +30,50 @@
 # sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task failed I11.W5
 # at every seed 0 through 63, plus 177, 199, 1351 and 1497. This includes the starters below.
 # The K02 entries complete that replay set. PR 240 groups the failures by plant, case, id and fault words.
-2 # failed: K02
-5 # failed: K02
-8 # failed: K02
-11 # failed: K02
-12 # failed: K02
-13 # failed: K02
-14 # failed: K02
-16 # failed: K02
-19 # failed: K02
-20 # failed: K02
-21 # failed: K02
-22 # failed: K02
-23 # failed: K02
-24 # failed: K02
-26 # failed: K02
-28 # failed: K02
-29 # failed: K02
-30 # failed: K02
-32 # failed: K02
-33 # failed: K02
-34 # failed: K02; missing Unknown entry (K03), same case, I11.W6, duplicate,delay
-37 # failed: K02
-38 # failed: K02
-39 # failed: K02
-40 # failed: K02
-41 # failed: K02
-42 # failed: K02; missing Unknown entry (K03), same case, I11.W6, crash,duplicate,delay
-43 # failed: K02
-44 # failed: K02
-46 # failed: K02
-47 # failed: K02
-48 # failed: K02
-50 # failed: K02
-51 # failed: K02
-52 # failed: K02
-53 # failed: K02
-55 # failed: K02
-56 # failed: K02
-57 # failed: K02
-58 # failed: K02
-59 # failed: K02
-60 # failed: K02
-61 # failed: K02
-62 # failed: K02
+2 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+5 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+8 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+11 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+12 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+13 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+14 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+16 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+19 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+20 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+21 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+22 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+23 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+24 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+26 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+28 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+29 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+30 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+32 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+33 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+34 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; and I11.W6 with K03, its planted writer that puts no entry for an Unknown outcome, under the words duplicate,delay; the case passes at ceaa148c (ticket 194)
+37 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+38 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+39 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+40 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+41 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+42 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; and I11.W6 with K03, its planted writer that puts no entry for an Unknown outcome, under the words crash,duplicate,delay; the case passes at ceaa148c (ticket 194)
+43 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+44 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+46 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+47 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+48 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+50 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+51 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+52 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+53 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+55 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+56 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+57 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+58 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+59 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+60 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+61 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+62 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
