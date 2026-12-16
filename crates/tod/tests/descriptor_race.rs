@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{RwLock, mpsc};
 
@@ -33,6 +33,10 @@ fn baseline(arch: &str, result: Result<Vec<u32>, descriptors::Refusal>) -> Optio
     }
 }
 
+fn identity(file: &Metadata) -> (u64, u64, u64) {
+    (file.dev(), file.ino(), file.rdev())
+}
+
 #[test]
 fn an_unknown_architecture_refuses_the_baseline() {
     assert_eq!(
@@ -52,40 +56,41 @@ fn the_table_reads_beside_threads_that_open_and_close() {
     let mut differing = 0;
     let mut differed = None;
     let release = RwLock::new(());
-    let (before, after) = std::thread::scope(|scope| {
+    let pending = RwLock::new(());
+    let (before, after, reads) = std::thread::scope(|scope| {
         let _stop = Stop(&stop);
         let hold = release.write().unwrap();
         let (ready, descriptors) = mpsc::channel();
         for count in &opened {
             let stop = &stop;
-            let (release, ready) = (&release, ready.clone());
+            let (release, pending, ready) = (&release, &pending, ready.clone());
             scope.spawn(move || {
+                let mut unopened = Some(pending.read().unwrap());
                 let file = File::open("/dev/null").unwrap();
-                ready.send(file.as_raw_fd()).unwrap();
+                let held = (file.as_raw_fd(), identity(&file.metadata().unwrap()));
+                ready.send(held).unwrap();
                 drop(ready);
                 drop(release.read().unwrap());
                 drop(file);
                 while !stop.load(Ordering::Relaxed) {
                     drop(File::open("/dev/null").expect("an opener opens /dev/null"));
                     count.fetch_add(1, Ordering::Relaxed);
+                    drop(unopened.take());
                 }
             });
         }
         drop(ready);
         let held: Vec<_> = descriptors.into_iter().collect();
         assert_eq!(held.len(), OPENERS);
-        for fd in held {
-            assert_eq!(
-                std::fs::read_link(format!("/proc/thread-self/fd/{fd}"))
-                    .as_deref()
-                    .ok(),
-                Some(Path::new("/dev/null"))
-            );
+        for (fd, file) in held {
+            let entry = std::fs::metadata(format!("/proc/thread-self/fd/{fd}"));
+            assert_eq!(entry.as_ref().map(identity).ok(), Some(file));
         }
         assert_eq!(descriptors::inherited().as_ref(), Ok(&first));
         let before = opened.each_ref().map(|count| count.load(Ordering::Relaxed));
         drop(hold);
-        for _ in 0..READS {
+        let mut reads = 0;
+        while reads < READS || pending.try_write().is_err() {
             match descriptors::inherited() {
                 Ok(held) if held != first => {
                     differing += 1;
@@ -94,14 +99,15 @@ fn the_table_reads_beside_threads_that_open_and_close() {
                 Ok(_) => {}
                 Err(_) => refused += 1,
             }
+            reads += 1;
         }
         let after = opened.each_ref().map(|count| count.load(Ordering::Relaxed));
-        (before, after)
+        (before, after, reads)
     });
     assert_eq!(
         (refused, differing),
         (0, 0),
-        "of {READS} reads beside {OPENERS} opening threads; first {first:?}, differing {differed:?}"
+        "of {reads} reads beside {OPENERS} opening threads; first {first:?}, differing {differed:?}"
     );
     assert!(
         (0..OPENERS).all(|opener| after[opener] > before[opener]),
