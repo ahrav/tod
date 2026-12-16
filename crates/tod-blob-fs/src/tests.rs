@@ -3559,6 +3559,23 @@ mod first_use {
         pairs
     }
 
+    fn settings(store: &FsBlobStore, at: CompartmentId) -> (i64, bool) {
+        let close_checkpoint_off = store.lock().open[&at]
+            .connection
+            .db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+            .expect("read the checkpoint on close");
+        (
+            pragma(store, at, "wal_autocheckpoint"),
+            close_checkpoint_off,
+        )
+    }
+
+    fn threshold(connection: &mut Connection) {
+        connection
+            .pragma_update(None, "wal_autocheckpoint", 77)
+            .expect("set the automatic checkpoint's threshold");
+    }
+
     #[test]
     fn a_first_repeat_rests_on_rows_that_the_image_holds_and_commits_nothing() {
         let peer = peer(
@@ -3648,6 +3665,7 @@ mod first_use {
             let counts = Arc::new(Counts::default());
             let store = adopted(&peer, |connection| {
                 no_wait(connection);
+                threshold(connection);
                 counting(connection, &counts);
             });
             peer.connection
@@ -3675,11 +3693,21 @@ mod first_use {
                 None,
                 "{leg}: a busy step quarantines nothing"
             );
+            assert_eq!(
+                settings(&store, peer.at),
+                (77, false),
+                "{leg}: a busy step sets no setting"
+            );
             peer.connection
                 .execute_batch(end)
                 .expect("the peer ends its transaction");
             assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)), "{leg}");
             assert_eq!(log_len(&peer.path), 0, "{leg}: the log holds no byte");
+            assert_eq!(
+                settings(&store, peer.at),
+                (77, false),
+                "{leg}: a step that passed sets no setting"
+            );
             drop((store, peer.connection));
             peer.dir.finish();
         }
@@ -3761,11 +3789,13 @@ mod first_use {
         let armed = Arc::new(AtomicBool::new(false));
         let interrupt = Arc::clone(&armed);
         let store = adopted(&peer, |connection| {
+            threshold(connection);
             connection
                 .progress_handler(1, Some(move || interrupt.swap(false, Ordering::SeqCst)))
                 .expect("install the progress handler");
         });
         let before = snapshot(&peer.path);
+        assert_eq!(settings(&store, peer.at), (77, false));
         armed.store(true, Ordering::SeqCst);
         let error = store
             .put(peer.at, B)
@@ -3773,6 +3803,11 @@ mod first_use {
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         let fault = store.fault().expect("the handle is quarantined");
         assert_eq!(fault.step, "empty the compartment's log", "{fault}");
+        assert_eq!(
+            settings(&store, peer.at),
+            (77, true),
+            "a quarantining step turns the checkpoint on close off and sets no other setting"
+        );
         assert!(
             snapshot(&peer.path) == before,
             "the interrupted step copies no frame"
@@ -3870,6 +3905,11 @@ mod first_use {
             "the step waits the checkpoint out"
         );
         assert!(runs.load(Ordering::SeqCst) > 2, "the statement ran again");
+        assert_eq!(
+            timeouts.load(Ordering::SeqCst),
+            runs.load(Ordering::SeqCst) - 1,
+            "each answer with no frame count reads the timeout once"
+        );
         assert_eq!(store.fault(), None);
         assert_eq!(log_len(&path), 0, "the log holds no byte");
         assert_eq!(peer_busy, 1, "the peer's checkpoint ended at its reader");
@@ -4213,5 +4253,201 @@ mod first_use {
         assert_eq!(log_len(&peer.path), 0, "the step empties the log");
         drop((store, peer.connection));
         peer.dir.finish();
+    }
+
+    #[test]
+    fn a_nonzero_busy_timeout_bounds_the_wait_at_a_peers_checkpoint() {
+        const CEILING: usize = 64;
+        let mut peer = peer(
+            "a_nonzero_busy_timeout_bounds_the_wait",
+            85,
+            Durability::Full,
+        );
+        let counts = Arc::new(Counts::default());
+        let counted = Arc::clone(&counts);
+        let store = adopted(&peer, |connection| {
+            connection
+                .busy_timeout(Duration::from_millis(3))
+                .expect("set a busy timeout of 3 ms for the handle");
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    if checkpoint_statement(&context.action)
+                        && counted.checkpoints.fetch_add(1, Ordering::SeqCst) >= CEILING
+                    {
+                        return Authorization::Deny;
+                    }
+                    if matches!(context.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("busy_timeout"))
+                    {
+                        counted.timeouts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+        });
+        let store = Arc::new(store);
+        let reader = open_file(&peer.path).expect("open the peer's reader");
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM blob;")
+            .expect("hold a reader's snapshot");
+        insert(&peer.connection, b"the peer's payload C");
+        let (checkpoints, timeouts) = counts.read();
+        let (answers, answered) = mpsc::channel();
+        let (handle, at) = (Arc::clone(&store), peer.at);
+        peer.connection
+            .busy_handler(Some(move |_| {
+                let _ = answers.send((handle.put(at, B), handle.fault()));
+                false
+            }))
+            .expect("install the peer's busy handler");
+        let busy: i64 = peer
+            .connection
+            .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+            .expect("run the peer's checkpoint");
+        assert_eq!(busy, 1, "the peer's checkpoint ended at its reader");
+        let (first, fault) = answered
+            .try_recv()
+            .expect("the peer's checkpoint waited at its reader");
+        let error = first.expect_err("the wait ends at the busy timeout");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        assert_eq!(error.detail(), BUSY);
+        assert_eq!(fault, None, "a busy step quarantines nothing");
+        let (runs, reads) = counts.read();
+        let (runs, reads) = (runs - checkpoints, reads - timeouts);
+        assert!(
+            (1..=3).contains(&runs),
+            "a busy timeout of 3 ms and a pause of 1 ms start at most 3 runs: {runs}"
+        );
+        assert_eq!(
+            reads, runs,
+            "each answer with no frame count reads the timeout once"
+        );
+        reader
+            .execute_batch("COMMIT")
+            .expect("end the reader's snapshot");
+        assert_eq!(
+            store.put(at, B),
+            Ok(ContentHash::of(B)),
+            "the step runs again"
+        );
+        assert_eq!(log_len(&peer.path), 0, "the log holds no byte");
+        drop((store, reader, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
+    fn the_step_syncs_the_log_through_the_descriptor_it_opened_ahead_of_the_checkpoint() {
+        let peer = peer(
+            "the_step_syncs_the_log_through_the_descriptor",
+            86,
+            Durability::Full,
+        );
+        let log = sidecar(&peer.path, "-wal");
+        let aside = peer.dir.made_file(peer.dir.join("aside"));
+        let armed = Arc::new(AtomicBool::new(false));
+        let (moving, from, to) = (Arc::clone(&armed), log.clone(), aside.clone());
+        let store = adopted(&peer, |connection| {
+            no_wait(connection);
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    if checkpoint_statement(&context.action) && moving.swap(false, Ordering::SeqCst)
+                    {
+                        let _ = fs::rename(&from, &to);
+                    }
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+        });
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            store.put(peer.at, B),
+            Ok(ContentHash::of(B)),
+            "the step syncs the descriptor it opened while the log stood at its name"
+        );
+        assert!(
+            !armed.load(Ordering::SeqCst),
+            "the checkpoint statement compiled"
+        );
+        let moved = fs::symlink_metadata(&aside).expect("read the log at its new name");
+        assert_eq!(moved.len(), 0, "the step emptied the log it opened");
+        assert!(
+            fs::symlink_metadata(&log).is_err(),
+            "no later open made a log at the old name"
+        );
+        drop((store, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
+    fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
+        let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
+        let store = adopted(&peer, |connection| {
+            no_wait(connection);
+            threshold(connection);
+        });
+        let log = sidecar(&peer.path, "-wal");
+        let aside = peer.dir.made_file(peer.dir.join("aside"));
+        fs::rename(&log, &aside).expect("move the log's name aside");
+        std::os::unix::fs::symlink("/dev/zero", &log)
+            .expect("link the log's name to a device that reads a byte");
+        let put = store.put(peer.at, B);
+        fs::remove_file(&log).expect("remove the link");
+        let left = fs::symlink_metadata(&aside)
+            .expect("read the log at its new name")
+            .len();
+        fs::rename(&aside, &log).expect("restore the log's name");
+        let error = put.expect_err("a device refuses the sync");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        let fault = store
+            .fault()
+            .expect("a failed log sync quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            ("sync the compartment's log", ErrorClass::Io, 22),
+            "{fault}"
+        );
+        assert_eq!(left, 0, "the checkpoint ran ahead of the sync");
+        assert_eq!(
+            settings(&store, peer.at),
+            (77, true),
+            "a quarantining sync turns the checkpoint on close off"
+        );
+        drop((store, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
+    fn a_failed_sync_beside_an_empty_log_sets_no_setting() {
+        let at = compartment(88);
+        let (dir, root) = super::stored("a_failed_sync_beside_an_empty_log", at, STORED);
+        let path = root.join(crate::hex(at) + ".db");
+        let store = open(&root);
+        let mut connection = open_file(&path).expect("open the handle's connection");
+        threshold(&mut connection);
+        store.adopt(at, connection).expect("adopt the connection");
+        let log = sidecar(&path, "-wal");
+        assert_eq!(log_len(&path), 0, "the log holds no byte");
+        let aside = dir.made_file(dir.join("aside"));
+        fs::rename(&log, &aside).expect("move the log's name aside");
+        std::os::unix::fs::symlink("/dev/null", &log)
+            .expect("link the log's name to a device that reads no byte");
+        let put = store.put(at, STORED);
+        fs::remove_file(&log).expect("remove the link");
+        fs::rename(&aside, &log).expect("restore the log's name");
+        put.expect_err("a device refuses the sync");
+        let fault = store
+            .fault()
+            .expect("a failed log sync quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            ("sync the compartment's log", ErrorClass::Io, 22),
+            "{fault}"
+        );
+        assert_eq!(
+            settings(&store, at),
+            (77, false),
+            "beside an empty log a failed sync sets no setting"
+        );
+        drop(store);
+        dir.finish();
     }
 }
