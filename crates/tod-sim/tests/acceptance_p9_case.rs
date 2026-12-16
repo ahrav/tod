@@ -474,6 +474,13 @@ mod acceptance {
                 let blob = [(ContentHash::of(P3), Reply::Broken(blob_refused.clone()))];
                 let failed = call(RowFault::None, &blob, &ATLAS);
                 assert_eq!(failed, Err(RecordError::Port(blob_refused)));
+                let first_down = broken(PortErrorKind::Unavailable, "the first blob read fails");
+                let first = [
+                    (ContentHash::of(P1), Reply::Broken(first_down.clone())),
+                    (ContentHash::of(P3), Reply::Forbidden),
+                ];
+                let failed = call(RowFault::None, &first, &ATLAS);
+                assert_eq!(failed, Err(RecordError::Port(first_down)));
                 let quiet = [
                     (ContentHash::of(P1), Reply::Forbidden),
                     (ContentHash::of(P3), Reply::Forbidden),
@@ -801,6 +808,11 @@ mod acceptance {
                     (high, p1, Reply::Broken(down.clone())),
                 ];
                 assert_eq!(call(&first), Err(RecordError::Changed(H1.to_owned())));
+                let first = [
+                    (low, p1, Reply::Broken(down.clone())),
+                    (high, p1, Reply::Forbidden),
+                ];
+                assert_eq!(call(&first), Err(RecordError::Port(down.clone())));
                 let first = [
                     (low, p1, Reply::Broken(down.clone())),
                     (high, p1, Reply::Other),
