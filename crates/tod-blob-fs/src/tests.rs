@@ -1137,7 +1137,13 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
                 }),
                 _ => None,
             };
-            compiled.lock().expect("the route").extend(statement);
+            // A compile's first listed action names its statement in the record.
+            {
+                let mut route = compiled.lock().expect("the route");
+                if route.last().is_none_or(|last| *last == "ran") {
+                    route.extend(statement);
+                }
+            }
             if matches!(context.action, AuthAction::Transaction { operation } if operation == begin)
                 && begins.swap(false, Ordering::SeqCst)
             {
