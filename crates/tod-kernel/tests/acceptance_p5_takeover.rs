@@ -777,13 +777,11 @@ fn tool_wait_leg(seed: u64) {
     world.push(world.rig.ports.sandbox().finish(again, b"the job's result"));
     assert_eq!(
         fresh.did(),
-        PassKind::Idle,
-        "the parked run's lease still stands"
+        PassKind::Claimed,
+        "the parker claims its task under the lease its park kept"
     );
     assert_eq!(world.rig.wait(again).state, WaitState::Completed);
-    assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
-    world.at(world.expiry(task) + 1);
-    assert_eq!(fresh.did(), PassKind::Claimed);
+    assert_eq!(world.rig.task(task).0.state, TaskState::Running);
     assert_eq!(fresh.did(), PassKind::Started);
     assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));

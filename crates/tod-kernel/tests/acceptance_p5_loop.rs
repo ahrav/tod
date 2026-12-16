@@ -4337,5 +4337,295 @@ mod acceptance {
             );
             assert_eq!(fx.rig.operation(intent.id).receipt, Some(receipt));
         }
+
+        /// The store's clock moves by `step` ms ahead of the pass.
+        fn stepped(fx: &mut Fixture, step: u64) -> PassKind {
+            fx.at(fx.now() - START + step);
+            fx.did()
+        }
+
+        /// Each task registers `waits` waits and parks on its first run; its later runs finish.
+        fn parks_first(fx: &Fixture, seed: u64, waits: usize) {
+            let far = Timestamp::from_millis(START + 10 * LONG);
+            let first = Mutex::new(Vec::new());
+            fx.runner.on_submit(Box::new(move |task| {
+                let mut first = locked(&first);
+                if first.contains(&task) {
+                    return script::peer(finisher(), seed);
+                }
+                first.push(task);
+                let mut steps = vec![Step::Ask(RunRequest::WakeContext)];
+                for _ in 0..waits {
+                    steps.push(Step::Wait {
+                        deadline: far,
+                        in_step: false,
+                    });
+                }
+                steps.push(Step::Handle(StepEnd::Park));
+                script::peer(Role::once(steps), seed.wrapping_add(first.len() as u64))
+            }));
+        }
+
+        /// `to_park` leaves the first run ready to park on the next pass.
+        fn to_park(fx: &mut Fixture, step: u64, waits: usize) -> (TaskId, Vec<CorrelationId>) {
+            assert_eq!(stepped(fx, step), PassKind::Claimed);
+            assert_eq!(stepped(fx, step), PassKind::Started);
+            let task = fx.submits().last().expect("the run's submit").1;
+            assert_eq!(
+                turn(stepped(fx, step), RequestKind::WakeContext).refused,
+                None
+            );
+            for _ in 0..waits {
+                assert_eq!(
+                    turn(stepped(fx, step), RequestKind::RegisterWait).refused,
+                    None
+                );
+            }
+            let rows = fx
+                .rig
+                .observer()
+                .open_waits_of_task(task, None, PageLimit::MAX);
+            let open = rows
+                .unwrap()
+                .into_iter()
+                .map(|row| match row.into_record() {
+                    Record::Wait(wait) => wait.correlation_id,
+                    other => panic!("{other:?} among a task's open waits"),
+                });
+            (task, open.collect())
+        }
+
+        /// `finish` expects the worker to have claimed the task for a later run.
+        fn finish(fx: &mut Fixture, step: u64) {
+            assert_eq!(stepped(fx, step), PassKind::Started);
+            assert_eq!(
+                turn(stepped(fx, step), RequestKind::WakeContext).refused,
+                None
+            );
+            assert_eq!(stepped(fx, step), PassKind::Ended(EndCause::Finished));
+        }
+
+        /// A completion of `wait` arrives at the rig's source for the next take-in.
+        fn arrive(fx: &Fixture, key: &str, wait: CorrelationId) {
+            let done = arrival(key).with_correlation_id(wait);
+            fx.rig.ports.intake().push(&fx.rig.source, done);
+        }
+
+        fn parked(seed: u64, page: u64, step: u64) -> (Fixture, TaskId, CorrelationId) {
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            parks_first(&fx, seed, 1);
+            let task = fx.task("parked");
+            let (claimed, waits) = to_park(&mut fx, step, 1);
+            assert_eq!(claimed, task);
+            assert_eq!(stepped(&mut fx, step), PassKind::Ended(EndCause::Parked));
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Waiting);
+            (fx, task, waits[0])
+        }
+
+        /// The rig's kernel settles `wait` directly between worker passes.
+        fn settle(fx: &Fixture, key: &str, wait: CorrelationId) {
+            let event = fx.rig.take_in(arrival(key).with_correlation_id(wait));
+            let kernel = &fx.rig.kernel;
+            let settled = kernel.settle_wait(wait, Settlement::Completion(event));
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+        }
+
+        #[test]
+        fn worker_claims_a_task_it_parked_in_the_pass_that_settles_its_wait() {
+            let seed = tod_seed();
+            let name = "worker_claims_a_task_it_parked_in_the_pass_that_settles_its_wait";
+            let mut stream = Stream::new(seed, name);
+            let page = stream.between(2, 16);
+            let step = stream.between(50, 500);
+            let quiet = stream.between(1, 8);
+
+            let (mut fx, task, wait) = parked(seed, page, step);
+            let (key, kept) = (Key::Task(task), fx.rig.task(task).0);
+            let expiry = fx.expiry(task);
+            for n in 0..quiet {
+                assert_eq!(stepped(&mut fx, step), PassKind::Idle, "quiet pass {n}");
+            }
+            assert_eq!(fx.rig.task(task).0, kept, "the open wait keeps the task");
+            arrive(&fx, "done", wait);
+            let bound = LEASE_TERM_MS / step + 2;
+            let count = (1..=bound).find(|_| stepped(&mut fx, step) == PassKind::Claimed);
+            assert_eq!(count, Some(1), "passes from the arrival to the claim");
+            let claimed = fx.rig.task(task).0;
+            assert_eq!(claimed.state, TaskState::Running);
+            assert_eq!(claimed.lease_holder, kept.lease_holder, "the same holder");
+            let tokens = (kept.fencing_token.get(), claimed.fencing_token.get());
+            assert_eq!(tokens.1, tokens.0 + 1, "one grant");
+            assert!(fx.now() <= expiry, "the claim falls inside the kept lease");
+            assert_eq!(fx.rig.wait(wait).state, WaitState::Completed);
+            finish(&mut fx, step);
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Done);
+            let reads = fx.store.reads(&key);
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle);
+            assert_eq!(fx.store.reads(&key), reads, "the row is read no more");
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            parks_first(&fx, seed, 2);
+            let task = fx.task("settled-in-flight");
+            let (_, waits) = to_park(&mut fx, step, 2);
+            arrive(&fx, "first-done", waits[0]);
+            assert_eq!(fx.worker.take_in().settled, 1, "settled in flight");
+            assert_eq!(stepped(&mut fx, step), PassKind::Ended(EndCause::Parked));
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
+            assert_eq!(fx.rig.wait(waits[1]).state, WaitState::Open);
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
+
+            let (mut fx, task, wait) = parked(seed, page, step);
+            let expiry = fx.expiry(task);
+            arrive(&fx, "done", wait);
+            assert_eq!(fx.worker.take_in().settled, 1, "the caller's take-in");
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
+            fx.at(expiry - START);
+            assert!(!fx.listed(task), "the work queue waits for the expiry");
+            assert_eq!(fx.did(), PassKind::Claimed, "live at its expiry");
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
+        }
+
+        #[test]
+        fn worker_keeps_a_task_it_parked_across_a_busy_store() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "worker_keeps_a_task_it_parked_across_a_busy_store");
+            let page = stream.between(2, 16);
+            let step = stream.between(50, 500);
+            let busy = || {
+                let (mut fx, kept, wait) = parked(seed, page, step);
+                arrive(&fx, "done", wait);
+                assert_eq!(fx.worker.take_in().settled, 1, "the caller's take-in");
+                assert_eq!(fx.rig.task(kept).0.state, TaskState::Pending);
+                let second = fx.task("second");
+                let unclaimed = fx.rig.row(&Key::Task(second));
+                (fx, kept, second, unclaimed)
+            };
+
+            let (mut fx, kept, second, unclaimed) = busy();
+            let failing = (Key::Task(kept), PortErrorKind::Unavailable);
+            fx.store.fail_get_of(failing.0, failing.1);
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle, "a failed read");
+            assert_eq!(fx.store.ran().read_faults, 1, "the read failed");
+            assert_eq!(fx.rig.row(&Key::Task(second)), unclaimed, "no claim");
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(kept).0.state, TaskState::Running);
+            assert_eq!(fx.rig.task(second).0.state, TaskState::Pending);
+
+            let (mut fx, kept, second, _) = busy();
+            let store = fx.store.clone();
+            let handles: Vec<_> = (0..8).map(|_| fx.rig.worker_store()).collect();
+            fx.store.before_get(Key::Task(kept), move || {
+                for handle in handles {
+                    store.before_commit(bump_row(handle, Key::Task(kept)));
+                }
+            });
+            let attempts = fx.store.commit_attempts().len();
+            let (claimed, _) = to_park(&mut fx, step, 1);
+            let ran = fx.store.ran();
+            assert_eq!((ran.before_get, ran.before_commit), (1, 8), "each hook ran");
+            let tried = &fx.store.commit_attempts()[attempts..];
+            let conflict = Err(CommitError::Conflict(Key::Task(kept)));
+            let conflicts = tried.iter().filter(|tried| **tried == conflict).count();
+            assert_eq!(conflicts, 8, "a Contended claim: {tried:?}");
+            assert_eq!(claimed, second, "the pass claims the second task");
+            assert_eq!(fx.rig.task(kept).0.state, TaskState::Pending);
+            assert_eq!(stepped(&mut fx, step), PassKind::Ended(EndCause::Parked));
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(kept).0.state, TaskState::Running);
+
+            let (mut fx, kept, second, unclaimed) = busy();
+            let parked = fx.rig.task(kept).0;
+            let store = fx.store.clone();
+            fx.store.before_get(Key::Task(kept), move || {
+                store.lose_commit_reply_after(0);
+            });
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle, "a lost answer");
+            assert_eq!(fx.rig.row(&Key::Task(second)), unclaimed, "no claim");
+            let granted = fx.rig.task(kept).0;
+            let tokens = (parked.fencing_token.get(), granted.fencing_token.get());
+            assert_eq!(granted.state, TaskState::Running, "the grant applied");
+            assert_eq!(tokens.1, tokens.0 + 1, "one more grant");
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(second).0.state, TaskState::Running);
+            let token = fx.rig.task(kept).0.fencing_token;
+            assert_eq!(token, granted.fencing_token, "no second grant");
+        }
+
+        #[test]
+        fn task_outside_its_workers_kept_list_waits_for_the_expiry() {
+            let seed = tod_seed();
+            let name = "task_outside_its_workers_kept_list_waits_for_the_expiry";
+            let mut stream = Stream::new(seed, name);
+            let page = stream.between(2, 4);
+            let step = stream.between(20, 200);
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            parks_first(&fx, seed, 1);
+            for n in 0..=page {
+                fx.task(&format!("parked-{n}"));
+            }
+            let mut parks = Vec::new();
+            for _ in 0..=page {
+                let (task, waits) = to_park(&mut fx, step, 1);
+                assert_eq!(stepped(&mut fx, step), PassKind::Ended(EndCause::Parked));
+                parks.push((task, waits[0]));
+            }
+            for (n, &(_, wait)) in parks.iter().enumerate() {
+                settle(&fx, &format!("done-{n}"), wait);
+            }
+            for (n, &(task, _)) in parks.iter().enumerate().skip(1) {
+                assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+                assert_eq!(fx.rig.task(task).0.state, TaskState::Running, "park {n}");
+                finish(&mut fx, step);
+            }
+            let (first, _) = parks[0];
+            assert_eq!(fx.rig.task(first).0.state, TaskState::Pending);
+            let expiry = fx.expiry(first);
+            fx.at(expiry - START);
+            assert_eq!(fx.did(), PassKind::Idle, "the task parked first waits");
+            fx.at(expiry + 1 - START);
+            assert_eq!(fx.did(), PassKind::Claimed);
+            assert_eq!(fx.rig.task(first).0.state, TaskState::Running);
+
+            let (mut fx, task, _) = parked(seed, page, step);
+            let (key, expiry) = (Key::Task(task), fx.expiry(task));
+            let reads = fx.store.reads(&key);
+            fx.at(expiry + 1 - START);
+            assert_eq!(fx.did(), PassKind::Idle);
+            assert_eq!(fx.store.reads(&key), reads + 1, "one read past the expiry");
+            for _ in 0..3 {
+                assert_eq!(stepped(&mut fx, step), PassKind::Idle);
+            }
+            assert_eq!(fx.store.reads(&key), reads + 1, "no later read");
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Waiting);
+
+            let (mut fx, task, wait) = parked(seed, page, step);
+            let (key, expiry) = (Key::Task(task), fx.expiry(task));
+            let holder = fx.rig.task(task).0.lease_holder;
+            settle(&fx, "done", wait);
+            let other = fx.rig.other_worker();
+            fx.at(expiry - START);
+            assert_eq!(other.claim(task), Err(KernelError::LeaseHeld));
+            fx.at(expiry + 1 - START);
+            let lease = other.claim(task).unwrap();
+            let again = fx.rig.correlation();
+            let wait = wait_on(again, START + 10 * LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            other.commit_step(&lease, park).unwrap();
+            settle(&fx, "again", again);
+            let taken = fx.rig.task(task).0;
+            assert_eq!(taken.state, TaskState::Pending);
+            assert_ne!(taken.lease_holder, holder, "another worker holds the lease");
+            let (row, reads) = (fx.rig.row(&key), fx.store.reads(&key));
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle);
+            assert!(fx.now() <= fx.expiry(task), "the other lease is live");
+            assert_eq!(fx.store.reads(&key), reads + 1, "one read of the row");
+            assert_eq!(fx.rig.row(&key), row, "the row stands equal");
+            for _ in 0..3 {
+                assert_eq!(stepped(&mut fx, step), PassKind::Idle);
+            }
+            assert_eq!(fx.store.reads(&key), reads + 1, "no later read");
+        }
     }
 }
