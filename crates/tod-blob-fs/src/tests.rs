@@ -744,7 +744,11 @@ fn put_over_a_misindexed_row(
     let fault = store
         .fault()
         .expect("the failed check quarantines the handle");
-    assert_eq!(fault.step, "check the written payload", "{fault}");
+    assert_eq!(
+        (fault.step, fault.class, fault.code),
+        ("check the written payload", crate::ErrorClass::Other, 0),
+        "{fault}"
+    );
     {
         let state = store.lock();
         let connection = &state.open[&at].connection;
@@ -752,6 +756,11 @@ fn put_over_a_misindexed_row(
             (connection.total_changes(), connection.is_autocommit()),
             (before, true),
             "the put changed no row, inside its transaction or behind it, and ended its transaction"
+        );
+        let installed = connection.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH);
+        assert!(
+            length_limit.is_none_or(|limit| installed == Ok(limit)),
+            "the adopted connection keeps its length limit: {installed:?}"
         );
     }
     let row: (Vec<u8>, Vec<u8>) = open_file(&path)
@@ -810,6 +819,151 @@ fn a_put_over_a_hash_index_that_names_a_row_past_the_length_limit_fails_and_keep
     );
 }
 
+const TEXT_LIMIT: Option<(rusqlite::limits::Limit, i32)> =
+    Some((rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH, 85));
+const REFUSED_AT_THE_WRITE: (PortErrorKind, &str) = (
+    PortErrorKind::Refused,
+    "write the payload failed: other error, code 18",
+);
+
+/// `damage`, when supplied, must accept the ID from `misindex` as its sole parameter and affect exactly one row.
+fn put_that_ends_before_its_check(
+    name: &str,
+    damage: Option<&str>,
+    limit: Option<(rusqlite::limits::Limit, i32)>,
+    expected: (PortErrorKind, &str),
+    expected_fault: Option<(&str, crate::ErrorClass, i32)>,
+) {
+    use rusqlite::OptionalExtension;
+    let at = compartment(68);
+    let (dir, root) = stored(name, at, NAMED);
+    let path = open(&root).path(at);
+    let id = misindex(&path, NAMED, &ContentHash::of(b"other payload"), NAMED);
+    if let Some(sql) = damage {
+        let fixture = rusqlite::Connection::open(&path).expect("open the file for the fixture");
+        fixture
+            .execute_batch("PRAGMA writable_schema = ON; PRAGMA ignore_check_constraints = ON")
+            .expect("allow the damage");
+        assert_eq!(fixture.execute(sql, [id]).expect("damage the row"), 1);
+    }
+    let witness = || {
+        let connection = open_file(&path).expect("open the file");
+        let named: i64 = connection
+            .query_row(
+                "SELECT id FROM blob INDEXED BY sqlite_autoindex_blob_1 WHERE hash = ?1",
+                [&ContentHash::of(NAMED).as_bytes()[..]],
+                |row| row.get(0),
+            )
+            .expect("read the id that the hash index names");
+        let row: Option<(Vec<u8>, Vec<u8>)> = connection
+            .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .expect("read the row by its id");
+        (named, row)
+    };
+    let left = witness();
+    assert_eq!(left.0, id, "{name}: the hash index names the row");
+    let store = open(&root);
+    let connection = open_file(&path).expect("open the file");
+    let _: i64 = connection
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .expect("load the schema while the table's text fits the length limit");
+    if let Some((limit, value)) = limit {
+        connection.set_limit(limit, value).expect("lower a limit");
+    }
+    store.adopt(at, connection).expect("adopt the connection");
+    let before = store.lock().open[&at].connection.total_changes();
+    // A usable handle answers a second put as it answered the first.
+    let puts = if expected_fault.is_some() { 1 } else { 2 };
+    for attempt in 0..puts {
+        let error = store
+            .put(at, NAMED)
+            .expect_err("the put ends before its check");
+        assert_eq!(
+            (error.kind(), error.detail()),
+            expected,
+            "{name}: {attempt}"
+        );
+    }
+    assert_eq!(
+        store
+            .fault()
+            .map(|fault| (fault.step, fault.class, fault.code)),
+        expected_fault,
+        "{name}"
+    );
+    {
+        let state = store.lock();
+        let connection = &state.open[&at].connection;
+        assert_eq!(
+            (connection.total_changes(), connection.is_autocommit()),
+            (before, true),
+            "{name}: the put changed no row and ended its transaction"
+        );
+    }
+    assert_eq!(
+        witness(),
+        left,
+        "{name}: the index entry and the row stand as the fixture left them"
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_put_over_a_misindexed_row_under_a_text_limit_below_the_upsert_is_refused_at_the_write() {
+    put_that_ends_before_its_check(
+        "a_put_over_a_misindexed_row_under_a_text_limit",
+        None,
+        TEXT_LIMIT,
+        REFUSED_AT_THE_WRITE,
+        None,
+    );
+}
+
+const DANGLE: Option<&str> = Some("DELETE FROM blob WHERE id = ?1");
+
+#[test]
+fn a_put_over_a_hash_index_that_names_a_missing_row_fails_at_the_write() {
+    put_that_ends_before_its_check(
+        "a_put_over_a_missing_row",
+        DANGLE,
+        None,
+        (
+            PortErrorKind::Unavailable,
+            "write the payload failed: corrupt error, code 11",
+        ),
+        Some(("write the payload", crate::ErrorClass::Corrupt, 11)),
+    );
+}
+
+#[test]
+fn a_put_over_a_missing_row_under_a_text_limit_below_the_upsert_is_refused_at_the_write() {
+    put_that_ends_before_its_check(
+        "a_put_over_a_missing_row_under_a_text_limit",
+        DANGLE,
+        TEXT_LIMIT,
+        REFUSED_AT_THE_WRITE,
+        None,
+    );
+}
+
+#[test]
+fn a_put_over_a_misindexed_row_whose_hash_cell_passes_the_length_limit_is_refused_at_the_probe() {
+    put_that_ends_before_its_check(
+        "a_put_over_a_hash_cell_past_the_length_limit",
+        Some("UPDATE blob SET hash = zeroblob(2000) WHERE id = ?1"),
+        Some((rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)),
+        (
+            PortErrorKind::Refused,
+            "probe for the payload failed: other error, code 18",
+        ),
+        None,
+    );
+}
+
 #[test]
 fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
     use rusqlite::limits::Limit;
@@ -823,14 +977,21 @@ fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
         let _: i64 = connection
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
             .expect("load the schema while the table's text fits the length limit");
-        for (limit, value) in [
+        let limits = [
             (Limit::SQLITE_LIMIT_EXPR_DEPTH, 6),
             (Limit::SQLITE_LIMIT_FUNCTION_ARG, 1),
             (Limit::SQLITE_LIMIT_SQL_LENGTH, length),
-        ] {
+        ];
+        for (limit, value) in limits {
             connection.set_limit(limit, value).expect("lower a limit");
         }
         store.adopt(at, connection).expect("adopt the connection");
+        let installed = || {
+            let state = store.lock();
+            limits.map(|(limit, _)| state.open[&at].connection.limit(limit))
+        };
+        let lowered = limits.map(|(_, value)| Ok(value));
+        assert_eq!(installed(), lowered, "{length}: adoption keeps the limits");
         assert_eq!(store.put(at, payload), Ok(hash), "{length}: a repeat");
         assert_eq!(store.get(at, &hash), Ok(Some(payload.to_vec())), "{length}");
         if writes_new {
@@ -841,7 +1002,25 @@ fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
                 "a new payload"
             );
             assert_eq!(open(&root).get(at, &ContentHash::of(&new)), Ok(Some(new)));
+        } else {
+            let changes = || {
+                let state = store.lock();
+                let connection = &state.open[&at].connection;
+                (connection.total_changes(), connection.is_autocommit())
+            };
+            let before = changes();
+            let refused = store
+                .put(at, b"absent")
+                .expect_err("the upsert's text passes 85 bytes");
+            assert_eq!((refused.kind(), refused.detail()), REFUSED_AT_THE_WRITE);
+            assert_eq!(
+                changes(),
+                (before.0, true),
+                "the refused put changed no row"
+            );
+            assert_eq!(open(&root).get(at, &ContentHash::of(b"absent")), Ok(None));
         }
+        assert_eq!(installed(), lowered, "{length}: the leg keeps the limits");
         assert_eq!(store.fault(), None, "{length}");
         drop(store);
         dir.finish();
