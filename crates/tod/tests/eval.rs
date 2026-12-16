@@ -213,11 +213,9 @@ mod acceptance {
                     .starts_with("test result: ok. 1 passed; 0 failed;");
                 assert!(passed, "{run}: {}", seen.result);
                 assert_eq!(seen.out_verdicts, Vec::<String>::new(), "{run}");
-                assert_eq!(seen.err_verdicts, verdicts, "{run}");
-                assert!(
-                    seen.errors.iter().any(|line| line == summary),
-                    "{run}: {errors}"
-                );
+                let lines = verdicts.iter().chain([&summary]);
+                let written: String = lines.map(|line| format!("\n{line}\n")).collect();
+                assert_eq!(String::from_utf8_lossy(&child.stderr), written, "{run}");
             }
 
             #[test]
