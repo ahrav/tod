@@ -295,7 +295,7 @@ impl Store for Records {
             return if phase == "first" {
                 vec![Create, Op::Fill(900)]
             } else {
-                vec![Open, Put("r101"), Put("r102")]
+                vec![Open, Put("r7001"), Put("r7002")]
             };
         }
         if variant() == "rewrite" && phase == "first" {
@@ -597,7 +597,7 @@ impl Store for Spool {
             return if phase == "first" {
                 vec![Create, Op::Fill(900)]
             } else {
-                vec![Open, Put("a101"), Put("a102"), Put("k101")]
+                vec![Open, Put("a7001"), Put("a7002"), Put("k7001")]
             };
         }
         if variant() == "torn" && phase == "first" {
