@@ -1525,7 +1525,50 @@ const SHARED_OPERATION_SEED: u64 = 25;
 fn shared_operation(oracle: Oracle) -> Shown {
     let seed = seed_of(1, 3, SHARED_OPERATION_SEED);
     let (report, schedule) = shared_operation_at(oracle, seed);
-    passed(&report);
+    judge_shared_operation(seed, oracle, &report, &schedule)
+}
+
+/// The search form of the row of `shared_operation`. The premise: a passing run of a seed aimed at
+/// `request_effect` in which slot 1's nested step stores the one operation ahead of slot 0's first commit,
+/// slot 0 commits twice inside its mark, and episode 2 fires.
+#[test]
+fn a_shared_operation_s_conflict_earns_nothing_and_the_retry_counts_once_at_a_searched_seed() {
+    const SEARCH_BOUND: u64 = 4096;
+    for oracle in [Oracle::On, Oracle::Off] {
+        let shared = |seed: u64| {
+            let (report, schedule) = shared_operation_at(oracle, seed);
+            let reached = report.failure.is_none()
+                && schedule.nested
+                && schedule.stored.len() == 1
+                && schedule.commits.len() == 2
+                && fired(&report) == Some(2);
+            reached.then_some((report, schedule))
+        };
+        let premise =
+            "slot 1 stores the shared operation inside slot 0's request, and episode 2 fires";
+        let aimed = (SHARED_OPERATION_SEED..SEARCH_BOUND).step_by(64);
+        let (seed, (report, schedule)) = crate::search::first_seed(aimed, premise, shared);
+        let own = judge_shared_operation(seed, oracle, &report, &schedule);
+        assert!(
+            !own.armed && own.behind == 0,
+            "seed {seed}, {oracle:?}: the conflict on the shared id earns nothing: {own:?}"
+        );
+        assert_eq!(
+            (own.fired, own.counted),
+            (Some(2), 1),
+            "seed {seed}, {oracle:?}: the kernel's own commit fires the episode and counts once"
+        );
+    }
+}
+
+/// The assertions of `shared_operation` over one run at `seed`.
+fn judge_shared_operation(
+    seed: u64,
+    oracle: Oracle,
+    report: &Report,
+    schedule: &Schedule,
+) -> Shown {
+    passed(report);
     assert!(
         schedule.nested,
         "slot 1's step stores the operation inside slot 0's request, ahead of slot 0's first commit"
@@ -1568,7 +1611,7 @@ fn shared_operation(oracle: Oracle) -> Shown {
     let counted = counted.copied().unwrap_or(0);
     let behind = schedule.commits.get(1).map_or(counted, |retry| retry.2);
     shown(
-        &report,
+        report,
         witness::ROW_13_REQUEST_EFFECT,
         Some((*armed, behind)),
     )
