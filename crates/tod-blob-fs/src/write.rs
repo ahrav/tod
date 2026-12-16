@@ -1,10 +1,12 @@
 use std::fs::File;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, ffi, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::error::{Failure, Fault, settle, write_failure};
+use crate::error::{ErrorClass, Failure, Fault, settle, write_failure};
 use crate::file::sidecar;
 use crate::{Durability, FsBlobStore, State};
 
@@ -18,6 +20,8 @@ const BEGIN: &str = "begin the write";
 const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
 const RETIRE: &str = "close a connection left inside its transaction";
+const EMPTY: &str = "empty the compartment's log";
+const PAUSE: Duration = Duration::from_millis(1);
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -59,12 +63,15 @@ impl FsBlobStore {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
             if self.durability == Durability::Full {
-                File::open(sidecar(&self.path(compartment), "-wal"))
-                    .and_then(|log| log.sync_all())
-                    .map_err(|error| {
-                        Fault::io("sync the compartment's log", &error)
-                            .quarantine(PortErrorKind::Unavailable)
-                    })?;
+                let failed = |error: std::io::Error| {
+                    Fault::io("sync the compartment's log", &error)
+                        .quarantine(PortErrorKind::Unavailable)
+                };
+                let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
+                if log.metadata().map_err(failed)?.len() > 0 {
+                    empty(&entry.connection)?;
+                }
+                log.sync_all().map_err(failed)?;
             }
             entry.synced = true;
         }
@@ -104,6 +111,45 @@ impl FsBlobStore {
         }
         drop(guard);
         Ok(())
+    }
+}
+
+/// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
+fn empty(connection: &Connection) -> Result<(), Failure> {
+    let busy = Fault {
+        step: EMPTY,
+        class: ErrorClass::Busy,
+        code: ffi::SQLITE_BUSY,
+    };
+    let failed = |error: rusqlite::Error| {
+        let fault = Fault::engine(EMPTY, &error);
+        if fault.class == ErrorClass::Busy {
+            fault.usable()
+        } else {
+            fault.quarantine(PortErrorKind::Unavailable)
+        }
+    };
+    let began = Instant::now();
+    loop {
+        let answer: (i64, i64, i64) = connection
+            .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(failed)?;
+        match answer {
+            (0, 0, 0) => return Ok(()),
+            (1, -1, -1) => {}
+            (1, _, _) => return Err(busy.usable()),
+            _ => return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
+        }
+        let timeout: i64 = connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(failed)?;
+        let timeout = Duration::from_millis(u64::try_from(timeout).unwrap_or(0));
+        thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));
+        if began.elapsed() >= timeout {
+            return Err(busy.usable());
+        }
     }
 }
 

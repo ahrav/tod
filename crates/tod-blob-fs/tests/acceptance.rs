@@ -1146,6 +1146,75 @@ mod acceptance {
                 dir.finish();
             }
 
+            #[test]
+            fn a_first_put_after_a_kill_rests_on_rows_that_the_image_holds() {
+                const CASE: &str = "a_first_put_after_a_kill_rests_on_rows_that_the_image_holds";
+                let mut draws = Draws::new(18);
+                let [home] = draws.compartments::<1>();
+                let len = draws.within(16, 64);
+                let warm = draws.bytes(len);
+                let len = draws.within(100, 900);
+                let plan = KillPlan {
+                    home,
+                    warm,
+                    activations: vec![(2, draws.bytes(len))],
+                };
+                if role().as_deref() == Some("first-use") {
+                    killed_child(&child_dir().join("root"), &plan, 0);
+                }
+                let dir = fresh_case(CASE);
+                let root = made_store(&dir, dir.join("root"), &[plan.home]);
+                assert_eq!(
+                    create(&dir, &root).put(plan.home, &plan.warm),
+                    Ok(hash_of(&plan.warm))
+                );
+                let path = file_of(&root, plan.home);
+                let mut log_name = path.clone().into_os_string();
+                log_name.push("-wal");
+                let log = PathBuf::from(log_name);
+                let log_len = || fs::metadata(&log).map_or(0, |found| found.len());
+                let cut = log_len();
+                assert_eq!(cut, 0, "the creating handle's close left no log");
+                let bytes = &plan.activations[0].1;
+                let mut running = Running::start(CASE, &dir, "first-use", Stdio::piped());
+                let protocol = running.protocol();
+                protocol.expect("site 2", "the child's put behind its commit's frames");
+                running.child.kill().expect("kill the child");
+                let status = running.wait();
+                assert_eq!(status.signal(), Some(9), "the child died of signal 9");
+                protocol.finish(&running.what);
+                assert!(log_len() > cut, "the log holds the child's frames");
+                let store = open(&root);
+                assert_eq!(
+                    store.put(plan.home, bytes),
+                    Ok(hash_of(bytes)),
+                    "the put again"
+                );
+                let image = dir.made_dir(dir.join("image"));
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&image)
+                    .expect("make the image's directory");
+                dir.made_dir(&image);
+                let copy = dir.made_database(file_of(&image, plan.home));
+                owner_file(
+                    &copy,
+                    &fs::read(&path).expect("read the compartment's file"),
+                );
+                let mut frames = fs::read(&log).expect("read the log");
+                frames.truncate(usize::try_from(cut).expect("a length fits usize"));
+                let mut copy_log = copy.clone().into_os_string();
+                copy_log.push("-wal");
+                owner_file(Path::new(&copy_log), &frames);
+                assert_eq!(
+                    rows(&image, plan.home),
+                    model_rows([&plan.warm, bytes]),
+                    "the image holds the payload and the payload acknowledged before it"
+                );
+                drop(store);
+                dir.finish();
+            }
+
             fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
                 let mut entries = Vec::new();
                 let mut pending = vec![root.to_path_buf()];
