@@ -583,6 +583,18 @@ mod acceptance {
                     assert_eq!(recorded(&first, &replies, first_task), changed);
                     assert_eq!(recorded(&swapped, &replies, swapped_task), changed);
                 }
+                assert!(H1 < H3, "the address order of the goal and its peer");
+                for (goal, peer) in [(P3, P1), (P1, P3)] {
+                    let world = World::new(seed);
+                    let goal = one(&world.intake(vec![World::arrival("goal-1", goal)]));
+                    let task = world.bind(goal);
+                    let peer = World::arrival("step-1", peer).with_task(task);
+                    let peer = one(&world.intake(vec![peer]));
+                    let times = (world.event(goal).created_at, world.event(peer).created_at);
+                    assert_eq!(times.0, times.1, "two intake calls read one clock value");
+                    world.finish(task, vec![goal, peer]);
+                    assert_eq!(pinned_of(recorded(&world, &[], task)), [P1, P3]);
+                }
             }
 
             #[test]
