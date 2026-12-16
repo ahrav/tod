@@ -193,13 +193,12 @@ fn listed(
     read: impl Fn(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Replayed, Refusal> {
     let read = |path: &Path| read(path).map_err(failed(path));
-    let mut texts = Vec::new();
-    for (name, path) in cases(names.iter().map(|(name, path)| (name.as_str(), path))) {
-        let text = String::from_utf8(read(path)?);
-        texts.push((
-            name,
-            text.map_err(|_| failed(path)(ErrorKind::InvalidData.into()))?,
-        ));
+    let selected = cases(names.iter().map(|(name, path)| (name.as_str(), path)));
+    let mut texts = Vec::with_capacity(selected.len());
+    for (name, path) in selected {
+        let text = String::from_utf8(read(path)?)
+            .map_err(|_| Refusal::Path(path.clone(), ErrorKind::InvalidData))?;
+        texts.push((name, text));
     }
     let file = match memory {
         Memory::Reset => None,
