@@ -65,7 +65,7 @@ mod acceptance {
 
             use super::{SCRIPTED, dir};
 
-            const MEMORY: &[u8] = b"[\"nightly run of cedar: test export_csv fails\"]\n";
+            const MEMORY: &[u8] = b"[\"nightly run of cedar: test export_csv fails\"]";
 
             struct QuietIsNew;
 
