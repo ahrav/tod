@@ -846,16 +846,16 @@ fn put_that_ends_before_its_check(
             .expect("allow the damage");
         assert_eq!(fixture.execute(sql, [id]).expect("damage the row"), 1);
     }
-    let witness = || -> (i64, Option<(Vec<u8>, Vec<u8>)>) {
+    let witness = || {
         let connection = open_file(&path).expect("open the file");
-        let named = connection
+        let named: i64 = connection
             .query_row(
                 "SELECT id FROM blob INDEXED BY sqlite_autoindex_blob_1 WHERE hash = ?1",
                 [&ContentHash::of(NAMED).as_bytes()[..]],
                 |row| row.get(0),
             )
             .expect("read the id that the hash index names");
-        let row = connection
+        let row: Option<(Vec<u8>, Vec<u8>)> = connection
             .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
