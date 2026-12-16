@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use tod_core::records::ContentHash;
 
-use super::case::{Case, CaseId, CaseSet, Label, Split, Verdict};
+use super::case::{Case, CaseId, CaseSet, Label, Pin, Split, Verdict, pin};
 use super::interval::{self, Interval, RESAMPLES};
 use super::replay::{self, Changed, Outcome};
 use super::version::{self, Condition, DoNothing, Version};
@@ -39,6 +39,17 @@ pub enum Arm {
     Reference = 3,
     Replay = 4,
 }
+
+const _: () = {
+    let mut slot = 0;
+    while slot < ARMS.len() {
+        assert!(
+            ARMS[slot] as usize == slot,
+            "each arm stands at its own slot"
+        );
+        slot += 1;
+    }
+};
 
 /// The verdicts that the five arms stated on one replayable case, in the order of [`ARMS`], `None` where an
 /// arm stated none.
@@ -124,6 +135,9 @@ pub struct Paired {
     pub pairs: u64,
 }
 
+/// Each row uses the split's replayable case count (`cases - unreplayable`) as its denominator and stands only
+/// where its interval exists. `reading` is `Some` in a valid set, and `paired` is `Some` in a valid set with one
+/// changed field. The tally of an invalid set holds rows of the baselines alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tally {
     pub cases: usize,
@@ -150,7 +164,7 @@ pub struct Lists {
     pub regressed: Vec<Listed>,
 }
 
-/// Only the `dev` split names individual cases in the report.
+/// Only the `dev` split names individual cases in the report. `lists` is `Some` exactly where `tally.paired` is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dev {
     pub tally: Tally,
@@ -158,17 +172,69 @@ pub struct Dev {
 }
 
 /// A split's part is `Some` where the set holds a case of that split. `holdout` and `probe` are tallies alone,
-/// so the report's text and its debug form hold ids of `dev` cases alone.
+/// so the report's text and its debug form hold ids of `dev` cases alone. [`report`] and [`assemble`] make a
+/// report. Callers outside the rig have read-only access to its parts: `holdouts` returns its value by copy,
+/// and the other accessors borrow their data.
+///
+/// ```compile_fail,E0616
+/// fn edit(made: &mut tod_sim::eval::report::Report) {
+///     made.holdout = None;
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// use tod_sim::eval::report::Report;
+///
+/// fn copy(made: &Report) -> Report {
+///     Report { holdout: None, ..made.clone() }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Report {
-    pub validity: Validity,
-    pub design: Design,
-    pub change: Change,
-    pub holdouts: Holdouts,
-    pub dev: Option<Dev>,
-    pub holdout: Option<Tally>,
-    pub probe: Option<Tally>,
+    pub(super) validity: Validity,
+    pub(super) design: Design,
+    pub(super) change: Change,
+    pub(super) holdouts: Holdouts,
+    pub(super) dev: Option<Dev>,
+    pub(super) holdout: Option<Tally>,
+    pub(super) probe: Option<Tally>,
+}
+
+impl Report {
+    #[must_use]
+    pub const fn validity(&self) -> &Validity {
+        &self.validity
+    }
+
+    #[must_use]
+    pub const fn design(&self) -> &Design {
+        &self.design
+    }
+
+    #[must_use]
+    pub const fn change(&self) -> &Change {
+        &self.change
+    }
+
+    #[must_use]
+    pub const fn holdouts(&self) -> Holdouts {
+        self.holdouts
+    }
+
+    #[must_use]
+    pub const fn dev(&self) -> Option<&Dev> {
+        self.dev.as_ref()
+    }
+
+    #[must_use]
+    pub const fn holdout(&self) -> Option<&Tally> {
+        self.holdout.as_ref()
+    }
+
+    #[must_use]
+    pub const fn probe(&self) -> Option<&Tally> {
+        self.probe.as_ref()
+    }
 }
 
 /// The refusal of a set with a changed input holds that input's address alone.
@@ -193,7 +259,7 @@ pub fn passes(label: Label, verdict: Option<Verdict>) -> bool {
     verdict == Some(expected(label))
 }
 
-fn change(current: &version::Design, candidate: &version::Design) -> Change {
+fn change(current: &mut version::Design, candidate: &mut version::Design) -> Change {
     let version::Design {
         prompt,
         rule,
@@ -205,18 +271,19 @@ fn change(current: &version::Design, candidate: &version::Design) -> Change {
         model: model_to,
     } = candidate;
     let value = |field: &Option<String>| field.clone().unwrap_or_default();
-    let fields = [
+    let mut fields = [
         ("prompt", prompt, prompt_to),
         ("rule", rule, rule_to),
         ("model", model, model_to),
     ];
-    let mut changed = fields
-        .into_iter()
-        .map(|(name, from, to)| (name, value(from), value(to)))
-        .filter(|(_, from, to)| from != to);
+    for (_, from, to) in &mut fields {
+        from.take_if(|text| text.is_empty());
+        to.take_if(|text| text.is_empty());
+    }
+    let mut changed = fields.into_iter().filter(|(_, from, to)| from != to);
     match (changed.next(), changed.next()) {
         (None, _) => Change::None,
-        (Some((name, from, to)), None) => Change::One(name, from, to),
+        (Some((name, from, to)), None) => Change::One(name, value(from), value(to)),
         (Some(_), Some(_)) => Change::Several,
     }
 }
@@ -273,12 +340,15 @@ pub fn report(
                 Outcome::Refused(_) => {
                     unreachable!("the check of every pin refuses a changed input")
                 }
-                Outcome::Unreplayable(_) => replayable = false,
+                Outcome::Unreplayable(_) => {
+                    replayable = false;
+                    break;
+                }
             }
         }
         outcomes.push(replayable.then_some(said));
     }
-    Ok(assemble(set, design, &outcomes))
+    Ok(scored(set, design, &outcomes))
 }
 
 fn breaches(cases: &[(&Case, &Option<Outcomes>)]) -> Vec<Breach> {
@@ -315,23 +385,41 @@ fn listed(replayed: &[(&Case, &Outcomes)], positions: &[usize]) -> Vec<Listed> {
     positions.iter().map(list).collect()
 }
 
-/// `outcomes` contains one entry per case in `set` order, with `None` for each unreplayable case. Each row's
-/// interval is the suite interval of its arm over the split's replayable cases in id order at the design's seed.
+/// `outcomes` contains one entry per case in `set` order: `Some` for each replayable case and `None` for each
+/// unreplayable case. For rows with intervals, `interval::suite` computes each over the arm's results on the
+/// split's replayable cases using `design.seed`.
 ///
 /// # Panics
 ///
-/// `assemble` panics when the number of `outcomes` entries differs from the number of cases in `set`.
+/// `assemble` panics when the number of `outcomes` entries differs from the number of cases in `set`, when the
+/// design's `cases` differs from the set's digest or its `scorer`, `attempts` or `resamples` from [`SCORER`],
+/// [`ATTEMPTS`] and [`RESAMPLES`], when the set holds a changed input, and when an entry is `Some` for an
+/// unreplayable case or `None` for a replayable one.
 #[must_use]
 pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) -> Report {
     assert_eq!(outcomes.len(), set.cases().len(), "one outcome a case");
-    let change = change(&design.current, &design.candidate);
+    let constants = (design.scorer, design.attempts, design.resamples);
+    assert_eq!(design.cases, set.digest(), "the set's digest");
+    assert_eq!(constants, (SCORER, ATTEMPTS, RESAMPLES), "the constants");
+    if let Err(Changed { address, .. }) = replay::check(set) {
+        panic!("the changed input {address}");
+    }
+    for (case, said) in set.cases().iter().zip(outcomes) {
+        let replayable = matches!(pin(case), Pin::Replayable(_));
+        assert_eq!(said.is_some(), replayable, "outcomes follow the pins");
+    }
+    scored(set, design, outcomes)
+}
+
+fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> Report {
+    let change = change(&mut design.current, &mut design.candidate);
     let controlled = matches!(change, Change::One(..));
     let cases: Vec<_> = set.cases().iter().zip(outcomes).collect();
     let breaches = breaches(&cases);
     let valid = breaches.is_empty();
     let mut usable = true;
     let (mut dev, mut holdout, mut probe) = (None, None, None);
-    for (split, threshold) in SPLITS.into_iter().zip(design.thresholds) {
+    for (split, least) in SPLITS.into_iter().zip(design.thresholds) {
         let all: Vec<_> = cases
             .iter()
             .filter(|(case, _)| case.split() == split)
@@ -350,23 +438,25 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
                 .collect()
         });
         let count = |arm: Arm| suites[arm as usize].iter().filter(|[pass]| *pass).count();
-        let intervals = suites
-            .each_ref()
-            .map(|suite| interval::suite(suite, design.seed));
+        let of_version = |arm: Arm| matches!(arm, Arm::Current | Arm::Candidate);
+        let intervals: [Option<Interval>; 5] = std::array::from_fn(|slot| {
+            let shown = valid || !of_version(ARMS[slot]);
+            shown
+                .then(|| interval::suite(&suites[slot], design.seed))
+                .flatten()
+        });
         let [current, candidate, ..] = intervals;
         let (runs, replays) = (replayed.len() as u64, count(Arm::Replay) as u64);
         let marked = replayed.is_empty()
             || interval::inside(current, replays, runs)
             || interval::inside(candidate, replays, runs);
         usable &= !marked;
-        let of_version = |arm: Arm| matches!(arm, Arm::Current | Arm::Candidate);
         let rows: Vec<Row> = ARMS
             .into_iter()
             .zip(intervals)
-            .filter(|(arm, _)| valid || !of_version(*arm))
             .filter_map(|(arm, interval)| {
-                let read = threshold.filter(|_| !marked && of_version(arm));
-                let threshold = read.map(|least| interval::meets(interval, least));
+                let read = least.filter(|_| !marked && of_version(arm));
+                let threshold = read.map(|parts| interval::meets(interval, parts));
                 let passes = count(arm);
                 interval.map(|interval| Row {
                     arm,
@@ -386,7 +476,9 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
             Reading::NotDifferent
         });
         let [before, after, ..] = &suites;
-        let pairs = interval::pairs(before, after).filter(|_| valid && controlled);
+        let pairs = (valid && controlled)
+            .then(|| interval::pairs(before, after))
+            .flatten();
         let paired = pairs.as_ref().map(|pairs| Paired {
             wins: pairs.wins,
             losses: pairs.losses,
@@ -433,33 +525,40 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
 mod tests {
     use tod_core::records::ContentHash;
 
-    use super::{ATTEMPTS, Design, Paired, SCORER, assemble};
+    use super::{
+        ATTEMPTS, Arm, Breach, Breached, Design, Outcomes, Paired, SCORER, Validity, assemble,
+    };
     use crate::eval::case::{Case, CaseId, CaseSet, Label, Split, Verdict, hex};
     use crate::eval::interval::RESAMPLES;
     use crate::eval::render::text;
     use crate::eval::version;
 
-    #[test]
-    fn a_probe_split_with_one_loss_holds_its_counts_and_no_name() {
-        let bytes = b"quartz finding 01".to_vec();
-        let address = hex(ContentHash::of(&bytes).as_bytes());
-        let case = |id: &str| {
-            let id = CaseId::new(id).expect("a valid id");
-            let inputs = vec![(address.clone(), Some(bytes.clone()))];
-            let case = Case::new(id, Split::Probe, Label::Distinct, "quartz", inputs, None);
-            case.expect("a case")
-        };
-        let set = CaseSet::new(vec![case("quartz-01"), case("quartz-02")]).expect("a set");
-        let new = Some(Verdict::New);
-        let outcomes = [
-            Some([new, Some(Verdict::Quiet), None, new, None]),
-            Some([new, new, None, new, None]),
-        ];
+    const FINDING: &[u8] = b"quartz finding 01";
+    const NEW: Option<Verdict> = Some(Verdict::New);
+    const ONE_LOSS: [Option<Outcomes>; 2] = [
+        Some([NEW, Some(Verdict::Quiet), None, NEW, None]),
+        Some([NEW, NEW, None, NEW, None]),
+    ];
+
+    fn case(id: &str, bytes: Option<&[u8]>) -> Case {
+        let address = hex(ContentHash::of(FINDING).as_bytes());
+        let id = CaseId::new(id).expect("a valid id");
+        let inputs = vec![(address, bytes.map(<[u8]>::to_vec))];
+        let case = Case::new(id, Split::Probe, Label::Distinct, "quartz", inputs, None);
+        case.expect("a case")
+    }
+
+    fn quartz(first: Option<&[u8]>, second: Option<&[u8]>) -> CaseSet {
+        let cases = vec![case("quartz-01", first), case("quartz-02", second)];
+        CaseSet::new(cases).expect("a set")
+    }
+
+    fn design(set: &CaseSet) -> Design {
         let rule = |rule: &str| version::Design {
             rule: Some(rule.to_owned()),
             ..version::Design::default()
         };
-        let design = Design {
+        Design {
             cases: set.digest(),
             scorer: SCORER,
             attempts: ATTEMPTS,
@@ -468,8 +567,14 @@ mod tests {
             thresholds: [None; 3],
             current: rule("rule-1"),
             candidate: rule("rule-2"),
-        };
-        let made = assemble(&set, design, &outcomes);
+        }
+    }
+
+    #[test]
+    fn a_probe_split_with_one_loss_holds_its_counts_and_no_name() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let made = assemble(&set, design(&set), &ONE_LOSS);
+        assert!(matches!(made.validity, Validity::Valid { .. }));
         let probe = made.probe.as_ref().expect("the probe split");
         let paired = Paired {
             wins: 0,
@@ -483,9 +588,124 @@ mod tests {
         assert_eq!((made.dev.as_ref(), made.holdout.as_ref()), (None, None));
         let rendered = text(&made);
         assert!(rendered.contains("paired split=probe wins=0 losses=1 pairs=2\n"));
+        let address = hex(ContentHash::of(FINDING).as_bytes());
         for form in [format!("{probe:?}"), format!("{made:?}"), rendered] {
             assert!(!form.contains("quartz"), "{form}");
             assert!(!form.contains(&address), "{form}");
         }
+    }
+
+    #[test]
+    fn a_baseline_breach_on_a_probe_case_makes_the_set_invalid() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let edits = [
+            (Arm::DoNothing, NEW, Breached::DoNothingPassed),
+            (
+                Arm::Reference,
+                Some(Verdict::Quiet),
+                Breached::ReferenceFailed,
+            ),
+        ];
+        for (arm, said, kind) in edits {
+            let mut outcomes = ONE_LOSS;
+            if let Some(stated) = outcomes[0].as_mut() {
+                stated[arm as usize] = said;
+            }
+            let made = assemble(&set, design(&set), &outcomes);
+            let split = Split::Probe;
+            let breach = Breach {
+                kind,
+                split,
+                count: 1,
+            };
+            assert_eq!(made.validity, Validity::Invalid(vec![breach]));
+            let probe = made.probe.as_ref().expect("the probe split");
+            let arms: Vec<Arm> = probe.rows.iter().map(|row| row.arm).collect();
+            assert_eq!(arms, [Arm::DoNothing, Arm::Reference, Arm::Replay]);
+            assert_eq!((probe.reading, probe.paired), (None, None));
+        }
+    }
+
+    #[test]
+    fn an_absent_version_field_and_an_empty_one_give_one_report() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let reports = [None, Some(String::new())].map(|prompt| {
+            let mut design = design(&set);
+            design.candidate.prompt = prompt;
+            assemble(&set, design, &ONE_LOSS)
+        });
+        assert_eq!(reports[0], reports[1]);
+        assert_eq!(reports[1].design.candidate.prompt, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "one outcome a case")]
+    fn assemble_refuses_fewer_outcomes_than_cases() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let _ = assemble(&set, design(&set), &ONE_LOSS[..1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "one outcome a case")]
+    fn assemble_refuses_more_outcomes_than_cases() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let outcomes = [ONE_LOSS[0], ONE_LOSS[1], ONE_LOSS[1]];
+        let _ = assemble(&set, design(&set), &outcomes);
+    }
+
+    #[test]
+    #[should_panic(expected = "the set's digest")]
+    fn assemble_refuses_the_digest_of_another_set_of_the_same_size() {
+        let (set, other) = (
+            quartz(Some(FINDING), Some(FINDING)),
+            quartz(Some(FINDING), None),
+        );
+        let _ = assemble(&set, design(&other), &ONE_LOSS);
+    }
+
+    fn edited(edit: impl FnOnce(&mut Design)) {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let mut design = design(&set);
+        edit(&mut design);
+        let _ = assemble(&set, design, &ONE_LOSS);
+    }
+
+    #[test]
+    #[should_panic(expected = "the constants")]
+    fn assemble_refuses_another_scorer() {
+        edited(|design| design.scorer = "label-map/2");
+    }
+
+    #[test]
+    #[should_panic(expected = "the constants")]
+    fn assemble_refuses_another_count_of_attempts() {
+        edited(|design| design.attempts = 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "the constants")]
+    fn assemble_refuses_another_count_of_resamples() {
+        edited(|design| design.resamples = 1_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "the changed input")]
+    fn assemble_refuses_a_changed_input_behind_an_expired_one() {
+        let set = quartz(None, Some(b"quartz finding 02"));
+        let _ = assemble(&set, design(&set), &[None, ONE_LOSS[1]]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outcomes follow the pins")]
+    fn assemble_refuses_an_outcome_for_an_expired_case() {
+        let set = quartz(Some(FINDING), None);
+        let _ = assemble(&set, design(&set), &ONE_LOSS);
+    }
+
+    #[test]
+    #[should_panic(expected = "outcomes follow the pins")]
+    fn assemble_refuses_no_outcome_for_a_replayable_case() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let _ = assemble(&set, design(&set), &[ONE_LOSS[0], None]);
     }
 }

@@ -20,7 +20,9 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   counted as unreplayable in its split and reaches no version, and a split's five rows stand over one
   denominator, its replayable cases. Each suite stands in the order of its ids' bytes, since `CaseSet` holds
   its cases in that order whatever order they were handed over in: the order is the set's invariant, and the
-  report's code holds no order of its own.
+  report's code holds no order of its own. Each version runs as the caller hands it in, and the report owns no
+  state of a version: a difference between the two versions' rows reads as a difference of the versions where
+  the caller gives them no shared mutable state that moves a verdict.
 - **A changed input is a refusal, and no state of a report.** `report::report` calls `replay::check`, the check
   of every pin that the directory replay calls, before any version runs. A changed input ends the call with
   `report::Refused`, which holds the first changed input's address in id order alone: the changed case may
@@ -33,7 +35,11 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   an unreplayable case. It applies the pass rule itself. The report's function runs the five arms on every set
   and hands the assembler all five rows; it holds no stop on a baseline breach. Tests reach the two breaches
   by handing the assembler outcomes of their own, since no set's content reaches a breach under D8's rule. The
-  assembler panics where the outcomes and the set's cases differ in count.
+  assembler panics where the outcomes and the set's cases differ in count, where the design's `cases` differs
+  from the set's digest or its `scorer`, `attempts` or `resamples` from the rig's constants, where the set holds
+  a changed input (the panic names its address alone), and where an entry's presence differs from its case's
+  pin: `Some` for a replayable case and `None` for an unreplayable one. The report's function builds the design
+  and the outcomes from the set itself and hands them to the same scoring past these checks.
 - **The two breaches (D9, F4).** A set is invalid where, over every replayable case of every split, the
   do-nothing row passes a case (`do-nothing-passed`) or the reference fails one (`reference-failed`), and valid
   otherwise. An invalid report keeps the design, the thresholds, the two versions' fields, the change, the
@@ -47,12 +53,16 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
 - **The mark and its two causes (F4).** A split of a valid set is marked where it has no replayable case, or
   where the replay's rate lies inside the current's or the candidate's interval, by `interval::inside`, closed
   at both ends. The mark is judged whatever the change. A replay whose passes on a split equal a version's
-  passes lies inside that version's interval at every seed.
+  passes lies inside that version's interval at every seed. An absent interval counts as inside under D11, and
+  at one attempt a case a split's intervals exist for 1 to 1,000,000 replayable cases (`interval::MOST_RUNS`),
+  so a split with more replayable cases is marked and has no row; the count is over replayable cases, and the
+  set stays valid.
 - **The reading by precedence (F4).** A split's reading is the first that applies: `no-controlled-comparison`
   where the change is none or several; `not-usable` where the split is marked; `differs` where the two
   versions' intervals share no point, by `interval::differ`; `not-different` otherwise. The reading is never
-  taken from the two point rates or from the wins and losses. A marked split keeps its rows, its paired line
-  and its lists, and states neither a difference nor a threshold reading.
+  taken from the two point rates or from the wins and losses. A marked split keeps its rows whose interval
+  exists and, in a valid set under one changed field, its paired line and its lists; it states neither a
+  difference nor a threshold reading.
 - **`usable` (F4).** The first line of a valid set reads `usable=no` where any split is marked, whatever the
   change and whatever the readings, and `usable=yes` otherwise.
 - **The threshold reading (D11).** The design holds at most one threshold a split, in whole parts per million,
@@ -71,6 +81,8 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   reading.
 - **The derived change (D13).** The change is derived from the two versions' `prompt`, `rule` and `model`,
   where an absent field and an empty one are one value: none, one field with both values, or several. The
+  scoring writes an empty field of either version as an absent one before it compares them, so the report's
+  design holds one value for the two. The
   comparison destructures both `version::Design` values by field name, as `InMemoryModelAccess::call`
   destructures a request, so a field added to the design fails the build until it is compared. The change
   reads the designs alone and no outcome. Under none or several the report states no difference in any
@@ -87,9 +99,14 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
 - **The parts of `holdout` and `probe` hold counts alone (D14, R11).** Case names exist only in the part of the
   value that belongs to `dev`, `report::Dev`, whose lists name its cases. The parts of `holdout` and `probe`
   are `report::Tally`, which holds the counts, the rows, the reading and the paired counts, so neither the
-  text nor the value's debug form of a report that `report::assemble` made can hold the id of a reserved case.
-  `report::Report` is `#[non_exhaustive]`, so code outside the rig's crate obtains a report only from the
-  report's function or the assembler; its fields stay public for reading. No part holds an input's address,
+  text nor the value's debug form of a report that `report::assemble` made can hold the id of a reserved case
+  from the set's cases. The `version` lines and the `change` line print the two versions' `prompt`, `rule`
+  and `model` as the versions state them. A case id and an input's address share an alphabet (F1), so a
+  keeper who names a `dev` case by an input's address puts that string where ids stand; the report compares
+  no id with an address. The fields of `eval::report::Report` are private to the rig's `eval` module: code
+  outside it obtains a report only from the report's function or the assembler and reads each part through
+  an accessor that returns a copy or a shared reference, so no caller changes a part of a report the rig
+  made. No part holds an input's address,
   and a project's name stands in a report only inside the id of a `dev` case.
 - **The projects (D15).** A project with a `holdout` case and no `dev` case is held out whole, judged over the
   whole set, replayable or not. The `holdouts` line counts the projects held out whole, the `holdout` cases of

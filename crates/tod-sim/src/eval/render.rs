@@ -15,12 +15,21 @@
 //! split name=<split> cases=<n> unreplayable=<n> reading=<word>
 //! row split=<split> arm=<arm> passes=<k>/<n> interval=<lower>..<upper> threshold=<met|not-met>
 //! ```
+//!
+//! `usable=` stands on the first line of a valid set alone. `reading=` stands on the `split` lines of a valid
+//! set, and `threshold=` on the rows of `current` and `candidate` where the design holds a threshold for the
+//! split and the split is unmarked. A `prompt`, `rule`, `model` or verdict that is absent keeps its key with an
+//! empty value. Every `paired` line stands ahead of the first `split` line, and the `recovered` and `regressed`
+//! lines of `dev` stand behind its own `paired` line. Each value passes through the escape of the rig's
+//! `escape`, and each line ends in one line feed, the last too.
+//! `docs/decisions/231-the-report-s-states-and-what-each-withholds.md` states what each report state withholds.
 
 use std::fmt::Write;
 
 use super::case::{Split, Verdict, hex};
 use super::interval::MILLION;
-use super::report::{Arm, Breached, Change, Reading, Report, SPLITS, Tally, Validity};
+use super::report::{Arm, Breached, Change, Design, Reading, Report, SPLITS, Tally, Validity};
+use super::version;
 
 fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
@@ -72,6 +81,16 @@ pub fn text(report: &Report) -> String {
         holdout,
         probe,
     } = report;
+    let Design {
+        cases,
+        scorer,
+        attempts,
+        seed,
+        resamples,
+        thresholds,
+        current,
+        candidate,
+    } = design;
     let mut lines = Vec::new();
     let valid = match validity {
         Validity::Valid { usable: true } => "valid=yes usable=yes",
@@ -84,30 +103,31 @@ pub fn text(report: &Report) -> String {
         Change::Several => "uncontrolled",
     };
     lines.push(format!("report {valid} change={changed}"));
-    let (cases, scorer) = (hex(design.cases.as_bytes()), escape(design.scorer));
-    let (attempts, seed, resamples) = (design.attempts, design.seed, design.resamples);
+    let (cases, scorer) = (hex(cases.as_bytes()), escape(scorer));
     lines.push(format!(
         "design cases={cases} scorer={scorer} attempts={attempts} seed={seed} resamples={resamples}"
     ));
-    for (split, least) in SPLITS.into_iter().zip(design.thresholds) {
+    for (split, least) in SPLITS.into_iter().zip(*thresholds) {
         if let Some(least) = least {
             let (split, least) = (split.word(), bound(least));
             lines.push(format!("threshold split={split} least={least}"));
         }
     }
     let value = |field: &Option<String>| escape(field.as_deref().unwrap_or_default());
-    for (arm, version) in [
-        (Arm::Current, &design.current),
-        (Arm::Candidate, &design.candidate),
-    ] {
-        let (arm, prompt) = (arm_word(arm), value(&version.prompt));
-        let (rule, model) = (value(&version.rule), value(&version.model));
+    for (arm, version) in [(Arm::Current, current), (Arm::Candidate, candidate)] {
+        let version::Design {
+            prompt,
+            rule,
+            model,
+        } = version;
+        let (arm, prompt) = (arm_word(arm), value(prompt));
+        let (rule, model) = (value(rule), value(model));
         lines.push(format!(
             "version arm={arm} prompt={prompt} rule={rule} model={model}"
         ));
     }
     if let Change::One(field, from, to) = change {
-        let (from, to) = (escape(from), escape(to));
+        let (field, from, to) = (escape(field), escape(from), escape(to));
         lines.push(format!("change field={field} from={from} to={to}"));
     }
     lines.push(format!(
@@ -274,6 +294,16 @@ mod tests {
             r"change field=rule from=a\x20b to=a-b",
         ];
         assert_eq!(spaced, expected);
+        let versions = summary(
+            fields(Some("p one"), r, Some("m 1")),
+            fields(Some("p two"), r, Some("m\\2")),
+        );
+        let expected = [
+            "report valid=yes usable=yes change=uncontrolled",
+            r"version arm=current prompt=p\x20one rule=rule-1 model=m\x201",
+            r"version arm=candidate prompt=p\x20two rule=rule-1 model=m\x5c2",
+        ];
+        assert_eq!(versions, expected);
     }
 
     #[test]
@@ -283,6 +313,7 @@ mod tests {
             (" ", r"\x20"),
             ("\u{7f}", r"\x7f"),
             ("\n", r"\x0a"),
+            ("\0", r"\x00"),
             ("\\", r"\x5c"),
             ("\u{e9}", r"\xc3\xa9"),
             ("a=b", "a=b"),
@@ -290,6 +321,19 @@ mod tests {
         ];
         for (raw, escaped) in rows {
             assert_eq!(escape(raw), escaped, "{raw:?}");
+        }
+        for byte in 0x21..=0x7e_u8 {
+            let text = char::from(byte).to_string();
+            let printed = if byte == b'\\' {
+                r"\x5c".to_owned()
+            } else {
+                text.clone()
+            };
+            assert_eq!(escape(&text), printed, "byte {byte:#04x}");
+        }
+        for byte in (0x00..=0x20_u8).chain([0x7f]) {
+            let text = char::from(byte).to_string();
+            assert_eq!(escape(&text), format!("\\x{byte:02x}"), "byte {byte:#04x}");
         }
     }
 }
