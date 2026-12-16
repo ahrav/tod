@@ -832,7 +832,7 @@ fn put_that_ends_before_its_check(
     damage: Option<&str>,
     limit: Option<(rusqlite::limits::Limit, i32)>,
     expected: (PortErrorKind, &str),
-    expected_fault: Option<(&str, crate::ErrorClass)>,
+    expected_fault: Option<(&str, crate::ErrorClass, i32)>,
 ) {
     use rusqlite::OptionalExtension;
     let at = compartment(68);
@@ -846,16 +846,25 @@ fn put_that_ends_before_its_check(
             .expect("allow the damage");
         assert_eq!(fixture.execute(sql, [id]).expect("damage the row"), 1);
     }
-    let row = || -> Option<(Vec<u8>, Vec<u8>)> {
-        open_file(&path)
-            .expect("open the file")
+    let witness = || -> (i64, Option<(Vec<u8>, Vec<u8>)>) {
+        let connection = open_file(&path).expect("open the file");
+        let named = connection
+            .query_row(
+                "SELECT id FROM blob INDEXED BY sqlite_autoindex_blob_1 WHERE hash = ?1",
+                [&ContentHash::of(NAMED).as_bytes()[..]],
+                |row| row.get(0),
+            )
+            .expect("read the id that the hash index names");
+        let row = connection
             .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()
-            .expect("read the row by its id")
+            .expect("read the row by its id");
+        (named, row)
     };
-    let left = row();
+    let left = witness();
+    assert_eq!(left.0, id, "{name}: the hash index names the row");
     let store = open(&root);
     let connection = open_file(&path).expect("open the file");
     let _: i64 = connection
@@ -866,7 +875,9 @@ fn put_that_ends_before_its_check(
     }
     store.adopt(at, connection).expect("adopt the connection");
     let before = store.lock().open[&at].connection.total_changes();
-    for attempt in 0..=u8::from(expected_fault.is_none()) {
+    // A usable handle answers a second put as it answered the first.
+    let puts = if expected_fault.is_some() { 1 } else { 2 };
+    for attempt in 0..puts {
         let error = store
             .put(at, NAMED)
             .expect_err("the put ends before its check");
@@ -877,7 +888,9 @@ fn put_that_ends_before_its_check(
         );
     }
     assert_eq!(
-        store.fault().map(|fault| (fault.step, fault.class)),
+        store
+            .fault()
+            .map(|fault| (fault.step, fault.class, fault.code)),
         expected_fault,
         "{name}"
     );
@@ -890,7 +903,11 @@ fn put_that_ends_before_its_check(
             "{name}: the put changed no row and ended its transaction"
         );
     }
-    assert_eq!(row(), left, "{name}: the row stands as the fixture left it");
+    assert_eq!(
+        witness(),
+        left,
+        "{name}: the index entry and the row stand as the fixture left them"
+    );
     drop(store);
     dir.finish();
 }
@@ -918,7 +935,7 @@ fn a_put_over_a_hash_index_that_names_a_missing_row_fails_at_the_write() {
             PortErrorKind::Unavailable,
             "write the payload failed: corrupt error, code 11",
         ),
-        Some(("write the payload", crate::ErrorClass::Corrupt)),
+        Some(("write the payload", crate::ErrorClass::Corrupt, 11)),
     );
 }
 
@@ -986,10 +1003,22 @@ fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
             );
             assert_eq!(open(&root).get(at, &ContentHash::of(&new)), Ok(Some(new)));
         } else {
+            let changes = || {
+                let state = store.lock();
+                let connection = &state.open[&at].connection;
+                (connection.total_changes(), connection.is_autocommit())
+            };
+            let before = changes();
             let refused = store
                 .put(at, b"absent")
                 .expect_err("the upsert's text passes 85 bytes");
             assert_eq!((refused.kind(), refused.detail()), REFUSED_AT_THE_WRITE);
+            assert_eq!(
+                changes(),
+                (before.0, true),
+                "the refused put changed no row"
+            );
+            assert_eq!(open(&root).get(at, &ContentHash::of(b"absent")), Ok(None));
         }
         assert_eq!(installed(), lowered, "{length}: the leg keeps the limits");
         assert_eq!(store.fault(), None, "{length}");
