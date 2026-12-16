@@ -447,8 +447,9 @@ fn paused(root: &Path) -> String {
 /// case then gives `tod pause`, `tod resume` and `tod cancel` of the parked task, each first under a hold of
 /// the store's write lock and then with the lock free. For each command under a hold it prints the status,
 /// the time, the line on standard error, the store's digest before the hold, at the release and after it,
-/// and what `tod status` reads of the pause before the hold, behind the command and behind the release.
-/// The case fails where a command under a hold answers another status than 0.
+/// what `tod status` reads of the pause before the hold, behind the command and behind the release, and
+/// the blob store's count of rows before the hold and after the release. The case fails where a command
+/// under a hold answers another status than 0.
 pub fn operator_commands_under_a_held_lock() {
     let run = new_run();
     let shape = Shape {
@@ -466,7 +467,7 @@ pub fn operator_commands_under_a_held_lock() {
     let mut failed = 0;
     for word in ["pause", "resume", "cancel"] {
         let named = (word == "cancel").then_some(task.as_str());
-        let read = paused(&root);
+        let (read, blobs) = (paused(&root), hold::blob_rows(&root));
         let held = hold::hold(&root, lasts);
         let before = held.before;
         let (code, took, said) = command(&root, word, named);
@@ -476,11 +477,13 @@ pub fn operator_commands_under_a_held_lock() {
         println!(
             "under a hold of {} ms: tod {word} status {code:?} in {} ms, said {said:?}; digest before \
              {before}, at the release {at_release}, after {after}, unchanged {}; tod status read {read} \
-             before, {under} behind the command, {} behind the release",
+             before, {under} behind the command, {} behind the release; blob store rows {blobs} before, \
+             {} after",
             held_for.as_millis(),
             took.as_millis(),
             before == at_release && before == after,
-            paused(&root)
+            paused(&root),
+            hold::blob_rows(&root)
         );
         failed += usize::from(code != Some(0));
         let (code, took, said) = command(&root, word, named);
