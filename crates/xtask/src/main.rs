@@ -6,6 +6,7 @@ mod formal;
 mod kani;
 mod lanes;
 mod model;
+mod scaled;
 mod sensitivity;
 
 use std::process::ExitCode;
@@ -17,6 +18,7 @@ fn main() -> ExitCode {
         .collect();
     let status = match args.split_first() {
         Some((word, rest)) if word == "sensitivity" => sensitivity::main(rest),
+        Some((word, rest)) if word == "scaled" => scaled::main(rest),
         _ => formal::main(&args),
     };
     ExitCode::from(status)
