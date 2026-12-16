@@ -2401,17 +2401,29 @@ mod acceptance {
                 );
                 lost.push((id, receipt_of(id)));
             }
+            let ungranted = rig.leased_task(&format!("ungranted-{}", world.draw()));
             let [
                 (marked_reconciled, marked_reconciled_receipt),
                 (marked_receipted, marked_receipt),
                 (marked_swept, marked_swept_receipt),
-            ] = ["marked-reconciled", "marked-receipted", "marked-swept"].map(|tag| {
-                let id = world.intend(&held, home, world.effect(tag, &tracker()));
+                ungranted_reconciled,
+                ungranted_receipted,
+                ungranted_swept,
+            ] = [
+                (&held, "marked-reconciled"),
+                (&held, "marked-receipted"),
+                (&held, "marked-swept"),
+                (&ungranted, "ungranted-reconciled"),
+                (&ungranted, "ungranted-receipted"),
+                (&ungranted, "ungranted-swept"),
+            ]
+            .map(|(lease, tag)| {
+                let id = world.intend(lease, home, world.effect(tag, &tracker()));
                 let (ports, stopped) = rig.worker_ports();
                 stopped.records().kill_after(1);
                 let sender = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
                 assert_eq!(
-                    sender.dispatch(&held, id),
+                    sender.dispatch(lease, id),
                     Err(KernelError::Unavailable),
                     "{tag}: the send's outcome commit stops"
                 );
@@ -2425,6 +2437,12 @@ mod acceptance {
             });
             assert!(kernel.read(held.task, &private).is_ok());
             assert_eq!(world.facts(held.task), (true, true), "the task is held");
+            assert!(kernel.read(ungranted.task, &private).is_ok());
+            assert_eq!(
+                world.facts(ungranted.task),
+                (true, true),
+                "the second task is held"
+            );
             let clean = kernel.claim(world.clean_task()).unwrap();
             let blocked = world.intend(&clean, home, world.effect("blocked", &tracker()));
 
@@ -2436,6 +2454,46 @@ mod acceptance {
                 let call = || kernel.dispatch(lease, id);
                 assert_refused(observer, caller, &rig.destination, PUBLISH, call);
             }
+            let recovered = |(id, receipt): &(OperationId, Receipt), by: &str| {
+                let stored = rig.operation(*id);
+                assert_eq!(
+                    (stored.state, stored.receipt.as_ref()),
+                    (OperationState::Confirmed, Some(receipt)),
+                    "{by} confirms a held task's Dispatched operation with its issued receipt while the scope lacks the grant"
+                );
+            };
+            let ungranted_from = rig.destination.log().len();
+            assert_eq!(
+                kernel.reconcile(ungranted_reconciled.0),
+                Ok(OperationState::Confirmed),
+                "a reconcile of a held Dispatched operation needs no publishing grant"
+            );
+            recovered(&ungranted_reconciled, "a reconcile");
+            assert_eq!(
+                kernel.record_receipt(ungranted_receipted.0, ungranted_receipted.1.clone()),
+                Ok(OperationState::Confirmed),
+                "a receipt of a held Dispatched operation needs no publishing grant"
+            );
+            recovered(&ungranted_receipted, "a receipt");
+            assert_eq!(
+                rig.operation(ungranted_swept.0).state,
+                OperationState::Dispatched,
+                "the ungranted sweep's row is open"
+            );
+            assert_eq!(kernel.reconcile_task(ungranted.task), Ok(()));
+            recovered(&ungranted_swept, "the sweep");
+            let asked: Vec<_> = rig.destination.log()[ungranted_from..]
+                .iter()
+                .map(|call| (call.verb, call.operation))
+                .collect();
+            assert_eq!(
+                asked,
+                [
+                    ("lookup", ungranted_reconciled.0),
+                    ("lookup", ungranted_swept.0)
+                ],
+                "the three recoveries look up the reconciled and the swept operation once each and send nothing"
+            );
             world.put_scope(rig.scope, None, &reads, true);
             let lifted = kernel.dispatch(&clean, blocked);
             assert_eq!(
