@@ -124,12 +124,14 @@ pub fn play(root: &Path) -> ! {
             }
         };
         let retool = std::env::var(RETOOL).is_ok_and(|set| !set.is_empty());
-        let settled = context
-            .waits
-            .iter()
-            .find(|call| call.state != WaitState::Open);
-        match settled.or(context.waits.first()) {
+        // A call whose wait timed out or was cancelled is made again as a new call.
+        let state = |state| context.waits.iter().find(|call| call.state == state);
+        match state(WaitState::Completed).or(state(WaitState::Open)) {
             None => {
+                if !context.waits.is_empty() {
+                    let states: Vec<_> = context.waits.iter().map(|call| call.state).collect();
+                    note(root, &format!("calling again behind {states:?}"));
+                }
                 if agent {
                     model_turn(1);
                 }
