@@ -1,5 +1,5 @@
-//! A replay hands a version under test the pinned inputs of one case, and a directory replay runs a version
-//! only after every case of the directory is read and every pin is checked.
+//! A replay hands a version under test the pinned inputs of one replayable case, and a directory replay runs a
+//! version only after every case of the directory is read and every pin is checked.
 
 use std::fmt;
 use std::fs;
@@ -38,7 +38,7 @@ pub struct Changed {
 /// # Errors
 ///
 /// `check` stops at the first case in set order with a changed input and returns its case ID and the input's
-/// address. A case whose only fault is an expired input passes.
+/// address. For a case whose only fault is an expired input, `check` continues to the next case.
 pub fn check(set: &CaseSet) -> Result<(), Changed> {
     set.cases().iter().try_for_each(|case| match pin(case) {
         Pin::Refused(address) => Err(Changed {
@@ -94,8 +94,7 @@ fn id(name: &str) -> Option<&str> {
     name.strip_suffix(".json").filter(|_| name != MEMORY_FILE)
 }
 
-/// `cases` reserves `memory.json` for memory data and sorts the selected case files by case ID (the filename
-/// stem).
+/// `cases` reserves `memory.json` for memory data.
 #[must_use]
 fn cases<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Vec<(&'a str, T)> {
     let mut cases: Vec<_> = entries
@@ -106,8 +105,8 @@ fn cases<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Vec<(&'a str
     cases
 }
 
-/// `judged` equals the number of `lines`. A case whose version states `None` adds to `cases` alone, and a case
-/// with an expired input adds to `cases` and `unreplayable`.
+/// `directory` returns `judged` equal to the number of `lines`. A case whose version states `None` adds to
+/// `cases` alone, and a case with an expired input adds to `cases` and `unreplayable`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Replayed {
     pub lines: Vec<String>,
@@ -217,14 +216,12 @@ fn listed(
     directory(&entries, file.as_deref(), memory, version)
 }
 
-/// The returned verdict line ends at its closing brace, and the caller writes the line ends.
 #[must_use]
 fn line(case: &CaseId, verdict: Verdict) -> String {
     let (case, verdict) = (case.as_str(), verdict.word());
     format!(r#"tod-verdict {{"case": "{case}", "verdict": "{verdict}"}}"#)
 }
 
-/// The returned summary line ends at the `unreplayable` count, and the caller writes the line ends.
 #[must_use]
 pub fn summary(dir: &Path, memory: Memory, replayed: &Replayed) -> String {
     let Replayed {
