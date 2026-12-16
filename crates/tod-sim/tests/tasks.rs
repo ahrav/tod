@@ -142,14 +142,14 @@ mod plan {
             ..crate::ALL_WORDS_SHAPE
         };
         let shapes = [
-            (I2_SHAPE, I2),
-            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS),
-            (by_cohort, "plan::early_first_by_cohort"),
-            (waits::I3_SHAPE, waits::I3),
-            (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
-            (waits::I6_STALE_SHAPE, waits::I6_STALE),
+            (I2_SHAPE, I2, Some(2), Some(1)),
+            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS, Some(2), Some(1)),
+            (by_cohort, "plan::early_first_by_cohort", Some(2), Some(1)),
+            (waits::I3_SHAPE, waits::I3, None, None),
+            (waits::I6_CRASH_SHAPE, waits::I6_CRASH, None, None),
+            (waits::I6_STALE_SHAPE, waits::I6_STALE, None, Some(1)),
         ];
-        for (shape, case) in shapes {
+        for (shape, case, goal_tasks, cancel_set) in shapes {
             let mut forced_rows = BTreeSet::new();
             for seed in 0..64 {
                 let plan = TaskPlan::new(&shape, case, seed);
@@ -242,9 +242,15 @@ mod plan {
                     if shape.goal_pair { 2 } else { 0 },
                     "{at}"
                 );
+                if let Some(stated) = goal_tasks {
+                    assert_eq!(goals.clone().count(), stated, "{at}: goal-serving tasks");
+                }
                 assert!(goals.clone().all(|task| !task.cancelled), "{at}");
                 let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
                 assert_eq!(cancelled, usize::from(shape.cancel), "{at}");
+                if let Some(stated) = cancel_set {
+                    assert_eq!(cancelled, stated, "{at}: cancelled tasks");
+                }
             }
             let expected_rows: BTreeSet<bool> = match shape.waits.early_first {
                 true if shape.profile.all_words => [true].into(),
