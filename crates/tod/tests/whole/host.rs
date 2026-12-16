@@ -16,7 +16,7 @@ use tod_core::ports::record_store::{PageLimit, Record, RecordKind, RecordStore, 
 use tod_core::ports::runner::Runner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{DeliveryId, EventKind, EventStatus, TaskState};
+use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, TaskState};
 use tod_destination_file::FileDestination;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{PassKind, RunLimits, Worker};
@@ -40,7 +40,9 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|text| text.parse().ok())
 }
 
-fn settled(store: &dyn RecordStore) -> bool {
+/// A root with a cancelled task is settled once the cursor stands at the spool's last position, so each
+/// completion the producer appended has been taken in.
+fn settled(store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
     let Ok(tasks) = store.scan(RecordKind::Task) else {
         return false;
     };
@@ -56,7 +58,15 @@ fn settled(store: &dyn RecordStore) -> bool {
     let arrivals = if waits() { 2 * goals() } else { goals() };
     let ended = tasks.len() == goals() && tasks.iter().all(done);
     let taken = events.len() == arrivals && events.iter().all(handled);
-    ended && (taken || tasks.iter().any(cancelled))
+    let drained = || {
+        let cursor = store.get(&Key::SourceCursor(source())).ok().flatten();
+        let at = cursor.and_then(|row| match row.record() {
+            Record::SourceCursor(cursor) => Some(cursor.position),
+            _ => None,
+        });
+        at.is_some() && at == spool.last(&source()).ok()
+    };
+    ended && (taken || (tasks.iter().any(cancelled) && drained()))
 }
 
 /// Appends one completion to the spool for each stored wait whose completion's delivery key has no stored
@@ -183,7 +193,8 @@ pub fn run(root: &Path) -> i32 {
         if waits() {
             scope.spawn(|| produce(root, &records, &stop));
         }
-        let status = step(&mut worker, records.as_ref(), started, limit);
+        let watch = IntakeSpool::open(&root.join(SPOOL)).expect("the watcher's spool handle opens");
+        let status = step(&mut worker, records.as_ref(), &watch, started, limit);
         stop.store(true, Ordering::Relaxed);
         drop(worker);
         status
@@ -210,7 +221,13 @@ fn stored_states(records: &dyn RecordStore) -> String {
     states.join(", ")
 }
 
-fn step(worker: &mut Worker, records: &dyn RecordStore, started: Instant, limit: Duration) -> i32 {
+fn step(
+    worker: &mut Worker,
+    records: &dyn RecordStore,
+    spool: &IntakeSpool,
+    started: Instant,
+    limit: Duration,
+) -> i32 {
     let mut last = None;
     let mut stored = String::new();
     loop {
@@ -234,7 +251,7 @@ fn step(worker: &mut Worker, records: &dyn RecordStore, started: Instant, limit:
             last = Some(pass.did.clone());
         }
         let resting = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
-        if matches!(pass.did, PassKind::Idle | PassKind::Ended(_)) && settled(records) {
+        if matches!(pass.did, PassKind::Idle | PassKind::Ended(_)) && settled(records, spool) {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             return 0;
         }

@@ -28,6 +28,7 @@ pub const LIMIT_MS: &str = "TOD_WHOLE_LIMIT_MS";
 pub const GOALS: &str = "TOD_WHOLE_GOALS";
 pub const PLAN: &str = "TOD_WHOLE_PLAN";
 pub const CLAIM_WOKEN: &str = "TOD_WHOLE_CLAIM_WOKEN";
+pub const FEED: &str = "TOD_WHOLE_FEED";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
@@ -46,6 +47,11 @@ fn number(name: &str) -> Option<usize> {
 
 pub fn goals() -> usize {
     number(GOALS).unwrap_or(1)
+}
+
+/// The count of goals that the `feed` role appends while the hosts run, at most `goals()`.
+pub fn fed() -> usize {
+    number(FEED).unwrap_or(0).min(goals())
 }
 
 pub fn waits() -> bool {
@@ -540,6 +546,14 @@ fn hosts_started_together_settle_one_root() {
                     }
                     let root = scratch(&run, &format!("race-{at:03}"), shape);
                     let ends: Vec<HostEnd> = std::thread::scope(|hosts| {
+                        if fed() > 0 {
+                            let root = &root;
+                            hosts.spawn(move || {
+                                let err = File::create(root.join("feed.err")).expect("the feeder's log");
+                                let fed = role(root, "feed", shape).stderr(err).status();
+                                assert!(fed.is_ok_and(|status| status.success()), "the feeder ends");
+                            });
+                        }
                         let started: Vec<_> = (0..RACERS)
                             .map(|nth| {
                                 let root = &root;
@@ -580,10 +594,107 @@ fn hosts_started_together_settle_one_root() {
     assert_eq!(failed, 0, "every raced root ends in the clean run's state");
 }
 
+/// SplitMix64 over `state`.
+fn draw(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Each root takes `RACERS` slots. A slot's first host is killed after a drawn delay of up to 3,000 ms, its
+/// second after a drawn delay of up to 8,000 ms, and its third runs until the root is settled. `TOD_SEED`
+/// seeds the delays, 0 when unset.
+fn hosts_killed_at_drawn_times_settle_one_root() {
+    let run = new_run();
+    let shape = Shape::of_env();
+    let roots = number(RACES).unwrap_or(8);
+    let seed = number("TOD_SEED").unwrap_or(0) as u64;
+    let next = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst);
+                    if at >= roots {
+                        return;
+                    }
+                    let root = scratch(&run, &format!("drawn-{at:03}"), shape);
+                    let ends: Vec<Vec<HostEnd>> = std::thread::scope(|hosts| {
+                        if fed() > 0 {
+                            let root = &root;
+                            hosts.spawn(move || {
+                                let err = File::create(root.join("feed.err")).expect("the feeder's log");
+                                let fed = role(root, "feed", shape).stderr(err).status();
+                                assert!(fed.is_ok_and(|status| status.success()), "the feeder ends");
+                            });
+                        }
+                        let slots: Vec<_> = (0..RACERS)
+                            .map(|slot| {
+                                let root = &root;
+                                hosts.spawn(move || {
+                                    let mut state = seed ^ ((at as u64) << 32) ^ ((slot as u64) << 16);
+                                    let delays = [draw(&mut state) % 3_000, draw(&mut state) % 8_000];
+                                    let mut ends = Vec::new();
+                                    for (nth, millis) in delays.into_iter().enumerate() {
+                                        let cut = Cut::After(Duration::from_millis(millis));
+                                        let tag = format!("slot-{slot}-{nth}");
+                                        let none = &mut (None, Vec::new());
+                                        ends.push(run_host(root, shape, &cut, &tag, none));
+                                    }
+                                    let tag = format!("slot-{slot}-last");
+                                    let none = &mut (None, Vec::new());
+                                    ends.push(run_host(root, shape, &Cut::None, &tag, none));
+                                    ends
+                                })
+                            })
+                            .collect();
+                        slots
+                            .into_iter()
+                            .map(|slot| slot.join().expect("a slot's thread"))
+                            .collect()
+                    });
+                    let mut differing = differences(&report(&root, shape), &shape.settled());
+                    let last: Vec<_> = ends.iter().filter_map(|slot| slot.last()).collect();
+                    if last.iter().any(|end| end.code != Some(0)) {
+                        differing.insert(0, "a last host's status".to_owned());
+                    }
+                    let kills = ends.iter().flatten().filter(|end| end.signal.is_some()).count();
+                    let orphans = standing_peers(&root, Duration::from_secs(5));
+                    let took = last.iter().map(|end| end.took.as_millis()).max();
+                    let same = differing.is_empty() && orphans == 0;
+                    failed.fetch_add(usize::from(!same), Ordering::SeqCst);
+                    let verdict = if same {
+                        "same".to_owned()
+                    } else {
+                        format!("DIFFERS {differing:?}")
+                    };
+                    println!(
+                        "drawn {at:03}: {kills} kills, last hosts up to {took:?} ms, orphans {orphans}: {verdict}"
+                    );
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner();
+    println!(
+        "drawn kills of {shape:?}, seed {seed}: {roots} roots, {failed} differ, under {run:?}"
+    );
+    assert_eq!(failed, 0, "every root ends in the clean run's state");
+}
+
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 4] = [
+const CASES: [Case; 5] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "hosts_killed_at_drawn_times_settle_one_root",
+        true,
+        hosts_killed_at_drawn_times_settle_one_root,
+    ),
     (
         "hosts_started_together_settle_one_root",
         true,
@@ -608,6 +719,7 @@ fn main() {
             Some("peer") => peer::play(&root),
             Some("host") => std::process::exit(host::run(&root)),
             Some("create") => fixture::create(&root),
+            Some("feed") => fixture::feed(&root),
             Some("report") => fixture::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),
