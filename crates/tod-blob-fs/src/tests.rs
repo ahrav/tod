@@ -4029,9 +4029,12 @@ mod first_use {
         let peer = peer("beside_a_peers_running_checkpoint", 76, Durability::Full);
         let (release, released) = mpsc::channel::<()>();
         let (waits, waiting) = mpsc::channel::<()>();
+        let (ends, ended) = mpsc::channel::<()>();
         let runs = Arc::new(AtomicUsize::new(0));
         let timeouts = Arc::new(AtomicUsize::new(0));
+        let second_leg = Arc::new(AtomicBool::new(false));
         let (counted, read, sender) = (Arc::clone(&runs), Arc::clone(&timeouts), release.clone());
+        let armed = Arc::clone(&second_leg);
         let store = adopted(&peer, |connection| {
             no_wait(connection);
             connection
@@ -4044,6 +4047,10 @@ mod first_use {
                     if matches!(context.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("busy_timeout"))
                     {
                         read.fetch_add(1, Ordering::SeqCst);
+                        if armed.swap(false, Ordering::SeqCst) {
+                            let _ = sender.send(());
+                            let _ = ended.recv();
+                        }
                     }
                     Authorization::Allow
                 }))
@@ -4078,6 +4085,7 @@ mod first_use {
             reader
                 .execute_batch("COMMIT")
                 .expect("end the reader's snapshot");
+            let _ = ends.send(());
             busy
         });
         waiting.recv().expect("the peer's checkpoint waits");
@@ -4089,9 +4097,11 @@ mod first_use {
         );
         store.lock().open[&at]
             .connection
-            .busy_timeout(Duration::from_secs(5))
-            .expect("set the store's own busy timeout");
+            .busy_timeout(Duration::from_millis(i32::MAX.unsigned_abs().into()))
+            .expect("set the engine's largest busy timeout");
+        second_leg.store(true, Ordering::SeqCst);
         let second = store.put(at, B);
+        let unsignalled = second_leg.swap(false, Ordering::SeqCst);
         let _ = release.send(());
         let peer_busy = checkpointing.join().expect("the peer's thread ends");
         let error = first.expect_err("the first leg's step meets the checkpoint lock");
@@ -4109,6 +4119,15 @@ mod first_use {
             "the step waits the checkpoint out"
         );
         assert!(runs.load(Ordering::SeqCst) > 2, "the statement ran again");
+        assert!(
+            !unsignalled,
+            "the second leg's first read of the timeout released the peer"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            3,
+            "behind the peer's release the statement's next run empties the log"
+        );
         assert_eq!(
             timeouts.load(Ordering::SeqCst),
             runs.load(Ordering::SeqCst) - 1,
