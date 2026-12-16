@@ -34,6 +34,9 @@ pub const ROW_13_REQUEST_EFFECT: &str = "row13.request_effect";
 pub const ROW_13_DISPATCH: &str = "row13.dispatch";
 pub const ROW_14: &str = "row14";
 pub const EPISODE_3: &str = "episode3";
+/// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
+/// destination.
+pub const EPISODE_4: &str = "episode4";
 pub const NESTED_COMMIT: &str = "fault.nested_commit";
 pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
 pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
