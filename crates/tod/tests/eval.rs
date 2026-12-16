@@ -355,7 +355,8 @@ mod acceptance {
                 let mut output = child(REPLAY, 2, Setting::default());
                 assert!(output.status.success());
                 let unaltered = streams(&output);
-                assert!(unaltered.only_harness_stdout, "{:?}", output.stdout);
+                let out = String::from_utf8_lossy(&output.stdout);
+                assert!(unaltered.only_harness_stdout, "{out:?}");
                 output.stdout.extend_from_slice(&output.stderr);
                 let seen = streams(&output);
                 assert!(!seen.only_harness_stdout);
@@ -460,21 +461,17 @@ mod acceptance {
                 }
                 let line = r#"tod-verdict {"case": "a-0", "verdict": "new"}"#;
                 for threads in [1, 2] {
+                    let summary = format!(
+                        "eval::replay: dir={cases:?} memory=updating cases=2 judged=1 unreplayable=1"
+                    );
+                    let vars = both(cases, "updating");
+                    ends_zero((SIBLING, threads), vars, &[line], &summary);
                     let vars = Setting {
                         cwd: Some(root),
                         ..Setting::default()
                     };
                     let summary = r#"eval::replay: dir="tests/eval_cases" memory=reset cases=2 judged=1 unreplayable=1"#;
                     ends_zero((SIBLING, threads), vars, &[line], summary);
-                    let summary = format!(
-                        "eval::replay: dir={cases:?} memory=updating cases=2 judged=1 unreplayable=1"
-                    );
-                    ends_zero(
-                        (SIBLING, threads),
-                        both(cases, "updating"),
-                        &[line],
-                        &summary,
-                    );
                 }
                 for (file, _) in &files {
                     std::fs::remove_file(file).expect("the case file leaves by its name");
