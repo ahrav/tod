@@ -343,7 +343,12 @@ mod tests {
                 case(&[(H3, None), (H1, Some(P1)), (H0, None)]),
                 Outcome::Unreplayable(vec![H3.to_owned(), H0.to_owned()]),
             ),
+            (
+                case(&[(H0, None), (H1, Some(P1)), (H3, None)]),
+                Outcome::Unreplayable(vec![H0.to_owned(), H3.to_owned()]),
+            ),
         ];
+        assert!(H0 > H3, "the last row's addresses descend");
         for (case, outcome) in rows {
             let counting = Counting::default();
             assert_eq!(replay(&case, &counting, &Condition::Reset), outcome);
@@ -391,7 +396,7 @@ mod tests {
         let raw: &[u8] = b" \xff\r\n";
         let denied = ErrorKind::PermissionDenied;
         type Seen = (Result<usize, Refusal>, Vec<Condition>, Vec<&'static str>);
-        let rows: [(&[&str], Memory, &[Read], Seen); 13] = [
+        let rows: [(&[&str], Memory, &[Read], Seen); 17] = [
             (
                 &both,
                 Memory::Reset,
@@ -498,6 +503,38 @@ mod tests {
                 &[sound, ("memory.json", Err(denied))],
                 (refused("memory.json", denied), Vec::new(), both.to_vec()),
             ),
+            (
+                &["a-0.json", "MEMORY.JSON"],
+                Memory::Frozen,
+                &[sound, ("MEMORY.JSON", Ok(b"[]"))],
+                (Ok(1), vec![Condition::Frozen(None)], vec!["a-0.json"]),
+            ),
+            (
+                &["a-0.json"],
+                Memory::Updating,
+                &[sound],
+                (Ok(1), vec![Condition::Updating(None)], vec!["a-0.json"]),
+            ),
+            (
+                &["memory.json"],
+                Memory::Frozen,
+                &[("memory.json", Err(denied))],
+                (
+                    refused("memory.json", denied),
+                    Vec::new(),
+                    vec!["memory.json"],
+                ),
+            ),
+            (
+                &["memory.json"],
+                Memory::Updating,
+                &[("memory.json", Err(ErrorKind::NotFound))],
+                (
+                    refused("memory.json", ErrorKind::NotFound),
+                    Vec::new(),
+                    vec!["memory.json"],
+                ),
+            ),
         ];
         for (number, (listing, memory, files, seen)) in rows.into_iter().enumerate() {
             let names = listing.iter().map(|name| Ok(path(name)));
@@ -526,6 +563,21 @@ mod tests {
         let replayed = listed(dir, listing.into_iter(), Memory::Reset, &conditions, unread);
         assert_eq!(replayed, Err(Refusal::Path(dir.to_path_buf(), denied)));
         assert_eq!(conditions.0.take(), Vec::new());
+        for memory in [Memory::Reset, Memory::Frozen, Memory::Updating] {
+            let listing = [Ok(path("a-0.json")), Err(io::Error::from(denied))];
+            let reads = Cell::new(0);
+            let readable = |_: &Path| {
+                reads.set(reads.get() + 1);
+                Ok(text.as_bytes().to_vec())
+            };
+            let replayed = listed(dir, listing.into_iter(), memory, &conditions, readable);
+            assert_eq!(replayed, Err(Refusal::Path(dir.to_path_buf(), denied)));
+            assert_eq!(
+                (conditions.0.take(), reads.get()),
+                (Vec::new(), 0),
+                "{memory:?}"
+            );
+        }
         let shown = Refusal::Path(PathBuf::from("memory.json"), ErrorKind::NotFound).to_string();
         assert_eq!(shown, r#""memory.json" does not read: entity not found"#);
     }
