@@ -17,10 +17,36 @@ use tod_core::records::{
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::system_clock;
 
-use crate::{DESTINATION_FILE, SPOOL, STORES, destination, goals, source, waits};
+use crate::{DESTINATION_FILE, SPOOL, STORES, destination, fed, goals, source, waits};
 
 fn goal_key(goal: usize) -> DeliveryKey {
     DeliveryKey::new(&format!("goal-{goal}")).expect("a delivery key")
+}
+
+fn goal_arrival(goal: usize) -> Arrival {
+    let kind = EventKind::new("build").expect("a label");
+    let payload = format!("goal {goal}").into_bytes();
+    Arrival::new(goal_key(goal), kind, vec![], payload)
+}
+
+/// Appends the last `fed()` goals through a spool handle of its own, one each millisecond, while the hosts
+/// run. A refused append is written to the standard error and tried again on a new handle.
+pub fn feed(root: &Path) {
+    let open = || IntakeSpool::open(&root.join(SPOOL)).expect("the feeder's spool handle opens");
+    let mut spool = open();
+    for goal in goals() - fed() + 1..=goals() {
+        let started = std::time::Instant::now();
+        while let Err(error) = spool.append(&source(), &goal_arrival(goal)) {
+            eprintln!("feed: goal {goal}: {:?} {}", error.kind(), error.detail());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            spool = open();
+        }
+        let took = started.elapsed().as_millis();
+        if took > 100 {
+            eprintln!("feed: goal {goal} took {took} ms");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// The key of the completion that the host's producer appends for the wait `correlation`.
@@ -44,12 +70,9 @@ pub fn create(root: &Path) {
         .put(Record::SourceCursor(cursor), Expect::Absent);
     made.records.commit(setup).expect("the fixture's rows");
     let spool = IntakeSpool::create(&root.join(SPOOL), system_clock()).expect("the spool is made");
-    let kind = EventKind::new("build").expect("a label");
-    for goal in 1..=goals() {
-        let payload = format!("goal {goal}").into_bytes();
-        let arrival = Arrival::new(goal_key(goal), kind.clone(), vec![], payload);
+    for goal in 1..=goals() - fed() {
         spool
-            .append(&source(), &arrival)
+            .append(&source(), &goal_arrival(goal))
             .expect("the delivery is spooled");
     }
     let file = File::create_new(root.join(DESTINATION_FILE)).expect("the destination file");
