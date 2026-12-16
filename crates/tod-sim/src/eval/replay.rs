@@ -1,2 +1,361 @@
-//! The replay of a case and of a directory of cases, and the verdict line, which ticket 1b of the eval rig
-//! fills.
+use std::fmt;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use super::case::{self, Case, CaseId, CaseSet, Pin, SetRefusal, Verdict, pin};
+use super::version::{Condition, Version};
+
+/// `Refused` carries the changed input's address, and `Unreplayable` the expired inputs' addresses.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Judged(Option<Verdict>),
+    Refused(String),
+    Unreplayable(Vec<String>),
+}
+
+#[must_use]
+pub fn replay(case: &Case, version: &dyn Version, memory: &Condition) -> Outcome {
+    match pin(case) {
+        Pin::Replayable(pinned) => Outcome::Judged(version.attempt(&pinned, memory)),
+        Pin::Refused(address) => Outcome::Refused(address),
+        Pin::Unreplayable(expired) => Outcome::Unreplayable(expired),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    pub case: CaseId,
+    pub address: String,
+}
+
+/// # Errors
+///
+/// `check` stops at the first case in set order with a changed input and returns its case ID and the input's
+/// address.
+pub fn check(set: &CaseSet) -> Result<(), Changed> {
+    set.cases().iter().try_for_each(|case| match pin(case) {
+        Pin::Refused(address) => Err(Changed {
+            case: case.id().clone(),
+            address,
+        }),
+        Pin::Replayable(_) | Pin::Unreplayable(_) => Ok(()),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    Reset,
+    Frozen,
+    Updating,
+}
+
+impl Memory {
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::Frozen => "frozen",
+            Self::Updating => "updating",
+        }
+    }
+
+    /// # Errors
+    ///
+    /// For an unrecognized byte sequence, `of` returns `Refusal::Memory` with invalid UTF-8 replaced by U+FFFD.
+    pub fn of(value: Option<&[u8]>) -> Result<Self, Refusal> {
+        match value {
+            None | Some(b"reset") => Ok(Self::Reset),
+            Some(b"frozen") => Ok(Self::Frozen),
+            Some(b"updating") => Ok(Self::Updating),
+            Some(other) => Err(Refusal::Memory(String::from_utf8_lossy(other).into_owned())),
+        }
+    }
+
+    fn condition(self, file: Option<&[u8]>) -> Condition {
+        let bytes = || file.map(<[u8]>::to_vec);
+        match self {
+            Self::Reset => Condition::Reset,
+            Self::Frozen => Condition::Frozen(bytes()),
+            Self::Updating => Condition::Updating(bytes()),
+        }
+    }
+}
+
+fn id(name: &str) -> Option<&str> {
+    name.strip_suffix(".json").filter(|_| name != "memory.json")
+}
+
+pub fn cases<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Vec<(&'a str, T)> {
+    let mut cases: Vec<_> = entries
+        .into_iter()
+        .filter(|(name, _)| id(name).is_some())
+        .collect();
+    cases.sort_by(|(one, _), (other, _)| id(one).cmp(&id(other)));
+    cases
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Replayed {
+    pub lines: Vec<String>,
+    pub cases: usize,
+    pub judged: usize,
+    pub unreplayable: usize,
+}
+
+/// `directory` calls [`replay`] only after `CaseSet::new` and `check` both succeed for the full set.
+///
+/// # Errors
+///
+/// `directory` returns `Refusal::Case` if `case::read` fails, `Refusal::Name` if the case ID differs from the
+/// filename stem, and `Refusal::Set` if `CaseSet::new` fails. It returns `Refusal::Changed` if `check` reports a
+/// change or `replay` returns `Outcome::Refused`.
+pub fn directory(
+    entries: &[(&str, &str)],
+    file: Option<&[u8]>,
+    memory: Memory,
+    version: &dyn Version,
+) -> Result<Replayed, Refusal> {
+    let listed = cases(entries.iter().copied());
+    if listed.is_empty() {
+        return Ok(Replayed::default());
+    }
+    let mut read = Vec::with_capacity(listed.len());
+    for (name, text) in listed {
+        let case = case::read(text).map_err(|refusal| Refusal::Case(name.to_owned(), refusal))?;
+        if id(name) != Some(case.id().as_str()) {
+            return Err(Refusal::Name(name.to_owned(), case.id().clone()));
+        }
+        read.push(case);
+    }
+    let set = CaseSet::new(read).map_err(Refusal::Set)?;
+    let entry = |case: &CaseId| format!("{}.json", case.as_str());
+    check(&set).map_err(|changed| Refusal::Changed(entry(&changed.case), changed.address))?;
+    let condition = memory.condition(file);
+    let mut replayed = Replayed {
+        cases: set.cases().len(),
+        ..Replayed::default()
+    };
+    for case in set.cases() {
+        match replay(case, version, &condition) {
+            Outcome::Judged(Some(verdict)) => replayed.lines.push(line(case.id(), verdict)),
+            Outcome::Judged(None) => {}
+            Outcome::Refused(address) => return Err(Refusal::Changed(entry(case.id()), address)),
+            Outcome::Unreplayable(_) => replayed.unreplayable += 1,
+        }
+    }
+    replayed.judged = replayed.lines.len();
+    Ok(replayed)
+}
+
+fn failed(path: &Path) -> impl FnOnce(io::Error) -> Refusal + '_ {
+    move |error| Refusal::Path(path.to_path_buf(), error.kind())
+}
+
+/// # Errors
+///
+/// `Refusal::Path` names the path of a failed listing or read, and [`directory`] gives every other refusal.
+pub fn read_directory(
+    dir: &Path,
+    memory: Memory,
+    version: &dyn Version,
+) -> Result<Replayed, Refusal> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(failed(dir))? {
+        let entry = entry.map_err(failed(dir))?;
+        names.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
+    }
+    let listed = cases(names.iter().map(|(name, path)| (name.as_str(), path)));
+    let mut texts = Vec::with_capacity(listed.len());
+    for (name, path) in listed {
+        texts.push((name, fs::read_to_string(path).map_err(failed(path))?));
+    }
+    let path = dir.join("memory.json");
+    let file = match memory {
+        Memory::Reset => None,
+        Memory::Frozen | Memory::Updating => match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(Refusal::Path(path, error.kind())),
+        },
+    };
+    let entries: Vec<_> = texts
+        .iter()
+        .map(|(name, text)| (*name, text.as_str()))
+        .collect();
+    directory(&entries, file.as_deref(), memory, version)
+}
+
+#[must_use]
+pub fn line(case: &CaseId, verdict: Verdict) -> String {
+    let (case, verdict) = (case.as_str(), verdict.word());
+    format!(r#"tod-verdict {{"case": "{case}", "verdict": "{verdict}"}}"#)
+}
+
+#[must_use]
+pub fn summary(dir: &Path, memory: Memory, replayed: &Replayed) -> String {
+    let Replayed {
+        cases,
+        judged,
+        unreplayable,
+        ..
+    } = replayed;
+    let memory = memory.word();
+    format!(
+        "eval::replay: dir={dir:?} memory={memory} cases={cases} judged={judged} unreplayable={unreplayable}"
+    )
+}
+
+/// The text of a refusal quotes each path, value, entry and address in Rust's debug form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Memory(String),
+    Path(PathBuf, ErrorKind),
+    Case(String, case::Refusal),
+    Name(String, CaseId),
+    Set(SetRefusal),
+    Changed(String, String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory(value) => write!(f, "TOD_MEMORY={value:?} is no memory word"),
+            Self::Path(path, kind) => write!(f, "{path:?} does not read: {kind}"),
+            Self::Case(entry, refusal) => write!(f, "{entry:?} is no case: {refusal:?}"),
+            Self::Name(entry, id) => write!(f, "{entry:?} holds the case {:?}", id.as_str()),
+            Self::Set(refusal) => write!(f, "the cases form no set: {refusal:?}"),
+            Self::Changed(entry, address) => {
+                write!(f, "{entry:?} holds a changed input at {address:?}")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{Memory, Outcome, Refusal, cases, line, replay};
+    use crate::eval::case::{Case, CaseId, Label, Pinned, Split, Verdict};
+    use crate::eval::version::{Condition, Design, Version};
+
+    const H1: &str = "16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c";
+    const H3: &str = "830769eee6342a032a27ee66d06dfed7df956b07874e764340fc3f9bb5f4c73e";
+    const P1: &[u8] = b"build 41 of atlas failed: test login_times_out";
+
+    #[derive(Default)]
+    struct Counting(Cell<u32>);
+
+    impl Version for Counting {
+        fn design(&self) -> Design {
+            Design::default()
+        }
+
+        fn attempt(&self, _: &Pinned, _: &Condition) -> Option<Verdict> {
+            self.0.set(self.0.get() + 1);
+            Some(Verdict::New)
+        }
+    }
+
+    fn case(inputs: &[(&str, Option<&[u8]>)]) -> Case {
+        let id = CaseId::new("atlas-0001").expect("a valid id");
+        let inputs = inputs
+            .iter()
+            .map(|(address, bytes)| ((*address).to_owned(), bytes.map(<[u8]>::to_vec)));
+        let case = Case::new(
+            id,
+            Split::Dev,
+            Label::Distinct,
+            "atlas",
+            inputs.collect(),
+            None,
+        );
+        case.expect("a case")
+    }
+
+    #[test]
+    fn a_refused_and_an_unreplayable_case_reach_no_version() {
+        let rows = [
+            (
+                case(&[(H1, Some(b"build 42"))]),
+                Outcome::Refused(H1.to_owned()),
+            ),
+            (
+                case(&[(H1, Some(P1)), (H3, None)]),
+                Outcome::Unreplayable(vec![H3.to_owned()]),
+            ),
+        ];
+        for (case, outcome) in rows {
+            let counting = Counting::default();
+            assert_eq!(replay(&case, &counting, &Condition::Reset), outcome);
+            assert_eq!(counting.0.get(), 0, "{outcome:?}");
+        }
+        let counting = Counting::default();
+        let judged = replay(&case(&[(H1, Some(P1))]), &counting, &Condition::Reset);
+        assert_eq!(
+            (judged, counting.0.get()),
+            (Outcome::Judged(Some(Verdict::New)), 1)
+        );
+    }
+
+    #[test]
+    fn the_names_of_a_directory_give_its_cases_in_id_order() {
+        let names = ["b.json", "memory.json", "a.json", "a-b.json"].map(|name| (name, ()));
+        let listed: Vec<_> = cases(names).into_iter().map(|(name, ())| name).collect();
+        assert_eq!(listed, ["a.json", "a-b.json", "b.json"]);
+    }
+
+    #[test]
+    fn the_memory_word_reads_three_words_and_refuses_every_other_value() {
+        let rows: [(Option<&[u8]>, Memory); 4] = [
+            (None, Memory::Reset),
+            (Some(b"reset"), Memory::Reset),
+            (Some(b"frozen"), Memory::Frozen),
+            (Some(b"updating"), Memory::Updating),
+        ];
+        for (value, memory) in rows {
+            assert_eq!(Memory::of(value), Ok(memory), "{value:?}");
+        }
+        let refused: [(&[u8], &str); 4] = [
+            (b"", ""),
+            (b"Frozen", "Frozen"),
+            (b"reset ", "reset "),
+            (&[0x66, 0xff, 0x72], "f\u{fffd}r"),
+        ];
+        for (value, text) in refused {
+            let refusal = Memory::of(Some(value));
+            assert_eq!(refusal, Err(Refusal::Memory(text.to_owned())), "{value:?}");
+        }
+        let shown = Memory::of(Some(b"reset ")).map_err(|refusal| refusal.to_string());
+        assert_eq!(
+            shown,
+            Err(r#"TOD_MEMORY="reset " is no memory word"#.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_verdict_line_has_one_form() {
+        let id = CaseId::new("dev-d0").expect("a valid id");
+        let rows = [
+            (
+                Verdict::New,
+                r#"tod-verdict {"case": "dev-d0", "verdict": "new"}"#,
+            ),
+            (
+                Verdict::Repeat,
+                r#"tod-verdict {"case": "dev-d0", "verdict": "repeat"}"#,
+            ),
+            (
+                Verdict::Quiet,
+                r#"tod-verdict {"case": "dev-d0", "verdict": "quiet"}"#,
+            ),
+        ];
+        for (verdict, text) in rows {
+            assert_eq!(line(&id, verdict), text);
+        }
+    }
+}
