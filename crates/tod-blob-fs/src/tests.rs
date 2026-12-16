@@ -1111,6 +1111,7 @@ fn a_put_over_a_misindexed_row_whose_hash_cell_passes_the_length_limit_is_refuse
 fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     let at = compartment(69);
     let (dir, root) = stored("a_put_that_loses_a_race", at, b"stored");
@@ -1120,10 +1121,23 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
     let rival = open_file(&path).expect("open the file for the rival");
     let armed = Arc::new(AtomicBool::new(false));
     let begins = Arc::clone(&armed);
+    let route = Arc::new(Mutex::new(Vec::new()));
+    let (compiled, ran) = (Arc::clone(&route), Arc::clone(&route));
     let mut connection = open_file(&path).expect("open the file");
     connection
         .authorizer(Some(move |context: AuthContext<'_>| {
             let begin = TransactionOperation::Begin;
+            let statement = match context.action {
+                AuthAction::Select => Some("select"),
+                AuthAction::Insert { .. } => Some("insert"),
+                AuthAction::Transaction { operation } => Some(match operation {
+                    TransactionOperation::Begin => "begin",
+                    TransactionOperation::Rollback => "rollback",
+                    _ => "commit",
+                }),
+                _ => None,
+            };
+            compiled.lock().expect("the route").extend(statement);
             if matches!(context.action, AuthAction::Transaction { operation } if operation == begin)
                 && begins.swap(false, Ordering::SeqCst)
             {
@@ -1133,10 +1147,23 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
                         rusqlite::params![&hash.as_bytes()[..], NAMED],
                     )
                     .expect("the rival stores the payload behind the put's probe");
+                compiled.lock().expect("the route").push("rival");
             }
             Authorization::Allow
         }))
         .expect("install the authorizer");
+    connection
+        .progress_handler(
+            1,
+            Some(move || {
+                let mut route = ran.lock().expect("the route");
+                if route.last() != Some(&"ran") {
+                    route.push("ran");
+                }
+                false
+            }),
+        )
+        .expect("install the progress handler");
     store.adopt(at, connection).expect("adopt the connection");
     let changes = || {
         let state = store.lock();
@@ -1144,12 +1171,22 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
         (connection.total_changes(), connection.is_autocommit())
     };
     let before = changes();
+    route.lock().expect("the route").clear();
     armed.store(true, Ordering::SeqCst);
     assert_eq!(store.put(at, NAMED), Ok(hash));
+    let route = std::mem::take(&mut *route.lock().expect("the route"));
     assert_eq!(
         (armed.load(Ordering::SeqCst), changes()),
         (false, before),
         "the rival stored the payload between the probe and the write lock, and the upsert changed no row"
+    );
+    assert_eq!(
+        route,
+        [
+            "select", "ran", "begin", "rival", "ran", "insert", "ran", "select", "ran", "commit",
+            "ran"
+        ],
+        "the put's first probe ran ahead of the rival's write, and one upsert ran behind its BEGIN"
     );
     assert_eq!(store.get(at, &hash), Ok(Some(NAMED.to_vec())));
     assert_eq!(store.fault(), None);
