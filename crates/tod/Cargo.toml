@@ -25,7 +25,7 @@ required-features = ["runner-child"]
 
 [[test]]
 name = "serve_parts"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
+required-features = ["intake-spool", "destination-file"]
 
 [[test]]
 name = "serve"

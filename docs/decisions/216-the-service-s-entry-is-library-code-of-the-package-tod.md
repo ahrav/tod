@@ -2,15 +2,17 @@
 Area: Service
 
 The service of the first deployment is library code of the package `tod`, in the module `tod::serve`, behind the
-features `intake-spool`, `host-os` and `destination-file`, which are default features; the package takes
-`tod-host-os` as an optional dependency behind the new default feature `host-os`. Its one entry,
-`tod::serve::entry`, takes the words behind `serve`, the root and the host's values (`tod::serve::Host`: the
-record store's clock, the loop's wait and the stop points), and answers the process's exit status: 2 with the
-usage line of `serve` on standard error for a refused line or a refused pair of mode and destination, before any
-path is touched; 1 for a start that ends `unhealthy` or a write of the health file that fails; otherwise the
-status of the loop, which returns only where its wait answers that the caller is done. The entry takes no runner
-and no peer: it builds the core's in-memory runner with the host's fixed peer itself, and a case of
-`tests/serve.rs` pins its function type.
+features `intake-spool` and `destination-file`, which are default features. Its entry and its wiring,
+`tod::serve::entry`, `tod::serve::Host` and `tod::serve::wire`, stand behind the feature `host-os` beside them:
+the package takes `tod-host-os` as an optional dependency behind that new default feature, and the service's
+parts build without it. The one entry, `tod::serve::entry`, takes the words behind `serve`, the root and the
+host's values (`tod::serve::Host`: the record store's clock, the loop's wait and the stop points), runs on the
+calling thread and answers the process's exit status: 2 with the usage line of `serve` on standard error for a
+refused line or a refused pair of mode and destination, before any path is touched; 1 for a start that ends
+`unhealthy` or a write of the health file that fails; otherwise the status of the loop, which returns 1 where a
+store names a fault and 0 where its wait answers that the caller is done, which the service's own wait never
+does. The entry takes no runner and no peer: it builds the core's in-memory runner with the host's fixed peer
+itself, and a case of `tests/serve.rs` pins its function type.
 
 The binary holds no word for the entry. `main` parses the four operator commands as before, and the built binary
 answers `serve --mode shadow ...` with status 2 and its existing usage line, which one more line of
@@ -24,13 +26,26 @@ registration, which takes the record store's clock and the scope's publish set),
 `service_ports`, the one function that builds the service's `Ports`, and `worker`, the service's worker over them), `serve::peer` (the fixed peer and its
 runner), `serve::run` (the step function, the loop and its wait) and `serve::health` (the health file).
 
+The start, `serve::wire::wire`, judges the pair of mode and destination itself and answers `None` before it
+touches the root where the pair is refused, so a caller that builds its arguments by hand meets the same rule as
+the parse. It resolves the root to an absolute path once and builds the one layout of the start from it, so a
+change of the process's working directory during the start moves no write. It makes `var` and `var/tod` ahead of
+the `starting` write, since the health file stands in `var/tod`; a root where they cannot be made ends the start
+at status 1 with no file written. A random device that does not open ends the start `unhealthy` with the reason
+`stores`. After the set-up, the start reads two things on every start and writes nothing: the blob store's
+handle holds its root's descriptor, and the cursor of the source `intake` and the scope it names stand, are not
+the store's own row, share the compartment of the scope's id and give the scope a read grant on it. Where either
+fails the start ends `unhealthy` with the reason `stores`; the root is neither rebuilt nor repaired.
+
 The step function, `serve::run::Stepper::step`, is the one place under `crates/tod/src` that calls the worker's
 pass or take-in. It reads the store's scope row first. Where the store is paused and the worker seeks, it calls
 the take-in alone and answers `Paused`; where the read fails and the worker seeks, it calls neither and answers
 `Unread`; otherwise it calls one pass. #82's `Worker` shows neither its phase nor its lease, so the step function
 follows the phase from each pass's answer: `Idle` and `Ended` seek, `Claimed`, `Started` and `Relayed` hold a
 run, and `Quiet` keeps the phase. The loop calls `raise_alerts` for the source `intake` at its first step and
-again at the first step at which the store's clock reads 30,000 ms or more past its reading at the last call;
-after each step and after each wait it reads `fault()` of the two concrete stores and, where either names a
-fault, writes `unhealthy` with the reason `stores` and returns 1. After an idle pass, a quiet pass, `Unread` or a
-paused take-in that stored nothing it waits; after every other outcome it steps again at once.
+again at the first step at which the store's clock reads 30,000 ms or more past its reading at the last call,
+judged by the elapsed store time, so a reading at the clock's ceiling makes no call due early. After each step
+and after each wait it reads `fault()` of the two concrete stores and, where either names a fault, writes
+`unhealthy` with the reason `stores` and returns 1; a wait that answers done meets that read first. After an idle
+pass, a quiet pass, `Unread` or a paused take-in that stored nothing it waits; after every other outcome it steps
+again at once.

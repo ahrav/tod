@@ -5,38 +5,57 @@ pub mod peer;
 pub mod run;
 pub mod setup;
 pub mod stop;
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 pub mod wire;
 
-use std::ffi::OsString;
-use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+use std::{ffi::OsString, io::Write, path::Path};
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 use tod_listener_https::{Answer, Code, Handler};
+#[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
-use self::health::{Reason, Status};
-use self::run::{Faults, Wait};
+#[cfg(feature = "host-os")]
+use self::run::Wait;
 use self::stop::Stop;
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+use self::{
+    health::{Reason, Status},
+    run::Faults,
+};
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
+/// `Host` lets the caller supply the store clock, the loop's wait, and the stop callback.
+#[cfg(feature = "host-os")]
 pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
     pub stops: Stops,
 }
 
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 pub struct Tls {
     pub key_pem: String,
     pub chain_pem: String,
 }
 
+/// After `entry` writes the listener's health status and starts the listener's workers, `entry` attempts to
+/// write `STARTED` and the bound address on one line to standard output before the loop's first step.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 pub const STARTED: &str = "tod serve: started on";
 
-/// If `args::parse` returns an error, `entry` attempts to write `args::USAGE` to stderr and returns 2 before
-/// accessing `root`. After starting the listener, `entry` attempts to write `STARTED` and the bound address on
-/// one line to stdout, then calls `run::run` regardless of write or flush errors.
+/// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
+///
+/// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
+/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `wire::worker` fails, `entry` returns the status
+/// of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
+/// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. Otherwise `entry` starts the
+/// listener's workers, attempts to write the `STARTED` line once, and returns the status of `run::run`.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
     let Ok(args) = args::parse(words) else {
@@ -69,6 +88,7 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
     status
 }
 
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn unavailable() -> Handler {
     Box::new(|_, _| Answer {
         code: Code::Unavailable,

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::serve::run::Woke;
 use tod::serve::setup::Opened;
-use tod::serve::wire::{self, Fixed, Wired};
+use tod::serve::wire::{Fixed, Wired};
 use tod_core::records::Timestamp;
 use tod_intake_spool::IntakeSpool;
 
@@ -113,19 +113,6 @@ fn admitted(outside: &[(PathBuf, bool)]) -> bool {
     devices <= 1 && sockets <= 1 && devices + sockets == outside.len()
 }
 
-fn wired(case: &Case, clock: &StoreClock) -> Wired {
-    let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let tls = support::tls();
-    let wired = wire::wire(
-        &args,
-        case.root(),
-        &clock.host(),
-        &support::no_stops(),
-        &tls,
-    );
-    wired.expect("the root wires")
-}
-
 #[test]
 fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let case = Case::new("shadow");
@@ -136,7 +123,9 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let tod = case.layout().tod;
     let (before, listed) = (descriptors(), observed(case.root(), &tod));
 
-    drop(wired(&case, &clock));
+    let fresh = support::wired(&case, &clock);
+    let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
+    drop(fresh);
     let Wired {
         layout,
         health,
@@ -157,20 +146,27 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         clock: host_clock,
         entropy,
         listener,
-    } = wired(&case, &clock);
+    } = support::wired(&case, &clock);
+    let mut live = live;
+    live.push((outside(&before, &tod), observed(case.root(), &tod)));
+    for (held, listing) in &live {
+        assert!(admitted(held), "a live wiring: {held:?}");
+        assert_eq!(
+            held.len(),
+            2,
+            "the random device's and the listener's: {held:?}"
+        );
+        assert_eq!(
+            *listing, listed,
+            "the root outside var/tod beside a live wiring"
+        );
+    }
     assert_eq!(layout.tod, tod);
     assert_eq!(listener.address().ip(), std::net::Ipv4Addr::LOCALHOST);
     assert!(!listener.wired(), "the gate holds no trust anchor");
     drop((health, records, blobs, spool, sink));
-    drop((
-        runner,
-        model_access,
-        sandbox,
-        compute,
-        host_clock,
-        entropy,
-        listener,
-    ));
+    drop((runner, model_access, sandbox, compute, host_clock, entropy));
+    drop(listener);
     assert_eq!(
         outside(&before, &tod),
         Vec::new(),
@@ -199,7 +195,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         tod::serve::entry(support::line(), case.root(), host, support::tls()),
         0
     );
-    support::ended(&support::open_records(&case.layout(), &clock), 1);
+    support::delivered(&case.layout(), &clock, &["a"]);
 
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let [clean @ .., (control_held, control_listing)] = &seen[..] else {

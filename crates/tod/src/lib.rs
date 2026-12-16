@@ -15,12 +15,7 @@ pub mod mix;
 pub mod operator;
 pub mod recovery;
 mod render;
-#[cfg(all(
-    feature = "intake-spool",
-    feature = "host-os",
-    feature = "destination-file",
-    feature = "listener-https"
-))]
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
 pub mod serve;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;

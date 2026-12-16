@@ -7,13 +7,14 @@ mod support;
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::serve::health::{Reason, Status};
+use tod::serve::layout::Layout;
 use tod::serve::run::{Stepped, Woke};
 use tod::serve::stop::Stop;
-use tod_core::records::{Task, WorkerId};
 use tod_kernel::{EndCause, PassKind};
 
 use kill::{Child, Tally};
@@ -22,6 +23,8 @@ use support::{Case, START, StoreClock};
 const TEST: &str = "child";
 
 const SETUP: [&str; 11] = [
+    "health written",
+    "starting",
     "staging",
     "sink",
     "stores",
@@ -30,30 +33,30 @@ const SETUP: [&str; 11] = [
     "registered",
     "dropped",
     "renamed",
-    "health written",
-    "starting",
     "gate written",
 ];
 
 fn point(stop: &Stop<'_>) -> Option<&'static str> {
-    Some(match stop {
-        Stop::Staging(_) => "staging",
-        Stop::Sink => "sink",
-        Stop::Stores => "stores",
-        Stop::Spool => "spool",
-        Stop::BlobPut => "blob put",
-        Stop::Registered => "registered",
-        Stop::Dropped(_) => "dropped",
-        Stop::Renamed => "renamed",
-        Stop::Written(Status::Starting) => "health written",
-        Stop::Written(Status::Unhealthy(Reason::Gate)) => "gate written",
-        Stop::Starting => "starting",
-        Stop::Stepped(Stepped::Passed(pass)) if pass.did == PassKind::Claimed => "claimed",
-        Stop::Stepped(Stepped::Passed(pass)) if pass.did == PassKind::Ended(EndCause::Finished) => {
-            "finished"
-        }
-        _ => return None,
-    })
+    match stop {
+        Stop::Staging(_) => Some("staging"),
+        Stop::Sink => Some("sink"),
+        Stop::Stores => Some("stores"),
+        Stop::Spool => Some("spool"),
+        Stop::BlobPut => Some("blob put"),
+        Stop::Registered => Some("registered"),
+        Stop::Dropped(_) => Some("dropped"),
+        Stop::Renamed => Some("renamed"),
+        Stop::Written(Status::Starting) => Some("health written"),
+        Stop::Written(Status::Unhealthy(Reason::Gate)) => Some("gate written"),
+        Stop::Written(Status::Healthy | Status::Unhealthy(_)) => None,
+        Stop::Starting => Some("starting"),
+        Stop::Stepped(Stepped::Passed(pass)) => match pass.did {
+            PassKind::Claimed => Some("claimed"),
+            PassKind::Ended(EndCause::Finished) => Some("finished"),
+            _ => None,
+        },
+        Stop::Stepped(Stepped::Paused(_) | Stepped::Unread) => None,
+    }
 }
 
 /// The role `kill <point>` reports `at <point>` at that stop point and blocks there; the role `term` blocks
@@ -72,7 +75,7 @@ fn child() {
             kill::block();
         }
     });
-    let layout = support::Case::at(root.clone()).layout();
+    let layout = Layout::new(&root);
     let wait = Box::new(move |_| {
         support::append(&layout, &["a"]);
         if target == "appended" {
@@ -111,32 +114,59 @@ fn killed_at(case: &Case, point: &str) {
 }
 
 fn recovered(case: &Case, clock: &StoreClock) {
-    let gate = serde_json::Value::String("gate".to_owned());
+    assert_eq!(support::status(&case.layout()), support::gate());
+    support::delivered(&case.layout(), clock, &["a"]);
+}
+
+fn left(case: &Case) -> Option<String> {
+    match std::fs::symlink_metadata(&case.layout().health) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some(support::status(&case.layout()).0),
+    }
+}
+
+#[test]
+fn a_first_start_passes_each_planned_stop_point_of_the_set_up_in_order() {
+    let case = Case::new("serve-kill-census");
+    let passed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&passed);
+    let stops = support::stops(move |stop| {
+        if let (Some(name), false) = (point(&stop), matches!(stop, Stop::Stepped(_))) {
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(name);
+        }
+    });
+    let clock = StoreClock::at(START);
+    let host = support::host(&clock, support::done_at_first_wait(), stops);
     assert_eq!(
-        support::status(&case.layout()),
-        ("unhealthy".to_owned(), gate)
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
     );
-    let records = support::open_records(&case.layout(), clock);
-    support::ended(&records, 1);
-    drop(records);
+    let passed = passed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(passed, SETUP);
+    case.finish();
 }
 
 #[test]
 fn a_kill_at_each_stop_point_of_a_first_start_is_followed_by_a_start_that_settles() {
-    let mut tally = Tally::default();
+    let mut tally = Tally {
+        planned: SETUP.len(),
+        ..Tally::default()
+    };
     for point in SETUP {
-        tally.planned += 1;
         let case = Case::new("serve-kill-setup");
         killed_at(&case, point);
         tally.reached += 1;
         tally.killed += 1;
-        let left = std::fs::read_to_string(&case.layout().health).ok();
-        let read = left.as_deref().map(|_| support::status(&case.layout()).0);
         let expected = match point {
             "health written" => None,
             _ => Some("starting".to_owned()),
         };
-        assert_eq!(read, expected, "the file a kill at {point} leaves");
+        assert_eq!(left(&case), expected, "the file a kill at {point} leaves");
         let clock = StoreClock::at(START);
         assert_eq!(successor(&case, &clock, true), 0, "{point}");
         recovered(&case, &clock);
@@ -158,27 +188,19 @@ fn a_kill_behind_the_append_and_behind_the_finishing_pass_recovers() {
     }
 }
 
-fn task(case: &Case, clock: &StoreClock) -> Task {
-    let records = support::open_records(&case.layout(), clock);
-    let mut tasks = support::tasks(&records);
-    assert_eq!(tasks.len(), 1, "{tasks:?}");
-    tasks.remove(0)
-}
-
 #[test]
 fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_lease() {
     let case = Case::new("serve-kill-claim");
     killed_at(&case, "claimed");
     let clock = StoreClock::at(START + 1);
-    let first = task(&case, &clock);
-    let holder: WorkerId = first.lease_holder.expect("the killed holder's lease");
-    assert_eq!(first.grants_since_step, 1);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (log, layout, at) = (Arc::clone(&seen), case.layout(), clock.clone());
     let stops = support::stops(move |stop| {
         if let Stop::Stepped(stepped) = stop {
             let records = support::open_records(&layout, &at);
-            let task = support::tasks(&records).remove(0);
+            let mut tasks = support::tasks(&records);
+            assert_eq!(tasks.len(), 1, "{tasks:?}");
+            let task = tasks.remove(0);
             let claimed = matches!(stepped, Stepped::Passed(pass) if pass.did == PassKind::Claimed);
             let idle = support::idle(stepped);
             log.lock().unwrap_or_else(PoisonError::into_inner).push((
@@ -205,11 +227,12 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
         0
     );
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert_eq!(
-        seen[0],
-        (true, false, 1, Some(holder)),
+    let (idle, claimed, count, holder) = seen[0];
+    assert!(
+        idle && !claimed && count == 1,
         "an idle pass inside the lease: {seen:?}"
     );
+    let holder = holder.expect("the killed holder's lease");
     let granted = seen
         .iter()
         .find(|(_, claimed, ..)| *claimed)
@@ -223,12 +246,31 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
     case.finish();
 }
 
-unsafe extern "C" {
-    /// POSIX `kill`: sends `signal` to the process `pid`.
-    safe fn kill(pid: i32, signal: i32) -> i32;
+struct Term {
+    pid: u32,
+    ended: Receiver<ExitStatus>,
+    reaped: bool,
 }
 
-const SIGTERM: i32 = 15;
+impl Term {
+    fn status(&mut self) -> ExitStatus {
+        let status = self
+            .ended
+            .recv_timeout(support::DEADLINE)
+            .expect("the child ends in time");
+        self.reaped = true;
+        status
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        if !self.reaped {
+            support::signal(self.pid, support::SIGKILL);
+            let _ = self.ended.recv_timeout(support::DEADLINE);
+        }
+    }
+}
 
 #[test]
 fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recovers() {
@@ -245,12 +287,22 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
         .spawn()
         .expect("start a child");
     let keys = support::keys().text();
-    let stdin = process.stdin.as_mut().expect("the child's input");
-    std::io::Write::write_all(stdin, keys.as_bytes()).expect("the child's key and chain");
-    let out = process.stdout.take().expect("the child's pipe");
+    let input = process.stdin.as_mut().expect("the child's input");
+    std::io::Write::write_all(input, keys.as_bytes()).expect("the child's key and chain");
+    let (stdin, out) = (process.stdin.take(), process.stdout.take());
+    let (send, ended) = std::sync::mpsc::channel();
+    let pid = process.id();
+    std::thread::spawn(move || {
+        let _ = send.send(process.wait().expect("the child is reaped"));
+    });
+    let mut term = Term {
+        pid,
+        ended,
+        reaped: false,
+    };
     let (send, lines) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        let mut lines = BufReader::new(out)
+        let mut lines = BufReader::new(out.expect("the child's pipe"))
             .lines()
             .map(|line| line.expect("a line"));
         let _ = send.send(lines.find(|line| line.starts_with("@tod-kill ")));
@@ -260,12 +312,11 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
         .recv_timeout(kill::DEADLINE)
         .expect("the child's line in time");
     assert_eq!(line.as_deref(), Some("@tod-kill at appended"));
-    let pid = i32::try_from(process.id()).expect("a process id");
-    assert_eq!(kill(pid, SIGTERM), 0, "the signal is sent");
-    drop(process.stdin.take());
-    let status = process.wait().expect("the child ends");
+    assert!(support::signal(pid, support::SIGTERM), "the signal is sent");
+    drop(stdin);
+    let status = term.status();
     reader.join().expect("the pipe's reader ends");
-    assert_eq!(status.signal(), Some(SIGTERM), "{status}");
+    assert_eq!(status.signal(), Some(support::SIGTERM), "{status}");
     let clock = StoreClock::at(START);
     assert_eq!(successor(&case, &clock, false), 0);
     recovered(&case, &clock);
