@@ -302,6 +302,27 @@ mod tests {
     }
 
     #[test]
+    fn the_bootstrap_of_one_case_draws_the_case_and_reads_each_drawn_run() {
+        let one_case = [[T, T, T, T, T, T, F, F, F, F, F, F]];
+        assert_eq!(bootstrap(&one_case, 0), at(250000, 833334));
+        assert_eq!(bootstrap(&one_case, 7), at(250000, 750000));
+    }
+
+    #[test]
+    fn the_bootstrap_s_ends_stand_at_the_two_places_where_a_neighbouring_place_differs() {
+        assert_eq!(bootstrap(&flat(26, 40), 7), at(500000, 800000));
+        assert_eq!(bootstrap(&flat(26, 40), 0), at(475000, 800000));
+        assert_eq!(bootstrap(&flat(15, 40), 0), at(225000, 550000));
+        assert_eq!(bootstrap(&flat(28, 40), 7), at(550000, 825000));
+    }
+
+    #[test]
+    fn the_bootstrap_moves_with_a_seed_above_32_bits() {
+        assert_eq!(bootstrap(&NESTED, 1 << 32), at(277777, 888889));
+        assert_eq!(bootstrap(&flat(20, 40), 1 << 63), at(350000, 650000));
+    }
+
+    #[test]
     fn the_bootstrap_of_an_all_pass_or_all_fail_suite_has_no_width() {
         for cases in 1..=12 {
             for runs in 1..=4 {
@@ -377,16 +398,25 @@ mod tests {
 
     #[test]
     fn the_union_refuses_too_many_runs_no_case_no_run_and_unequal_runs() {
+        assert_eq!(shape(&vec![[F]; 1000001]), None);
         assert_eq!(suite(&vec![[F]; 1000001], 0), None);
         assert_eq!(suite::<[bool; 1]>(&[], 0), None);
         assert_eq!(suite(&[[F; 0]], 0), None);
         assert_eq!(suite(&[vec![T], vec![T, F]], 0), None);
         assert_eq!(suite(&[vec![T, F], vec![T]], 0), None);
+        assert_eq!(suite(&[vec![T, F], vec![T, F], vec![T]], 0), None);
+        assert_eq!(suite(&[vec![T], vec![F], vec![T, F]], 0), None);
         assert_eq!(bootstrap(&vec![[F]; 1000001], 0), None);
+        assert_eq!(bootstrap::<[bool; 1]>(&[], 0), None);
+        assert_eq!(bootstrap(&[[F; 0]], 0), None);
+        assert_eq!(bootstrap(&[vec![T], vec![T, F]], 0), None);
+        assert_eq!(shape(&[[F; 0]]), None);
         assert_eq!(over_cases(0, 1000001, 1), None);
         assert_eq!(over_cases(0, 0, 1), None);
         assert_eq!(over_cases(0, 1, 0), None);
         assert_eq!(over_cases(4, 1, 3), None);
+        assert_eq!(over_cases(0, (1 << 63) + 1, 2), None);
+        assert_eq!(over_cases(0, u64::MAX, u64::MAX), None);
         assert_eq!(shape(&vec![[F]; 1000000]), Some((1000000, 1)));
         let (thousand, longer) = ([F; 1000], [F; 1001]);
         assert_eq!(shape(&vec![&thousand[..]; 1000]), Some((1000, 1000)));
@@ -434,14 +464,36 @@ mod tests {
             (615, 1127, true),
             (412, 755, false),
             (82519, 100023, false),
+            (40, 40, false),
+            (0, 40, false),
         ];
         for (passes, runs, expected) in rows {
             assert_eq!(inside(interval, passes, runs), expected, "{passes}/{runs}");
         }
+        assert!(inside(at(912375, 1000000), 40, 40));
+        assert!(inside(at(0, 87625), 0, 40));
         let interval = suite(&flat(6, 12), 0);
         assert_eq!(interval, at(250000, 750000));
-        for (passes, expected) in [(3, true), (9, true), (2, false), (10, false)] {
+        let rows = [
+            (3, true),
+            (9, true),
+            (2, false),
+            (10, false),
+            (12, false),
+            (0, false),
+        ];
+        for (passes, expected) in rows {
             assert_eq!(inside(interval, passes, 12), expected, "{passes} of 12");
+        }
+        let rows = [
+            (4611686018427387903, false),
+            (4611686018427387904, true),
+            (13835058055282163711, true),
+            (13835058055282163712, false),
+        ];
+        for (passes, expected) in rows {
+            let name = format!("{passes} of {}", u64::MAX);
+            assert_eq!(inside(interval, passes, u64::MAX), expected, "{name}");
         }
     }
 
