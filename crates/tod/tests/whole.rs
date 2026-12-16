@@ -34,6 +34,7 @@ pub const NAP_MS: &str = "TOD_WHOLE_NAP_MS";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
+const LIMITS: &str = "TOD_WHOLE_LIMITS";
 pub const STORES: &str = "stores";
 pub const SPOOL: &str = "spool";
 pub const DESTINATION_FILE: &str = "destination.jsonl";
@@ -110,6 +111,12 @@ impl Shape {
 /// The role starts under a shell that closes each descriptor the driver holds open across exec, so the role's
 /// own table lists only what the role opened.
 fn role(root: &Path, role: &str, shape: Shape) -> Command {
+    role_within(root, role, shape, None)
+}
+
+/// With `limit`, the role starts under `prlimit --fsize=<limit>`, so the write that would take one of its
+/// files past `limit` bytes is cut at the limit and the role then ends by `SIGXFSZ`.
+fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<u64>) -> Command {
     let exe = std::env::current_exe().expect("the test binary's path");
     let held =
         HELD.get_or_init(|| tod::descriptors::inherited().expect("the descriptor table reads"));
@@ -119,7 +126,17 @@ fn role(root: &Path, role: &str, shape: Shape) -> Command {
         "/bin/bash"
     };
     let closes: String = held.iter().map(|fd| format!(" {fd}<&-")).collect();
-    let mut command = Command::new(shell);
+    let mut command = match limit {
+        None => Command::new(shell),
+        Some(bytes) => {
+            let mut limited = Command::new("prlimit");
+            limited
+                .arg(format!("--fsize={bytes}"))
+                .arg("--core=0")
+                .arg(shell);
+            limited
+        }
+    };
     command
         .arg("-c")
         .arg(format!("exec \"$0\"{closes}"))
@@ -158,6 +175,8 @@ enum Cut {
     Cancel(u64),
     /// The host stands still at the site while `tod pause` runs, and runs on; `tod resume` follows.
     Pause(u64),
+    /// The host runs under a file size limit of this many bytes.
+    Limit(u64),
 }
 
 #[derive(Debug)]
@@ -217,11 +236,15 @@ fn run_host(
     beside: &mut (Option<HostEnd>, Vec<String>),
 ) -> HostEnd {
     let err = File::create(root.join(format!("host-{tag}.err"))).expect("the host's log");
-    let mut command = role(root, "host", shape);
+    let limit = match cut {
+        Cut::Limit(bytes) => Some(*bytes),
+        _ => None,
+    };
+    let mut command = role_within(root, "host", shape, limit);
     command.stdout(Stdio::piped()).stderr(err);
     let site = match cut {
         Cut::Site(site) | Cut::Stall(site) | Cut::Cancel(site) | Cut::Pause(site) => Some(*site),
-        Cut::None | Cut::After(_) => None,
+        Cut::None | Cut::After(_) | Cut::Limit(_) => None,
     };
     if let Some(site) = site {
         command.env(KILL_AT, site.to_string());
@@ -248,7 +271,7 @@ fn run_host(
         let _ = input.write_all(b"\n");
     };
     match cut {
-        Cut::None => {}
+        Cut::None | Cut::Limit(_) => {}
         Cut::Site(_) => {
             if at_site() {
                 child.kill().expect("the kill is sent");
@@ -474,7 +497,7 @@ fn cut_run(run: &Path, shape: Shape, name: &str, label: String, cut: &Cut) -> Ou
     let mut beside = (None, Vec::new());
     let first = run_host(&root, shape, cut, "first", &mut beside);
     let orphans = standing_peers(&root, Duration::from_secs(5));
-    let killed = matches!(cut, Cut::Site(_) | Cut::After(_));
+    let killed = matches!(cut, Cut::Site(_) | Cut::After(_) | Cut::Limit(_));
     let second = match beside.0 {
         Some(second) => Some(second),
         None if killed => Some(run_host(
@@ -530,8 +553,16 @@ fn sweep(shape: Shape, kinds: &str) {
             "stall" => by_site("stall", Cut::Stall),
             "cancel" => by_site("cancel", Cut::Cancel),
             "pause" => by_site("pause", Cut::Pause),
-            "timed" => {}
+            "timed" | "limit" => {}
             other => panic!("no cut is named {other}"),
+        }
+    }
+    if kinds.split(',').any(|kind| kind == "limit") {
+        let (first, step, count) = (4_096, 3_001, number(LIMITS).unwrap_or(100) as u64);
+        for nth in 0..count {
+            let bytes = first + nth * step;
+            let label = format!("limit {bytes} bytes");
+            cuts.push((format!("limit-{nth:03}"), label, Cut::Limit(bytes)));
         }
     }
     if kinds.split(',').any(|kind| kind == "timed") {
