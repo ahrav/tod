@@ -720,7 +720,7 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     row.assert_read(rule, lease.task, &asked, pause_of(ScopeId::STORE));
     row.assert_read(rule, lease.task, &never, pause_of(ScopeId::STORE));
     let unchanged = row.rig.row(&Key::Scope(ancestor)).into_record();
-    let moves = vec![(Key::Scope(ancestor), row.peer(vec![unchanged]))];
+    let moves = vec![(Key::Scope(ancestor), row.peer(vec![unchanged.clone()]))];
     let rule = "the store's pause stands on chain rows its answering pass loaded and confirmed";
     let want = Ok(pause_of(ScopeId::STORE));
     let racing = row.assert_read_across(rule, moves, lease.task, &asked, want);
@@ -733,6 +733,12 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     let again = interrupted.iter().filter(|&read| *read == key).count();
     let moved = "ahead of that pass, the read loads the moved row and reads it again";
     assert!(again >= 2, "{at}: {rule}: {moved}: {gets:?}");
+    let still: fn() -> Hook = || Box::new(|| {});
+    let bump = || row.peer(vec![unchanged.clone()]);
+    let moves = (0..8).flat_map(|_| [(key.clone(), bump()), (key.clone(), still())]);
+    let rule = "under the store's pause, a chain row that moves in each of the kernel's 8 plans";
+    let contended = Err(KernelError::Contended);
+    row.assert_read_across(rule, moves.collect(), lease.task, &asked, contended);
     placement(ScopeId::STORE);
     let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
                 then each again";
