@@ -17,17 +17,25 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
-    Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt, Scope,
-    ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp, WaitState,
-    WorkerId,
+    Cause, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
+    EffectKind, Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt,
+    Scope, ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp,
+    TraceEntry, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
+#[path = "support/uncalled.rs"]
+mod uncalled;
 
 use support::*;
+
+const RECEIPT: &str = "receipt completed";
+const REFUSED: &str = "send InvalidInput destination-refused";
+const NOT_FINAL: &str = "send UnknownOutcome destination-refused-not-final";
+const NO_ANSWER: &str = "send UnknownOutcome destination-no-valid-answer";
+const LEFT_OPEN: &str = "send UnknownOutcome mark-without-outcome";
 
 struct Action {
     task: TaskId,
@@ -39,7 +47,8 @@ struct Action {
 #[derive(Default)]
 struct Expected {
     actions: Vec<Action>,
-    tasks: Vec<(TaskId, Serves)>,
+    /// Each task the fixture bound, with what it serves and the event the fixture passed to `bind`.
+    tasks: Vec<(TaskId, Serves, EventId)>,
     /// Each opening event the fixture took in, with what it serves: its first subject, or the goal.
     opened: Vec<(EventId, Serves)>,
 }
@@ -167,8 +176,8 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
             );
         }
         assert!(opened, "every stored task has its event (L-3): {task:?}");
-        let made = expected.tasks.iter().find(|(id, _)| *id == task.id);
-        if let Some(&(_, serves)) = made {
+        let made = expected.tasks.iter().find(|made| made.0 == task.id);
+        if let Some(&(_, serves, _)) = made {
             let rule = "a known task keeps what the fixture asked for (L-3)";
             assert_eq!(task.serves, serves, "{rule}: {task:?}");
         }
@@ -234,7 +243,7 @@ impl World {
         let event = self.rig.take_in(arrival);
         locked(&self.expected).opened.push((event, serves));
         let task = self.rig.kernel.bind(event).unwrap().expect("a new task");
-        locked(&self.expected).tasks.push((task, serves));
+        locked(&self.expected).tasks.push((task, serves, event));
         let view = self.rig.ports.worker();
         check(&view, self.rig.scope, &locked(&self.expected));
         task
@@ -245,7 +254,7 @@ impl World {
     fn derived(&self, task: TaskId, kind: &EffectKind, to: &DestinationId) -> OperationId {
         let serves = {
             let expected = locked(&self.expected);
-            let made = expected.tasks.iter().find(|(id, _)| *id == task);
+            let made = expected.tasks.iter().find(|made| made.0 == task);
             made.expect("a task the fixture bound").1
         };
         let mut served = match serves {
@@ -357,9 +366,16 @@ impl World {
         let faults = handle.destination.faults_ran();
         let version = self.rig.row(&Key::Operation(id)).version();
         let commits = handle.store.records().commits();
+        let traces = || self.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+        let entries = traces();
         handle.destination.fail_next(PortErrorKind::Unavailable);
         let unreached = self.sent_after_mark(handle, id, || handle.kernel.dispatch(lease, id));
         assert_eq!(unreached, Err(KernelError::Unavailable));
+        assert_eq!(
+            traces(),
+            entries,
+            "a mark with no outcome puts no trace entry"
+        );
         let rule = "the scripted Unavailable ran";
         assert_eq!(handle.destination.faults_ran(), faults + 1, "{rule}");
         let rule = "an unreached send commits its mark and no outcome";
@@ -374,6 +390,14 @@ impl World {
     #[track_caller]
     fn sent_after_mark<T>(&self, handle: &Handle, id: OperationId, send: impl FnOnce() -> T) -> T {
         sent_after_mark(&self.rig, &handle.destination, id, send)
+    }
+
+    fn reopen(&self, id: OperationId) -> Option<Receipt> {
+        let mut row = self.rig.operation(id);
+        let receipt = row.receipt.take();
+        row.state = OperationState::Dispatched;
+        self.rig.put(Record::Operation(row));
+        receipt
     }
 
     fn land(&self, id: OperationId, payload: &[u8]) -> Receipt {
@@ -428,6 +452,58 @@ impl World {
     ) {
         let (observer, caller) = (self.rig.observer(), handle.store.records());
         assert_refused(observer, caller, &handle.destination, want, call);
+    }
+
+    /// The first entry of the operation's task must cite the event the fixture passed to `bind` for that task,
+    /// and that event alone among the fixture's opening events must hold the task in its stored row.
+    #[track_caller]
+    fn entries(&self, id: OperationId) -> Vec<String> {
+        let task = self.rig.operation(id).task;
+        let (bound, opened) = {
+            let expected = locked(&self.expected);
+            let bound = expected.tasks.iter().filter(|made| made.0 == task);
+            let bound: Vec<EventId> = bound.map(|made| made.2).collect();
+            let opened = expected.opened.iter().map(|(event, _)| *event);
+            (bound, opened.collect::<Vec<EventId>>())
+        };
+        let [bound] = bound[..] else {
+            panic!("one event the fixture bound to {task:?}: {bound:?}");
+        };
+        let first = self.rig.entry(task, "bind", &[]);
+        assert_eq!(
+            first.cause,
+            Cause::By(Key::Event(bound)),
+            "the first entry of {task:?} cites the event the fixture bound"
+        );
+        let started = opened
+            .into_iter()
+            .filter(|event| self.rig.event(*event).task == Some(task));
+        let started: Vec<EventId> = started.collect();
+        assert_eq!(
+            started,
+            [bound],
+            "one opening event of {task:?}, the event the fixture bound"
+        );
+        self.entries_in_form();
+        self.rig.outcome_entries(id)
+    }
+
+    /// Each stored trace entry must belong to a task the fixture bound, and the entries of each such task must
+    /// stand in the form `Rig::entries_in_form` requires.
+    #[track_caller]
+    fn entries_in_form(&self) {
+        let bound: Vec<TaskId> = locked(&self.expected)
+            .tasks
+            .iter()
+            .map(|made| made.0)
+            .collect();
+        for entry in self.rig.trace_entries() {
+            let rule = "each stored entry belongs to a task the fixture bound";
+            assert!(bound.contains(&entry.task), "{rule}: {entry:?}");
+        }
+        for task in bound {
+            self.rig.entries_in_form(task);
+        }
     }
 
     /// `walk` requires `reconcile_task` to preserve the point-read count for `Key::Task(task)` in `handle.store`.
@@ -692,6 +768,22 @@ fn counted_rig<S: RecordStore + 'static>(
     (rig, store, counted)
 }
 
+const NO_MODEL: &str = "the reply case's rig holds no model port (F1)";
+
+/// Kernels built from `rig.ports` retain the working model.
+fn rig_without_model<S: RecordStore + 'static>(
+    over: impl FnOnce(InMemoryRecordStore) -> Arc<S>,
+) -> (Rig, Arc<S>) {
+    let (mut rig, store) = Rig::over(over);
+    let mut ports = rig.ports.ports();
+    ports.record_store = store.clone();
+    ports.destination = rig.destination.clone();
+    ports.blob_store = rig.blobs.clone();
+    ports.model_access = uncalled::Uncalled::new(NO_MODEL);
+    rig.kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (rig, store)
+}
+
 const CONFIRMED: Result<OperationState, KernelError> = Ok(OperationState::Confirmed);
 const UNKNOWN: Result<OperationState, KernelError> = Ok(OperationState::Unknown);
 
@@ -843,6 +935,12 @@ mod acceptance {
                     faults + usize::from(unavailable)
                 );
                 world.assert_confirmed(landed);
+                let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+                assert_eq!(
+                    world.entries(landed),
+                    want,
+                    "{tag}: the entries of the receipt"
+                );
                 let stored = world.rig.operation(landed);
                 let again = shared.destination().deliver(&stored, &landed_payload);
                 assert_eq!(
@@ -876,6 +974,10 @@ mod acceptance {
             assert_eq!((stored.state, stored.receipt), confirmed, "{rule}");
             let rule = "the walk keeps the task row and its version";
             assert_eq!(world.rig.row(&Key::Task(task)), task_row, "{rule}");
+            for id in [lost, dropped] {
+                let want = entry_set(&[NO_ANSWER, RECEIPT]);
+                assert_eq!(world.entries(id), want, "the entries of {id:?}");
+            }
             world.checked();
         }
 
@@ -905,6 +1007,10 @@ mod acceptance {
                 "{rule}"
             );
             assert_eq!((rows(), commits()), (before, committed), "{rule}");
+            for id in absent {
+                let rule = "a Dispatched row with no outcome holds no entry";
+                assert_eq!(world.entries(id), entry_set(&[]), "{rule}: {id:?}");
+            }
             let sent = holder.destination.calls().len();
             world.unreached(&holder, &lease, first);
             let again = [
@@ -939,6 +1045,9 @@ mod acceptance {
                 "a lookup, then one send"
             );
             world.assert_confirmed(first);
+            let rule = "a send again that confirms settles the earlier mark";
+            let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+            assert_eq!(world.entries(first), want, "{rule}");
 
             let landed = world.land(found, &found_payload);
             let sent = holder.destination.calls().len();
@@ -953,6 +1062,9 @@ mod acceptance {
             let confirmed = (OperationState::Confirmed, Some(landed));
             let rule = "the found write's receipt confirms the row";
             assert_eq!((stored.state, stored.receipt), confirmed, "{rule}");
+            let rule = "a lookup that finds the write settles the earlier mark";
+            let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+            assert_eq!(world.entries(found), want, "{rule}");
             world.still(&holder, OperationState::Confirmed, || {
                 holder.kernel.dispatch(&lease, found)
             });
@@ -978,6 +1090,9 @@ mod acceptance {
             let rule = "the reconcile's lookup, then a lookup and one send";
             assert_eq!(successor.destination.calls(), again, "{rule}");
             world.assert_confirmed(second);
+            let rule = "a successor's send again that confirms settles the earlier mark";
+            let want = entry_set(&[RECEIPT, LEFT_OPEN]);
+            assert_eq!(world.entries(second), want, "{rule}");
             assert_eq!(world.writes().len(), 3, "one write for each operation");
             world.checked();
         }
@@ -1108,7 +1223,7 @@ mod acceptance {
             recorded(&other, open, receipt);
             world.assert_confirmed(open);
 
-            let (again, _) = world.fresh(&worker, &lease, "again");
+            let (again, again_payload) = world.fresh(&worker, &lease, "again");
             world.unreached(&worker, &lease, again);
             let faults = worker.destination.faults_ran();
             worker.destination.fail_next(PortErrorKind::Refused);
@@ -1147,7 +1262,83 @@ mod acceptance {
                 OperationState::Unknown,
                 "{rule}"
             );
-            assert_eq!(world.held_ids(), [open], "the refused sends hold no write");
+
+            let (vanished, _) = world.fresh(&worker, &lease, "vanished");
+            worker
+                .destination
+                .on_deliver(advance_version(other.store.clone(), vanished));
+            world.rig.ports.destination().lose_next_response();
+            assert_eq!(worker.kernel.dispatch(&lease, vanished), UNKNOWN);
+            let rule = "a lost answer to a first send whose mark's version moved leaves the outcome Unknown";
+            let ran = (
+                worker.destination.hooks_ran(),
+                worker.destination.faults_ran(),
+            );
+            assert_eq!(ran, (hooks + 2, faults + 2), "{rule}");
+            let stored = world.rig.operation(vanished);
+            let unknown = (OperationState::Unknown, None);
+            assert_eq!((stored.state, stored.receipt), unknown, "{rule}");
+            let mut held = world.held_ids();
+            held.sort();
+            let mut want = vec![open, vanished];
+            want.sort();
+            let rule =
+                "the refused sends hold no write, and the send whose answer was lost holds one";
+            assert_eq!(held, want, "{rule}");
+
+            let (drifted, _) = world.fresh(&worker, &lease, "drifted");
+            worker
+                .destination
+                .on_deliver(advance_version(other.store.clone(), drifted));
+            assert_eq!(worker.kernel.dispatch(&lease, drifted), CONFIRMED);
+            let rule = "a first send whose mark's version moved confirms with its own receipt";
+            assert_eq!(worker.destination.hooks_ran(), hooks + 3, "{rule}");
+            world.assert_confirmed(drifted);
+            let sets = [
+                (failed, entry_set(&[REFUSED])),
+                (open, entry_set(&[RECEIPT, LEFT_OPEN])),
+                (again, entry_set(&[NOT_FINAL, LEFT_OPEN])),
+                (moved, entry_set(&[NOT_FINAL, LEFT_OPEN])),
+                (vanished, entry_set(&[NO_ANSWER, LEFT_OPEN])),
+                (drifted, entry_set(&[RECEIPT, LEFT_OPEN])),
+            ];
+            for (id, want) in sets {
+                assert_eq!(world.entries(id), want, "the entries of {id:?}");
+            }
+
+            let contended = Err(KernelError::Contended);
+            let receipt = world.reopen(open).expect("the stored receipt");
+            let before = snapshot(world.rig.observer());
+            let rule = "an outcome over filled entry keys ends Contended and stores nothing";
+            assert_eq!(other.kernel.reconcile(open), contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            world.refused(&other, KernelError::Contended, || {
+                other.kernel.record_receipt(open, receipt)
+            });
+
+            let (alone, _) = world.fresh(&worker, &lease, "alone");
+            assert_eq!(worker.kernel.dispatch(&lease, alone), CONFIRMED);
+            let rule = "a first send confirmed under its own mark holds the receipt's entry alone";
+            assert_eq!(world.entries(alone), entry_set(&[RECEIPT]), "{rule}");
+            let receipt = world.reopen(alone).expect("the stored receipt");
+            let before = snapshot(world.rig.observer());
+            let rule = "an outcome over a filled receipt key ends Contended and stores nothing";
+            assert_eq!(other.kernel.reconcile(alone), contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            world.refused(&other, KernelError::Contended, || {
+                other.kernel.record_receipt(alone, receipt)
+            });
+
+            let rule = "the refused send again holds no receipt";
+            assert_eq!(world.reopen(again), None, "{rule}");
+            let receipt = world.land(again, &again_payload);
+            let before = snapshot(world.rig.observer());
+            let rule = "an outcome over a filled left-open key ends Contended and stores nothing";
+            assert_eq!(other.kernel.reconcile(again), contended, "{rule}");
+            assert_eq!(snapshot(world.rig.observer()), before, "{rule}");
+            world.refused(&other, KernelError::Contended, || {
+                other.kernel.record_receipt(again, receipt)
+            });
             world.checked();
         }
 
@@ -1305,6 +1496,20 @@ mod acceptance {
             for (id, state) in unopened {
                 world.still(&successor, state, || successor.kernel.reconcile(id));
             }
+            let sets = [
+                (resting, entry_set(&[NO_ANSWER])),
+                (killed, entry_set(&[RECEIPT, LEFT_OPEN])),
+                (lost, entry_set(&[NO_ANSWER, RECEIPT])),
+                (conflicted, entry_set(&[NO_ANSWER, RECEIPT])),
+                (skipped, entry_set(&[NO_ANSWER, RECEIPT])),
+                (intended, entry_set(&[])),
+                (confirmed, entry_set(&[RECEIPT])),
+                (failed, entry_set(&[REFUSED])),
+                (standing, entry_set(&[NO_ANSWER])),
+            ];
+            for (id, want) in sets {
+                assert_eq!(world.entries(id), want, "the entries of {id:?}");
+            }
             world.checked();
         }
 
@@ -1364,9 +1569,14 @@ mod acceptance {
             world.refused(&holder, wrong, || holder.kernel.dispatch(&lease, id));
             world.rig.ports.destination().lose_next_response();
             assert_eq!(holder.kernel.dispatch(&second_lease, id), UNKNOWN);
+            let rule = "the entries stand under the task that holds the operation at the outcome";
+            let want = entry_set(&[NO_ANSWER]);
+            assert_eq!(world.entries(id), want, "{rule}: the dispatch");
             world.still(&holder, (), || world.walk(&holder, first));
             assert_eq!(world.walk(&holder, second), Ok(()));
             world.assert_confirmed(id);
+            let want = entry_set(&[NO_ANSWER, RECEIPT]);
+            assert_eq!(world.entries(id), want, "{rule}: the walk");
 
             world.expire(&lease);
             let taken = claimed(&successor.kernel, first);
@@ -1653,7 +1863,7 @@ mod acceptance {
         #[test]
         fn reply_binds_to_named_task_without_model() {
             let mut stream = Stream::new(tod_seed(), "reply_binds_to_named_task_without_model");
-            let (rig, store) = Rig::over(Hooked::over);
+            let (rig, store) = rig_without_model(Hooked::over);
             let name = name_of(&mut stream, "ops");
             amend_scope(&rig, rig.scope, |scope| scope.name = name);
             grant(&rig, &[rig.scope], &owner());
@@ -2290,6 +2500,93 @@ mod oracle_controls {
         let task = world.task(Serves::Goal);
         claimed(&kernel, task);
         world.checked();
+    }
+
+    #[test]
+    fn entries_refuses_a_stored_entry_out_of_form() {
+        let form = "each entry beside the bind entry holds one input, an operation of its task";
+        let unbound = "each stored entry belongs to a task the fixture bound";
+        type Plant = fn(&World, &mut TraceEntry, TaskId);
+        let plants: [(&str, &str, Plant); 6] = [
+            ("no input", form, |_, entry, _| entry.inputs.clear()),
+            ("two inputs", form, |_, entry, _| {
+                entry.inputs.push(Key::Task(entry.task));
+            }),
+            ("a task's key", form, |_, entry, _| {
+                entry.inputs = vec![Key::Task(entry.task)];
+            }),
+            ("an absent operation", form, |world, entry, _| {
+                let (kind, to) = (world.kind("absent"), tracker());
+                let (compartment, task) = (entry.compartment, entry.task);
+                let absent = OperationId::derive(compartment, task, Serves::Goal, &kind, &to);
+                entry.inputs = vec![Key::Operation(absent)];
+            }),
+            ("another task's operation", form, |_, entry, other| {
+                entry.task = other;
+            }),
+            ("an unbound task", unbound, |world, entry, _| {
+                entry.task = TaskId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
+            }),
+        ];
+        for (shape, rule, plant) in plants {
+            let world = World::new("entries_refuses_a_stored_entry_out_of_form");
+            let worker = world.handle("worker");
+            let (task, other) = (world.task(Serves::Goal), world.task(Serves::Goal));
+            let lease = claimed(&worker.kernel, task);
+            let (id, _) = world.fresh(&worker, &lease, "sent");
+            assert_eq!(worker.kernel.dispatch(&lease, id), CONFIRMED);
+            let want = entry_set(&[RECEIPT]);
+            assert_eq!(world.entries(id), want, "{shape}: the store in form");
+            let mut planted = world.rig.entry(task, "receipt", &[Key::Operation(id)]);
+            planted.id = TraceId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
+            plant(&world, &mut planted, other);
+            world.rig.put(Record::TraceEntry(planted));
+            let read = std::panic::catch_unwind(AssertUnwindSafe(|| world.entries(id)));
+            let failed = read.expect_err("the read fails over the planted entry");
+            let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(said.starts_with(rule), "{shape} fails {rule:?}: {said}");
+        }
+    }
+
+    /// The exchange leaves each stored binding and the cause of its task's first entry in agreement, so only
+    /// comparison with the event the fixture passed to `bind` for each task reveals the swap.
+    #[test]
+    fn entries_refuses_two_bindings_exchanged_with_the_causes_of_their_first_entries() {
+        let world = World::new("entries_refuses_two_bindings_exchanged_with_their_causes");
+        let worker = world.handle("worker");
+        let (task, other) = (world.task(Serves::Goal), world.task(Serves::Goal));
+        let lease = claimed(&worker.kernel, task);
+        let (id, _) = world.fresh(&worker, &lease, "sent");
+        assert_eq!(worker.kernel.dispatch(&lease, id), CONFIRMED);
+        let want = entry_set(&[RECEIPT]);
+        assert_eq!(world.entries(id), want, "the store as bound");
+        let [(event, _), (other_event, _)] = locked(&world.expected).opened[..] else {
+            panic!("the fixture recorded the two opening events");
+        };
+        for (event, task) in [(event, other), (other_event, task)] {
+            let rebound = Event {
+                task: Some(task),
+                ..world.rig.event(event)
+            };
+            world.rig.put(Record::Event(rebound));
+            let mut first = world.rig.entry(task, "bind", &[]);
+            first.cause = Cause::By(Key::Event(event));
+            world.rig.put(Record::TraceEntry(first));
+        }
+        judge(&world);
+        let stored = world.rig.entry(task, "bind", &[]).cause;
+        let agrees = world.rig.event(other_event).task == Some(task);
+        let rule = "the exchanged binding and the exchanged cause agree";
+        assert_eq!(
+            (stored, agrees),
+            (Cause::By(Key::Event(other_event)), true),
+            "{rule}"
+        );
+        let read = std::panic::catch_unwind(AssertUnwindSafe(|| world.entries(id)));
+        let failed = read.expect_err("the read fails over the exchanged bindings");
+        let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
+        let rule = format!("the first entry of {task:?} cites the event the fixture bound");
+        assert!(said.contains(&rule), "the read fails {rule:?}: {said}");
     }
 }
 
