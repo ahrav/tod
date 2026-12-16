@@ -720,11 +720,12 @@ mod plan {
     }
 
     /// When the store clock equals a stored lease expiry, the liveness phase advances the clock one millisecond
-    /// past the expiry. Seeds 31 and 199 reach that boundary: seed 31 exercises I2.m in `end_operations` and seed
-    /// 199 exercises I6.i in `end_work`. Seeds 45, 10 and 15 replay other schedules of the case.
+    /// past the expiry. Where `next_move` skips an instant equal to the store's time, seeds 75 and 93 report
+    /// `end_operations(I2.m)` and seeds 253 and 602 report `end_work(I6.i)`. Seeds 45, 10, 15, 31 and 199 pass
+    /// under the same `next_move` comparison.
     #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
-        for seed in [45, 10, 15, 31, 199] {
+        for seed in [45, 10, 15, 31, 199, 75, 93, 253, 602] {
             let report = run_shape(&I2_SHAPE, I2, seed, Oracle::On);
             assert_eq!(
                 report.failure,
