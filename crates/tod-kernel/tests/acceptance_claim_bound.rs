@@ -58,11 +58,15 @@ type Page = Box<dyn FnOnce(&Hooked, Timestamp, Option<&(Timestamp, Key)>) -> Vec
 /// The claimant's hooked store, whose `ClaimableFrom` reads each answer the next queued page, in the order
 /// queued, and then the store's own page. A read past `cap` such reads panics, so a walk that repeats a page
 /// ends its case.
+///
+/// When `clock_fails` is set, the next `Bent::now` reads the hooked store's clock, clears the flag, and returns
+/// `Unavailable`.
 struct Bent {
     inner: Arc<Hooked>,
     pages: Mutex<Vec<Page>>,
     due_reads: Mutex<usize>,
     cap: usize,
+    clock_fails: AtomicBool,
 }
 
 impl Bent {
@@ -82,7 +86,14 @@ impl RecordStore for Bent {
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
-        self.inner.now()
+        let read = self.inner.now();
+        if self.clock_fails.swap(false, Ordering::SeqCst) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "a failed clock read",
+            ));
+        }
+        read
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
@@ -289,6 +300,7 @@ impl Fx {
             pages: Mutex::default(),
             due_reads: Mutex::default(),
             cap,
+            clock_fails: AtomicBool::new(false),
         });
         let mut ports: Ports = self.rig.ports.worker().ports();
         ports.record_store = bent.clone();
@@ -1196,6 +1208,33 @@ mod acceptance {
                 fx.note(id).is_some(),
                 "the blob store's return admits the note"
             );
+
+            let task = fx.task();
+            fx.grants(task, RESTART_BOUND);
+            fx.expire();
+            let id = fx.alert(task).id().unwrap();
+            let (bent, clock) = fx.bent(0);
+            clock.clock_fails.store(true, Ordering::SeqCst);
+            let before = snapshot(fx.rig.observer());
+            let (answer, calls) = fx.measured(|| bent.claim(task));
+            let what = "a failed clock read at the bound";
+            assert_eq!(answer, Err(KernelError::Unavailable), "{what}");
+            let fired = !clock.clock_fails.load(Ordering::SeqCst);
+            assert!(fired, "{what}: the claim read the failing clock");
+            let failed = Calls {
+                gets: vec![Key::Scope(ScopeId::STORE), Key::Task(task)],
+                clock_reads: 1,
+                commits: vec![],
+                puts: vec![],
+            };
+            assert_eq!(
+                calls, failed,
+                "{what}: two reads and the clock, no lookup of the note, no put and no commit"
+            );
+            assert_eq!(snapshot(fx.rig.observer()), before, "{what}: no record");
+            assert_eq!(fx.note(id), None, "{what}: no note");
+            assert_eq!(bent.claim(task), Err(KernelError::RestartBound));
+            assert!(fx.note(id).is_some(), "the clock's return admits the note");
 
             let far = fx.forged(8, RESTART_BOUND, false);
             let mut row = fx.row(far).0;
