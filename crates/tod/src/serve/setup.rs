@@ -190,6 +190,10 @@ fn open(layout: &Layout, store_clock: &HostClock) -> Result<Opened, Reason> {
     if main.map_or(true, |main| main.mode() & 0o200 == 0) {
         return Err(Reason::Spool);
     }
+    let index = spool.join(format!("{}-shm", tod_intake_spool::FILE_NAME));
+    if fs::symlink_metadata(index).is_ok_and(|index| !index.is_file()) {
+        return Err(Reason::Spool);
+    }
     let opened = stores::open_on(data, store_clock.clone()).map_err(|_| Reason::Stores)?;
     if opened.blobs.root_fault().is_some() {
         return Err(Reason::Stores);

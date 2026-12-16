@@ -859,6 +859,80 @@ mod sv_05_setup_acts_by_what_it_finds {
         a_second_name_of_a_main_file_is_refused("setup-spool-name", SPOOL_MAIN, RECORDS_MAIN);
     }
 
+    fn spool_index(case: &Case) -> PathBuf {
+        let name = format!("{}-shm", tod_intake_spool::FILE_NAME);
+        case.data().join("spool").join(name)
+    }
+
+    fn make_pipe(path: &Path) {
+        let programs = ["/usr/bin/mkfifo", "/bin/mkfifo"].map(Path::new);
+        let program = programs.into_iter().find(|program| program.is_file());
+        let program = program.expect("mkfifo stands at a fixed system path");
+        let made = std::process::Command::new(program)
+            .args(["-m", "400"])
+            .arg(path)
+            .status();
+        assert!(made.expect("mkfifo runs").success(), "a named pipe");
+        assert_eq!(mode(path), 0o400);
+    }
+
+    fn a_spool_index_of_another_kind_is_refused(
+        name: &str,
+        plant: fn(&Path),
+        remove: fn(&Path) -> std::io::Result<()>,
+    ) {
+        let case = Case::new(name);
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let index = spool_index(&case);
+        assert!(fs::symlink_metadata(&index).is_err(), "a closed spool");
+        plant(&index);
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(Reason::Spool), "an index of another kind");
+        let records = case.data().join("records");
+        let records = records.join(tod_store_sqlite::FILE_NAME);
+        fs::set_permissions(&records, Permissions::from_mode(0o400)).expect("a mode");
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(Reason::Spool), "ahead of the stores' open");
+        remove(&index).expect("the planted entry is removed");
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(Reason::Stores), "the stores' own refusal");
+        fs::set_permissions(&records, Permissions::from_mode(0o600)).expect("a mode");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_spool_index_that_is_a_directory_is_refused_ahead_of_every_open() {
+        let plant = |index: &Path| fs::create_dir(index).expect("a directory at the index");
+        a_spool_index_of_another_kind_is_refused("setup-index-dir", plant, |index| {
+            fs::remove_dir(index)
+        });
+    }
+
+    #[test]
+    fn a_spool_index_that_is_a_named_pipe_is_refused_ahead_of_every_open() {
+        a_spool_index_of_another_kind_is_refused("setup-index-pipe", make_pipe, |index| {
+            fs::remove_file(index)
+        });
+    }
+
+    #[test]
+    fn a_regular_spool_index_left_by_a_closed_spool_opens() {
+        let case = Case::new("setup-index-file");
+        let opened = set_up(&case, &no_stops()).expect("the set-up builds");
+        let index = spool_index(&case);
+        let left = fs::read(&index).expect("the open spool's index");
+        assert!(!left.is_empty(), "the engine wrote the index");
+        drop(opened);
+        assert!(fs::symlink_metadata(&index).is_err(), "a closed spool");
+        fs::write(&index, &left).expect("the index stands again");
+        fs::set_permissions(&index, Permissions::from_mode(0o600)).expect("a mode");
+        let found = fs::symlink_metadata(&index).expect("metadata");
+        assert!(found.is_file() && found.nlink() == 1, "a regular index");
+        drop(set_up(&case, &no_stops()).expect("a regular index opens"));
+        case.finish(&[], &[]);
+    }
+
     #[test]
     fn a_blob_root_or_a_spool_without_its_owner_bits_is_refused() {
         let case = Case::new("setup-unwritable");
