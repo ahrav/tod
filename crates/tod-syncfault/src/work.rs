@@ -437,17 +437,13 @@ impl Store for Blobs {
             };
         }
         if variant() == "whole" {
-            // Every sync passes. The two large payloads give the compartment's log several megabytes,
-            // which stand whole on the device when the second process opens the store.
+            // Every sync passes. The fill and the large payload behind it give the compartment's log
+            // more than two megabytes of frames, which stand whole on the device when the second
+            // process opens the store.
             return if phase == "first" {
-                let large = [Put("c1:big2"), Put("c1:big3")];
-                [Create, Put("c1:p1")]
-                    .into_iter()
-                    .chain(large)
-                    .chain([Put("c1:p4")])
-                    .collect()
+                vec![Create, Op::Fill(900), Put("c1:big5000")]
             } else {
-                vec![Open, Put("c1:p101"), Put("c1:p102")]
+                vec![Open, Put("c1:p7001"), Put("c1:p7002")]
             };
         }
         if variant() == "getter" && phase != "first" {
