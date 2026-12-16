@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -15,6 +15,7 @@ use crate::{
 const PROBE: &str = "TOD_WHOLE_PROBE";
 const OP_GAP_MS: &str = "TOD_WHOLE_OP_GAP_MS";
 const AT_ONCE: &str = "TOD_WHOLE_ROOTS_AT_ONCE";
+const OP_WORDS: &str = "TOD_WHOLE_OP_WORDS";
 
 /// With `TOD_WHOLE_SYNC_LOAD` the role `load` runs under `run` until the returned guard is dropped, and its
 /// line of sync times is printed once it has timed them.
@@ -263,22 +264,33 @@ pub fn hosts_load_one_store() {
 
 /// Runs one command of the operator's binary on the root's stores and returns its exit status, its time and
 /// its standard error.
-fn command(root: &Path, word: &str) -> (Option<i32>, Duration, String) {
+fn command(root: &Path, word: &str, task: Option<&str>) -> (Option<i32>, Duration, String) {
     let started = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_tod"))
         .arg(word)
         .arg(root.join(STORES))
+        .args(task)
         .output()
         .expect("the operator's binary runs");
     let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     (output.status.code(), started.elapsed(), said)
 }
 
-/// `TOD_WHOLE_RACERS` hosts run on one root while this case gives `tod status`, `tod pause`, `tod status`
-/// and `tod resume` in turn, `TOD_WHOLE_OP_GAP_MS` milliseconds apart, 20 where unset, until every host has
-/// ended. A resume follows the hosts' end until one answers status 0, at most ten. The case prints each
-/// command's count, statuses and times, and each distinct line of a command that answered another status, and
-/// fails where a `tod pause` or a `tod resume` answered another status than 0.
+/// The ids of the root's stored tasks, from the report's line `~ tasks=`.
+fn task_ids(root: &Path, shape: Shape) -> Vec<String> {
+    let lines = report(root, shape);
+    let ids = lines.iter().find_map(|line| line.strip_prefix("~ tasks="));
+    let ids = ids.unwrap_or_default().split(',');
+    ids.filter(|id| !id.is_empty()).map(str::to_owned).collect()
+}
+
+/// `TOD_WHOLE_RACERS` hosts run on one root while this case gives the commands of `TOD_WHOLE_OP_WORDS` in
+/// turn, `status,pause,status,resume` where unset, `TOD_WHOLE_OP_GAP_MS` milliseconds apart, 20 where unset,
+/// until every host has ended. The word `cancel` names a stored task that no earlier cancel of the root named,
+/// and is left out of a turn where none stands. A resume follows the hosts' end until one answers status 0, at
+/// most ten. The case prints each command's count, statuses and times, and each distinct line of a command
+/// that answered another status, and fails where a command other than `tod status` answered another status
+/// than 0.
 pub fn operator_commands_beside_hosts() {
     let run = new_run();
     let shape = Shape::of_env();
@@ -292,8 +304,11 @@ pub fn operator_commands_beside_hosts() {
     );
     let totals: Mutex<Totals> = Mutex::default();
     let load = Load::start(&run);
-    let count = |word: &str, name: &str, root: &Path| -> bool {
-        let (code, took, line) = command(root, word);
+    let listed =
+        std::env::var(OP_WORDS).unwrap_or_else(|_| "status,pause,status,resume".to_owned());
+    let listed: Vec<&str> = listed.split(',').collect();
+    let count = |word: &str, name: &str, root: &Path, task: Option<&str>| -> bool {
+        let (code, took, line) = command(root, word, task);
         let mut totals = totals.lock().expect("the totals");
         let stat = totals.0.entry(name.to_owned()).or_default();
         stat.add(took);
@@ -314,16 +329,27 @@ pub fn operator_commands_beside_hosts() {
         let ends = std::thread::scope(|scope| {
             let hosts = scope.spawn(|| start_hosts(&root, shape));
             let mut turn = 0;
+            let (mut named, mut waiting) = (BTreeSet::new(), Vec::new());
             while !hosts.is_finished() {
-                let word = ["status", "pause", "status", "resume"][turn % 4];
-                count(word, word, &root);
+                let word = listed[turn % listed.len()];
+                if word == "cancel" {
+                    if waiting.is_empty() {
+                        let ids = task_ids(&root, shape).into_iter();
+                        waiting = ids.filter(|id| named.insert(id.clone())).collect();
+                    }
+                    if let Some(task) = waiting.pop() {
+                        count(word, word, &root, Some(&task));
+                    }
+                } else {
+                    count(word, word, &root, None);
+                }
                 turn += 1;
                 std::thread::sleep(gap);
             }
             hosts.join().expect("the hosts' thread")
         });
         let held = end_probe(&root, probe);
-        let resumed = (0..10).any(|_| count("resume", "resume-at-end", &root));
+        let resumed = (0..10).any(|_| count("resume", "resume-at-end", &root, None));
         let differing = differences(&report(&root, shape), &shape.settled());
         let codes: Vec<_> = ends.iter().map(|end| end.code).collect();
         let (merged, unavailable) = tallies(&root);
@@ -363,5 +389,5 @@ pub fn operator_commands_beside_hosts() {
     );
     let writes = words.iter().filter(|(word, _)| *word != "status");
     let failed: u64 = writes.map(|(_, stat)| stat.unavailable + stat.other).sum();
-    assert_eq!(failed, 0, "every tod pause and tod resume answers status 0");
+    assert_eq!(failed, 0, "every command that writes answers status 0");
 }
