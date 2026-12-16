@@ -246,8 +246,12 @@ impl Burst {
             let deliveries = self.plan.deliveries(wave, side);
             if !deliveries.is_empty() {
                 let role = format!("produce {wave} {side}");
+                #[cfg(target_os = "linux")]
+                let stores = crate::shared::StoreWatch::new(&self.case);
                 self.watch
                     .with(|books| books.ledger.produce(test, &role, &self.case, &deliveries));
+                #[cfg(target_os = "linux")]
+                stores.quiet(&format!("the child {role}"));
             }
         }
     }

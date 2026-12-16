@@ -1,5 +1,5 @@
 //! Both hand-over cases use the case directory, held clock, producer children, reported-position ledger,
-//! snapshot and oracle defined here.
+//! snapshot and oracle defined here; the burst also holds the watch of the stores' directories on Linux.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -190,6 +190,94 @@ fn private_dir(top: &Path, parent: &Path) -> Result<(), String> {
 unsafe extern "C" {
     /// POSIX guarantees that `geteuid` always succeeds.
     safe fn geteuid() -> u32;
+    /// `inotify_init1` returns the descriptor of a new inotify queue made with `flags`, or -1 on error.
+    #[cfg(target_os = "linux")]
+    safe fn inotify_init1(flags: i32) -> i32;
+    /// `inotify_add_watch` returns the watch descriptor of the C string `path` on the queue `fd`, or -1 on error.
+    #[cfg(target_os = "linux")]
+    fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+}
+
+/// `StoreWatch` holds one Linux inotify queue with a watch of the stores' root and of each store's directory.
+/// The queue is close-on-exec: a successful `exec` closes the child's queue descriptor.
+#[cfg(target_os = "linux")]
+pub struct StoreWatch {
+    queue: fs::File,
+    dirs: Vec<(i32, PathBuf)>,
+}
+
+#[cfg(target_os = "linux")]
+impl StoreWatch {
+    /// `IN_NONBLOCK | IN_CLOEXEC`, which equal `O_NONBLOCK` and `O_CLOEXEC` on x86_64, aarch64, arm, x86 and riscv64.
+    const QUEUE_FLAGS: i32 = 0o4000 | 0o2_000_000;
+    /// `KINDS` names the event kinds of mask bits 0 to 11 in order; their union `ALL_EVENTS` is each watch's mask.
+    const KINDS: &str = "access modify attrib close-write close-nowrite open moved-from moved-to create delete delete-self move-self";
+    const ALL_EVENTS: u32 = 0xfff;
+
+    /// `new` lists each store's directory once as a positive control and requires two `open` events for each
+    /// listing, one from the root's watch and one from the directory's own, so a watch that reports nothing
+    /// fails the case. Listing a directory triggers `open` while preserving the process's database locks.
+    pub fn new(case: &Case) -> Self {
+        use std::os::fd::FromRawFd;
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let fd = inotify_init1(Self::QUEUE_FLAGS);
+        let error = std::io::Error::last_os_error();
+        assert!(fd >= 0, "the system makes a watch queue: {error}");
+        // SAFETY: `inotify_init1` returned a new open descriptor, and nothing else in this process owns it.
+        let queue = unsafe { fs::File::from_raw_fd(fd) };
+        let (root, mut dirs) = (&case.root, Vec::new());
+        for dir in [root.clone(), root.join(RECORDS), root.join(BLOBS)] {
+            let path = CString::new(dir.as_os_str().as_bytes()).expect("a path without NUL");
+            // SAFETY: `path` is a NUL-terminated string that outlives the call, and `queue` keeps `fd` open.
+            let wd = unsafe { inotify_add_watch(fd, path.as_ptr(), Self::ALL_EVENTS) };
+            let error = std::io::Error::last_os_error();
+            assert!(wd >= 0, "the system watches {}: {error}", dir.display());
+            let shown = dir.strip_prefix(case.dir()).expect("a path in the case");
+            dirs.push((wd, shown.to_path_buf()));
+        }
+        let mut watch = Self { queue, dirs };
+        for name in [RECORDS, BLOBS] {
+            let listed = fs::read_dir(root.join(name)).expect("a listing").count();
+            let (control, open) = (watch.events(), (Path::new(STORES).join(name), vec!["open"]));
+            let seen = control.iter().filter(|event| **event == open).count();
+            assert_eq!(seen, 2, "two watches see {listed} entries: {control:?}");
+        }
+        watch
+    }
+
+    /// `quiet` drains the queue and fails on any event queued after `new` drained the control's events.
+    pub fn quiet(mut self, site: &str) {
+        let events = self.events();
+        assert!(events.is_empty(), "{site} touched the stores: {events:?}");
+    }
+
+    /// `events` pairs case-relative paths with event kind names.
+    fn events(&mut self) -> Vec<(PathBuf, Vec<&'static str>)> {
+        use std::io::{ErrorKind, Read};
+        let (mut events, mut buffer) = (Vec::new(), [0; 4096]);
+        loop {
+            let length = match self.queue.read(&mut buffer) {
+                Ok(length) => length,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return events,
+                Err(error) => panic!("read the watch queue: {error}"),
+            };
+            assert!(length > 0, "a read of the watch queue returns bytes");
+            let mut rest = &buffer[..length];
+            // Each `struct inotify_event` holds wd, mask, cookie and len, 4 bytes each, then len bytes of name.
+            while !rest.is_empty() {
+                let word = |at: usize| -> [u8; 4] { rest[at..at + 4].try_into().expect("a word") };
+                let (wd, mask) = (i32::from_ne_bytes(word(0)), u32::from_ne_bytes(word(4)));
+                let end = 16 + u32::from_ne_bytes(word(12)) as usize;
+                let name = String::from_utf8_lossy(&rest[16..end]).replace('\0', "");
+                let found = self.dirs.iter().find(|(at, _)| *at == wd);
+                let path = found.map_or_else(PathBuf::new, |(_, dir)| dir.join(&name));
+                let kinds = Self::KINDS.split(' ').enumerate();
+                let kinds = kinds.filter(|(bit, _)| (mask >> bit) & 1 == 1);
+                events.push((path, kinds.map(|(_, kind)| kind).collect()));
+                rest = &rest[end..];
+            }
+        }
+    }
 }
 
 fn owned(dir: &Path, user: u32) -> Result<(), String> {
