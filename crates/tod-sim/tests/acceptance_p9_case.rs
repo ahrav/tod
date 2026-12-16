@@ -413,6 +413,10 @@ mod acceptance {
                 let absent =
                     TaskId::mint(Timestamp::from_millis(7), 7).expect("a time inside the id range");
                 assert_eq!(recorded(&world, &[], absent), Err(RecordError::NoTask));
+                let unread = world.blobs(&never(P1));
+                let get_only =
+                    recorded_with(&world, RowFault::GetOnly, &unread, absent, (&ATLAS, &ROOM));
+                assert_eq!(get_only, Err(RecordError::NoTask), "no scan is made");
                 let empty = world.bind(one(&world.intake(vec![World::arrival("goal-2", P3)])));
                 world.finish(empty, Vec::new());
                 let refused = recorded(&world, &never(P3), empty);

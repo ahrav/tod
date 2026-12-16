@@ -229,6 +229,9 @@ impl BlobStore for Blobs {
 pub enum RowFault {
     None,
     Closed,
+    /// `GetOnly` treats every read other than `get` as `Closed`.
+    GetOnly,
+    /// `GetFails` returns its error from `get` and treats every read other than `get` as `Closed`.
     GetFails(PortError),
     ScanFails(PortError),
     Get(Record),
@@ -246,7 +249,7 @@ impl Rows<'_> {
     fn open(&self, read: &str) {
         let closed = match self.fault {
             RowFault::Closed => true,
-            RowFault::Get(_) => read != "get",
+            RowFault::Get(_) | RowFault::GetFails(_) | RowFault::GetOnly => read != "get",
             _ => false,
         };
         assert!(!closed, "a read of the record store by {read}");
