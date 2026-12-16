@@ -186,7 +186,7 @@ mod acceptance {
             use std::io::ErrorKind;
             use std::path::Path;
 
-            use tod_sim::eval::case::{CaseId, Refusal as CaseRefusal};
+            use tod_sim::eval::case::{CaseId, Refusal as CaseRefusal, SetRefusal};
             use tod_sim::eval::replay::{Memory, Refusal, Replayed, directory, read_directory};
 
             use crate::versions::{Counting, H1, H3, T1, file, sound};
@@ -260,6 +260,19 @@ mod acceptance {
                 assert_eq!(
                     expected.to_string(),
                     r#""copy.json" holds the case "dev-d0""#
+                );
+            }
+
+            #[test]
+            fn two_entries_of_one_name_refuse_the_directory_as_no_set() {
+                let (first, second) = (sound("a-0"), sound("a-0"));
+                let entries = [("a-0.json", first.as_str()), ("a-0.json", &second)];
+                let id = CaseId::new("a-0").expect("a valid id");
+                let expected = Refusal::Set(SetRefusal::Twice(id));
+                assert_eq!(refused(&entries), expected);
+                assert_eq!(
+                    expected.to_string(),
+                    r#"the cases form no set: Twice(CaseId("a-0"))"#
                 );
             }
 
