@@ -55,6 +55,18 @@ impl FsBlobStore {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
             if self.durability == Durability::Full {
+                let log = sidecar(&self.path(compartment), "-wal");
+                if std::fs::symlink_metadata(&log).is_ok_and(|found| found.len() > 0) {
+                    entry
+                        .connection
+                        .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .map_err(|error| {
+                            Fault::engine("fold the compartment's log", &error)
+                                .quarantine(PortErrorKind::Unavailable)
+                        })?;
+                }
                 File::open(sidecar(&self.path(compartment), "-wal"))
                     .and_then(|log| log.sync_all())
                     .map_err(|error| {
