@@ -741,8 +741,8 @@ fn put_over_a_misindexed_row(
     }
     let store = open(&root);
     let mut connection = open_file(&path).expect("open the file");
-    let operations = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&operations);
+    let progress_calls = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&progress_calls);
     connection
         .progress_handler(
             1,
@@ -751,7 +751,7 @@ fn put_over_a_misindexed_row(
                 false
             }),
         )
-        .expect("count the connection's engine operations");
+        .expect("install the SQLite progress counter");
     if let Some(limit) = length_limit {
         connection
             .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
@@ -771,7 +771,8 @@ fn put_over_a_misindexed_row(
         ("check the written payload", crate::ErrorClass::Other, 0),
         "{fault}"
     );
-    let ran = operations.load(Ordering::SeqCst);
+    let before_retry = progress_calls.load(Ordering::SeqCst);
+    assert!(store.lock().open[&at].connection.is_autocommit());
     let later = store
         .put(at, NAMED)
         .expect_err("a quarantined handle puts nothing");
@@ -779,14 +780,14 @@ fn put_over_a_misindexed_row(
         (
             later.kind(),
             later.detail(),
-            operations.load(Ordering::SeqCst)
+            progress_calls.load(Ordering::SeqCst)
         ),
         (
             PortErrorKind::Unavailable,
             &*format!("the handle is quarantined by its first fault: {fault}"),
-            ran
+            before_retry
         ),
-        "the later put ends ahead of the engine"
+        "the later put returns the quarantine error without SQLite VM progress"
     );
     let over_the_limit = (
         PortErrorKind::Refused,
@@ -805,7 +806,7 @@ fn put_over_a_misindexed_row(
         );
     }
     assert!(
-        operations.load(Ordering::SeqCst) > ran,
+        progress_calls.load(Ordering::SeqCst) > before_retry,
         "the quarantined handle's get ran on the counted connection"
     );
     {
