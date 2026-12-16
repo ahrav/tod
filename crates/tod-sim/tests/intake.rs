@@ -434,6 +434,14 @@ mod binary {
             out.ends_with(&tod_sim::report::replay("binary::panicking", 4)),
             "{out}"
         );
+        // The fixed literal makes this assertion fail when the replay helper drops or alters a replay line.
+        assert!(
+            out.ends_with(
+                "\nreplay: TOD_SEED=4 cargo test -p tod-sim -- binary::panicking --exact\n\
+                 replay: cargo run --release --locked --bin tod-sim -- --seed 4 --case binary::panicking\n"
+            ),
+            "{out}"
+        );
     }
 
     /// The path of the committed seed list `name` of this file's fixtures.
