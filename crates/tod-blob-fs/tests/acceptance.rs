@@ -179,6 +179,18 @@ mod acceptance {
                     .expect("open a compartment's file without the create flag")
             }
 
+            /// A caller of `adopt` checks the file length before its first schema load because that load
+            /// deletes the adjacent log when the file holds 0 or 1 byte.
+            fn assert_above_one_byte(path: &Path) {
+                let len = fs::metadata(path)
+                    .expect("read the compartment file's metadata")
+                    .len();
+                assert!(
+                    len > 1,
+                    "{path:?} holds {len} bytes: a caller of `adopt` checks the file's length before its first statement that loads the schema, which deletes the log beside a file of 0 or 1 bytes"
+                );
+            }
+
             type Rows = Vec<(Vec<u8>, usize)>;
 
             fn rows(root: &Path, compartment: CompartmentId) -> Rows {
@@ -2448,6 +2460,7 @@ mod acceptance {
                 let store = open(&root);
                 let operations = Arc::new(AtomicU64::new(0));
                 for compartment in [home, second] {
+                    assert_above_one_byte(&file_of(&root, compartment));
                     // `SQLITE_OPEN_FULL_MUTEX` makes the `is_autocommit()` probe observable through
                     // `engine_mutex::entries()`.
                     let mut connection = Connection::open_with_flags(

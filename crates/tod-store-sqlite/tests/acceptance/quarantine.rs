@@ -41,6 +41,16 @@ fn clock() -> HostClock {
     harness::stepped(AT + 1_000_000)
 }
 
+fn assert_above_one_byte(path: &Path) {
+    let len = fs::metadata(path)
+        .expect("read the store file's metadata")
+        .len();
+    assert!(
+        len > 1,
+        "{path:?} holds {len} bytes: a caller of `from_connection` checks the file's length before its first statement that loads the schema, which deletes the log beside a file of 0 or 1 bytes"
+    );
+}
+
 /// Records minted from the seed and a counter, so a child rebuilds the record a parent names by its number.
 struct Mint {
     seed: u64,
@@ -92,6 +102,7 @@ struct Probe {
 
 impl Probe {
     fn open(dir: &Path, setup: impl FnOnce(&Connection)) -> (SqliteStore, Self) {
+        assert_above_one_byte(&dir.join(FILE_NAME));
         // The binding's default flags hold `SQLITE_OPEN_NO_MUTEX`. `SQLITE_OPEN_FULL_MUTEX` makes the
         // `is_autocommit()` probe observable through `engine_mutex::entries()`.
         let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_NO_MUTEX)
