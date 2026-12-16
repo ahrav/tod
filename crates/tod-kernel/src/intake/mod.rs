@@ -4,8 +4,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, Event, EventId, EventKind, IntakeFailure, Key, MAX_BODY_LEN, Position,
-    SourceCursor, SourceId, TaskId, Timestamp, encode,
+    ConnectionId, DeliveredBy, DeliveryId, DeliveryKey, Event, EventId, EventKind, IntakeFailure,
+    Key, MAX_BODY_LEN, Position, SourceCursor, SourceId, TaskId, Timestamp, encode,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
@@ -13,6 +13,16 @@ use crate::{Kernel, KernelError, Plan, unavailable};
 
 /// The detail of the `Refused` failure that a refused arrival leaves on its source's cursor.
 const REFUSAL: &str = "the arrival is too large to store or to bind";
+
+/// The connection id that [`Kernel::intake`] stamps on each new event; see
+/// `docs/decisions/206-intake-stamps-the-intake-connection-on-every-event.md`.
+pub const INTAKE_CONNECTION: &str = "intake";
+
+/// See [`INTAKE_CONNECTION`].
+#[must_use]
+pub fn intake_connection() -> ConnectionId {
+    ConnectionId::new(INTAKE_CONNECTION).expect("`INTAKE_CONNECTION` is a label")
+}
 
 enum Unread {
     Failed(IntakeFailure, u64),
@@ -40,10 +50,24 @@ impl Kernel {
     /// the call returns `Ok` even if its acknowledgement or a later chunk fails. A commit that reports
     /// `Unavailable` may have applied; [`Self::pending_events`] lists its events while they remain pending.
     ///
-    /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract, and
-    /// `docs/decisions/173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md` for a refused arrival.
+    /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract,
+    /// `docs/decisions/173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md` for a refused arrival,
+    /// and `docs/decisions/206-intake-stamps-the-intake-connection-on-every-event.md` for the connection each
+    /// new event names.
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
         let mut outcome = IntakeOutcome::new(Vec::new(), 0, Position::START);
+        match self.intake_into(source, max, &mut outcome) {
+            Err(error) if outcome.stored.is_empty() && outcome.duplicates == 0 => Err(error),
+            _ => Ok(outcome),
+        }
+    }
+
+    pub(crate) fn intake_into(
+        &self,
+        source: &SourceId,
+        max: usize,
+        outcome: &mut IntakeOutcome,
+    ) -> Result<(), KernelError> {
         let mut remaining = max;
         let mut chunk = Chunk {
             limit: 0,
@@ -51,16 +75,16 @@ impl Kernel {
         };
         loop {
             chunk.limit = remaining.min(COMMIT_BOUND);
-            let consumed = match self.intake_chunk(source, &mut chunk, &mut outcome) {
+            let consumed = match self.intake_chunk(source, &mut chunk, outcome) {
                 Ok(consumed) => consumed,
                 Err(error) if outcome.stored.is_empty() && outcome.duplicates == 0 => {
                     return Err(error);
                 }
-                Err(_) => return Ok(outcome),
+                Err(_) => return Ok(()),
             };
             remaining = remaining.saturating_sub(consumed);
             if consumed == 0 || remaining == 0 {
-                return Ok(outcome);
+                return Ok(());
             }
         }
     }
@@ -178,6 +202,7 @@ impl Kernel {
             event.subjects = arrival.subjects().to_vec();
             event.task = arrival.task();
             event.correlation_id = arrival.correlation_id();
+            event.delivered_by = DeliveredBy::Connection(intake_connection());
             let Some(record) = admissible(event) else {
                 if nth > 0 {
                     chunk.limit = nth;
@@ -310,7 +335,7 @@ impl Kernel {
 }
 
 // Each subject encodes as 16 bytes. Beyond the three texts, 256 bytes cover the five other IDs,
-// payload hash, timestamp, option tags, status, schema tags and length prefixes.
+// payload hash, timestamp, option tags, status, schema tags, length prefixes and the intake connection in `delivered_by`.
 const ALWAYS_FITS: usize =
     (MAX_BODY_LEN - SourceId::MAX_LEN - DeliveryKey::MAX_LEN - EventKind::MAX_LEN - 256) / 16;
 
@@ -343,8 +368,7 @@ mod tests {
     use super::*;
     use tod_core::records::{CompartmentId, ContentHash, CorrelationId, ScopeId, SubjectId};
 
-    #[test]
-    fn largest_fast_path_event_fits_with_all_optional_fields() {
+    fn widest_event(subjects: usize) -> Record {
         let at = Timestamp::from_millis(0);
         let scope = ScopeId::mint(at, 0).unwrap();
         let source = SourceId::new(&"s".repeat(SourceId::MAX_LEN)).unwrap();
@@ -359,9 +383,21 @@ mod tests {
             CompartmentId::of(scope),
             Timestamp::from_millis(u64::MAX),
         );
-        event.subjects = vec![SubjectId::mint(at, 0).unwrap(); ALWAYS_FITS];
+        event.subjects = vec![SubjectId::mint(at, 0).unwrap(); subjects];
         event.task = TaskId::mint(at, 0);
         event.correlation_id = CorrelationId::mint(at, 0);
-        assert!(encode(&Record::Event(event)).is_ok());
+        event.delivered_by = DeliveredBy::Connection(ConnectionId::new("intake").unwrap());
+        Record::Event(event)
+    }
+
+    #[test]
+    fn largest_fast_path_event_fits_with_all_optional_fields() {
+        assert!(encode(&widest_event(ALWAYS_FITS)).is_ok());
+    }
+
+    /// Sixteen subjects encode as 256 bytes, the margin of `ALWAYS_FITS`.
+    #[test]
+    fn an_event_one_margin_past_the_fast_path_passes_the_body() {
+        assert!(encode(&widest_event(ALWAYS_FITS + 16)).is_err());
     }
 }

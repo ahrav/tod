@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    CancelRule, CorrelationId, EventId, EventStatus, Key, TaskId, TaskState, Timestamp, Trigger,
-    WaitState,
+    CancelRule, CorrelationId, EventId, EventStatus, Key, TaskState, Timestamp, Trigger, WaitState,
 };
 use tod_core::verbs::{SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
@@ -276,7 +275,7 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
     attempt(ctx, Attempt("park", held.at, 0), |ctx| {
         let verb = step_verb(&step);
         match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
-            Some(answer) if !waiting => refused(ctx, task, answer),
+            Some(answer) if !waiting => refused(ctx, held, answer),
             Some(Ok(())) => {
                 ctx.drop_lease();
                 Ok(None)
@@ -290,13 +289,22 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
 }
 
 /// In `Phase::Fault`, a park attempt with zero `Open` waits tests the kernel's rejection of that transition.
+/// An applied park stores the task `Waiting`, or `Pending` where the task's `woken` bit was set. A stored
+/// `Pending` is the park's own where `held.view` read the task `Running` and the stored token is the lease's.
 fn refused(
     ctx: &mut SlotContext,
-    task: TaskId,
+    held: &Held,
     answer: Result<(), KernelError>,
 ) -> Result<Option<Answer>, Failure> {
-    let state = ctx.world().task(task).map(|held| held.state);
-    let Some(error) = answer.err().filter(|_| state != Some(TaskState::Waiting)) else {
+    let task = held.lease.task;
+    let stored = ctx.world().task(task);
+    let state = stored.as_ref().map(|stored| stored.state);
+    let ran = matches!(held.view.task(task), Some(read) if read.state == TaskState::Running);
+    let woken = ran
+        && matches!(&stored, Some(stored) if stored.state == TaskState::Pending
+            && stored.fencing_token == held.lease.token);
+    let parked = state == Some(TaskState::Waiting) || woken;
+    let Some(error) = answer.err().filter(|_| !parked) else {
         return Err(Failure {
             id: FailureId::UnclassifiedError,
             detail: format!("a park of {task:?} admitted with no wait of the task Open"),
@@ -818,6 +826,69 @@ mod tests {
         }
     }
 
+    /// The first timeout sets `woken` on the running task. The second timeout settles the wait that the park
+    /// read as its witness before the park commits.
+    #[test]
+    fn a_park_whose_witness_a_second_settlement_overtakes_is_refused_and_the_task_stays_running() {
+        let first = wait_row(Class::Never, 0, false);
+        let second = WaitRow {
+            correlation: correlation(0, 1),
+            ..first
+        };
+        let (rig, mut slot, plan, task) = planned(first, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let (view, event) = (held(&slot), row_event(&slot));
+        assert_eq!(
+            register(&mut slot, &view, 0, first, Some(event), None),
+            Ok(Did::Acted)
+        );
+        let view = held(&slot);
+        assert_eq!(
+            register(&mut slot, &view, 1, second, None, None),
+            Ok(Did::Acted)
+        );
+        let wait_state = |slot: &SlotContext, id| match slot.world().read(&Key::Wait(id)) {
+            Some(Record::Wait(wait)) => Some(wait.state),
+            _ => None,
+        };
+        let open = Some(WaitState::Open);
+        assert_eq!(wait_state(&slot, first.correlation), open);
+        assert_eq!(wait_state(&slot, second.correlation), open);
+        let timeout = |world: &World, id| outsider(world).settle_wait(id, Settlement::Timeout);
+        let settled = timeout(&rig.shared.world, first.correlation);
+        assert_eq!(settled, Ok(SettleOutcome::Settled));
+        let stored = |slot: &SlotContext| {
+            let held = slot.world().task(task).expect("the task");
+            (held.state, held.woken, version(slot, &Key::Task(task)))
+        };
+        let read = stored(&slot);
+        assert_eq!(
+            (read.0, read.1),
+            (TaskState::Running, true),
+            "the first settlement sets the bit of the running task"
+        );
+        let view = held(&slot);
+        let world = Arc::clone(&rig.shared.world);
+        ahead_of(&rig, Method::Commit, move || {
+            let settled = timeout(&world, correlation(0, 1));
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+        });
+        let rows = [RowPlan::Wait(first), RowPlan::Wait(second)];
+        assert_eq!(park(&mut slot, &view, &rows), Ok(Did::Acted));
+        assert_eq!(
+            wait_state(&slot, second.correlation),
+            Some(WaitState::TimedOut),
+            "the nested timeout ran"
+        );
+        assert_eq!(
+            stored(&slot),
+            read,
+            "the task's row stands as the park read it: Running, woken, at one version"
+        );
+        assert!(slot.lease().is_some(), "the lease value stays");
+        rig.engine.release();
+    }
+
     #[test]
     fn the_run_step_parks_once_its_rows_are_handled_behind_an_open_wait() {
         let wait = wait_row(Class::Late, 20_000, false);
@@ -910,12 +981,16 @@ mod tests {
         let illegal = || Err(KernelError::IllegalTransition);
         let state = |slot: &SlotContext| slot.world().task(task).map(|held| held.state);
         assert_eq!(state(&slot), Some(TaskState::Running));
-        assert_eq!(refused(&mut slot, task, illegal()), Ok(Some(Answer::Moved)));
+        let view = held(&slot);
+        assert_eq!(
+            refused(&mut slot, &view, illegal()),
+            Ok(Some(Answer::Moved))
+        );
         assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 1);
         assert_eq!(outsider(&rig.shared.world).cancel_task(task), Ok(()));
         assert_eq!(state(&slot), Some(TaskState::Cancelled));
         assert_eq!(
-            refused(&mut slot, task, illegal()),
+            refused(&mut slot, &view, illegal()),
             Ok(Some(Answer::Moved)),
             "a refusal behind a task that left Running is an ordinary answer"
         );
@@ -967,6 +1042,110 @@ mod tests {
         );
         let state = slot.world().task(task).map(|held| held.state);
         assert_eq!(state, Some(TaskState::Waiting));
+        assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 0);
+        rig.engine.release();
+    }
+
+    /// The first wait's timeout sets `woken` on the running task, so the park that applies behind the second
+    /// wait stores the task `Pending` with the bit clear.
+    #[test]
+    fn a_woken_park_applied_with_its_reply_lost_fails_the_step_where_the_slot_read_no_open_wait() {
+        let first = wait_row(Class::Never, 0, false);
+        let second = WaitRow {
+            correlation: correlation(0, 1),
+            ..first
+        };
+        let (rig, mut slot, plan, task) = planned(first, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let (before, event) = (held(&slot), row_event(&slot));
+        assert_eq!(
+            register(&mut slot, &before, 0, first, Some(event), None),
+            Ok(Did::Acted)
+        );
+        let view = held(&slot);
+        assert_eq!(
+            register(&mut slot, &view, 1, second, None, None),
+            Ok(Did::Acted)
+        );
+        let settled =
+            outsider(&rig.shared.world).settle_wait(first.correlation, Settlement::Timeout);
+        assert_eq!(settled, Ok(SettleOutcome::Settled));
+        let stored = |slot: &SlotContext| {
+            let held = slot.world().task(task).expect("the task");
+            (held.state, held.woken, held.fencing_token)
+        };
+        let token = before.lease.token;
+        assert_eq!(
+            stored(&slot),
+            (TaskState::Running, true, token),
+            "the settlement sets the bit of the running task"
+        );
+        let lost = Arc::new(Mutex::new(None));
+        let at = Arc::clone(&lost);
+        at_first(&rig, Method::Commit, move |engine, nth| {
+            engine.grant(A, nth, Grant::ApplyAndFail);
+            *hold(&at, "the commit") = Some(nth);
+        });
+        let rows = [RowPlan::Wait(first), RowPlan::Wait(second)];
+        let failure = park(&mut slot, &before, &rows)
+            .expect_err("a park of a woken task applied with its reply lost");
+        assert_eq!(failure.id, FailureId::UnclassifiedError);
+        assert_eq!(
+            failure.detail,
+            format!("a park of {task:?} admitted with no wait of the task Open")
+        );
+        let nth = hold(&lost, "the commit").expect("the park reached a commit");
+        assert!(
+            !rig.engine.unused().contains(&(A, nth)),
+            "the grant was taken at the park's commit"
+        );
+        let mut answers = rig.engine.seen().into_iter().filter_map(|seen| match seen {
+            Seen::After(_, call, outcome) if call.method == Method::Commit => Some(outcome),
+            _ => None,
+        });
+        assert_eq!(
+            answers.next_back(),
+            Some(crate::ports::Outcome::Done),
+            "the park's commit applied"
+        );
+        assert_eq!(
+            stored(&slot),
+            (TaskState::Pending, false, token),
+            "the applied park stores the woken task Pending under the lease's token"
+        );
+        assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 0);
+
+        // When the view reads `Pending` under the holder's token, the slot retains its lease after the kernel
+        // refuses the park.
+        let parked = held(&slot);
+        assert_eq!(park(&mut slot, &parked, &rows[..1]), Ok(Did::Acted));
+        assert_eq!(stored(&slot), (TaskState::Pending, false, token));
+        assert!(slot.lease().is_some(), "the lease value stays");
+
+        rig.shared.world.move_store(past(before.lease.expires_at));
+        let other = outsider(&rig.shared.world);
+        let lease = other.claim(task).expect("a takeover");
+        let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Park);
+        assert_eq!(other.commit_step(&lease, step), Ok(()));
+        let settled = other.settle_wait(second.correlation, Settlement::Timeout);
+        assert_eq!(settled, Ok(SettleOutcome::Settled));
+        assert_ne!(lease.token, token);
+        let woke = (TaskState::Pending, false, lease.token);
+        assert_eq!(
+            stored(&slot),
+            woke,
+            "Pending under the second holder's token"
+        );
+        assert_eq!(
+            park(&mut slot, &before, &rows),
+            Ok(Did::Acted),
+            "the first holder's park behind the view that read Running is fenced"
+        );
+        assert!(
+            slot.lease().is_none(),
+            "the fenced park drops the lease value"
+        );
+        assert_eq!(stored(&slot), woke);
         assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 0);
         rig.engine.release();
     }

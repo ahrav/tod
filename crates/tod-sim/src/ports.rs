@@ -1,6 +1,7 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
 //! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
 //! `Entropy::next_u128` each count toward the run bound through `Engine::local` before calling their adapter.
+//! `Sandbox` and `Compute` call their adapters directly.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -18,8 +19,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, EventStatus,
-    FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt, SourceId, TaskId,
-    Timestamp, WaitState,
+    FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt, Serves, SourceId,
+    TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
@@ -145,22 +146,30 @@ pub enum Keys {
     Source(SourceId),
 }
 
-/// One operation that a commit puts: the id, the task, the state and the destination the put proposes, with
-/// the put's expectation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskPut {
+    pub id: TaskId,
+    pub serves: Serves,
+    pub compartment: CompartmentId,
+}
+
+/// `expect` specifies the put's precondition; the remaining fields hold proposed operation values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationPut {
     pub id: OperationId,
     pub task: TaskId,
+    pub compartment: CompartmentId,
     pub state: OperationState,
     pub destination: DestinationId,
     pub expect: Expect,
 }
 
-/// One wait that a commit puts: the id, the task and the state the put proposes, with the put's expectation.
+/// `expect` specifies the put's precondition; the remaining fields hold proposed wait values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitPut {
     pub id: CorrelationId,
     pub task: TaskId,
+    pub compartment: CompartmentId,
     pub state: WaitState,
     pub expect: Expect,
 }
@@ -171,6 +180,7 @@ pub struct Completion {
     pub event: EventId,
     pub wait: CorrelationId,
     pub task: TaskId,
+    pub compartment: CompartmentId,
     pub expect: Expect,
 }
 
@@ -185,9 +195,12 @@ pub struct Call {
     pub keys: Keys,
     pub fences: Vec<(TaskId, FencingToken)>,
     pub checks: Vec<(Key, Expect)>,
+    pub tasks: Vec<TaskPut>,
     pub operations: Vec<OperationPut>,
     pub waits: Vec<WaitPut>,
     pub completions: Vec<Completion>,
+    /// `handled` records correlation IDs from `Handled` events the commit puts, regardless of task association.
+    pub handled: Vec<CorrelationId>,
 }
 
 impl Call {
@@ -202,8 +215,7 @@ impl Call {
         Self::keyed(method, Keys::None)
     }
 
-    /// The commit of `transaction`: its put keys, its guards, its operation and wait puts and its completions,
-    /// each in the transaction's order.
+    /// Each commit list preserves the order of its entries in `transaction`.
     #[must_use]
     pub fn commit(transaction: &Transaction) -> Self {
         let keys = Keys::Puts(transaction.puts().iter().map(Put::key).collect());
@@ -217,9 +229,15 @@ impl Call {
         for put in transaction.puts() {
             let expect = put.expect();
             match put.record() {
+                Record::Task(held) => call.tasks.push(TaskPut {
+                    id: held.id,
+                    serves: held.serves,
+                    compartment: held.compartment,
+                }),
                 Record::Operation(held) => call.operations.push(OperationPut {
                     id: held.id,
                     task: held.task,
+                    compartment: held.compartment,
                     state: held.state,
                     destination: held.destination.clone(),
                     expect,
@@ -227,14 +245,17 @@ impl Call {
                 Record::Wait(held) => call.waits.push(WaitPut {
                     id: held.correlation_id,
                     task: held.task,
+                    compartment: held.compartment,
                     state: held.state,
                     expect,
                 }),
                 Record::Event(held) if held.status == EventStatus::Handled => {
+                    call.handled.extend(held.correlation_id);
                     let completion = |(wait, task)| Completion {
                         event: held.id,
                         wait,
                         task,
+                        compartment: held.compartment,
                         expect,
                     };
                     let named = held.correlation_id.zip(held.task);
@@ -261,9 +282,11 @@ impl Call {
             keys,
             fences: Vec::new(),
             checks: Vec::new(),
+            tasks: Vec::new(),
             operations: Vec::new(),
             waits: Vec::new(),
             completions: Vec::new(),
+            handled: Vec::new(),
         }
     }
 }
@@ -609,6 +632,8 @@ pub fn slot_ports(
         entropy: wrapped(&gate, inner.entropy),
         intake: wrapped(&gate, inner.intake),
         destination: wrapped(&gate, adapters),
+        sandbox: inner.sandbox,
+        compute: inner.compute,
         model_access: inner.model_access,
     };
     (ports, gate)
@@ -840,8 +865,8 @@ mod tests {
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
         DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, Key,
-        Operation, OperationId, OperationState, Position, ScopeId, Serves, SourceId, Task, TaskId,
-        Timestamp, Trigger, Wait, WaitState,
+        Operation, OperationId, OperationState, Position, ScopeId, Serves, SourceId, SubjectId,
+        Task, TaskId, Timestamp, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{HealthState, IntakeHealth, Lease};
 
@@ -849,8 +874,8 @@ mod tests {
     use super::scripted::{Scripted, Seen};
     use super::{
         Call, Completion, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Engine, Gate, Grant, ILLEGAL_GRANT,
-        Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, Verb, WaitPut,
-        hold, slot_ports, wrapped,
+        Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, TaskPut, Verb,
+        WaitPut, hold, slot_ports, wrapped,
     };
 
     const A: SlotId = SlotId(0);
@@ -960,9 +985,19 @@ mod tests {
             keys: Keys::None,
             fences: Vec::new(),
             checks: Vec::new(),
+            tasks: Vec::new(),
             operations: Vec::new(),
             waits: Vec::new(),
             completions: Vec::new(),
+            handled: Vec::new(),
+        }
+    }
+
+    const fn task_put(task: &Task) -> TaskPut {
+        TaskPut {
+            id: task.id,
+            serves: task.serves,
+            compartment: task.compartment,
         }
     }
 
@@ -983,6 +1018,7 @@ mod tests {
     fn commit_call(task: &Task) -> Call {
         Call {
             keys: Keys::Puts(vec![Key::Task(task.id)]),
+            tasks: vec![task_put(task)],
             ..plain(Method::Commit)
         }
     }
@@ -1487,6 +1523,7 @@ mod tests {
         let call = Call {
             keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
             checks: vec![(Key::Task(guarded.id), Expect::Absent)],
+            tasks: vec![task_put(&first), task_put(&second)],
             ..plain(Method::Commit)
         };
         rig.engine.grant(A, 0, Grant::ApplyAndFail);
@@ -2502,6 +2539,7 @@ mod tests {
                 let rig = rig();
                 rig.engine.grant(A, 0, grant);
                 let call = Call {
+                    tasks: puts.iter().map(|_| task_put(&task)).collect(),
                     keys: Keys::Puts(puts),
                     fences,
                     ..plain(Method::Commit)
@@ -2575,6 +2613,7 @@ mod tests {
         let proposed = |id, state, expect| WaitPut {
             id,
             task: task.id,
+            compartment: compartment(),
             state,
             expect,
         };
@@ -2590,6 +2629,7 @@ mod tests {
             event: EventId::mint(at(), 1).expect("a time inside the id range"),
             wait: completed,
             task: task.id,
+            compartment: compartment(),
             expect: Expect::Version(2),
         };
         assert_eq!(
@@ -2623,6 +2663,7 @@ mod tests {
         let proposed = |held: &Operation, state| OperationPut {
             id: held.id,
             task: held.task,
+            compartment: compartment(),
             state,
             destination: to(),
             expect: Expect::Absent,
@@ -2637,6 +2678,90 @@ mod tests {
         assert_eq!(rig.a.record_store.commit(transaction), Ok(()));
         let seen = before_after(A, &call, Outcome::Done);
         assert_eq!(rig.engine.seen(), seen, "the wrapper passes the same call");
+    }
+
+    #[test]
+    fn a_commit_s_call_holds_each_task_put_with_its_proposed_serves_and_compartment() {
+        let finding = SubjectId::mint(at(), 6).expect("a time inside the id range");
+        let elsewhere = ScopeId::mint(at(), 7).expect("a time inside the id range");
+        let (first, mut second, intended) = (task(2), task(3), operation(4, b"a"));
+        second.serves = Serves::Finding(finding);
+        second.compartment = CompartmentId::of(elsewhere);
+        let transaction = Transaction::new()
+            .put(Record::Task(second.clone()), Expect::Version(4))
+            .put(Record::Operation(intended.clone()), Expect::Absent)
+            .put(Record::Task(first.clone()), Expect::Absent);
+        let call = Call::commit(&transaction);
+        let proposed = vec![
+            TaskPut {
+                id: second.id,
+                serves: Serves::Finding(finding),
+                compartment: CompartmentId::of(elsewhere),
+            },
+            TaskPut {
+                id: first.id,
+                serves: Serves::Goal,
+                compartment: compartment(),
+            },
+        ];
+        assert_eq!(call.tasks, proposed, "in the transaction's order");
+        let alone = Transaction::new().put(Record::Operation(intended), Expect::Absent);
+        assert_eq!(Call::commit(&alone).tasks, Vec::new());
+        let rig = rig();
+        let rows = Transaction::new()
+            .put(Record::Task(second), Expect::Absent)
+            .put(Record::Task(first), Expect::Absent);
+        let call = Call::commit(&rows);
+        assert_eq!(
+            call.tasks, proposed,
+            "a put's expectation stands outside the row"
+        );
+        assert_eq!(rig.a.record_store.commit(rows), Ok(()));
+        let seen = before_after(A, &call, Outcome::Done);
+        assert_eq!(rig.engine.seen(), seen, "the wrapper passes the same call");
+    }
+
+    #[test]
+    fn a_commit_s_call_holds_each_proposed_wait_event_and_operation_with_its_own_compartment() {
+        let within = |draw| {
+            let scope = ScopeId::mint(at(), draw).expect("a time inside the id range");
+            CompartmentId::of(scope)
+        };
+        let (waits, events, operations) = (within(7), within(8), within(9));
+        let task = task(2);
+        let id = CorrelationId::mint(at(), 6).expect("a time inside the id range");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(id, task.id, trigger, at(), rule, scope(), waits, at());
+        let key = DeliveryKey::new("d1").expect("a valid delivery key");
+        let kind = EventKind::new("build").expect("a valid kind");
+        let mut event = Event::new(
+            EventId::mint(at(), 1).expect("a time inside the id range"),
+            DeliveryId::new(source(), key),
+            kind,
+            ContentHash::of(b"e"),
+            scope(),
+            events,
+            at(),
+        );
+        event.status = EventStatus::Handled;
+        (event.correlation_id, event.task) = (Some(id), Some(task.id));
+        let mut intent = operation(3, b"a");
+        intent.compartment = operations;
+        let transaction = Transaction::new()
+            .put(Record::Task(task), Expect::Absent)
+            .put(Record::Wait(wait), Expect::Absent)
+            .put(Record::Event(event), Expect::Absent)
+            .put(Record::Operation(intent), Expect::Absent);
+        let call = Call::commit(&transaction);
+        let proposed = (
+            call.waits.iter().map(|put| put.compartment).collect(),
+            call.completions.iter().map(|put| put.compartment).collect(),
+            call.operations.iter().map(|put| put.compartment).collect(),
+        );
+        assert_eq!(proposed, (vec![waits], vec![events], vec![operations]));
+        let all = [compartment(), waits, events, operations];
+        let distinct: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), 4, "four compartments");
     }
 
     #[test]

@@ -28,8 +28,9 @@ absent: row 5 of decision 12 of issue 17 names this witness "an early completion
 stores it is where a kernel that discards it would differ. The plan's entry for this step named the registering
 commit for both counts; the earlier entry had placed `row5.early` at the intake commit, and this entry keeps it
 there. A step that registers its wait beside a pending completion counts under neither name, since the
-registration rule judges `register_wait` alone. The `reorder` word lands at the same intake commit, for a
-completion stored before its wait or after the wait settled, where the run enables the word.
+registration rule counts a premise for `register_wait` alone; of a step's mark it reads the compartment of each
+wait the step stores, with no premise. The `reorder` word lands at the same intake commit, for a completion
+stored before its wait or after the wait settled, where the run enables the word.
 `engine::tests::work::row_5_counts_the_applied_commits_whose_replies_are_lost` makes the store apply and report
 `Unavailable` at each intake commit that stores an event and at the commit that creates the wait: each count
 reads 1, the registration rule counts one premise, and the run reports `reorder` at the seed whose cohort enables
@@ -38,8 +39,10 @@ by `row5.early` lost theirs, at seeds 30 and 47 of `sim::i3::`; the sweep's line
 
 **A park with no open wait.** In the fault phase the run step offers a park once every row of the lease's task
 is handled and no wait of the task stands `Open`. The call is legal and a correct kernel refuses it with
-`IllegalTransition`. The role fails the step as `unclassified-error` where the park is answered `Ok` or the
-stored task reads `Waiting` behind the call, so a park that applied with its reply lost fails as well.
+`IllegalTransition`. The role fails the step as `unclassified-error` where the park is answered `Ok`, where the
+stored task reads `Waiting` behind the call, or where it reads `Pending` under the lease's token and the slot's
+view read it `Running`: since ticket 174 a park of a task whose `woken` bit is set stores `Pending`. A park that
+applied with its reply lost fails in either stored form.
 `park.no_open_wait` counts an `IllegalTransition` answer behind which the task reads `Running`; a task that
 another slot cancelled or finished inside the call counts nothing and fails nothing. The attempt rests until a
 record changes, as every attempt of the rig does. The sweep asks the counter in each of the three wait cases:
@@ -55,7 +58,13 @@ seed of one line moved: `row4.record_receipt` under `sim::i2::` stands first at 
 
 **What stays unjudged.** A kernel that parks without its check of the open wait it rests on still passes every
 seed of 0 to 63 of the three wait cases at the moved schedules. The unit case
-`roles::waits::tests::a_park_whose_wait_settles_first_is_refused_and_the_task_stays_running` fails that kernel.
+`roles::waits::tests::a_park_whose_witness_a_second_settlement_overtakes_is_refused_and_the_task_stays_running`
+fails that kernel: its task holds two waits, the first settles while the task runs and sets the task's `woken`
+bit, and a second settler times out the park's witness ahead of the park's commit with a check of the task's
+version and no put of its row, so the park's check of its witness alone refuses the commit. The earlier unit case
+`roles::waits::tests::a_park_whose_wait_settles_first_is_refused_and_the_task_stays_running` passes under that
+kernel since ticket 174: its one settlement puts the task's row with the bit set, so the park's commit conflicts
+on the task's key and plans again.
 This replaces the count of 141 parks in the probe's entry, which belongs to the schedules before this change: at
 the moved schedules a scratch counter holds 140 parks applied behind an open wait (82 in `sim::i3::`, 29 in each
 `sim::i6::` case), 10 answered with another error and none that a settlement overtook. That entry's statement of

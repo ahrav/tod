@@ -503,7 +503,7 @@ fn a_completion_pushed_inside_a_registration_counts_a_racing_push_while_its_wait
 fn a_lost_registration_reply_still_counts_the_durable_wait() {
     use crate::roles::waits::witness::ROW_5_REGISTER;
     use crate::scenarios::waits::{I3, I3_SHAPE};
-    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 94, oracle);
+    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 362, oracle);
     let (on, off) = (run(Oracle::On), run(Oracle::Off));
     passed(&on);
     passed(&off);

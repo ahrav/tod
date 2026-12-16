@@ -1147,9 +1147,6 @@ fn taken_over(forged: bool) -> (Scenario, Hooks, Commits, Arc<Mutex<Option<Forge
     (registering(&[2]), hooks, commits, stored)
 }
 
-/// The watch of row 13 starts at the observed grant. A commit inside episode 2's nested claim that raises the
-/// task's token and leaves the first holder in place applies, and the holder's verb then meets the conflict and
-/// the fence on that task; `row13.register_wait` counts nothing, since no claim was granted to the other slot.
 /// The kernel's own takeover, in the same scenario and at the same seed, counts once.
 #[test]
 fn row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing() {
@@ -1204,12 +1201,12 @@ fn row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing
                 .iter()
                 .filter(|commit| commit.0 == SlotId(0))
                 .map(|commit| &commit.1)
-                .take(2)
+                .take(1)
                 .collect();
             assert_eq!(
                 outer,
-                [&conflict, &fenced],
-                "{row}: the holder's verb meets the conflict and then the fence: {commits:?}"
+                [&fenced],
+                "{row}: the holder's verb meets the fence: {commits:?}"
             );
             passed(&report);
             assert_eq!(
@@ -1254,7 +1251,7 @@ fn a_send_defines_where_the_stored_and_the_proposed_owner_are_the_lease_s_task()
             (*key == Key::Operation(stored.id)).then_some(row)
         };
         let verb = Verb::Dispatch(marked);
-        witness::defines(&verb, &lease, &Call::commit(&transaction), &held)
+        witness::defines(&verb, &lease, &Call::commit(&transaction), &held, false)
     };
     let sent = |task| {
         let mut proposed = intent(task);

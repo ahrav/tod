@@ -68,6 +68,9 @@ struct Flight {
     split: bool,
     /// For an `intake`, the deliveries its source held past the stored cursor at its last source read.
     backlog: u64,
+    /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
+    /// the start mark. Otherwise, `completion_pending` is `false`.
+    completion_pending: bool,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -1329,6 +1332,8 @@ impl Engine for Run {
             return Grant::Crash;
         }
         self.push_ready();
+        let flight = self.core().flights.get(&slot).map(|f| f.completion_pending);
+        let completion_pending = flight.unwrap_or(false);
         let mark = self
             .core()
             .flights
@@ -1355,7 +1360,13 @@ impl Engine for Run {
             .zip(lease)
             .filter(|_| faulting)
             .and_then(|(verb, lease)| {
-                witness::defines(verb, lease, call, &|key| self.world.stored(key))
+                witness::defines(
+                    verb,
+                    lease,
+                    call,
+                    &|key| self.world.stored(key),
+                    completion_pending,
+                )
             });
         let now = self.world.store_time();
         let instants = if faulting && delay {
@@ -1701,6 +1712,12 @@ impl Engine for Run {
         };
         let pending_completion = matches!((verb, lease), (Verb::RegisterWait(id), Some(lease))
             if self.world.read(&Key::Wait(*id)).is_none() && self.pending_completion(*id, lease.task));
+        let completion_pending = match (verb, lease) {
+            (Verb::RegisterWait(wait), Some(lease)) => {
+                witness::pending_completion(&self.world, *wait, lease)
+            }
+            _ => false,
+        };
         let mut core = self.core();
         let flight = Flight {
             mark: Mark {
@@ -1717,6 +1734,7 @@ impl Engine for Run {
             full: false,
             split: false,
             backlog: 0,
+            completion_pending,
         };
         core.flights.insert(slot, flight);
     }

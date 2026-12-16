@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::ports::record_store::{Record, Versioned};
 use crate::records::{
     CorrelationId, DeliveryKey, DestinationId, Event, EventId, Key, Operation, OperationId,
-    Receipt, SourceCursor, SourceId, Task, TaskId, Timestamp, Wait,
+    Receipt, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, TraceId, Wait,
 };
 
 /// One source's pushed delivery keys in push order. `stored` and `acked` are the push ordinals of the stored and
@@ -179,6 +179,7 @@ impl Snapshot {
         Task: tasks, task(TaskId);
         Wait: waits, wait(CorrelationId);
         Operation: operations, operation(OperationId);
+        TraceEntry: trace_entries, trace_entry(TraceId);
         SourceCursor: cursors, cursor(SourceId);
     }
 }
@@ -221,8 +222,6 @@ impl RecordDiff {
     }
 }
 
-/// Hand-built records, logs and snapshots for the module's unit tests. The fixture mints `ScopeId`, `TaskId`,
-/// `CorrelationId` and `EventId` values at `Timestamp::from_millis(1)`.
 #[cfg(test)]
 pub(super) mod fixture {
     use std::collections::BTreeMap;
@@ -232,11 +231,11 @@ pub(super) mod fixture {
     use crate::ports::record_store::{Record, Versioned};
     use crate::predicates::{Concern, Tally};
     use crate::records::{
-        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-        DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken,
-        IntakeFailure, Key, Operation, OperationId, OperationState, Position, Receipt, ScopeId,
-        Serves, SourceCursor, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp, Trigger,
-        Wait, WaitState, WorkerId,
+        CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+        DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
+        FencingToken, IntakeFailure, Key, Operation, OperationId, OperationState, PayloadRef,
+        Position, Receipt, RunId, ScopeId, Serves, SourceCursor, SourceId, SubjectId, Task, TaskId,
+        TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
     };
 
     const IDS_AT: Timestamp = Timestamp::from_millis(1);
@@ -260,6 +259,10 @@ pub(super) mod fixture {
 
     pub fn event_id(n: u128) -> EventId {
         EventId::mint(IDS_AT, n).expect(IN_RANGE)
+    }
+
+    pub fn trace_id(n: u128) -> TraceId {
+        TraceId::mint(IDS_AT, n).expect(IN_RANGE)
     }
 
     pub fn source(name: &str) -> SourceId {
@@ -518,6 +521,28 @@ pub(super) mod fixture {
             let sends = &mut self.held.entry(destination(to)).or_default().1;
             sends.push(operation_id(task, to));
         }
+
+        pub fn entry(&mut self, n: u128, cause: Cause, inputs: Vec<Key>) {
+            let run = RunId::mint(IDS_AT, 1).expect(IN_RANGE);
+            let kind = TraceKind::new("step").expect("a valid label");
+            let payload = PayloadRef::Stored(ContentHash::of(b"step"));
+            let cost = Cost::from_billionths(0);
+            let (id, task) = (trace_id(n), task_id(1));
+            let mut entry = TraceEntry::new(
+                id,
+                task,
+                run,
+                kind,
+                payload,
+                cost,
+                scope(),
+                compartment(),
+                at(1),
+            );
+            entry.cause = cause;
+            entry.inputs = inputs;
+            self.put(Record::TraceEntry(entry));
+        }
     }
 
     pub const STALE_AFTER_MS: u64 = 100;
@@ -558,10 +583,12 @@ pub(super) mod fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::fixture::{Fixture, MAIL, at, correlation, destination, operation_id, source};
+    use super::fixture::{
+        Fixture, MAIL, at, correlation, destination, operation_id, source, trace_id,
+    };
     use super::{DestinationLog, RecordDiff, Snapshot, SourceLog};
     use crate::ports::record_store::Versioned;
-    use crate::records::{DeliveryKey, Key, WaitState};
+    use crate::records::{Cause, DeliveryKey, Key, WaitState};
 
     fn key(text: &str) -> DeliveryKey {
         DeliveryKey::new(text).expect("a short key")
@@ -601,6 +628,28 @@ mod tests {
         assert_eq!(later.sources(), snapshot.sources());
         assert_eq!(later.destinations(), snapshot.destinations());
         assert_eq!(later.stamped(at(10)), snapshot);
+    }
+
+    #[test]
+    fn the_read_of_trace_entries_yields_each_stored_entry_in_key_order() {
+        let mut fixture = Fixture::new(10);
+        fixture.cursor("alpha", 1, None, None);
+        for n in 1..=3 {
+            fixture.wait(n, 1, 50, WaitState::Open);
+        }
+        assert_eq!(fixture.snapshot().trace_entries().count(), 0);
+        for n in [3, 1, 2] {
+            fixture.entry(n, Cause::Legacy, vec![Key::Wait(correlation(n))]);
+        }
+        let snapshot = fixture.snapshot();
+        let read: Vec<_> = snapshot.trace_entries().collect();
+        let ids: Vec<_> = read.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [trace_id(1), trace_id(2), trace_id(3)]);
+        for (n, entry) in (1..).zip(read) {
+            assert_eq!(entry.inputs, [Key::Wait(correlation(n))], "entry {n}");
+            assert_eq!(snapshot.trace_entry(entry.id), Some(entry), "entry {n}");
+        }
+        assert_eq!(snapshot.trace_entry(trace_id(4)), None);
     }
 
     #[test]

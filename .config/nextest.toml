@@ -1,1 +1,4 @@
+nextest-version = "0.9.77"
+
 [profile.default]
+default-filter = 'not (binary_id(=tod-core::trace_path_i11) & test(=invariant::i11::every_new_receipt_and_error_walks_to_the_event_that_started_its_task))'

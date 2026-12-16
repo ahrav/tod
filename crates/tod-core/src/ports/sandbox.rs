@@ -1,7 +1,7 @@
 //! `Sandbox` runs a command as a job of a compute instance under the correlation id of the wait that its result
 //! settles; `Submitted` states the repeat rule, and `probe` keeps a failed reach apart from a gone resource.
 //!
-//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
+//! `Ports::sandbox` holds it, and `run_tool` submits each tool call's job through it.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -46,7 +46,9 @@ pub enum Recovery {
 /// live. `Live`: it reached the authority, the instance has not ended and, for a job, a submit under the id was
 /// accepted. A probe that gets no valid answer from the authority, declined, lost or late, is `Unknown`; a valid
 /// answer that the handle is not live is `Gone`. The derived order is `Unknown < Gone < Live`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Presence {
     Unknown,
     Gone,

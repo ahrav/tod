@@ -970,9 +970,11 @@ pub(crate) mod tests {
         to: DestinationId,
         expect: Expect,
     ) -> OperationPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
         OperationPut {
             id: operation(),
             task,
+            compartment: CompartmentId::of(scope),
             state,
             destination: to,
             expect,
@@ -981,9 +983,11 @@ pub(crate) mod tests {
 
     /// A put that creates the wait `id` as `Open` for `task()`.
     fn created(id: CorrelationId) -> WaitPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
         WaitPut {
             id,
             task: task(),
+            compartment: CompartmentId::of(scope),
             state: WaitState::Open,
             expect: Expect::Absent,
         }
@@ -1074,7 +1078,7 @@ pub(crate) mod tests {
         fn ctx(&self) -> CallContext<'_> {
             let defines = self.verb.as_ref().zip(self.lease.as_ref());
             let defines = defines.and_then(|(verb, lease)| {
-                defines_of(verb, lease, &self.call, &|key| self.stored(key))
+                defines_of(verb, lease, &self.call, &|key| self.stored(key), false)
             });
             let holder = self.lease.as_ref().map(|lease| Holder {
                 lease,

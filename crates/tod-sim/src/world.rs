@@ -716,6 +716,78 @@ mod tests {
         EffectKind::new("send").expect("a valid label")
     }
 
+    /// `World::holds_write` checks the host's destination adapter directly for the operation's id.
+    #[test]
+    fn holds_write_answers_for_a_write_of_the_operation_s_own_id_at_its_destination() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut world = World::new(5, START, fixture());
+        let builds = Arc::new(AtomicU64::new(0));
+        world.snapshot_builds = Some(Arc::clone(&builds));
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let operation = |draw: u128| {
+            let task = TaskId::mint(START, draw).expect("a time inside the id range");
+            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &to(0));
+            let hash = ContentHash::of(b"x");
+            Operation::new(id, task, hash, to(0), scope, compartment, START)
+        };
+        let (own, other) = (operation(2), operation(3));
+        let mail = world.host().destination();
+        mail.deliver(&other, b"x").expect("the other's write");
+        let held: Vec<OperationId> = mail
+            .writes(&to(0))
+            .iter()
+            .map(|w| w.operation_id())
+            .collect();
+        assert_eq!(held, [other.id], "the destination holds the other's write");
+        assert!(
+            !world.holds_write(&own),
+            "a write of another operation's id at the same destination, with none of its own"
+        );
+        assert!(world.holds_write(&other), "the other's own write");
+        mail.deliver(&own, b"x").expect("the operation's own write");
+        assert!(world.holds_write(&own), "its own write at its destination");
+        assert_eq!(builds.load(Ordering::Relaxed), 0, "no snapshot was built");
+    }
+
+    #[test]
+    fn task_operations_reads_each_operation_of_a_task_that_holds_more_than_two_pages() {
+        use std::collections::BTreeSet;
+
+        let world = World::new(5, START, fixture());
+        let store = world.host().record_store();
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let [task, other] =
+            [2, 3].map(|draw| TaskId::mint(START, draw).expect("a time inside the id range"));
+        let operation = |of: TaskId, ordinal: usize| {
+            let kind = EffectKind::new(&format!("send-{ordinal}")).expect("a valid label");
+            let id = OperationId::derive(compartment, of, Serves::Goal, &kind, &to(0));
+            let hash = ContentHash::of(b"x");
+            Operation::new(id, of, hash, to(0), scope, compartment, START)
+        };
+        let count = 2 * super::PageLimit::MAX.get() + 1;
+        let mut puts: Vec<Operation> = (0..count).map(|n| operation(task, n)).collect();
+        puts.push(operation(other, 0));
+        for batch in puts.chunks(TRANSACTION_BOUND) {
+            let batch = batch.iter().fold(Transaction::new(), |batch, put| {
+                batch.put(Record::Operation(put.clone()), Expect::Absent)
+            });
+            store.commit(batch).expect("the store takes the operations");
+        }
+
+        let read = world.task_operations(task);
+        let read: Vec<OperationId> = read.iter().map(|held| held.id).collect();
+        let snapshot = world.snapshot();
+        let of_task = snapshot.operations().filter(|held| held.task == task);
+        let held: BTreeSet<OperationId> = of_task.map(|held| held.id).collect();
+        assert_eq!(held.len(), count, "the snapshot holds each of them");
+        assert_eq!(read.len(), held.len(), "the read's count is the snapshot's");
+        let distinct: BTreeSet<OperationId> = read.iter().copied().collect();
+        assert_eq!(distinct.len(), read.len(), "the read returns no id twice");
+        assert_eq!(distinct, held, "the read's ids are the snapshot's");
+    }
+
     #[test]
     fn worker_is_called_once_at_build_and_once_for_each_fill() {
         let world = World::new(5, START, fixture());

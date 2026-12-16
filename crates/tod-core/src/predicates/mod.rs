@@ -8,8 +8,12 @@
 //! under "The oracle's predicates and end conditions" and "The end conditions, and how a row and a task are
 //! found". `i1_c` reports one I1.c violation per delivery with two or more events. Its decision file is
 //! `docs/decisions/210-the-oracle-names-a-second-event-of-one-delivery-under-i1-c.md`.
+//!
+//! [`causal_root`] follows one trace entry's `cause` over one snapshot and returns the entry's [`Root`] or one
+//! [`PathFault`].
 
 mod end;
+mod path;
 mod snapshot;
 mod state;
 mod step;
@@ -19,6 +23,7 @@ use std::collections::BTreeMap;
 pub use end::{
     ExpectedWork, PlannedTask, Row, RowKind, end_intake, end_operations, end_waits, end_work,
 };
+pub use path::{PathFault, Root, causal_root};
 pub use snapshot::{DestinationLog, HeldWrite, RecordDiff, Snapshot, SourceLog};
 pub use state::{i1_a, i1_b, i1_c, i3_a, i5_e};
 pub use step::{i2_a, i3_c, i3_d, i6_c, i6_h};
