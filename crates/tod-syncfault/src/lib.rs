@@ -1,0 +1,762 @@
+//! `LD_PRELOAD` loads this library into a workload process, where it intercepts the C library's file and sync
+//! calls from the bundled SQLite engine and from Rust's `std`.
+//!
+//! The library numbers the `fsync` and `fdatasync` calls on tracked files and directories from 1 in each
+//! process. The call numbered by `SYNCFAULT_FAIL` sets `errno` to `EIO` and returns -1 before invoking the
+//! underlying sync. `sync.log` of the shadow directory holds one line for each call.
+//!
+//! The shadow directory named by `SYNCFAULT_SHADOW` holds the image a power loss leaves. The driver enrolls
+//! the root, and the library tracks each file created inside a tracked directory.
+//!
+//! - Data. Writes, truncations and allocations mark each affected system page dirty. A passed sync copies
+//!   the file's dirty pages into the file's durable copy and sets that copy's length. With `SYNCFAULT_DATA`
+//!   set to `drop`, a failed sync clears the file's dirty marks. With `keep`, the marks stay.
+//! - Names. Each create, link, unlink, rename, mkdir and rmdir in a tracked directory waits in
+//!   `pending.names`. With `SYNCFAULT_NAMES` set to `strict`, a passed sync of that directory makes them
+//!   durable. With `journal`, any passed sync makes every waiting name durable.
+//!
+//! The state lives in files, so a later process on the same shadow directory continues from it. The
+//! tracking covers `write`, `pwrite`, `ftruncate`, `fallocate` and `posix_fallocate`. A bookkeeping error
+//! aborts the process with its message.
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::Cell;
+use std::ffi::{CStr, OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use libc::{c_char, c_int, c_uint, c_void, mode_t, off_t, size_t, ssize_t};
+
+struct Config {
+    shadow: PathBuf,
+    /// The number of the sync call that fails; 0 fails none.
+    fail: usize,
+    /// When `drop` is true, a failed file sync clears the file's dirty marks.
+    drop: bool,
+    /// When `journal` is true, any passed sync makes every waiting name durable.
+    journal: bool,
+    /// The file the workload writes its current step into.
+    step: Option<PathBuf>,
+    /// When `crash` is true, the process exits inside the failed sync call.
+    crash: bool,
+    kernel: bool,
+    rest: bool,
+    page: u64,
+}
+
+static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
+static LOCK: Mutex<()> = Mutex::new(());
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// While `BUSY` is true, this thread forwards bookkeeping calls to the next symbol definition.
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn load() -> Option<Config> {
+    let shadow = PathBuf::from(std::env::var_os("SYNCFAULT_SHADOW")?);
+    let text = |name: &str| std::env::var(name).unwrap_or_default();
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(Config {
+        shadow,
+        fail: text("SYNCFAULT_FAIL").parse().unwrap_or(0),
+        drop: text("SYNCFAULT_DATA") != "keep",
+        journal: text("SYNCFAULT_NAMES") == "journal",
+        step: std::env::var_os("SYNCFAULT_STEP").map(PathBuf::from),
+        crash: text("SYNCFAULT_EXIT") == "crash",
+        kernel: text("SYNCFAULT_KERNEL") != "skip",
+        rest: text("SYNCFAULT_SHAPE") == "rest",
+        page: u64::try_from(page)
+            .ok()
+            .filter(|&page| page > 0)
+            .unwrap_or(4096),
+    })
+}
+
+/// Runs `body` as bookkeeping, one call at a time. Returns `None` where `SYNCFAULT_SHADOW` is unset or the
+/// call came from the bookkeeping itself.
+fn track<T>(body: impl FnOnce(&Config) -> T) -> Option<T> {
+    if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+        return None;
+    }
+    let out = CONFIG.get_or_init(load).as_ref().map(|config| {
+        let _held = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        body(config)
+    });
+    let _ = BUSY.try_with(|busy| busy.set(false));
+    out
+}
+
+/// The resolver looks up the next definition of an interposed symbol.
+macro_rules! real {
+    ($name:literal, $ty:ty) => {{
+        static REAL: OnceLock<usize> = OnceLock::new();
+        let address = *REAL.get_or_init(|| {
+            let found =
+                unsafe { libc::dlsym(libc::RTLD_NEXT, concat!($name, "\0").as_ptr().cast()) };
+            assert!(!found.is_null(), concat!("the C library defines ", $name));
+            found as usize
+        });
+        unsafe { std::mem::transmute::<usize, $ty>(address) }
+    }};
+}
+
+fn fatal<T, E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> T + '_ {
+    move |error| panic!("syncfault: {what}: {error}")
+}
+
+fn identity(fd: c_int) -> Option<(u64, u64, bool)> {
+    let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, found.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let found = unsafe { found.assume_init() };
+    let kind = found.st_mode & libc::S_IFMT;
+    if kind != libc::S_IFREG && kind != libc::S_IFDIR {
+        return None;
+    }
+    Some((found.st_dev, found.st_ino, kind == libc::S_IFDIR))
+}
+
+impl Config {
+    fn id_path(&self, dev: u64, ino: u64) -> PathBuf {
+        self.shadow.join(format!("ids/{dev}-{ino}"))
+    }
+
+    fn fid(&self, dev: u64, ino: u64) -> Option<u64> {
+        let text = fs::read_to_string(self.id_path(dev, ino)).ok()?;
+        text.trim().parse().ok()
+    }
+
+    fn fid_of_fd(&self, fd: c_int) -> Option<(u64, bool)> {
+        let (dev, ino, dir) = identity(fd)?;
+        Some((self.fid(dev, ino)?, dir))
+    }
+
+    fn fid_of_path(&self, path: &Path) -> Option<(u64, bool)> {
+        let found = fs::symlink_metadata(path).ok()?;
+        Some((self.fid(found.dev(), found.ino())?, found.is_dir()))
+    }
+
+    fn enroll(&self, dev: u64, ino: u64) -> u64 {
+        let counter = self.shadow.join("next");
+        let next: u64 = fs::read_to_string(&counter)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(2);
+        fs::write(&counter, (next + 1).to_string()).unwrap_or_else(fatal("write the counter"));
+        fs::write(self.id_path(dev, ino), next.to_string()).unwrap_or_else(fatal("write an id"));
+        next
+    }
+
+    fn append(&self, name: &str, line: &str) {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.shadow.join(name))
+            .unwrap_or_else(fatal("open a state file"));
+        file.write_all(line.as_bytes())
+            .unwrap_or_else(fatal("append to a state file"));
+    }
+
+    fn dirty(&self, fid: u64, start: u64, end: u64) {
+        let first = start / self.page * self.page;
+        let last = end.div_ceil(self.page).saturating_mul(self.page);
+        self.append(&format!("dirty/{fid}"), &format!("{first} {last}\n"));
+    }
+
+    fn step(&self) -> String {
+        let read = self
+            .step
+            .as_ref()
+            .and_then(|path| fs::read_to_string(path).ok());
+        read.map_or_else(|| "-".to_owned(), |text| text.trim().to_owned())
+    }
+
+    fn flush(&self, fid: u64, fd: c_int) {
+        let marks = self.shadow.join(format!("dirty/{fid}"));
+        let ranges = fs::read_to_string(&marks).unwrap_or_default();
+        let live = fs::File::open(format!("/proc/self/fd/{fd}"))
+            .unwrap_or_else(fatal("open the live file"));
+        let length = live
+            .metadata()
+            .unwrap_or_else(fatal("read the live length"))
+            .len();
+        let copy = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.shadow.join(format!("data/{fid}")))
+            .unwrap_or_else(fatal("open the durable copy"));
+        let mut buffer = vec![0_u8; 1 << 16];
+        for range in ranges.lines() {
+            let mut bounds = range.split(' ').filter_map(|text| text.parse::<u64>().ok());
+            let (Some(mut at), Some(end)) = (bounds.next(), bounds.next()) else {
+                panic!("syncfault: a dirty mark reads {range:?}");
+            };
+            let end = end.min(length);
+            while at < end {
+                let want =
+                    usize::try_from(end - at).map_or(buffer.len(), |left| left.min(buffer.len()));
+                let got = live
+                    .read_at(&mut buffer[..want], at)
+                    .unwrap_or_else(fatal("read a dirty page"));
+                if got == 0 {
+                    break;
+                }
+                copy.write_all_at(&buffer[..got], at)
+                    .unwrap_or_else(fatal("write the durable copy"));
+                at += got as u64;
+            }
+        }
+        copy.set_len(length)
+            .unwrap_or_else(fatal("set the durable length"));
+        let _ = fs::remove_file(marks);
+    }
+}
+
+impl Config {
+    fn added(&self, parent: u64, fid: u64, dir: bool, name: &OsStr) {
+        let kind = if dir { 'D' } else { 'F' };
+        let name = name.to_string_lossy();
+        self.append(
+            "pending.names",
+            &format!("+\t{parent}\t{fid}\t{kind}\t{name}\n"),
+        );
+    }
+
+    fn removed(&self, parent: u64, name: &OsStr) {
+        let name = name.to_string_lossy();
+        self.append("pending.names", &format!("-\t{parent}\t{name}\n"));
+    }
+
+    fn settle(&self, parent: Option<u64>) {
+        let waiting = self.shadow.join("pending.names");
+        let text = fs::read_to_string(&waiting).unwrap_or_default();
+        let mut kept = String::new();
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let owner: u64 = fields
+                .get(1)
+                .and_then(|text| text.parse().ok())
+                .unwrap_or_else(|| panic!("syncfault: a waiting name reads {line:?}"));
+            if parent.is_some_and(|parent| parent != owner) {
+                kept.push_str(line);
+                kept.push('\n');
+                continue;
+            }
+            let path = self.shadow.join(format!("names/{owner}"));
+            let held = fs::read_to_string(&path).unwrap_or_default();
+            let name = fields[fields.len() - 1];
+            let mut entries: Vec<&str> = held
+                .lines()
+                .filter(|entry| entry.rsplit('\t').next() != Some(name))
+                .collect();
+            let entry;
+            if fields[0] == "+" {
+                entry = fields[2..].join("\t");
+                entries.push(&entry);
+            }
+            let mut out = entries.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            fs::write(&path, out).unwrap_or_else(fatal("write the durable names"));
+        }
+        fs::write(&waiting, kept).unwrap_or_else(fatal("write the waiting names"));
+    }
+}
+
+fn descriptor_name(fd: c_int) -> String {
+    fs::read_link(format!("/proc/self/fd/{fd}")).map_or_else(
+        |_| "?".to_owned(),
+        |path| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            name.to_string_lossy().into_owned()
+        },
+    )
+}
+
+fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_int {
+    let tracked = track(|config| {
+        let (fid, dir) = config.fid_of_fd(fd)?;
+        let number = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        let failed =
+            number == config.fail || (config.rest && config.fail > 0 && number > config.fail);
+        let answer = match (failed, config.kernel) {
+            (true, _) => -1,
+            (false, true) => unsafe { real(fd) },
+            (false, false) => 0,
+        };
+        let passed = answer == 0;
+        if dir {
+            if passed {
+                config.settle(if config.journal { None } else { Some(fid) });
+            }
+        } else if passed {
+            config.flush(fid, fd);
+            if config.journal {
+                config.settle(None);
+            }
+        } else if config.drop {
+            let _ = fs::remove_file(config.shadow.join(format!("dirty/{fid}")));
+        }
+        let result = match (failed, passed) {
+            (true, _) => "FAIL",
+            (false, true) => "ok",
+            (false, false) => "error",
+        };
+        let (name, step) = (descriptor_name(fd), config.step());
+        let what = if dir { "dir" } else { "file" };
+        config.append(
+            "sync.log",
+            &format!("{number}\t{kind}\t{what}\t{name}\t{step}\t{result}\n"),
+        );
+        if failed && config.crash {
+            unsafe { libc::_exit(0) };
+        }
+        Some((answer, failed))
+    });
+    match tracked.flatten() {
+        Some((answer, failed)) => {
+            if failed {
+                unsafe { *libc::__errno_location() = libc::EIO };
+            }
+            answer
+        }
+        None => unsafe { real(fd) },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fsync(fd: c_int) -> c_int {
+    sync(
+        fd,
+        "fsync",
+        real!("fsync", unsafe extern "C" fn(c_int) -> c_int),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    sync(
+        fd,
+        "fdatasync",
+        real!("fdatasync", unsafe extern "C" fn(c_int) -> c_int),
+    )
+}
+
+fn wrote(fd: c_int, at: Option<u64>, count: u64) {
+    track(|config| {
+        let Some((fid, false)) = config.fid_of_fd(fd) else {
+            return;
+        };
+        let end = at.map_or_else(
+            || u64::try_from(unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }).unwrap_or(u64::MAX),
+            |at| at.saturating_add(count),
+        );
+        config.dirty(fid, end.saturating_sub(count), end);
+    });
+}
+
+fn cut(fd: c_int, start: u64, end: u64) {
+    track(|config| {
+        if let Some((fid, false)) = config.fid_of_fd(fd) {
+            config.dirty(fid, start, end);
+        }
+    });
+}
+
+type WriteFn = unsafe extern "C" fn(c_int, *const c_void, size_t) -> ssize_t;
+type WriteAt = unsafe extern "C" fn(c_int, *const c_void, size_t, off_t) -> ssize_t;
+type Truncate = unsafe extern "C" fn(c_int, off_t) -> c_int;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: size_t) -> ssize_t {
+    let done = {
+        let call = real!("write", WriteFn);
+        unsafe { call(fd, buffer, count) }
+    };
+    if let Ok(done @ 1..) = u64::try_from(done) {
+        wrote(fd, None, done);
+    }
+    done
+}
+
+fn wrote_at(done: ssize_t, fd: c_int, at: off_t) -> ssize_t {
+    if let (Ok(done @ 1..), Ok(at)) = (u64::try_from(done), u64::try_from(at)) {
+        wrote(fd, Some(at), done);
+    }
+    done
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwrite(
+    fd: c_int,
+    buffer: *const c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    wrote_at(
+        {
+            let call = real!("pwrite", WriteAt);
+            unsafe { call(fd, buffer, count, at) }
+        },
+        fd,
+        at,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwrite64(
+    fd: c_int,
+    buffer: *const c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    wrote_at(
+        {
+            let call = real!("pwrite64", WriteAt);
+            unsafe { call(fd, buffer, count, at) }
+        },
+        fd,
+        at,
+    )
+}
+
+fn truncated(done: c_int, fd: c_int, length: off_t) -> c_int {
+    if let (0, Ok(length)) = (done, u64::try_from(length)) {
+        cut(fd, length, u64::MAX);
+    }
+    done
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
+    truncated(
+        {
+            let call = real!("ftruncate", Truncate);
+            unsafe { call(fd, length) }
+        },
+        fd,
+        length,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
+    truncated(
+        {
+            let call = real!("ftruncate64", Truncate);
+            unsafe { call(fd, length) }
+        },
+        fd,
+        length,
+    )
+}
+
+fn allocated(done: c_int, fd: c_int, at: off_t, length: off_t) -> c_int {
+    if let (0, Ok(at), Ok(length)) = (done, u64::try_from(at), u64::try_from(length)) {
+        cut(fd, at, at.saturating_add(length));
+    }
+    done
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, at: off_t, length: off_t) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, c_int, off_t, off_t) -> c_int;
+    allocated(
+        {
+            let call = real!("fallocate", Real);
+            unsafe { call(fd, mode, at, length) }
+        },
+        fd,
+        at,
+        length,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_fallocate(fd: c_int, at: off_t, length: off_t) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, off_t, off_t) -> c_int;
+    allocated(
+        {
+            let call = real!("posix_fallocate", Real);
+            unsafe { call(fd, at, length) }
+        },
+        fd,
+        at,
+        length,
+    )
+}
+
+fn place(at: c_int, path: *const c_char) -> Option<(PathBuf, OsString)> {
+    if path.is_null() {
+        return None;
+    }
+    let path = Path::new(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(path) }.to_bytes(),
+    ));
+    let full = if path.is_absolute() || at == libc::AT_FDCWD {
+        path.to_owned()
+    } else {
+        PathBuf::from(format!("/proc/self/fd/{at}")).join(path)
+    };
+    let name = full.file_name()?.to_owned();
+    let parent = match full.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+        _ => PathBuf::from("."),
+    };
+    Some((parent, name))
+}
+
+struct Entry {
+    parent: u64,
+    path: PathBuf,
+    name: OsString,
+    held: Option<(u64, bool)>,
+    stood: bool,
+}
+
+fn entry(at: c_int, path: *const c_char) -> Option<Entry> {
+    track(|config| {
+        let (parent, name) = place(at, path)?;
+        let (owner, true) = config.fid_of_path(&fs::canonicalize(&parent).ok()?)? else {
+            return None;
+        };
+        let path = parent.join(&name);
+        Some(Entry {
+            parent: owner,
+            held: config.fid_of_path(&path),
+            stood: fs::symlink_metadata(&path).is_ok(),
+            path,
+            name,
+        })
+    })
+    .flatten()
+}
+
+fn made(entry: &Entry) {
+    track(|config| {
+        if let Ok(found) = fs::symlink_metadata(&entry.path) {
+            let fid = config.enroll(found.dev(), found.ino());
+            config.added(entry.parent, fid, found.is_dir(), &entry.name);
+        }
+    });
+}
+
+fn gone(entry: &Entry) {
+    track(|config| config.removed(entry.parent, &entry.name));
+}
+
+fn opened(at: c_int, path: *const c_char, flags: c_int, call: impl FnOnce() -> c_int) -> c_int {
+    let before = if flags & (libc::O_CREAT | libc::O_TRUNC) == 0 {
+        None
+    } else {
+        entry(at, path)
+    };
+    let fd = call();
+    if let (Some(entry), true) = (before, fd >= 0) {
+        if !entry.stood {
+            made(&entry);
+        } else if flags & libc::O_TRUNC != 0 {
+            cut(fd, 0, u64::MAX);
+        }
+    }
+    fd
+}
+
+type Open = unsafe extern "C" fn(*const c_char, c_int, c_uint) -> c_int;
+type OpenAt = unsafe extern "C" fn(c_int, *const c_char, c_int, c_uint) -> c_int;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(libc::AT_FDCWD, path, flags, || {
+        let call = real!("open", Open);
+        unsafe { call(path, flags, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(libc::AT_FDCWD, path, flags, || {
+        let call = real!("open64", Open);
+        unsafe { call(path, flags, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn openat(
+    at: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mut rest: ...
+) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(at, path, flags, || {
+        let call = real!("openat", OpenAt);
+        unsafe { call(at, path, flags, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn openat64(
+    at: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mut rest: ...
+) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(at, path, flags, || {
+        let call = real!("openat64", OpenAt);
+        unsafe { call(at, path, flags, mode) }
+    })
+}
+
+fn dropped(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
+    let before = entry(at, path);
+    let done = call();
+    if let (Some(entry), 0) = (before, done) {
+        gone(&entry);
+    }
+    done
+}
+
+fn created(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
+    let before = entry(at, path);
+    let done = call();
+    if let (Some(entry), 0) = (before, done) {
+        made(&entry);
+    }
+    done
+}
+
+fn linked(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
+    let before = entry(at, path);
+    let done = call();
+    if let (Some(entry), 0) = (before, done) {
+        track(|config| {
+            if let Some((fid, dir)) = config.fid_of_path(&entry.path) {
+                config.added(entry.parent, fid, dir, &entry.name);
+            }
+        });
+    }
+    done
+}
+
+fn moved(
+    from: (c_int, *const c_char),
+    to: (c_int, *const c_char),
+    call: impl FnOnce() -> c_int,
+) -> c_int {
+    let (old, new) = (entry(from.0, from.1), entry(to.0, to.1));
+    let done = call();
+    if done == 0 {
+        if let Some(old) = &old {
+            gone(old);
+        }
+        if let (Some(new), Some((fid, dir))) = (new, old.and_then(|old| old.held)) {
+            track(|config| config.added(new.parent, fid, dir, &new.name));
+        }
+    }
+    done
+}
+
+type OnePath = unsafe extern "C" fn(*const c_char) -> c_int;
+type TwoPaths = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+type PathMode = unsafe extern "C" fn(*const c_char, mode_t) -> c_int;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    dropped(libc::AT_FDCWD, path, || {
+        let call = real!("unlink", OnePath);
+        unsafe { call(path) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    dropped(libc::AT_FDCWD, path, || {
+        let call = real!("rmdir", OnePath);
+        unsafe { call(path) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlinkat(at: c_int, path: *const c_char, flags: c_int) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int;
+    dropped(at, path, || {
+        let call = real!("unlinkat", Real);
+        unsafe { call(at, path, flags) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
+    created(libc::AT_FDCWD, path, || {
+        let call = real!("mkdir", PathMode);
+        unsafe { call(path, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdirat(at: c_int, path: *const c_char, mode: mode_t) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, mode_t) -> c_int;
+    created(at, path, || {
+        let call = real!("mkdirat", Real);
+        unsafe { call(at, path, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn link(old: *const c_char, new: *const c_char) -> c_int {
+    linked(libc::AT_FDCWD, new, || {
+        let call = real!("link", TwoPaths);
+        unsafe { call(old, new) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn linkat(
+    from: c_int,
+    old: *const c_char,
+    to: c_int,
+    new: *const c_char,
+    flags: c_int,
+) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int;
+    linked(to, new, || {
+        let call = real!("linkat", Real);
+        unsafe { call(from, old, to, new, flags) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {
+    let at = libc::AT_FDCWD;
+    moved((at, old), (at, new), || {
+        let call = real!("rename", TwoPaths);
+        unsafe { call(old, new) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat(
+    from: c_int,
+    old: *const c_char,
+    to: c_int,
+    new: *const c_char,
+) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char) -> c_int;
+    moved((from, old), (to, new), || {
+        let call = real!("renameat", Real);
+        unsafe { call(from, old, to, new) }
+    })
+}

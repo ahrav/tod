@@ -1,0 +1,28 @@
+[package]
+name = "tod-syncfault"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's sync-fault harness: a preloaded library that fails one sync call under the stores' engine and keeps the image a power loss would leave, and the binary that runs each store's workload at every fault point and prints the table."
+
+[package.metadata.tod]
+layer = "tool"
+
+# The dynamic linker loads the library through LD_PRELOAD into the workload's process, where its symbols
+# intercept the C library's file and sync calls.
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[[bin]]
+name = "tod-syncfault"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+libc = { version = "0.2.191", default-features = false }
+tod-blob-fs = { path = "../tod-blob-fs" }
+tod-core = { path = "../tod-core" }
+tod-intake-spool = { path = "../tod-intake-spool" }
+tod-store-sqlite = { path = "../tod-store-sqlite" }
