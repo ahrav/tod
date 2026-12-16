@@ -195,10 +195,15 @@ mod acceptance {
 
             #[track_caller]
             fn refused(entries: &[(&str, &str)]) -> Refusal {
-                let counting = Counting::default();
-                let replayed = directory(entries, None, Memory::Reset, &counting);
-                assert_eq!(counting.calls(), 0, "no version runs ahead of a refusal");
-                replayed.expect_err("a refusal")
+                let words = [Memory::Reset, Memory::Frozen, Memory::Updating];
+                let [reset, frozen, updating] = words.map(|memory| {
+                    let counting = Counting::default();
+                    let replayed = directory(entries, None, memory, &counting);
+                    (replayed, counting.calls())
+                });
+                assert_eq!(reset.1, 0, "no version runs ahead of a refusal");
+                assert_eq!([&frozen, &updating], [&reset, &reset], "under each word");
+                reset.0.expect_err("a refusal")
             }
 
             #[test]
@@ -255,6 +260,21 @@ mod acceptance {
                 let behind_a_sound_input =
                     [("b-1.json", second.as_str()), ("a-0.json", &sound("a-0"))];
                 assert_eq!(refused(&behind_a_sound_input), expected);
+                assert!(H3 > H1, "the first changed case holds the higher address");
+                let (first, last) = (
+                    file("b-1", &[(H3, Some("build 42 of atlas failed"))]),
+                    file("c-2", &[(H1, Some("build 42 of atlas failed"))]),
+                );
+                let opposed = [
+                    ("c-2.json", last.as_str()),
+                    ("b-1.json", &first),
+                    ("a-0.json", &sound("a-0")),
+                ];
+                let expected = Refusal::Changed {
+                    entry: "b-1.json".to_owned(),
+                    address: H3.to_owned(),
+                };
+                assert_eq!(refused(&opposed), expected, "the first in id order");
             }
 
             #[test]
@@ -372,6 +392,14 @@ mod acceptance {
                 };
                 assert_eq!(silent, Ok(expected));
                 let calls = [P1, P3].map(|bytes| (vec![bytes.to_vec()], Condition::Reset));
+                assert_eq!(recording.seen(), calls, "a-0 and then c-2");
+                assert!(H3 > H1, "the ids oppose the addresses");
+                let (first, last) = (file("a-0", &[(H3, Some(T3))]), sound("c-2"));
+                let opposed = [("c-2.json", last.as_str()), ("a-0.json", &first)];
+                let recording = Recording::default();
+                let replayed = directory(&opposed, None, Memory::Reset, &recording);
+                assert_eq!(replayed.map(|replayed| replayed.cases), Ok(2));
+                let calls = [P3, P1].map(|bytes| (vec![bytes.to_vec()], Condition::Reset));
                 assert_eq!(recording.seen(), calls, "a-0 and then c-2");
             }
 
