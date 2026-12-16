@@ -5,7 +5,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::port_error::PortError;
@@ -24,6 +24,8 @@ use tod_core::records::{
 use tod_core::run::RunReply;
 
 pub struct Sites {
+    /// `true` from a commit whose one put is a source cursor to the next commit.
+    idle: AtomicBool,
     count: AtomicU64,
     kill_at: Option<u64>,
     log: Mutex<File>,
@@ -38,6 +40,7 @@ impl Sites {
             .open(log)
             .expect("the site log opens");
         Arc::new(Self {
+            idle: AtomicBool::new(false),
             count: AtomicU64::new(0),
             kill_at,
             log: Mutex::new(log),
@@ -137,7 +140,15 @@ impl RecordStore for Sited<dyn RecordStore> {
         self.inner.records_due(index, through, after, limit)
     }
 
+    /// A commit whose one put is a source cursor and the acknowledgement behind it pass no site: a seeking
+    /// pass with nothing to take in makes that pair, so their count follows the host's idle time.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let puts = transaction.puts();
+        let idle = puts.len() == 1 && matches!(puts[0].key(), Key::SourceCursor(_));
+        self.sites.idle.store(idle, Ordering::SeqCst);
+        if idle {
+            return self.inner.commit(transaction);
+        }
         self.around("records.commit", |store| store.commit(transaction))
     }
 }
@@ -162,6 +173,9 @@ impl Intake for Sited<dyn Intake> {
     }
 
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+        if self.sites.idle.load(Ordering::SeqCst) {
+            return self.inner.ack(source, through);
+        }
         self.around("spool.ack", |spool| spool.ack(source, through))
     }
 }
