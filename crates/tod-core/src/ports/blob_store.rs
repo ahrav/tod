@@ -207,6 +207,24 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
             "a put of a batch's payload gives the batch's hash"
         );
     }
+    let other_only =
+        format!("conformance batch {run:x}, new to the other compartment").into_bytes();
+    let other_hash = ContentHash::of(&other_only);
+    assert_eq!(
+        store.put_batch(other, &[&other_only]),
+        Ok(vec![other_hash]),
+        "a payload new to every compartment is batched into the other compartment"
+    );
+    assert_eq!(
+        get(other, &other_hash),
+        Some(other_only),
+        "a payload batched into the other compartment alone reads back from it"
+    );
+    assert_eq!(
+        get(home, &other_hash),
+        None,
+        "a payload batched into the other compartment alone is absent from the first"
+    );
     let new_hash = ContentHash::of(&new);
     assert_eq!(
         store.put_batch(other, &[&new]),
