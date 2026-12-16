@@ -1,4 +1,5 @@
-//! Tod's file destination for tests: a file that holds one line for each operation id it accepted.
+//! Tod's file destination: a file that holds one line for each operation id it accepted. The service's sink and
+//! the wired tests use it.
 //!
 //! One held write is one line of ASCII with no space, followed by one line end:
 //!

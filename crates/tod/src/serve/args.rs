@@ -1,0 +1,139 @@
+use std::ffi::OsString;
+use std::net::Ipv4Addr;
+
+pub const USAGE: &str = "usage: tod serve --mode shadow [--bind ADDRESS] --port PORT --destination private --region REGION [--secret NAME]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Shadow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    Private,
+    Publish,
+    Test,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Region(String);
+
+impl Region {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub struct Reference(String);
+
+impl Reference {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+pub struct Args {
+    pub mode: Mode,
+    pub bind: Ipv4Addr,
+    pub port: u16,
+    pub destination: Destination,
+    pub region: Region,
+    pub secret: Option<Reference>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage;
+
+#[must_use]
+pub const fn admitted(mode: Mode, destination: Destination) -> bool {
+    match (mode, destination) {
+        (Mode::Shadow, Destination::Private) => true,
+        (Mode::Shadow, Destination::Publish | Destination::Test) => false,
+    }
+}
+
+#[derive(Default)]
+struct Seen {
+    mode: Option<Mode>,
+    bind: Option<Ipv4Addr>,
+    port: Option<u16>,
+    destination: Option<Destination>,
+    region: Option<Region>,
+    secret: Option<Reference>,
+}
+
+/// # Errors
+///
+/// `parse` returns `Usage` for malformed UTF-8, a missing required option, a repeated or unknown option, an
+/// option missing its value, or a pair of mode and destination that `admitted` refuses. It accepts only `shadow` for `--mode`, `private`, `publish` or `test` for
+/// `--destination`, a loopback or private IPv4 address for `--bind`, and a nonempty string of ASCII digits
+/// representing 0 through 65535 for `--port`.
+pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
+    let mut seen = Seen::default();
+    let mut words = words.into_iter();
+    while let Some(option) = words.next() {
+        let value = words.next().ok_or(Usage)?;
+        let value = value.into_string().map_err(|_| Usage)?;
+        let fresh = match option.to_str().ok_or(Usage)? {
+            "--mode" => seen.mode.replace(mode(&value)?).is_none(),
+            "--bind" => seen.bind.replace(bind(&value)?).is_none(),
+            "--port" => seen.port.replace(port(&value)?).is_none(),
+            "--destination" => seen.destination.replace(destination(&value)?).is_none(),
+            "--region" => seen.region.replace(region(value)?).is_none(),
+            "--secret" => seen.secret.replace(Reference(value)).is_none(),
+            _ => false,
+        };
+        if !fresh {
+            return Err(Usage);
+        }
+    }
+    let (mode, destination) = (seen.mode.ok_or(Usage)?, seen.destination.ok_or(Usage)?);
+    admitted(mode, destination).then_some(()).ok_or(Usage)?;
+    Ok(Args {
+        mode,
+        bind: seen.bind.unwrap_or(Ipv4Addr::LOCALHOST),
+        port: seen.port.ok_or(Usage)?,
+        destination,
+        region: seen.region.ok_or(Usage)?,
+        secret: seen.secret,
+    })
+}
+
+fn mode(value: &str) -> Result<Mode, Usage> {
+    match value {
+        "shadow" => Ok(Mode::Shadow),
+        _ => Err(Usage),
+    }
+}
+
+fn destination(value: &str) -> Result<Destination, Usage> {
+    match value {
+        "private" => Ok(Destination::Private),
+        "publish" => Ok(Destination::Publish),
+        "test" => Ok(Destination::Test),
+        _ => Err(Usage),
+    }
+}
+
+fn bind(value: &str) -> Result<Ipv4Addr, Usage> {
+    let address: Ipv4Addr = value.parse().map_err(|_| Usage)?;
+    (address.is_loopback() || address.is_private())
+        .then_some(address)
+        .ok_or(Usage)
+}
+
+fn port(value: &str) -> Result<u16, Usage> {
+    let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| value.parse().ok()).flatten().ok_or(Usage)
+}
+
+fn region(value: String) -> Result<Region, Usage> {
+    let form = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let first = value.bytes().next().is_some_and(form);
+    let rest = value.bytes().all(|byte| form(byte) || byte == b'-');
+    (first && rest && value.len() <= 32)
+        .then_some(Region(value))
+        .ok_or(Usage)
+}

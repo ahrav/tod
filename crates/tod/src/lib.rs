@@ -15,6 +15,8 @@ pub mod mix;
 pub mod operator;
 pub mod recovery;
 mod render;
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+pub mod serve;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 
@@ -265,12 +267,12 @@ mod tests {
             "{message}"
         );
         let both = "[\"store-sqlite\", \"blob-fs\"]";
-        let defaults = "[\"store-sqlite\", \"blob-fs\", \"intake-spool\", \"runner-child\"]";
+        let defaults = "[\"store-sqlite\", \"blob-fs\", \"intake-spool\", \"runner-child\", \"destination-file\"]";
         let literal = manifest
             .replace(both, "['blob-fs', 'store-sqlite']")
             .replace(
                 defaults,
-                "['blob-fs', 'store-sqlite', 'intake-spool', 'runner-child']",
+                "['blob-fs', 'store-sqlite', 'intake-spool', 'runner-child', 'destination-file']",
             )
             .replace("name = \"hot_bytes\"", "name = 'hot_bytes'");
         assert_eq!(literal.matches("'store-sqlite'").count(), 4, "{literal}");
