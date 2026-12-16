@@ -56,6 +56,9 @@ const PLAIN: Work = Work {
     finish: When::Always,
 };
 
+/// The worker increments `DISPATCH_START` before each `dispatch` starts, and the run's report carries the count.
+const DISPATCH_START: &str = "test.dispatch_start";
+
 /// The stored event of the delivery `k0`, the bound one where two are stored, with the task it is bound to.
 fn task_event(snapshot: &Snapshot) -> Option<(EventId, Option<TaskId>)> {
     let of_k0 = |event: &&Event| event.delivery_id.key().as_str() == "k0";
@@ -217,6 +220,7 @@ fn worker_told(work: Work, unmet: Arc<AtomicBool>, again: Arc<AtomicU64>) -> Box
             Some(held) if held.state != OperationState::Confirmed => {
                 let id = held.id;
                 return named(ctx, "dispatch", |ctx| {
+                    ctx.count(DISPATCH_START);
                     judged(fenced(ctx, Verb::Dispatch(id), |kernel, lease| {
                         kernel.dispatch(lease, id)
                     }))
@@ -282,6 +286,10 @@ const IDLE: Work = Work {
 
 fn count(report: &Report, name: &'static str) -> u64 {
     report.witnesses.get(name).copied().unwrap_or(0)
+}
+
+fn dispatch_starts(report: &Report) -> u64 {
+    count(report, DISPATCH_START)
 }
 
 /// The report of `scenario` at `seed` with the state of each task in the run's last snapshot of a change.
@@ -1032,6 +1040,8 @@ fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8])
     }
 }
 
+/// In the oracle-on run of the two-event case, the first judgment over both events reads `I1.c` while the
+/// snapshot's operation set is empty, and the report's count of dispatch starts is zero at the run's end.
 fn judge_twins(scenario: Scenario, seed: u64, at: &str) -> Report {
     let first = Arc::new(OnceLock::new());
     let seen = Arc::clone(&first);
@@ -1057,11 +1067,18 @@ fn judge_twins(scenario: Scenario, seed: u64, at: &str) -> Report {
         no_operation,
         "{at}: the worker has no operation to dispatch"
     );
+    assert_eq!(
+        dispatch_starts(&report),
+        0,
+        "{at}: no dispatch starts behind the judgment that reads I1.c: {}",
+        report.line()
+    );
     report
 }
 
 /// A `deliver` counts where the fault plan answers it: under a `dispatch`, in the fault phase and inside its
-/// bound.
+/// bound. The oracle-off run of the same scenario counts at least one dispatch start, which shows that the
+/// count `judge_twins` reads is live.
 fn unjudged(scenario: Scenario, seed: u64, at: &str) -> Report {
     let (mut hooks, cell) = super::run_handle();
     let delivers = Arc::new(AtomicU64::new(0));
@@ -1083,6 +1100,11 @@ fn unjudged(scenario: Scenario, seed: u64, at: &str) -> Report {
     passed(&report);
     let delivers = delivers.load(Ordering::Relaxed);
     assert!(delivers > 0, "{at}: a deliver that the fault plan answers");
+    assert!(
+        dispatch_starts(&report) > 0,
+        "{at}: the worker's count of dispatch starts: {}",
+        report.line()
+    );
     report
 }
 
