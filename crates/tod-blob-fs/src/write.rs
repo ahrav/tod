@@ -60,9 +60,15 @@ impl FsBlobStore {
                     Fault::io("sync the compartment's log", &error)
                         .quarantine(PortErrorKind::Unavailable)
                 };
-                let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
+                let path = sidecar(&self.path(compartment), "-wal");
+                let log = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(failed)?;
                 // A buffered read waits for a truncation that another handle has in flight.
                 if log.read_at(&mut [0], 0).map_err(failed)? > 0 {
+                    rewrite(&entry.connection, &path, &log)?;
                     empty(&mut entry.connection)?;
                 }
                 log.sync_all().map_err(failed)?;
@@ -157,6 +163,31 @@ fn pass(connection: &mut Connection, sql: &str) -> rusqlite::Result<(i64, i64, i
     connection.busy_timeout(wait)?;
     connection.query_row("PRAGMA busy_timeout", [], |row| number(row, 0))?;
     answer
+}
+
+/// `rewrite` writes the log's bytes again and syncs them, under the write lock, ahead of the first-use
+/// checkpoint. Behind a failed sync the kernel can hold the log's pages clean while the device never received
+/// them. A write of the same bytes marks the pages dirty, so the sync behind it covers every frame that the
+/// checkpoint then copies, and a power loss inside the copy leaves a log that repairs the compartment's file.
+/// A write lock that stays busy leaves the handle usable and the put unwritten.
+fn rewrite(connection: &Connection, path: &std::path::Path, log: &File) -> Result<(), Failure> {
+    const REWRITE: &str = "write the compartment's log again";
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(|error| {
+            let fault = Fault::engine(REWRITE, &error);
+            if matches!(extended_code(&error) & 0xff, 5 | 6) {
+                fault.usable()
+            } else {
+                fault.quarantine(PortErrorKind::Unavailable)
+            }
+        })?;
+    let written = std::fs::read(path)
+        .and_then(|bytes| log.write_all_at(&bytes, 0))
+        .and_then(|()| log.sync_data());
+    let ended = connection.execute_batch("ROLLBACK");
+    written.map_err(|error| Fault::io(REWRITE, &error).quarantine(PortErrorKind::Unavailable))?;
+    ended.map_err(|error| Fault::engine(REWRITE, &error).quarantine(PortErrorKind::Unavailable))
 }
 
 /// `empty` is the checkpoint of a handle's first use of a compartment whose log holds bytes: a truncating

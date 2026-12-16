@@ -745,11 +745,28 @@ fn migrate(
 fn empty_log(connection: &mut Connection, main: &Path) -> Result<(), OpenError> {
     use std::os::unix::fs::FileExt;
     const EMPTY: &str = "empty the log into the store file";
-    let log = match File::open(sidecar(main, "-wal")) {
+    let path = sidecar(main, "-wal");
+    let log = match File::options().read(true).write(true).open(&path) {
         Ok(log) => log,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(OpenError::io(EMPTY)(error)),
     };
+    if log.read_at(&mut [0], 0).map_err(OpenError::io(EMPTY))? > 0 {
+        // Behind a failed sync the kernel can hold the log's pages clean while the device never received
+        // them. A write of the same bytes under the write lock marks the pages dirty, so the sync behind it
+        // covers every frame that the checkpoint then copies, and a power loss inside the copy leaves a log
+        // that repairs the store file.
+        const REWRITE: &str = "write the log again";
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(OpenError::engine(REWRITE))?;
+        let written = fs::read(&path)
+            .and_then(|bytes| log.write_all_at(&bytes, 0))
+            .and_then(|()| log.sync_data());
+        let ended = connection.execute_batch("ROLLBACK");
+        written.map_err(OpenError::io(REWRITE))?;
+        ended.map_err(OpenError::engine(REWRITE))?;
+    }
     let held = OpenError::Failed {
         step: EMPTY,
         class: ErrorClass::Busy,
