@@ -64,7 +64,8 @@ pub fn create(root: &Path) {
         .with_publish(destination());
     let budget = Budget::capped_at(Cost::from_billionths(1));
     let scope_row = Scope::new(scope, authority, budget, compartment, now);
-    let cursor = SourceCursor::new(source(), 3_600_000, scope, compartment, now);
+    let stale_after = crate::number(crate::STALE_MS).map_or(3_600_000, |millis| millis as u64);
+    let cursor = SourceCursor::new(source(), stale_after, scope, compartment, now);
     let setup = Transaction::new()
         .put(Record::Scope(scope_row), Expect::Absent)
         .put(Record::SourceCursor(cursor), Expect::Absent);

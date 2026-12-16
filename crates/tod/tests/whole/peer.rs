@@ -10,7 +10,7 @@ use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
 use tod_runner_child::wire;
 
-use crate::{PEER_LOG, effect, waits};
+use crate::{NAP_MS, PEER_LOG, effect, waits};
 
 fn note(root: &Path, line: &str) {
     let log = OpenOptions::new()
@@ -81,6 +81,10 @@ pub fn play(root: &Path) -> ! {
             context.pending_events.len()
         ),
     );
+    if let Some(nap) = crate::number(NAP_MS) {
+        std::thread::sleep(std::time::Duration::from_millis(nap as u64));
+        note(root, "napped");
+    }
     let mut pending = context.pending_events;
     if waits() && stored.is_none() {
         let correlation: CorrelationId = context
