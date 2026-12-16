@@ -74,3 +74,9 @@ behind a pause and a resume, the row with the store version that the claim's com
 answers `Unavailable` for a failed read and for each row out of the store's shape that `claim` refuses, and that
 it gives a row of the store's own shape with its version.
 "What the mutation runs of ticket 215 added" names the mutant that passed every case before.
+
+The fix of the seek's cursor added two cases beside case 14, on its listing:
+`seeking_passes_claim_behind_a_full_page_whose_last_task_renews_after_its_refusal` and
+`seeking_passes_claim_behind_a_full_page_whose_last_task_renews_inside_its_claim`. Each plants one renewal of the
+page's last task inside the first pass and reads the pending task claimed at the second pass.
+`215-the-seek-s-cursor-is-the-page-s-own-last-pair.md` states what they hold and how each read on #82's seek.

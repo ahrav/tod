@@ -57,8 +57,15 @@ through eight claims makes them, bring the task to the bound and to an operator'
 **What becomes of a task at the bound.** A refusal writes no task row, so the task stays in the claimable index
 until an operator's cancel or a committed step under the last grant's token. A seeking worker reads behind a page
 of such tasks: the seek moves past each refused claim and keeps its cursor behind a full page, so k full pages cost
-k idle passes ahead of each grant, since a grant drops the seek's cursor. Case 14 holds it for a page of 64, with
-no change of the worker's seek. `Kernel::next_work` reads one page of the claimable index with no cursor, so a
+k idle passes ahead of each grant, since a grant drops the seek's cursor. Case 14 holds it for a page of 64. This
+pull request changes the seek of `crates/tod-kernel/src/worker/mod.rs` in one place: the cursor behind a full page of
+refused claims is the page's own last pair, the `ClaimableFrom` time and the key as the page listed them, where #82's
+seek read the last task's row again and took the pair from that row. The bound makes such a page reachable through
+the kernel's own verbs, and the holder of a listed task's last grant can still renew it. A renewal that committed
+inside the pass moved the reread cursor ahead of the store's clock, so the next pass read an empty page and the
+eligible task was claimed one pass late, where the ticket's rule CL-16 says that the worker "claims an eligible task
+behind that page at its next pass". `215-the-seek-s-cursor-is-the-page-s-own-last-pair.md` records the change and
+its two cases. `Kernel::next_work` reads one page of the claimable index with no cursor, so a
 caller that claims from `next_work` alone reads nothing behind a full first page of tasks at the bound until one
 of them is cancelled, steps under its last grant's token or renews to a later due time. A way back to claimable
 other than a cancel or a step is no ticket's yet.
