@@ -55,6 +55,13 @@ an entry such as a directory named `nested.json` and a listed `memory.json` whos
 among them, each fail their read and name their path. The reads go through one private function over the
 listing and a reader, `replay::listed`, whose unit table hands it read results as values.
 
+**The shell's limits.** The listing and the reads are separate calls by path, so a directory that changes
+during a replay gives the replay of what each path holds at its read; every case that is read still passes
+the name rule and the check of its pins. The replay holds every case text, every parsed case and the memory
+bytes at once, with no bound on a file's size or on the count of the cases, and an exhausted memory ends the
+test with no verdict line. An entry whose open or read never ends, such as a FIFO with no writer, holds the
+test with no refusal and no verdict line.
+
 **The lines (F2).** `replay::line` takes a `CaseId` and a `Verdict`, never a text, and gives exactly
 `tod-verdict {"case": "<id>", "verdict": "<word>"}`; the id's alphabet needs no escape. `replay::summary` gives
 `eval::replay: dir=<the directory in Rust's debug form> memory=<word> cases=<n> judged=<n> unreplayable=<n>`.
