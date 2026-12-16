@@ -41,7 +41,13 @@ main file `spool/spool.db`, each a regular file with one name, owned by the run'
 or others; and it requires the owner's write bit on the spool's main file, since the engine opens a file without
 it for reading alone. So a main file of the record store or of the spool that has a second hard link, under
 `var/tod` or outside it, is refused before its engine opens it; each main file is named by its adapter's
-`FILE_NAME`. The blob store's compartment files are read by no such check: the adapter opens a compartment's file
+`FILE_NAME`. With the same kind of read it takes the entry at the name of the spool's index, the main file's name
+with the engine's suffix `-shm`: an entry there that is no regular file answers `spool`, and an absent entry and
+a regular file pass. The spool's own open leaves an index of another kind to its engine
+(`183-the-spool-s-open-refuses-a-log-or-an-index-with-a-second-har.md`). At this ticket's head the engine's open
+of a named pipe of mode 0400 at that name waits for a writer of the pipe, so the start stays at `starting`, and a
+spool with a directory at that name opens; the service's read refuses both ahead of that open.
+The blob store's compartment files are read by no such check: the adapter opens a compartment's file
 at the first put or get that names it, so a read at the start covers only the files that stand then, and a
 builder killed between its link and its removal leaves a private name that is a second link to a published file
 (`38-building-a-compartment-s-file-its-sync-points-and-the-hard-l.md`), which a count of names must admit; that
