@@ -18,7 +18,10 @@ so a pause that commits inside a refusing claim also answers `Paused` with no no
 that commit may stand, as it may beside a step that wins the race. Each attempt reads the row again and answers by
 what it reads: where a pause and a resume both committed inside the call, the next attempt reads a row that holds
 no pause and grants. A pause that conflicts the last of the kernel's attempts answers `Contended`, the kernel's
-answer when a call spends its attempts, with nothing granted. The form weighed against the read is an answer of
+answer when a call spends its attempts, with nothing granted. That answer is an exception to acceptance line A4 of
+the ticket and to its rule R8, by the decision panel's ruling of 16 December 2026: a claim that spends all its
+attempts answers `Contended` whatever conflicted its last attempt, grants nothing and writes no record, and the
+next claim answers by the store's row. The form weighed against the read is an answer of
 `Paused` from the conflict alone: the store's row has two writers, the operator's `pause` and `resume`, and that
 form's whole cost, where a pause and a resume both commit inside one claim, is one refused claim. No case plants
 that pair, and this entry holds the sentence.
