@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, Tally};
 use tod_core::records::{
     DeliveryId, DeliveryKey, Event, EventId, EventStatus, Key, Operation, OperationId,
@@ -322,6 +322,13 @@ fn episode_3_counts_once_and_row_9_counts_the_refilled_worker_s_finish() {
         "a takeover with no parked task: {}",
         fired.line()
     );
+    let behind = count(&fired, witness::FACT_AFTER_TAKEOVER);
+    assert_eq!(
+        behind,
+        0,
+        "a takeover with no outcome behind it: {}",
+        fired.line()
+    );
     let plain = run(
         working(vec![PLAIN, IDLE], &[], false),
         CASE,
@@ -494,6 +501,97 @@ fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_s
     assert_eq!(states, [OperationState::Confirmed], "the send confirmed");
     let behind = count(&plain, witness::FACT_AFTER_TAKEOVER);
     assert_eq!(behind, 0, "an outcome with no takeover: {}", plain.line());
+}
+
+/// Each `Judged` records one change in a single-task send scenario.
+#[derive(Clone, Copy)]
+struct Judged {
+    /// The task's fencing token changed, and its operation is `Dispatched` in the `after` snapshot.
+    claim: bool,
+    /// The operation's row version changed, and the `after` snapshot holds it `Unknown`, `Failed`, or
+    /// `Confirmed` with a receipt.
+    outcome: bool,
+    /// The count of `fact.after_takeover` in the engine's report when the change was judged.
+    behind: u64,
+}
+
+/// `credited` returns the judged changes in judgment order. The engine counts the witnesses of a call before
+/// it judges the change that the call made.
+fn credited(scenario: Scenario, seed: u64) -> (Report, Vec<Judged>) {
+    let judged = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&judged);
+    let hooks = Hooks {
+        judgment: Some(Box::new(move |run, point, _| {
+            let Point::Change { before, after, .. } = point else {
+                return;
+            };
+            let version = |at: &Snapshot, key: &Key| at.records().get(key).map(Versioned::version);
+            let claim = after.operations().any(|held| {
+                let tokens = before
+                    .and_then(|before| before.task(held.task))
+                    .zip(after.task(held.task));
+                held.state == OperationState::Dispatched
+                    && tokens.is_some_and(|(old, new)| old.fencing_token != new.fencing_token)
+            });
+            let outcome = after.operations().any(|held| {
+                let key = Key::Operation(held.id);
+                let put = before.and_then(|before| version(before, &key)) != version(after, &key);
+                let stored = match held.state {
+                    OperationState::Unknown | OperationState::Failed => true,
+                    OperationState::Confirmed => held.receipt.is_some(),
+                    OperationState::Intended | OperationState::Dispatched => false,
+                };
+                put && stored
+            });
+            let counts = &run.core().report.witnesses;
+            let behind = counts
+                .get(witness::FACT_AFTER_TAKEOVER)
+                .copied()
+                .unwrap_or(0);
+            hold(&sink, "the judged changes").push(Judged {
+                claim,
+                outcome,
+                behind,
+            });
+        })),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    let judged = hold(&judged, "the judged changes").clone();
+    (report, judged)
+}
+
+#[test]
+fn fact_after_takeover_counts_at_the_outcome_s_commit_and_not_at_the_takeover_s_claim() {
+    let seed = seed_of(1);
+    let (fired, judged) = credited(working(vec![SENDS, IDLE], &[1], false), seed);
+    passed(&fired);
+    assert_eq!(count(&fired, witness::ROW_11), 1, "{}", fired.line());
+    let places = |turn: fn(&Judged) -> bool| -> Vec<usize> {
+        let turns = judged.iter().enumerate().filter(|(_, held)| turn(held));
+        turns.map(|(at, _)| at).collect()
+    };
+    let (claims, outcomes) = (places(|held| held.claim), places(|held| held.outcome));
+    let (&[claim], &[outcome]) = (claims.as_slice(), outcomes.as_slice()) else {
+        panic!("one claim over the cut send and one outcome: {claims:?}, {outcomes:?}");
+    };
+    assert!(claim < outcome, "the outcome stands behind the claim");
+    assert_eq!(
+        judged[claim].behind,
+        0,
+        "at the judgment of the replacement worker's claim: {}",
+        fired.line()
+    );
+    assert_eq!(
+        judged[outcome].behind,
+        1,
+        "at the judgment of the resend's outcome: {}",
+        fired.line()
+    );
+    let moved = judged.iter().position(|held| held.behind > 0);
+    assert_eq!(moved, Some(outcome), "the count first moves at the outcome");
+    let behind = count(&fired, witness::FACT_AFTER_TAKEOVER);
+    assert_eq!(behind, 1, "the run's one outcome: {}", fired.line());
 }
 
 /// `Call::commit` preserves receipt presence so `witness::stores_an_outcome` can distinguish `Confirmed` puts with
