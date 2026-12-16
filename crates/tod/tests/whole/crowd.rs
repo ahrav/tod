@@ -147,10 +147,10 @@ fn tallies(root: &Path) -> (BTreeMap<String, Stat>, Vec<String>) {
     (merged, unavailable)
 }
 
-/// The count of passes in the host logs under `root` that relayed a refusal to a run, and the count of runs
-/// that ended `PeerGone`.
-fn refusals(root: &Path) -> (usize, usize) {
-    let (mut refused, mut gone) = (0, 0);
+/// The count of passes in the host logs under `root` that relayed a refusal to a run, the count of runs that
+/// ended `PeerGone`, and the hosts' summed processor time in milliseconds.
+fn refusals(root: &Path) -> (usize, usize, u64) {
+    let (mut refused, mut gone, mut cpu) = (0, 0, 0);
     let entries = std::fs::read_dir(root).expect("the root lists");
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -158,10 +158,12 @@ fn refusals(root: &Path) -> (usize, usize) {
             for line in lines_of(&entry.path()) {
                 refused += usize::from(line.contains("refused: Some("));
                 gone += usize::from(line.contains("Ended(PeerGone)"));
+                let spent = line.strip_prefix("host: cpu_ms=");
+                cpu += spent.and_then(|ms| ms.parse::<u64>().ok()).unwrap_or(0);
             }
         }
     }
-    (refused, gone)
+    (refused, gone, cpu)
 }
 
 fn is_commit(class: &str) -> bool {
@@ -228,7 +230,7 @@ pub fn hosts_load_one_store() {
     let shape = Shape::of_env();
     let roots = number(RACES).unwrap_or(4);
     let total: Mutex<(BTreeMap<String, Stat>, Held, usize)> = Mutex::default();
-    let told: Mutex<(usize, usize)> = Mutex::default();
+    let told: Mutex<(usize, usize, u64)> = Mutex::default();
     let load = Load::start(&run);
     each_root(roots, |at| {
         let root = scratch(&run, &format!("crowd-{at:03}"), shape);
@@ -245,10 +247,11 @@ pub fn hosts_load_one_store() {
         let classes = merged.iter().filter(|(class, _)| is_commit(class));
         classes.for_each(|(_, stat)| commits.merge(stat));
         let took = ends.iter().map(|end| end.took.as_millis()).max();
-        let (refused, gone) = refusals(&root);
+        let (refused, gone, cpu) = refusals(&root);
         let mut lines = vec![format!(
             "crowd {at:03}: longest {took:?} ms, lock held in {:.1}% of {} samples ({} other), {} commits, \
-             {} unavailable, {refused} relays refused, {gone} runs ended PeerGone, differs {differing:?}",
+             {} unavailable, {refused} relays refused, {gone} runs ended PeerGone, hosts' processor time \
+             {cpu} ms, differs {differing:?}",
             100.0 * held.share(),
             held.samples,
             held.other,
@@ -259,6 +262,7 @@ pub fn hosts_load_one_store() {
             let mut told = told.lock().expect("the counts");
             told.0 += refused;
             told.1 += gone;
+            told.2 += cpu;
         }
         lines.extend(unavailable.iter().map(|line| format!("    {line}")));
         println!("{}", lines.join("\n"));
@@ -272,10 +276,11 @@ pub fn hosts_load_one_store() {
     drop(load);
     let (total, sampled, differ) = total.into_inner().expect("the totals");
     let commits = print_table(&total);
-    let (refused, gone) = told.into_inner().expect("the counts");
+    let (refused, gone, cpu) = told.into_inner().expect("the counts");
     println!(
         "crowd of {shape:?}: {roots} roots of {} hosts, {:?} at once, {differ} differ, lock held in {:.1}% \
-         of {} samples, {refused} relays refused, {gone} runs ended PeerGone, under {run:?}",
+         of {} samples, {refused} relays refused, {gone} runs ended PeerGone, hosts' processor time {cpu} ms, \
+         under {run:?}",
         racers(),
         number(AT_ONCE).unwrap_or(1),
         100.0 * sampled.share(),

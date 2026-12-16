@@ -317,6 +317,7 @@ pub fn run(root: &Path) -> i32 {
         stop.store(true, Ordering::Relaxed);
         drop(worker);
         tally.print();
+        eprintln!("host: cpu_ms={}", pace::cpu_ms());
         eprintln!(
             "host: faults at the end: records {:?}, blobs {:?}",
             store.fault(),
