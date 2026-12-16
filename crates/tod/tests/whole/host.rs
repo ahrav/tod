@@ -28,6 +28,7 @@ use tod_runner_child::Launch;
 use tod_store_sqlite::system_clock;
 
 use crate::fixture::completion_key;
+use crate::hold::HoldRule;
 use crate::pace::{self, IDLE_MS, STAY_MS, Tally};
 use crate::sites::{Sited, Sites};
 use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
@@ -161,6 +162,7 @@ pub fn run(root: &Path) -> i32 {
         number(KILL_AT),
         kill_name,
         number(REFUSE_SPEND),
+        HoldRule::of_env(root),
     );
     let opened = match stores::open(&root.join(STORES)) {
         Ok(opened) => opened,

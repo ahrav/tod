@@ -27,6 +27,7 @@ use tod_core::records::{
 };
 use tod_core::run::RunReply;
 
+use crate::hold::{HoldRule, commit_under_hold};
 use crate::pace::Tally;
 
 pub struct Sites {
@@ -39,6 +40,9 @@ pub struct Sites {
     /// The ordinal of the commit of a spend row alone that answers `Unavailable` with nothing committed.
     refuse_spend: Option<u64>,
     spends: AtomicU64,
+    hold: HoldRule,
+    /// The count of idle cursor commits so far.
+    cursors: AtomicU64,
     log: Mutex<File>,
     pub tally: Tally,
 }
@@ -51,6 +55,7 @@ impl Sites {
         kill_at: Option<u64>,
         kill_name: Option<String>,
         refuse_spend: Option<u64>,
+        hold: HoldRule,
     ) -> Arc<Self> {
         let log = OpenOptions::new()
             .create(true)
@@ -65,12 +70,15 @@ impl Sites {
             kill_name,
             refuse_spend,
             spends: AtomicU64::new(0),
+            hold,
+            cursors: AtomicU64::new(0),
             log: Mutex::new(log),
             tally: Tally::new(),
         })
     }
 
-    pub fn pass(&self, name: &str) {
+    /// Returns the ordinal of this pass.
+    pub fn pass(&self, name: &str) -> u64 {
         let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         writeln!(log, "{n} {name}").expect("the site log takes a line");
@@ -85,6 +93,7 @@ impl Sites {
                 std::thread::park();
             }
         }
+        n
     }
 }
 
@@ -187,7 +196,14 @@ impl RecordStore for Sited<dyn RecordStore> {
         self.sites.idle.store(idle, Ordering::SeqCst);
         let started = Instant::now();
         if idle {
-            let answer = self.inner.commit(transaction);
+            let nth = self.sites.cursors.fetch_add(1, Ordering::SeqCst) + 1;
+            let answer = if self.sites.hold.cursor == Some(nth) {
+                let name = format!("cursor={nth}");
+                let commit = || self.inner.commit(transaction);
+                commit_under_hold(&self.sites.hold, &name, "cursor", commit)
+            } else {
+                self.inner.commit(transaction)
+            };
             self.sites
                 .tally
                 .commit("cursor", started.elapsed(), &answer);
@@ -204,16 +220,22 @@ impl RecordStore for Sited<dyn RecordStore> {
             .iter()
             .map(|put| format!("{:?}", put.key().kind()))
             .collect();
-        self.sites.pass("records.commit:before");
-        let started = Instant::now();
-        let answer = self.inner.commit(transaction);
-        let took = started.elapsed();
-        self.sites.pass("records.commit:after");
         let class = if kinds.is_empty() {
             "guards".to_owned()
         } else {
             kinds.join("+")
         };
+        let site = self.sites.pass("records.commit:before");
+        let started = Instant::now();
+        let answer = if self.sites.hold.at == Some(site) {
+            let name = format!("site={site}");
+            let commit = || self.inner.commit(transaction);
+            commit_under_hold(&self.sites.hold, &name, &class, commit)
+        } else {
+            self.inner.commit(transaction)
+        };
+        let took = started.elapsed();
+        self.sites.pass("records.commit:after");
         self.sites.tally.commit(&class, took, &answer);
         if let Err(error) = &answer {
             eprintln!("host: a commit of {kinds:?} answered {error:?}");

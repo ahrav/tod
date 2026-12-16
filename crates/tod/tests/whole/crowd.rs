@@ -6,10 +6,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::hold::{self, HOLD_DEFAULT_MS, HOLD_MS};
 use crate::pace::{LOAD_STOP, PROBE_STOP, STAY_MS, SYNC_LOAD, Stat};
 use crate::{
-    Cut, HostEnd, RACES, STORES, Shape, differences, lines_of, new_run, number, racers, report,
-    role, run_host, scratch,
+    Cut, HostEnd, Plan, RACES, STORES, Shape, differences, lines_of, new_run, number, racers,
+    report, role, run_host, run_host_with, scratch,
 };
 
 const PROBE: &str = "TOD_WHOLE_PROBE";
@@ -146,6 +147,23 @@ fn tallies(root: &Path) -> (BTreeMap<String, Stat>, Vec<String>) {
     (merged, unavailable)
 }
 
+/// The count of passes in the host logs under `root` that relayed a refusal to a run, and the count of runs
+/// that ended `PeerGone`.
+fn refusals(root: &Path) -> (usize, usize) {
+    let (mut refused, mut gone) = (0, 0);
+    let entries = std::fs::read_dir(root).expect("the root lists");
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("host-") && name.ends_with(".err") {
+            for line in lines_of(&entry.path()) {
+                refused += usize::from(line.contains("refused: Some("));
+                gone += usize::from(line.contains("Ended(PeerGone)"));
+            }
+        }
+    }
+    (refused, gone)
+}
+
 fn is_commit(class: &str) -> bool {
     class != "read" && !class.starts_with("pass:")
 }
@@ -210,6 +228,7 @@ pub fn hosts_load_one_store() {
     let shape = Shape::of_env();
     let roots = number(RACES).unwrap_or(4);
     let total: Mutex<(BTreeMap<String, Stat>, Held, usize)> = Mutex::default();
+    let told: Mutex<(usize, usize)> = Mutex::default();
     let load = Load::start(&run);
     each_root(roots, |at| {
         let root = scratch(&run, &format!("crowd-{at:03}"), shape);
@@ -226,15 +245,21 @@ pub fn hosts_load_one_store() {
         let classes = merged.iter().filter(|(class, _)| is_commit(class));
         classes.for_each(|(_, stat)| commits.merge(stat));
         let took = ends.iter().map(|end| end.took.as_millis()).max();
+        let (refused, gone) = refusals(&root);
         let mut lines = vec![format!(
             "crowd {at:03}: longest {took:?} ms, lock held in {:.1}% of {} samples ({} other), {} commits, \
-             {} unavailable, differs {differing:?}",
+             {} unavailable, {refused} relays refused, {gone} runs ended PeerGone, differs {differing:?}",
             100.0 * held.share(),
             held.samples,
             held.other,
             commits.n,
             commits.unavailable
         )];
+        {
+            let mut told = told.lock().expect("the counts");
+            told.0 += refused;
+            told.1 += gone;
+        }
         lines.extend(unavailable.iter().map(|line| format!("    {line}")));
         println!("{}", lines.join("\n"));
         let mut total = total.lock().expect("the totals");
@@ -247,9 +272,10 @@ pub fn hosts_load_one_store() {
     drop(load);
     let (total, sampled, differ) = total.into_inner().expect("the totals");
     let commits = print_table(&total);
+    let (refused, gone) = told.into_inner().expect("the counts");
     println!(
         "crowd of {shape:?}: {roots} roots of {} hosts, {:?} at once, {differ} differ, lock held in {:.1}% \
-         of {} samples, under {run:?}",
+         of {} samples, {refused} relays refused, {gone} runs ended PeerGone, under {run:?}",
         racers(),
         number(AT_ONCE).unwrap_or(1),
         100.0 * sampled.share(),
@@ -390,4 +416,73 @@ pub fn operator_commands_beside_hosts() {
     let writes = words.iter().filter(|(word, _)| *word != "status");
     let failed: u64 = writes.map(|(_, stat)| stat.unavailable + stat.other).sum();
     assert_eq!(failed, 0, "every command that writes answers status 0");
+}
+
+/// The field `paused=` of the first line that `tod status` prints for the root.
+fn paused(root: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_tod"))
+        .arg("status")
+        .arg(root.join(STORES))
+        .output()
+        .expect("the operator's binary runs");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let field = text
+        .split_whitespace()
+        .find(|field| field.starts_with("paused="));
+    field.map_or_else(
+        || format!("status {:?}", output.status.code()),
+        str::to_owned,
+    )
+}
+
+/// A host parks one task of the tool plan behind a job of ten minutes and ends at its limit of 4,000 ms. The
+/// case then gives `tod pause`, `tod resume` and `tod cancel` of the parked task, each first under a hold of
+/// the store's write lock and then with the lock free. For each command under a hold it prints the status,
+/// the time, the line on standard error, the store's digest before the hold, at the release and after it,
+/// and what `tod status` reads of the pause under the hold and after it. The case fails where a command
+/// under a hold answers another status than 0.
+pub fn operator_commands_under_a_held_lock() {
+    let run = new_run();
+    let shape = Shape {
+        plan: Plan::Tool,
+        job_ms: Some(600_000),
+        ..Shape::of_env()
+    };
+    let root = scratch(&run, "held", shape);
+    let none = &mut (None, Vec::new());
+    let parked = run_host_with(&root, shape, &Cut::None, "parks", none, Some(4_000));
+    let task = task_ids(&root, shape).into_iter().next();
+    println!("the host that parks: {parked:?}, task {task:?}, under {root:?}");
+    let task = task.expect("a task stands");
+    let lasts = Duration::from_millis(number(HOLD_MS).map_or(HOLD_DEFAULT_MS, |ms| ms as u64));
+    let mut failed = 0;
+    for word in ["pause", "resume", "cancel"] {
+        let named = (word == "cancel").then_some(task.as_str());
+        let read = paused(&root);
+        let held = hold::hold(&root, lasts);
+        let before = held.before;
+        let (code, took, said) = command(&root, word, named);
+        let under = paused(&root);
+        let (at_release, held_for) = held.released();
+        let after = hold::digest_of(&root);
+        println!(
+            "under a hold of {} ms: tod {word} status {code:?} in {} ms, said {said:?}; digest before \
+             {before}, at the release {at_release}, after {after}, unchanged {}; tod status read {read} \
+             before, {under} under the hold, {} after",
+            held_for.as_millis(),
+            took.as_millis(),
+            before == at_release && before == after,
+            paused(&root)
+        );
+        failed += usize::from(code != Some(0));
+        let (code, took, said) = command(&root, word, named);
+        println!(
+            "with the lock free: tod {word} status {code:?} in {} ms, said {said:?}; digest {}; tod \
+             status reads {}",
+            took.as_millis(),
+            hold::digest_of(&root),
+            paused(&root)
+        );
+    }
+    assert_eq!(failed, 0, "each command under a hold answers status 0");
 }

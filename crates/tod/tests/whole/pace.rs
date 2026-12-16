@@ -184,7 +184,7 @@ fn number(name: &str) -> Option<u64> {
 
 /// Opens a connection of this process's own on the root's record store file. The connection leaves the log
 /// in place at its close.
-fn connect(root: &Path) -> Connection {
+pub fn connect(root: &Path) -> Connection {
     let dir = std::fs::canonicalize(root.join(STORES).join(stores::RECORDS))
         .expect("the record store's directory resolves");
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
