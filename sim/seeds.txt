@@ -78,6 +78,9 @@
 60 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
 61 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
 62 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+382 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.mark, with the check of the store's scope taken out of the mark of the kernel's `dispatch` in a scratch copy of 700300c; passes at 700300c
+70 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.mark, with the checks of the chain's scopes taken out of that mark in a scratch copy of 700300c; passes at 700300c
+25 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.bind, with the checks of the rows its walk read taken out of the kernel's `bind` in a scratch copy of 700300c; passes at 700300c
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
