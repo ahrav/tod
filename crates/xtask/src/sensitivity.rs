@@ -1,14 +1,21 @@
 //! `cargo xtask sensitivity` compares the readings of one measure's bench target across workspaces. A side is
-//! a workspace root with the environment its bench runs under, and the first side is the base. Each side runs
-//! once unread, so its build and its first disk use stay out of the readings, and then the sides run in turn.
-//! The order rotates by one each repeat. A side reads `moved` when every reading for that side is worse than
-//! every base reading.
+//! a workspace root with the environment its bench runs under, and the first side is the base. A side reads
+//! `moved` when every reading for that side is worse than every base reading.
+//!
+//! `--order turns`, the default, runs the sides in turn and rotates the starting side by one each repeat.
+//! `--order blocks` runs each side's repeats as one block, starting with the base. Each side runs `--unread`
+//! times ahead of its kept runs, once by default, so its build and its first disk use stay out of the
+//! readings. `--within <percent>` labels each comparison `same` when a side's median lies within that percent
+//! of the reference median, and `better` or `worse` otherwise. Each side uses the base as its reference;
+//! `--chain` also compares each side with the side before it.
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
-const USAGE: &str = "usage: cargo xtask sensitivity --measure <measure> [--repeats <n>] --side <label> <dir> \
+const USAGE: &str = "usage: cargo xtask sensitivity --measure <measure> [--repeats <n>] [--unread <n>] \
+                     [--order turns|blocks] [--within <percent>] [--chain] --side <label> <dir> \
                      [--set <NAME>=<value>]... --side <label> <dir> [--set <NAME>=<value>]...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,27 +43,50 @@ pub struct Side {
     pub env: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// The sides run in turn, and the starting side rotates by one each repeat.
+    Turns,
+    /// Each side's runs form one block, and the blocks follow the order of the sides.
+    Blocks,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub measure: &'static str,
     pub better: Better,
     pub repeats: usize,
+    /// Each side makes `unread` runs ahead of its kept runs.
+    pub unread: usize,
+    pub order: Order,
+    /// `Some(percent)` labels each comparison `same`, `better`, or `worse` using a `percent` tolerance around
+    /// the reference median.
+    pub within: Option<f64>,
+    /// `true` also compares each side with the side before it.
+    pub chain: bool,
     /// `sides[0]` is the base.
     pub sides: Vec<Side>,
 }
 
-/// `--repeats` defaults to 5, and a `--set` joins the side named last before it.
+/// `--repeats` defaults to 5, `--unread` to 1 and `--order` to `turns`, and a `--set` joins the side named
+/// last before it.
 ///
 /// # Errors
 ///
 /// `plan` returns `USAGE` for an unknown flag, missing flag arguments, a `--repeats` value that fails to parse
-/// as a positive `usize`, a `--set` ahead of every side or with an argument lacking `=` or starting with `=`,
-/// a missing `--measure`, and fewer than two sides. A measure outside `MEASURES` and a label that two sides
-/// share each return a line that names the value.
+/// as a positive `usize`, an `--unread` value that fails to parse as a `usize`, an `--order` other than
+/// `turns` and `blocks`, a `--within` value that fails to parse as a finite number of 0 or more, a `--set`
+/// ahead of every side or with an argument lacking `=` or starting with `=`, a missing `--measure`, and fewer
+/// than two sides. For a measure outside `MEASURES` or a duplicate side label, `plan` returns an error line
+/// naming the offending value.
 pub fn plan(args: &[String]) -> Result<Plan, String> {
     let usage = || USAGE.to_string();
     let mut measure = None;
     let mut repeats = 5;
+    let mut unread = 1;
+    let mut order = Order::Turns;
+    let mut within = None;
+    let mut chain = false;
     let mut sides: Vec<Side> = Vec::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -71,6 +101,23 @@ pub fn plan(args: &[String]) -> Result<Plan, String> {
                 let count = rest.next().and_then(|count| count.parse::<usize>().ok());
                 repeats = count.filter(|&count| count >= 1).ok_or_else(usage)?;
             }
+            "--unread" => {
+                let count = rest.next().and_then(|count| count.parse::<usize>().ok());
+                unread = count.ok_or_else(usage)?;
+            }
+            "--order" => {
+                order = match rest.next().map(String::as_str) {
+                    Some("turns") => Order::Turns,
+                    Some("blocks") => Order::Blocks,
+                    _ => return Err(usage()),
+                };
+            }
+            "--within" => {
+                let band = rest.next().and_then(|band| band.parse::<f64>().ok());
+                let band = band.filter(|band| band.is_finite() && *band >= 0.0);
+                within = Some(band.ok_or_else(usage)?);
+            }
+            "--chain" => chain = true,
             "--side" => {
                 let label = rest.next().ok_or_else(usage)?;
                 let dir = rest.next().ok_or_else(usage)?;
@@ -102,6 +149,10 @@ pub fn plan(args: &[String]) -> Result<Plan, String> {
         measure,
         better,
         repeats,
+        unread,
+        order,
+        within,
+        chain,
         sides,
     })
 }
@@ -116,8 +167,10 @@ pub fn reading(measure: &str, output: &str) -> Option<f64> {
     })
 }
 
-/// Calls `run` once for each side and drops those readings, then `plan.repeats` times for each side. Repeat
-/// `r`, counted from 0, starts at side `r % plan.sides.len()` and wraps. The result holds each side's kept
+/// Calls `run` for each side `plan.unread` times, dropping those readings, and `plan.repeats` times, keeping
+/// them. Under `Order::Turns` every unread run comes first, and repeat `r`, counted from 0, starts at side
+/// `r % plan.sides.len()` and wraps. Under `Order::Blocks` each side's unread runs and then its kept runs
+/// form one block, and the blocks follow the order of `plan.sides`. The result holds each side's kept
 /// readings in the order of `plan.sides`.
 ///
 /// # Errors
@@ -127,17 +180,32 @@ pub fn readings(
     plan: &Plan,
     run: &mut dyn FnMut(&Side) -> Result<f64, String>,
 ) -> Result<Vec<Vec<f64>>, String> {
-    let failed = |side: &Side, error: String| format!("side {}: {error}", side.label);
-    for side in &plan.sides {
-        run(side).map_err(|error| failed(side, error))?;
-    }
+    let mut read = |side: &Side| run(side).map_err(|error| format!("side {}: {error}", side.label));
     let count = plan.sides.len();
     let mut kept = vec![Vec::with_capacity(plan.repeats); count];
-    for repeat in 0..plan.repeats {
-        for turn in 0..count {
-            let at = (repeat + turn) % count;
-            let side = &plan.sides[at];
-            kept[at].push(run(side).map_err(|error| failed(side, error))?);
+    match plan.order {
+        Order::Turns => {
+            for side in &plan.sides {
+                for _ in 0..plan.unread {
+                    read(side)?;
+                }
+            }
+            for repeat in 0..plan.repeats {
+                for turn in 0..count {
+                    let at = (repeat + turn) % count;
+                    kept[at].push(read(&plan.sides[at])?);
+                }
+            }
+        }
+        Order::Blocks => {
+            for (side, kept) in plan.sides.iter().zip(&mut kept) {
+                for _ in 0..plan.unread {
+                    read(side)?;
+                }
+                for _ in 0..plan.repeats {
+                    kept.push(read(side)?);
+                }
+            }
         }
     }
     Ok(kept)
@@ -212,6 +280,47 @@ fn percent(part: f64, whole: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Banded {
+    Same,
+    Better,
+    Worse,
+}
+
+impl Banded {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Better => "better",
+            Self::Worse => "worse",
+        }
+    }
+}
+
+/// `banded` returns `Same` when `after` differs from `before` by at most `band` percent of the magnitude of
+/// `before`. Beyond the band a rise is `Better` under `Better::Higher` and `Worse` under `Better::Lower`, and
+/// a fall is the reverse. Any change from a `before` of 0 lies beyond every finite band.
+pub fn banded(before: f64, after: f64, better: Better, band: f64) -> Banded {
+    let moved = after - before;
+    if moved == 0.0 || (100.0 * moved / before).abs() <= band {
+        Banded::Same
+    } else if (moved > 0.0) == (better == Better::Higher) {
+        Banded::Better
+    } else {
+        Banded::Worse
+    }
+}
+
+fn compared(plan: &Plan, earlier: &Spread, later: &Spread) -> String {
+    let shift = percent(later.median - earlier.median, earlier.median);
+    let mut text = format!("{shift} {}", verdict(earlier, later, plan.better).word());
+    if let Some(band) = plan.within {
+        let word = banded(earlier.median, later.median, plan.better, band).word();
+        let _ = write!(text, " within {band}% {word}");
+    }
+    text
+}
+
 /// The header reports `plan.measure`, the preferred direction, and `plan.repeats` runs per side. Each further
 /// line is one side in the order of `plan.sides`. The base prints `band`, `100 * (max - min) / median`. Each
 /// other side prints `shift`, `100 * (median - base.median) / base.median`, and its verdict word. A percentage
@@ -225,27 +334,30 @@ pub fn lines(plan: &Plan, readings: &[Vec<f64>]) -> Result<Vec<String>, String> 
         Better::Higher => "higher",
         Better::Lower => "lower",
     };
+    let order = match plan.order {
+        Order::Turns => "in turn",
+        Order::Blocks => "in blocks",
+    };
     let mut out = vec![format!(
-        "sensitivity {}: {direction} is better, {} runs a side",
-        plan.measure, plan.repeats
+        "sensitivity {}: {direction} is better, {} runs a side {order}, {} unread",
+        plan.measure, plan.repeats, plan.unread
     )];
-    let mut base = None;
+    let mut seen: Vec<Spread> = Vec::with_capacity(plan.sides.len());
     for (side, values) in plan.sides.iter().zip(readings) {
         let label = &side.label;
         let found = spread(values).ok_or_else(|| format!("side {label} holds no reading"))?;
         let Spread { median, min, max } = found;
-        let compared = match &base {
+        let mut text = match seen.first() {
             None => format!("band {}", percent(max - min, median)),
-            Some(base @ Spread { median: before, .. }) => format!(
-                "shift {} {}",
-                percent(median - before, *before),
-                verdict(base, &found, plan.better).word()
-            ),
+            Some(base) => format!("shift {}", compared(plan, base, &found)),
         };
-        base.get_or_insert(found);
+        if let Some(before) = seen.last().filter(|_| plan.chain) {
+            let _ = write!(text, " step {}", compared(plan, before, &found));
+        }
+        seen.push(found);
         let runs: Vec<String> = values.iter().map(f64::to_string).collect();
         out.push(format!(
-            "{label}: median {median} min {min} max {max} {compared} runs {}",
+            "{label}: median {median} min {min} max {max} {text} runs {}",
             runs.join(" ")
         ));
     }
@@ -307,8 +419,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Better, MEASURES, Plan, Side, Spread, USAGE, Verdict, lines, plan, reading, readings,
-        spread, verdict,
+        Banded, Better, MEASURES, Order, Plan, Side, Spread, USAGE, Verdict, banded, lines, plan,
+        reading, readings, spread, verdict,
     };
 
     fn words(line: &str) -> Vec<String> {
@@ -331,6 +443,10 @@ mod tests {
             measure,
             better,
             repeats,
+            unread: 1,
+            order: Order::Turns,
+            within: None,
+            chain: false,
             sides: vec![side("base", "a", &[]), side("slow", "b", &[])],
         }
     }
@@ -365,6 +481,10 @@ mod tests {
             measure: "recovery_throughput",
             better: Better::Higher,
             repeats: 3,
+            unread: 1,
+            order: Order::Turns,
+            within: None,
+            chain: false,
             sides: vec![
                 side("base", "/a", &[]),
                 side("slow", "/b", &[("X", "1"), ("Y", "a=b")]),
@@ -375,6 +495,15 @@ mod tests {
         let short = plan(&words("--measure hot_bytes --side base /a --side slow /b"));
         let short = short.expect("a plan without --repeats");
         assert_eq!((short.repeats, short.better), (5, Better::Lower));
+        let line = "--measure hot_bytes --order blocks --unread 0 --within 2.5 --chain --side base /a \
+                    --side slow /b --order turns --order blocks";
+        let blocks = plan(&words(line)).expect("a plan in blocks");
+        assert_eq!((blocks.order, blocks.unread), (Order::Blocks, 0));
+        assert_eq!((blocks.within, blocks.chain), (Some(2.5), true));
+        let zero = plan(&words(
+            "--measure hot_bytes --within 0 --side base /a --side slow /b",
+        ));
+        assert_eq!(zero.expect("a band of 0").within, Some(0.0));
     }
 
     #[test]
@@ -391,6 +520,15 @@ mod tests {
             "--measure hot_bytes --side base /a --set X --side slow /b",
             "--measure hot_bytes --side base /a --set =1 --side slow /b",
             "--measure hot_bytes --side base /a --side slow /b --json",
+            "--measure hot_bytes --unread -1 --side base /a --side slow /b",
+            "--measure hot_bytes --unread --side base /a --side slow /b",
+            "--measure hot_bytes --order block --side base /a --side slow /b",
+            "--measure hot_bytes --side base /a --side slow /b --order",
+            "--measure hot_bytes --within -0.5 --side base /a --side slow /b",
+            "--measure hot_bytes --within inf --side base /a --side slow /b",
+            "--measure hot_bytes --within NaN --side base /a --side slow /b",
+            "--measure hot_bytes --within 2% --side base /a --side slow /b",
+            "--measure hot_bytes --side base /a --side slow /b --within",
             "--measure",
         ];
         for line in usage {
@@ -451,6 +589,40 @@ mod tests {
                 vec![6.0, 8.0, 10.0]
             ]
         );
+    }
+
+    #[test]
+    fn the_sides_run_in_blocks_with_their_unread_runs_ahead() {
+        let mut plan = two("burst_intake", Better::Higher, 2);
+        plan.sides.push(side("slower", "c", &[]));
+        plan.order = Order::Blocks;
+        let mut order = Vec::new();
+        let mut next = 0.0;
+        let mut run = |side: &Side| {
+            order.push(side.label.clone());
+            next += 1.0;
+            Ok(next)
+        };
+        let kept = readings(&plan, &mut run).expect("every run reads");
+        let expected = "base base base slow slow slow slower slower slower";
+        assert_eq!(order.join(" "), expected);
+        assert_eq!(kept, vec![vec![2.0, 3.0], vec![5.0, 6.0], vec![8.0, 9.0]]);
+        plan.unread = 0;
+        let mut count = 0.0;
+        let mut bare = |_: &Side| {
+            count += 1.0;
+            Ok(count)
+        };
+        let kept = readings(&plan, &mut bare).expect("every run reads");
+        assert_eq!(kept, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]);
+        plan.order = Order::Turns;
+        let mut count = 0.0;
+        let mut bare = |_: &Side| {
+            count += 1.0;
+            Ok(count)
+        };
+        let kept = readings(&plan, &mut bare).expect("every run reads");
+        assert_eq!(kept, vec![vec![1.0, 6.0], vec![2.0, 4.0], vec![3.0, 5.0]]);
     }
 
     #[test]
@@ -535,6 +707,71 @@ mod tests {
     }
 
     #[test]
+    fn a_band_reads_same_up_to_its_bound_and_follows_the_direction_beyond_it() {
+        let cases = [
+            (100.0, 98.0, Banded::Same, Banded::Same),
+            (100.0, 102.0, Banded::Same, Banded::Same),
+            (100.0, 97.99, Banded::Worse, Banded::Better),
+            (100.0, 102.01, Banded::Better, Banded::Worse),
+            (-100.0, -102.01, Banded::Worse, Banded::Better),
+            (0.0, 0.0, Banded::Same, Banded::Same),
+            (0.0, 0.001, Banded::Better, Banded::Worse),
+            (0.0, -0.001, Banded::Worse, Banded::Better),
+        ];
+        for (before, after, higher, lower) in cases {
+            let pair = (before, after);
+            assert_eq!(
+                banded(before, after, Better::Higher, 2.0),
+                higher,
+                "{pair:?}"
+            );
+            assert_eq!(banded(before, after, Better::Lower, 2.0), lower, "{pair:?}");
+        }
+        assert_eq!(banded(64.0, 64.0, Better::Lower, 0.0), Banded::Same);
+        assert_eq!(banded(64.0, 64.5, Better::Lower, 0.0), Banded::Worse);
+        let words = [Banded::Same, Banded::Better, Banded::Worse].map(Banded::word);
+        assert_eq!(words, ["same", "better", "worse"]);
+    }
+
+    #[test]
+    fn a_chain_reads_each_step_inside_the_band_and_the_whole_row_beyond_it() {
+        let mut plan = two("oldest_pending_age", Better::Lower, 3);
+        plan.sides.push(side("slower", "c", &[]));
+        plan.sides.push(side("slowest", "d", &[]));
+        plan.order = Order::Blocks;
+        plan.unread = 0;
+        plan.within = Some(2.0);
+        plan.chain = true;
+        let kept = [
+            vec![2.0, 2.0, 2.0],
+            vec![2.03, 2.03, 2.03],
+            vec![2.06, 2.06, 2.06],
+            vec![2.0, 2.09, 2.09],
+        ];
+        let expected = [
+            "sensitivity oldest_pending_age: lower is better, 3 runs a side in blocks, 0 unread",
+            "base: median 2 min 2 max 2 band +0.00% runs 2 2 2",
+            "slow: median 2.03 min 2.03 max 2.03 shift +1.50% moved within 2% same step +1.50% moved \
+             within 2% same runs 2.03 2.03 2.03",
+            "slower: median 2.06 min 2.06 max 2.06 shift +3.00% moved within 2% worse step +1.48% moved \
+             within 2% same runs 2.06 2.06 2.06",
+            "slowest: median 2.09 min 2 max 2.09 shift +4.50% unclear within 2% worse step +1.46% unclear \
+             within 2% same runs 2 2.09 2.09",
+        ];
+        assert_eq!(
+            lines(&plan, &kept),
+            Ok(expected.map(str::to_string).to_vec())
+        );
+        plan.chain = false;
+        plan.within = Some(0.5);
+        let printed = lines(&plan, &kept).expect("each side holds a reading");
+        assert_eq!(
+            printed[2],
+            "slow: median 2.03 min 2.03 max 2.03 shift +1.50% moved within 0.5% worse runs 2.03 2.03 2.03"
+        );
+    }
+
+    #[test]
     fn the_lines_give_the_band_and_each_shift() {
         let mut plan = two("oldest_pending_age", Better::Lower, 3);
         plan.sides.push(side("same", "c", &[]));
@@ -544,7 +781,7 @@ mod tests {
             vec![2.0, 2.0, 2.05],
         ];
         let expected = [
-            "sensitivity oldest_pending_age: lower is better, 3 runs a side",
+            "sensitivity oldest_pending_age: lower is better, 3 runs a side in turn, 1 unread",
             "base: median 2 min 1.98 max 2.02 band +2.00% runs 2 2.02 1.98",
             "slow: median 2.2 min 2.1 max 2.3 shift +10.00% moved runs 2.2 2.1 2.3",
             "same: median 2 min 2 max 2.05 shift +0.00% same runs 2 2 2.05",
