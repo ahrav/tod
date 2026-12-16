@@ -33,12 +33,24 @@ behind that position at its own reading of the store's clock, whether or not a r
 the port's `records_due` takes `after` as "an exclusive bound that may name a pair that was never stored", and its
 conformance suite holds that sentence for each adapter. A row of the page that a commit moves to a later time inside
 the pass is read again once it is due and the walk reaches it, as the port says of rows that move between two pages
-of a walk. Where that later time is already due at the next page's read, the walk lists the row again at its later
-pair, ahead of each task whose pair sorts behind it, and a task still at the bound is refused again: one more
-refused claim in the walk, and one more idle pass where it fills a page. A renewal whose commit lands inside the
-pass, more than a lease term after its own clock read, gives that schedule. At a page limit of 1 the renewed row
-can fill the next page, and an eligible task behind it is then claimed one pass after the "next pass" of rule
-CL-16. That pass loses no work, and no case plants such a renewal.
+of a walk. For one schedule this narrows rule CL-16 of issue #215, whose first sentence reads "A seeking worker
+whose page holds only tasks at the bound claims an eligible task behind that page at its next pass, with no
+cancel." Where a late renewal lists a task at the bound again and the relisted row pushes the eligible task off the
+page, that page is a further full page of refused claims. Each such page costs one idle pass ahead of the grant, as
+the rule's second sentence prices a full page of refused claims, and the eligible task is claimed at the pass
+behind the last such page. The limit needs two things. One is a renewal of a task that a page listed, whose commit
+lands behind that page's read and more than a lease term behind the renewal's own clock read: `renew` stores that
+read plus the lease term and checks no time at its commit, so the lease it writes has already expired, and the row
+is due again at a later pair, ahead of each task whose pair sorts behind it. The other is a relisted row that
+pushes the eligible task off the page: it sorts ahead of that task and takes the page's last slot, and at a page
+limit above one the pass claims the eligible task behind the relisted row wherever the page still holds it. The
+bound is one slot of one page for each such renewal: a second renewal of the task reads the store's clock behind
+the first page's read, so its pair sorts behind each task that was due at that read.
+`seeking_passes_at_a_page_of_one_claim_behind_each_listing_of_a_task_at_the_bound` of
+`crates/tod-kernel/tests/acceptance_p5_loop.rs` holds the rule and the limit at a page of one task. With no
+renewal it reads one refused claim and the grant at the second pass. Behind one such renewal, which the holder
+makes through `renew`, it reads the refused task listed again, a second refused claim, and the grant at the third
+pass and at no earlier one; no refused claim writes a task row. An idle pass loses no work.
 
 **The cases.** Three cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` stand beside case 14 of
 `215-the-fourteen-cases-of-the-pause-and-the-restart-bound.md` and take its listing: 64 expired tasks at the bound
