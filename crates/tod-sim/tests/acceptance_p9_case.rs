@@ -116,8 +116,8 @@ mod acceptance {
             use tod_sim::eval::case::{Pin, pin, read, render};
 
             use crate::examples::{
-                A_BY_HAND, A_REWRITTEN, A_WRITTEN, B_BY_HAND, B_REWRITTEN, B_WRITTEN, H2, H4, P1,
-                P2, P4, answer, example_a, example_b,
+                A_BY_HAND, A_REWRITTEN, A_WRITTEN, B_BY_HAND, B_REWRITTEN, B_WRITTEN, H0, H2, H4,
+                P1, P2, P4, answer, example_a, example_b,
             };
 
             #[test]
@@ -147,6 +147,12 @@ mod acceptance {
                 );
                 let case = read(&text).expect("the escaped text under H4");
                 assert_eq!(answer(pin(&case)), Ok(vec![P4.to_vec(), P2.to_vec()]));
+                let text = format!(
+                    r#"{{"did": {{}}, "id": "cedar-0008", "inputs": [{{"address": "{H4}", "text": "caf\u00e9 build \ud83d\ude00"}}, {{"address": "{H0}", "hex": ""}}], "label": "quiet", "project": "cedar", "split": "dev", "v": 1}}"#
+                );
+                let case = read(&text).expect("the escaped text under H4");
+                let pinned = answer(pin(&case)).expect("a replayable case");
+                assert_eq!(pinned, [P4, &[]]);
             }
         }
 
