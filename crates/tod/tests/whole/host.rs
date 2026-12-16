@@ -427,9 +427,11 @@ fn step(
             _ => Duration::ZERO,
         };
         let seeking = matches!(pass.did, PassKind::Idle | PassKind::Ended(_));
+        let mut moved = false;
         if let Some(steps) = steps.as_deref_mut()
             && steps.after_pass(seeking)
         {
+            moved = true;
             steps.sites().pass("replace.move:before");
             drop(worker);
             steps.sites().pass("replace.move:dropped");
@@ -444,7 +446,7 @@ fn step(
             };
             steps.sites().pass("replace.move:after");
         }
-        let rested = steps.as_deref().is_none_or(|steps| steps.at_rest(records));
+        let rested = !moved && steps.as_deref().is_none_or(|steps| steps.at_rest(records));
         if settled_at.is_none() && seeking && rested && settled(root, records, spool) {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             settled_at = Some(started.elapsed());

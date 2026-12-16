@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Arrival, Intake};
@@ -48,6 +48,7 @@ pub const POINT: &str = "TOD_WHOLE_POINT";
 /// The driver waits `TOD_WHOLE_GAP_MS` milliseconds between a killed host's end and the next host's start,
 /// 300 where unset.
 const GAP_MS: &str = "TOD_WHOLE_GAP_MS";
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 const POINTER: &str = "spool.at";
 const LOCK: &str = "spool.lock";
 pub const FEED_LOG: &str = "feed.log";
@@ -213,6 +214,7 @@ pub struct Steps {
     sites: Arc<Sites>,
     early: bool,
     blind: bool,
+    made: Option<(String, IntakeSpool)>,
 }
 
 impl Steps {
@@ -243,6 +245,7 @@ impl Steps {
             sites: Arc::clone(sites),
             early: std::env::var(MOVE).is_ok_and(|rule| rule == "early"),
             blind: std::env::var(POINT).is_ok_and(|rule| rule == "blind"),
+            made: None,
         }))
     }
 
@@ -281,24 +284,37 @@ impl Steps {
     }
 
     fn replace(&mut self) {
-        let free = |name: &String| !self.root.join(name).exists();
-        let mut numbered = (2..).map(|n| format!("{SPOOL}-{n}"));
-        let name = numbered.find(free).expect("a free directory name");
-        self.sites.pass("replace.create:before");
-        let newest = self.handles.last().expect("a handle of the newest spool");
-        let made = newest.replacement(&self.root.join(&name), system_clock());
-        self.sites.pass("replace.create:after");
-        let handle = match made {
-            Ok(handle) => handle,
-            Err(OpenError::NowNotLater { .. }) => return,
-            Err(error) => {
-                eprintln!("host: the replacement at {name} answered {error:?}");
-                return;
+        let (name, handle) = match self.made.take() {
+            Some(made) => made,
+            None => {
+                let free = |name: &String| !self.root.join(name).exists();
+                let mut numbered = (2..).map(|n| format!("{SPOOL}-{n}"));
+                let name = numbered.find(free).expect("a free directory name");
+                self.sites.pass("replace.create:before");
+                let newest = self.handles.last().expect("a handle of the newest spool");
+                let made = newest.replacement(&self.root.join(&name), system_clock());
+                self.sites.pass("replace.create:after");
+                match made {
+                    Ok(handle) => (name, handle),
+                    Err(OpenError::NowNotLater { .. }) => return,
+                    Err(error) => {
+                        eprintln!("host: the replacement at {name} answered {error:?}");
+                        return;
+                    }
+                }
             }
         };
         self.sites.pass("replace.point:before");
         let lock = lock_file(&self.root);
-        lock.lock().expect("the host holds the producers' lock");
+        let waited = Instant::now();
+        while lock.try_lock().is_err() {
+            if waited.elapsed() > LOCK_WAIT {
+                eprintln!("host: the producers' lock stays held, and {name} waits");
+                self.made = Some((name, handle));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.sites.pass("replace.point:locked");
         if !self.blind && chain(&self.root) != self.names {
             lock.unlock().expect("the host frees the producers' lock");
