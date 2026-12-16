@@ -1,0 +1,3938 @@
+//! A fresh session finishes the interrupted task after a worker's death.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::compute::LiveInstance;
+use tod_core::ports::model_access::{
+    AnswerShape, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery, ModelRequest,
+    StopReason,
+};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
+    Transaction, Versioned,
+};
+use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
+use tod_core::ports::sandbox::{
+    COMMAND_V1, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submission,
+    Submitted,
+};
+use tod_core::records::{
+    Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
+    EventId, EventStatus, InstructionVersion, Key, ModelVersion, Operation, OperationId,
+    OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceId, Spend, Task, TaskId,
+    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
+};
+use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
+use tod_core::trace::{TraceLabel, run_entry_id};
+use tod_core::verbs::{
+    CallKind, ModelPolicy, Step as Committed, StepEnd, ToolRequest, call_note_id,
+};
+use tod_kernel::{
+    DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker,
+};
+
+#[path = "support/script.rs"]
+mod script;
+mod support;
+
+use script::{Role, Step};
+use support::*;
+
+const MARKED: &[u8] = b"a<b>c&lt;&\xff";
+/// `MARKED_RESULT` is the tool result of `MARKED` after the header line.
+const MARKED_RESULT: &[u8] = b"a&lt;b&gt;c&lt;&\xff\n</tool_result>\n";
+
+/// A run's deadline in store time, longer than every run a case makes.
+const LONG: u64 = 600_000;
+/// A cap with room for every model call a case makes.
+const ROOMY: u64 = 1 << 50;
+
+struct World {
+    rig: Rig,
+    model: Arc<dyn ModelAccess>,
+    sandbox: Option<Arc<dyn Sandbox>>,
+}
+
+/// One worker over a hooked handle of the rig's records, with its own scripted runner and a put log in front
+/// of the shared blob store.
+struct Hand {
+    worker: Worker,
+    store: Arc<Hooked>,
+    runner: Arc<InMemoryRunner>,
+    puts: Arc<PutLog>,
+}
+
+impl World {
+    fn new() -> Self {
+        let rig = Rig::new();
+        Self {
+            model: rig.ports.model_access().clone(),
+            rig,
+            sandbox: None,
+        }
+    }
+
+    fn hand(
+        &self,
+        turns: u32,
+        model: Option<&ModelPolicy>,
+        wrap: impl FnOnce(Arc<Hooked>) -> Arc<dyn RecordStore>,
+    ) -> Hand {
+        let store = Hooked::over(self.rig.worker_store());
+        let own = self.rig.ports.worker();
+        own.clock().set(self.rig.observer().now().unwrap());
+        let mut ports = own.ports();
+        ports.model_access = self.model.clone();
+        if let Some(sandbox) = &self.sandbox {
+            ports.sandbox = sandbox.clone();
+        }
+        ports.record_store = wrap(store.clone());
+        let puts = Arc::new(PutLog {
+            inner: ports.blob_store.clone(),
+            puts: Mutex::new(Vec::new()),
+        });
+        ports.blob_store = puts.clone();
+        let runner = Arc::new(InMemoryRunner::default());
+        let page = PageLimit::new(16).unwrap();
+        let limits = RunLimits::new(turns, LONG, page);
+        let sources = vec![self.rig.source.clone()];
+        let mut worker = Worker::new(ports, runner.clone(), sources, limits).unwrap();
+        if let Some(policy) = model {
+            worker = worker.with_model(policy.clone(), Cost::from_billionths(0));
+        }
+        Hand {
+            worker,
+            store,
+            runner,
+            puts,
+        }
+    }
+
+    fn plain(&self, turns: u32) -> Hand {
+        self.hand(turns, None, |store| store)
+    }
+
+    /// A goal task of the rig's scope, `Pending` and claimable.
+    fn task(&self, key: &str) -> TaskId {
+        let event = self.rig.take_in(arrival(key));
+        self.rig.kernel.bind(event).unwrap().expect("a new task")
+    }
+
+    fn at(&self, millis: u64) {
+        self.rig.observer().set(Timestamp::from_millis(millis));
+    }
+
+    fn expiry(&self, task: TaskId) -> u64 {
+        let expiry = self.rig.task(task).0.lease_expires_at;
+        expiry.expect("a leased task").as_millis()
+    }
+
+    fn set_cap(&self, cap: u64) {
+        let row = self.rig.row(&Key::Scope(self.rig.scope));
+        let Record::Scope(mut scope) = row.into_record() else {
+            panic!("a scope row under the rig's scope key");
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(cap));
+        self.rig.put(Record::Scope(scope));
+    }
+
+    fn spend(&self) -> Option<Spend> {
+        let row = self
+            .rig
+            .observer()
+            .get(&Key::Spend(self.rig.scope))
+            .unwrap()?;
+        match row.into_record() {
+            Record::Spend(spend) => Some(spend),
+            other => panic!("{other:?} under a spend key"),
+        }
+    }
+
+    fn waits_of(&self, task: TaskId) -> Vec<Wait> {
+        let rows = self.rig.observer().scan(RecordKind::Wait).unwrap();
+        rows.into_iter()
+            .filter_map(|row| match row.into_record() {
+                Record::Wait(wait) if wait.task == task => Some(wait),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn second(&self) -> (Kernel, Arc<NoScan>, Arc<PutLog>) {
+        let (mut ports, store) = self.rig.worker_ports();
+        ports.destination = self.rig.destination.sharing("worker", vec![]);
+        let puts = Arc::new(PutLog {
+            inner: ports.blob_store.clone(),
+            puts: Mutex::new(Vec::new()),
+        });
+        ports.blob_store = puts.clone();
+        let id = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        (Kernel::new(ports, id), store, puts)
+    }
+
+    fn push(&self, arrival: tod_core::ports::intake::Arrival) {
+        self.rig.ports.intake().push(&self.rig.source, arrival);
+    }
+
+    fn submitted(&self) -> Vec<Submission> {
+        self.rig.ports.sandbox().submitted()
+    }
+
+    fn live(&self) -> Vec<(TaskId, LiveInstance)> {
+        self.rig.ports.compute().live()
+    }
+
+    /// The returned wrapper records each subsequent `self.model.call` result, including errors.
+    fn keep_answers(&mut self) -> Arc<Returned> {
+        let kept = Arc::new(Returned {
+            inner: self.model.clone(),
+            answers: Mutex::new(Vec::new()),
+        });
+        self.model = kept.clone();
+        kept
+    }
+}
+
+struct Returned {
+    inner: Arc<dyn ModelAccess>,
+    answers: Mutex<Vec<Result<ModelAnswer, ModelError>>>,
+}
+
+impl Returned {
+    #[track_caller]
+    fn one(&self) -> ModelAnswer {
+        let answers = locked(&self.answers).clone();
+        match &answers[..] {
+            [Ok(answer)] => answer.clone(),
+            other => panic!("the stand-in returned one answer: {other:?}"),
+        }
+    }
+}
+
+impl ModelAccess for Returned {
+    fn submit(
+        &self,
+        id: CorrelationId,
+        request: &[u8],
+    ) -> Result<tod_core::ports::model_access::Submitted, PortError> {
+        self.inner.submit(id, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, len: u64, max: u32) -> Cost {
+        self.inner.quote(model, len, max)
+    }
+
+    fn call(
+        &self,
+        id: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let returned = self.inner.call(id, request);
+        locked(&self.answers).push(returned.clone());
+        returned
+    }
+}
+
+impl Hand {
+    fn did(&mut self) -> PassKind {
+        self.worker.pass().did
+    }
+
+    fn play(&self, seed: u64, role: impl Fn(usize) -> Role + Send + Sync + 'static) {
+        let runs = AtomicUsize::new(0);
+        let make = move |_| script::peer(role(runs.fetch_add(1, Ordering::SeqCst)), seed);
+        self.runner.on_submit(Box::new(make));
+    }
+
+    fn play_with(&self, make: impl Fn(usize) -> Box<dyn ScriptedPeer> + Send + Sync + 'static) {
+        let runs = AtomicUsize::new(0);
+        let make = move |_| make(runs.fetch_add(1, Ordering::SeqCst));
+        self.runner.on_submit(Box::new(make));
+    }
+
+    fn start(&mut self) {
+        assert_eq!(self.did(), PassKind::Claimed);
+        assert_eq!(self.did(), PassKind::Started);
+    }
+
+    fn log(&self) -> Vec<RunEvent> {
+        let run = *self.runner.runs().last().expect("an accepted run");
+        self.runner.log(run)
+    }
+
+    fn reply(&self, seq: u64) -> Option<RunReply> {
+        self.log().into_iter().find_map(|event| match event {
+            RunEvent::Answered(n, reply) if n == seq => Some(reply),
+            _ => None,
+        })
+    }
+
+    fn answered(&self, seq: u64) -> RunReply {
+        self.reply(seq)
+            .unwrap_or_else(|| panic!("no answer to request {seq}"))
+    }
+
+    fn last(&self) -> Option<RunReply> {
+        self.log().into_iter().rev().find_map(|event| match event {
+            RunEvent::Answered(_, reply) => Some(reply),
+            _ => None,
+        })
+    }
+
+    fn stops(&self) -> usize {
+        let log = self.log();
+        log.iter()
+            .filter(|event| **event == RunEvent::Stopped)
+            .count()
+    }
+
+    fn commits(&self) -> u64 {
+        self.store.records().commits()
+    }
+
+    fn puts(&self) -> usize {
+        locked(&self.puts.puts).len()
+    }
+}
+
+#[track_caller]
+fn turn(did: PassKind, request: RequestKind) -> tod_kernel::Turn {
+    match did {
+        PassKind::Relayed(turn) if turn.request == request => turn,
+        other => panic!("a pass relays a {request:?} request, got {other:?}"),
+    }
+}
+
+/// `puts` keeps the bytes of each put that reached the wrapper.
+struct PutLog {
+    inner: Arc<dyn BlobStore>,
+    puts: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BlobStore for PutLog {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        locked(&self.puts).push(bytes.to_vec());
+        self.inner.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.get(compartment, hash)
+    }
+}
+
+/// The armed hook runs once, before the next `get` of its key reaches the hooked store. `pages` keeps each
+/// `records_with` call that the hooked store answered: its entry, its limit and the count of rows it handed out.
+struct BeforeGet {
+    inner: Arc<Hooked>,
+    armed: Mutex<Option<(Key, Hook)>>,
+    pages: Mutex<Vec<(IndexEntry, usize, usize)>>,
+    gets: Mutex<Vec<Key>>,
+}
+
+impl BeforeGet {
+    fn over(inner: Arc<Hooked>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            armed: Mutex::new(None),
+            pages: Mutex::new(Vec::new()),
+            gets: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn arm(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.armed) = Some((key, Box::new(hook)));
+    }
+
+    /// The pages kept since the last call, in order.
+    fn pages(&self) -> Vec<(IndexEntry, usize, usize)> {
+        std::mem::take(&mut *locked(&self.pages))
+    }
+
+    /// `gets()` drains the recorded `get` keys in insertion order.
+    fn gets(&self) -> Vec<Key> {
+        std::mem::take(&mut *locked(&self.gets))
+    }
+}
+
+impl RecordStore for BeforeGet {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let hook = locked(&self.armed).take_if(|(named, _)| named == key);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+        locked(&self.gets).push(key.clone());
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.inner.scan(kind)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let page = self.inner.records_with(entry, after, limit)?;
+        locked(&self.pages).push((entry.clone(), limit.get(), page.len()));
+        Ok(page)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.inner.commit(transaction)
+    }
+}
+
+/// A probe of the armed job runs the armed hook once, after the inner sandbox answers and before the wrapper
+/// returns that answer.
+struct ProbeHook {
+    inner: Arc<dyn Sandbox>,
+    armed: Mutex<Option<(CorrelationId, Hook)>>,
+    probes: Mutex<Vec<(ResourceHandle, Presence)>>,
+}
+
+impl ProbeHook {
+    fn over(inner: Arc<dyn Sandbox>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            armed: Mutex::new(None),
+            probes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn arm(&self, job: CorrelationId, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.armed) = Some((job, Box::new(hook)));
+    }
+
+    fn probes(&self) -> Vec<(ResourceHandle, Presence)> {
+        locked(&self.probes).clone()
+    }
+}
+
+impl Sandbox for ProbeHook {
+    fn submit(
+        &self,
+        sandbox: tod_core::ports::compute::Instance,
+        correlation: CorrelationId,
+        command: &[u8],
+    ) -> Result<Submitted, PortError> {
+        self.inner.submit(sandbox, correlation, command)
+    }
+
+    fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
+        self.inner.log(job, from, max)
+    }
+
+    fn recovery(&self, kind: ResourceKind) -> Recovery {
+        self.inner.recovery(kind)
+    }
+
+    fn probe(&self, handle: ResourceHandle) -> Presence {
+        let presence = self.inner.probe(handle);
+        locked(&self.probes).push((handle, presence));
+        let hook = locked(&self.armed).take_if(|(job, _)| ResourceHandle::Job(*job) == handle);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+        presence
+    }
+}
+
+/// A peer that acts from its wake context alone. It parks while a wait of its task stands `Open`, finishes
+/// once one has completed, and otherwise calls its tool and parks on the call's wait.
+struct Taker {
+    input: ToolRequest,
+    pending: Vec<EventId>,
+}
+
+impl ScriptedPeer for Taker {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let then = |pending: &[EventId], then| {
+            let step = Committed::new(pending.to_vec(), vec![], vec![], then);
+            PeerMove::Ask(RunRequest::CommitStep(step))
+        };
+        match reply {
+            None => PeerMove::Ask(RunRequest::WakeContext),
+            Some(RunReply::WakeContext(context)) => {
+                self.pending.clone_from(&context.pending_events);
+                let any = |state| context.waits.iter().any(|wait| wait.state == state);
+                if any(WaitState::Open) {
+                    then(&self.pending, StepEnd::Park)
+                } else if any(WaitState::Completed) {
+                    then(&self.pending, StepEnd::Finish)
+                } else {
+                    PeerMove::Ask(RunRequest::RunTool(self.input.clone()))
+                }
+            }
+            Some(RunReply::Correlation(_)) => then(&self.pending, StepEnd::Park),
+            Some(_) => PeerMove::Exit,
+        }
+    }
+}
+
+/// A peer that asks its wake context and, refused too large, pages the keys of its task's rows from the start.
+/// It then reads the row of each key in the pages' order, asks `then` in order and hangs.
+struct Pager {
+    keys: Vec<Key>,
+    paging: bool,
+    read: usize,
+    then: Vec<RunRequest>,
+    at: usize,
+}
+
+impl ScriptedPeer for Pager {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        match reply {
+            None => return PeerMove::Ask(RunRequest::WakeContext),
+            Some(RunReply::Refused(RunRefusal::TooLarge)) => {
+                self.paging = true;
+                return PeerMove::Ask(RunRequest::RowKeys { after: None });
+            }
+            Some(RunReply::RowKeys { keys, more }) if self.paging => {
+                self.keys.extend(keys.iter().cloned());
+                if *more {
+                    let after = self.keys.last().cloned();
+                    return PeerMove::Ask(RunRequest::RowKeys { after });
+                }
+                self.paging = false;
+            }
+            Some(_) => {}
+        }
+        if let Some(key) = self.keys.get(self.read) {
+            self.read += 1;
+            return PeerMove::Ask(RunRequest::Read(key.clone()));
+        }
+        let Some(request) = self.then.get(self.at) else {
+            return PeerMove::Hang;
+        };
+        self.at += 1;
+        PeerMove::Ask(request.clone())
+    }
+}
+
+/// One request of a `Reader`: a fixed request, or a job read of the job its latest `Correlation` reply named.
+#[derive(Clone)]
+enum Ask {
+    Fixed(RunRequest),
+    Own { from: u64, max: u32 },
+}
+
+/// A peer that asks its requests in order, then hangs.
+struct Reader {
+    asks: Vec<Ask>,
+    own: Option<CorrelationId>,
+    at: usize,
+}
+
+impl ScriptedPeer for Reader {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if let Some(RunReply::Correlation(id)) = reply {
+            self.own = Some(*id);
+        }
+        let Some(ask) = self.asks.get(self.at).cloned() else {
+            return PeerMove::Hang;
+        };
+        self.at += 1;
+        PeerMove::Ask(match ask {
+            Ask::Fixed(request) => request,
+            Ask::Own { from, max } => RunRequest::JobRead {
+                job: self.own.expect("a tool call named the run's own job"),
+                from,
+                max,
+            },
+        })
+    }
+}
+
+/// A command of version 1 whose later bytes are drawn.
+fn tool_input(draws: &mut Stream) -> ToolRequest {
+    let len = draws.between(1, 24);
+    let bytes = (0..len).map(|_| draws.draw() as u8);
+    ToolRequest::new(std::iter::once(COMMAND_V1).chain(bytes).collect())
+}
+
+fn drawn_bytes(draws: &mut Stream, low: u64, high: u64) -> Vec<u8> {
+    let len = draws.between(low, high);
+    (0..len).map(|_| draws.draw() as u8).collect()
+}
+
+fn policy(draws: &mut Stream) -> ModelPolicy {
+    let model = ModelVersion::new(&format!("model-{}", draws.between(1, 9))).unwrap();
+    let rules = InstructionVersion::new(&format!("rules-{}", draws.between(1, 9))).unwrap();
+    let max_output = u32::try_from(draws.between(8, 48)).unwrap();
+    let text = format!("the host's rules {}", draws.between(0, 9999)).into_bytes();
+    ModelPolicy::new(model, rules, text, max_output)
+}
+
+fn finisher() -> Role {
+    Role::once(vec![
+        Step::Ask(RunRequest::WakeContext),
+        Step::Handle(StepEnd::Finish),
+    ])
+}
+
+fn result_header(job: CorrelationId) -> Vec<u8> {
+    let id: String = job
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("<tool_result source=\"job {id}\">\n").into_bytes()
+}
+
+/// `tool_result` derives the test's expected rendering from `job` and `stored`.
+fn tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+    let mut text = result_header(job);
+    for &byte in stored {
+        let escaped: &[u8] = match byte {
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            _ => &[byte],
+        };
+        text.extend_from_slice(escaped);
+    }
+    text.extend_from_slice(b"\n</tool_result>\n");
+    text
+}
+
+/// The reply that a job read with a positive `max` gets for the log bytes `bytes` read up to offset `next`.
+fn log_reply(job: CorrelationId, bytes: &[u8], next: u64) -> RunReply {
+    RunReply::JobLog {
+        bytes: tool_result(job, bytes),
+        next,
+    }
+}
+
+/// Leg (a): a tool wait with no job. The first worker dies after the call's commit, with its submit failed.
+fn tool_wait_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "fresh_session_finishes_after_a_worker_kill/tool");
+    let input = tool_input(&mut draws);
+    let world = World::new();
+    let task = world.task("killed");
+    let mut first = world.plain(64);
+    let made = input.clone();
+    let taker = move |_| -> Box<dyn ScriptedPeer> {
+        Box::new(Taker {
+            input: made.clone(),
+            pending: vec![],
+        })
+    };
+    first.play_with(taker.clone());
+    first.start();
+    assert_eq!(turn(first.did(), RequestKind::WakeContext).refused, None);
+    let store = first.store.clone();
+    let records = store.records();
+    records.kill_after(records.commits() + 1);
+    world
+        .rig
+        .ports
+        .sandbox()
+        .fail_next_submit(PortErrorKind::Unavailable);
+    let called = turn(first.did(), RequestKind::RunTool);
+    assert!(records.killed(), "the kill refused the cancel's commit");
+    assert_eq!(called.refused, Some(KernelError::Unavailable));
+    assert_eq!(
+        first.answered(2),
+        RunReply::Refused(RunRefusal::OutcomeUnknown)
+    );
+    let waits = world.waits_of(task);
+    let [wait] = &waits[..] else {
+        panic!("the call's commit stored one wait: {waits:?}");
+    };
+    let job = wait.correlation_id;
+    assert_eq!(
+        wait.state,
+        WaitState::Open,
+        "the dead cancel left the wait open"
+    );
+    let submitted = world.submitted();
+    let answers: Vec<_> = submitted
+        .iter()
+        .map(|s| (s.correlation, s.answer))
+        .collect();
+    let unavailable = Err(PortErrorKind::Unavailable);
+    assert_eq!(answers, [(job, unavailable)], "one submit, the failed one");
+
+    let (second, handle, _) = world.second();
+    world.at(world.expiry(task) + 1);
+    let lease = second.claim(task).unwrap();
+    let pending = second.wake_context(task).unwrap().pending_events;
+    let finish = Committed::new(pending, vec![], vec![], StepEnd::Finish);
+    let observer = world.rig.observer();
+    let destination = &world.rig.destination;
+    assert_refused(
+        observer,
+        handle.records(),
+        destination,
+        KernelError::IllegalTransition,
+        || second.commit_step(&lease, finish),
+    );
+
+    let mut fresh = world.plain(64);
+    fresh.play_with(taker);
+    world.at(lease.expires_at.as_millis() + 1);
+    fresh.start();
+    let line = format!("job {job} Gone\n");
+    let checkpoints = payloads(&world, task, TraceLabel::Checkpoint);
+    assert!(
+        checkpoints
+            .iter()
+            .any(|text| text.windows(line.len()).any(|at| at == line.as_bytes())),
+        "the fresh run's checkpoint holds the job's probe"
+    );
+    assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+    assert_eq!(world.submitted(), submitted, "the fresh peer calls nothing");
+
+    let live = world.live();
+    let [(owner, held)] = &live[..] else {
+        panic!("the call provisioned one instance: {live:?}");
+    };
+    assert_eq!(*owner, task);
+    world.rig.ports.compute().reap(held.until);
+    world.at(held.until.as_millis());
+    assert_eq!(
+        fresh.did(),
+        PassKind::Claimed,
+        "the take-in times the wait out"
+    );
+    assert_eq!(world.rig.wait(job).state, WaitState::TimedOut);
+    assert_eq!(fresh.did(), PassKind::Started);
+    assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(turn(fresh.did(), RequestKind::RunTool).refused, None);
+    let RunReply::Correlation(again) = fresh.answered(2) else {
+        panic!("the call is made again: {:?}", fresh.answered(2));
+    };
+    assert_ne!(again, job, "a new call takes a new id");
+    let renewed = world.live();
+    let [(_, next)] = &renewed[..] else {
+        panic!("one new instance: {renewed:?}");
+    };
+    assert_ne!(
+        next.instance, held.instance,
+        "the new call runs on a new instance"
+    );
+    let answers: Vec<_> = world
+        .submitted()
+        .iter()
+        .map(|s| (s.correlation, s.answer))
+        .collect();
+    assert_eq!(answers, [(job, unavailable), (again, Ok(Submitted::New))]);
+    assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
+
+    world.push(world.rig.ports.sandbox().finish(again, b"the job's result"));
+    assert_eq!(
+        fresh.did(),
+        PassKind::Idle,
+        "the parked run's lease still stands"
+    );
+    assert_eq!(world.rig.wait(again).state, WaitState::Completed);
+    assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
+    world.at(world.expiry(task) + 1);
+    assert_eq!(fresh.did(), PassKind::Claimed);
+    assert_eq!(fresh.did(), PassKind::Started);
+    assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+    assert_eq!(world.submitted().len(), 2, "two submits in all");
+}
+
+/// Leg (b): a dead worker's hold. The first worker dies after the reservation of its model call committed. A
+/// world built with `measured` unset takes a roomy cap and returns the dead hold and the length of the second
+/// worker's prompt, for the world of the same seed that sets its cap from them.
+fn dead_hold_leg(seed: u64, measured: Option<(Cost, usize)>) -> (Cost, usize) {
+    let mut draws = Stream::new(seed, "fresh_session_finishes_after_a_worker_kill/hold");
+    let policy = policy(&mut draws);
+    let (killed, later) = (
+        drawn_bytes(&mut draws, 1, 40),
+        drawn_bytes(&mut draws, 1, 40),
+    );
+    let (rest, over) = (draws.between(0, 1 << 20), draws.draw());
+    let world = World::new();
+    let stand_in = world.rig.ports.model_access().clone();
+    let cap = measured.map(|(hold, len)| {
+        let quote = stand_in.quote(&policy.model, len as u64, policy.max_output);
+        hold.billionths() + quote.billionths() + rest
+    });
+    world.set_cap(cap.unwrap_or(ROOMY));
+    let task = world.task("held");
+    let mut first = world.hand(64, Some(&policy), |store| store);
+    let steps = |bytes: &[u8]| {
+        Role::once(vec![
+            Step::Ask(RunRequest::WakeContext),
+            Step::Ask(RunRequest::ModelCall(bytes.to_vec())),
+            Step::Handle(StepEnd::Finish),
+        ])
+    };
+    let role = steps(&killed);
+    first.play(seed, move |_| role.clone());
+    first.start();
+    assert_eq!(turn(first.did(), RequestKind::WakeContext).refused, None);
+    let store = first.store.clone();
+    let records = store.records();
+    records.kill_after(records.commits() + 1);
+    let reserved_at = world.rig.observer().now().unwrap();
+    let called = turn(first.did(), RequestKind::ModelCall);
+    assert!(
+        records.killed(),
+        "the kill refused the input entry's commit"
+    );
+    let lost = PortError::new(PortErrorKind::OutcomeUnknown, "");
+    let trace = KernelError::Trace(tod_core::trace::TraceError::Port(lost));
+    assert_eq!(called.refused, Some(trace), "the trace write's failure");
+    assert_eq!(first.answered(2), RunReply::Refused(RunRefusal::Invalid));
+    let spend = world.spend().expect("the reservation stored the spend row");
+    let holds: Vec<_> = spend
+        .holds
+        .iter()
+        .map(|h| (h.amount, h.reserved_at))
+        .collect();
+    let [(hold, at)] = holds[..] else {
+        panic!("the dead call holds one amount: {holds:?}");
+    };
+    assert_eq!(at, reserved_at, "the hold keeps its reservation time");
+    assert!(stand_in.calls().is_empty(), "the dead call sent nothing");
+    if let Some((want, _)) = measured {
+        assert_eq!(hold, want, "the twin world's hold");
+    }
+
+    let (second, handle, puts) = world.second();
+    world.at(world.expiry(task) + 1);
+    let lease = second.claim(task).unwrap();
+    if let Some(cap) = cap {
+        let held = hold.billionths();
+        let amount = cap - held + 1 + over % held;
+        assert!(
+            amount <= cap,
+            "the amount fits the cap without the dead hold"
+        );
+        let before = snapshot(world.rig.observer());
+        let commits = handle.records().commits();
+        let id = world.rig.correlation();
+        let denied = KernelError::Denied(tod_kernel::DenialKind::Budget);
+        let refused = second.reserve_spend(&lease, id, Cost::from_billionths(amount));
+        assert_eq!(refused, Err(denied), "the dead hold still counts");
+        assert_eq!(
+            handle.records().commits(),
+            commits + 1,
+            "the alert's commit"
+        );
+        let after = snapshot(world.rig.observer());
+        let (kept, added): (Vec<_>, Vec<_>) =
+            after.into_iter().partition(|row| before.contains(row));
+        assert_eq!(kept, before, "every row but the alert's note stands");
+        let [note] = &added[..] else {
+            panic!("the denial adds one row: {added:?}");
+        };
+        let Record::Note(note) = note.record() else {
+            panic!("the denial adds a note: {note:?}");
+        };
+        let text = locked(&puts.puts).clone();
+        assert_eq!(text.len(), 1, "the denial puts the alert's text alone");
+        assert_eq!(
+            note.body,
+            ContentHash::of(&text[0]),
+            "the note holds the text"
+        );
+    }
+
+    let mut fresh = world.hand(64, Some(&policy), |store| store);
+    let role = steps(&later);
+    fresh.play(seed, move |_| role.clone());
+    world.at(lease.expires_at.as_millis() + 1);
+    fresh.start();
+    assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(turn(fresh.did(), RequestKind::ModelCall).refused, None);
+    let RunReply::Model(_) = fresh.answered(2) else {
+        panic!(
+            "the call beside the hold is answered: {:?}",
+            fresh.answered(2)
+        );
+    };
+    assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+    let calls = stand_in.calls();
+    let [sent] = &calls[..] else {
+        panic!("the fresh session sends once: {calls:?}");
+    };
+    let len = sent.prompt.len();
+    if let Some((_, want)) = measured {
+        assert_eq!(len, want, "the twin world's prompt length");
+    }
+    let spend = world.spend().unwrap();
+    let holds: Vec<_> = spend
+        .holds
+        .iter()
+        .map(|h| (h.amount, h.reserved_at))
+        .collect();
+    assert_eq!(holds, [(hold, reserved_at)], "the dead hold alone stands");
+    (hold, len)
+}
+
+/// If the `jobs` read fails or the store's kill rejects the `begin_run` commit, the worker ends the wake before
+/// starting a run, submitting work, or storing a checkpoint. A fresh worker then finishes the task.
+fn failed_wake_leg(seed: u64) {
+    let world = World::new();
+    let task = world.task("unwoken");
+    let mut hand = world.plain(64);
+    hand.play(seed, |_| finisher());
+    assert_eq!(hand.did(), PassKind::Claimed);
+    let entry = IndexEntry::OpenWaitTask(task);
+    let fault = PortErrorKind::Unavailable;
+    hand.store.fail_read_of(entry.clone(), fault);
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::NotStarted));
+    assert_eq!(
+        hand.store.faults_at(),
+        [(entry, fault)],
+        "the jobs read failed"
+    );
+    assert!(
+        hand.runner.runs().is_empty(),
+        "a failed jobs read submits no run"
+    );
+    let checkpoints = payloads(&world, task, TraceLabel::Checkpoint);
+    assert!(
+        checkpoints.is_empty(),
+        "a failed jobs read stores no checkpoint"
+    );
+
+    world.at(world.expiry(task) + 1);
+    assert_eq!(hand.did(), PassKind::Claimed);
+    let store = hand.store.clone();
+    let records = store.records();
+    records.kill_after(records.commits());
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::NotStarted));
+    assert!(records.killed(), "the kill refused the checkpoint's commit");
+    assert!(
+        hand.runner.runs().is_empty(),
+        "a refused begin_run submits no run"
+    );
+    let checkpoints = payloads(&world, task, TraceLabel::Checkpoint);
+    assert!(
+        checkpoints.is_empty(),
+        "a refused begin_run stores no checkpoint"
+    );
+
+    world.at(world.expiry(task) + 1);
+    let mut fresh = world.plain(64);
+    fresh.play(seed, |_| finisher());
+    fresh.start();
+    assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+}
+
+/// The second leg of the tool loop: a model call whose fault's recovery is stop ends the run.
+fn model_stop_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/stop");
+    let policy = policy(&mut draws);
+    let bytes = drawn_bytes(&mut draws, 1, 40);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    let task = world.task("stopped");
+    let mut hand = world.hand(64, Some(&policy), |store| store);
+    let asked = Role::once(vec![Step::Ask(RunRequest::ModelCall(bytes))]);
+    hand.play(
+        seed,
+        move |run| if run == 0 { asked.clone() } else { finisher() },
+    );
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    let fault = ModelError::new(ModelFault::Unauthorized, "an armed fault");
+    stand_in.fail_next(fault);
+    let lease = world.rig.task(task).0;
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::ModelStop));
+    assert_eq!(stand_in.calls().len(), 1, "the faulted call was sent");
+    assert_eq!(hand.reply(1), None, "the stopped request has no answer");
+    assert_eq!(hand.stops(), 1, "one stop");
+    let stored = world.rig.task(task).0;
+    assert_eq!(stored.state, TaskState::Running, "the task stays running");
+    let held = (
+        stored.lease_holder,
+        stored.fencing_token,
+        stored.lease_expires_at,
+    );
+    let leased = (
+        lease.lease_holder,
+        lease.fencing_token,
+        lease.lease_expires_at,
+    );
+    assert_eq!(held, leased, "the task stays under its lease");
+    world.at(world.expiry(task) + 1);
+    hand.start();
+    assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::Finished));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+}
+
+/// The stand-in's refused answer reaches the runner and then ends the run as `ModelRefused`. With the answer's
+/// delivery failed, the run ends as `AnswerFailed`. Either way the task stays under its lease.
+fn model_refused_leg(seed: u64, delivery_fails: bool) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/refused");
+    let policy = policy(&mut draws);
+    let bytes = drawn_bytes(&mut draws, 1, 40);
+    let mut world = World::new();
+    let returned = world.keep_answers();
+    world.set_cap(ROOMY);
+    let task = world.task("refused");
+    let mut hand = world.hand(64, Some(&policy), |store| store);
+    let asked = Role::once(vec![Step::Ask(RunRequest::ModelCall(bytes)), Step::Hang]);
+    hand.play(
+        seed,
+        move |run| if run == 0 { asked.clone() } else { finisher() },
+    );
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    stand_in.shape_next(AnswerShape {
+        stop: Some(StopReason::Refused),
+        ..AnswerShape::default()
+    });
+    if delivery_fails {
+        hand.runner
+            .fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+    }
+    let lease = world.rig.task(task).0;
+    let ended = if delivery_fails {
+        EndCause::AnswerFailed
+    } else {
+        EndCause::ModelRefused
+    };
+    assert_eq!(hand.did(), PassKind::Ended(ended));
+    assert_eq!(stand_in.calls().len(), 1, "the refused call was sent once");
+    let outputs = payloads(&world, task, TraceLabel::Output);
+    assert_eq!(
+        outputs.len(),
+        1,
+        "the refused answer is stored as the turn's output"
+    );
+    let answer = returned.one();
+    assert_eq!(answer.stop, StopReason::Refused, "the shaped answer");
+    assert_eq!(
+        outputs[0], answer.output,
+        "the stored output holds the bytes the stand-in returned"
+    );
+    if delivery_fails {
+        assert_eq!(hand.reply(1), None, "the failed delivery left no answer");
+    } else {
+        let reply = Some(RunReply::Model(outputs[0].clone()));
+        assert_eq!(hand.reply(1), reply, "the runner had the stored output");
+        let reply = Some(RunReply::Model(answer.output));
+        assert_eq!(
+            hand.reply(1),
+            reply,
+            "the runner had the bytes the stand-in returned"
+        );
+        let log = hand.log();
+        let answered = log
+            .iter()
+            .position(|e| matches!(e, RunEvent::Answered(1, _)));
+        let stopped = log.iter().position(|e| *e == RunEvent::Stopped);
+        assert!(answered < stopped, "the answer precedes the stop");
+    }
+    assert_eq!(hand.stops(), 1, "one stop");
+    let stored = world.rig.task(task).0;
+    assert_eq!(stored.state, TaskState::Running, "the task stays running");
+    assert_eq!(stored.fencing_token, lease.fencing_token, "under its lease");
+    assert_eq!(stored.lease_holder, lease.lease_holder, "under its holder");
+    world.at(world.expiry(task) + 1);
+    hand.start();
+    assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::Finished));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+}
+
+/// A run whose first 64 model calls end in a fault with no output, each under the transaction's bound of
+/// guards, still has its next call sent and answered.
+fn lost_outputs_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/lost");
+    let policy = policy(&mut draws);
+    let faults = 64;
+    let bytes = drawn_bytes(&mut draws, 1, 8);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    world.task("lost");
+    let mut hand = world.hand(faults + 8, Some(&policy), |store| store);
+    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); faults as usize + 1];
+    steps.push(Step::Hang);
+    let asked = Role::once(steps);
+    hand.play(seed, move |_| asked.clone());
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    let backoff = RunReply::Refused(RunRefusal::Recover(ModelRecovery::BackOff));
+    for seq in 1..=u64::from(faults) {
+        stand_in.fail_next(ModelError::new(ModelFault::Throttled, "an armed fault"));
+        assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+        assert_eq!(hand.answered(seq), backoff, "request {seq}");
+    }
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let answer = hand.answered(u64::from(faults) + 1);
+    assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+    assert_eq!(
+        stand_in.calls().len(),
+        faults as usize + 1,
+        "every call was sent"
+    );
+}
+
+fn late_output_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/late");
+    let policy = policy(&mut draws);
+    let bytes = drawn_bytes(&mut draws, 1, 8);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    let task = world.task("late");
+    let mut hand = world.hand(64, Some(&policy), |store| store);
+    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); 3];
+    steps.push(Step::Hang);
+    let asked = Role::once(steps);
+    hand.play(seed, move |_| asked.clone());
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    stand_in.fail_next(ModelError::new(ModelFault::Throttled, "an armed fault"));
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+    let inputs = rows.into_iter().filter_map(|row| match row.into_record() {
+        Record::TraceEntry(entry) if entry.kind == TraceLabel::Input.kind() => Some(entry),
+        _ => None,
+    });
+    let inputs: Vec<_> = inputs.filter(|entry| entry.task == task).collect();
+    let [input] = &inputs[..] else {
+        panic!("the faulted turn stored one input: {inputs:?}");
+    };
+    let run = input.run;
+    assert_eq!(input.id, run_entry_id(run, TraceLabel::Input, 0));
+    let mut output = input.clone();
+    output.id = run_entry_id(run, TraceLabel::Output, 0);
+    output.kind = TraceLabel::Output.kind();
+    let mut next = input.clone();
+    next.id = run_entry_id(run, TraceLabel::Input, 1);
+    let read = Key::TraceEntry(output.id);
+    let late = peer_put(&world.rig, Record::TraceEntry(output));
+    let following = peer_put(&world.rig, Record::TraceEntry(next));
+    hand.store.after_get(read, move || {
+        late();
+        following();
+    });
+    let raced = turn(hand.did(), RequestKind::ModelCall).refused;
+    let ran = hand.store.ran().after_get;
+    assert_eq!(
+        ran, 1,
+        "both rows landed behind the read of the absent output"
+    );
+    assert_eq!(raced, Some(KernelError::Contended));
+    assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Busy));
+    let sent = stand_in.calls().len();
+    assert_eq!(sent, 1, "the call that met the late output sends nothing");
+    let next = turn(hand.did(), RequestKind::ModelCall).refused;
+    assert_eq!(next, Some(KernelError::Contended));
+    assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Busy));
+    assert_eq!(stand_in.calls().len(), 1, "the next call sends nothing");
+}
+
+/// A model call after the scope's read grant of the task's compartment is revoked sends nothing and is denied,
+/// on the same lease, and a call after the grant returns is sent. A call whose grant leaves between its first
+/// read of the scope and its send is answered busy, sends nothing and keeps no hold.
+fn revoked_read_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/revoked");
+    let policy = policy(&mut draws);
+    let bytes = drawn_bytes(&mut draws, 1, 16);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    world.task("revoked");
+    let mut hand = world.hand(64, Some(&policy), |store| store);
+    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); 4];
+    steps.push(Step::Hang);
+    let asked = Role::once(steps);
+    hand.play(seed, move |_| asked.clone());
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let granted = |reads: &[ScopeId]| {
+        let rig = &world.rig;
+        let mut scope = rig.scope_record(rig.scope, None, reads);
+        scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+        Record::Scope(scope)
+    };
+    let grant = |reads: &[ScopeId]| world.rig.put(granted(reads));
+    grant(&[]);
+    let before = world.spend();
+    let denied = turn(hand.did(), RequestKind::ModelCall).refused;
+    assert_eq!(denied, Some(KernelError::Denied(DenialKind::Read)));
+    assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Denied));
+    assert_eq!(stand_in.calls().len(), 1, "the denied call sends nothing");
+    assert_eq!(world.spend(), before, "the denied call holds nothing");
+    grant(&[world.rig.scope]);
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    assert!(matches!(hand.answered(3), RunReply::Model(_)));
+    assert_eq!(
+        stand_in.calls().len(),
+        2,
+        "the restored grant sends the call"
+    );
+    let before = world.spend();
+    let revoke = peer_put(&world.rig, granted(&[]));
+    hand.store.after_get(Key::Scope(world.rig.scope), revoke);
+    let raced = turn(hand.did(), RequestKind::ModelCall).refused;
+    let ran = hand.store.ran().after_get;
+    assert_eq!(
+        ran, 1,
+        "the grant left behind the call's first read of the scope"
+    );
+    assert_eq!(raced, Some(KernelError::Contended));
+    assert_eq!(hand.answered(4), RunReply::Refused(RunRefusal::Busy));
+    let sent = stand_in.calls().len();
+    assert_eq!(
+        sent, 2,
+        "the call whose grant left before its send sends nothing"
+    );
+    assert_eq!(world.spend(), before, "the raced call keeps no hold");
+}
+
+/// The payloads of the task's stored trace entries of `label`.
+fn payloads(world: &World, task: TaskId, label: TraceLabel) -> Vec<Vec<u8>> {
+    let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+    let blobs = world.rig.ports.ports().blob_store;
+    rows.into_iter()
+        .filter_map(|row| match row.into_record() {
+            Record::TraceEntry(entry) if entry.task == task && entry.kind == label.kind() => {
+                let PayloadRef::Stored(hash) = entry.payload_ref else {
+                    panic!("a trace payload is stored");
+                };
+                Some(
+                    blobs
+                        .get(entry.compartment, &hash)
+                        .unwrap()
+                        .expect("its payload"),
+                )
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Task B's job, with `log` in its log, made through a further worker's kernel under B's lease.
+fn foreign_job(world: &World, task: TaskId, input: &ToolRequest, log: &[u8]) -> CorrelationId {
+    let (kernel, _, _) = world.second();
+    let lease = kernel.claim(task).unwrap();
+    let job = kernel.run_tool(&lease, input.clone()).unwrap();
+    world.rig.ports.sandbox().append(job, log);
+    job
+}
+
+/// A task of a new scope whose authority reads its own compartment alone.
+fn task_elsewhere(world: &World) -> TaskId {
+    let rig = &world.rig;
+    let scope = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    rig.put(Record::Scope(rig.scope_record(scope, None, &[scope])));
+    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), rig.at());
+    rig.put(Record::Task(task));
+    id
+}
+
+/// For one verb, the hook before the verb's lease check moves the clock past the expiry and claims the task
+/// under a further worker.
+fn takeover_leg(seed: u64, verb: RequestKind) {
+    let mut draws = Stream::new(seed, "stale_session_changes_nothing_after_a_takeover");
+    let input = tool_input(&mut draws);
+    let reads = draws.between(0, 3);
+    let appended = drawn_bytes(&mut draws, 1, 16);
+    let world = World::new();
+    let task = world.task("stale");
+    let mut armed = None;
+    let mut hand = world.hand(64, None, |store| {
+        let wrapped = BeforeGet::over(store);
+        armed = Some(wrapped.clone());
+        wrapped
+    });
+    let armed = armed.expect("the worker's store is the wrapper");
+    let mut steps = vec![Step::Ask(RunRequest::WakeContext)];
+    for _ in 0..reads {
+        steps.push(Step::Ask(RunRequest::Read(Key::Task(task))));
+    }
+    steps.push(Step::Ask(RunRequest::ModelCall(appended)));
+    steps.push(match verb {
+        RequestKind::RunTool => Step::Ask(RunRequest::RunTool(input)),
+        _ => Step::Effect {
+            kind: EffectKind::new("stale").unwrap(),
+            destination: tracker(),
+        },
+    });
+    let role = Role::once(steps);
+    hand.play(seed, move |_| role.clone());
+    hand.start();
+    assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+    for _ in 0..reads {
+        assert_eq!(turn(hand.did(), RequestKind::Read).refused, None);
+    }
+    let calls = world.rig.ports.model_access().calls().len();
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let invalid = RunReply::Refused(RunRefusal::Invalid);
+    assert_eq!(hand.answered(reads + 2), invalid, "a worker with no policy");
+    let sent = world.rig.ports.model_access().calls().len();
+    assert_eq!(sent, calls, "a worker with no policy calls nothing");
+    let (second, _, _) = world.second();
+    let (handoff, fired) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+    let (handed, flag, observer) = (handoff.clone(), fired.clone(), world.rig.worker_store());
+    let expiry = world.expiry(task);
+    armed.arm(Key::Task(task), move || {
+        observer.set(Timestamp::from_millis(expiry + 1));
+        second
+            .claim(task)
+            .expect("the further worker claims past the expiry");
+        flag.store(true, Ordering::SeqCst);
+        *locked(&handed) = Some(snapshot(&observer));
+    });
+    let (commits, puts) = (hand.commits(), hand.puts());
+    let (submitted, live) = (world.submitted(), world.live());
+    let sends = world.rig.ports.destination().sends(&tracker());
+    let seq = reads + 3;
+    let pass = hand.worker.pass();
+    assert!(
+        !pass.renewed,
+        "the hook runs inside the relayed verb, past no renewal"
+    );
+    assert_eq!(pass.did, PassKind::Ended(EndCause::LeaseLost), "{verb:?}");
+    assert!(fired.load(Ordering::SeqCst), "the hook ran inside the verb");
+    let handed = locked(&handoff)
+        .take()
+        .expect("the hook handed its snapshot");
+    assert_eq!(
+        snapshot(world.rig.observer()),
+        handed,
+        "{verb:?} writes nothing"
+    );
+    assert_eq!(hand.commits(), commits, "the stale handle commits nothing");
+    assert_eq!(hand.puts(), puts, "the stale session puts no blob");
+    assert_eq!(
+        world.submitted(),
+        submitted,
+        "the stale session submits no job"
+    );
+    assert_eq!(world.live(), live, "the stale session provisions nothing");
+    let after = world.rig.ports.destination().sends(&tracker());
+    assert_eq!(after, sends, "the stale session sends nothing");
+    assert_eq!(hand.reply(seq), None, "the verb has no answer");
+    assert_eq!(hand.stops(), 1, "one stop");
+}
+
+/// A settled wait of `task` whose stored body is `extra` bytes longer than that of a wait with `extra` 0: the
+/// deadline's stored number takes one more byte at each step, from 0 to 7.
+fn padded_wait(world: &World, task: &Task, extra: u32) -> Record {
+    let deadline = match extra {
+        0 => START + LONG,
+        more => 1 << (14 + 7 * more),
+    };
+    let mut wait = Wait::new(
+        world.rig.correlation(),
+        task.id,
+        Trigger::CompletionEvent,
+        Timestamp::from_millis(deadline),
+        CancelRule::WithTask,
+        task.scope,
+        task.compartment,
+        world.rig.at(),
+    );
+    wait.state = WaitState::Cancelled;
+    Record::Wait(wait)
+}
+
+fn stored_len(record: &Record) -> usize {
+    encode(record).expect("a row that the store takes").len()
+}
+
+/// A confirmed operation of `task` on the tracker, of the effect kind `wide-<n>`.
+fn confirmed_operation(world: &World, task: &Task, n: u64) -> Record {
+    let kind = EffectKind::new(&format!("wide-{n}")).unwrap();
+    let id = OperationId::derive(task.compartment, task.id, task.serves, &kind, &tracker());
+    let hash = ContentHash::of(kind.as_str().as_bytes());
+    let (scope, home) = (task.scope, task.compartment);
+    let mut operation = Operation::new(id, task.id, hash, tracker(), scope, home, world.rig.at());
+    operation.state = OperationState::Confirmed;
+    Record::Operation(operation)
+}
+
+/// A worker of `world` with a cap of `turns` whose store keeps its pages, with that store.
+fn paged_hand(world: &World, turns: u32) -> (Hand, Arc<BeforeGet>) {
+    let mut kept = None;
+    let hand = world.hand(turns, None, |store| {
+        let wrapped = BeforeGet::over(store);
+        kept = Some(wrapped.clone());
+        wrapped
+    });
+    (hand, kept.expect("the worker's store is the wrapper"))
+}
+
+/// A peer that asks `asks` in order, then hangs.
+fn reader(asks: Vec<Ask>) -> impl Fn(usize) -> Box<dyn ScriptedPeer> + Send + Sync + 'static {
+    move |_| {
+        Box::new(Reader {
+            asks: asks.clone(),
+            own: None,
+            at: 0,
+        })
+    }
+}
+
+/// The count of rows that the pages of `entry` among `pages` handed out.
+fn handed_out(pages: &[(IndexEntry, usize, usize)], entry: &IndexEntry) -> usize {
+    let of_entry = pages.iter().filter(|(named, _, _)| named == entry);
+    of_entry.map(|(_, _, rows)| rows).sum()
+}
+
+/// The observer scan supplies expected keys independently of `IndexEntry::PendingEventTask(task)`.
+fn pending_of(world: &World, task: TaskId) -> Vec<Key> {
+    let rows = world.rig.observer().scan(RecordKind::Event).unwrap();
+    let pending = rows.into_iter().filter_map(|row| match row.into_record() {
+        Record::Event(event)
+            if event.task == Some(task) && event.status == EventStatus::Pending =>
+        {
+            Some(Key::Event(event.id))
+        }
+        _ => None,
+    });
+    let mut keys: Vec<Key> = pending.collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn behind(key: &Key) -> Ask {
+    Ask::Fixed(RunRequest::RowKeys {
+        after: Some(key.clone()),
+    })
+}
+
+fn one_page(listed: &[Key], from: usize) -> RunReply {
+    RunReply::RowKeys {
+        keys: listed[from..].to_vec(),
+        more: false,
+    }
+}
+
+fn job_lines(world: &World, task: TaskId) -> Vec<String> {
+    let checkpoints = payloads(world, task, TraceLabel::Checkpoint);
+    let [checkpoint] = &checkpoints[..] else {
+        panic!("the task holds one checkpoint: {}", checkpoints.len());
+    };
+    let text = std::str::from_utf8(checkpoint).expect("a checkpoint is text");
+    let jobs = text.lines().filter(|line| line.starts_with("job "));
+    jobs.map(str::to_owned).collect()
+}
+
+fn holds(reply: &RunReply, key: &Key) -> bool {
+    match reply {
+        RunReply::WakeContext(context) => {
+            let operations = context.operations.iter().map(|row| Key::Operation(row.id));
+            let waits = context.waits.iter();
+            let waits = waits.map(|row| Key::Wait(row.correlation_id));
+            operations.chain(waits).any(|held| held == *key)
+        }
+        RunReply::Record(record) => record.key() == *key,
+        RunReply::RowKeys { keys, .. } => keys.contains(key),
+        _ => false,
+    }
+}
+
+mod acceptance {
+    mod p5 {
+        use super::super::*;
+
+        fn planned<const N: usize>(draws: &mut Stream, outputs: [u32; N]) -> [ModelPolicy; N] {
+            outputs.map(|max_output| {
+                let mut planned = policy(draws);
+                planned.max_output = max_output;
+                planned
+            })
+        }
+
+        fn model_hand(world: &World, seed: u64, policy: &ModelPolicy) -> (Hand, TaskId) {
+            world.set_cap(ROOMY);
+            let task = world.task("model-authority");
+            let mut hand = world.hand(64, Some(policy), |store| store);
+            hand.play(seed, |_| {
+                Role::once(vec![Step::Ask(RunRequest::ModelCall(b"turn".to_vec()))])
+            });
+            hand.start();
+            (hand, task)
+        }
+
+        fn handoff(world: &World, task: TaskId) -> impl FnOnce() + Send + 'static {
+            let (second, _, _) = world.second();
+            let observer = world.rig.worker_store();
+            let next = Timestamp::from_millis(world.expiry(task) + 1);
+            move || {
+                observer.set(next);
+                second.claim(task).unwrap();
+            }
+        }
+
+        #[test]
+        fn model_authority_takeover_before_send() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_takeover_before_send");
+            let policies = planned(&mut draws, [16; 3]);
+            for (stage, label) in [None, Some(TraceLabel::Input), Some(TraceLabel::Request)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut world = World::new();
+                let returned = world.keep_answers();
+                let (mut hand, task) = model_hand(&world, seed, &policies[stage]);
+                let mut replace = Some(handoff(&world, task));
+                hand.store.record_commits(move |tx| {
+                    if tx.puts().iter().any(|put| match put.record() {
+                        Record::Spend(row) => label.is_none() && !row.holds.is_empty(),
+                        Record::TraceEntry(entry) => {
+                            label.is_some_and(|label| entry.kind == label.kind())
+                        }
+                        _ => false,
+                    }) {
+                        replace.take().unwrap()();
+                    }
+                });
+                assert_eq!(
+                    hand.did(),
+                    PassKind::Ended(EndCause::LeaseLost),
+                    "stage {stage}"
+                );
+                let sent = usize::from(stage >= 2);
+                assert_eq!(
+                    world.rig.ports.model_access().calls().len(),
+                    sent,
+                    "stage {stage}: the request entry's commit admits the one send"
+                );
+                assert_eq!(hand.reply(1), None);
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Input).len(),
+                    usize::from(stage >= 1)
+                );
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Request).len(),
+                    usize::from(stage >= 2)
+                );
+                let answers: Vec<ModelAnswer> = locked(&returned.answers)
+                    .iter()
+                    .map(|answer| answer.clone().unwrap())
+                    .collect();
+                let outputs: Vec<_> = answers.iter().map(|answer| answer.output.clone()).collect();
+                assert_eq!(outputs.len(), sent);
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Output),
+                    outputs,
+                    "stage {stage}: a sent call's output stands once"
+                );
+                let cost: u64 = answers.iter().map(|answer| answer.cost.billionths()).sum();
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty());
+                assert_eq!(spend.settled.billionths(), cost);
+            }
+        }
+
+        #[test]
+        fn model_authority_changes_during_call() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_changes_during_call");
+            let policies = planned(&mut draws, [16; 2]);
+            for (takeover, policy) in [false, true].into_iter().zip(&policies) {
+                let world = World::new();
+                let (mut hand, task) = model_hand(&world, seed, policy);
+                let change: Hook = if takeover {
+                    Box::new(handoff(&world, task))
+                } else {
+                    let scope = world.rig.scope_record(world.rig.scope, None, &[]);
+                    Box::new(peer_put(&world.rig, Record::Scope(scope)))
+                };
+                let once = Mutex::new(Some(change));
+                world
+                    .rig
+                    .ports
+                    .model_access()
+                    .on_call(Box::new(move || locked(&once).take().unwrap()()));
+                let did = hand.did();
+                let calls = world.rig.ports.model_access().calls();
+                let [sent] = calls.as_slice() else {
+                    panic!("expected one admitted call")
+                };
+                let outputs = payloads(&world, task, TraceLabel::Output);
+                let [out] = outputs.as_slice() else {
+                    panic!("expected one durable answer")
+                };
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty());
+                use tod_core::ports::model_access::InMemoryModelAccess as Model;
+                assert_eq!(
+                    spend.settled.billionths(),
+                    sent.prompt.len() as u64 * Model::PRICE_IN
+                        + out.len() as u64 * Model::PRICE_OUT
+                );
+                if takeover {
+                    assert_eq!(did, PassKind::Ended(EndCause::LeaseLost));
+                    assert_eq!(hand.reply(1), None);
+                } else {
+                    assert_eq!(
+                        turn(did, RequestKind::ModelCall).refused,
+                        Some(KernelError::Denied(DenialKind::Read))
+                    );
+                    assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+                }
+            }
+        }
+
+        #[test]
+        fn model_authority_budget_edit_preserves_reply_grant() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_budget_edit_preserves_reply_grant");
+            let [policy] = planned(&mut draws, [16]);
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let (mut hand, task) = model_hand(&world, seed, &policy);
+            let mut scope = world
+                .rig
+                .scope_record(world.rig.scope, None, &[world.rig.scope]);
+            scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY - 1));
+            let edit = Mutex::new(Some(peer_put(&world.rig, Record::Scope(scope))));
+            world
+                .rig
+                .ports
+                .model_access()
+                .on_call(Box::new(move || locked(&edit).take().unwrap()()));
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            assert_eq!(
+                hand.answered(1),
+                RunReply::Model(payloads(&world, task, TraceLabel::Output).pop().unwrap())
+            );
+            assert_eq!(
+                hand.answered(1),
+                RunReply::Model(returned.one().output),
+                "the reply carries the bytes the stand-in returned"
+            );
+        }
+
+        fn one_call_stands(world: &World, task: TaskId, home: CompartmentId, answer: &ModelAnswer) {
+            let calls = world.rig.ports.model_access().calls().len();
+            assert_eq!(calls, 1, "one call was sent");
+            assert_eq!(
+                payloads(world, task, TraceLabel::Output),
+                std::slice::from_ref(&answer.output),
+                "the output stands once"
+            );
+            let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+            let placed = rows.into_iter().filter_map(|row| match row.into_record() {
+                Record::TraceEntry(entry) if entry.kind == TraceLabel::Output.kind() => {
+                    Some((entry.task, entry.scope, entry.compartment))
+                }
+                _ => None,
+            });
+            let placed: Vec<_> = placed.collect();
+            let rule = "the output stands in the placement that built the prompt";
+            assert_eq!(placed, [(task, world.rig.scope, home)], "{rule}");
+            let spend = world.spend().unwrap();
+            assert!(spend.holds.is_empty(), "the hold is settled");
+            assert_eq!(spend.settled, answer.cost, "once, at the answer's cost");
+        }
+
+        #[test]
+        fn model_authority_placement_moved_during_call_withholds_the_answer() {
+            let seed = tod_seed();
+            let name = "model_authority_placement_moved_during_call_withholds_the_answer";
+            let [policy] = planned(&mut Stream::new(seed, name), [16]);
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let (mut hand, task) = model_hand(&world, seed, &policy);
+            let rig = &world.rig;
+            let before = rig.task(task).0;
+            let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let apart = CompartmentId::of(elsewhere);
+            rig.put(Record::Scope(rig.scope_record(
+                elsewhere,
+                None,
+                &[elsewhere],
+            )));
+            let store = rig.worker_store();
+            let moves = Mutex::new(Some(move || {
+                let row = store
+                    .get(&Key::Task(task))
+                    .unwrap()
+                    .expect("the task's row");
+                let version = row.version();
+                let Record::Task(mut moved) = row.into_record() else {
+                    unreachable!("a task under a task key");
+                };
+                moved.scope = elsewhere;
+                moved.compartment = apart;
+                let expect = tod_core::ports::record_store::Expect::Version(version);
+                let put = Transaction::new().put(Record::Task(moved), expect);
+                assert_eq!(store.commit(put), Ok(()), "the move commits");
+            }));
+            rig.ports
+                .model_access()
+                .on_call(Box::new(move || locked(&moves).take().unwrap()()));
+            let did = turn(hand.did(), RequestKind::ModelCall);
+            let after = rig.task(task).0;
+            assert_eq!(
+                (after.scope, after.compartment),
+                (elsewhere, apart),
+                "the task moved inside the call"
+            );
+            let lease = |task: &Task| (task.fencing_token, task.lease_holder, task.state);
+            assert_eq!(lease(&after), lease(&before), "under the same lease");
+            assert_eq!(did.refused, Some(KernelError::OutcomeUnknown));
+            let withheld = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(1), withheld, "no answer byte reaches the run");
+            one_call_stands(&world, task, before.compartment, &returned.one());
+        }
+
+        #[test]
+        fn model_authority_second_release_conflict_is_an_unknown_outcome() {
+            let seed = tod_seed();
+            let name = "model_authority_second_release_conflict_is_an_unknown_outcome";
+            let [policy] = planned(&mut Stream::new(seed, name), [16]);
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let (mut hand, task) = model_hand(&world, seed, &policy);
+            let rig = &world.rig;
+            let (id, before) = (rig.scope, rig.task(task).0);
+            let edited = |cap: u64| {
+                let mut scope = rig.scope_record(id, None, &[id]);
+                scope.budget = Budget::capped_at(Cost::from_billionths(cap));
+                peer_put(rig, Record::Scope(scope))
+            };
+            let edits = Mutex::new(Some((edited(ROOMY - 1), edited(ROOMY - 2))));
+            let store = Arc::downgrade(&hand.store);
+            rig.ports.model_access().on_call(Box::new(move || {
+                let (first, second) = locked(&edits).take().unwrap();
+                first();
+                store.upgrade().unwrap().after_get(Key::Scope(id), second);
+            }));
+            let did = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(
+                hand.store.ran().after_get,
+                1,
+                "the second edit landed behind the fresh snapshot's read of the scope"
+            );
+            assert_eq!(did.refused, Some(KernelError::OutcomeUnknown));
+            let withheld = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(
+                hand.answered(1),
+                withheld,
+                "the refusal names no free retry"
+            );
+            assert_eq!(rig.task(task).0, before, "the task stands under its lease");
+            one_call_stands(&world, task, before.compartment, &returned.one());
+        }
+
+        #[test]
+        fn model_authority_chain_grown_past_the_bound_inside_the_call_is_an_unknown_outcome() {
+            use tod_core::ports::record_store::TRANSACTION_BOUND;
+
+            let seed = tod_seed();
+            let name =
+                "model_authority_chain_grown_past_the_bound_inside_the_call_is_an_unknown_outcome";
+            let policies = planned(&mut Stream::new(seed, name), [16; 2]);
+            for (extra, policy) in [0, 1].into_iter().zip(&policies) {
+                let mut world = World::new();
+                let returned = world.keep_answers();
+                let (mut hand, task) = model_hand(&world, seed, policy);
+                let rig = &world.rig;
+                let (id, before) = (rig.scope, rig.task(task).0);
+                let (mut edits, mut parent) = (Vec::new(), None);
+                for _ in 0..TRANSACTION_BOUND - 3 + extra {
+                    let above = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+                    let row = rig.scope_record(above, parent, &[id]);
+                    edits.push(peer_put(rig, Record::Scope(row)));
+                    parent = Some(above);
+                }
+                let mut leaf = rig.scope_record(id, parent, &[id]);
+                leaf.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+                edits.push(peer_put(rig, Record::Scope(leaf)));
+                let edits = Mutex::new(Some(edits));
+                rig.ports.model_access().on_call(Box::new(move || {
+                    for edit in locked(&edits).take().unwrap() {
+                        edit();
+                    }
+                }));
+                let did = turn(hand.did(), RequestKind::ModelCall);
+                let scopes = TRANSACTION_BOUND - 2 + extra;
+                let answer = returned.one();
+                let (refused, reply) = if extra == 0 {
+                    (None, RunReply::Model(answer.output.clone()))
+                } else {
+                    let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+                    (Some(KernelError::OutcomeUnknown), unknown)
+                };
+                assert_eq!(
+                    did.refused, refused,
+                    "a chain grown to {scopes} scopes inside the call, each reading the task's \
+                     compartment: the release check of the lease, the task and {scopes} scopes"
+                );
+                assert_eq!(hand.answered(1), reply, "a chain of {scopes} scopes");
+                assert_eq!(rig.task(task).0, before, "the task stands under its lease");
+                one_call_stands(&world, task, before.compartment, &answer);
+            }
+        }
+
+        #[test]
+        fn model_conflict_behind_the_input_commit_is_an_unknown_outcome() {
+            let seed = tod_seed();
+            let name = "model_conflict_behind_the_input_commit_is_an_unknown_outcome";
+            let policies = planned(&mut Stream::new(seed, name), [16; 4]);
+            let legs = [(false, true), (false, false), (true, true), (true, false)];
+            for ((waiting, behind), policy) in legs.into_iter().zip(&policies) {
+                let world = World::new();
+                world.set_cap(ROOMY);
+                let task = world.task("conflict");
+                let Hand {
+                    worker,
+                    store,
+                    runner,
+                    puts,
+                } = world.hand(64, Some(policy), |store| store);
+                let worker = worker.with_model(policy.clone(), Cost::from_billionths(ROOMY));
+                let mut hand = Hand {
+                    worker,
+                    store,
+                    runner,
+                    puts,
+                };
+                let mut steps = vec![
+                    Step::Ask(RunRequest::ModelCall(b"turn".to_vec())),
+                    Step::Hang,
+                ];
+                if waiting {
+                    let wait = script::wait_at(seed, 0, Timestamp::from_millis(START + LONG));
+                    steps.insert(0, Step::Ask(RunRequest::RegisterWait(wait)));
+                }
+                let asked = Role::once(steps);
+                hand.play(seed, move |_| asked.clone());
+                hand.start();
+                if waiting {
+                    assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+                    assert_eq!(hand.answered(1), RunReply::Wait(WaitState::Open));
+                }
+                let rig = &world.rig;
+                let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
+                scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY - 1));
+                let mut edit = Some(peer_put(rig, Record::Scope(scope)));
+                let fired = Arc::new(AtomicBool::new(false));
+                let flag = fired.clone();
+                hand.store.record_commits(move |tx| {
+                    let lands = tx.puts().iter().any(|put| match put.record() {
+                        Record::TraceEntry(entry) => {
+                            behind && entry.kind == TraceLabel::Input.kind()
+                        }
+                        Record::Spend(row) => !behind && !row.holds.is_empty(),
+                        _ => false,
+                    });
+                    if lands && let Some(edit) = edit.take() {
+                        edit();
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                });
+                let did = turn(hand.did(), RequestKind::ModelCall);
+                let leg = format!("under an open wait {waiting}, behind the input commit {behind}");
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "{leg}: the scope's row moved inside the call, its grant kept"
+                );
+                let (refused, reply) = if behind {
+                    (KernelError::OutcomeUnknown, RunRefusal::OutcomeUnknown)
+                } else {
+                    (KernelError::Contended, RunRefusal::Busy)
+                };
+                assert_eq!(did.refused, Some(refused), "{leg}");
+                assert_eq!(
+                    hand.answered(1 + u64::from(waiting)),
+                    RunReply::Refused(reply),
+                    "{leg}: a conflict behind the run's stored input names no free retry"
+                );
+                assert_eq!(
+                    world.rig.ports.model_access().calls().len(),
+                    0,
+                    "{leg}: nothing is sent"
+                );
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Input).len(),
+                    usize::from(behind),
+                    "{leg}: the run's input stands once behind its commit, and ahead of it no input \
+                     is stored"
+                );
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Request).len(),
+                    0,
+                    "{leg}"
+                );
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty(), "{leg}: the call's hold is settled");
+                assert_eq!(spend.settled.billionths(), 0, "{leg}: at zero");
+            }
+        }
+
+        #[test]
+        fn model_authority_revoked_at_final_observation() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_revoked_at_final_observation");
+            let policies = planned(&mut draws, [16; 2]);
+            for (outgoing, policy) in [true, false].into_iter().zip(&policies) {
+                let world = World::new();
+                let (mut hand, task) = model_hand(&world, seed, policy);
+                let id = world.rig.scope;
+                let scope = world.rig.scope_record(id, None, &[]);
+                let mut revoke = Some(peer_put(&world.rig, Record::Scope(scope)));
+                let sent_before = Arc::new(Mutex::new(None));
+                let (seen, stand_in) =
+                    (sent_before.clone(), world.rig.ports.model_access().clone());
+                hand.store.record_commits(move |tx| {
+                    if tx.puts().iter().any(|p| match p.record() {
+                        Record::TraceEntry(entry) => {
+                            outgoing && entry.kind == TraceLabel::Request.kind()
+                        }
+                        Record::Spend(row) => !outgoing && row.holds.is_empty(),
+                        _ => false,
+                    }) && let Some(edit) = revoke.take()
+                    {
+                        edit();
+                        *locked(&seen) = Some(stand_in.calls().len());
+                    }
+                });
+                let did = turn(hand.did(), RequestKind::ModelCall);
+                assert_eq!(
+                    *locked(&sent_before),
+                    Some(usize::from(!outgoing)),
+                    "outgoing {outgoing}: the grant left ahead of the send, or behind the settle"
+                );
+                let denied = KernelError::Denied(DenialKind::Read);
+                assert_eq!(did.refused, Some(denied), "outgoing {outgoing}");
+                assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+                assert_eq!(world.rig.ports.model_access().calls().len(), 1);
+                assert_eq!(payloads(&world, task, TraceLabel::Output).len(), 1);
+                assert!(world.spend().unwrap().holds.is_empty());
+            }
+        }
+
+        #[test]
+        fn model_authority_checks_whole_scope_chain() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_checks_whole_scope_chain");
+            let policies = planned(&mut draws, [16; 2]);
+            use tod_core::ports::record_store::TRANSACTION_BOUND;
+
+            for (extra, policy) in [0, 1].into_iter().zip(&policies) {
+                let world = World::new();
+                let (mut hand, _) = model_hand(&world, seed, policy);
+                let rig = &world.rig;
+                let mut parent = None;
+                for _ in 0..TRANSACTION_BOUND - 9 + extra {
+                    let id = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+                    rig.put(Record::Scope(rig.scope_record(id, parent, &[rig.scope])));
+                    parent = Some(id);
+                }
+                let mut leaf = rig.scope_record(rig.scope, parent, &[rig.scope]);
+                leaf.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+                rig.put(Record::Scope(leaf));
+                let result = turn(hand.did(), RequestKind::ModelCall);
+                assert_eq!(
+                    result.refused,
+                    (extra == 1).then_some(KernelError::TooLarge)
+                );
+                assert_eq!(
+                    rig.ports.model_access().calls().len(),
+                    usize::from(extra == 0)
+                );
+            }
+        }
+
+        #[test]
+        fn model_authority_follows_a_parent_scope_alone() {
+            let seed = tod_seed();
+            let name = "model_authority_follows_a_parent_scope_alone";
+            let mut policy = policy(&mut Stream::new(seed, name));
+            policy.max_output = 16;
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let rig = &world.rig;
+            let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let granting = || Record::Scope(rig.scope_record(parent, None, &[rig.scope]));
+            let revoked = || Record::Scope(rig.scope_record(parent, None, &[]));
+            rig.put(granting());
+            let mut leaf = rig.scope_record(rig.scope, Some(parent), &[rig.scope]);
+            leaf.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+            rig.put(Record::Scope(leaf));
+            let task = world.task("parented");
+            let mut hand = world.hand(64, Some(&policy), |store| store);
+            let mut steps = vec![Step::Ask(RunRequest::ModelCall(b"turn".to_vec())); 4];
+            steps.push(Step::Hang);
+            hand.play(seed, move |_| Role::once(steps.clone()));
+            hand.start();
+            let stand_in = rig.ports.model_access();
+            let leaf = rig.row(&Key::Scope(rig.scope));
+            let held = rig.task(task).0;
+            let stands = |leg: &str| {
+                assert_eq!(
+                    rig.row(&Key::Scope(rig.scope)),
+                    leaf,
+                    "{leg}: the leaf's row"
+                );
+                assert_eq!(rig.task(task).0, held, "{leg}: the task under its lease");
+            };
+            let cost = |answers: &[ModelAnswer]| -> u64 {
+                answers.iter().map(|answer| answer.cost.billionths()).sum()
+            };
+            let answers = || -> Vec<ModelAnswer> {
+                let kept = locked(&returned.answers).clone();
+                kept.into_iter().map(|answer| answer.unwrap()).collect()
+            };
+
+            rig.put(revoked());
+            let before = snapshot(rig.observer());
+            let (commits, puts) = (hand.commits(), hand.puts());
+            let denied = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(denied.refused, Some(KernelError::Denied(DenialKind::Read)));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            assert_eq!(
+                snapshot(rig.observer()),
+                before,
+                "a call under a revoked parent reserves nothing and writes no entry"
+            );
+            assert_eq!(world.spend(), None, "the denied call holds nothing");
+            assert_eq!((hand.commits(), hand.puts()), (commits, puts));
+            assert!(stand_in.calls().is_empty(), "the denied call sends nothing");
+            stands("revoked before the call");
+
+            rig.put(granting());
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            let sent = answers();
+            assert_eq!(
+                sent.len(),
+                1,
+                "the restored parent sends the same run's call"
+            );
+            assert_eq!(hand.answered(2), RunReply::Model(sent[0].output.clone()));
+            let settled = world.spend().unwrap().settled;
+            assert_eq!(settled.billionths(), cost(&sent));
+
+            let mut revoke = Some(peer_put(rig, revoked()));
+            let sent_before = Arc::new(Mutex::new(None));
+            let (seen, counted) = (sent_before.clone(), stand_in.clone());
+            hand.store.record_commits(move |tx| {
+                let request = tx.puts().iter().any(|put| {
+                    matches!(put.record(), Record::TraceEntry(entry)
+                        if entry.kind == TraceLabel::Request.kind())
+                });
+                if request && let Some(edit) = revoke.take() {
+                    edit();
+                    *locked(&seen) = Some(counted.calls().len());
+                }
+            });
+            let requests = payloads(&world, task, TraceLabel::Request).len();
+            let raced = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(
+                *locked(&sent_before),
+                Some(1),
+                "the parent's grant left behind the request entry's commit, ahead of the raced call's send"
+            );
+            assert_eq!(
+                payloads(&world, task, TraceLabel::Request).len(),
+                requests + 1,
+                "the raced call's request entry stands"
+            );
+            assert_eq!(raced.refused, Some(KernelError::Denied(DenialKind::Read)));
+            assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Denied));
+            let sent = answers();
+            assert_eq!(
+                sent.len(),
+                2,
+                "the request entry's commit admits the one send"
+            );
+            let spend = world.spend().unwrap();
+            assert!(spend.holds.is_empty(), "the raced call keeps no hold");
+            assert_eq!(
+                spend.settled.billionths(),
+                cost(&sent),
+                "the raced call is charged once, at its answer's cost"
+            );
+            stands("revoked behind the request entry's commit");
+
+            rig.put(granting());
+            hand.store.record_commits(|_| {});
+            let inside = Mutex::new(Some(peer_put(rig, revoked())));
+            stand_in.on_call(Box::new(move || {
+                if let Some(edit) = locked(&inside).take() {
+                    edit();
+                }
+            }));
+            let late = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(late.refused, Some(KernelError::Denied(DenialKind::Read)));
+            assert_eq!(hand.answered(4), RunReply::Refused(RunRefusal::Denied));
+            let sent = answers();
+            assert_eq!(
+                sent.len(),
+                3,
+                "the call was admitted and sent before the parent left"
+            );
+            let mut outputs = payloads(&world, task, TraceLabel::Output);
+            let mut stored: Vec<_> = sent.iter().map(|answer| answer.output.clone()).collect();
+            outputs.sort_unstable();
+            stored.sort_unstable();
+            assert_eq!(outputs, stored, "the output of each denied reply is stored");
+            let spend = world.spend().unwrap();
+            assert!(
+                spend.holds.is_empty(),
+                "the hold of each denied reply is settled"
+            );
+            assert_eq!(
+                spend.settled.billionths(),
+                cost(&sent),
+                "at the answer's cost"
+            );
+            stands("revoked inside the call");
+        }
+
+        struct FullAnswer(Arc<dyn ModelAccess>);
+
+        impl ModelAccess for FullAnswer {
+            fn submit(
+                &self,
+                id: CorrelationId,
+                request: &[u8],
+            ) -> Result<tod_core::ports::model_access::Submitted, PortError> {
+                self.0.submit(id, request)
+            }
+            fn quote(&self, model: &ModelVersion, len: u64, max: u32) -> Cost {
+                self.0.quote(model, len, max)
+            }
+            fn call(
+                &self,
+                id: CorrelationId,
+                request: &ModelRequest<'_>,
+            ) -> Result<ModelAnswer, ModelError> {
+                let mut answer = self.0.call(id, request)?;
+                answer.output.resize(request.max_output as usize, 42);
+                answer.usage.output = u64::from(request.max_output);
+                Ok(answer)
+            }
+        }
+
+        #[test]
+        fn model_authority_reply_fits_encoded_frame() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "model_authority_reply_fits_encoded_frame");
+            let lens = [0, 1].map(|extra| MAX_FRAME_BODY_LEN - 4 + extra);
+            let policies = planned(&mut draws, lens.map(|len| len.try_into().unwrap()));
+            for (extra, policy) in [0, 1].into_iter().zip(&policies) {
+                let mut world = World::new();
+                world.model = Arc::new(FullAnswer(world.model.clone()));
+                let returned = world.keep_answers();
+                let len = lens[extra];
+                let (mut hand, task) = model_hand(&world, seed, policy);
+                turn(hand.did(), RequestKind::ModelCall);
+                let outputs = payloads(&world, task, TraceLabel::Output);
+                assert_eq!(outputs[0].len(), len);
+                let answer = returned.one();
+                assert_eq!(
+                    outputs[0], answer.output,
+                    "the stored output holds the bytes the wrapper returned"
+                );
+                assert!(world.spend().unwrap().holds.is_empty());
+                if extra == 0 {
+                    assert!(
+                        matches!(hand.answered(1), RunReply::Model(bytes) if bytes == outputs[0])
+                    );
+                    assert_eq!(
+                        hand.answered(1),
+                        RunReply::Model(answer.output),
+                        "the reply carries the bytes the wrapper returned"
+                    );
+                } else {
+                    assert!(matches!(
+                        hand.answered(1),
+                        RunReply::Refused(RunRefusal::Invalid)
+                    ));
+                }
+            }
+        }
+
+        /// At the frame limit of `MAX_FRAME_BODY_LEN - 4` output bytes, the runner receives a refused answer as
+        /// `Model` and the run ends as `ModelRefused`. One byte past the limit, the runner receives `Invalid`
+        /// and the run ends as `AnswerFailed`. At both lengths the model receives one call, the trace preserves
+        /// its whole output, the hold settles at the answer's cost, and the task stays `Running` under its lease.
+        #[test]
+        fn model_refused_answer_past_the_frame_ends_answer_failed() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(
+                seed,
+                "model_refused_answer_past_the_frame_ends_answer_failed",
+            );
+            let lens = [0, 1].map(|extra| MAX_FRAME_BODY_LEN - 4 + extra);
+            let policies = planned(&mut draws, lens.map(|len| len.try_into().unwrap()));
+            for (extra, policy) in [0, 1].into_iter().zip(&policies) {
+                let mut world = World::new();
+                world.model = Arc::new(FullAnswer(world.model.clone()));
+                let returned = world.keep_answers();
+                let len = lens[extra];
+                let (mut hand, task) = model_hand(&world, seed, policy);
+                let stand_in = world.rig.ports.model_access();
+                stand_in.shape_next(AnswerShape {
+                    stop: Some(StopReason::Refused),
+                    ..AnswerShape::default()
+                });
+                let lease = world.rig.task(task).0;
+                let did = hand.did();
+                let answer = returned.one();
+                assert_eq!(answer.stop, StopReason::Refused, "the shaped answer");
+                assert_eq!(answer.output.len(), len, "the wrapper's output length");
+                let (ended, reply) = if extra == 0 {
+                    let carried = RunReply::Model(answer.output.clone());
+                    (EndCause::ModelRefused, carried)
+                } else {
+                    let invalid = RunReply::Refused(RunRefusal::Invalid);
+                    (EndCause::AnswerFailed, invalid)
+                };
+                assert_eq!(
+                    did,
+                    PassKind::Ended(ended),
+                    "the end of a run whose refused answer holds {len} bytes"
+                );
+                assert_eq!(
+                    hand.reply(1),
+                    Some(reply),
+                    "the reply the runner accepted for a refused answer of {len} bytes"
+                );
+                let log = hand.log();
+                let answered = log
+                    .iter()
+                    .position(|e| matches!(e, RunEvent::Answered(1, _)));
+                let stopped = log.iter().position(|e| *e == RunEvent::Stopped);
+                assert!(answered < stopped, "the reply precedes the stop");
+                assert_eq!(hand.stops(), 1, "one stop");
+                assert_eq!(stand_in.calls().len(), 1, "the refused call was sent once");
+                let outputs = payloads(&world, task, TraceLabel::Output);
+                assert_eq!(
+                    outputs,
+                    [answer.output],
+                    "the stored output holds the bytes the wrapper returned, whole"
+                );
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty(), "the call's hold is settled");
+                assert_eq!(spend.settled, answer.cost, "at the answer's cost");
+                let stored = world.rig.task(task).0;
+                assert_eq!(stored.state, TaskState::Running, "the task stays running");
+                assert_eq!(stored.fencing_token, lease.fencing_token, "under its lease");
+                assert_eq!(stored.lease_holder, lease.lease_holder, "under its holder");
+            }
+        }
+
+        /// The relay sums the stored bodies of the context's task, operations and waits against the frame
+        /// bound. The relay returns a too-large response when the wake context exceeds the frame bound.
+        #[test]
+        fn wake_context_over_the_frame_bound_is_too_large() {
+            let mut draws =
+                Stream::new(tod_seed(), "wake_context_over_the_frame_bound_is_too_large");
+            let wide = usize::try_from(draws.between(0, 64)).unwrap();
+            let effects = draws.between(1, 3);
+            let world = World::new();
+            let task = world.task("wide");
+            let mut hand = world.plain(64);
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let read = Ask::Fixed(RunRequest::Read(Key::Task(task)));
+            let asks = vec![
+                context.clone(),
+                context.clone(),
+                context.clone(),
+                context.clone(),
+                context,
+                read,
+            ];
+            hand.play_with(move |_| {
+                Box::new(Reader {
+                    asks: asks.clone(),
+                    own: None,
+                    at: 0,
+                })
+            });
+            hand.start();
+            let (row, _) = world.rig.task(task);
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            assert_eq!(stored_len(&padded_wait(&world, &row, 7)), short + 7);
+            let mut sum = stored_len(&Record::Task(row.clone()));
+            for n in 0..effects {
+                let kind = EffectKind::new(&format!("wide-{n}")).unwrap();
+                let id = OperationId::derive(row.compartment, task, row.serves, &kind, &tracker());
+                let hash = ContentHash::of(kind.as_str().as_bytes());
+                let at = world.rig.at();
+                let mut operation =
+                    Operation::new(id, task, hash, tracker(), row.scope, row.compartment, at);
+                operation.state = OperationState::Confirmed;
+                let operation = Record::Operation(operation);
+                sum += stored_len(&operation);
+                world.rig.put(operation);
+            }
+            assert!(
+                sum > stored_len(&Record::Task(row.clone())),
+                "the stored operations count in the sum"
+            );
+            let room = MAX_FRAME_BODY_LEN - sum - wide * (short + 7);
+            let (count, mut rest) = (room / short, room % short);
+            assert!(rest <= 7 * count, "the padding fills the rest");
+            let mut paddings = vec![7; wide];
+            for _ in 0..count {
+                paddings.push(rest.min(7));
+                rest -= rest.min(7);
+            }
+            let mut last = None;
+            for extra in &paddings {
+                let wait = padded_wait(&world, &row, u32::try_from(*extra).unwrap());
+                sum += stored_len(&wait);
+                world.rig.put(wait.clone());
+                last = Some((wait, *extra));
+            }
+            let count = paddings.len();
+            assert_eq!(
+                sum, MAX_FRAME_BODY_LEN,
+                "the stored rows fill the frame bound"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(replied) = hand.answered(1) else {
+                panic!("a context at the bound is replied: {:?}", hand.answered(1));
+            };
+            assert_eq!(
+                replied.waits.len(),
+                count,
+                "every stored wait is in the context"
+            );
+            assert_eq!(
+                replied.operations.len() as u64,
+                effects,
+                "every stored operation is in the context"
+            );
+            let apart = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            let Record::Operation(mut elsewhere) = confirmed_operation(&world, &row, effects)
+            else {
+                unreachable!("a confirmed operation is an operation");
+            };
+            elsewhere.compartment = apart;
+            world.rig.put(Record::Operation(elsewhere));
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(
+                hand.answered(2),
+                hand.answered(1),
+                "an operation of the task stored in another compartment behind the run's start takes \
+                 no byte of a sum that fills the bound and is no row of the reply"
+            );
+            let Record::Wait(mut elsewhere) = padded_wait(&world, &row, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            elsewhere.compartment = apart;
+            world.rig.put(Record::Wait(elsewhere));
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(
+                hand.answered(3),
+                hand.answered(1),
+                "a wait of the task stored in another compartment takes no byte of that sum and is \
+                 no row of the reply"
+            );
+            let Some((Record::Wait(mut longer), 0)) = last else {
+                panic!("the last stored wait has the short form: {last:?}");
+            };
+            let short_form = Record::Wait(longer.clone());
+            longer.deadline = Timestamp::from_millis(1 << 21);
+            let longer = Record::Wait(longer);
+            assert_eq!(stored_len(&longer), stored_len(&short_form) + 1);
+            world.rig.put(longer);
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the verb's answer"
+            );
+            assert_eq!(hand.answered(4), large, "a context one byte past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            world.rig.put(padded_wait(&world, &row, 0));
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the verb's answer"
+            );
+            assert_eq!(hand.answered(5), large, "a context past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            assert_eq!(turn(hand.did(), RequestKind::Read).refused, None);
+            let served = hand.answered(6);
+            assert!(
+                matches!(served, RunReply::Record(Record::Task(_))),
+                "{served:?}"
+            );
+        }
+
+        /// Waits that the run registers bring its context past the frame bound. The next context request is
+        /// refused too large, and the store hands the relay each row up to the first one over the bound and
+        /// no row behind it. A context under the bound is the verb's own, read by the verb's pages.
+        #[test]
+        fn wake_context_grown_past_the_bound_reads_no_row_behind_the_first_over() {
+            let seed = tod_seed();
+            let name = "wake_context_grown_past_the_bound_reads_no_row_behind_the_first_over";
+            let mut draws = Stream::new(seed, name);
+            let effects = draws.between(1, 3);
+            let grown = draws.between(3, 6);
+            let world = World::new();
+            let task = world.task("grown");
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let mut asks = vec![context.clone()];
+            for place in 0..grown {
+                let wait = script::wait_at(seed, place, Timestamp::from_millis(START + LONG));
+                asks.push(Ask::Fixed(RunRequest::RegisterWait(wait)));
+            }
+            asks.extend([context.clone(), context.clone(), context.clone()]);
+            let (mut hand, store) = paged_hand(&world, 64);
+            hand.play_with(reader(asks));
+            assert_eq!(hand.did(), PassKind::Claimed);
+            let (row, _) = world.rig.task(task);
+            let mut fixed = stored_len(&Record::Task(row.clone()));
+            for n in 0..effects {
+                let operation = confirmed_operation(&world, &row, n);
+                fixed += stored_len(&operation);
+                world.rig.put(operation);
+            }
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            let count = (MAX_FRAME_BODY_LEN - fixed) / short - 1;
+            for _ in 0..count {
+                world.rig.put(padded_wait(&world, &row, 0));
+            }
+            let sum = fixed + count * short;
+            assert!(
+                sum + short <= MAX_FRAME_BODY_LEN && sum + 2 * short > MAX_FRAME_BODY_LEN,
+                "the wake's context leaves room for one short wait and for no second one"
+            );
+            assert_eq!(hand.did(), PassKind::Started);
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(whole.operations.len() as u64, effects);
+            assert_eq!(whole.waits.len(), count, "the fixture's short waits");
+            assert_eq!(whole.pending_events.len(), 1, "the task's goal event");
+            assert_eq!(
+                hand.answered(1),
+                RunReply::WakeContext(whole),
+                "a context under the bound is the verb's own, row for row"
+            );
+            for seq in 2..=grown + 1 {
+                assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+                assert_eq!(hand.answered(seq), RunReply::Wait(WaitState::Open));
+            }
+            assert_eq!(
+                world.rig.task(task).0,
+                row,
+                "the task's row stands as the fixture read it"
+            );
+            let mut sum = fixed;
+            let mut waits = world.waits_of(task);
+            waits.sort_unstable_by_key(|wait| wait.correlation_id);
+            assert_eq!(waits.len() as u64, count as u64 + grown);
+            let mut handed = 0;
+            for wait in &waits {
+                handed += 1;
+                sum += stored_len(&Record::Wait(wait.clone()));
+                if sum > MAX_FRAME_BODY_LEN {
+                    break;
+                }
+            }
+            assert!(
+                sum > MAX_FRAME_BODY_LEN,
+                "the run's waits bring the rows past the bound"
+            );
+            assert!(
+                handed > grown as usize + 1 && handed < waits.len(),
+                "the first row over the bound stands behind the run's waits and before the last wait:                  {handed} of {}",
+                waits.len()
+            );
+            store.pages();
+            store.gets();
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the read's answer"
+            );
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            assert_eq!(hand.answered(grown + 2), large, "a context past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            let pages = store.pages();
+            let gets = store.gets();
+            assert!(
+                gets.iter()
+                    .all(|key| matches!(key, Key::Task(_) | Key::Scope(_))),
+                "the refused read gets the task's row and its scope's alone: {gets:?}"
+            );
+            assert_eq!(
+                handed_out(&pages, &IndexEntry::OperationTask(task)) as u64,
+                effects,
+                "every operation is handed out, each under the bound"
+            );
+            assert_eq!(
+                handed_out(&pages, &IndexEntry::WaitTask(task)),
+                handed,
+                "the store hands out the waits up to the first row over the bound and none behind it"
+            );
+            let read: Vec<_> = pages.iter().map(|(entry, _, _)| entry.clone()).collect();
+            assert!(
+                read.iter().all(|entry| {
+                    [IndexEntry::OperationTask(task), IndexEntry::WaitTask(task)].contains(entry)
+                }),
+                "the refused read leaves the task's pending event unread: {read:?}"
+            );
+            let scope = world.rig.scope;
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the read"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a context past the bound whose scope moved under the read is no answer on its size"
+            );
+            let busy = RunReply::Refused(RunRefusal::Busy);
+            assert_eq!(hand.answered(grown + 3), busy);
+            hand.store.repeat_pages();
+            let repeated = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(hand.store.ran().repeated, 1, "one page came back again");
+            assert_eq!(
+                repeated.refused,
+                Some(KernelError::Unavailable),
+                "a page whose first key stands at or before the last key read ends the read"
+            );
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(grown + 4), unknown);
+
+            let world = World::new();
+            let task = world.task("small");
+            let (placed, _) = world.rig.task(task);
+            let Record::Wait(mut apart) = padded_wait(&world, &placed, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            let outside = Key::Wait(apart.correlation_id);
+            let read = Ask::Fixed(RunRequest::Read(outside.clone()));
+            let asks = vec![
+                context.clone(),
+                context.clone(),
+                read,
+                context.clone(),
+                context,
+            ];
+            let (mut hand, store) = paged_hand(&world, 64);
+            hand.play_with(reader(asks));
+            hand.start();
+            let (row, _) = world.rig.task(task);
+            for n in 0..effects {
+                world.rig.put(confirmed_operation(&world, &row, n));
+            }
+            for _ in 0..grown {
+                world.rig.put(padded_wait(&world, &row, 0));
+            }
+            store.pages();
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(hand.answered(1), RunReply::WakeContext(whole));
+            let full = PageLimit::MAX.get();
+            let (effects, grown) = (effects as usize, grown as usize);
+            let verb = vec![
+                (IndexEntry::OperationTask(task), full, effects),
+                (IndexEntry::WaitTask(task), full, grown),
+                (IndexEntry::PendingEventTask(task), full, 1),
+            ];
+            assert_eq!(
+                store.pages(),
+                verb,
+                "a small context is read by one full-limit page for each part, as the verb reads it"
+            );
+            let home = apart.compartment;
+            apart.compartment = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            world.rig.put(Record::Wait(apart.clone()));
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(
+                whole.waits.len(),
+                grown + 1,
+                "the verb's context holds the wait apart, for begin_run to refuse"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(
+                hand.answered(2),
+                hand.answered(1),
+                "behind the run's start a wait of the task stored in another compartment is no row \
+                 of the run's context: the reply is the one the store gave before it held the wait"
+            );
+            assert_eq!(
+                turn(hand.did(), RequestKind::Read).refused,
+                Some(KernelError::Denied(DenialKind::Read)),
+                "the read gate denies the wait apart"
+            );
+            assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Denied));
+            let scope = world.rig.scope;
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the read"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a context that leaves the wait apart out, read beside a scope that moved under the \
+                 read, is contended"
+            );
+            assert_eq!(hand.answered(4), RunReply::Refused(RunRefusal::Busy));
+            for event in hand.log() {
+                assert!(
+                    !matches!(&event, RunEvent::Answered(_, reply) if holds(reply, &outside)),
+                    "no reply holds the wait apart: {event:?}"
+                );
+            }
+            apart.compartment = home;
+            world.rig.put(Record::Wait(apart));
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(whole.waits.len(), grown + 1);
+            assert_eq!(
+                hand.answered(5),
+                RunReply::WakeContext(whole),
+                "the wait stored in the task's compartment again is a row of the run's context"
+            );
+        }
+
+        /// The task's operations alone pass the frame bound. The test expects `TooLarge` and operation pages
+        /// that end at the first row over the bound.
+        #[test]
+        fn wake_context_past_the_bound_in_its_operations_reads_no_row_behind_the_first_over() {
+            let seed = tod_seed();
+            let name =
+                "wake_context_past_the_bound_in_its_operations_reads_no_row_behind_the_first_over";
+            let mut draws = Stream::new(seed, name);
+            let behind = draws.between(130, 260);
+            let most = MAX_FRAME_BODY_LEN / 600 + usize::try_from(behind).unwrap() + 2;
+            let receipts: Vec<usize> = (0..most)
+                .map(|_| usize::try_from(draws.between(600, Receipt::MAX_LEN as u64)).unwrap())
+                .collect();
+            let world = World::new();
+            let task = world.task("wide-operations");
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let (mut hand, store) = paged_hand(&world, 64);
+            hand.play_with(reader(vec![context.clone(), context]));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let small = hand.answered(1);
+            assert!(matches!(small, RunReply::WakeContext(_)), "{small:?}");
+            let (row, _) = world.rig.task(task);
+            let bound = MAX_FRAME_BODY_LEN - stored_len(&Record::Task(row.clone()));
+            let mut rows = Vec::new();
+            let (mut sum, mut rest, mut n) = (0, behind, 0);
+            while rest > 0 {
+                let Record::Operation(mut operation) = confirmed_operation(&world, &row, n) else {
+                    unreachable!("a confirmed operation is an operation");
+                };
+                let len = receipts[usize::try_from(n).unwrap()];
+                operation.receipt = Some(Receipt::new(&"r".repeat(len)).unwrap());
+                let operation = Record::Operation(operation);
+                let len = stored_len(&operation);
+                rows.push((operation.key(), len));
+                world.rig.put(operation);
+                if sum > bound {
+                    rest -= 1;
+                }
+                sum += len;
+                n += 1;
+            }
+            for _ in 0..3 {
+                world.rig.put(padded_wait(&world, &row, 0));
+            }
+            rows.sort_unstable();
+            let (mut room, mut handed) = (bound, 0);
+            for (_, len) in &rows {
+                handed += 1;
+                if *len > room {
+                    break;
+                }
+                room -= len;
+            }
+            assert!(
+                handed + 64 < rows.len(),
+                "more than a full page of operations stands behind the first one over the bound: \
+                 {handed} of {}",
+                rows.len()
+            );
+            store.pages();
+            store.gets();
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the read's answer"
+            );
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            assert_eq!(hand.answered(2), large, "a context past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            let pages = store.pages();
+            let operations = IndexEntry::OperationTask(task);
+            assert_eq!(
+                handed_out(&pages, &operations),
+                handed,
+                "the store hands out the operations up to the first row over the bound and none \
+                 behind it"
+            );
+            let read: Vec<_> = pages.iter().map(|(entry, _, _)| entry.clone()).collect();
+            assert!(
+                read.iter().all(|entry| *entry == operations),
+                "the refused read leaves the task's waits and its pending event unread: {read:?}"
+            );
+            let gets = store.gets();
+            assert!(
+                gets.iter()
+                    .all(|key| matches!(key, Key::Task(_) | Key::Scope(_))),
+                "the refused read gets the task's row and its scope's alone: {gets:?}"
+            );
+            assert!(
+                gets.contains(&Key::Task(task)),
+                "the wrapper saw the read's own gets: {gets:?}"
+            );
+        }
+
+        /// A peer whose context was refused too large pages the keys of its task's rows and reads each row.
+        /// The pages together list each key of the rows a wake context holds once, in the order of the
+        /// context's parts and in key order inside a part. A peer of another task pages its own task's keys
+        /// alone, and a page behind a changed or a narrowed scope is refused as a wake context is.
+        #[test]
+        fn row_keys_page_each_row_of_a_context_past_the_frame_bound() {
+            let seed = tod_seed();
+            let name = "row_keys_page_each_row_of_a_context_past_the_frame_bound";
+            let mut draws = Stream::new(seed, name);
+            let effects = draws.between(2, 4);
+            let extra = usize::try_from(draws.between(1, 64)).unwrap();
+            let arrived = draws.between(2, 4);
+            let world = World::new();
+            let task = world.task("paged");
+            let (mut hand, store) = paged_hand(&world, 1 << 20);
+            assert_eq!(hand.did(), PassKind::Claimed);
+            let (row, _) = world.rig.task(task);
+            let mut sum = stored_len(&Record::Task(row.clone()));
+            let mut operations = Vec::new();
+            for n in 0..effects {
+                let operation = confirmed_operation(&world, &row, n);
+                sum += stored_len(&operation);
+                operations.push(operation.key());
+                world.rig.put(operation);
+            }
+            let apart = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            let Record::Operation(mut elsewhere) = confirmed_operation(&world, &row, effects)
+            else {
+                unreachable!("a confirmed operation is an operation");
+            };
+            elsewhere.compartment = apart;
+            let unlisted = Key::Operation(elsewhere.id);
+            let operation_apart = Record::Operation(elsewhere);
+            let Record::Wait(mut elsewhere) = padded_wait(&world, &row, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            elsewhere.compartment = apart;
+            let unread = Key::Wait(elsewhere.correlation_id);
+            let wait_apart = Record::Wait(elsewhere);
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            let count = (MAX_FRAME_BODY_LEN - sum) / short + extra;
+            let mut waits = Vec::new();
+            for _ in 0..count {
+                let wait = padded_wait(&world, &row, 0);
+                waits.push(wait.key());
+                world.rig.put(wait);
+            }
+            assert!(
+                sum + count * short > MAX_FRAME_BODY_LEN,
+                "the rows pass the bound"
+            );
+            for n in 0..arrived {
+                let id = world.rig.take_in(arrival(&format!("arrived-{n}")));
+                let mut event = world.rig.event(id);
+                event.task = Some(task);
+                world.rig.put(Record::Event(event));
+            }
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(whole.pending_events.len() as u64, arrived + 1);
+            let events = whole.pending_events.iter().copied();
+            let events: Vec<Key> = events.map(Key::Event).collect();
+            operations.sort_unstable();
+            waits.sort_unstable();
+            let parts = [
+                vec![Key::Task(task)],
+                operations.clone(),
+                waits.clone(),
+                events.clone(),
+            ];
+            let listed = parts.concat();
+            let mut held: Vec<Key> = whole
+                .operations
+                .iter()
+                .map(|operation| Key::Operation(operation.id))
+                .collect();
+            held.sort_unstable();
+            assert_eq!(held, operations, "the listed operations are the context's");
+            let mut held: Vec<Key> = whole
+                .waits
+                .iter()
+                .map(|wait| Key::Wait(wait.correlation_id))
+                .collect();
+            held.sort_unstable();
+            assert_eq!(held, waits, "the listed waits are the context's");
+            let full = tod_core::run::MAX_ROW_KEYS;
+            assert!(listed.len() > 3 * full, "the keys take four pages or more");
+            let behind = |at: usize| RunRequest::RowKeys {
+                after: Some(listed[at].clone()),
+            };
+            let other = TaskId::mint(world.rig.at(), 78).unwrap();
+            let late = waits.len() - 3;
+            let probes = [
+                (behind(0), 1),
+                (behind(operations.len()), operations.len() + 1),
+                (behind(1), 2),
+                (behind(operations.len() + late), operations.len() + late + 1),
+                (
+                    behind(listed.len() - events.len()),
+                    listed.len() - events.len() + 1,
+                ),
+                (behind(listed.len() - 1), listed.len()),
+                (behind(listed.len() - 1 - full), listed.len() - full),
+                (behind(listed.len() - 2 - full), listed.len() - 1 - full),
+                (
+                    behind(listed.len() - events.len() - 1 - full),
+                    listed.len() - events.len() - full,
+                ),
+            ];
+            let apart_from = operations.iter().filter(|key| **key < unlisted).count() + 1;
+            let position = RunRequest::RowKeys {
+                after: Some(unlisted.clone()),
+            };
+            let no_page = [
+                Key::Task(other),
+                Key::Scope(world.rig.scope),
+                Key::Spend(world.rig.scope),
+            ];
+            let mut then: Vec<RunRequest> = probes.iter().map(|(ask, _)| ask.clone()).collect();
+            then.push(position);
+            then.extend(
+                no_page
+                    .iter()
+                    .cloned()
+                    .map(|key| RunRequest::RowKeys { after: Some(key) }),
+            );
+            then.extend([RunRequest::WakeContext, RunRequest::RowKeys { after: None }]);
+            then.push(RunRequest::RowKeys { after: None });
+            then.extend(probes.iter().map(|(ask, _)| ask.clone()));
+            then.extend([
+                RunRequest::RowKeys {
+                    after: Some(unlisted.clone()),
+                },
+                RunRequest::RowKeys {
+                    after: Some(unread.clone()),
+                },
+                RunRequest::RowKeys { after: None },
+                RunRequest::RowKeys { after: None },
+                RunRequest::Read(unlisted.clone()),
+                RunRequest::Read(unread.clone()),
+            ]);
+            let asked = then.clone();
+            hand.play_with(move |_| {
+                Box::new(Pager {
+                    keys: Vec::new(),
+                    paging: false,
+                    read: 0,
+                    then: asked.clone(),
+                    at: 0,
+                })
+            });
+            assert_eq!(hand.did(), PassKind::Started);
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(over.refused, None);
+            let (commits, before) = (hand.commits(), snapshot(world.rig.observer()));
+            let pages = listed.len().div_ceil(full);
+            let pending = IndexEntry::PendingEventTask(task);
+            for page in 0..pages {
+                store.pages();
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                let read = store.pages();
+                let rows: usize = read.iter().map(|(_, _, rows)| rows).sum();
+                let index_page = PageLimit::MAX.get();
+                assert!(
+                    rows < full + 2 * index_page && read.len() <= full / index_page + 4,
+                    "page {page} reads the rows of its keys and less than two index pages more: \
+                     {rows} rows in {} reads",
+                    read.len()
+                );
+                assert_eq!(
+                    read.iter().any(|(entry, _, _)| *entry == pending),
+                    page + 1 == pages,
+                    "the last page alone reads the pending events"
+                );
+            }
+            assert_eq!(hand.commits(), commits, "a page commits nothing");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            for key in &listed {
+                let read = turn(hand.did(), RequestKind::Read);
+                assert_eq!(read.refused, None, "the read of {key:?}");
+            }
+            for _ in 0..probes.len() + 1 + no_page.len() {
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            }
+            let replies: Vec<RunReply> = hand
+                .log()
+                .into_iter()
+                .filter_map(|event| match event {
+                    RunEvent::Answered(_, reply) => Some(reply),
+                    _ => None,
+                })
+                .collect();
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            assert_eq!(replies[0], large, "a context past the bound");
+            let page_of = |from: usize| {
+                let keys: Vec<Key> = listed[from..].iter().take(full).cloned().collect();
+                let more = listed.len() - from > full;
+                RunReply::RowKeys { keys, more }
+            };
+            for page in 0..pages {
+                let reply = &replies[1 + page];
+                assert_eq!(*reply, page_of(page * full), "page {page}");
+                let RunReply::RowKeys { keys, more } = reply else {
+                    unreachable!("the reply is a page of keys");
+                };
+                assert!(
+                    keys.len() <= full && (keys.len() == full || !more),
+                    "a page holds at most {full} keys and is full where more follow"
+                );
+            }
+            let reads = &replies[1 + pages..][..listed.len()];
+            for (key, reply) in listed.iter().zip(reads) {
+                assert!(
+                    matches!(reply, RunReply::Record(served) if served.key() == *key),
+                    "the read of {key:?} is served its row: {reply:?}"
+                );
+            }
+            let probed = &replies[1 + pages + listed.len()..];
+            for ((ask, from), reply) in probes.iter().zip(probed) {
+                assert_eq!(*reply, page_of(*from), "the page behind {ask:?}");
+            }
+            assert_eq!(
+                probed[probes.len()],
+                page_of(apart_from),
+                "a key that no page lists is a position among the operations"
+            );
+            let invalid = RunReply::Refused(RunRefusal::Invalid);
+            for (key, reply) in no_page.iter().zip(&probed[probes.len() + 1..]) {
+                assert_eq!(*reply, invalid, "a page behind {key:?}");
+            }
+
+            let beside = world.task("beside");
+            let none = Ask::Fixed(RunRequest::RowKeys { after: None });
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let theirs = |key: &Key| {
+                Ask::Fixed(RunRequest::RowKeys {
+                    after: Some(key.clone()),
+                })
+            };
+            let asks = vec![
+                context.clone(),
+                none.clone(),
+                theirs(&Key::Task(task)),
+                theirs(&waits[0]),
+                none.clone(),
+                context,
+                none,
+            ];
+            let mut second = world.plain(64);
+            second.play_with(reader(asks));
+            second.start();
+            assert_eq!(world.rig.task(beside).0.state, TaskState::Running);
+            assert_eq!(turn(second.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(small) = second.answered(1) else {
+                panic!("a small context is replied: {:?}", second.answered(1));
+            };
+            let [arrival] = small.pending_events[..] else {
+                panic!("the second task holds its goal event: {small:?}");
+            };
+            let own = RunReply::RowKeys {
+                keys: vec![Key::Task(beside), Key::Event(arrival)],
+                more: false,
+            };
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(second.answered(2), own, "the second task's own keys alone");
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                second.answered(3),
+                invalid,
+                "the first task's key is no key of its pages"
+            );
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, None);
+            let events_alone = RunReply::RowKeys {
+                keys: vec![Key::Event(arrival)],
+                more: false,
+            };
+            assert_eq!(
+                second.answered(4),
+                events_alone,
+                "behind the first task's wait stand the second task's own keys alone"
+            );
+            let scope = world.rig.scope;
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            second
+                .store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(second.did(), RequestKind::RowKeys);
+            assert_eq!(
+                second.store.ran().before_read,
+                1,
+                "the scope's put ran inside the page"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a page whose scope moved under it"
+            );
+            assert_eq!(second.answered(5), RunReply::Refused(RunRefusal::Busy));
+            world
+                .rig
+                .put(Record::Scope(world.rig.scope_record(scope, None, &[])));
+            let denied = RunReply::Refused(RunRefusal::Denied);
+            let refused = Some(KernelError::Denied(DenialKind::Read));
+            assert_eq!(
+                turn(second.did(), RequestKind::WakeContext).refused,
+                refused
+            );
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, refused);
+            assert_eq!(
+                (second.answered(6), second.answered(7)),
+                (denied.clone(), denied.clone())
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, refused);
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, refused);
+            assert_eq!(
+                hand.last(),
+                Some(denied.clone()),
+                "the task past the bound is denied its keys behind the narrowed scope"
+            );
+            let granted = world.rig.scope_record(scope, None, &[scope]);
+            world.rig.put(Record::Scope(granted));
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.last(),
+                Some(page_of(0)),
+                "the first page is served again once the scope reads the task's compartment"
+            );
+            world.rig.put(operation_apart);
+            world.rig.put(wait_apart);
+            let mut controls: Vec<RunReply> =
+                probes.iter().map(|(_, from)| page_of(*from)).collect();
+            controls.extend([
+                page_of(apart_from),
+                page_of(operations.len() + 1),
+                page_of(0),
+            ]);
+            for (n, control) in controls.iter().enumerate() {
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                assert_eq!(
+                    hand.last().as_ref(),
+                    Some(control),
+                    "page {n} behind the run's start, with an operation and a wait of the task stored \
+                     in another compartment, is the page of the store before it held them"
+                );
+            }
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::RowKeys);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the page"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a first page that leaves the operation and the wait apart out, read beside a scope \
+                 that moved under the page, is contended"
+            );
+            assert_eq!(hand.last(), Some(RunReply::Refused(RunRefusal::Busy)));
+            for what in ["operation", "wait"] {
+                assert_eq!(
+                    turn(hand.did(), RequestKind::Read).refused,
+                    refused,
+                    "the read gate denies the {what} apart"
+                );
+                assert_eq!(hand.last(), Some(denied.clone()));
+            }
+            for event in hand.log() {
+                let RunEvent::Answered(seq, reply) = event else {
+                    continue;
+                };
+                assert!(
+                    !holds(&reply, &unlisted) && !holds(&reply, &unread),
+                    "reply {seq} holds a row of the other compartment"
+                );
+            }
+        }
+
+        /// The test expects `Some(Contended)` when the scope's row moves into the page behind the cursor.
+        #[test]
+        fn row_keys_behind_a_cursor_run_the_read_check_of_a_first_page() {
+            let seed = tod_seed();
+            let name = "row_keys_behind_a_cursor_run_the_read_check_of_a_first_page";
+            let mut draws = Stream::new(seed, name);
+            let pairs = draws.between(3, 6);
+            let width = usize::try_from(pairs).unwrap();
+            let cursors = [
+                0,
+                1 + draws.index(width),
+                1 + width + draws.index(width),
+                1 + 2 * width,
+            ];
+            let world = World::new();
+            let task = world.task("resumed");
+            let (row, _) = world.rig.task(task);
+            let (mut operations, mut waits) = (Vec::new(), Vec::new());
+            for n in 0..pairs {
+                let operation = confirmed_operation(&world, &row, n);
+                operations.push(operation.key());
+                world.rig.put(operation);
+                let wait = padded_wait(&world, &row, 0);
+                waits.push(wait.key());
+                world.rig.put(wait);
+            }
+            operations.sort_unstable();
+            waits.sort_unstable();
+            let events = pending_of(&world, task);
+            assert_eq!(events.len(), 1, "the task's goal event");
+            let parts = [vec![Key::Task(task)], operations, waits, events];
+            let listed = parts.concat();
+            let mut asks = vec![Ask::Fixed(RunRequest::RowKeys { after: None })];
+            for at in cursors {
+                asks.extend(std::iter::repeat_n(behind(&listed[at]), 4));
+            }
+            let mut hand = world.plain(64);
+            hand.play_with(reader(asks));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(hand.answered(1), one_page(&listed, 0), "the first page");
+            let rig = &world.rig;
+            let granting = || Record::Scope(rig.scope_record(rig.scope, None, &[rig.scope]));
+            let mut seq = 1;
+            for at in cursors {
+                let cursor = &listed[at];
+                let page = one_page(&listed, at + 1);
+                seq += 1;
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                assert_eq!(hand.answered(seq), page, "the page behind {cursor:?}");
+
+                seq += 1;
+                let ran = hand.store.ran().before_read;
+                hand.store.before_read(peer_put(rig, granting()));
+                let moved = turn(hand.did(), RequestKind::RowKeys);
+                assert_eq!(
+                    hand.store.ran().before_read,
+                    ran + 1,
+                    "the scope's put ran inside the page behind {cursor:?}"
+                );
+                assert_eq!(
+                    moved.refused,
+                    Some(KernelError::Contended),
+                    "a page behind {cursor:?} whose scope moved under it"
+                );
+                assert_eq!(hand.answered(seq), RunReply::Refused(RunRefusal::Busy));
+
+                seq += 1;
+                rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+                let narrowed = turn(hand.did(), RequestKind::RowKeys);
+                assert_eq!(
+                    narrowed.refused,
+                    Some(KernelError::Denied(DenialKind::Read)),
+                    "a page behind {cursor:?} under a scope that lost the read"
+                );
+                assert_eq!(hand.answered(seq), RunReply::Refused(RunRefusal::Denied));
+                rig.put(granting());
+
+                seq += 1;
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                assert_eq!(
+                    hand.answered(seq),
+                    page,
+                    "the page behind {cursor:?} once the grant is back"
+                );
+            }
+        }
+
+        /// The test expects the task key first, followed by each part in key order.
+        #[test]
+        fn row_keys_list_each_part_in_key_order_whatever_the_rows_states() {
+            let seed = tod_seed();
+            let name = "row_keys_list_each_part_in_key_order_whatever_the_rows_states";
+            let mut draws = Stream::new(seed, name);
+            let (first_op, first_wait) = (draws.index(5), draws.index(4));
+            let world = World::new();
+            let task = world.task("mixed");
+            let (row, _) = world.rig.task(task);
+            let op_states = [
+                OperationState::Confirmed,
+                OperationState::Unknown,
+                OperationState::Failed,
+                OperationState::Dispatched,
+                OperationState::Intended,
+            ];
+            let wait_states = [
+                WaitState::Cancelled,
+                WaitState::Open,
+                WaitState::Completed,
+                WaitState::TimedOut,
+            ];
+            let (mut operations, mut waits) = (Vec::new(), Vec::new());
+            for n in 0..10 {
+                let Record::Operation(mut operation) = confirmed_operation(&world, &row, n) else {
+                    unreachable!("a confirmed operation is an operation");
+                };
+                operation.state = op_states[(n as usize + first_op) % op_states.len()];
+                operations.push(Key::Operation(operation.id));
+                world.rig.put(Record::Operation(operation));
+            }
+            for n in 0..8 {
+                let Record::Wait(mut wait) = padded_wait(&world, &row, 0) else {
+                    unreachable!("a padded wait is a wait");
+                };
+                wait.state = wait_states[(n + first_wait) % wait_states.len()];
+                waits.push(Key::Wait(wait.correlation_id));
+                world.rig.put(Record::Wait(wait));
+            }
+            operations.sort_unstable();
+            waits.sort_unstable();
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            let ranked = whole.operations.iter().map(|row| Key::Operation(row.id));
+            let mut ranked: Vec<Key> = ranked.collect();
+            assert_ne!(
+                ranked, operations,
+                "the context ranks its operations by state, apart from their key order"
+            );
+            ranked.sort_unstable();
+            assert_eq!(ranked, operations, "the context's operations");
+            let ranked = whole.waits.iter().map(|row| Key::Wait(row.correlation_id));
+            let mut ranked: Vec<Key> = ranked.collect();
+            assert_ne!(
+                ranked, waits,
+                "the context lists its open waits first, apart from their key order"
+            );
+            ranked.sort_unstable();
+            assert_eq!(ranked, waits, "the context's waits");
+            let events = pending_of(&world, task);
+            let listed = [vec![Key::Task(task)], operations, waits, events].concat();
+            let mut asks = vec![Ask::Fixed(RunRequest::RowKeys { after: None })];
+            asks.extend(listed.iter().map(behind));
+            let mut hand = world.plain(64);
+            hand.play_with(reader(asks));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(1),
+                one_page(&listed, 0),
+                "the task's key, then each part in key order"
+            );
+            for (at, cursor) in listed.iter().enumerate() {
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                assert_eq!(
+                    hand.answered(at as u64 + 2),
+                    one_page(&listed, at + 1),
+                    "the page behind {cursor:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn row_keys_list_the_pending_events_of_the_task_alone() {
+            let seed = tod_seed();
+            let name = "row_keys_list_the_pending_events_of_the_task_alone";
+            let more = Stream::new(seed, name).between(0, 3);
+            let world = World::new();
+            let rig = &world.rig;
+            let goal = rig.take_in(arrival("membership"));
+            let task = rig.kernel.bind(goal).unwrap().expect("a new task");
+            let bound = |key: &str, status: EventStatus| {
+                let id = rig.take_in(arrival(key));
+                let mut event = rig.event(id);
+                event.task = Some(task);
+                event.status = status;
+                rig.put(Record::Event(event));
+                id
+            };
+            let mut stays = vec![goal, bound("stays", EventStatus::Pending)];
+            for n in 0..more {
+                stays.push(bound(&format!("stays-{n}"), EventStatus::Pending));
+            }
+            let leaves = bound("leaves", EventStatus::Pending);
+            let handled = bound("handled", EventStatus::Handled);
+            let sorted = |ids: &[EventId]| {
+                let mut keys: Vec<Key> = ids.iter().copied().map(Key::Event).collect();
+                keys.sort_unstable();
+                keys
+            };
+            let continued = rig.correlation();
+            let pending = [stays.clone(), vec![leaves]].concat();
+            let before = [vec![Key::Task(task)], sorted(&pending)].concat();
+            let own = vec![Key::Task(task), Key::Wait(continued)];
+            let after = [own, sorted(&stays)].concat();
+            let cursor = Key::Event(handled);
+            let follows = before[1..].iter().filter(|key| **key > cursor).cloned();
+            let follows: Vec<Key> = follows.collect();
+            let none = Ask::Fixed(RunRequest::RowKeys { after: None });
+            let waits = vec![wait_on(continued, START + LONG)];
+            let step = Committed::new(vec![leaves], waits, vec![], StepEnd::Continue);
+            let asks = vec![
+                none.clone(),
+                behind(&cursor),
+                Ask::Fixed(RunRequest::CommitStep(step)),
+                none,
+                Ask::Fixed(RunRequest::WakeContext),
+            ];
+            let mut hand = world.plain(64);
+            hand.play_with(reader(asks));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(1),
+                one_page(&before, 0),
+                "the task's key and its pending events, with the handled event left out"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(2),
+                one_page(&follows, 0),
+                "behind the handled event's key stand the pending events that follow it"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::CommitStep).refused, None);
+            assert_eq!(hand.answered(3), RunReply::Stepped);
+            for id in [leaves, handled] {
+                assert_eq!(rig.event_status(id), EventStatus::Handled);
+            }
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(4),
+                one_page(&after, 0),
+                "the event that the run's step handled leaves the page, and the step's wait joins it"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(context) = hand.answered(5) else {
+                panic!("a small context is replied: {:?}", hand.answered(5));
+            };
+            let pending: Vec<Key> = context
+                .pending_events
+                .iter()
+                .copied()
+                .map(Key::Event)
+                .collect();
+            assert_eq!(pending, after[2..], "the context's pending events");
+        }
+
+        #[test]
+        fn fresh_session_finishes_after_a_worker_kill() {
+            let seed = tod_seed();
+            tool_wait_leg(seed);
+            let measured = dead_hold_leg(seed, None);
+            assert_eq!(dead_hold_leg(seed, Some(measured)), measured);
+            failed_wake_leg(seed);
+        }
+
+        #[test]
+        fn turn_cap_ends_a_loop_on_tool_calls() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls");
+            let cap = u32::try_from(draws.between(1, 6)).unwrap();
+            let input = tool_input(&mut draws);
+            let world = World::new();
+            let task = world.task("looped");
+            let mut hand = world.plain(cap);
+            let looped = Role::looping(vec![Step::Ask(RunRequest::RunTool(input))]);
+            hand.play(seed, move |_| looped.clone());
+            hand.start();
+            let mut jobs = Vec::new();
+            for seq in 1..=u64::from(cap) {
+                assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+                let RunReply::Correlation(job) = hand.answered(seq) else {
+                    panic!(
+                        "call {seq} is answered with its id: {:?}",
+                        hand.answered(seq)
+                    );
+                };
+                assert!(!jobs.contains(&job), "call {seq} takes a wait of its own");
+                jobs.push(job);
+            }
+            let mut waits: Vec<_> = world
+                .waits_of(task)
+                .iter()
+                .map(|w| (w.correlation_id, w.state))
+                .collect();
+            waits.sort_unstable_by_key(|(id, _)| *id);
+            let mut want: Vec<_> = jobs.iter().map(|job| (*job, WaitState::Open)).collect();
+            want.sort_unstable_by_key(|(id, _)| *id);
+            assert_eq!(waits, want, "one open wait for each call");
+            let answers: Vec<_> = world
+                .submitted()
+                .iter()
+                .map(|s| (s.correlation, s.answer))
+                .collect();
+            let new: Vec<_> = jobs.iter().map(|job| (*job, Ok(Submitted::New))).collect();
+            assert_eq!(answers, new, "one submission for each call");
+            let (before, submitted) = (snapshot(world.rig.observer()), world.submitted());
+            let calls = world.rig.ports.model_access().calls().len();
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::TurnCap));
+            let next = u64::from(cap) + 1;
+            assert!(
+                hand.log().contains(&RunEvent::Asked(next)),
+                "the next request was handed over"
+            );
+            assert_eq!(hand.reply(next), None, "the capped request has no answer");
+            assert_eq!(hand.stops(), 1, "one stop");
+            assert_eq!(
+                snapshot(world.rig.observer()),
+                before,
+                "the cap writes nothing"
+            );
+            assert_eq!(world.submitted(), submitted, "the cap submits nothing");
+            assert_eq!(world.rig.ports.model_access().calls().len(), calls);
+            for (n, job) in jobs.iter().enumerate() {
+                let result = format!("result {n}");
+                world.push(world.rig.ports.sandbox().finish(*job, result.as_bytes()));
+            }
+            world.at(world.expiry(task) + 1);
+            let mut fresh = world.plain(64);
+            fresh.play(seed, |_| finisher());
+            fresh.start();
+            for job in &jobs {
+                assert_eq!(world.rig.wait(*job).state, WaitState::Completed);
+            }
+            assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
+            assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+            model_stop_leg(seed);
+            model_refused_leg(seed, false);
+            model_refused_leg(seed, true);
+            lost_outputs_leg(seed);
+            late_output_leg(seed);
+            revoked_read_leg(seed);
+        }
+
+        #[test]
+        fn job_of_another_task_is_refused() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "job_of_another_task_is_refused");
+            let input = tool_input(&mut draws);
+            let logs = [
+                drawn_bytes(&mut draws, 1, 64),
+                drawn_bytes(&mut draws, 1, 64),
+            ];
+            let own_log = drawn_bytes(&mut draws, 1, 64);
+            let from = draws.between(0, own_log.len() as u64 - 1);
+            let max = u32::try_from(draws.between(1, 2 * own_log.len() as u64)).unwrap();
+            let world = World::new();
+            let task = world.task("reader");
+            let near = world.task("near");
+            let far = task_elsewhere(&world);
+            let jobs = [
+                foreign_job(&world, near, &input, &logs[0]),
+                foreign_job(&world, far, &input, &logs[1]),
+            ];
+            let none = world.rig.correlation();
+            let read = |job, max| Ask::Fixed(RunRequest::JobRead { job, from: 0, max });
+            let mut asks = Vec::new();
+            for job in jobs {
+                asks.extend([read(job, 0), read(job, max)]);
+            }
+            asks.extend([read(none, 0), read(none, max)]);
+            asks.push(Ask::Fixed(RunRequest::RunTool(input.clone())));
+            let marked = own_log.len() as u64;
+            asks.extend([
+                Ask::Own { from, max },
+                Ask::Own { from: 0, max: 0 },
+                Ask::Own { from: 0, max: 0 },
+                read(none, 0),
+                Ask::Own { from, max },
+                Ask::Own { from, max: 1 },
+                Ask::Own {
+                    from: marked,
+                    max: u32::MAX,
+                },
+                Ask::Own { from: 0, max: 0 },
+                Ask::Own { from: 0, max: 0 },
+            ]);
+            asks.extend([Ask::Own { from: 0, max: 0 }, Ask::Own { from, max }]);
+            asks.extend([
+                Ask::Fixed(RunRequest::RunTool(input.clone())),
+                Ask::Own { from: 0, max: 0 },
+                Ask::Own { from: 0, max: 0 },
+            ]);
+            let mut hand = world.plain(64);
+            hand.play_with(move |_| {
+                Box::new(Reader {
+                    asks: asks.clone(),
+                    own: None,
+                    at: 0,
+                })
+            });
+            hand.start();
+            assert_eq!(world.rig.task(task).0.state, TaskState::Running);
+            let mut seq = 0;
+            for _ in jobs {
+                for _ in 0..2 {
+                    seq += 1;
+                    let before = snapshot(world.rig.observer());
+                    let read = turn(hand.did(), RequestKind::JobRead);
+                    assert_eq!(read.refused, None, "the relay refuses before any verb");
+                    let wrong = RunReply::Refused(RunRefusal::WrongTask);
+                    assert_eq!(hand.answered(seq), wrong, "request {seq}");
+                    assert_eq!(snapshot(world.rig.observer()), before, "B's rows stand");
+                }
+            }
+            let absent = Some(KernelError::NotFound(Key::Wait(none)));
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, absent);
+            assert_eq!(hand.answered(seq), RunReply::Refused(RunRefusal::Invalid));
+            seq += 1;
+            let absent = turn(hand.did(), RequestKind::JobRead).refused;
+            assert_eq!(absent, Some(KernelError::NotFound(Key::Wait(none))));
+            assert_eq!(hand.answered(seq), RunReply::Refused(RunRefusal::Invalid));
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+            let RunReply::Correlation(own) = hand.answered(seq) else {
+                panic!("the run's own call is answered: {:?}", hand.answered(seq));
+            };
+            world.rig.ports.sandbox().append(own, &own_log);
+            world.rig.ports.sandbox().append(own, MARKED);
+            let whole = [&own_log[..], MARKED].concat();
+            seq += 1;
+            let fault = PortErrorKind::Unavailable;
+            hand.store.fail_get_of(Key::Wait(own), fault);
+            let before = snapshot(world.rig.observer());
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(hand.store.ran().read_faults, 1, "the wait's load failed");
+            let busy = RunReply::Refused(RunRefusal::Busy);
+            assert_eq!(hand.answered(seq), busy, "a failed ownership load");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(hand.answered(seq), RunReply::Presence(Presence::Live));
+            world.rig.ports.sandbox().sever();
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(
+                hand.answered(seq),
+                RunReply::Presence(Presence::Unknown),
+                "the probe of a job whose sandbox is out of reach"
+            );
+            world.rig.ports.sandbox().restore();
+            seq += 1;
+            let listed = turn(hand.did(), RequestKind::JobRead).refused;
+            assert_eq!(listed, Some(KernelError::NotFound(Key::Wait(none))));
+            let invalid = RunReply::Refused(RunRefusal::Invalid);
+            assert_eq!(
+                hand.answered(seq),
+                invalid,
+                "an unlisted id beside a listed job"
+            );
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            let start = usize::try_from(from).unwrap();
+            let end = whole.len().min(start + max as usize);
+            let next = end as u64;
+            let result = log_reply(own, &whole[start..end], next);
+            assert_eq!(hand.answered(seq), result);
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            let one = log_reply(own, &whole[start..=start], from + 1);
+            assert_eq!(
+                hand.answered(seq),
+                one,
+                "a read whose max is 1 reads one byte"
+            );
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            let tail = RunReply::JobLog {
+                bytes: [&result_header(own)[..], MARKED_RESULT].concat(),
+                next: whole.len() as u64,
+            };
+            assert_eq!(
+                hand.answered(seq),
+                tail,
+                "a read of the marked bytes to the log's end, in the bytes of its tool result"
+            );
+            let logs: Vec<_> = hand
+                .log()
+                .into_iter()
+                .filter_map(|event| match event {
+                    RunEvent::Answered(n, reply @ RunReply::JobLog { .. }) => Some((n, reply)),
+                    _ => None,
+                })
+                .collect();
+            let own_reads = [(seq - 2, result), (seq - 1, one), (seq, tail)];
+            assert_eq!(logs, own_reads, "the run's own reads alone carry log bytes");
+            let rig = &world.rig;
+            let revoked = Record::Scope(rig.scope_record(rig.scope, None, &[]));
+            hand.store
+                .after_get(Key::Scope(rig.scope), peer_put(rig, revoked));
+            seq += 1;
+            let raced = turn(hand.did(), RequestKind::JobRead).refused;
+            let ran = hand.store.ran().after_get;
+            assert_eq!(
+                ran, 1,
+                "the grant left behind the presence read's scope read"
+            );
+            assert_eq!(raced, Some(KernelError::Denied(DenialKind::Read)));
+            let denied = RunReply::Refused(RunRefusal::Denied);
+            assert_eq!(
+                hand.answered(seq),
+                denied,
+                "a grant that left inside the read"
+            );
+            rig.put(Record::Scope(rig.scope_record(
+                rig.scope,
+                None,
+                &[rig.scope],
+            )));
+            world.push(world.rig.ports.sandbox().finish(own, b"the job's result"));
+            let done = hand.worker.take_in();
+            assert_eq!(
+                done.settled, 1,
+                "the take-in settles the job's wait: {done:?}"
+            );
+            assert_eq!(world.rig.wait(own).state, WaitState::Completed);
+            seq += 1;
+            let before = snapshot(world.rig.observer());
+            let settled = turn(hand.did(), RequestKind::JobRead).refused;
+            assert_eq!(settled, Some(KernelError::NotFound(Key::Wait(own))));
+            let invalid = RunReply::Refused(RunRefusal::Invalid);
+            assert_eq!(hand.answered(seq), invalid, "the presence of a settled job");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            let rig = &world.rig;
+            rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+            for _ in 0..2 {
+                seq += 1;
+                let denied = turn(hand.did(), RequestKind::JobRead).refused;
+                assert_eq!(denied, Some(KernelError::Denied(DenialKind::Read)));
+                let reply = RunReply::Refused(RunRefusal::Denied);
+                assert_eq!(hand.answered(seq), reply, "a revoked grant, request {seq}");
+            }
+            rig.put(Record::Scope(rig.scope_record(
+                rig.scope,
+                None,
+                &[rig.scope],
+            )));
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+            let RunReply::Correlation(second) = hand.answered(seq) else {
+                panic!("the second call is answered: {:?}", hand.answered(seq));
+            };
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(
+                hand.answered(seq),
+                RunReply::Presence(Presence::Live),
+                "the probe of the second job on its live instance"
+            );
+            let live = world.live();
+            let last = live.iter().map(|(_, held)| held.until).max();
+            world
+                .rig
+                .ports
+                .compute()
+                .reap(last.expect("a live instance"));
+            assert!(world.live().is_empty(), "every instance ended");
+            assert_eq!(world.rig.wait(second).state, WaitState::Open);
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(
+                hand.answered(seq),
+                RunReply::Presence(Presence::Gone),
+                "the probe of a job whose instance ended"
+            );
+        }
+
+        /// The sandbox wrapper revokes the scope's read grant inside the job read's own probe, and the read
+        /// returns `Denied(Read)`. The control leaves the hook unarmed and answers `Live`.
+        #[test]
+        fn job_presence_rechecks_its_rows_behind_the_probe() {
+            let seed = tod_seed();
+            let name = "job_presence_rechecks_its_rows_behind_the_probe";
+            let input = tool_input(&mut Stream::new(seed, name));
+            for hooked in [true, false] {
+                let mut world = World::new();
+                let sandbox = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(sandbox.clone());
+                let task = world.task("probed");
+                let own = Ask::Own { from: 0, max: 0 };
+                let call = Ask::Fixed(RunRequest::RunTool(input.clone()));
+                let mut hand = world.plain(64);
+                hand.play_with(reader(vec![call, own.clone(), own]));
+                hand.start();
+                assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+                let RunReply::Correlation(job) = hand.answered(1) else {
+                    panic!("the run's call is answered: {:?}", hand.answered(1));
+                };
+                assert_eq!(world.rig.wait(job).state, WaitState::Open);
+                assert_eq!(world.rig.wait(job).task, task);
+                let rig = &world.rig;
+                let fired = Arc::new(AtomicBool::new(false));
+                if hooked {
+                    let revoked = Record::Scope(rig.scope_record(rig.scope, None, &[]));
+                    let (revoke, flag) = (peer_put(rig, revoked), fired.clone());
+                    sandbox.arm(job, move || {
+                        revoke();
+                        flag.store(true, Ordering::SeqCst);
+                    });
+                }
+                let probed = sandbox.probes().len();
+                let read = turn(hand.did(), RequestKind::JobRead);
+                let probes = sandbox.probes()[probed..].to_vec();
+                assert_eq!(
+                    probes,
+                    [(ResourceHandle::Job(job), Presence::Live)],
+                    "hooked {hooked}: the read probes its job once, and the sandbox answers live"
+                );
+                if !hooked {
+                    assert_eq!(read.refused, None, "the control's read");
+                    assert_eq!(hand.answered(2), RunReply::Presence(Presence::Live));
+                    continue;
+                }
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "the grant left inside the read's own probe"
+                );
+                let denied = Some(KernelError::Denied(DenialKind::Read));
+                assert_eq!(read.refused, denied, "a grant that left inside the probe");
+                let reply = RunReply::Refused(RunRefusal::Denied);
+                assert_eq!(hand.answered(2), reply);
+                let again = turn(hand.did(), RequestKind::JobRead);
+                assert_eq!(again.refused, denied, "a read under the revoked grant");
+                assert_eq!(hand.answered(3), reply);
+                assert_eq!(
+                    sandbox.probes().len(),
+                    probed + 1,
+                    "a read under the revoked grant probes nothing"
+                );
+            }
+        }
+
+        #[test]
+        fn checkpoint_renders_a_job_probe_for_an_open_wait_of_the_task_alone() {
+            let seed = tod_seed();
+            let name = "checkpoint_renders_a_job_probe_for_an_open_wait_of_the_task_alone";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let states = [Presence::Unknown, Presence::Gone, Presence::Live];
+            let drawn: [Presence; 6] = std::array::from_fn(|_| states[draws.index(3)]);
+            let first = draws.index(6);
+
+            let world = World::new();
+            let rig = &world.rig;
+            let task = world.task("probed");
+            let (kernel, _, _) = world.second();
+            let lease = kernel.claim(task).unwrap();
+            let [kept, settled, noted] =
+                [(); 3].map(|()| kernel.run_tool(&lease, input.clone()).unwrap());
+            let theirs = foreign_job(&world, world.task("beside"), &input, b"");
+            let stray = rig.correlation();
+            let mut wait = rig.wait(settled);
+            wait.state = WaitState::Completed;
+            rig.put(Record::Wait(wait));
+            let created = rig.wait(noted).created_at;
+            let note = call_note_id(CallKind::Tool, noted, created).expect("a tool note's id");
+            let Record::Note(mut note) = rig.row(&Key::Note(note)).into_record() else {
+                panic!("a note under a note key");
+            };
+            note.compartment = CompartmentId::of(ScopeId::mint(rig.at(), 77).unwrap());
+            rig.put(Record::Note(note));
+            let Record::Wait(mut bare) = padded_wait(&world, &rig.task(task).0, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            bare.state = WaitState::Open;
+            let unnoted = bare.correlation_id;
+            rig.put(Record::Wait(bare));
+            assert_eq!(
+                [kept, noted, unnoted].map(|job| (rig.wait(job).task, rig.wait(job).state)),
+                [(task, WaitState::Open); 3],
+                "three of the task's waits stand open"
+            );
+            assert_ne!(rig.wait(theirs).task, task, "a job of another task");
+            let ids = [kept, settled, noted, unnoted, theirs, stray];
+            let mut probes: Vec<(CorrelationId, Presence)> = ids.into_iter().zip(drawn).collect();
+            probes.rotate_left(first);
+            let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+            kernel.begin_run(&lease, run, &probes).unwrap();
+            let mut want = Vec::new();
+            for state in states {
+                let rendered = probes
+                    .iter()
+                    .filter(|(id, probe)| *probe == state && [kept, stray].contains(id));
+                want.extend(rendered.map(|(id, _)| format!("job {id} {state:?}")));
+            }
+            assert_eq!(
+                job_lines(&world, task),
+                want,
+                "the checkpoint holds the probe of the task's open wait with its tool note and the \
+                 probe that names no stored wait; the probes of a settled wait, of a wait whose \
+                 note stands in another compartment, of a wait with no tool note and of another \
+                 task's wait stay out"
+            );
+
+            let plants = [
+                None,
+                Some((false, Some(WaitState::Cancelled))),
+                Some((false, Some(WaitState::Open))),
+                Some((true, Some(WaitState::Cancelled))),
+                Some((true, None)),
+            ];
+            for change in plants {
+                let mut world = World::new();
+                let sandbox = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(sandbox.clone());
+                let task = world.task("probed");
+                let (holder, _, _) = world.second();
+                let lease = holder.claim(task).unwrap();
+                let job = holder.run_tool(&lease, input.clone()).unwrap();
+                world.at(lease.expires_at.as_millis() + 1);
+                let beside = world.task("beside");
+                let (peer, _, _) = world.second();
+                peer.claim(beside).unwrap();
+                let mut hand = world.plain(64);
+                hand.play_with(reader(vec![]));
+                let fired = Arc::new(AtomicBool::new(false));
+                let wait = world.rig.wait(job);
+                let note = call_note_id(CallKind::Tool, job, wait.created_at);
+                let note = Key::Note(note.expect("a tool note's id"));
+                let stood = [Key::Wait(job), note.clone()].map(|key| world.rig.row(&key));
+                if let Some((behind_the_context, state)) = change {
+                    let put = match state {
+                        Some(state) => {
+                            let mut wait = wait;
+                            wait.state = state;
+                            if state == WaitState::Open {
+                                wait.task = beside;
+                            }
+                            Record::Wait(wait)
+                        }
+                        None => stood[1].record().clone(),
+                    };
+                    let (write, flag) = (peer_put(&world.rig, put), fired.clone());
+                    let write = move || {
+                        write();
+                        flag.store(true, Ordering::SeqCst);
+                    };
+                    if behind_the_context {
+                        let (store, again) = (Arc::downgrade(&hand.store), note.clone());
+                        hand.store.after_get(note.clone(), move || {
+                            store.upgrade().unwrap().after_get(again, write);
+                        });
+                    } else {
+                        sandbox.arm(job, write);
+                    }
+                }
+                hand.start();
+                assert_eq!(
+                    sandbox.probes(),
+                    [(ResourceHandle::Job(job), Presence::Live)],
+                    "{change:?}: the waking pass probes the task's job once, and it is live"
+                );
+                assert_eq!(
+                    fired.load(Ordering::SeqCst),
+                    change.is_some(),
+                    "{change:?}: the write of the wait, or of the note where the plant names no state, \
+                     ran inside that probe, or inside the checkpoint's read of the job's note, behind \
+                     its read of the wait"
+                );
+                if change == Some((true, None)) {
+                    let rows = [Key::Wait(job), note].map(|key| world.rig.row(&key));
+                    let raised = Versioned::new(stood[1].record().clone(), stood[1].version() + 1);
+                    assert_eq!(
+                        rows,
+                        [stood[0].clone(), raised],
+                        "the wait stands at its version, and the tool note with its body one version on"
+                    );
+                }
+                let want: Vec<String> = match change {
+                    None => vec![format!("job {job} Live")],
+                    Some(_) => vec![],
+                };
+                assert_eq!(
+                    job_lines(&world, task),
+                    want,
+                    "{change:?}: the run's checkpoint holds the probe of a wait the task holds open \
+                     and that stands with its note, and of no wait that was settled or moved to \
+                     another task inside the probe or behind the checkpoint's read of it, and of no \
+                     wait whose note was put again behind the checkpoint's read of that note"
+                );
+            }
+        }
+
+        #[test]
+        fn stale_session_changes_nothing_after_a_takeover() {
+            let seed = tod_seed();
+            for verb in [RequestKind::RunTool, RequestKind::RequestEffect] {
+                takeover_leg(seed, verb);
+            }
+        }
+    }
+}

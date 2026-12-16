@@ -2,9 +2,13 @@
 //! runs one over the ports it is given, and `render` turns the values into lines; these build without the store
 //! features. `stores` opens the SQLite record store and the local blob store of one root, and `footprint`
 //! measures the fixed event mix of `mix`; both need the two store features.
+//!
+//! `connections` builds when both store features are disabled.
 
 pub mod burst;
 pub mod cli;
+pub mod connections;
+pub mod descriptors;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod mix;
@@ -261,10 +265,13 @@ mod tests {
             "{message}"
         );
         let both = "[\"store-sqlite\", \"blob-fs\"]";
-        let defaults = "[\"store-sqlite\", \"blob-fs\", \"intake-spool\"]";
+        let defaults = "[\"store-sqlite\", \"blob-fs\", \"intake-spool\", \"runner-child\"]";
         let literal = manifest
             .replace(both, "['blob-fs', 'store-sqlite']")
-            .replace(defaults, "['blob-fs', 'store-sqlite', 'intake-spool']")
+            .replace(
+                defaults,
+                "['blob-fs', 'store-sqlite', 'intake-spool', 'runner-child']",
+            )
             .replace("name = \"hot_bytes\"", "name = 'hot_bytes'");
         assert_eq!(literal.matches("'store-sqlite'").count(), 4, "{literal}");
         check_manifest(&literal);

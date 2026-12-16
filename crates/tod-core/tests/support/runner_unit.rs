@@ -51,6 +51,11 @@ fn task() -> TaskId {
     TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range")
 }
 
+fn tasks() -> [TaskId; 2] {
+    let other = TaskId::mint(Timestamp::from_millis(5), 2).expect("a time inside the id range");
+    [task(), other]
+}
+
 /// The message of the panic that `run` raises.
 fn panic_message(run: impl FnOnce()) -> String {
     let payload = catch_unwind(AssertUnwindSafe(run)).expect_err("the rule panics");
@@ -223,6 +228,7 @@ fn seen(free: &Mutex<Vec<bool>>) -> Vec<bool> {
 struct Reentrant {
     runner: Weak<InMemoryRunner>,
     run: CorrelationId,
+    task: TaskId,
     after_stop: PeerMove,
     _probe: DropProbe,
 }
@@ -235,13 +241,13 @@ impl ScriptedPeer for Reentrant {
             "a move runs with the lock released"
         );
         assert_eq!(
-            runner.poll(self.run),
+            runner.poll(self.run, self.task),
             Ok(RunPoll::Idle),
             "a poll during a move is Idle"
         );
         if reply.is_none() {
             assert_eq!(
-                runner.submit(self.run, task()),
+                runner.submit(self.run, self.task),
                 Ok(Submitted::Duplicate),
                 "a submission during the first move finds the run"
             );
@@ -249,11 +255,15 @@ impl ScriptedPeer for Reentrant {
         }
         let other = RunReply::Correlation(id(9, 0x20));
         assert_eq!(
-            runner.answer(self.run, 1, other),
+            runner.answer(self.run, self.task, 1, other),
             Ok(()),
             "a repeat during the move delivers nothing"
         );
-        assert_eq!(runner.stop(self.run), Ok(()), "stop during a move is Ok");
+        assert_eq!(
+            runner.stop(self.run, self.task),
+            Ok(()),
+            "stop during a move is Ok"
+        );
         self.after_stop.clone()
     }
 }
@@ -290,6 +300,7 @@ fn stop_during_a_move(draw: u128, after_stop: PeerMove) {
         Box::new(Reentrant {
             runner: Weak::clone(&weak),
             run,
+            task: submitted,
             after_stop: after_stop.clone(),
             _probe: DropProbe {
                 runner: Weak::clone(&weak),
@@ -306,10 +317,14 @@ fn stop_during_a_move(draw: u128, after_stop: PeerMove) {
         seq: 1,
         request: RunRequest::ModelCall(Vec::new()),
     };
-    assert_eq!(runner.poll(run), Ok(first), "the peer asks request 1");
+    assert_eq!(
+        runner.poll(run, submitted),
+        Ok(first),
+        "the peer asks request 1"
+    );
     let reply = RunReply::Correlation(id(9, 0x21));
     assert_eq!(
-        runner.answer(run, 1, reply.clone()),
+        runner.answer(run, submitted, 1, reply.clone()),
         Ok(()),
         "answer 1 is accepted"
     );
@@ -320,11 +335,11 @@ fn stop_during_a_move(draw: u128, after_stop: PeerMove) {
     );
     let stopped = RunPoll::Ended(RunEnd::Stopped);
     assert_eq!(
-        runner.poll(run),
+        runner.poll(run, submitted),
         Ok(stopped),
         "the stop during the move holds"
     );
-    assert_eq!(runner.stop(run), Ok(()), "a second stop is Ok");
+    assert_eq!(runner.stop(run, submitted), Ok(()), "a second stop is Ok");
     assert_eq!(
         runner.log(run),
         vec![
@@ -336,6 +351,47 @@ fn stop_during_a_move(draw: u128, after_stop: PeerMove) {
         ],
         "one delivery, a Stopped for each stop and one end"
     );
+}
+
+#[test]
+fn a_call_for_another_task_inside_a_runs_factory_is_refused() {
+    let run = id(9, 4);
+    let [owner, another] = tasks();
+    let runner = Arc::new(InMemoryRunner::default());
+    let made = Arc::new(Mutex::new(Vec::new()));
+    let (weak, calls) = (Arc::downgrade(&runner), Arc::clone(&made));
+    runner.on_submit(Box::new(move |_| {
+        let runner = weak.upgrade().expect("the test holds the runner");
+        let reply = RunReply::Correlation(id(9, 0x22));
+        let kinds = [
+            runner.submit(run, another).map(drop),
+            runner.poll(run, another).map(drop),
+            runner.answer(run, another, 1, reply),
+            runner.stop(run, another),
+        ]
+        .map(|made| made.map_err(|error| error.kind()));
+        calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(kinds);
+        Box::new(Quiet)
+    }));
+    assert_eq!(
+        runner.submit(run, owner),
+        Ok(Submitted::New),
+        "a fresh id is new"
+    );
+    assert_eq!(
+        *made.lock().unwrap_or_else(PoisonError::into_inner),
+        [Err(PortErrorKind::Refused); 4],
+        "inside the run's factory, `submit`, `poll`, `answer` and `stop` for another task are Refused"
+    );
+    assert_eq!(
+        runner.poll(run, owner),
+        Ok(RunPoll::Idle),
+        "the run lives on for its own task"
+    );
+    assert_eq!(runner.log(run), Vec::new(), "the refused calls log nothing");
 }
 
 struct StopsThenPanics {
@@ -353,7 +409,11 @@ impl ScriptedPeer for StopsThenPanics {
             runner.state.try_lock().is_ok(),
             "the callback runs with the lock released"
         );
-        assert_eq!(runner.stop(self.run), Ok(()), "stop during a move is Ok");
+        assert_eq!(
+            runner.stop(self.run, task()),
+            Ok(()),
+            "stop during a move is Ok"
+        );
         panic!("the peer panics after its stop");
     }
 }
@@ -374,9 +434,13 @@ fn a_peer_that_stops_its_run_and_panics_leaves_it_stopped() {
         seq: 1,
         request: RunRequest::ModelCall(Vec::new()),
     };
-    assert_eq!(runner.poll(run), Ok(first), "the peer asks request 1");
+    assert_eq!(
+        runner.poll(run, task()),
+        Ok(first),
+        "the peer asks request 1"
+    );
     let panic = catch_unwind(AssertUnwindSafe(|| {
-        runner.answer(run, 1, RunReply::Stepped)
+        runner.answer(run, task(), 1, RunReply::Stepped)
     }))
     .expect_err("the peer's panic leaves the answer");
     assert_eq!(
@@ -385,7 +449,7 @@ fn a_peer_that_stops_its_run_and_panics_leaves_it_stopped() {
         "the peer's own panic"
     );
     assert_eq!(
-        runner.poll(run),
+        runner.poll(run, task()),
         Ok(RunPoll::Ended(RunEnd::Stopped)),
         "the stop before the panic holds"
     );
@@ -402,7 +466,11 @@ fn a_factory_that_stops_its_run_and_panics_leaves_it_stopped() {
             runner.state.try_lock().is_ok(),
             "the callback runs with the lock released"
         );
-        assert_eq!(runner.stop(run), Ok(()), "stop inside the factory is Ok");
+        assert_eq!(
+            runner.stop(run, task()),
+            Ok(()),
+            "stop inside the factory is Ok"
+        );
         panic!("the factory panics after its stop");
     }));
     let panic = catch_unwind(AssertUnwindSafe(|| runner.submit(run, task())))
@@ -413,7 +481,7 @@ fn a_factory_that_stops_its_run_and_panics_leaves_it_stopped() {
         "the factory's own panic"
     );
     assert_eq!(
-        runner.poll(run),
+        runner.poll(run, task()),
         Ok(RunPoll::Ended(RunEnd::Stopped)),
         "the stop before the panic holds"
     );
@@ -454,7 +522,7 @@ fn a_replaced_factory_and_a_stopped_peer_drop_with_the_lock_released() {
     let run = id(9, 0x30);
     assert_eq!(runner.submit(run, task()), Ok(Submitted::New), "a fresh id");
     assert_eq!(seen(&free), Vec::<bool>::new(), "the hanging peer stands");
-    assert_eq!(runner.stop(run), Ok(()), "stop on a live run is Ok");
+    assert_eq!(runner.stop(run, task()), Ok(()), "stop on a live run is Ok");
     assert_eq!(
         seen(&free),
         vec![true],
@@ -520,7 +588,7 @@ fn the_poll_suite_panics_at_its_idle_bound() {
                 assert!(paces.get() < 3, "the suite paces below its idle bound");
             },
             3,
-            task(),
+            tasks(),
             1,
         );
     });
@@ -532,6 +600,32 @@ fn the_poll_suite_panics_at_its_idle_bound() {
         paces.get(),
         2,
         "the suite paces after each idle poll below the bound"
+    );
+}
+
+#[test]
+fn the_poll_suite_refuses_one_task_twice_ahead_of_its_first_call() {
+    let runner = InMemoryRunner::default();
+    let armed = Cell::new(0);
+    let message = panic_message(|| {
+        conformance_polls(
+            &runner,
+            &|_| armed.set(armed.get() + 1),
+            &|| {},
+            3,
+            [task(); 2],
+            1,
+        );
+    });
+    assert!(
+        message
+            .starts_with("assertion `left != right` failed: the caller passes two distinct tasks"),
+        "the suite names the caller's equal tasks: {message}"
+    );
+    assert_eq!(
+        (armed.get(), runner.runs()),
+        (0, Vec::new()),
+        "the suite arms no peer and submits nothing"
     );
 }
 
@@ -694,7 +788,7 @@ impl Wrong {
         self.seen().runs.iter().any(|(outer, _)| *outer == run)
     }
 
-    fn free_id(&self, call: Call, run: CorrelationId) -> Result<(), PortError> {
+    fn free_id(&self, call: Call, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         if self.named(run) {
             return Ok(());
         }
@@ -704,7 +798,7 @@ impl Wrong {
                 Err(PortError::new(PortErrorKind::Unavailable, "no run"))
             }
             (Some(Fault::FreeIdCallStopsTheLatestRun(leaks)), Some(latest)) if leaks == call => {
-                let _ = self.inner.stop(latest);
+                let _ = self.inner.stop(latest, task);
                 Ok(())
             }
             _ => Ok(()),
@@ -803,7 +897,7 @@ impl Runner for Wrong {
         let harmed_restart = match self.repeat_harms(correlation) {
             Some(Harms::TheIdleRun) => {
                 for idle in self.idle_runs() {
-                    let _ = self.inner.stop(idle);
+                    let _ = self.inner.stop(idle, task);
                 }
                 false
             }
@@ -811,7 +905,7 @@ impl Runner for Wrong {
                 let repeated = self.target(correlation, false);
                 let asking = self.asks(repeated);
                 if asking {
-                    let _ = self.inner.stop(repeated);
+                    let _ = self.inner.stop(repeated, task);
                 }
                 !asking
             }
@@ -833,20 +927,20 @@ impl Runner for Wrong {
         drop(seen);
         if !known && self.fault == Some(Fault::FreshSubmitEndsIdleRuns) {
             for idle in self.idle_runs() {
-                let _ = self.inner.stop(idle);
+                let _ = self.inner.stop(idle, task);
             }
         }
         let answer = self.inner.submit(inner, task)?;
         Ok(if known { Submitted::Duplicate } else { answer })
     }
 
-    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+    fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
         let idle_before = self.seen().idle_poll.take();
         let repeats = idle_before == Some(run);
         let switched = idle_before.is_some() && !repeats;
-        self.free_id(Call::Poll, run)?;
+        self.free_id(Call::Poll, run, task)?;
         let target = self.target(run, true);
-        let polled = self.inner.poll(target)?;
+        let polled = self.inner.poll(target, task)?;
         let hides = match self.fault {
             Some(Fault::IdlePollOfAnotherIdHidesARequest) => switched,
             Some(Fault::IdlePollOfANewerIdHidesARequest) => {
@@ -861,7 +955,9 @@ impl Runner for Wrong {
         };
         match (self.fault, &shown) {
             (Some(Fault::HandOverAnswers), RunPoll::Asked { seq, .. }) => {
-                let _ = self.inner.answer(target, *seq, RunReply::Correlation(run));
+                let _ = self
+                    .inner
+                    .answer(target, task, *seq, RunReply::Correlation(run));
             }
             (Some(Fault::SecondStopExits), RunPoll::Ended(RunEnd::Stopped)) => {
                 let stops = self.seen().stops.iter().filter(|id| **id == run).count();
@@ -870,7 +966,7 @@ impl Runner for Wrong {
                 }
             }
             (Some(Fault::IdlePollStopsItsRun), RunPoll::Idle) => {
-                let _ = self.inner.stop(target);
+                let _ = self.inner.stop(target, task);
             }
             (
                 Some(
@@ -881,7 +977,7 @@ impl Runner for Wrong {
             ) if repeats => {
                 let older = fault == Fault::SecondIdlePollReadsAnOlderAsker;
                 if let Some(asker) = self.another_asker(target, older) {
-                    return self.inner.poll(asker);
+                    return self.inner.poll(asker, task);
                 }
             }
             _ => {}
@@ -892,9 +988,15 @@ impl Runner for Wrong {
         Ok(shown)
     }
 
-    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+    fn answer(
+        &self,
+        run: CorrelationId,
+        task: TaskId,
+        seq: u64,
+        reply: RunReply,
+    ) -> Result<(), PortError> {
         self.seen().idle_poll = None;
-        self.free_id(Call::Answer, run)?;
+        self.free_id(Call::Answer, run, task)?;
         let named = self.named(run);
         let refused_before = self.seen().free_answers.contains(&(run, seq));
         match self.fault {
@@ -917,7 +1019,7 @@ impl Runner for Wrong {
         let askers = self.askers(own, seq);
         if self.fault == Some(Fault::AnswersEveryAsker) {
             for other in askers.iter().filter(|asker| **asker != own) {
-                let _ = self.inner.answer(*other, seq, reply.clone());
+                let _ = self.inner.answer(*other, task, seq, reply.clone());
             }
         }
         let target = match (self.fault, askers.first(), askers.last()) {
@@ -925,7 +1027,7 @@ impl Runner for Wrong {
             (Some(Fault::AnswersTheLatestAsker), _, Some(latest)) => *latest,
             _ => own,
         };
-        let result = self.inner.answer(target, seq, reply);
+        let result = self.inner.answer(target, task, seq, reply);
         let mut seen = self.seen();
         let answered = seen.answered.contains(&(run, seq));
         if result.is_ok() && !answered {
@@ -937,9 +1039,9 @@ impl Runner for Wrong {
         result
     }
 
-    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+    fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         self.seen().idle_poll = None;
-        self.free_id(Call::Stop, run)?;
+        self.free_id(Call::Stop, run, task)?;
         let repeated = {
             let mut seen = self.seen();
             let repeated = seen.stops.contains(&run);
@@ -962,10 +1064,10 @@ impl Runner for Wrong {
         };
         if every {
             for inner in self.inner_ids() {
-                let _ = self.inner.stop(inner);
+                let _ = self.inner.stop(inner, task);
             }
         }
-        self.inner.stop(target)
+        self.inner.stop(target, task)
     }
 }
 
@@ -985,7 +1087,7 @@ fn polls_over(fault: Option<Fault>) {
             })
         }));
     };
-    conformance_polls(&wrong, &arm, &|| {}, 1, task(), 1);
+    conformance_polls(&wrong, &arm, &|| {}, 1, tasks(), 1);
 }
 
 /// Checks that the poll suite panics over a runner with `fault`, at the assertion whose message is `rule`.
@@ -1280,9 +1382,8 @@ fn the_overlap_rule_ends_when_one_of_its_threads_fails_to_start() {
 #[test]
 fn the_submit_suite_leaves_the_five_ids_of_its_doc_with_no_stop() {
     let runner = InMemoryRunner::default();
-    let other = TaskId::mint(Timestamp::from_millis(5), 2).expect("a time inside the id range");
     let run: u64 = 7;
-    conformance(&runner, [task(), other], run);
+    conformance(&runner, tasks(), run);
     let minted = |millis, draw: u128| id(millis, (u128::from(run) << 16) | draw);
     let ids = vec![
         minted(0, 1),

@@ -11,10 +11,10 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryKey,
-    DestinationId, Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation,
-    OperationId, Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, Trigger,
-    Wait, WorkerId,
+    Authority, Budget, CancelRule, CompartmentId, Connection, ConnectionId, ConnectionState,
+    ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
+    Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Scope,
+    ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, Trigger, Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
@@ -244,6 +244,26 @@ impl Rig {
         note.sources = sources;
         self.put(Record::Note(note));
         Key::Note(id)
+    }
+
+    pub fn connection(&self) -> Key {
+        self.connection_in(self.scope, CompartmentId::of(self.scope))
+    }
+
+    pub fn connection_in(&self, scope: ScopeId, compartment: CompartmentId) -> Key {
+        let id = ConnectionId::new(&format!("connection-{}", self.draw())).unwrap();
+        let mut connection = Connection::new(
+            id.clone(),
+            ConnectorName::new("intake-spool").unwrap(),
+            ConnectorVersion::new("1").unwrap(),
+            ContentHash::of(b"a manifest"),
+            scope,
+            compartment,
+            self.at(),
+        );
+        connection.state = ConnectionState::Admitted;
+        self.put(Record::Connection(connection));
+        Key::Connection(id)
     }
 }
 

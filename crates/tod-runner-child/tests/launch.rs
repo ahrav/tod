@@ -176,3 +176,25 @@ fn the_adapter_writes_nothing_on_its_hosts_output() {
 fn the_cases_write_nothing_on_standard_output() {
     peer::silent("the_cases_write_nothing_on_standard_output");
 }
+
+#[test]
+fn a_descriptor_gone_at_its_link_read_is_left_out_of_the_scan() {
+    let read = |kind: std::io::ErrorKind| Err(std::io::Error::from(kind));
+    let target = std::path::PathBuf::from("pipe:[41]");
+    assert_eq!(
+        peer::listed(7, Ok(target)),
+        Some((7, b"pipe:[41]".to_vec())),
+        "a link that reads is listed with its target's bytes"
+    );
+    assert_eq!(
+        peer::listed(7, read(std::io::ErrorKind::NotFound)),
+        None,
+        "a descriptor closed between the listing and its link read counts as closed"
+    );
+    let denied =
+        std::panic::catch_unwind(|| peer::listed(7, read(std::io::ErrorKind::PermissionDenied)));
+    assert!(
+        denied.is_err(),
+        "a link read that fails with another error fails the scan"
+    );
+}
