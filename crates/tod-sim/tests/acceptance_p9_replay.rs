@@ -189,7 +189,7 @@ mod acceptance {
             use tod_sim::eval::case::{CaseId, Refusal as CaseRefusal, SetRefusal};
             use tod_sim::eval::replay::{Memory, Refusal, Replayed, directory, read_directory};
 
-            use crate::versions::{Counting, H1, H3, T1, file, sound};
+            use crate::versions::{Counting, H1, H3, T1, T3, file, sound};
 
             #[track_caller]
             fn refused(entries: &[(&str, &str)]) -> Refusal {
@@ -246,6 +246,13 @@ mod acceptance {
                     ("a-0.json", &sound("a-0")),
                 ];
                 assert_eq!(refused(&two_changed), expected, "the first in id order");
+                let second = file(
+                    "b-1",
+                    &[(H3, Some(T3)), (H1, Some("build 42 of atlas failed"))],
+                );
+                let behind_a_sound_input =
+                    [("b-1.json", second.as_str()), ("a-0.json", &sound("a-0"))];
+                assert_eq!(refused(&behind_a_sound_input), expected);
             }
 
             #[test]
@@ -259,15 +266,23 @@ mod acceptance {
 
             #[test]
             fn a_file_whose_id_is_not_its_name_refuses_the_directory() {
-                let entries = [("a-0.json", sound("a-0")), ("copy.json", sound("dev-d0"))];
-                let entries: Vec<_> = entries.iter().map(|(n, t)| (*n, t.as_str())).collect();
-                let id = CaseId::new("dev-d0").expect("a valid id");
-                let expected = Refusal::Name("copy.json".to_owned(), id);
-                assert_eq!(refused(&entries), expected);
-                assert_eq!(
-                    expected.to_string(),
-                    r#""copy.json" holds the case "dev-d0""#
-                );
+                let rows = [
+                    (
+                        "copy.json",
+                        "dev-d0",
+                        r#""copy.json" holds the case "dev-d0""#,
+                    ),
+                    ("b.json", "b-1", r#""b.json" holds the case "b-1""#),
+                    ("b-1.json", "b", r#""b-1.json" holds the case "b""#),
+                ];
+                for (name, held, text) in rows {
+                    let (first, other) = (sound("a-0"), sound(held));
+                    let entries = [("a-0.json", first.as_str()), (name, &other)];
+                    let id = CaseId::new(held).expect("a valid id");
+                    let expected = Refusal::Name(name.to_owned(), id);
+                    assert_eq!(refused(&entries), expected);
+                    assert_eq!(expected.to_string(), text);
+                }
             }
 
             #[test]
