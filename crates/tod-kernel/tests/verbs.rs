@@ -26,8 +26,8 @@ use tod_core::records::{
 };
 use tod_core::trace::{Manifest, TraceContext, TraceError};
 use tod_core::verbs::{
-    EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
-    Step, StepEnd, WakeContext,
+    EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, Question, SettleOutcome,
+    Settlement, Step, StepEnd, WakeContext,
 };
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError, RunLimits, Worker};
 
@@ -2516,6 +2516,79 @@ fn a_settlement_beside_a_task_row_stored_after_its_read_plans_again_and_wakes_th
     );
     assert_eq!(rig.wait(correlation).state, WaitState::TimedOut);
     assert_eq!(rig.task(task).0.state, TaskState::Pending);
+}
+
+#[test]
+fn a_new_intent_whose_token_a_peer_raises_before_its_commit_is_fenced() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+    rig.ports.record_store().set(past);
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let (peer, task, token) = (rig.other_worker(), lease.task, lease.token);
+    store.before_commit(move || {
+        assert!(peer.claim(task).is_ok_and(|taken| taken.token > token));
+    });
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    assert_eq!(
+        kernel.request_effect(&lease, effect),
+        Err(KernelError::LeaseLost)
+    );
+    assert_eq!(
+        store.ran().before_commit,
+        1,
+        "the peer acted inside the call"
+    );
+    assert_eq!(
+        rig.ports
+            .record_store()
+            .scan(RecordKind::Operation)
+            .unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        store.commit_attempts(),
+        [Err(CommitError::Fenced(task))],
+        "the store refuses the intent's commit by its fence"
+    );
+}
+
+#[test]
+fn a_question_whose_token_a_peer_raises_before_its_commit_is_fenced() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+    rig.ports.record_store().set(past);
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let (peer, task, token) = (rig.other_worker(), lease.task, lease.token);
+    store.before_commit(move || {
+        assert!(peer.claim(task).is_ok_and(|taken| taken.token > token));
+    });
+    let question = Question::new(Statement::new("which build?").unwrap());
+    assert_eq!(
+        kernel.ask_person(&lease, question),
+        Err(KernelError::LeaseLost)
+    );
+    assert_eq!(
+        store.ran().before_commit,
+        1,
+        "the peer acted inside the call"
+    );
+    assert_eq!(
+        rig.ports.record_store().scan(RecordKind::Wait).unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        store.commit_attempts(),
+        [Err(CommitError::Fenced(task))],
+        "the store refuses the question's commit by its fence"
+    );
 }
 
 #[test]
