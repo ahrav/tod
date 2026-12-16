@@ -439,7 +439,7 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
-                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated, true);
+                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated);
                     }
                     Ok(base) => {
                         if let Some(kept) = joined(&connect, &path)? {
@@ -481,7 +481,7 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
-        Self::admit(connection, path, live, expected, sync, true, false)
+        Self::admit(connection, path, live, expected, sync, true)
     }
 
     fn admit(
@@ -491,10 +491,9 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         share: bool,
-        first: bool,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
-        let mut connection = LiveConnection {
+        let connection = LiveConnection {
             db: connection,
             live,
         };
@@ -532,9 +531,6 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
-        if first {
-            empty_log(&mut connection, path)?;
-        }
         if let Some(live) = &connection.live {
             if let Err(error) = sync(live) {
                 if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
@@ -1051,112 +1047,6 @@ fn checkpoint(
     connection.busy_timeout(wait)?;
     timeout(connection)?;
     Ok(answer)
-}
-
-/// `empty_log` is the step of the first handle on a spool file. Frames that a failed or killed writer left in
-/// the log can stand in pages the device never received, and a later commit's sync covers the new pages
-/// alone. Where the log holds bytes, `empty_log` runs one truncating checkpoint through `checkpoint`, which
-/// waits out the busy timeout, and accepts a complete one, which copied every frame and emptied the log; a
-/// held-back or failed one refuses the open. It then syncs the log through a descriptor of its own. The one-byte read waits for a truncation
-/// that another handle has in flight.
-fn empty_log(connection: &mut Connection, main: &Path) -> Result<(), OpenError> {
-    use std::os::unix::fs::FileExt;
-    const EMPTY: &str = "empty the log into the spool file";
-    let path = sidecar(main, "-wal");
-    let log = match File::options().read(true).write(true).open(&path) {
-        Ok(log) => log,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(OpenError::io(EMPTY)(error)),
-    };
-    if log.read_at(&mut [0], 0).map_err(OpenError::io(EMPTY))? > 0 {
-        const REWRITE: &str = "write the log again";
-        let written = rewrite(connection, &log, &path).map_err(OpenError::engine(REWRITE))?;
-        written.map_err(OpenError::io(REWRITE))?;
-        let truncate = "PRAGMA main.wal_checkpoint(TRUNCATE)";
-        match checkpoint(connection, truncate, true).map_err(OpenError::engine(EMPTY))? {
-            Checkpoint::Complete => {}
-            Checkpoint::Held => {
-                return Err(OpenError::Failed {
-                    step: EMPTY,
-                    code: 5,
-                });
-            }
-            Checkpoint::Failed(error) => return Err(OpenError::engine(EMPTY)(error)),
-        }
-    }
-    log.sync_all().map_err(OpenError::io("sync the log"))
-}
-
-/// `rewrite` writes the log's header and frames again and syncs them, under the write lock, ahead of the
-/// first-use checkpoint. Behind a failed sync the kernel can hold the log's pages clean while the device
-/// never received them. A write of the same bytes marks the pages dirty, so the sync behind it covers every
-/// frame that the checkpoint then copies, and a power loss inside the copy leaves a log that repairs the
-/// main file. The frame count is the engine's reading ahead of the lock; a frame that another handle appends
-/// behind that reading is covered by that handle's own sync.
-fn rewrite(
-    connection: &Connection,
-    log: &File,
-    path: &std::path::Path,
-) -> rusqlite::Result<std::io::Result<()>> {
-    use std::os::unix::fs::FileExt;
-    let number = |sql: &str, at: usize| connection.query_row(sql, [], |row| row.get::<_, i64>(at));
-    let frames = u64::try_from(number("PRAGMA main.wal_checkpoint(NOOP)", 1)?).unwrap_or(0);
-    let page = u64::try_from(number("PRAGMA main.page_size", 0)?).unwrap_or(0);
-    let end = 32 + frames * (page + 24);
-    connection.execute_batch("BEGIN IMMEDIATE")?;
-    let write = || {
-        // The flag that makes a read bypass the page cache, by the target's own value.
-        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-        const DIRECT: i32 = 0o200_000;
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-        const DIRECT: i32 = 0o40_000;
-        const BLOCK: usize = 4096;
-        use std::os::unix::fs::OpenOptionsExt;
-        // Where the file system refuses the flag, every block counts as differing and is written again.
-        let device = File::options()
-            .read(true)
-            .custom_flags(DIRECT)
-            .open(path)
-            .ok();
-        let mut cached = vec![0_u8; 1 << 20];
-        // A direct read takes a buffer at a block's alignment: a window inside a longer buffer.
-        let mut held = vec![0_u8; (1 << 20) + BLOCK];
-        let skew = held.as_ptr().align_offset(BLOCK);
-        let (mut at, mut wrote) = (0, false);
-        while at < end {
-            let want =
-                usize::try_from(end - at).map_or(cached.len(), |left| left.min(cached.len()));
-            let got = log.read_at(&mut cached[..want], at)?;
-            if got == 0 {
-                break;
-            }
-            let window = &mut held[skew..skew + (1 << 20)];
-            let mut have = 0;
-            while let (Some(device), true) = (&device, have < got) {
-                let read = device.read_at(&mut window[have..], at + have as u64)?;
-                if read == 0 {
-                    break;
-                }
-                have += read;
-            }
-            // A block is written again where the device's bytes differ from the cache's, so a log that
-            // the device holds whole takes no write.
-            let mut from = 0;
-            while from < got {
-                let to = (from + BLOCK).min(got);
-                if have < to || window[from..to] != cached[from..to] {
-                    log.write_all_at(&cached[from..to], at + from as u64)?;
-                    wrote = true;
-                }
-                from = to;
-            }
-            at += got as u64;
-        }
-        if wrote { log.sync_data() } else { Ok(()) }
-    };
-    let written = write();
-    connection.execute_batch("ROLLBACK")?;
-    Ok(written)
 }
 
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
