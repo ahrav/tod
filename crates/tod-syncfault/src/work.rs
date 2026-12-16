@@ -128,6 +128,9 @@ enum Op {
     Fill(u32),
     /// Puts this many generated ids.
     Puts(u32),
+    /// Puts this many ids of the form `u<n>` with n from 1 to 600 in turn. The record store reads such an id
+    /// as a second put of record n at its stored version, which rewrites the row in place.
+    Updates(u32),
     /// Opens a second handle on the store and reads once through it.
     Peer,
     /// A thread reads through the second handle and stops ahead of its first read of a store file.
@@ -209,10 +212,24 @@ impl Store for Records {
     }
 
     fn put(&self, id: &str) -> Result<String, String> {
-        let transaction = Transaction::new().put(subject(number(id)), Expect::Absent);
+        let record = subject(number(id));
+        let expect = if id.starts_with('u') {
+            match self.0.get(&record.key()) {
+                Ok(Some(held)) => Expect::Version(held.version()),
+                found => return Err(format!("read the record to rewrite: {found:?}")),
+            }
+        } else {
+            Expect::Absent
+        };
+        let transaction = Transaction::new().put(record.clone(), expect);
+        let stored = || match self.0.get(&record.key()) {
+            // A rewrite is acknowledged with the version it stored, which the check reads back.
+            Ok(Some(held)) if id.starts_with('u') => held.version().to_string(),
+            _ => String::new(),
+        };
         self.0
             .commit(transaction)
-            .map(|()| String::new())
+            .map(|()| stored())
             .map_err(|error| {
                 let fault = self
                     .0
@@ -222,14 +239,20 @@ impl Store for Records {
             })
     }
 
-    fn present(&self, id: &str, _detail: &str) -> bool {
-        matches!(self.0.get(&subject(number(id)).key()), Ok(Some(_)))
+    fn present(&self, id: &str, detail: &str) -> bool {
+        let least: u64 = detail.parse().unwrap_or(0);
+        matches!(self.0.get(&subject(number(id)).key()), Ok(Some(held)) if held.version() >= least)
     }
 
     fn script(phase: &str) -> Vec<Op> {
         use Op::{Close, Create, Open, Put};
         if let Some(script) = split(long("r", 740, ["r1001", "r1002"]), phase) {
             return script;
+        }
+        if variant() == "rewrite" && phase == "first" {
+            // One handle. The first automatic checkpoint grows the store file and syncs it; the second
+            // one, behind the rewrites, copies pages of records the first one wrote.
+            return vec![Create, Op::Fill(1000), Op::Updates(1400)];
         }
         let ids = ["r5001", "r5002", "r5003", "r5004", "r5005", "", "", "r5009"];
         if let Some(script) = paired(&[950, 1000], None, ids).filter(|_| phase == "first") {
@@ -656,6 +679,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::Close => ("close", ""),
             Op::Put(id) => ("put", id),
             Op::Fill(_) | Op::Puts(_) => ("fill", ""),
+            Op::Updates(_) => ("rewrite", ""),
             Op::Peer => ("peer", ""),
             Op::Hold => ("hold", ""),
             Op::Busy(id) => ("busy", id.unwrap_or("")),
@@ -687,6 +711,17 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                     if answer.is_ok() {
                         answer =
                             put(handle.as_ref(), log, fresh::<S>(&next)).map(|()| String::new());
+                    }
+                }
+                answer
+            }
+            Op::Updates(count) => {
+                let mut answer = Ok(String::new());
+                for at in 0..count {
+                    if answer.is_ok() {
+                        let id: &'static str =
+                            Box::leak(format!("u{}", at % 600 + 1).into_boxed_str());
+                        answer = put(handle.as_ref(), log, id).map(|()| String::new());
                     }
                 }
                 answer
@@ -812,7 +847,11 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             }
         };
         match answer {
-            Ok(_) if matches!(op, Op::Put(_) | Op::PeerPut(_) | Op::Fill(_) | Op::Puts(_)) => {}
+            Ok(_)
+                if matches!(
+                    op,
+                    Op::Put(_) | Op::PeerPut(_) | Op::Fill(_) | Op::Puts(_) | Op::Updates(_)
+                ) => {}
             Ok(detail)
                 if matches!(
                     op,
@@ -894,7 +933,7 @@ fn held<S: Store>(dir: &Path) -> ! {
 }
 
 fn base(store: &str) -> &str {
-    for kind in ["reader", "writer", "plain", "opener", "process"] {
+    for kind in ["reader", "writer", "plain", "opener", "process", "rewrite"] {
         if let Some(short) = store
             .strip_suffix(kind)
             .and_then(|short| short.strip_suffix('-'))
