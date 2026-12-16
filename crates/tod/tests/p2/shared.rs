@@ -353,14 +353,18 @@ fn quiet_rejects_the_first_batch_before_reading_another() {
         queue: fs::File::from(OwnedFd::from(input.try_clone().unwrap())),
         dirs: vec![(1, PathBuf::from(STORES))],
     };
-    let open = [1_u32, 0x20, 0, 0].map(u32::to_ne_bytes).concat();
+    let [open, close] = [0x20_u32, 0x10].map(|mask| [1, mask, 0, 0].map(u32::to_ne_bytes).concat());
     output.send(&open).unwrap();
-    output.send(&open).unwrap();
+    output.send(&close).unwrap();
     let failure = std::panic::catch_unwind(|| watch.quiet("producer")).unwrap_err();
-    assert!(failure.downcast_ref::<String>().unwrap().contains("open"));
+    assert_eq!(
+        failure.downcast_ref::<String>().unwrap(),
+        "producer touched the stores (an open by another process under the same root reads the same); \
+         the path and mask kinds of each event: [(\"stores/\", [\"open\"])]"
+    );
     let mut next = [0; 16];
-    assert_eq!(input.recv(&mut next).unwrap(), open.len());
-    assert_eq!(next.as_slice(), open);
+    assert_eq!(input.recv(&mut next).unwrap(), close.len());
+    assert_eq!(next.as_slice(), close);
 }
 
 fn owned(dir: &Path, user: u32) -> Result<(), String> {
