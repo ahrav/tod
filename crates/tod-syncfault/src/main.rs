@@ -21,7 +21,7 @@ fn main() -> ExitCode {
         ["sweep", rest @ ..] => sweep::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--kernel skip]"
+                "usage: tod-syncfault sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--kernel skip]"
             );
             ExitCode::from(2)
         }
