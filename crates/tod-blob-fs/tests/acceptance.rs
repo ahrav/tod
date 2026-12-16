@@ -425,6 +425,19 @@ mod acceptance {
                     }
                 }
 
+                /// `framed` drains the pipe to its end and returns `true` if any line contains
+                /// `{TOKEN} {word};`.
+                fn framed(&self, word: &str, what: &str) -> bool {
+                    let end = Instant::now() + self.deadline;
+                    let wanted = format!("{TOKEN} {word};");
+                    let late = "the child's pipe reaches its end within the deadline";
+                    let mut found = false;
+                    while let Some(line) = self.next(end, what, late) {
+                        found |= line.contains(&wanted);
+                    }
+                    found
+                }
+
                 fn finish(self, what: &str) {
                     let end = Instant::now() + self.deadline;
                     let late = "the child's pipe reaches its end within the deadline";
@@ -3137,11 +3150,16 @@ mod acceptance {
             /// cleanup assertion and writes the arm's line to standard error. Two children refuse their
             /// handoff and write nothing, so their panics reach standard error: one named the scratch
             /// root itself, and one whose probe name already exists.
+            ///
+            /// After its assertions, the limited child calls `report(DONE)` to emit `{TOKEN} done;`. If the
+            /// child succeeds but its pipe lacks `{TOKEN} done;`, the parent invokes `waived_arm!` with
+            /// `failed-building`.
             #[test]
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
                 const UNBOUND: i32 = 4;
                 const FIT: i32 = 5;
+                const DONE: &str = "done";
                 let mut draws = Draws::new(15);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(16, 256);
@@ -3191,6 +3209,7 @@ mod acceptance {
                         );
                     }
                     assert_eq!(store.get(home, &hash), Ok(None));
+                    report(DONE);
                     return;
                 }
                 let dir = fresh_case(CASE);
@@ -3235,6 +3254,7 @@ mod acceptance {
                 };
                 let protocol = running.protocol();
                 let status = running.wait();
+                let framed = protocol.framed(DONE, &running.what);
                 protocol.finish(&running.what);
                 if status.code() == Some(FIT) {
                     assert_eq!(
@@ -3252,6 +3272,14 @@ mod acceptance {
                     return;
                 }
                 assert!(status.success(), "{}: the child succeeds", running.what);
+                if !framed {
+                    waived_arm!(
+                        "failed-building",
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child sends no completion frame"
+                    );
+                    dir.finish();
+                    return;
+                }
                 let found: Vec<String> = files(&root).into_iter().map(|entry| entry.name).collect();
                 assert_eq!(
                     found,
