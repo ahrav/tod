@@ -34,6 +34,8 @@ pub const ROW_13_REGISTER_WAIT: &str = "row13.register_wait";
 pub const ROW_13_REQUEST_EFFECT: &str = "row13.request_effect";
 pub const ROW_13_DISPATCH: &str = "row13.dispatch";
 pub const ROW_14: &str = "row14";
+pub const MARK_REFUSED: &str = "authority.mark_refused";
+pub const BIND_REFUSED: &str = "authority.bind_refused";
 pub const EPISODE_3: &str = "episode3";
 /// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
 /// destination.

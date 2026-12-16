@@ -37,6 +37,8 @@ pub struct Fixture {
 
 pub struct Filled {
     pub kernel: Kernel,
+    /// The slot's wrapped record store, the one its kernel commits through, for a host's own commit.
+    pub store: Arc<dyn RecordStore>,
     pub gate: Arc<Gate>,
     pub worker: WorkerId,
 }
@@ -356,9 +358,11 @@ impl World {
     /// overflows or underflows, and at the reserved slot number `Decision::NO_SLOT`.
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
         let (ports, gate, worker) = self.wire(slot, offset, engine);
+        let store = Arc::clone(&ports.record_store);
         let kernel = Kernel::new(ports, worker);
         Filled {
             kernel,
+            store,
             gate,
             worker,
         }

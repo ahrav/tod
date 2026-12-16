@@ -16,13 +16,13 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::COMMIT_BOUND;
-use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
 use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, SourceId, TaskId, TaskState,
-    Timestamp, WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
+    TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -30,14 +30,17 @@ use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, Outcome, Port, Probe, SlotId, Verb, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
+    Verb, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
 use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
-use crate::slot::{Attempt, Evidence, Mark, Phase, Shared, SlotContext, commit_step, registration};
+use crate::slot::{
+    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, registration,
+};
 use crate::world::World;
 
 pub const KIND_PICK: u16 = 0x0300;
@@ -1173,6 +1176,9 @@ impl Run {
         };
         let mut scratch = Report::new("", 0);
         evaluate(&mut scratch, ordinal, &point);
+        if let Some(mark) = &rules.admitted {
+            fold(&mut scratch, ordinal, &after, admitted(mark, &after), None);
+        }
         #[cfg(test)]
         if let Some(observe) = &self.hooks.judgment {
             observe(self, &point, &scratch);
@@ -1324,6 +1330,7 @@ impl Run {
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
+    admitted: Option<Mark>,
 }
 
 impl Engine for Run {
@@ -1691,6 +1698,24 @@ impl Engine for Run {
             });
             if fenced_out && stale {
                 core.count(witness::ROW_10);
+            }
+            let on_scope = matches!(
+                outcome,
+                Outcome::Refused(CommitError::Conflict(Key::Scope(_)))
+            );
+            match &mark.verb {
+                Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
+                Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
+                Verb::Dispatch(id) if applied => {
+                    let sends = |put: &OperationPut| {
+                        put.id == *id && put.state == OperationState::Dispatched
+                    };
+                    rules.admitted = call.operations.iter().any(sends).then(|| mark.clone());
+                }
+                Verb::Bind(_) if applied && !call.tasks.is_empty() => {
+                    rules.admitted = Some(mark.clone());
+                }
+                _ => {}
             }
             (mark.lease, rules)
         };
