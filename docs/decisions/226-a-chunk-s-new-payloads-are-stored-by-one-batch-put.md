@@ -11,8 +11,9 @@ stored (Q22 of issue 213). A repeat of the batch is safe, since a payload that a
 and keeps one blob.
 
 The default body calls `put` once a payload in input order, stops at the first `Err` and returns it, and
-answers `Ok` with no hash for an empty batch. A default body keeps the port's other 18 `impl BlobStore` blocks
-as they stand: the judged hand-over cases reach the blob store through a wrapper of their own, and the kernel's
+answers `Ok` with no hash for an empty batch. A default body keeps the port's other `impl BlobStore` blocks as
+they stand, 22 of the 23 at the merge base `6a9d755f`: the judged hand-over cases reach the blob store through a
+wrapper of their own, and the kernel's
 cases that count blob calls through doubles, and a required method would break each of them. Its cost: a store
 behind a wrapper that has no override, or an adapter with no override, stays at one sync a payload with every
 test green. The sync falls where the store syncs a put: a `FsBlobStore` in the full mode behind such a wrapper
@@ -198,8 +199,10 @@ engine's own log hook and the log holds the engine's threshold of frames, the en
 checkpoint inside the call, after the write lock is released, its result unobserved as before. The pass copies the
 log's pages, the batch's among them, into the file where no reader's snapshot stops it short, no other connection
 holds the checkpoint lock and no step of the pass fails; a pass that stops short or fails leaves the committed
-batch in the log, which under the full mode is its durable home, and the batch still answers `Ok`. The handle's
-lock is held through the batch, the log hook and the automatic checkpoint included; the file's write lock is held
+batch in the log, which under the full mode is its durable home, and the batch still answers `Ok`. A nonempty
+batch checks quarantine under the handle lock, and where the check passes it hashes its payloads outside the lock.
+The batch then reacquires the lock, rechecks quarantine and holds the lock through the database work, the log hook
+and the automatic checkpoint. The file's write lock is held
 from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of the log hook and the
 automatic checkpoint; the first probes and the first-use syncs run ahead of the write lock. After a kill a whole batch can stand unreferenced, which the published specification
 of issue 53 admits for one payload ("a payload may stand unreferenced after a put").
@@ -233,9 +236,11 @@ its own case.
 
 A system-call trace of one run of the burst bench, from the binary that `cargo bench -p tod --bench
 burst_intake --no-run` names, built with cargo started at the root of the commit's tree and `LIBSQLITE3_FLAGS`
-unset, at the base `9479c911` and at `25cbc4f2`, the last commit of this change whose code lines equal the final
-head's; traces at `a64d66df` and `4ad75e38`, ahead of the review rounds' later changes of the write path, read the
-same counts call for call. The span starts behind the sync of the commit that
+unset, compares the merge base `6a9d755f` with the review-fix tree, whose production code is at `cb56c59e`.
+The review-fix executable has SHA-256 `a6f48be38c29d6c985917d788941fa2d68bbbc6bcb5192b980ccb90443b948ae`.
+Setup took 2,611 syncs and close took 12 on each side. Each of the 88 nonempty chunks at the head had one
+payload commit, one record commit, then one acknowledgement. Each of the eight sources ended with one further
+record commit and no acknowledgement sync. The span starts behind the sync of the commit that
 stores the cursors and ends ahead of the stores' close, as issue 213 defines it; a commit is a sync of a log
 directly behind a write of frames to that log. Every sync of the bench's process is an `fsync` call at both ends.
 
@@ -287,7 +292,7 @@ this entry takes no distance from them. Close would be 216,436 events/s or more 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of
 issue 213's ladder that shows it. In the Size column, the counts of syncs and commits in B2, B4, B5 and B6 are
-this change's trace at `25cbc4f2`; every time, share and frame count, B2's times per sync and those of B3, B4,
+the head's trace above; every time, share and frame count, B2's times per sync and those of B3, B4,
 B5, B7 and B8, is issue 213's reading at `ee1c63a` on the hardware class, taken before the batch, with shares of
 rung 6's span of 3.600 s, and none of them was read behind the batch:
 
@@ -302,3 +307,28 @@ rung 6's span of 3.600 s, and none of them was read behind the batch:
 | B8. One durable write at a time runs under the provisioned rate | 2, 3 | a factor of 1.035 | `infeasible`: no rung does better at depth 1 |
 
 Every term but B8 reads `owed`, so the pair keeps its word.
+
+## Mutation decisions
+
+The mutation runs reported at `cb56c59e` exercised the port, kernel intake and file adapter. A rollback case
+distinguishes the transaction guard's rollback from the write path's final rollback: if the connection ignores
+the first rollback, the write path must still release the write lock and discard the staged rows. Three mutants
+of `write.rs` also stopped a page-fill loop of a case of the base from making progress: `holds` read as
+`Ok(true)` (line 140 in that revision), its `==` read as `!=` (line 145), and `!held` read as `held` in `write`
+(line 101). That loop fails at 1,024 puts, and the run with the bound caught all three.
+
+The five equivalent mutants remain in the raw count:
+
+- At `tod-core/src/ports/blob_store.rs:81` in that revision, changing `|` to `^` when `conformance` mints a compartment gives the same ID. Shifting the
+  run number by 16 clears every bit the `u16` draw can set.
+- `Kernel::intake` and `Kernel::intake_into` both test `outcome.stored.is_empty() && outcome.duplicates == 0`
+  (`tod-kernel/src/intake/mod.rs:60` and `:80` in that revision).
+  At each site, replacing the guard with `true` or changing `&&` to `||` leaves the caller's outcome unchanged.
+  The outer guard reads the same outcome after the inner returns an error. If the changed inner guard returns
+  an error after a delivery was consumed, the outer guard returns the partial outcome and the worker caller
+  discards the result of `intake_into`.
+
+Two mutants of the loop exit (`tod-kernel/src/intake/mod.rs:86`) can keep an empty chunk running. Replacing
+`||` with `&&` timed out in both runs. Replacing `consumed == 0` with `consumed != 0` was caught in the first
+run and timed out in the second. A run that reaches its time limit counts as a timeout, even if another case failed earlier. These results describe the recorded runs;
+they supply no mutation verdict for later revisions.
