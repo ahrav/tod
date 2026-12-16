@@ -56,6 +56,7 @@ trait Store: Sized {
     fn put(&self, id: &str) -> Result<String, String>;
     fn present(&self, id: &str, detail: &str) -> bool;
     fn script(phase: &str) -> Vec<Op>;
+    const PROBE: &'static str;
 }
 
 struct Records(SqliteStore);
@@ -86,6 +87,8 @@ impl Records {
 }
 
 impl Store for Records {
+    const PROBE: &'static str = "r900";
+
     fn create(dir: &Path) -> Result<(Self, String), String> {
         let clock = Arc::new(tod_store_sqlite::system_clock);
         Self::admitted(SqliteStore::create(&dir.join("records"), clock))
@@ -151,6 +154,8 @@ fn payload(id: &str) -> Vec<u8> {
 }
 
 impl Store for Blobs {
+    const PROBE: &'static str = "c1:p900";
+
     fn create(dir: &Path) -> Result<(Self, String), String> {
         let made = FsBlobStore::create(&dir.join("blobs"), Durability::Full);
         made.map(|store| (Self(store), String::new()))
@@ -212,6 +217,8 @@ impl Spool {
 }
 
 impl Store for Spool {
+    const PROBE: &'static str = "a900";
+
     fn create(dir: &Path) -> Result<(Self, String), String> {
         let made = IntakeSpool::create(&dir.join("spool"), Timestamp::from_millis(AT));
         made.map(Self::held).map_err(|error| format!("{error:?}"))
@@ -341,6 +348,13 @@ fn drive<S: Store>(dir: &Path, log: &Log, mode: &str) {
                 match mode {
                     "clean" => return,
                     "live" => {
+                        if let Some(held) = &handle {
+                            log.step("put on the faulted handle");
+                            match held.put(S::PROBE) {
+                                Ok(detail) => log.line("put", S::PROBE, "OK", &detail),
+                                Err(text) => log.line("probe", S::PROBE, "REFUSED", &text),
+                            }
+                        }
                         std::mem::forget(handle.take());
                         log.step("open after the error");
                         match S::open(dir) {

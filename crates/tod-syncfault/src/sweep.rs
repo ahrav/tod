@@ -196,6 +196,26 @@ fn row(tools: &Tools, setting: &Setting, fail: usize) -> (usize, String) {
             .filter(|detail| detail.contains("quarantined"))
     });
     let answer = note.map_or(answer.clone(), |note| format!("{answer}; {note}"));
+    let probed: Vec<&str> = acks
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .filter(|fields| fields.get(2).is_some_and(|id| id.ends_with("900")))
+        .map(|fields| {
+            if fields[3] == "OK" {
+                "ACKNOWLEDGED"
+            } else {
+                "refused"
+            }
+        })
+        .collect();
+    let answer = if probed.is_empty() {
+        answer
+    } else {
+        format!(
+            "{answer}; a put on the faulted handle: {}",
+            probed.join(",")
+        )
+    };
     let before = acks.lines().take_while(|line| !line.contains("\tERR\t"));
     let before = before
         .filter(|line| line.contains("\tput\t") && line.contains("\tOK\t"))
