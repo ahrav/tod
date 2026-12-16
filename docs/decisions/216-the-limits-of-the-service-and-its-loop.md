@@ -33,10 +33,13 @@ Beside them:
 - A record store whose clock reads past the engine's largest integer refuses every commit with no fault, so the
   file stays `healthy` while nothing commits. The host's clock reaches no such reading; a clock that a caller
   passes in can.
-- A seeking pass takes in at most one page of 64 deliveries a source. A page whose deliveries all repeat events
-  already stored stores nothing, so the step reads idle and the loop waits one idle period, or until a wake,
-  before it reads the next page.
+- A seeking pass takes in at most one page of 64 deliveries a source. A page whose deliveries all repeat delivery
+  keys already stored stores nothing. Where no task is claimable, or under the pause, the step then reads idle and
+  the loop waits one idle period, or until a wake, before it reads the next page.
+- A read of the record store that fails with an engine error other than damage names no fault, so each seeking
+  step answers `Unread`, the loop commits nothing and the file stays `healthy` until the read answers again or
+  the process restarts.
 - The fixed peer finishes a task in one commit that marks each pending event of its wake context handled. A task
   bound to more pending events than one commit of the record store holds is refused at that commit on each claim
-  and stands at the restart bound. Each arrival of the service's intake binds a task of its own, so the service's
-  own arrivals bind one event a task.
+  and stands at the restart bound. Each distinct delivery key under `intake` becomes one event that binds a task of
+  its own, and a repeated key binds none, so the service's own arrivals bind one event a task.

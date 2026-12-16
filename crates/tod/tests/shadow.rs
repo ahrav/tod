@@ -59,7 +59,7 @@ fn outside(before: &Held, tod: &Path) -> Vec<(PathBuf, bool)> {
         .collect()
 }
 
-fn listing(root: &Path, tod: &Path, found: &mut Vec<(PathBuf, u64, u64, i64)>) {
+fn listing(root: &Path, tod: &Path, found: &mut Vec<(PathBuf, u64, u64, i64, i64)>) {
     for entry in fs::read_dir(root).expect("a listing") {
         let path = entry.expect("an entry").path();
         if path == tod {
@@ -67,15 +67,21 @@ fn listing(root: &Path, tod: &Path, found: &mut Vec<(PathBuf, u64, u64, i64)>) {
         }
         let meta = fs::symlink_metadata(&path).expect("the name reads");
         if meta.is_dir() {
-            found.push((path.clone(), meta.ino(), 0, 0));
+            found.push((path.clone(), meta.ino(), 0, 0, 0));
             listing(&path, tod, found);
         } else {
-            found.push((path.clone(), meta.ino(), meta.size(), meta.mtime_nsec()));
+            found.push((
+                path.clone(),
+                meta.ino(),
+                meta.size(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+            ));
         }
     }
 }
 
-fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64)> {
+fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64, i64)> {
     let mut found = Vec::new();
     listing(root, tod, &mut found);
     found.sort();
@@ -94,7 +100,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     fs::create_dir(case.root().join("var")).expect("var");
     fs::write(case.root().join("planted"), "a file of the root").expect("a planted file");
     fs::write(case.root().join("var").join("planted"), "a file of var").expect("a planted file");
-    let tod = case.layout().tod;
+    let tod = case.layout().tod().to_path_buf();
     let (before, listed) = (descriptors(), observed(case.root(), &tod));
 
     let fresh = support::wired(&case, &clock);
@@ -130,7 +136,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
             "the root outside var/tod beside a live wiring"
         );
     }
-    assert_eq!(layout.tod, tod);
+    assert_eq!(layout.tod(), tod);
     drop((health, records, blobs, spool, sink));
     drop((runner, model_access, sandbox, compute, host_clock, entropy));
     assert_eq!(

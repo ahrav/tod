@@ -13,6 +13,7 @@ pub enum Stop<'a> {
     Registered,
     Dropped(&'a Path),
     Renamed,
+    Cleared,
     Written(Status),
     Starting,
     Stepped(&'a Stepped),

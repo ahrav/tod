@@ -4,14 +4,15 @@
 )]
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tod::operator;
 use tod::serve::layout::{Layout, SPOOL};
@@ -64,23 +65,20 @@ pub fn line() -> Vec<OsString> {
 
 pub struct Case {
     dir: PathBuf,
+    made: (u64, u64),
 }
 
 impl Case {
     pub fn new(name: &str) -> Self {
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let count = MADE.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .expect("a new case directory");
-        let dir = fs::canonicalize(&dir).expect("the case directory resolves");
-        Self { dir }
+        let root =
+            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root resolves");
+        let scratch = stores::Scratch::new(&root, name).expect("a new case directory");
+        let dir = scratch.path().to_path_buf();
+        let made = fs::symlink_metadata(&dir).expect("the case directory reads");
+        Self {
+            dir,
+            made: (made.dev(), made.ino()),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -92,6 +90,12 @@ impl Case {
     }
 
     pub fn finish(self) {
+        let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
+        assert!(
+            found.is_dir() && (found.dev(), found.ino()) == self.made,
+            "{} is another directory than the one the case made",
+            self.dir.display()
+        );
         fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
     }
 }
@@ -236,7 +240,7 @@ pub fn arrival(id: &str) -> Arrival {
 }
 
 pub fn append(layout: &Layout, ids: &[&str]) {
-    let spool = IntakeSpool::open(&layout.data.join(SPOOL)).expect("the case's spool handle");
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's spool handle");
     for id in ids {
         spool
             .append(&source(), &arrival(id))
@@ -245,7 +249,7 @@ pub fn append(layout: &Layout, ids: &[&str]) {
 }
 
 pub fn open_records(layout: &Layout, clock: &StoreClock) -> SqliteStore {
-    stores::open_on(&layout.data, clock.host())
+    stores::open_on(layout.data(), clock.host())
         .expect("the stores open")
         .records
 }
@@ -291,7 +295,7 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
 }
 
 pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
-    let opened = stores::open_on(&layout.data, clock.host()).expect("the stores open");
+    let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
     ended(&opened.records, ids.len());
     let (events, tasks) = (events(&opened.records), tasks(&opened.records));
     for id in ids {
@@ -323,7 +327,7 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
 }
 
 pub fn health(layout: &Layout) -> serde_json::Value {
-    let text = fs::read_to_string(&layout.health).expect("the health file reads");
+    let text = fs::read_to_string(layout.health()).expect("the health file reads");
     let pasted = text.lines().collect::<Vec<_>>().join(" ");
     serde_json::from_str(&pasted).expect("the pasted line parses as JSON")
 }
@@ -356,7 +360,7 @@ pub fn source() -> SourceId {
 }
 
 pub fn operator_ports(layout: &Layout, clock: &StoreClock) -> Ports {
-    let opened = stores::open_on(&layout.data, clock.host()).expect("the stores open");
+    let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
     let compute = Arc::new(InMemoryCompute::default());
     Ports {
         record_store: Arc::new(opened.records),
@@ -459,40 +463,31 @@ pub fn command(test: &str, role: &str, words: &[&str]) -> Command {
 pub fn ran(mut command: Command, role: &str) -> Ran {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().expect("the child runs");
-    let pid = child.id();
-    let pipe = |stream: Option<Box<dyn Read + Send>>| {
+    let (send, ended) = std::sync::mpsc::channel::<()>();
+    let pipe = |stream: Option<Box<dyn Read + Send>>, send: std::sync::mpsc::Sender<()>| {
         let mut stream = stream.expect("the child's pipe");
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes).expect("the pipe reads");
+            drop(send);
             bytes
         })
     };
-    let out = pipe(
-        child
-            .stdout
-            .take()
-            .map(|out| Box::new(out) as Box<dyn Read + Send>),
-    );
-    let err = pipe(
-        child
-            .stderr
-            .take()
-            .map(|err| Box::new(err) as Box<dyn Read + Send>),
-    );
-    let (send, ended) = std::sync::mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let _ = send.send(child.wait().expect("the child is reaped"));
-    });
-    let status = match ended.recv_timeout(DEADLINE) {
-        Ok(status) => status,
-        Err(_) => {
-            signal(pid, SIGKILL);
-            let _ = waiter.join();
-            panic!("the child of the role {role} ran past its deadline");
-        }
-    };
-    waiter.join().expect("the waiter ends");
+    let out = child
+        .stdout
+        .take()
+        .map(|out| Box::new(out) as Box<dyn Read + Send>);
+    let err = child
+        .stderr
+        .take()
+        .map(|err| Box::new(err) as Box<dyn Read + Send>);
+    let (out, err) = (pipe(out, send.clone()), pipe(err, send));
+    if let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(DEADLINE) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the child of the role {role} ran past its deadline");
+    }
+    let status = child.wait().expect("the child is reaped");
     let stdout = out.join().expect("the child's standard output");
     let stderr = err.join().expect("the child's standard error");
     Ran {
@@ -502,7 +497,6 @@ pub fn ran(mut command: Command, role: &str) -> Ran {
     }
 }
 
-pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
 
 unsafe extern "C" {
@@ -514,6 +508,7 @@ unsafe extern "C" {
 
 pub fn signal(pid: u32, number: i32) -> bool {
     let pid = i32::try_from(pid).expect("a process id");
+    assert!(pid > 0, "a signal goes to one process");
     kill(pid, number) == 0
 }
 
@@ -569,6 +564,11 @@ pub fn idle(stepped: &Stepped) -> bool {
     match stepped {
         Stepped::Paused(took) => took.stored == 0,
         Stepped::Unread => true,
-        Stepped::Passed(pass) => matches!(pass.did, PassKind::Idle | PassKind::Quiet),
+        Stepped::Passed(pass) => match pass.did {
+            PassKind::Idle | PassKind::Quiet => true,
+            PassKind::Claimed | PassKind::Started | PassKind::Relayed(_) | PassKind::Ended(_) => {
+                false
+            }
+        },
     }
 }

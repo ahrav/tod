@@ -15,6 +15,7 @@ use tod::serve::health::Status;
 use tod::serve::layout::Layout;
 use tod::serve::run::{Stepped, Woke};
 use tod::serve::stop::Stop;
+use tod_core::ports::record_store::RecordKind;
 use tod_kernel::{EndCause, PassKind};
 
 use kill::{Child, Tally};
@@ -46,6 +47,7 @@ fn point(stop: &Stop<'_>) -> Option<&'static str> {
         Stop::Registered => Some("registered"),
         Stop::Dropped(_) => Some("dropped"),
         Stop::Renamed => Some("renamed"),
+        Stop::Cleared => None,
         Stop::Written(Status::Starting) => Some("health written"),
         Stop::Written(Status::Healthy) => Some("healthy written"),
         Stop::Written(Status::Unhealthy(_)) => None,
@@ -53,7 +55,11 @@ fn point(stop: &Stop<'_>) -> Option<&'static str> {
         Stop::Stepped(Stepped::Passed(pass)) => match pass.did {
             PassKind::Claimed => Some("claimed"),
             PassKind::Ended(EndCause::Finished) => Some("finished"),
-            _ => None,
+            PassKind::Idle
+            | PassKind::Started
+            | PassKind::Quiet
+            | PassKind::Relayed(_)
+            | PassKind::Ended(_) => None,
         },
         Stop::Stepped(Stepped::Paused(_) | Stepped::Unread) => None,
     }
@@ -76,7 +82,10 @@ fn child() {
         }
     });
     let layout = Layout::new(&root);
+    let mut appended = false;
     let wait = Box::new(move |_| {
+        assert!(!appended, "the child waited again before its point");
+        appended = true;
         support::append(&layout, &["a"]);
         if target == "appended" {
             kill::report("at appended");
@@ -114,10 +123,21 @@ fn killed_at(case: &Case, point: &str) {
 fn recovered(case: &Case, clock: &StoreClock) {
     assert_eq!(support::status(&case.layout()).0, "healthy");
     support::delivered(&case.layout(), clock, &["a"]);
+    let records = support::open_records(&case.layout(), clock);
+    for kind in [RecordKind::Operation, RecordKind::Wait, RecordKind::Spend] {
+        assert_eq!(support::rows(&records, kind).len(), 0, "{kind:?}");
+    }
+    drop(records);
+    let sink = case.layout().data().join(tod::serve::layout::SINK);
+    assert_eq!(
+        std::fs::read(sink).expect("the sink reads"),
+        b"",
+        "the sink holds no line"
+    );
 }
 
 fn left(case: &Case) -> Option<String> {
-    match std::fs::symlink_metadata(&case.layout().health) {
+    match std::fs::symlink_metadata(case.layout().health()) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         _ => Some(support::status(&case.layout()).0),
     }
@@ -239,17 +259,18 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
 }
 
 struct Term {
-    pid: u32,
-    ended: Receiver<ExitStatus>,
+    process: std::process::Child,
     reaped: bool,
 }
 
 impl Term {
-    fn status(&mut self) -> ExitStatus {
-        let status = self
-            .ended
-            .recv_timeout(support::DEADLINE)
-            .expect("the child ends in time");
+    fn status(&mut self, ended: &Receiver<()>) -> ExitStatus {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            ended.recv_timeout(support::DEADLINE)
+        {
+            panic!("the child's pipe ended in time");
+        }
+        let status = self.process.wait().expect("the child is reaped");
         self.reaped = true;
         status
     }
@@ -258,8 +279,8 @@ impl Term {
 impl Drop for Term {
     fn drop(&mut self) {
         if !self.reaped {
-            support::signal(self.pid, support::SIGKILL);
-            let _ = self.ended.recv_timeout(support::DEADLINE);
+            let _ = self.process.kill();
+            let _ = self.process.wait();
         }
     }
 }
@@ -279,23 +300,20 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
         .spawn()
         .expect("start a child");
     let (stdin, out) = (process.stdin.take(), process.stdout.take());
-    let (send, ended) = std::sync::mpsc::channel();
     let pid = process.id();
-    std::thread::spawn(move || {
-        let _ = send.send(process.wait().expect("the child is reaped"));
-    });
     let mut term = Term {
-        pid,
-        ended,
+        process,
         reaped: false,
     };
     let (send, lines) = std::sync::mpsc::channel();
+    let (eof, ended) = std::sync::mpsc::channel::<()>();
     let reader = std::thread::spawn(move || {
         let mut lines = BufReader::new(out.expect("the child's pipe"))
             .lines()
             .map(|line| line.expect("a line"));
         let _ = send.send(lines.find(|line| line.starts_with("@tod-kill ")));
         lines.for_each(drop);
+        drop(eof);
     });
     let line = lines
         .recv_timeout(kill::DEADLINE)
@@ -303,7 +321,7 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
     assert_eq!(line.as_deref(), Some("@tod-kill at appended"));
     assert!(support::signal(pid, support::SIGTERM), "the signal is sent");
     drop(stdin);
-    let status = term.status();
+    let status = term.status(&ended);
     reader.join().expect("the pipe's reader ends");
     assert_eq!(status.signal(), Some(support::SIGTERM), "{status}");
     let clock = StoreClock::at(START);

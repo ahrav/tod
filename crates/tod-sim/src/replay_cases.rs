@@ -1,19 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::engine::{Point, STORE_START, evaluate};
+use crate::engine::{Point, STORE_START, evaluate, planted};
+use crate::facts::Paths;
 use crate::faults::Profile;
-use crate::plan_tasks::{Shape, delivery, destination, request, source};
+use crate::plan_tasks::{Shape, TaskPlan, delivery, destination, request, source};
+use crate::plan_waits::{Rows, Waits};
 use crate::ports::{SlotId, Verb};
 use crate::report::{Case, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::step_verb;
-use crate::scenarios::tasks::{I2_SHAPE, captured, run_shape};
+use crate::scenarios::tasks::{I2_SHAPE, captured, run_shape, scenario};
+use crate::scenarios::waits::I11_SHAPE;
 use crate::slot::Mark;
 use crate::world::{Fixture, FixtureSource, World};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, SourceLog};
 use tod_core::records::{
-    CancelRule, CorrelationId, DeliveryKey, EventKind, EventStatus, FencingToken, Key,
+    CancelRule, CorrelationId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key,
     OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, Lease, Step, StepEnd, WaitRequest};
@@ -21,11 +24,16 @@ use tod_kernel::Kernel;
 
 pub const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
 const EDITED: &str = "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause";
+pub const NO_CAUSE: &str = "sim::i11::a_writer_that_records_no_cause_is_rejected";
 
-/// The effect rows with all four episodes and the five words, and one slot that probes the source's intake
-/// health, so the run evaluates `i5_e` on a judged answer.
+/// The intake-health probe gives `i5_e` a judged answer to evaluate.
 pub const ALL_WORDS_SHAPE: Shape = Shape {
     probe: true,
+    waits: Waits {
+        rows: Rows::Mixed,
+        ahead: false,
+        early_first: true,
+    },
     profile: Profile {
         episodes: &[1, 2, 3, 4],
         drawn_crashes: true,
@@ -35,7 +43,7 @@ pub const ALL_WORDS_SHAPE: Shape = Shape {
 };
 
 /// Failure reports use each case's exact name in both replay commands.
-pub const CASES: [Case; 2] = [
+pub const CASES: [Case; 3] = [
     Case {
         name: ALL_WORDS,
         invariant: 0,
@@ -46,7 +54,35 @@ pub const CASES: [Case; 2] = [
         invariant: 0,
         run: edited_values,
     },
+    Case {
+        name: NO_CAUSE,
+        invariant: 11,
+        run: no_cause_control,
+    },
 ];
+
+/// The control verifies that the oracle rejects a writer that records no cause under clause `I11.W7`.
+fn no_cause_control(seed: u64, _: Oracle) -> Report {
+    let report = captured(NO_CAUSE, seed, || {
+        let plan = TaskPlan::new(&I11_SHAPE, NO_CAUSE, seed);
+        planted(scenario(&plan, &I11_SHAPE), NO_CAUSE, seed)
+    });
+    turned(report)
+}
+
+fn turned(mut report: Report) -> Report {
+    match report.failure.as_ref().map(|failure| &failure.id) {
+        Some(FailureId::Clause(clause)) if clause == "I11.W7" => report.failure = None,
+        None => {
+            report.failure = Some(Failure {
+                id: FailureId::Clause("plant.unrejected".into()),
+                detail: "the planted run passed: the oracle rejected no entry by I11.W7".into(),
+            });
+        }
+        Some(_) => {}
+    }
+    report
+}
 
 fn all_words(seed: u64, oracle: Oracle) -> Report {
     covered(&ALL_WORDS_SHAPE, seed, oracle)
@@ -66,13 +102,16 @@ fn check_coverage(report: &mut Report) {
     let held = [
         "i1_a",
         "i1_b",
+        "i1_c",
         "i6_c",
         "i2_a",
         "i5_e",
         "commit_step",
+        "registration",
         "end_intake",
         "end_operations",
         "end_work",
+        "fact_paths",
     ];
     let waits = ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits"];
     let count = |name: &&str| report.premises.get(*name).copied();
@@ -209,8 +248,8 @@ fn put(records: &mut BTreeMap<Key, Versioned>, key: &Key, change: impl FnOnce(&m
     records.insert(key.clone(), Versioned::new(record, version + 1));
 }
 
-/// One edit of a clean value for each of the nine predicate functions (the eight of the specification
-/// and `i2_a`), the four end conditions and the two call rules, each passed through the engine's
+/// One edit of a clean value for each of the ten predicate functions, the four end conditions and the two call
+/// rules, each passed through the engine's
 /// evaluation entry. Each is rejected with exactly its
 /// clause, and the failure text holds the seed, the words, the clause and both replay commands.
 fn edited_values(seed: u64, _: Oracle) -> Report {
@@ -253,6 +292,15 @@ fn judge_edits(
     });
     let acked = edited(&b.claimed, |_, sources| {
         sources[0].acked = sources[0].stored + 1
+    });
+    let twice = edited(&b.claimed, |records, _| {
+        let Record::Event(mut second) = records[&first].record().clone() else {
+            panic!("an event")
+        };
+        second.id = EventId::mint(STORE_START, 9).expect("an id");
+        let key = Key::Event(second.id);
+        let held = records.insert(key, Versioned::new(Record::Event(second), 1));
+        assert!(held.is_none(), "the second event under a key of its own");
     });
     let handled = edited(&b.claimed, |records, _| {
         put(records, &done, |record| {
@@ -339,6 +387,7 @@ fn judge_edits(
         records.insert(first, Versioned::new(Record::Event(event), held.version()));
     });
     let mut control = Report::new(path, seed);
+    let paths = Paths::default();
     evaluate(
         &mut control,
         1,
@@ -348,6 +397,7 @@ fn judge_edits(
             fence: None,
             step: Some(&step),
             registration: None,
+            paths: None,
         },
     );
     if control.failure.is_some() {
@@ -362,10 +412,12 @@ fn judge_edits(
         fence: None,
         step: None,
         registration: None,
+        paths: None,
     };
     let edits: Vec<(&str, &str, Point<'_>)> = vec![
         ("i1_a", "I1.a", change(None, &no_event)),
         ("i1_b", "I1.b", change(None, &acked)),
+        ("i1_c", "I1.c", change(None, &twice)),
         ("i3_a", "I3.a", change(None, &handled)),
         (
             "i5_e",
@@ -389,6 +441,7 @@ fn judge_edits(
                 fence: Some((task, stale)),
                 step: None,
                 registration: None,
+                paths: None,
             },
         ),
         (
@@ -432,6 +485,7 @@ fn judge_edits(
                 fence: None,
                 step: Some(&step),
                 registration: None,
+                paths: None,
             },
         ),
         (
@@ -443,6 +497,19 @@ fn judge_edits(
                 fence: None,
                 step: None,
                 registration: Some((&registration, &b.claimed)),
+                paths: None,
+            },
+        ),
+        (
+            "fact_paths",
+            "I11.W5",
+            Point::Change {
+                before: None,
+                after: &confirmed,
+                fence: None,
+                step: None,
+                registration: None,
+                paths: Some(&paths),
             },
         ),
     ];
@@ -524,9 +591,9 @@ mod tests {
     fn missing_premises_return_a_failed_report() {
         let clean = all_words(19, Oracle::On);
         assert!(clean.failure.is_none(), "{}", clean.line());
-        for name in ["end_work", "end_waits", "i5_e"] {
+        for name in ["end_work", "end_waits", "i5_e", "registration"] {
             let mut report = clean.clone();
-            if name == "end_work" {
+            if name == "end_work" || name == "registration" {
                 report.premises.insert(name, 0);
             } else {
                 report.premises.remove(name);
@@ -547,6 +614,7 @@ mod tests {
         let held = [
             "i1_a",
             "i1_b",
+            "i1_c",
             "i6_c",
             "i2_a",
             "i5_e",
@@ -554,6 +622,7 @@ mod tests {
             "end_intake",
             "end_operations",
             "end_work",
+            "fact_paths",
         ];
         for name in held {
             for count in [Some(0), None] {
@@ -573,15 +642,81 @@ mod tests {
     #[test]
     fn a_cohort_only_profile_fails_even_when_premises_hold() {
         let probing = Shape {
-            probe: true,
-            ..I2_SHAPE
+            profile: Profile {
+                all_words: false,
+                ..ALL_WORDS_SHAPE.profile
+            },
+            ..ALL_WORDS_SHAPE
         };
-        let mut report = run_shape(&probing, ALL_WORDS, 0, Oracle::On);
+        let mut report = run_shape(&probing, ALL_WORDS, 1, Oracle::On);
         assert!(report.failure.is_none());
+        assert_eq!(report.enabled_words, [Word::Crash, Word::Reorder].into());
         check_coverage(&mut report);
         let text = report.failure_text().expect("missing enabled words");
         let premises_held = "no premise: []; never evaluated: []; enabled words:";
         assert!(text.contains(premises_held), "{text}");
+    }
+
+    #[test]
+    fn the_planted_case_passes_exactly_where_its_run_failed_by_i11_w7() {
+        let mut clean = Report::new(NO_CAUSE, 3);
+        clean.enabled_words = [Word::Crash, Word::Delay].into();
+        clean.words = [Word::Crash].into();
+        clean.witnesses.insert("row9", 1);
+        clean.premises.insert("fact_paths", 4);
+        clean.accepted.insert("claim", 2);
+        (clean.fault_calls, clean.liveness_calls) = (5, 6);
+        clean.trace.push(crate::report::Decision {
+            kind: 1,
+            slot: 0,
+            call: 2,
+            value: 3,
+        });
+        let failed = |id: FailureId| {
+            let mut report = clean.clone();
+            report.failure = Some(Failure {
+                id,
+                detail: "a hand-built failure".into(),
+            });
+            report
+        };
+        let clause = |id: &str| FailureId::Clause(id.into());
+        assert_eq!(turned(failed(clause("I11.W7"))), clean);
+        let mut passed = turned(clean.clone());
+        let id = passed.failure.take().map(|failure| failure.id);
+        assert_eq!(id, Some(clause("plant.unrejected")));
+        assert_eq!(passed, clean);
+        let end = FailureId::End {
+            name: "end_work".into(),
+            clauses: vec!["I6.i".into()],
+        };
+        let others = [
+            clause("I6.c"),
+            clause("I11.W5"),
+            clause("I11.W6"),
+            FailureId::Panic,
+            FailureId::LivenessBound,
+            end,
+        ];
+        for id in others {
+            assert_eq!(turned(failed(id.clone())), failed(id.clone()), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn the_planted_run_fails_by_i11_w7_and_the_control_clears_that_failure_alone() {
+        let plan = TaskPlan::new(&I11_SHAPE, NO_CAUSE, 0);
+        let mut raw = planted(scenario(&plan, &I11_SHAPE), NO_CAUSE, 0);
+        let failure = raw.failure.take().map(|failure| failure.id);
+        assert_eq!(failure, Some(FailureId::Clause("I11.W7".into())));
+        assert!(
+            raw.premises
+                .get("fact_paths")
+                .is_some_and(|count| *count > 0)
+        );
+        for oracle in [Oracle::On, Oracle::Off] {
+            assert_eq!(no_cause_control(0, oracle), raw, "{oracle:?}");
+        }
     }
 
     #[test]
@@ -632,7 +767,7 @@ mod tests {
         assert_eq!(failure_id(&report).as_deref(), Some("acceptance.coverage"));
         check_failure(
             &report,
-            "failure: acceptance.coverage: no premise: [\"i5_e\"];",
+            "failure: acceptance.coverage: no premise: [\"i5_e\", \"registration\"];",
         );
         assert_eq!(report.digest(), plain.digest());
         assert_eq!(covered(&I2_SHAPE, 19, Oracle::Off).failure, None);

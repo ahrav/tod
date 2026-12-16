@@ -20,7 +20,7 @@ use self::stop::Stop;
 #[cfg(feature = "host-os")]
 use self::{
     health::Status,
-    run::{Faults, Wait},
+    run::{Faults, Stepper, Wait},
 };
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
@@ -40,7 +40,7 @@ pub const STARTED: &str = "tod serve: started";
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
 ///
 /// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
-/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `wire::worker` fails, `entry` returns the status
+/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::new` fails, `entry` returns the status
 /// of `run::unhealthy`. If the write of `healthy` fails, `entry` returns 1. Otherwise `entry` attempts to write
 /// `STARTED` to standard output once and returns the status of `run::run`.
 #[cfg(feature = "host-os")]
@@ -55,7 +55,7 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
     };
     let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let Ok(worker) = wire::worker(&ports, &wired.fixed) else {
+    let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
         return run::unhealthy(&mut health);
     };
     if health.write(Status::Healthy).is_err() {
@@ -63,5 +63,5 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
     }
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{STARTED}").and_then(|()| out.flush());
-    run::run(ports, &faults, worker, host.wait, &host.stops, &mut health)
+    run::run(stepper, &faults, host.wait, &host.stops, &mut health)
 }

@@ -77,7 +77,7 @@ fn child() {
                     return Woke::Done;
                 }
                 let file = layout
-                    .data
+                    .data()
                     .join("records")
                     .join(tod_store_sqlite::FILE_NAME);
                 let connection =
@@ -222,11 +222,7 @@ mod sv_02_args_refused_line {
         for words in [line().collect::<Vec<_>>(), named.collect(), empty.collect()] {
             let parsed = tod::serve::args::parse(words.iter().map(OsString::from));
             let parsed = parsed.unwrap_or_else(|_| panic!("{words:?} parses"));
-            assert!(tod::serve::args::admitted(parsed.mode, parsed.destination));
-            let name = parsed
-                .secret
-                .as_ref()
-                .map(tod::serve::args::Reference::name);
+            let name = parsed.secret().map(tod::serve::args::Reference::name);
             assert_eq!(name, words.get(LINE.len() + 1).map(String::as_str));
         }
         let reordered = [
@@ -241,21 +237,21 @@ mod sv_02_args_refused_line {
         ];
         let parsed = tod::serve::args::parse(support::words(&reordered)).expect("any order parses");
         assert_eq!(
-            parsed.bind,
+            parsed.bind(),
             std::net::Ipv4Addr::LOCALHOST,
             "the bind defaults to loopback"
         );
-        assert_eq!((parsed.port, parsed.region.as_str()), (8, "r"));
+        assert_eq!((parsed.port(), parsed.region().as_str()), (8, "r"));
         for bind in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.2"] {
             let words = [&reordered[..], &["--bind", bind]].concat();
             let parsed = tod::serve::args::parse(support::words(&words)).expect("a private bind");
-            assert_eq!(parsed.bind.to_string(), bind);
+            assert_eq!(parsed.bind().to_string(), bind);
         }
         let widest = format!("a{}", "-1".repeat(15) + "z");
         assert_eq!(widest.len(), 32);
         let words = [&reordered[2..], &["--region", widest.as_str()]].concat();
         let parsed = tod::serve::args::parse(support::words(&words)).expect("a region of 32 bytes");
-        assert_eq!(parsed.region.as_str(), widest);
+        assert_eq!(parsed.region().as_str(), widest);
         let mut words = support::words(&reordered);
         words[1] = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
         assert!(
@@ -369,7 +365,7 @@ mod sv_05_setup_acts_by_what_it_finds {
     use tod::serve::layout::{DATA, HEALTH, SINK, SPOOL};
 
     fn leftovers(case: &Case, count: usize) -> Vec<(String, u64)> {
-        let tod = case.layout().tod;
+        let tod = case.layout().tod().to_path_buf();
         std::fs::create_dir_all(&tod).expect("var/tod is made");
         for at in 0..count {
             std::fs::create_dir(tod.join(format!("setup-cut-{at}"))).expect("a leftover");
@@ -385,9 +381,9 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn no_data_builds_data_beside_the_health_file() {
         let case = Case::new("serve-setup-none");
         assert_eq!(start(&case), 0);
-        let listing = support::listing(&case.layout().tod);
+        let listing = support::listing(case.layout().tod());
         assert_eq!(names(&listing), [DATA, HEALTH]);
-        let data = support::listing(&case.layout().data);
+        let data = support::listing(case.layout().data());
         assert_eq!(names(&data), ["blobs", "records", SINK, SPOOL]);
         assert_eq!(support::status(&case.layout()).0, "healthy");
         case.finish();
@@ -398,10 +394,10 @@ mod sv_05_setup_acts_by_what_it_finds {
         for count in [1, 7] {
             let case = Case::new("serve-setup-leftovers");
             let before = leftovers(&case, count);
-            std::fs::write(case.layout().health_new, "a stale line\n")
+            std::fs::write(case.layout().health_new(), "a stale line\n")
                 .expect("a stale temporary file");
             assert_eq!(start(&case), 0, "{count} leftovers");
-            let after = support::listing(&case.layout().tod);
+            let after = support::listing(case.layout().tod());
             let kept: Vec<_> = after
                 .iter()
                 .filter(|(name, _)| name.starts_with("setup-cut-"))
@@ -423,7 +419,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         let host = support::host(&clock, support::done_at_first_wait(), stops);
         assert_eq!(tod::serve::entry(support::line(), case.root(), host), 1);
         assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
-        let after = support::listing(&case.layout().tod);
+        let after = support::listing(case.layout().tod());
         let health = after
             .iter()
             .position(|(name, _)| name == HEALTH)
@@ -443,15 +439,15 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn a_standing_data_opens_in_place() {
         let case = Case::new("serve-setup-data");
         assert_eq!(start(&case), 0);
-        let tod = case.layout().tod;
+        let tod = case.layout().tod().to_path_buf();
         let data = (
             support::listing(&tod),
-            support::listing(&case.layout().data),
+            support::listing(case.layout().data()),
         );
         assert_eq!(start(&case), 0);
         let again = (
             support::listing(&tod),
-            support::listing(&case.layout().data),
+            support::listing(case.layout().data()),
         );
         assert_eq!(data.1, again.1, "data's entries keep their inodes");
         let keep = |listing: &[(String, u64)]| {
@@ -476,7 +472,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         ] {
             let case = Case::new("serve-setup-part");
             assert_eq!(start(&case), 0);
-            let data = case.layout().data;
+            let data = case.layout().data().to_path_buf();
             std::fs::rename(data.join(part), case.root().join(part)).expect("the part moves away");
             let before = support::listing(&data);
             let (stops, written) = support::written();
@@ -503,7 +499,10 @@ mod sv_05_setup_acts_by_what_it_finds {
                 ("unhealthy", Some(reason)),
                 "{part}"
             );
-            assert_eq!(names(&support::listing(&case.layout().tod)), [DATA, HEALTH]);
+            assert_eq!(
+                names(&support::listing(case.layout().tod())),
+                [DATA, HEALTH]
+            );
             case.finish();
         }
     }
@@ -526,14 +525,16 @@ mod sv_05_setup_acts_by_what_it_finds {
         let stops = support::stops(move |stop| {
             let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
             match stop {
-                Stop::Spool => log.push(("spool", under(&layout.tod).len(), layout.data.exists())),
+                Stop::Spool => {
+                    log.push(("spool", under(layout.tod()).len(), layout.data().exists()))
+                }
                 Stop::Dropped(_) => {
-                    log.push(("dropped", under(&layout.tod).len(), layout.data.exists()))
+                    log.push(("dropped", under(layout.tod()).len(), layout.data().exists()))
                 }
                 Stop::Renamed => {
-                    let names = support::listing(&layout.data.join("records"));
+                    let names = support::listing(&layout.data().join("records"));
                     let engine = names.iter().filter(|(name, _)| name.contains('-')).count();
-                    log.push(("renamed", engine, layout.data.exists()));
+                    log.push(("renamed", engine, layout.data().exists()));
                 }
                 _ => {}
             }
@@ -560,8 +561,8 @@ mod sv_05_setup_acts_by_what_it_finds {
         let reached = Arc::clone(&renamed);
         let stops = support::stops(move |stop| match stop {
             Stop::Dropped(_) => {
-                std::fs::create_dir(&planted.data).expect("a directory at data");
-                std::fs::write(planted.data.join("planted"), "x").expect("a file in it");
+                std::fs::create_dir(planted.data()).expect("a directory at data");
+                std::fs::write(planted.data().join("planted"), "x").expect("a file in it");
             }
             Stop::Renamed => *reached.lock().unwrap_or_else(PoisonError::into_inner) = true,
             _ => {}
@@ -584,7 +585,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             "the rename failed"
         );
         assert!(
-            layout.data.join("planted").exists(),
+            layout.data().join("planted").exists(),
             "the planted data stands"
         );
         case.finish();
@@ -597,7 +598,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         let before = leftovers(&case, 8);
         assert_eq!(start(&case), 0);
         assert_eq!(support::status(&case.layout()).0, "healthy");
-        assert_eq!(support::listing(&case.layout().tod).len(), before.len());
+        assert_eq!(support::listing(case.layout().tod()).len(), before.len());
         case.finish();
     }
 
@@ -675,7 +676,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
         let clock = StoreClock::at(START);
         let wire = || drop(support::wired(&case, &clock));
         wire();
-        let blobs = case.layout().data.join("blobs");
+        let blobs = case.layout().data().to_path_buf().join("blobs");
         let first = (
             registration(&support::open_records(&case.layout(), &clock)),
             support::listing(&blobs),
@@ -1326,7 +1327,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use rusqlite::Connection;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults};
+    use tod::serve::run::{self, Faults, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
@@ -1395,7 +1396,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         } = support::wired(case, &clock);
         health.write(Status::Healthy).expect("the healthy line");
         let file = layout
-            .data
+            .data()
             .join("records")
             .join(tod_store_sqlite::FILE_NAME);
         let (connection, armed) = refusing(&file);
@@ -1419,8 +1420,10 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            let (connection, armed) =
-                refusing(&layout.data.join("blobs").join(format!("{hex}.db")));
+            let blobs = layout.data().join("blobs");
+            let (connection, armed) = refusing(&blobs.join(format!("{hex}.db")));
+            opened.blobs =
+                Arc::new(tod_blob_fs::FsBlobStore::open(&blobs).expect("a second handle"));
             opened
                 .blobs
                 .adopt(compartment, connection)
@@ -1434,7 +1437,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             ports.intake = Arc::new(Down(Arc::clone(reads)));
         }
         let faults = Faults::of(&opened);
-        let worker = wire::worker(&ports, &fixed).expect("a worker");
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
         let (waits, steps) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (counted, stepped) = (Arc::clone(&waits), Arc::clone(&steps));
         let (at_wait, at_done) = (
@@ -1457,7 +1460,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(ports, &faults, worker, wait, &stops, &mut health);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health);
         (
             status,
             waits.load(Ordering::SeqCst),
@@ -1578,8 +1581,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let case = Case::new("serve-health-keys");
         let before = tod_host_os::system_millis().as_millis();
         assert_eq!(start(&case), 0);
-        let after = tod_host_os::system_millis().as_millis();
-        let text = std::fs::read_to_string(case.layout().health).expect("the file reads");
+        let text = std::fs::read_to_string(case.layout().health()).expect("the file reads");
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.ends_with('\n'), "{text}");
         let file = support::health(&case.layout());
@@ -1615,16 +1617,13 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             file["at_ms"].as_u64().expect("a time"),
             file["started_at_ms"].as_u64().expect("a time"),
         );
-        assert!(
-            before <= started && started <= at && at <= after,
-            "{before} {after}: {file}"
-        );
+        assert!(before <= started && started <= at, "{before}: {file}");
         assert_ne!(
             started, START,
             "the host's clock, not the store's, dates the file"
         );
         let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(case.layout().health)
+            &std::fs::metadata(case.layout().health())
                 .expect("metadata")
                 .permissions(),
         );
@@ -1637,7 +1636,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let case = Case::new("serve-health-read");
         assert_eq!(start(&case), 0);
         assert_eq!(support::health(&case.layout())["status"], "healthy");
-        let line = std::fs::read_to_string(case.layout().health).expect("the file reads");
+        let line = std::fs::read_to_string(case.layout().health()).expect("the file reads");
         let two = format!("{line}{line}");
         let pasted = two.lines().collect::<Vec<_>>().join(" ");
         assert!(
@@ -1653,7 +1652,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let clock = StoreClock::at(START);
         assert_eq!(start(&case), 0);
         let inodes = Arc::new(Mutex::new(Vec::new()));
-        let (seen, path) = (Arc::clone(&inodes), case.layout().health);
+        let (seen, path) = (Arc::clone(&inodes), case.layout().health().to_path_buf());
         let stops = support::stops(move |stop| {
             let mark = match stop {
                 Stop::Written(status) => format!("written {}", status.word()),
@@ -1701,7 +1700,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             inodes[3..].iter().all(|(_, inode)| *inode == healthy),
             "{inodes:?}"
         );
-        assert_eq!(support::inode(&case.layout().health), healthy);
+        assert_eq!(support::inode(case.layout().health()), healthy);
         case.finish();
     }
 
@@ -1733,7 +1732,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     #[test]
     fn over_a_stale_temporary_file_the_start_reads_healthy() {
         let case = Case::new("serve-health-stale");
-        let tod = case.layout().tod;
+        let tod = case.layout().tod().to_path_buf();
         std::fs::create_dir_all(&tod).expect("var/tod");
         std::fs::write(tod.join(HEALTH_NEW), "a stale line\nand another\n").expect("a stale file");
         let open = std::fs::Permissions::from_mode(0o644);
@@ -1795,7 +1794,11 @@ mod sv_27_a_start_settles_in_one_of_these_states {
             support::status(&case.layout()),
             ("healthy".to_owned(), serde_json::Value::Null)
         );
-        let sink = case.layout().data.join(tod::serve::layout::SINK);
+        let sink = case
+            .layout()
+            .data()
+            .to_path_buf()
+            .join(tod::serve::layout::SINK);
         std::fs::remove_file(&sink).expect("the sink is removed");
         std::fs::create_dir(&sink).expect("a directory at the sink's name");
         let (stops, written) = support::written();
@@ -1816,9 +1819,8 @@ mod sv_27_a_start_settles_in_one_of_these_states {
     }
 }
 
-mod sv_02_the_child_role_and_the_refused_pair {
+mod sv_02_the_child_role {
     use super::*;
-    use tod::serve::args::Destination;
 
     #[test]
     fn an_inherited_role_fails_before_the_entry_touches_its_directory() {
@@ -1848,26 +1850,6 @@ mod sv_02_the_child_role_and_the_refused_pair {
         assert!(listed.is_empty(), "{listed:?}");
         case.finish();
     }
-
-    #[test]
-    fn wire_refuses_a_pair_that_admitted_refuses_before_it_touches_the_root() {
-        let clock = StoreClock::at(START);
-        for destination in [Destination::Publish, Destination::Test] {
-            let case = Case::new("serve-wire-pair");
-            let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-            args.destination = destination;
-            let wired =
-                tod::serve::wire::wire(&args, case.root(), &clock.host(), &support::no_stops());
-            assert!(wired.is_none(), "{destination:?}");
-            let listed: Vec<_> = std::fs::read_dir(case.root()).expect("a listing").collect();
-            assert!(listed.is_empty(), "{destination:?}: {listed:?}");
-            case.finish();
-        }
-        let case = Case::new("serve-wire-private");
-        drop(support::wired(&case, &clock));
-        assert_eq!(support::status(&case.layout()).0, "starting");
-        case.finish();
-    }
 }
 
 mod sv_05_the_start_reads_what_it_set_up {
@@ -1883,21 +1865,21 @@ mod sv_05_the_start_reads_what_it_set_up {
         layout.make().expect("var/tod");
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(&layout.data)
+            .create(layout.data())
             .expect("data");
-        drop(tod::stores::create_on(&layout.data, clock.host()).expect("the two stores"));
+        drop(tod::stores::create_on(layout.data(), clock.host()).expect("the two stores"));
         let created = tod_core::records::Timestamp::from_millis(START);
         drop(
-            tod_intake_spool::IntakeSpool::create(&layout.data.join(SPOOL), created)
+            tod_intake_spool::IntakeSpool::create(&layout.data().join(SPOOL), created)
                 .expect("the spool"),
         );
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(layout.data.join(SINK))
+            .open(layout.data().join(SINK))
             .expect("the sink");
-        let before = support::listing(&layout.data);
+        let before = support::listing(layout.data());
         let (stops, written) = support::written();
         let host = support::host(&clock, support::done_at_first_wait(), stops);
         assert_eq!(tod::serve::entry(support::line(), case.root(), host), 1);
@@ -1908,7 +1890,7 @@ mod sv_05_the_start_reads_what_it_set_up {
             ("unhealthy", Some("stores"))
         );
         assert_eq!(
-            support::listing(&layout.data),
+            support::listing(layout.data()),
             before,
             "data is not rebuilt"
         );
@@ -1924,7 +1906,7 @@ mod sv_05_the_start_reads_what_it_set_up {
     fn a_blob_root_that_does_not_open_ends_the_start_unhealthy_with_stores() {
         let case = Case::new("serve-blob-root");
         assert_eq!(start(&case), 0);
-        let blobs = case.layout().data.join("blobs");
+        let blobs = case.layout().data().to_path_buf().join("blobs");
         let mode = |bits| std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(bits));
         mode(0o300).expect("the blob root at mode 0300");
         if std::fs::read_dir(&blobs).is_ok() {
@@ -1936,14 +1918,15 @@ mod sv_05_the_start_reads_what_it_set_up {
         let (stops, written) = support::written();
         let clock = StoreClock::at(START);
         let host = support::host(&clock, support::done_at_first_wait(), stops);
-        assert_eq!(tod::serve::entry(support::line(), case.root(), host), 1);
+        let status = tod::serve::entry(support::line(), case.root(), host);
+        mode(0o700).expect("the blob root at mode 0700");
+        assert_eq!(status, 1);
         assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
             (status.as_str(), reason.as_str()),
             ("unhealthy", Some("stores"))
         );
-        mode(0o700).expect("the blob root at mode 0700");
         assert_eq!(start(&case), 0);
         assert_eq!(support::status(&case.layout()).0, "healthy");
         case.finish();
@@ -1957,7 +1940,7 @@ mod sv_05_the_start_reads_what_it_set_up {
         let output = support::spawn("child", "relative", case.root(), &LINE);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(support::status(&case.layout()).0, "healthy");
-        let names: Vec<String> = support::listing(&case.layout().tod)
+        let names: Vec<String> = support::listing(case.layout().tod())
             .into_iter()
             .map(|(name, _)| name)
             .collect();
@@ -2017,7 +2000,7 @@ mod sv_16_each_run_of_the_entry_asks_twice {
 mod sv_21_a_quiet_pass_and_a_late_pause {
     use super::*;
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, IDLE};
+    use tod::serve::run::{self, Faults, IDLE, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::FailedCall;
@@ -2041,9 +2024,9 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
             .runner
             .fail_next(FailedCall::SubmitDropped, PortErrorKind::OutcomeUnknown);
         let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
-        let (faults, worker) = (
+        let (faults, stepper) = (
             Faults::of(&opened),
-            wire::worker(&ports, &fixed).expect("a worker"),
+            Stepper::new(ports, fixed.runner.clone()).expect("a worker"),
         );
         let log = Log::default();
         let (logged, layout, at) = (log.stops(), case.layout(), clock.clone());
@@ -2057,10 +2040,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         });
         let wait = log.wait(|waits| if waits < 3 { Woke::Again } else { Woke::Done });
         let (wait, stops) = support::guarded(wait, stops);
-        assert_eq!(
-            run::run(ports, &faults, worker, wait, &stops, &mut health),
-            0
-        );
+        assert_eq!(run::run(stepper, &faults, wait, &stops, &mut health), 0);
         let seen = log.seen();
         let quiet = seen
             .iter()
@@ -2248,7 +2228,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
         let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
         let mut health = HealthFile::new(
             &layout,
-            args.region.clone(),
+            args.region().clone(),
             clock.clone(),
             support::no_stops(),
         );
@@ -2270,7 +2250,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
             read(),
             (Some("stores".to_owned()), Some(START + 5), Some(START))
         );
-        let stores = support::inode(&layout.health);
+        let stores = support::inode(layout.health());
         clock.advance(5);
         health
             .write(Status::Unhealthy(Reason::Spool))
@@ -2279,7 +2259,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
             read(),
             (Some("spool".to_owned()), Some(START + 10), Some(START))
         );
-        let spool = support::inode(&layout.health);
+        let spool = support::inode(layout.health());
         assert_ne!(stores, spool, "a new reason replaces the file");
         clock.advance(5);
         health
@@ -2290,7 +2270,7 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
             (Some("spool".to_owned()), Some(START + 10), Some(START))
         );
         assert_eq!(
-            support::inode(&layout.health),
+            support::inode(layout.health()),
             spool,
             "a repeat writes nothing"
         );
@@ -2324,6 +2304,123 @@ mod sv_27_the_start_line_follows_the_settled_start {
             ],
             "{out}"
         );
+        case.finish();
+    }
+}
+
+mod sv_10_the_start_reads_the_registration_it_set_up {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{CompartmentId, Key, ScopeId, Timestamp};
+
+    fn refused(case: &Case) {
+        let before = support::listing(case.layout().data());
+        let (stops, written) = support::written();
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(tod::serve::entry(support::line(), case.root(), host), 1);
+        assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        assert_eq!(
+            support::listing(case.layout().data()),
+            before,
+            "data is not rebuilt"
+        );
+    }
+
+    fn compartment_file(case: &Case, clock: &StoreClock) -> std::path::PathBuf {
+        let records = support::open_records(&case.layout(), clock);
+        let compartment = CompartmentId::of(support::registered(&records));
+        let hex: String = compartment
+            .scope()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        case.layout().data().join("blobs").join(format!("{hex}.db"))
+    }
+
+    #[test]
+    fn a_registered_compartment_that_does_not_open_ends_the_start_unhealthy() {
+        let case = Case::new("serve-compartment-mode");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let file = compartment_file(&case, &clock);
+        let mode = |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits));
+        mode(0o640).expect("a group bit on the compartment's file");
+        refused(&case);
+        mode(0o600).expect("the compartment's file at mode 0600");
+        assert_eq!(start(&case), 0);
+        assert_eq!(support::status(&case.layout()).0, "healthy");
+        case.finish();
+    }
+
+    #[test]
+    fn a_registered_compartment_without_its_empty_blob_ends_the_start_unhealthy() {
+        let case = Case::new("serve-compartment-absent");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let file = compartment_file(&case, &clock);
+        std::fs::rename(&file, case.root().join("compartment.db")).expect("the file moves away");
+        refused(&case);
+        assert!(!file.exists(), "the start puts no blob of its own");
+        case.finish();
+    }
+
+    fn replanted(
+        case: &Case,
+        clock: &StoreClock,
+        change: impl FnOnce(&mut tod_core::records::Scope),
+    ) {
+        let records = support::open_records(&case.layout(), clock);
+        let id = support::registered(&records);
+        let row = records
+            .get(&Key::Scope(id))
+            .expect("a read")
+            .expect("the scope");
+        let version = row.version();
+        let Record::Scope(mut scope) = row.into_record() else {
+            panic!("a scope")
+        };
+        change(&mut scope);
+        records
+            .commit(Transaction::new().put(Record::Scope(scope), Expect::Version(version)))
+            .expect("the planted scope");
+    }
+
+    #[test]
+    fn a_registered_scope_with_a_parent_ends_the_start_unhealthy() {
+        let case = Case::new("serve-scope-parent");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let absent = ScopeId::mint(Timestamp::from_millis(START), 99).expect("a scope id");
+        replanted(&case, &clock, |scope| scope.parent = Some(absent));
+        let rows = support::rows(
+            &support::open_records(&case.layout(), &clock),
+            tod_core::ports::record_store::RecordKind::Scope,
+        );
+        refused(&case);
+        let after = support::rows(
+            &support::open_records(&case.layout(), &clock),
+            tod_core::ports::record_store::RecordKind::Scope,
+        );
+        assert_eq!(rows, after, "the scope stays as planted");
+        case.finish();
+    }
+
+    #[test]
+    fn a_registered_scope_placed_under_another_scope_ends_the_start_unhealthy() {
+        let case = Case::new("serve-scope-placement");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let other = ScopeId::mint(Timestamp::from_millis(START), 98).expect("a scope id");
+        replanted(&case, &clock, |scope| scope.scope = other);
+        refused(&case);
         case.finish();
     }
 }

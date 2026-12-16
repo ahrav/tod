@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
-use tod_core::ports::record_store::PageLimit;
+use tod_core::ports::record_store::{PageLimit, RecordStore};
+use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::Timestamp;
-use tod_kernel::{Kernel, PassKind, RunLimits, TakeIn, Worker, WorkerPass};
+use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, TakeIn, Worker, WorkerPass};
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
@@ -32,7 +33,13 @@ impl Stepped {
         match self {
             Self::Paused(took) => took.stored == 0,
             Self::Unread => true,
-            Self::Passed(pass) => matches!(pass.did, PassKind::Idle | PassKind::Quiet),
+            Self::Passed(pass) => match pass.did {
+                PassKind::Idle | PassKind::Quiet => true,
+                PassKind::Claimed
+                | PassKind::Started
+                | PassKind::Relayed(_)
+                | PassKind::Ended(_) => false,
+            },
         }
     }
 }
@@ -40,19 +47,25 @@ impl Stepped {
 pub struct Stepper {
     worker: Worker,
     reader: Kernel,
+    store: Arc<dyn RecordStore>,
     seeking: bool,
 }
 
 impl Stepper {
     /// The caller supplies `worker` in its initial seeking state, built over `ports`. `Stepper` must read the
     /// scope row from the same record store that `worker` claims from.
-    #[must_use]
-    pub fn new(ports: Ports, worker: Worker) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// The error of `Worker::new`.
+    pub fn new(ports: Ports, runner: Arc<dyn Runner>) -> Result<Self, KernelError> {
+        let worker = Worker::new(ports.clone(), runner, vec![source()], LIMITS)?;
+        Ok(Self {
             worker,
             reader: operator::kernel(&ports),
+            store: ports.record_store,
             seeking: true,
-        }
+        })
     }
 
     pub fn step(&mut self) -> Stepped {
@@ -84,8 +97,8 @@ pub enum Woke {
 pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 
 pub struct Faults {
-    pub records: Arc<SqliteStore>,
-    pub blobs: Arc<FsBlobStore>,
+    records: Arc<SqliteStore>,
+    blobs: Arc<FsBlobStore>,
 }
 
 impl Faults {
@@ -103,16 +116,14 @@ impl Faults {
 
 #[must_use]
 pub fn run(
-    ports: Ports,
+    mut stepper: Stepper,
     faults: &Faults,
-    worker: Worker,
     mut wait: Wait,
     stops: &Stops,
     health: &mut HealthFile,
 ) -> u8 {
-    let (source, store) = (source(), ports.record_store.clone());
+    let (source, store) = (source(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
-    let mut stepper = Stepper::new(ports, worker);
     loop {
         let stepped = stepper.step();
         if let Ok(now) = store.now()

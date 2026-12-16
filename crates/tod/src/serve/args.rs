@@ -35,16 +35,44 @@ impl Reference {
 }
 
 pub struct Args {
-    pub mode: Mode,
-    pub bind: Ipv4Addr,
-    pub port: u16,
-    pub destination: Destination,
-    pub region: Region,
-    pub secret: Option<Reference>,
+    bind: Ipv4Addr,
+    port: u16,
+    region: Region,
+    secret: Option<Reference>,
+}
+
+impl Args {
+    #[must_use]
+    pub const fn bind(&self) -> Ipv4Addr {
+        self.bind
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[must_use]
+    pub const fn region(&self) -> &Region {
+        &self.region
+    }
+
+    #[must_use]
+    pub const fn secret(&self) -> Option<&Reference> {
+        self.secret.as_ref()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage;
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(USAGE)
+    }
+}
+
+impl std::error::Error for Usage {}
 
 #[must_use]
 pub const fn admitted(mode: Mode, destination: Destination) -> bool {
@@ -64,12 +92,6 @@ struct Seen {
     secret: Option<Reference>,
 }
 
-/// # Errors
-///
-/// `parse` returns `Usage` for malformed UTF-8, a missing required option, a repeated or unknown option, an
-/// option missing its value, or a pair of mode and destination that `admitted` refuses. It accepts only `shadow` for `--mode`, `private`, `publish` or `test` for
-/// `--destination`, a loopback or private IPv4 address for `--bind`, and a nonempty string of ASCII digits
-/// representing 0 through 65535 for `--port`.
 pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
     let mut seen = Seen::default();
     let mut words = words.into_iter();
@@ -92,10 +114,8 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
     let (mode, destination) = (seen.mode.ok_or(Usage)?, seen.destination.ok_or(Usage)?);
     admitted(mode, destination).then_some(()).ok_or(Usage)?;
     Ok(Args {
-        mode,
         bind: seen.bind.unwrap_or(Ipv4Addr::LOCALHOST),
         port: seen.port.ok_or(Usage)?,
-        destination,
         region: seen.region.ok_or(Usage)?,
         secret: seen.secret,
     })
@@ -125,8 +145,10 @@ fn bind(value: &str) -> Result<Ipv4Addr, Usage> {
 }
 
 fn port(value: &str) -> Result<u16, Usage> {
-    let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-    digits.then(|| value.parse().ok()).flatten().ok_or(Usage)
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Usage);
+    }
+    value.parse().map_err(|_| Usage)
 }
 
 fn region(value: String) -> Result<Region, Usage> {
