@@ -1,3 +1,5 @@
+#[path = "../../tod-store-sqlite/tests/acceptance/engine_mutex.rs"]
+mod engine_mutex;
 #[path = "support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod scratch;
@@ -24,6 +26,7 @@ mod acceptance {
             use tod_core::ports::blob_store::BlobStore;
             use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
+            use crate::engine_mutex;
             use crate::scratch::Scratch;
 
             const ROLE: &str = "TOD_BLOB_FS_ROLE";
@@ -36,6 +39,23 @@ mod acceptance {
             const MIB: usize = 1 << 20;
             /// `MODE_BITS` lists each group and other permission bit separately.
             const MODE_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
+
+            /// `waived_arm!` writes `$line` to standard error when `TOD_P1_WAIVED_ARMS` lists `$key`, and
+            /// otherwise fails the case with the variable, the key and the arm's text.
+            macro_rules! waived_arm {
+                ($key:literal, $line:literal) => {
+                    if crate::engine_mutex::waives($key) {
+                        eprintln!($line);
+                    } else {
+                        panic!(
+                            "{} does not list the key {}: {}",
+                            crate::engine_mutex::WAIVED_ARMS,
+                            $key,
+                            $line.trim_start_matches("passed over: ")
+                        );
+                    }
+                };
+            }
 
             fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
@@ -1987,7 +2007,8 @@ mod acceptance {
                         std::io::ErrorKind::FileTooLarge,
                         "the file system refuses a sparse file of 2^41 bytes, so the case asserts that refusal alone: {error}"
                     );
-                    eprintln!(
+                    waived_arm!(
+                        "length",
                         "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
                     );
                 } else {
@@ -2166,7 +2187,8 @@ mod acceptance {
                 owner_file(&path, &base);
                 fs::set_permissions(&path, Permissions::from_mode(0o200)).expect("set 0200");
                 if fs::File::open(&path).is_ok() {
-                    eprintln!(
+                    waived_arm!(
+                        "denied-open",
                         "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
                     );
                 } else {
@@ -2401,6 +2423,17 @@ mod acceptance {
                     assert_eq!(open(&root).put(home, &from_child), Ok(hash_of(&from_child)));
                     return;
                 }
+                match fail {
+                    Fail::Commit => engine_mutex::engine_count!(
+                        "acceptance::p1::repeated_payload_stored_once::quarantine_after_a_refused_commit"
+                    ),
+                    Fail::SpilledCommit => engine_mutex::engine_count!(
+                        "acceptance::p1::repeated_payload_stored_once::quarantine_after_a_refused_commit_of_a_spilled_put"
+                    ),
+                    Fail::PageLimit => engine_mutex::engine_count!(
+                        "acceptance::p1::repeated_payload_stored_once::quarantine_after_a_page_limit"
+                    ),
+                }
                 let dir = fresh_case(case);
                 let root = made_store(&dir, dir.join("root"), &[home, second, never]);
                 {
@@ -2446,6 +2479,7 @@ mod acceptance {
                             )
                             .expect("set a page limit");
                     }
+                    assert!(engine_mutex::entered_in(|| connection.is_autocommit()));
                     store
                         .adopt(compartment, connection)
                         .expect("adopt a counted connection");
@@ -2511,9 +2545,15 @@ mod acceptance {
                     (second, &warm),
                 ] {
                     let before = operations.load(Ordering::SeqCst);
+                    let entered = engine_mutex::entries();
                     let error = store
                         .put(compartment, bytes)
                         .expect_err("a quarantined handle puts nothing");
+                    assert_eq!(
+                        engine_mutex::entries(),
+                        entered,
+                        "a refused put enters no mutex of the engine: {error}"
+                    );
                     assert_eq!(error.kind(), PortErrorKind::Unavailable);
                     assert_eq!(
                         error.detail(),
@@ -2544,10 +2584,16 @@ mod acceptance {
                 assert_eq!(store.get(home, &hash_of(&failing)), Ok(None));
                 for compartment in [home, second, never] {
                     let before = operations.load(Ordering::SeqCst);
+                    let entered = engine_mutex::entries();
                     assert_eq!(
                         kind(store.put(compartment, &later)),
                         PortErrorKind::Unavailable,
                         "the quarantine outlasts the gets that answered"
+                    );
+                    assert_eq!(
+                        engine_mutex::entries(),
+                        entered,
+                        "a refused put behind the gets enters no mutex of the engine"
                     );
                     assert_eq!(operations.load(Ordering::SeqCst), before);
                 }
@@ -2908,7 +2954,8 @@ mod acceptance {
                 // Mode 0300 denies the owner the read permission that `create` needs to open `probe`'s handle.
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
-                    eprintln!(
+                    waived_arm!(
+                        "sync",
                         "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_sync_is_reported: the parent sync and the building handle's root sync: the process opens a directory without its read bit"
                     );
                     fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
@@ -3004,7 +3051,8 @@ mod acceptance {
                 let unbound = fs::File::create(dir.made_file(probe.join("entry"))).is_ok();
                 mode(&probe, 0o700);
                 if unbound {
-                    eprintln!(
+                    waived_arm!(
+                        "filesystem-error",
                         "passed over: acceptance::p1::repeated_payload_stored_once::a_filesystem_error_is_unavailable_and_the_handle_stays_usable: every filesystem error the case plants: the process creates an entry in a directory without its write bit"
                     );
                     dir.finish();
@@ -3167,7 +3215,8 @@ mod acceptance {
                     // pass the limit fails in the child with an error.
                     Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16")
                 else {
-                    eprintln!(
+                    waived_arm!(
+                        "failed-building",
                         "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: no shell starts the child"
                     );
                     dir.finish();
@@ -3184,7 +3233,8 @@ mod acceptance {
                     );
                 }
                 if matches!(status.code(), Some(UNBOUND | FIT)) {
-                    eprintln!(
+                    waived_arm!(
+                        "failed-building",
                         "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child's file size limit fails no building"
                     );
                     dir.finish();

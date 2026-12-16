@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{
     CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
@@ -23,6 +23,7 @@ use tod_core::records::{
 };
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
+use crate::engine_mutex;
 use crate::harness::{self, Child, Draws};
 
 const CASE: &str = "quarantines_failed_writer";
@@ -90,7 +91,12 @@ struct Probe {
 
 impl Probe {
     fn open(dir: &Path, setup: impl FnOnce(&Connection)) -> (SqliteStore, Self) {
-        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("the case's connection");
+        let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut connection = Connection::open_with_flags(
+            dir.join(FILE_NAME),
+            flags | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )
+        .expect("the case's connection");
         setup(&connection);
         let armed = Arc::new(AtomicBool::new(false));
         let hook = Arc::clone(&armed);
@@ -106,7 +112,7 @@ impl Probe {
             progress.swap(0, Ordering::Relaxed) > 0,
             "SELECT fires the progress handler"
         );
-        assert!(connection.is_autocommit());
+        assert!(engine_mutex::entered_in(|| connection.is_autocommit()));
         assert_eq!(
             progress.load(Ordering::Relaxed),
             0,
@@ -246,7 +252,13 @@ fn after_fault(
     let refuse = |model: &mut Model, rule: &str| {
         probe.progress.store(0, Ordering::Relaxed);
         let later = model.fresh(2);
+        let entered = engine_mutex::entries();
         let refused = store.commit(put_all(&later, Expect::Absent));
+        assert_eq!(
+            engine_mutex::entries(),
+            entered,
+            "a refused commit enters no mutex of the engine: {rule}"
+        );
         assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
         assert_eq!(
             probe.progress.load(Ordering::Relaxed),
@@ -750,7 +762,13 @@ fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model)
     let found = (fault.phase(), fault.class(), fault.code());
     assert_eq!(found, (Phase::Read, ErrorClass::Corrupt, 0), "{fault}");
     probe.progress.store(0, Ordering::Relaxed);
+    let entered = engine_mutex::entries();
     let next = store.commit(put_all(&model.fresh(1), Expect::Absent));
+    assert_eq!(
+        engine_mutex::entries(),
+        entered,
+        "the reader's refused commit enters no mutex of the engine"
+    );
     assert_eq!(
         next,
         Err(CommitError::Unavailable),
@@ -774,6 +792,9 @@ pub fn case() {
         child(&role, seed);
         return;
     }
+    engine_mutex::engine_count!(
+        "acceptance::p1::store_refuses_malformed_quarantines_writer::quarantines_failed_writer"
+    );
     let schedule = Schedule::draw(seed);
     let mut scratch = harness::case_dir(CASE, seed);
     for store in ["hook", "full", "damage", "busy", "task"] {
