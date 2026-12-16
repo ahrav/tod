@@ -40,6 +40,12 @@
 //! process ends ahead of the event numbered by `SYNCFAULT_CUT_EVENT`, so the shadow directory and the live
 //! files hold the two ends of what a power loss at that instant leaves.
 //!
+//! With `SYNCFAULT_KERNEL` set to `skip`, the library models a read that bypasses the page cache. An open
+//! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
+//! the file's dirty pages into the durable copy, as the kernel writes a range back ahead of a direct read,
+//! and then answers from the durable copy. A page that a failed sync left clean and unwritten therefore
+//! reads as the device holds it.
+//!
 //! The state lives in files, so a later process on the same shadow directory continues from it. The
 //! tracking covers `write`, `pwrite`, `ftruncate`, `fallocate` and `posix_fallocate`. A bookkeeping error
 //! aborts the process with its message.
@@ -97,6 +103,8 @@ struct Config {
 static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+/// The descriptors this process opened with `O_DIRECT` on tracked files, each with its file's identity.
+static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -493,6 +501,9 @@ pub unsafe extern "C" fn pread(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "read");
+    if let Some(done) = direct_read(fd, buffer, count, at) {
+        return done;
+    }
     let call = real!("pread", ReadAt);
     unsafe { call(fd, buffer, count, at) }
 }
@@ -505,8 +516,44 @@ pub unsafe extern "C" fn pread64(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "read");
+    if let Some(done) = direct_read(fd, buffer, count, at) {
+        return done;
+    }
     let call = real!("pread64", ReadAt);
     unsafe { call(fd, buffer, count, at) }
+}
+
+/// Answers a `pread` through a descriptor that `opened` recorded as direct: the file's dirty pages go into
+/// the durable copy, and the bytes come from that copy. Returns `None` for every other descriptor.
+fn direct_read(fd: c_int, buffer: *mut c_void, count: size_t, at: off_t) -> Option<ssize_t> {
+    let (dev, ino, _) = identity(fd)?;
+    let listed = {
+        let direct = DIRECT.lock().unwrap_or_else(PoisonError::into_inner);
+        direct.contains(&(fd, dev, ino))
+    };
+    if !listed {
+        return None;
+    }
+    track(|config| {
+        let fid = config.fid(dev, ino)?;
+        config.flush(fid, fd);
+        let copy = fs::File::open(config.shadow.join(format!("data/{fid}")))
+            .unwrap_or_else(fatal("open the durable copy"));
+        // SAFETY: the caller of `pread` passes a buffer of `count` writable bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
+        let (mut have, start) = (0, u64::try_from(at).unwrap_or(0));
+        while have < count {
+            let got = copy
+                .read_at(&mut into[have..], start + have as u64)
+                .unwrap_or_else(fatal("read the durable copy"));
+            if got == 0 {
+                break;
+            }
+            have += got;
+        }
+        Some(have as ssize_t)
+    })
+    .flatten()
 }
 
 fn run(program: &Path) {
@@ -787,18 +834,44 @@ fn gone(entry: &Entry) {
     track(|config| config.removed(entry.parent, &entry.name));
 }
 
-fn opened(at: c_int, path: *const c_char, flags: c_int, call: impl FnOnce() -> c_int) -> c_int {
+/// The flags of the real call: where the library models the page cache, an open drops `O_DIRECT`.
+fn plain(flags: c_int) -> c_int {
+    let modeled = CONFIG.get_or_init(load).as_ref();
+    if modeled.is_some_and(|config| !config.kernel) {
+        flags & !libc::O_DIRECT
+    } else {
+        flags
+    }
+}
+
+fn opened(
+    at: c_int,
+    path: *const c_char,
+    flags: c_int,
+    call: impl FnOnce(c_int) -> c_int,
+) -> c_int {
     let before = if flags & (libc::O_CREAT | libc::O_TRUNC) == 0 {
         None
     } else {
         entry(at, path)
     };
-    let fd = call();
+    let fd = call(plain(flags));
     if let (Some(entry), true) = (before, fd >= 0) {
         if !entry.stood {
             made(&entry);
         } else if flags & libc::O_TRUNC != 0 {
             cut(fd, 0, u64::MAX);
+        }
+    }
+    if fd >= 0 {
+        // A descriptor's number names a new file once its earlier file is closed. The list's lock is
+        // free during `track`, whose own opens come back through this function.
+        let listed = || DIRECT.lock().unwrap_or_else(PoisonError::into_inner);
+        listed().retain(|held| held.0 != fd);
+        let modeled = flags != plain(flags);
+        let tracked = modeled && track(|config| config.fid_of_fd(fd).is_some()).unwrap_or(false);
+        if let (true, Some((dev, ino, false))) = (tracked, identity(fd)) {
+            listed().push((fd, dev, ino));
         }
     }
     fd
@@ -810,7 +883,7 @@ type OpenAt = unsafe extern "C" fn(c_int, *const c_char, c_int, c_uint) -> c_int
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
     let mode = unsafe { rest.next_arg::<c_uint>() };
-    opened(libc::AT_FDCWD, path, flags, || {
+    opened(libc::AT_FDCWD, path, flags, |flags| {
         let call = real!("open", Open);
         unsafe { call(path, flags, mode) }
     })
@@ -819,7 +892,7 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut rest: ...) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
     let mode = unsafe { rest.next_arg::<c_uint>() };
-    opened(libc::AT_FDCWD, path, flags, || {
+    opened(libc::AT_FDCWD, path, flags, |flags| {
         let call = real!("open64", Open);
         unsafe { call(path, flags, mode) }
     })
@@ -833,7 +906,7 @@ pub unsafe extern "C" fn openat(
     mut rest: ...
 ) -> c_int {
     let mode = unsafe { rest.next_arg::<c_uint>() };
-    opened(at, path, flags, || {
+    opened(at, path, flags, |flags| {
         let call = real!("openat", OpenAt);
         unsafe { call(at, path, flags, mode) }
     })
@@ -847,7 +920,7 @@ pub unsafe extern "C" fn openat64(
     mut rest: ...
 ) -> c_int {
     let mode = unsafe { rest.next_arg::<c_uint>() };
-    opened(at, path, flags, || {
+    opened(at, path, flags, |flags| {
         let call = real!("openat64", OpenAt);
         unsafe { call(at, path, flags, mode) }
     })
