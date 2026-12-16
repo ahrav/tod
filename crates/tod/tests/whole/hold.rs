@@ -164,6 +164,19 @@ pub fn digest_of(root: &Path) -> Digest {
     digest(&connect(root))
 }
 
+/// The count of rows in every table of every `.db` file of the root's blob store.
+pub fn blob_rows(root: &Path) -> u64 {
+    let dir = root.join(STORES).join(stores::BLOBS);
+    let entries = std::fs::read_dir(dir).expect("the blob store lists");
+    let files = entries.filter_map(Result::ok).map(|entry| entry.path());
+    let stores = files.filter(|path| path.extension().is_some_and(|kind| kind == "db"));
+    let rows = stores.map(|path| {
+        let connection = Connection::open(path).expect("a blob file opens");
+        digest(&connection).rows
+    });
+    rows.sum()
+}
+
 pub struct Held {
     /// The store's digest read under the write lock at its grant.
     pub before: Digest,
