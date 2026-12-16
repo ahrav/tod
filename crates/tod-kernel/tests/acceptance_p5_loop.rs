@@ -4355,20 +4355,29 @@ mod acceptance {
             let seed = tod_seed();
             let name = "settlement_inside_a_waking_read_starts_the_run";
             let page = Stream::new(seed, name).between(4, 16);
-            for (behind, settled, repeat) in [(1, true, 3), (4, false, 5)] {
+            fn counted_pass(fx: &mut Fixture) -> (PassKind, [usize; 4]) {
+                let calls = |fx: &Fixture| {
+                    let (gets, pages) = (fx.store.gets().len(), fx.store.page_reads().len());
+                    let puts = locked(&fx.blobs.puts).len();
+                    [gets, pages, fx.store.commit_attempts().len(), puts]
+                };
+                let before = calls(fx);
+                let did = fx.did();
+                let after = calls(fx);
+                (did, std::array::from_fn(|n| after[n] - before[n]))
+            }
+            for (task_read, twin_settled, repeat_gets) in [(1, true, 3), (4, false, 5)] {
                 let (mut twin, _, wait) = claimed_with_a_due_wait(seed, page);
-                if settled {
+                if twin_settled {
                     let timed_out = twin.rig.kernel.settle_wait(wait, Settlement::Timeout);
                     assert_eq!(timed_out, Ok(SettleOutcome::Settled));
                 }
-                let (gets, pages) = (twin.store.gets().len(), twin.store.page_reads().len());
-                assert_eq!(twin.did(), PassKind::Started, "the wake with no settlement");
-                let gets = twin.store.gets().len() - gets;
-                let pages = twin.store.page_reads().len() - pages;
+                let (did, [gets, pages, commits, puts]) = counted_pass(&mut twin);
+                assert_eq!(did, PassKind::Started, "the wake with no settlement");
 
                 let (mut fx, task, wait) = claimed_with_a_due_wait(seed, page);
                 let key = Key::Task(task);
-                for _ in 1..behind {
+                for _ in 1..task_read {
                     fx.store.after_get(key.clone(), || {});
                 }
                 let settling = fx.rig.other_worker();
@@ -4377,13 +4386,9 @@ mod acceptance {
                     assert_eq!(timed_out, Ok(SettleOutcome::Settled));
                 });
                 let (claimed, _) = fx.rig.task(task);
-                let before = (fx.store.gets().len(), fx.store.page_reads().len());
-                assert_eq!(fx.did(), PassKind::Started, "behind read {behind}");
-                let made = (
-                    fx.store.gets().len() - before.0,
-                    fx.store.page_reads().len() - before.1,
-                );
-                assert_eq!(fx.store.ran().after_get, behind, "the hook ran");
+                let (did, made) = counted_pass(&mut fx);
+                assert_eq!(did, PassKind::Started, "behind read {task_read}");
+                assert_eq!(fx.store.ran().after_get, task_read, "the hook ran");
                 let (row, _) = fx.rig.task(task);
                 assert_eq!((row.state, row.woken), (TaskState::Running, true));
                 assert_eq!(
@@ -4396,8 +4401,8 @@ mod acceptance {
                 assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
                 assert_eq!(
                     made,
-                    (gets + repeat, pages + 3),
-                    "the wake's reads and those of one repeat behind read {behind}"
+                    [gets + repeat_gets, pages + 3, commits, puts],
+                    "the twin's port calls and those of one repeat behind read {task_read}"
                 );
             }
         }

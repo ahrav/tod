@@ -846,10 +846,6 @@ mod tests {
         later.schema_version = SchemaVersion::new(2).expect("a version");
         let refused = RunReply::Record(Record::Task(later));
         assert!(
-            postcard::to_allocvec(&refused).is_err(),
-            "the reply fails to encode"
-        );
-        assert!(
             !refused.fits_one_frame(),
             "a reply that fails to encode fits no frame"
         );

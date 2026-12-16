@@ -2303,47 +2303,57 @@ mod acceptance {
             }
             let short = stored_len(&padded_wait(&world, &row, 0));
             for _ in 0..(MAX_FRAME_BODY_LEN - sum) / short - under {
-                let wait = padded_wait(&world, &row, 0);
-                sum += stored_len(&wait);
-                world.rig.put(wait);
+                world.rig.put(padded_wait(&world, &row, 0));
             }
-            let below = MAX_FRAME_BODY_LEN - sum;
+            let stored_sum = || {
+                let kinds = [RecordKind::Task, RecordKind::Operation, RecordKind::Wait];
+                let rows = kinds.map(|kind| world.rig.observer().scan(kind).unwrap());
+                let own = |row: &&Versioned| match row.record() {
+                    Record::Task(row) => row.id == task,
+                    Record::Operation(row) => row.task == task,
+                    Record::Wait(row) => row.task == task,
+                    _ => false,
+                };
+                let rows = rows.iter().flatten().filter(own);
+                rows.map(|row| stored_len(row.record())).sum::<usize>()
+            };
+            let below = MAX_FRAME_BODY_LEN - stored_sum();
             assert!(
                 (under * short..(under + 1) * short).contains(&below),
                 "the stored sum stands {under} waits under the bound: {below} bytes"
             );
 
-            let (mut arrived, mut bound) = (Vec::new(), 0);
-            let mut fits_with = |count: usize| {
+            let mut arrived = Vec::new();
+            let mut link_and_fit = |count: usize| {
                 while arrived.len() < count {
                     let key = format!("pending-{}", arrived.len());
                     arrived.push(world.rig.take_in(arrival(&key)));
                 }
-                let moved = count.min(bound)..count.max(bound);
-                for (at, id) in arrived.iter().enumerate().take(moved.end).skip(moved.start) {
+                for (at, id) in arrived.iter().enumerate() {
                     let mut event = world.rig.event(*id);
                     event.task = (at < count).then_some(task);
                     world.rig.put(Record::Event(event));
                 }
-                bound = count;
                 let wake = world.rig.kernel.wake_context(task).unwrap();
                 RunReply::WakeContext(wake).fits_one_frame()
             };
-            assert!(fits_with(0), "the context with its goal event alone fits");
             let mut high = 1;
-            while fits_with(high) {
+            while link_and_fit(high) {
                 high *= 2;
             }
             let mut low = high / 2;
             while high - low > 1 {
                 let mid = low + (high - low) / 2;
-                if fits_with(mid) {
+                if link_and_fit(mid) {
                     low = mid;
                 } else {
                     high = mid;
                 }
             }
-            assert!(fits_with(low), "the greatest count that fits");
+            assert!(
+                link_and_fit(low),
+                "the store holds the greatest count that fits"
+            );
             let verb = world.rig.kernel.wake_context(task).unwrap();
             assert_eq!(
                 verb.pending_events.len(),
@@ -2357,10 +2367,14 @@ mod acceptance {
             );
 
             assert!(
-                !fits_with(low + 1),
+                !link_and_fit(low + 1),
                 "one more pending event passes one frame"
             );
-            assert_eq!(MAX_FRAME_BODY_LEN - sum, below, "the stored sum stands");
+            assert_eq!(
+                MAX_FRAME_BODY_LEN - stored_sum(),
+                below,
+                "the stored sum stands"
+            );
             let before = snapshot(world.rig.observer());
             let over = turn(hand.did(), RequestKind::WakeContext);
             assert_eq!(

@@ -47,12 +47,15 @@ claim pass and has another kernel handle settle it by its timeout behind a read 
 leg behind the first read, which is the worker's own `wake_context`, and in the second behind the fourth, which
 is `begin_run`'s `wake_context`. Each leg asserts that the pass answers `Started`, that the hook ran, that the
 task is `Running` with its bit set under the claim's token and expiry, that the wait is `TimedOut`, that one run
-is submitted and that the next pass relays the run's read. It also asserts that the pass made the point reads
-and page reads of the same wake with no settlement inside its pass, the wait settled ahead of the pass in the
-first leg and left open in the second, plus those of one repeat. `acceptance::p5::waking_read_contended_eight_times_ends_the_wake`
+is submitted and that the next pass relays the run's read. It also asserts that the pass made the point reads,
+page reads, commit attempts and blob puts of the same wake with no settlement inside its pass, the wait settled
+ahead of the pass in the first leg and left open in the second, plus the reads of one repeat and no commit attempt
+or blob put of its own. `acceptance::p5::waking_read_contended_eight_times_ends_the_wake`
 has another handle put the task's row behind the first read of it by each call of the worker's own
 `wake_context`, eight times: the pass answers `Ended(NotStarted)` after 16 reads of the row, the row is equal
 but for its version, which moved by eight, the worker's store saw no commit attempt, no run was submitted and no
 stop called, and a later pass starts the run once the task is listed one millisecond past its expiry. What no
-case observes: eight contended calls of `begin_run`, a `Contended` answer of `begin_run` behind its own
-checkpoint write, and the count of id draws of a waking pass that repeats.
+case observes: eight contended calls of `begin_run`, an answer of `begin_run` other than `Contended` that ends its
+repeat, a `Contended` answer of `begin_run` behind its own checkpoint write, and the count of id draws of a waking
+pass that repeats. The landed case `acceptance::p5::failed_waking_read_ends_the_wake` holds that a failed read of
+the worker's own `wake_context` ends the wake with no repeat.
