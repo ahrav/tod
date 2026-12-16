@@ -148,7 +148,9 @@ wake. No check removes a task's earlier entry before the task enters again.
 
 **The cases.** Three cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the change, each with the
 store's clock moved by a step drawn from the seed ahead of each pass but the passes a leg places at an expiry or
-one millisecond past it, so a count of passes is a count of store time.
+one millisecond past it, so a count of passes is a count of store time. The fixture's store counts its `get`
+calls since the last reading of its clock and panics when the count reaches 65,536, so a walk that reads a kept
+row without end fails its case.
 `worker_claims_a_task_it_parked_in_the_pass_that_settles_its_wait` counts one pass from a completion's
 arrival to the claim, inside the kept lease, with the token raised by one and the passes behind the park `Idle`
 while the wait is open; it parks a task `Pending` behind a settlement inside its run and claims it in the next

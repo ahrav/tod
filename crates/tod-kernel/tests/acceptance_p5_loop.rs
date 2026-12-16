@@ -88,6 +88,7 @@ impl Fixture {
             fail_due: Mutex::new(None),
             show_claimable: Mutex::new(None),
             after_now: Mutex::new(None),
+            gets: AtomicUsize::new(0),
         });
         let own = rig.ports.worker();
         let at = START.checked_add_signed(skew).unwrap();
@@ -382,6 +383,9 @@ enum Failing {
     Operations,
 }
 
+/// `Clocked::get` panics when its count reaches `GETS_A_READING`. Each `now` call resets the count.
+const GETS_A_READING: usize = 1 << 16;
+
 struct Clocked {
     inner: Arc<Hooked>,
     cap: AtomicU64,
@@ -397,6 +401,8 @@ struct Clocked {
     /// With `after_now` set, the next `now` that reaches `inner.now()` consumes the timestamp, sets the clock to it,
     /// and returns the pre-update result.
     after_now: Mutex<Option<Timestamp>>,
+    /// The count of `get` calls since the last `now` call.
+    gets: AtomicUsize,
 }
 
 impl RecordStore for Clocked {
@@ -406,6 +412,7 @@ impl RecordStore for Clocked {
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
+        self.gets.store(0, Ordering::SeqCst);
         if self.fail_now.swap(false, Ordering::SeqCst) {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -421,6 +428,11 @@ impl RecordStore for Clocked {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let gets = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(
+            gets < GETS_A_READING,
+            "{gets} gets behind one clock reading"
+        );
         let fails = match &*locked(&self.fail_get) {
             Some((Failing::Row(named), false)) => named == key,
             Some((Failing::Operations, false)) => matches!(key, Key::Operation(_)),
