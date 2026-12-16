@@ -55,6 +55,10 @@ const CLOSE_ON_EXEC: Option<u32> = None;
 #[cfg(target_os = "linux")]
 const INFO_HEAD: u64 = 4096;
 
+/// `settled` makes at most this many fdinfo record reads for one listed number.
+#[cfg(target_os = "linux")]
+const READS: usize = 64;
+
 /// The reason `check` refused; `child_runner` returns it before it constructs the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -118,9 +122,9 @@ pub fn inherited() -> Result<Vec<u32>, Refusal> {
     let fds = listed_fds(names)?;
     let mut open = Vec::new();
     for fd in fds.into_iter().filter(|fd| *fd > 2) {
-        let info = head(&format!("/proc/thread-self/fdinfo/{fd}"));
+        let info = || head(&format!("/proc/thread-self/fdinfo/{fd}"));
         let listed = || std::fs::symlink_metadata(format!("/proc/thread-self/fd/{fd}")).map(|_| ());
-        if judged(info, listed, mask)? == Some(true) {
+        if settled(info, listed, mask)? == Some(true) {
             open.push(fd);
         }
     }
@@ -170,6 +174,22 @@ fn judged(
     Ok(Some(flags & mask == 0))
 }
 
+#[cfg(target_os = "linux")]
+fn settled(
+    mut info: impl FnMut() -> std::io::Result<Vec<u8>>,
+    mut listed: impl FnMut() -> std::io::Result<()>,
+    mask: u32,
+) -> Result<Option<bool>, Refusal> {
+    for _ in 1..READS {
+        let mut stood = false;
+        match judged(info(), || listed().inspect(|()| stood = true), mask) {
+            Err(Refusal::Unreadable) if stood => {}
+            answer => return answer,
+        }
+    }
+    judged(info(), listed, mask)
+}
+
 /// The listed descriptor numbers in ascending order.
 #[cfg(target_os = "linux")]
 fn listed_fds(
@@ -202,12 +222,71 @@ pub const fn inherited() -> Result<Vec<u32>, Refusal> {
 mod tests {
     use std::io::{Error, ErrorKind};
 
-    use super::{Refusal, judged, listed_fds};
+    use super::{Refusal, judged, listed_fds, settled};
 
     const MASK: u32 = 0o2_000_000;
+    const CLEAR: &[u8] = b"pos:\t0\nflags:\t0100002\nmnt_id:\t1\n";
+    const SET: &[u8] = b"pos:\t0\nflags:\t02100002\nmnt_id:\t1\n";
 
     fn gone() -> std::io::Result<()> {
         Err(Error::from(ErrorKind::NotFound))
+    }
+
+    fn missing() -> std::io::Result<Vec<u8>> {
+        Err(Error::from(ErrorKind::NotFound))
+    }
+
+    fn scripted(
+        records: impl IntoIterator<Item = std::io::Result<Vec<u8>>>,
+        entries: impl IntoIterator<Item = std::io::Result<()>>,
+    ) -> (Result<Option<bool>, Refusal>, usize, usize) {
+        let (mut records, mut entries) = (records.into_iter(), entries.into_iter());
+        let (mut record_reads, mut entry_reads) = (0, 0);
+        let answer = settled(
+            || {
+                record_reads += 1;
+                records.next().expect("the script holds this record read")
+            },
+            || {
+                entry_reads += 1;
+                entries.next().expect("the script holds this entry read")
+            },
+            MASK,
+        );
+        (answer, record_reads, entry_reads)
+    }
+
+    #[test]
+    fn a_number_that_changed_hands_is_judged_by_the_record_that_reads_next() {
+        let once = scripted([missing(), Ok(CLEAR.to_vec())], [Ok(())]);
+        assert_eq!(once, (Ok(Some(true)), 2, 1));
+        let twice = scripted([missing(), missing(), Ok(SET.to_vec())], [Ok(()), Ok(())]);
+        assert_eq!(twice, (Ok(Some(false)), 3, 2));
+        let closed = scripted([missing(), missing()], [Ok(()), gone()]);
+        assert_eq!(closed, (Ok(None), 2, 2));
+    }
+
+    #[test]
+    fn a_number_that_changes_hands_at_every_read_refuses_at_the_bound() {
+        let stands = || std::iter::repeat_with(|| Ok(()));
+        let never = scripted(std::iter::repeat_with(missing), stands());
+        assert_eq!(never, (Err(Refusal::Unreadable), 64, 64));
+        let last = std::iter::repeat_with(missing)
+            .take(63)
+            .chain([Ok(CLEAR.to_vec())]);
+        assert_eq!(scripted(last, stands()), (Ok(Some(true)), 64, 63));
+    }
+
+    #[test]
+    fn a_read_that_fails_another_way_refuses_as_unreadable_and_ends_the_reads() {
+        let denied = || Error::from(ErrorKind::PermissionDenied);
+        let none = b"pos:\t0\nmnt_id:\t1\n".to_vec();
+        let record = scripted([Err(denied())], []);
+        assert_eq!(record, (Err(Refusal::Unreadable), 1, 0));
+        let entry = scripted([missing()], [Err(denied())]);
+        assert_eq!(entry, (Err(Refusal::Unreadable), 1, 1));
+        let lineless = scripted([missing(), Ok(none)], [Ok(())]);
+        assert_eq!(lineless, (Err(Refusal::Unreadable), 2, 1));
     }
 
     #[test]
