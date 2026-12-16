@@ -789,6 +789,50 @@ mod sv_16_the_peer_asks_twice {
             tables.iter().all(|table| !table.contains("runner-child")),
             "{tables:?}"
         );
+        let list = |text: &str| -> Vec<String> {
+            let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
+            let items = inner.split(',').map(|item| item.trim().trim_matches('"'));
+            items
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let section = manifest
+            .split("\n[features]\n")
+            .nth(1)
+            .expect("a features table");
+        let features: Vec<(String, Vec<String>)> = section
+            .lines()
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, items)| (name.trim().to_owned(), list(items)))
+            .collect();
+        let named = |feature: &str| features.iter().find(|(name, _)| name == feature);
+        let mut open = named("default").expect("the default features").1.clone();
+        for table in &tables {
+            let required = table
+                .lines()
+                .find_map(|line| line.strip_prefix("required-features ="));
+            open.extend(required.map(list).unwrap_or_default());
+        }
+        let mut reached = std::collections::BTreeSet::new();
+        while let Some(feature) = open.pop() {
+            if reached.insert(feature.clone()) {
+                open.extend(
+                    named(&feature)
+                        .map(|(_, items)| items.clone())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        assert!(
+            reached.contains("intake-spool") && reached.contains("dep:tod-host-os"),
+            "{reached:?}"
+        );
+        assert!(
+            !reached.contains("runner-child") && !reached.contains("dep:tod-runner-child"),
+            "a default build or a kept table reaches the child-process runner: {reached:?}"
+        );
     }
 
     #[test]

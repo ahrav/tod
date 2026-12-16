@@ -43,10 +43,11 @@ What holds in their place:
   `crates/tod/src/serve/peer.rs`: it asks for the wake context and commits one finishing step, and it starts no
   child process, no model call and no tool call. No command of the binary calls `descriptors::child_runner` or
   builds a `ChildRunner`, which holds #72's rule S12 for the binary's commands (R11 of issue #209). The case
-  `no_command_names_an_item_of_the_child_process_runner` of `crates/tod/tests/serve.rs` reads every source file of
-  `tod` outside its test modules, those on the path of `load` among them: no file but `src/descriptors.rs` names an
-  item of the child-process runner, no file but `src/lib.rs` names the module `descriptors`, and neither the
-  binary's table nor the tables of the service's and the loads' cases name the feature `runner-child`. It
+  `no_command_names_an_item_of_the_child_process_runner` of `crates/tod/tests/serve.rs` reads the whole text of
+  every source file of `tod`, those on the path of `load` among them: no file but `src/descriptors.rs` names an
+  item of the child-process runner, no file but `src/lib.rs` names the module `descriptors`, neither the binary's
+  table nor the tables of the service's and the loads' cases name the feature `runner-child`, and no feature that
+  the default features or those tables reach, through the feature table, turns on `runner-child`. It
   replaces the case `the_service_names_no_item_of_the_child_process_runner`, as
   `216-the-service-reaches-no-child-process-runner.md` asks of the first command that steps a worker.
 - The package takes `runner-child` out of its default features, by the decision panel's ruling on this

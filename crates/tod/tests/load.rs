@@ -348,6 +348,22 @@ mod ld_3_one_line_and_status {
             [],
             "a parent that others can change takes no directory"
         );
+        let mut long = at_mode(&case, &"l".repeat(200), 0o700);
+        for name in ["o".repeat(200), "n".repeat(200)] {
+            long = long.join(name);
+            fs::create_dir(&long).expect("a long name");
+        }
+        fs::set_permissions(&long, Permissions::from_mode(0o1777)).expect("the mode is set");
+        let output = binary(&words(&["load", "recovery", "--json"]), &long, &cwd);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let (line, _) = one_line(&output.stdout);
+        assert_eq!(
+            line, r#"{"v":1,"load":"recovery","figures":{},"error":"workload"}"#,
+            "a store path past the record store's bound fails the workload"
+        );
+        let left = support::listing(&long);
+        assert_eq!(left.len(), 1, "the failed load's directory stays: {left:?}");
+        assert_eq!(mode(&long.join(&left[0].0)), 0o700, "{}", left[0].0);
         let failed = load::within(&sticky, |dir| {
             fs::create_dir(dir.join("var")).expect("the root's var");
             fs::write(dir.join("var").join("tod"), b"a file").expect("a file at var/tod");
@@ -433,7 +449,7 @@ mod ld_4_private_directory {
     }
 
     #[test]
-    fn a_load_under_umask_0777_makes_its_directory_at_mode_0700_and_measures() {
+    fn a_load_under_umask_0777_measures_and_removes_its_directory() {
         let case = Case::new("load-umask");
         let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
         let output = Command::new("sh")
@@ -482,6 +498,21 @@ mod ld_4_private_directory {
         fs::write(&file, b"a file").expect("a file as the parent");
         let unmade = load::within(&file, |_| -> Result<(), Word> { panic!("no run") });
         assert_eq!(unmade, Err(Word::Directory));
+        let open = at_mode(&case, "open", 0o777);
+        let closed = open.join("closed");
+        fs::create_dir(&closed).expect("a directory beneath the open one");
+        fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("the mode is set");
+        let beneath = load::within(&closed, |_| -> Result<(), Word> { panic!("no run") });
+        assert_eq!(
+            beneath,
+            Err(Word::Directory),
+            "a directory above the parent is open"
+        );
+        assert_eq!(
+            support::listing(&closed),
+            [],
+            "a refused chain takes no directory"
+        );
         case.finish();
     }
 }
