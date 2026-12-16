@@ -185,7 +185,7 @@ What changes for a caller:
 The figures of this list come from the engine's code and its default threshold. No measure of the repository
 reaches a first use beside a log that holds bytes.
 
-The lead's rulings of 16 December on the review panel's findings narrow three sentences of the ticket's Scope, and
+The lead's rulings of 16 December on the review panel's findings narrow four sentences of the ticket's Scope, and
 the step reads them so:
 
 - Scope item 1, "The handle opens the log by its name, as today, and reads the log's length through that
@@ -196,6 +196,13 @@ the step reads them so:
   Behind a failure of the step, or of the emptied log's sync, that quarantines the handle, the connection's
   checkpoint on close reads as off (finding C40 of the first round, C9 of the second), and the wrong build of
   Scope item 7 that sets a checkpoint setting is a wrong build behind a step that passed alone.
+- Scope item 4, "for every `get`, the calls, the locks and the syncs are the landed ones": admission, at a lazy
+  open and at `adopt`, a first `get`'s open among them, runs one more statement behind its checks,
+  `PRAGMA main.wal_checkpoint(NOOP)`, which takes no lock and copies nothing. Where the engine holds the log
+  read-only, as it does where a peer writer under a umask that masks the owner's write bit made the log at 0400
+  ahead of its mode's repair, the statement answers `SQLITE_READONLY` (`sqlite3.c` 71284), and admission refuses
+  the connection at the step "check that the connection writes" with the handle usable, so the next call opens the
+  compartment again (finding C43 of the first round).
 
 Six limits stay.
 

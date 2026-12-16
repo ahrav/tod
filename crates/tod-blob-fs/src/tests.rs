@@ -3272,7 +3272,7 @@ mod directory_sync {
 mod first_use {
     use std::fs::{self, File};
     use std::os::fd::OwnedFd;
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3290,7 +3290,7 @@ mod first_use {
     use super::scratch::Scratch;
     use super::{compartment, created, fresh, made_store, open, pragma, snapshot};
     use crate::file::{open_file, sidecar};
-    use crate::{Durability, ErrorClass, FsBlobStore};
+    use crate::{Durability, ErrorClass, FsBlobStore, OpenError};
 
     const STORED: &[u8] = b"the payload in the file";
     const A: &[u8] = b"the peer's payload A";
@@ -3693,6 +3693,7 @@ mod first_use {
                 }))
                 .expect("install the authorizer");
         });
+        runs.store(0, Ordering::SeqCst);
         let Peer {
             dir,
             at,
@@ -4059,5 +4060,41 @@ mod first_use {
             "the last close copies no frame and keeps the log"
         );
         dir.finish();
+    }
+
+    #[test]
+    fn admission_refuses_a_log_the_engine_holds_read_only() {
+        let peer = peer(
+            "admission_refuses_a_log_the_engine_holds_read_only",
+            84,
+            Durability::Full,
+        );
+        let log = sidecar(&peer.path, "-wal");
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o400)).expect("set the log to 0400");
+        let connection = open_file(&peer.path).expect("open the handle's connection");
+        let rows: i64 = connection
+            .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
+            .expect("read through a log the engine opened read-only");
+        assert_eq!(rows, 3, "the connection reads the peer's rows");
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600))
+            .expect("restore the log's mode");
+        let store = open(&peer.root);
+        assert_eq!(
+            store.adopt(peer.at, connection),
+            Err(OpenError::Failed {
+                step: "check that the connection writes",
+                class: ErrorClass::Other,
+                code: 8,
+            })
+        );
+        assert_eq!(store.fault(), None, "a refused adopt quarantines nothing");
+        assert_eq!(
+            store.put(peer.at, B),
+            Ok(ContentHash::of(B)),
+            "a lazy open on the same handle puts"
+        );
+        assert_eq!(log_len(&peer.path), 0, "the step empties the log");
+        drop((store, peer.connection));
+        peer.dir.finish();
     }
 }
