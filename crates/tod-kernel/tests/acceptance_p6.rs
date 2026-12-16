@@ -947,7 +947,7 @@ fn run_puts(verb: &str, kind: RecordKind) -> usize {
     match (verb, kind) {
         ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
         ("model_call", RecordKind::Spend) => 2,
-        ("begin_run", RecordKind::TraceEntry) => 1,
+        ("begin_run" | "bind", RecordKind::TraceEntry) => 1,
         ("model_call", RecordKind::TraceEntry) => 3,
         _ => 0,
     }
