@@ -146,10 +146,11 @@ pub fn differ(first: Option<Interval>, second: Option<Interval>) -> bool {
 /// accepts every rate.
 #[must_use]
 pub fn inside(interval: Option<Interval>, passes: u64, runs: u64) -> bool {
-    interval.is_none_or(|interval| {
-        let (rate, runs) = (u128::from(passes) * u128::from(MILLION), u128::from(runs));
-        u128::from(interval.lower) * runs <= rate && rate <= u128::from(interval.upper) * runs
-    })
+    passes > runs
+        || interval.is_none_or(|interval| {
+            let (rate, runs) = (u128::from(passes) * u128::from(MILLION), u128::from(runs));
+            u128::from(interval.lower) * runs <= rate && rate <= u128::from(interval.upper) * runs
+        })
 }
 
 /// `Pairs` holds the paired outcomes of two versions, where a pair is one case and one run index under both.
@@ -413,6 +414,15 @@ mod tests {
         assert_eq!(interval, at(250000, 750000));
         for (passes, expected) in [(3, true), (9, true), (2, false), (10, false)] {
             assert_eq!(inside(interval, passes, 12), expected, "{passes} of 12");
+        }
+    }
+
+    #[test]
+    fn counts_with_more_passes_than_runs_or_no_run_read_inside() {
+        for interval in [at(250000, 750000), at(0, 0), at(1000000, 1000000)] {
+            for (passes, runs) in [(0, 0), (1, 0), (5, 0), (2, 1), (41, 40)] {
+                assert!(inside(interval, passes, runs), "{passes}/{runs}");
+            }
         }
     }
 

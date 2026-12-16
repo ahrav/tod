@@ -43,7 +43,10 @@ and its form F3 for that module, as one list.
 - **The three rules (D11).** A threshold is met where `lower >= threshold`. Two intervals differ where they
   share no point, so touching ends read as not different. A rate `passes` of `runs` is inside where
   `lower * runs <= passes * 10^6 <= upper * runs`, closed at both ends, with the rate compared as exact cross
-  products. Over an absent interval the readings are not met, not different and inside.
+  products. Over an absent interval the readings are not met, not different and inside. D11 states `inside`
+  for a rate. Counts that state no rate, with more passes than runs, read inside every interval, as an absent
+  interval does, so a caller's malformed counts err toward no decision; no run and no pass reads inside by
+  the comparison itself.
 - **The pairs (D11).** A pair is one case and one run index under both versions; a win is a fail under the
   current version and a pass under the candidate, a loss the reverse, and the sample size is the count of
   pairs. The pairs carry the ascending indexes of the recovered cases (those with a win) and of the regressed
