@@ -510,6 +510,8 @@ mod acceptance {
         const EACH_LOOKUP: &str =
             "acceptance::p3::a_step_over_the_bound_whose_lookup_differs_in_each_plan_is_contended";
         const LOST: &str = "acceptance::p3::a_look_under_a_lost_lease_writes_nothing";
+        const MOVED_CHOICE: &str =
+            "acceptance::p3::a_finish_over_the_bound_beside_a_moved_completion_plans_again";
 
         /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
         type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
@@ -2631,6 +2633,55 @@ mod acceptance {
                 probe.log().correlation_reads,
                 5,
                 "two lookups in each plan and one under the size check, which stops at the first wait"
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "the call ends before any commit attempt");
+            let left = fx.rig.event(listed);
+            let unbound = (EventStatus::Pending, None);
+            assert_eq!((left.status, left.task), unbound, "the listed completion");
+            let behind = || fx.kernel().commit_step(&lease, step.clone());
+            fx.refused(KernelError::WrongTask, behind);
+        }
+
+        /// A finish lists 62 bound events and the one completion of the wait it names. After the plan's lookup
+        /// of that wait, a peer stores a completion that sorts first. The size check's lookup finds the peer's
+        /// event, so the finish plans again, chooses the peer's event and refuses the listed one as `WrongTask`.
+        #[test]
+        fn a_finish_over_the_bound_beside_a_moved_completion_plans_again() {
+            let (n, _) = seeded(MOVED_CHOICE);
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let first = fx.rig.correlation();
+            let listed = fx.event("listed", None, Some(first));
+            let mut earlier = fx.rig.event(listed);
+            earlier.id = EventId::mint(Timestamp::from_millis(0), 1).unwrap();
+            let key = DeliveryKey::new(&format!("earlier-{n}")).unwrap();
+            earlier.delivery_id = DeliveryId::new(fx.rig.source.clone(), key);
+            assert!(earlier.id < listed, "the planted completion sorts first");
+            let planted = Transaction::new().put(Record::Event(earlier), Expect::Absent);
+            let mut handled = bound_events(&fx, lease.task, 62);
+            let bound = handled[0];
+            handled.push(listed);
+            let waits = vec![wait_on(first, DEADLINE)];
+            let step = Step::new(handled, waits, vec![], StepEnd::Finish);
+            let (kernel, probe, hooked) = fx.probed(false);
+            let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+            let (store, handed) = (fx.rig.worker_store(), handoff.clone());
+            hooked.before_get(Key::Event(bound), move || {
+                assert_eq!(store.commit(planted), Ok(()));
+                handed.hand(&observer);
+            });
+            let call = || kernel.commit_step(&lease, step.clone());
+            fx.refused_after_hook(&hooked, &handoff, KernelError::WrongTask, call);
+            assert_eq!(
+                hooked.ran().before_get,
+                1,
+                "the peer's commit ran after the plan's lookup"
+            );
+            assert_eq!(
+                probe.log().correlation_reads,
+                3,
+                "one lookup in each plan and one under the size check"
             );
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "the call ends before any commit attempt");
