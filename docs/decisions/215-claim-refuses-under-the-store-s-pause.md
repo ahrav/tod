@@ -52,6 +52,23 @@ get. A claim refused at the bound makes three gets (the store's row, the task, t
 the first refusal of a stand one blob put and one commit more. A seeking pass over a full page of 64 tasks at the
 bound costs 64 refused claims and reads `Idle`.
 
+**The engine's cases that pinned a claim's three calls.** Five cases of the simulation rig's engine, from ticket
+28 on the default branch, rest on the claim's earlier calls, and each keeps every assertion at the new figures.
+The worker of one planned task with one effect row makes 30 port calls for its bind, claim, step, dispatch and
+finish, where it made 29, so `eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_term`
+reads `[57, 30, 0]` and 87 calls in the liveness phase, and in
+`a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound` five stray deliveries end at 122
+calls, `PLANNED + INTAKE - 4`, while the sixth still ends with `liveness-bound` at 126; the figures of
+`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md` are the kernel's before this change. The
+watch of `row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing` forges its put behind
+the claim's read of the task, its second get, where it read the first. Two cases hold a seed of the fault plan's
+schedule: `a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry` takes seed 2242,
+where it took 826, the first of cohort 2 among the seeds 0 to 7,999 at which the case holds on the merged tree
+(the others are 255 and 6447 of cohort 7 and 3042 of cohort 2), and
+`a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant` takes 146 and 186, where it took 165 and 335,
+the first two of the 21 seeds below 4,000 at which the fault plan answers the claim's commit with a clock move
+past the new expiry with the oracle on and off.
+
 **The other half of #72's question.** #72 asked whether a pause stops a worker's claims and a run's model and tool
 calls. The claims half is this entry. For the calls half: a lease taken before the pause finishes its step, and the
 fixed run of this increment makes no model call and no tool call, so that half returns with the first run that
