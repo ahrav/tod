@@ -1031,12 +1031,29 @@ mod acceptance {
 
             let bound = fx.task();
             let last = fx.grants(bound, RESTART_BOUND);
-            let renewed = fx.kernel.renew(&last).map(|lease| lease.token);
+            let (held, version) = fx.row(bound);
+            fx.rig.observer().advance(fx.draw(1, LEASE_TERM_MS - 1));
+            let expires_at = Timestamp::from_millis(fx.now().as_millis() + LEASE_TERM_MS);
+            assert!(expires_at > last.expires_at, "the clock moved");
+            let renewed = fx.kernel.renew(&last);
+            let what = "a renewal at the bound takes its expiry from the moved clock";
+            assert_eq!(
+                renewed,
+                Ok(Lease::new(bound, last.token, expires_at)),
+                "{what}"
+            );
+            let renewed = renewed.map(|lease| lease.token);
             assert_eq!(
                 renewed,
                 Ok(last.token),
                 "the last grant's holder renews at the bound"
             );
+            let want = Task {
+                lease_expires_at: Some(expires_at),
+                ..held
+            };
+            let what = "a renewal at the bound puts the task row once, with the new expiry alone";
+            assert_eq!(fx.row(bound), (want, version + 1), "{what}");
             assert_eq!(
                 fx.row(bound).0.grants_since_step,
                 RESTART_BOUND,
