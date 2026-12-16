@@ -7,3 +7,7 @@ description = "Tod's script crate: `cargo xtask formal` runs the formal lanes."
 
 [package.metadata.tod]
 layer = "tool"
+
+[dependencies]
+# The content hash of the digest record, `tod_core::records::ContentHash::of`.
+tod-core = { path = "../tod-core" }

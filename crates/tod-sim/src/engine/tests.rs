@@ -884,88 +884,76 @@ fn nesting(
     scenario(vec![vec![outer], vec![nested]], arrivals(4))
 }
 
-/// The variable that nextest sets in each process it starts for one test.
-const NEXTEST: &str = "NEXTEST";
+/// `fixture_run` uses `TOD_SEED` and returns the report text on failure.
+fn fixture_run(case: crate::report::Case) -> Option<String> {
+    let seed = crate::seed::read_seed();
+    crate::report::run_case(&[case], case.name, seed, &mut std::io::stdout()).err()
+}
 
-/// The libtest options that take their value as the next argument.
-const VALUED: [&str; 7] = [
-    "--skip",
-    "--test-threads",
-    "--logfile",
-    "--color",
-    "--format",
-    "--shuffle-seed",
-    "-Z",
+/// At `TOD_SEED`, the suite accepts a passing run or a failure with ID `panic` and payload `detail`.
+fn passes_or_panics(case: crate::report::Case, detail: &str) {
+    if let Some(text) = fixture_run(case) {
+        let planned = text.contains(&format!("\nfailure: panic: {detail}\n"));
+        assert!(planned, "{text}");
+    }
+}
+
+/// At `TOD_SEED`, the replay target panics with the report text on failure.
+fn replay_target(case: crate::report::Case) {
+    if let Some(text) = fixture_run(case) {
+        panic!("{text}");
+    }
+}
+
+fn child(args: &[&str], seed: u64, nextest: bool) -> (bool, String, String) {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(args).env("TOD_SEED", seed.to_string());
+    if nextest {
+        command.env("NEXTEST", "1");
+    } else {
+        command.env_remove("NEXTEST");
+    }
+    let run = command.output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (run.status.success(), text(run.stdout), text(run.stderr))
+}
+
+fn replay_arguments(text: &str) -> Vec<&str> {
+    let line = text.lines().last().expect("a replay line");
+    let (_, arguments) = line.split_once(" -- ").expect("the harness's arguments");
+    arguments.split(' ').chain(["--nocapture"]).collect()
+}
+
+const SUITE_CASES: [&str; 2] = [
+    "engine::tests::the_nested_panic_fixture_passes_or_panics_with_its_planned_detail",
+    "engine::tests::the_opaque_panic_fixture_passes_or_panics_with_its_planned_detail",
 ];
 
-/// Whether the arguments of a test binary ask for the one test `name` as the libtest line of a failure text
-/// does: `--exact` stands among them, and they hold one filter, which is `name`. `args` starts behind the
-/// binary's path. A process that nextest started is no replay, since nextest gives each test of a run these
-/// arguments.
-fn replays(name: &str, args: &[String], nextest: bool) -> bool {
-    let mut filters = Vec::new();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        if VALUED.contains(&arg.as_str()) {
-            rest.next();
-        } else if !arg.starts_with('-') {
-            filters.push(arg.as_str());
-        }
-    }
-    !nextest && args.iter().any(|arg| arg == "--exact") && filters == [name]
-}
+const TWO_PASSED_TWO_IGNORED: &str = "test result: ok. 2 passed; 0 failed; 2 ignored;";
 
-/// Runs `case` once at the seed `TOD_SEED` names. Where `replays` holds, as the libtest line of the fixture's
-/// failure text asks, a failed run fails the fixture with that text. In every other run the fixture's
-/// expectation follows the seed: the run passes, or it fails with the id `panic` and the payload text `detail`.
-fn panic_fixture(case: crate::report::Case, detail: &str) {
-    let seed = crate::seed::read_seed();
-    let run = crate::report::run_case(&[case], case.name, seed, &mut std::io::stdout());
-    let Err(text) = run else { return };
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let replayed = replays(case.name, &args, std::env::var_os(NEXTEST).is_some());
-    let planned = text.contains(&format!("\nfailure: panic: {detail}\n"));
-    assert!(!replayed && planned, "{text}");
+fn fixture_lines(seed: u64) -> [String; 2] {
+    [nested::NESTED_PANIC, OPAQUE_PANIC].map(|case| (case.run)(seed, Oracle::On).line())
 }
 
 #[test]
-fn a_fixture_is_replayed_by_its_one_exact_name_outside_nextest() {
-    let name = nested::NESTED_PANIC.name;
-    let other = OPAQUE_PANIC.name;
-    let args =
-        |list: &[&str]| -> Vec<String> { list.iter().map(|arg| (*arg).to_owned()).collect() };
-    for (list, nextest, replay) in [
-        (vec![name, "--exact"], false, true),
-        (vec!["--exact", name, "--nocapture"], false, true),
-        (vec!["--skip", other, name, "--exact"], false, true),
-        (vec!["--test-threads", "1", "--exact", name], false, true),
-        (vec!["--exact", name, "--nocapture"], true, false),
-        (vec![name], false, false),
-        (vec![name, other, "--exact"], false, false),
-        (vec![other, "--exact"], false, false),
-        (vec!["--skip", name, "--exact"], false, false),
-        (vec!["tests::nested_panic_fixtur", "--exact"], false, false),
-        (vec!["--exact"], false, false),
-        (Vec::new(), false, false),
-    ] {
-        assert_eq!(
-            replays(name, &args(&list), nextest),
-            replay,
-            "{list:?}, nextest {nextest}"
-        );
-    }
+fn the_nested_panic_fixture_passes_or_panics_with_its_planned_detail() {
+    passes_or_panics(nested::NESTED_PANIC, "the nested step's own panic");
 }
 
 #[test]
+#[ignore = "the target of the replay line that this fixture's failure text prints"]
 fn nested_panic_fixture() {
-    panic_fixture(nested::NESTED_PANIC, "the nested step's own panic");
+    replay_target(nested::NESTED_PANIC);
 }
 
-/// A run of both fixtures beside each other, as a run of the crate's tests holds them, passes at each seed from
-/// 0 to 63, and some of those seeds nest each fixture's panicking step.
 #[test]
 fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
-    let filters = ["tests::nested_panic_fixtur", "tests::opaque_panic_fixtur"];
+    let filters = [
+        "tests::nested_panic_fixtur",
+        "tests::opaque_panic_fixtur",
+        "panic_fixture_passes_or_panics",
+        "--nocapture",
+    ];
     for case in [nested::NESTED_PANIC, OPAQUE_PANIC] {
         let panics = |seed: &u64| {
             let failure = (case.run)(*seed, Oracle::On).failure;
@@ -974,61 +962,78 @@ fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
         assert!((0..64).any(|seed| panics(&seed)), "{}", case.name);
     }
     for seed in 0..64_u64 {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(filters)
-            .env("TOD_SEED", seed.to_string())
-            .output()
-            .unwrap();
-        let output = String::from_utf8(run.stdout).unwrap();
-        assert!(run.status.success(), "seed {seed}: {output}");
-        assert!(
-            output.contains("test result: ok. 2 passed; 0 failed"),
-            "seed {seed}: the filters select the two fixtures: {output}"
-        );
+        let lines = fixture_lines(seed);
+        for nextest in [true, false] {
+            let (passed, output, _) = child(&filters, seed, nextest);
+            assert!(passed, "seed {seed}, nextest {nextest}: {output}");
+            assert!(
+                output.contains(TWO_PASSED_TWO_IGNORED),
+                "seed {seed}, nextest {nextest}: the filters select the four tests: {output}"
+            );
+            assert!(
+                lines.iter().all(|line| output.contains(line)),
+                "seed {seed}, nextest {nextest}: each suite's case ran its fixture at the seed: {output}"
+            );
+            for target in [nested::NESTED_PANIC.name, OPAQUE_PANIC.name] {
+                assert!(
+                    output.contains(&format!("test {target} ... ignored, the target of")),
+                    "seed {seed}, nextest {nextest}: {target} stays ignored: {output}"
+                );
+            }
+        }
     }
 }
 
-/// A runner that names each test leaves the fixtures in the form of a run of more tests: a libtest run that is
-/// given both full names, with and without `--exact`, and nextest's process for one test. Seed 1 nests both
-/// fixtures' panicking step.
 #[test]
 fn the_panic_fixtures_hold_under_a_runner_that_names_each_test() {
-    let seed = 1;
-    let names = [nested::NESTED_PANIC.name, OPAQUE_PANIC.name];
+    let targets = [nested::NESTED_PANIC.name, OPAQUE_PANIC.name];
     for case in [nested::NESTED_PANIC, OPAQUE_PANIC] {
-        let failure = (case.run)(seed, Oracle::On).failure;
+        let failure = (case.run)(1, Oracle::On).failure;
         let panics = failure.is_some_and(|failure| failure.id == FailureId::Panic);
-        assert!(panics, "{}: seed {seed} nests the panic", case.name);
+        assert!(panics, "{}: seed 1 nests the panic", case.name);
     }
-    let child = |args: &[&str], nextest: bool| {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args(args).env("TOD_SEED", seed.to_string());
-        if nextest {
-            command.env(NEXTEST, "1");
-        } else {
-            command.env_remove(NEXTEST);
+    for seed in 0..64_u64 {
+        let lines = fixture_lines(seed);
+        for nextest in [true, false] {
+            let at = format!("seed {seed}, nextest {nextest}");
+            for exact in [&[][..], &["--exact"][..]] {
+                let names = [&SUITE_CASES[..], &targets[..], exact, &["--nocapture"]].concat();
+                let (passed, output, _) = child(&names, seed, nextest);
+                assert!(passed, "{at}, {exact:?}: {output}");
+                assert!(
+                    output.contains(TWO_PASSED_TWO_IGNORED),
+                    "{at}, {exact:?}: both suite's cases ran and no replay target: {output}"
+                );
+                assert!(
+                    lines.iter().all(|line| output.contains(line)),
+                    "{at}, {exact:?}: each suite's case ran its fixture at the seed: {output}"
+                );
+            }
+            for (name, line) in SUITE_CASES.iter().zip(&lines) {
+                let (passed, output, _) = child(&["--exact", name, "--nocapture"], seed, nextest);
+                assert!(passed, "{at}, {name}: {output}");
+                assert!(
+                    output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                    "{at}, {name}: the process runs the one suite's case: {output}"
+                );
+                assert!(
+                    output.contains(line),
+                    "{at}, {name}: the suite's case ran its fixture at the seed: {output}"
+                );
+            }
         }
-        let run = command.output().unwrap();
-        (run.status.success(), String::from_utf8(run.stdout).unwrap())
-    };
-    for exact in [&[][..], &["--exact"][..]] {
-        let (passed, output) = child(&[&names[..], exact].concat(), false);
-        assert!(passed, "{exact:?}: {output}");
-        assert!(
-            output.contains("test result: ok. 2 passed; 0 failed"),
-            "{exact:?}: both fixtures ran: {output}"
-        );
     }
-    for name in names {
-        let (passed, output) = child(&["--exact", name, "--nocapture"], true);
+    for name in targets {
+        let (passed, output, _) = child(&["--exact", name, "--nocapture"], 1, true);
         assert!(passed, "{name}: {output}");
         assert!(
-            output.contains("test result: ok. 1 passed; 0 failed"),
-            "{name}: nextest's process runs the one fixture: {output}"
+            output.contains("test result: ok. 0 passed; 0 failed; 1 ignored;"),
+            "{name}: a process that names a replay target with no `--ignored` starts no test: {output}"
         );
     }
 }
 
+/// The report's replay arguments select the fixture's replay target.
 #[test]
 fn the_nested_panic_fixture_replays_its_seed_and_digest() {
     let case = nested::NESTED_PANIC;
@@ -1043,43 +1048,26 @@ fn the_nested_panic_fixture_replays_its_seed_and_digest() {
     assert_eq!(failure.id, FailureId::Panic);
     assert_eq!(failure.detail, "the nested step's own panic");
     assert!(weak.upgrade().is_none());
-    let test_line =
-        "replay: TOD_SEED=1 cargo test -p tod-sim -- engine::tests::nested_panic_fixture --exact";
-    let binary_line = "replay: cargo run --release --locked --bin tod-sim -- --seed 1 --case \
-                       engine::tests::nested_panic_fixture";
-    let (ahead, filter) = test_line.split_once(" -- ").expect("a filter behind --");
-    let seed_1 = ahead.split(' ').find_map(|word| word.split_once('='));
-    assert_eq!(seed_1, Some(("TOD_SEED", "1")));
-    for seed in [1, 0] {
+    holds_replay_lines(&report, case.name, 1);
+    let printed = (case.run)(1, Oracle::On).failure_text();
+    let printed = printed.expect("a failure text at seed 1");
+    let arguments = replay_arguments(&printed);
+    for (seed, nextest) in [(1, true), (1, false), (0, true), (0, false)] {
+        let at = format!("seed {seed}, nextest {nextest}");
         let expected = (case.run)(seed, Oracle::On);
-        let mut replay = std::process::Command::new(std::env::current_exe().unwrap());
-        if seed == 1 {
-            replay.args(filter.split(' '));
+        let (passed, output, error) = child(&arguments, seed, nextest);
+        assert_eq!(passed, seed == 0, "{at}: {output}");
+        let result = if seed == 0 {
+            "test result: ok. 1 passed; 0 failed; 0 ignored;"
         } else {
-            replay.args([case.name, "--exact"]);
-        }
-        let replay = replay
-            .arg("--nocapture")
-            .env("TOD_SEED", seed.to_string())
-            .env_remove(NEXTEST)
-            .output()
-            .unwrap();
-        assert_eq!(replay.status.success(), seed == 0);
-        let output = String::from_utf8(replay.stdout).unwrap();
-        assert!(output.contains(&expected.line()), "{output}");
-        assert!(
-            output.contains("running 1 test\n"),
-            "the filter selects the fixture: {output}"
-        );
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored;"
+        };
+        assert!(output.contains(result), "{at}: {output}");
+        assert!(output.contains(&expected.line()), "{at}: {output}");
         if let Some(text) = expected.failure_text() {
-            let error = String::from_utf8(replay.stderr).unwrap();
-            assert!(error.contains(&text), "{error}");
-            for line in [test_line, binary_line] {
-                assert!(
-                    error.lines().any(|printed| printed == line),
-                    "the child prints the line {line:?}: {error}"
-                );
-            }
+            let planned = "\nfailure: panic: the nested step's own panic\n";
+            assert!(text.contains(planned), "{at}: {text}");
+            assert!(error.contains(&text), "{at}: {error}");
         }
     }
     passed(&run(pumps(2), CASE, 5, Oracle::On));
@@ -1482,13 +1470,21 @@ fn opaque_panic() -> Scenario {
 const OPAQUE_PANIC: crate::report::Case = crate::report::Case {
     name: "engine::tests::opaque_panic_fixture",
     invariant: 0,
-    run: |seed, oracle| run(opaque_panic(), OPAQUE_PANIC.name, seed, oracle),
+    run: |seed, oracle| Report {
+        replay: crate::report::Replay::IgnoredTest,
+        ..run(opaque_panic(), OPAQUE_PANIC.name, seed, oracle)
+    },
 };
 
-/// Runs `OPAQUE_PANIC` once at the seed `TOD_SEED` names, so the libtest line of its failure text reruns it.
 #[test]
+fn the_opaque_panic_fixture_passes_or_panics_with_its_planned_detail() {
+    passes_or_panics(OPAQUE_PANIC, "a panic payload that is not text");
+}
+
+#[test]
+#[ignore = "the target of the replay line that this fixture's failure text prints"]
 fn opaque_panic_fixture() {
-    panic_fixture(OPAQUE_PANIC, "a panic payload that is not text");
+    replay_target(OPAQUE_PANIC);
 }
 
 #[test]
@@ -1501,7 +1497,7 @@ fn a_panic_payload_whose_drop_panics_gives_a_report_and_frees_the_run() {
     let seed = (0..64)
         .find(|&seed| panicked(seed))
         .expect("some seed nests the panicking step");
-    let (report, weak) = execute(
+    let (run, weak) = execute(
         opaque_panic(),
         OPAQUE_PANIC.name,
         seed,
@@ -1509,23 +1505,31 @@ fn a_panic_payload_whose_drop_panics_gives_a_report_and_frees_the_run() {
         Hooks::default(),
     );
     assert!(weak.upgrade().is_none(), "the run frees its adapters");
+    assert_eq!(run.failure.as_ref().map(|f| &f.id), Some(&FailureId::Panic));
+    holds_replay_lines(&run, OPAQUE_PANIC.name, seed);
+    let report = (OPAQUE_PANIC.run)(seed, Oracle::On);
+    assert_eq!(report.line(), run.line(), "the fixture runs its scenario");
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains("a panic payload that is not text"), "{text}");
-    holds_replay_lines(&report, OPAQUE_PANIC.name, seed);
-    let replay = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([OPAQUE_PANIC.name, "--exact", "--nocapture"])
-        .env("TOD_SEED", seed.to_string())
-        .env_remove(NEXTEST)
-        .output()
-        .unwrap();
-    let output = String::from_utf8(replay.stdout).unwrap();
-    assert!(!replay.status.success(), "seed {seed}: {output}");
+    assert!(text.contains(&format!("at seed {seed}")), "{text}");
+    let printed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("replay: "))
+        .collect();
+    assert_eq!(
+        printed,
+        [
+            "replay: TOD_SEED=1 cargo test -p tod-sim -- engine::tests::opaque_panic_fixture --exact --ignored"
+        ],
+        "the fixture's failure text prints the line of its replay target alone"
+    );
+    let (passed, output, error) = child(&replay_arguments(&text), seed, false);
+    assert!(!passed, "seed {seed}: {output}");
     assert!(
         output.contains("1 failed"),
         "the filter selects the fixture: {output}"
     );
     assert!(output.contains(&report.line()), "{output}");
-    let error = String::from_utf8(replay.stderr).unwrap();
     assert!(error.contains(&text), "{error}");
 }
 

@@ -15,12 +15,12 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::records::{
-    Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
-    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken,
-    InstructionVersion, Key, LinkId, LinkKind, ModelVersion, Note, NoteId, OperationId,
-    OperationState, Origin, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend,
-    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceId,
-    WaitState, WorkerId,
+    Authority, Budget, ClaimId, ClaimState, CompartmentId, ConnectionState, ContentHash,
+    CorrelationId, Cost, CredentialRef, DeliveryKey, DestinationId, EffectKind, EventId, EventKind,
+    EventStatus, FencingToken, InstructionVersion, Key, LinkId, LinkKind, ModelVersion, Note,
+    NoteId, OperationId, OperationState, Origin, Receipt, RunId, Scope, ScopeId, Serves,
+    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
+    TaskState, Timestamp, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     ChangeRequest, DueWait, EffectRequest, HealthState, IntakeHealth, IntakeOutcome, JobOutput,
@@ -941,6 +941,18 @@ fn assert_put_kinds(commits: &[Commit], what: &str) {
     }
 }
 
+/// The held sweep uses `run_puts` as an upper bound on the puts of `kind` across all commits of one call to
+/// `verb`.
+fn run_puts(verb: &str, kind: RecordKind) -> usize {
+    match (verb, kind) {
+        ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
+        ("model_call", RecordKind::Spend) => 2,
+        ("begin_run" | "bind", RecordKind::TraceEntry) => 1,
+        ("model_call", RecordKind::TraceEntry) => 3,
+        _ => 0,
+    }
+}
+
 fn compartment_of(record: &Record) -> CompartmentId {
     match record {
         Record::Scope(record) => record.compartment,
@@ -955,6 +967,7 @@ fn compartment_of(record: &Record) -> CompartmentId {
         Record::SourceCursor(record) => record.compartment,
         Record::Note(record) => record.compartment,
         Record::Spend(record) => record.compartment,
+        Record::Connection(record) => record.compartment,
     }
 }
 
@@ -1065,6 +1078,20 @@ mod acceptance {
                 swept.len(),
                 "each commit of the held sweep stands in a verb's answer"
             );
+            let mut applied = swept.iter();
+            for answer in &answers {
+                let verb = answer.verb;
+                let own = applied.by_ref().take(answer.commits as usize);
+                let own: Vec<&RecordKind> = own.flat_map(|(_, kinds)| kinds).collect();
+                for kind in [RecordKind::Spend, RecordKind::TraceEntry] {
+                    let rows = own.iter().filter(|put| ***put == kind).count();
+                    let most = run_puts(verb, kind);
+                    assert!(
+                        rows <= most,
+                        "{verb} of the held sweep puts {rows} rows of {kind:?}, and the verb puts {most}"
+                    );
+                }
+            }
             assert_eq!(
                 puts_of(&swept, "begin_run"),
                 [[RecordKind::TraceEntry]],
@@ -1462,7 +1489,24 @@ mod acceptance {
                     rig.put(Record::Spend(Spend::new(rig.scope, world.home(), at)));
                     Key::Spend(rig.scope)
                 },
+                rig.connection(),
             ];
+            for state in [
+                ConnectionState::Proposed,
+                ConnectionState::Admitted,
+                ConnectionState::Suspended,
+                ConnectionState::Revoked,
+            ] {
+                let key = rig.connection();
+                let Record::Connection(mut connection) = rig.row(&key).into_record() else {
+                    unreachable!("a connection key holds a connection")
+                };
+                connection.state = state;
+                connection.definition = Some(ContentHash::of(b"a definition"));
+                connection.credentials = vec![CredentialRef::new("a-credential").unwrap()];
+                rig.put(Record::Connection(connection));
+                rows.push(key);
+            }
             for key in &rows {
                 let stored = rig.row(key).into_record();
                 assert_eq!(
@@ -1843,6 +1887,19 @@ mod acceptance {
             let home_row = world.subject_in(project, own);
             let root_row = world.subject_in(rig.scope, root);
             let neighbor = world.subject_in(sibling, own);
+            let across = rig.connection_in(sibling, own);
+            let split = rig.connection_in(project, shared);
+            world.put_scope(project, Some(rig.scope), &[root, own], true);
+            let reader = world.task_in(project, own, (false, false));
+            let (observer, caller) = (world.observer(), world.caller());
+            let call = || world.kernel().read(reader, &split);
+            assert_refused(observer, caller, &rig.destination, READ, call);
+            assert_eq!(
+                world.facts(reader),
+                (false, false),
+                "a denied read sets no fact"
+            );
+            world.put_scope(project, Some(rig.scope), &reads, true);
             let mut privates = vec![
                 (
                     "a note over a foreign row, then a home row",
@@ -1886,6 +1943,14 @@ mod acceptance {
                     "a home note over a spend row of another compartment",
                     world.note_in(project, own, vec![Key::Spend(project)]),
                 ),
+                (
+                    "a connection of the reader's scope stored in another compartment",
+                    split,
+                ),
+                (
+                    "a connection of another scope in a compartment two projects read",
+                    rig.connection_in(sibling, shared),
+                ),
             ];
             world.stream.borrow_mut().shuffle(&mut privates);
             for (what, key) in privates {
@@ -1903,6 +1968,12 @@ mod acceptance {
                     beside,
                     Ok(rig.row(&neighbor).into_record()),
                     "{what}: another scope's row in the home compartment"
+                );
+                let beside = world.kernel().read(task, &across);
+                assert_eq!(
+                    beside,
+                    Ok(rig.row(&across).into_record()),
+                    "{what}: another scope's connection in the home compartment"
                 );
                 assert_eq!(world.state(), before, "{what}: a home read sets nothing");
                 let (want, before) = (rig.row(&key).into_record(), snapshot(world.observer()));
@@ -2519,6 +2590,7 @@ mod acceptance {
                     rig.put(Record::Spend(Spend::new(rig.scope, home, at)));
                     Key::Spend(rig.scope)
                 },
+                rig.connection(),
                 absent.clone(),
             ];
             for kind in RecordKind::ALL {
@@ -3058,7 +3130,7 @@ mod acceptance {
             );
             for answer in &sweep.answers {
                 let commits = match answer.verb {
-                    "model_call" => 5,
+                    "model_call" => 6,
                     _ => 1,
                 };
                 assert_eq!(answer.commits, commits, "{} commits", answer.verb);
@@ -3069,12 +3141,12 @@ mod acceptance {
                 [entry.clone(), entry.clone()],
                 "each run starts with one commit of its checkpoint"
             );
-            let spend = vec![RecordKind::Spend];
-            let turn = [&spend, &entry, &entry, &entry, &spend].map(Clone::clone);
+            let (spend, guard) = (vec![RecordKind::Spend], Vec::new());
+            let turn = [&spend, &entry, &entry, &entry, &spend, &guard].map(Clone::clone);
             assert_eq!(
                 puts_of(&puts, "model_call"),
                 [turn.clone(), turn].concat(),
-                "each turn commits five times: a Spend, three times a TraceEntry, a Spend"
+                "each turn commits six times: a Spend, three times a TraceEntry, a Spend, the release guard"
             );
         }
 

@@ -90,7 +90,9 @@ entries that blob is the blob of no bytes. Whoever sets up a compartment, by sto
 cursor, stores that blob there once, before a verb writes an entry in it; no verb puts it, so no verb gains a port
 call. The workspace holds no host that serves a run yet, so in this increment the case
 `a_model_request_over_a_verb_s_entries_needs_the_blob_of_no_bytes` of `crates/tod-kernel/tests/verbs.rs` makes
-the put through the test support's blob store handle, and the first deployment's ticket owes it beside its call
+the put through the test support's blob store handle, the wired world of the runner adapter's
+tests (`World::new` of `crates/tod-runner-child/tests/support/world.rs`) makes it behind its two
+fixture rows, and the first deployment's ticket owes it beside its call
 of the connections writer of #189. The limit until then: a store whose compartments were set up without the blob
 refuses a model request whose manifest lists a verb's entry as a part (`TraceError::MissingPart`), and refuses
 nothing else. The package's measure drivers, its `pause` command and the fixtures of the sealed files and of the

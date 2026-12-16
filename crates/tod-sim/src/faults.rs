@@ -1079,7 +1079,7 @@ pub(crate) mod tests {
         fn ctx(&self) -> CallContext<'_> {
             let defines = self.verb.as_ref().zip(self.lease.as_ref());
             let defines = defines.and_then(|(verb, lease)| {
-                defines_of(verb, lease, &self.call, &|key| self.stored(key))
+                defines_of(verb, lease, &self.call, &|key| self.stored(key), false)
             });
             let holder = self.lease.as_ref().map(|lease| Holder {
                 lease,

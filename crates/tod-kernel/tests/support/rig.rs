@@ -11,10 +11,11 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    Authority, Budget, CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost,
-    DeliveryKey, DestinationId, Event, EventId, EventKind, EventStatus, Key, Note, NoteId,
-    Operation, OperationId, Outcome, Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId,
-    Timestamp, TraceEntry, Trigger, Wait, WorkerId,
+    Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
+    ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
+    Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Outcome,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, Trigger,
+    Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
@@ -246,6 +247,26 @@ impl Rig {
         Key::Note(id)
     }
 
+    pub fn connection(&self) -> Key {
+        self.connection_in(self.scope, CompartmentId::of(self.scope))
+    }
+
+    pub fn connection_in(&self, scope: ScopeId, compartment: CompartmentId) -> Key {
+        let id = ConnectionId::new(&format!("connection-{}", self.draw())).unwrap();
+        let mut connection = Connection::new(
+            id.clone(),
+            ConnectorName::new("intake-spool").unwrap(),
+            ConnectorVersion::new("1").unwrap(),
+            ContentHash::of(b"a manifest"),
+            scope,
+            compartment,
+            self.at(),
+        );
+        connection.state = ConnectionState::Admitted;
+        self.put(Record::Connection(connection));
+        Key::Connection(id)
+    }
+
     pub fn trace_entries(&self) -> Vec<TraceEntry> {
         let rows = self.observer().scan(RecordKind::TraceEntry).unwrap();
         let entries = rows.into_iter().map(|row| match row.into_record() {
@@ -296,6 +317,26 @@ impl Rig {
             .collect();
         found.sort();
         found
+    }
+
+    /// Each stored trace entry of `task` must be the task's one `bind` entry or hold exactly one input, the key
+    /// of a stored operation of `task`.
+    #[track_caller]
+    pub fn entries_in_form(&self, task: TaskId) {
+        let rule = "each entry beside the bind entry holds one input, an operation of its task";
+        let first = self.entry(task, "bind", &[]).id;
+        let mut entries = self.trace_entries();
+        entries.retain(|entry| entry.task == task && entry.id != first);
+        for entry in entries {
+            let named = match &entry.inputs[..] {
+                [key @ Key::Operation(_)] => self.observer().get(key).unwrap(),
+                _ => None,
+            };
+            match named.map(Versioned::into_record) {
+                Some(Record::Operation(operation)) if operation.task == task => {}
+                named => panic!("{rule}: {entry:?} names {named:?}"),
+            }
+        }
     }
 }
 

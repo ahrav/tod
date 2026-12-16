@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{
     Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
-    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
+    CompartmentId, Component, ComponentName, ComponentVersion, Connection, ConnectionId,
+    ConnectionState, ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost,
+    CredentialRef, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId,
+    EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
     GoalVersion, Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
     MAX_BODY_LEN, ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin,
     Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
@@ -141,6 +142,7 @@ pub enum Record {
     SourceCursor(SourceCursor),
     Note(Note),
     Spend(Spend),
+    Connection(Connection),
 }
 
 /// The kind of a record, in the order of [`Key`]'s variants.
@@ -158,11 +160,12 @@ pub enum RecordKind {
     SourceCursor,
     Note,
     Spend,
+    Connection,
 }
 
 impl RecordKind {
     /// `ALL` holds every kind in [`Key`] order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Scope,
         Self::Event,
         Self::Task,
@@ -175,6 +178,7 @@ impl RecordKind {
         Self::SourceCursor,
         Self::Note,
         Self::Spend,
+        Self::Connection,
     ];
 }
 
@@ -194,6 +198,7 @@ impl Record {
             Self::SourceCursor(record) => Key::SourceCursor(record.source.clone()),
             Self::Note(record) => Key::Note(record.id),
             Self::Spend(record) => Key::Spend(record.scope),
+            Self::Connection(record) => Key::Connection(record.id.clone()),
         }
     }
 
@@ -219,6 +224,7 @@ impl Key {
             Self::SourceCursor(_) => RecordKind::SourceCursor,
             Self::Note(_) => RecordKind::Note,
             Self::Spend(_) => RecordKind::Spend,
+            Self::Connection(_) => RecordKind::Connection,
         }
     }
 }
@@ -623,7 +629,8 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
         | Record::TraceEntry(_)
         | Record::Subject(_)
         | Record::Note(_)
-        | Record::Spend(_) => Vec::new(),
+        | Record::Spend(_)
+        | Record::Connection(_) => Vec::new(),
     }
 }
 
@@ -1352,6 +1359,36 @@ impl Mint {
                 }
                 Record::Spend(spend)
             }
+            RecordKind::Connection => {
+                let manifest = ContentHash::of(b"conformance");
+                let (id, connector, version) = if full {
+                    let head = format!("conformance-{:x}-{:x}-", at.as_millis(), self.draw());
+                    (
+                        Self::long(&head, ConnectionId::MAX_LEN, ConnectionId::new),
+                        Self::long("connector-", ConnectorName::MAX_LEN, ConnectorName::new),
+                        Self::long("version-", ConnectorVersion::MAX_LEN, ConnectorVersion::new),
+                    )
+                } else {
+                    let id = format!("conformance-{:x}-{:x}", at.as_millis(), self.draw());
+                    (
+                        Self::label(&id, ConnectionId::new),
+                        Self::label("conformance", ConnectorName::new),
+                        Self::label("1", ConnectorVersion::new),
+                    )
+                };
+                let mut connection =
+                    Connection::new(id, connector, version, manifest, scope, compartment, at);
+                if full {
+                    let (first, second) = (
+                        Self::long("credential-a-", CredentialRef::MAX_LEN, CredentialRef::new),
+                        Self::long("credential-b-", CredentialRef::MAX_LEN, CredentialRef::new),
+                    );
+                    connection.definition = Some(ContentHash::of(b"definition"));
+                    connection.credentials = vec![second.clone(), first, second];
+                    connection.state = ConnectionState::Admitted;
+                }
+                Record::Connection(connection)
+            }
         }
     }
 
@@ -1394,6 +1431,7 @@ impl Mint {
 
     fn siblings(&mut self) -> Vec<Record> {
         let (ids, draw) = (self.ids, self.draw());
+        let text = format!("sibling-{:x}-{draw:x}", ids.as_millis());
         let kinds = RecordKind::ALL.into_iter();
         kinds
             .filter_map(|kind| {
@@ -1411,11 +1449,28 @@ impl Mint {
                     Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
                     Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
                     Record::Spend(record) => record.scope = ScopeId::mint(ids, draw)?,
-                    Record::Operation(_) | Record::SourceCursor(_) => return None,
+                    Record::SourceCursor(record) => record.source = SourceId::new(&text).ok()?,
+                    Record::Connection(record) => record.id = ConnectionId::new(&text).ok()?,
+                    Record::Operation(_) => return None,
                 }
                 Some(record)
             })
             .collect()
+    }
+
+    fn text_pair(&mut self) -> (Record, Record) {
+        let text = format!("pair-{:x}-{:x}", self.ids.as_millis(), self.draw());
+        let (mut cursor, mut connection) = (
+            self.record(RecordKind::SourceCursor, false),
+            self.record(RecordKind::Connection, false),
+        );
+        if let Record::SourceCursor(record) = &mut cursor {
+            record.source = SourceId::new(&text).expect("a source");
+        }
+        if let Record::Connection(record) = &mut connection {
+            record.id = ConnectionId::new(&text).expect("a label");
+        }
+        (cursor, connection)
     }
 }
 
@@ -1458,6 +1513,7 @@ fn touched(record: &Record) -> Record {
         Record::SourceCursor(record) => &mut record.created_at,
         Record::Note(record) => &mut record.created_at,
         Record::Spend(record) => &mut record.created_at,
+        Record::Connection(record) => &mut record.created_at,
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
     record
@@ -1528,6 +1584,14 @@ fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
                 ..entry
             }),
         ],
+        Record::Connection(connection) => [ConnectionState::Suspended, ConnectionState::Revoked]
+            .map(|state| {
+                Record::Connection(Connection {
+                    state,
+                    ..connection.clone()
+                })
+            })
+            .to_vec(),
         _ => Vec::new(),
     }
 }
@@ -1983,6 +2047,10 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
         } else {
             (full, plain)
         };
+        assert!(
+            higher.key() > lower.key(),
+            "the first commit of a {kind:?} holds the higher key of its pair"
+        );
         pairs.push((kind, higher, lower));
     }
     pairs.sort_by_key(|(_, higher, _)| Reverse(higher.key()));
@@ -2198,24 +2266,79 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     for reversed in [false, true] {
         let mut siblings = mint.siblings();
-        assert_eq!(siblings.len(), 10, "ten kinds are keyed by an id");
+        let rule = "ten kinds are keyed by an id, and two share one text";
+        assert_eq!(siblings.len(), 12, "{rule}");
+        let texts: Vec<Vec<u8>> = siblings
+            .iter()
+            .filter(|record| matches!(record, Record::SourceCursor(_) | Record::Connection(_)))
+            .map(|record| record.key().to_bytes())
+            .collect();
+        assert_eq!(texts.len(), 2, "{rule}");
+        assert_eq!(texts[0], texts[1], "{rule}");
         if reversed {
             siblings.reverse();
         }
         for (index, record) in siblings.iter().enumerate() {
             for later in &siblings[index..] {
-                let rule = "a key is empty beside rows of other kinds with the same id bits";
+                let rule =
+                    "a key is empty beside rows of other kinds with the same id bits or text";
                 absent(store, later, rule);
                 scans_none(store, later, rule);
             }
             put_new(store, record);
         }
         for record in &siblings {
-            let rule = "a row keeps its record beside rows of other kinds with the same id bits";
+            let rule =
+                "a row keeps its record beside rows of other kinds with the same id bits or text";
             holds(store, record, 1, rule);
             scans(store, record, 1, rule);
         }
+        let mut text_rows = siblings
+            .iter()
+            .filter(|record| matches!(record, Record::SourceCursor(_) | Record::Connection(_)));
+        let (Some(first), Some(peer)) = (text_rows.next(), text_rows.next()) else {
+            unreachable!("the siblings hold two text rows")
+        };
+        let rule =
+            "a versioned put of one text row leaves the row of the other kind and the same text";
+        let changed = touched(first);
+        lands(store, put(&changed, Expect::Version(1)), rule);
+        holds(store, &changed, 2, rule);
+        scans(store, &changed, 2, rule);
+        holds(store, peer, 1, rule);
+        scans(store, peer, 1, rule);
+        let checks = Transaction::new()
+            .check(peer.key(), Expect::Version(1))
+            .check(changed.key(), Expect::Version(2));
+        lands(store, checks, rule);
+        let stale = Transaction::new().check(peer.key(), Expect::Version(2));
+        refused(store, stale, CommitError::Conflict(peer.key()), rule);
+        let stale = put(&touched(peer), Expect::Version(2));
+        refused(store, stale, CommitError::Conflict(peer.key()), rule);
+        holds(store, peer, 1, rule);
+        holds(store, &changed, 2, rule);
     }
+    let (cursor, connection) = mint.text_pair();
+    let rule = "a source cursor and a connection of one text land in one commit";
+    assert_eq!(
+        cursor.key().to_bytes(),
+        connection.key().to_bytes(),
+        "{rule}"
+    );
+    lands(store, put_all([&cursor, &connection]), rule);
+    holds(store, &cursor, 1, rule);
+    holds(store, &connection, 1, rule);
+    let (cursor, connection) = mint.text_pair();
+    let rule = "a check on a source cursor lands beside a put of the connection of its text";
+    put_new(store, &cursor);
+    let mixed = Transaction::new()
+        .check(cursor.key(), Expect::Version(1))
+        .put(connection.clone(), Expect::Absent);
+    lands(store, mixed, rule);
+    holds(store, &cursor, 1, rule);
+    scans(store, &cursor, 1, rule);
+    holds(store, &connection, 1, rule);
+    scans(store, &connection, 1, rule);
 }
 
 fn same_state_puts_keep_task_facts(store: &dyn RecordStore, mint: &mut Mint) {
@@ -2723,6 +2846,7 @@ fn with_schema(record: &Record, version: SchemaVersion) -> Record {
         Record::SourceCursor(record) => &mut record.schema_version,
         Record::Note(record) => &mut record.schema_version,
         Record::Spend(record) => &mut record.schema_version,
+        Record::Connection(record) => &mut record.schema_version,
     };
     *schema_version = version;
     record
@@ -5971,7 +6095,8 @@ mod tests {
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
-        Cause, ClaimState, CompartmentId, CorrelationId, DeliveredBy, DeliveryId, EventId,
+        Cause, ClaimState, CompartmentId, Connection, ConnectionState, ConnectorName,
+        ConnectorVersion, CorrelationId, CredentialRef, DeliveredBy, DeliveryId, EventId,
         EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin, Outcome,
         SourceId, TaskId, TaskState, Timestamp, WaitState,
     };
@@ -6339,6 +6464,23 @@ mod tests {
         for (kind, entries) in others {
             for full in [false, true] {
                 fixture.push((mint.record(kind, full), entries.clone()));
+            }
+        }
+        for full in [false, true] {
+            let Record::Connection(built) = mint.record(RecordKind::Connection, full) else {
+                unreachable!("the builder builds a connection")
+            };
+            for state in [
+                ConnectionState::Proposed,
+                ConnectionState::Admitted,
+                ConnectionState::Suspended,
+                ConnectionState::Revoked,
+            ] {
+                let connection = Connection {
+                    state,
+                    ..built.clone()
+                };
+                fixture.push((Record::Connection(connection), Vec::new()));
             }
         }
         fixture
@@ -6710,8 +6852,8 @@ mod tests {
         OversizedCommitsInTwoParts,
         PutComparesLow32Bits,
         CheckComparesLow32Bits,
-        CursorScanInCommitOrder,
-        CheckPassesTheVersionBefore,
+        ScanInCommitOrder(RecordKind),
+        CheckPassesTheVersionBefore(RecordKind),
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
         SettledHeldAsADouble,
@@ -6725,6 +6867,8 @@ mod tests {
         TaskKeepsItsFactsBesideItsState,
         TaskKeepsItsBitBesideItsState,
         TaskWritesItsBitAloneOnce,
+        ConnectionLoses(Lost),
+        DisputedClaimKeptAsVerified,
         KeepsTheLow63BitsOf(Wide),
         TradesTheStepTimes,
         KeepsItsStored(Stood),
@@ -6750,6 +6894,52 @@ mod tests {
         Exposed,
         ReadPrivate,
         Woken,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lost {
+        State(ConnectionState, ConnectionState),
+        Definition,
+        Repeat,
+        Order,
+        ConnectorBound,
+        VersionBound,
+        CredentialBound,
+    }
+
+    impl Lost {
+        fn strip(self, connection: &mut Connection) {
+            let cut = |text: &str| text[..text.len().min(63)].to_owned();
+            match self {
+                Self::State(put, kept) if connection.state == put => connection.state = kept,
+                Self::State(..) => {}
+                Self::Definition => connection.definition = None,
+                Self::Repeat => {
+                    let mut kept = Vec::new();
+                    for credential in connection.credentials.drain(..) {
+                        if !kept.contains(&credential) {
+                            kept.push(credential);
+                        }
+                    }
+                    connection.credentials = kept;
+                }
+                Self::Order => connection.credentials.sort(),
+                Self::ConnectorBound => {
+                    let text = cut(connection.connector.as_str());
+                    connection.connector = ConnectorName::new(&text).expect("a label");
+                }
+                Self::VersionBound => {
+                    let text = cut(connection.connector_version.as_str());
+                    connection.connector_version = ConnectorVersion::new(&text).expect("a label");
+                }
+                Self::CredentialBound => {
+                    for credential in &mut connection.credentials {
+                        let text = cut(credential.as_str());
+                        *credential = CredentialRef::new(&text).expect("a label");
+                    }
+                }
+            }
+        }
     }
 
     /// A field whose value in the full fixture of its kind has bit 63 set.
@@ -7295,14 +7485,14 @@ mod tests {
                 }
                 Fault::PutComparesLow32Bits
                 | Fault::CheckComparesLow32Bits
-                | Fault::CheckPassesTheVersionBefore => {
+                | Fault::CheckPassesTheVersionBefore(_) => {
                     let passing = |key: &Key, expect: Expect| {
                         let (Expect::Version(asked), Some(row)) = (expect, held(key)) else {
                             return expect;
                         };
                         let version = row.version();
-                        let passes = if self.fault == Fault::CheckPassesTheVersionBefore {
-                            version > 2 && version - 1 == asked
+                        let passes = if let Fault::CheckPassesTheVersionBefore(kind) = self.fault {
+                            row.record().kind() == kind && version > 2 && version - 1 == asked
                         } else {
                             (asked ^ version) << 32 == 0
                         };
@@ -7373,6 +7563,31 @@ mod tests {
                                 Kept::ReadPrivate => task.read_private = old.read_private,
                                 Kept::Woken => task.woken = old.woken,
                             }
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::ConnectionLoses(lost) => {
+                    let losing = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Connection(connection) = &mut put.record {
+                            lost.strip(connection);
+                        }
+                        put
+                    };
+                    Some(commit(guards, &puts.iter().map(losing).collect::<Vec<_>>()))
+                }
+                Fault::DisputedClaimKeptAsVerified => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Claim(claim) = &mut put.record
+                            && claim.state == ClaimState::Disputed
+                        {
+                            claim.state = ClaimState::Verified;
                         }
                         put
                     };
@@ -7512,16 +7727,14 @@ mod tests {
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
                 }
-                Fault::CursorScanInCommitOrder => {
+                Fault::ScanInCommitOrder(kind) => {
                     let outcome = commit(guards, puts);
                     if outcome.is_ok() {
                         let mut inserted =
                             self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
                         let order = inserted.len();
-                        let cursors = puts
-                            .iter()
-                            .filter(|put| put.record.kind() == RecordKind::SourceCursor);
-                        for put in cursors {
+                        let rows = puts.iter().filter(|put| put.record.kind() == kind);
+                        for put in rows {
                             inserted.entry(put.key()).or_insert(order);
                         }
                     }
@@ -7622,7 +7835,7 @@ mod tests {
                 let own = own.values().filter(|row| row.record().kind() == kind);
                 rows = own.cloned().collect();
             }
-            if self.fault == Fault::CursorScanInCommitOrder {
+            if self.fault == Fault::ScanInCommitOrder(kind) {
                 let inserted = self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
                 let order = |row: &Versioned| inserted.get(&row.record().key()).copied();
                 rows.sort_by_key(|row| order(row).unwrap_or(usize::MAX));
@@ -8577,13 +8790,25 @@ mod tests {
     // Rules that call `scan` share this panic text. Only the mixed-kinds rule commits a cursor whose key lies
     // below a cursor that an earlier commit of the same handle inserted.
     fn the_first_suite_catches_a_cursor_scan_in_commit_order() {
-        run_first_faulty(Fault::CursorScanInCommitOrder);
+        run_first_faulty(Fault::ScanInCommitOrder(RecordKind::SourceCursor));
+    }
+
+    #[test]
+    #[should_panic(expected = "a scan of Note returns each key once, in key order")]
+    fn the_first_suite_catches_a_note_scan_in_commit_order() {
+        run_first_faulty(Fault::ScanInCommitOrder(RecordKind::Note));
+    }
+
+    #[test]
+    #[should_panic(expected = "Version(2) conflicts on a Connection in any state")]
+    fn the_first_suite_catches_a_check_that_passes_the_version_before_on_a_connection() {
+        run_first_faulty(Fault::CheckPassesTheVersionBefore(RecordKind::Connection));
     }
 
     #[test]
     #[should_panic(expected = "Version(2) conflicts on a Claim in any state")]
-    fn the_first_suite_catches_a_check_that_passes_the_version_before() {
-        run_first_faulty(Fault::CheckPassesTheVersionBefore);
+    fn the_first_suite_catches_a_check_that_passes_the_version_before_on_a_claim() {
+        run_first_faulty(Fault::CheckPassesTheVersionBefore(RecordKind::Claim));
     }
 
     #[test]
@@ -8723,6 +8948,79 @@ mod tests {
     #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
     fn the_first_suite_catches_a_task_whose_bit_a_put_changes_alone_once() {
         run_first_faulty(Fault::TaskWritesItsBitAloneOnce);
+    }
+
+    #[test]
+    #[should_panic(expected = "a Claim keeps the state it was put in")]
+    fn the_first_suite_catches_a_disputed_claim_kept_as_verified() {
+        run_first_faulty(Fault::DisputedClaimKeptAsVerified);
+    }
+
+    /// `Fault::ConnectionLoses` strips the selected value from the `Connection` on a put.
+    #[test]
+    #[should_panic(expected = "a Connection keeps the state it was put in")]
+    fn the_first_suite_catches_a_revoked_connection_kept_as_suspended() {
+        let states = (ConnectionState::Revoked, ConnectionState::Suspended);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Connection keeps the state it was put in")]
+    fn the_first_suite_catches_a_suspended_connection_kept_as_admitted() {
+        let states = (ConnectionState::Suspended, ConnectionState::Admitted);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "-\")], state: Proposed, scope")]
+    fn the_first_suite_catches_an_admitted_connection_kept_as_proposed() {
+        let states = (ConnectionState::Admitted, ConnectionState::Proposed);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "credentials: [], state: Admitted")]
+    fn the_first_suite_catches_a_proposed_connection_kept_as_admitted() {
+        let states = (ConnectionState::Proposed, ConnectionState::Admitted);
+        run_first_faulty(Fault::ConnectionLoses(Lost::State(states.0, states.1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "definition: None, credentials: [CredentialRef(\"credential-b-")]
+    fn the_first_suite_catches_a_connection_stored_without_its_definition() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::Definition));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "CredentialRef(\"credential-a-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-\")], state"
+    )]
+    fn the_first_suite_catches_a_connection_stored_without_a_repeated_credential() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::Repeat));
+    }
+
+    #[test]
+    #[should_panic(expected = "credentials: [CredentialRef(\"credential-a-")]
+    fn the_first_suite_catches_a_connection_stored_with_sorted_credentials() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::Order));
+    }
+
+    #[test]
+    #[should_panic(expected = "x\"), connector_version: ConnectorVersion(\"version-")]
+    fn the_first_suite_catches_a_connector_name_cut_below_its_bound() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::ConnectorBound));
+    }
+
+    #[test]
+    #[should_panic(expected = "x\"), manifest: ContentHash(")]
+    fn the_first_suite_catches_a_connector_version_cut_below_its_bound() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::VersionBound));
+    }
+
+    #[test]
+    #[should_panic(expected = "x\"), CredentialRef(\"credential-a-")]
+    fn the_first_suite_catches_a_credential_reference_cut_below_its_bound() {
+        run_first_faulty(Fault::ConnectionLoses(Lost::CredentialBound));
     }
 
     #[test]
