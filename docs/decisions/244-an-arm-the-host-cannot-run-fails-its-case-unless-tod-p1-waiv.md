@@ -14,11 +14,12 @@ arms:
 | `denied-open` | `refused_compartment_files` | the process reads a file without its read bit |
 | `sync` | `a_failed_sync_is_reported` | the process opens a directory without its read bit |
 | `filesystem-error` | `a_filesystem_error_is_unavailable_and_the_handle_stays_usable` | the process creates an entry in a directory without its write bit |
-| `failed-building` | `a_failed_building_removes_its_files` | no shell starts the child, or the child's file size limit fails no building |
+| `failed-building` | `a_failed_building_removes_its_files` | no shell starts the child, the child's file size limit fails no building, or the child sends no completion frame |
 | `engine-count` | the record store's `quarantines_failed_writer` and the blob store's three quarantine cases | the target is other than Linux, as `244-a-refused-commit-or-put-enters-no-mutex-of-the-engine-on-the.md` states |
 
-At each of the six places of the five blob store arms, where the host lacks the condition, the case reads the
-variable. Where it lists the arm's key, the case writes the line that decision 125 gives for that place, with one
+At each of the seven places of the five blob store arms, where the host lacks the condition, the case reads the
+variable. Where it lists the arm's key, the case writes the line that decision 125 gives for that place, or at the
+seventh place a line of the same form that ends `the child sends no completion frame`, with one
 `eprintln!` whose only argument is one literal, `concat!` of `passed over: ` and the arm's text, and goes on as
 before: it asserts what it asserted there.
 Where the variable is unset, empty or lists other keys, the case fails with the message
@@ -44,7 +45,7 @@ reads a run at one seed:
 cargo test -p tod-blob-fs --test acceptance -- acceptance::p1::repeated_payload_stored_once --nocapture 2>&1 | grep -e 'passed over: ' -e '^test result: '
 ```
 
-Where the result line counts every case as passed and no other line is printed, every arm ran. A line of the six
+Where the result line counts every case as passed and no other line is printed, every arm ran. A line of the seven
 forms stands for each arm that the variable waived, and on a target other than Linux with `engine-count` listed, a
 line `passed over: <the case's name>: the count of the engine's mutex entries: the count stands on Linux targets
 alone` stands for each of the three quarantine cases. A failed case's message names its key: the command keeps the
