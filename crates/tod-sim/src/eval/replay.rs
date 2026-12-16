@@ -168,19 +168,32 @@ pub fn read_directory(
             entry.path(),
         ));
     }
-    let listed = cases(names.iter().map(|(name, path)| (name.as_str(), path)));
-    let mut texts = Vec::with_capacity(listed.len());
-    for (name, path) in listed {
-        texts.push((name, fs::read_to_string(path).map_err(failed(path))?));
+    listed(&names, memory, version, |path| fs::read(path))
+}
+
+/// `listed` completes all reads before `version` runs.
+fn listed(
+    names: &[(String, PathBuf)],
+    memory: Memory,
+    version: &dyn Version,
+    read: impl Fn(&Path) -> io::Result<Vec<u8>>,
+) -> Result<Replayed, Refusal> {
+    let read = |path: &Path| read(path).map_err(failed(path));
+    let mut texts = Vec::new();
+    for (name, path) in cases(names.iter().map(|(name, path)| (name.as_str(), path))) {
+        let text = String::from_utf8(read(path)?);
+        texts.push((
+            name,
+            text.map_err(|_| failed(path)(ErrorKind::InvalidData.into()))?,
+        ));
     }
-    let path = dir.join("memory.json");
     let file = match memory {
         Memory::Reset => None,
-        Memory::Frozen | Memory::Updating => match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(Refusal::Path(path, error.kind())),
-        },
+        Memory::Frozen | Memory::Updating => names
+            .iter()
+            .find(|(name, _)| name == "memory.json")
+            .map(|(_, path)| read(path))
+            .transpose()?,
     };
     let entries: Vec<_> = texts
         .iter()
@@ -237,9 +250,11 @@ impl fmt::Display for Refusal {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::io::{self, ErrorKind};
+    use std::path::{Path, PathBuf};
 
-    use super::{Memory, Outcome, Refusal, cases, line, replay};
+    use super::{Memory, Outcome, Refusal, cases, line, listed, replay};
     use crate::eval::case::{Case, CaseId, Label, Pinned, Split, Verdict};
     use crate::eval::version::{Condition, Design, Version};
 
@@ -258,6 +273,20 @@ mod tests {
         fn attempt(&self, _: &Pinned, _: &Condition) -> Option<Verdict> {
             self.0.set(self.0.get() + 1);
             Some(Verdict::New)
+        }
+    }
+
+    #[derive(Default)]
+    struct Conditions(RefCell<Vec<Condition>>);
+
+    impl Version for Conditions {
+        fn design(&self) -> Design {
+            Design::default()
+        }
+
+        fn attempt(&self, _: &Pinned, memory: &Condition) -> Option<Verdict> {
+            self.0.borrow_mut().push(memory.clone());
+            None
         }
     }
 
@@ -299,6 +328,121 @@ mod tests {
         assert_eq!(
             (judged, counting.0.get()),
             (Outcome::Judged(Some(Verdict::New)), 1)
+        );
+    }
+
+    type Read<'a> = (&'a str, Result<&'a [u8], ErrorKind>);
+
+    #[test]
+    fn the_shell_reads_the_listed_memory_file_and_refuses_each_failed_read() {
+        let text = format!(
+            r#"{{"v": 1, "id": "a-0", "split": "dev", "label": "distinct", "project": "atlas", "inputs": [{{"address": "{H1}", "text": "build 41 of atlas failed: test login_times_out"}}], "did": {{}}}}"#
+        );
+        let sound: Read = ("a-0.json", Ok(text.as_bytes()));
+        let path = |name: &str| Path::new("cases").join(name);
+        let refused = |name: &str, kind| Err(Refusal::Path(path(name), kind));
+        let both = ["a-0.json", "memory.json"];
+        let denied = ErrorKind::PermissionDenied;
+        type Seen = (Result<usize, Refusal>, Vec<Condition>, Vec<&'static str>);
+        let rows: [(&[&str], Memory, &[Read], Seen); 9] = [
+            (
+                &both,
+                Memory::Reset,
+                &[sound, ("memory.json", Err(denied))],
+                (Ok(1), vec![Condition::Reset], vec!["a-0.json"]),
+            ),
+            (
+                &["a-0.json"],
+                Memory::Frozen,
+                &[sound],
+                (Ok(1), vec![Condition::Frozen(None)], vec!["a-0.json"]),
+            ),
+            (
+                &["a-0.json", "MEMORY.JSON"],
+                Memory::Updating,
+                &[sound],
+                (Ok(1), vec![Condition::Updating(None)], vec!["a-0.json"]),
+            ),
+            (
+                &both,
+                Memory::Frozen,
+                &[sound, ("memory.json", Ok(b""))],
+                (
+                    Ok(1),
+                    vec![Condition::Frozen(Some(Vec::new()))],
+                    both.to_vec(),
+                ),
+            ),
+            (
+                &both,
+                Memory::Updating,
+                &[sound, ("memory.json", Ok(b"[]"))],
+                (
+                    Ok(1),
+                    vec![Condition::Updating(Some(b"[]".to_vec()))],
+                    both.to_vec(),
+                ),
+            ),
+            (
+                &both,
+                Memory::Frozen,
+                &[sound, ("memory.json", Err(ErrorKind::NotFound))],
+                (
+                    refused("memory.json", ErrorKind::NotFound),
+                    Vec::new(),
+                    both.to_vec(),
+                ),
+            ),
+            (
+                &both,
+                Memory::Updating,
+                &[sound, ("memory.json", Err(denied))],
+                (refused("memory.json", denied), Vec::new(), both.to_vec()),
+            ),
+            (
+                &both,
+                Memory::Reset,
+                &[("a-0.json", Err(denied))],
+                (refused("a-0.json", denied), Vec::new(), vec!["a-0.json"]),
+            ),
+            (
+                &both,
+                Memory::Reset,
+                &[("a-0.json", Ok(&[0xff]))],
+                (
+                    refused("a-0.json", ErrorKind::InvalidData),
+                    Vec::new(),
+                    vec!["a-0.json"],
+                ),
+            ),
+        ];
+        for (number, (listing, memory, files, seen)) in rows.into_iter().enumerate() {
+            let names: Vec<(String, PathBuf)> = listing
+                .iter()
+                .map(|name| ((*name).to_owned(), path(name)))
+                .collect();
+            let reads = RefCell::new(Vec::new());
+            let read = |at: &Path| {
+                let (name, bytes) = files
+                    .iter()
+                    .find(|(name, _)| path(name) == at)
+                    .expect("a read of an entry the row holds");
+                reads.borrow_mut().push(*name);
+                bytes.map(<[u8]>::to_vec).map_err(io::Error::from)
+            };
+            let conditions = Conditions::default();
+            let replayed = listed(&names, memory, &conditions, read);
+            let cases = replayed.map(|replayed| replayed.cases);
+            assert_eq!(
+                (cases, conditions.0.take(), reads.take()),
+                seen,
+                "row {number}"
+            );
+        }
+        let shown = Refusal::Path(path("memory.json"), ErrorKind::NotFound).to_string();
+        assert_eq!(
+            shown,
+            r#""cases/memory.json" does not read: entity not found"#
         );
     }
 

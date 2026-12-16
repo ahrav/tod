@@ -44,10 +44,12 @@ grader's, written by its own program, or the repository's fixtures.
 
 **The shell.** `replay::read_directory` is the one function of the rig that reads a file. It lists the
 directory with `fs::read_dir`, which lists one level, reads the text of each entry that is a case, and under
-`frozen` and `updating` the bytes of `memory.json`, where an absent file gives `None`. Under `reset` the memory
-file is not read. A failed listing or read is `Refusal::Path` with the path and the error's kind: an absent
-path, the empty path, a file that is no UTF-8 and an entry such as a directory named `nested.json` each fail
-their read and name their path.
+`frozen` and `updating` the bytes of the listed entry named `memory.json`; a listing that holds no entry of
+that exact name gives `None`. Under `reset` the memory file is not read. A failed listing or read is
+`Refusal::Path` with the path and the error's kind: an absent path, the empty path, a file that is no UTF-8,
+an entry such as a directory named `nested.json` and a listed `memory.json` whose read fails, a dangling link
+among them, each fail their read and name their path. The reads go through one private function over the
+listing and a reader, `replay::listed`, whose unit table hands it read results as values.
 
 **The lines (F2).** `replay::line` takes a `CaseId` and a `Verdict`, never a text, and gives exactly
 `tod-verdict {"case": "<id>", "verdict": "<word>"}`; the id's alphabet needs no escape. `replay::summary` gives
