@@ -488,40 +488,44 @@ mod further {
     }
     #[test]
     fn a_dev_case_named_by_a_reserved_input_s_address_stands_on_neither_list() {
-        let cases = built(as_recorded, kept);
-        let birch = cases.iter().find(|case| case.id().as_str() == "birch-01");
-        let alias = birch
-            .and_then(|case| case.addresses().next())
-            .map(str::to_owned);
-        let alias = alias.expect("an address of birch-01");
-        let spec = Spec {
-            id: alias.clone(),
-            split: Split::Dev,
-            label: Label::Duplicate,
-            project: "alder",
+        let mut cases = built(as_recorded, kept);
+        cases.push(extra("quince-01", Split::Probe, "birch"));
+        let held = |id: &str, at: usize| {
+            let case = cases.iter().find(|case| case.id().as_str() == id);
+            let address = case.and_then(|case| case.addresses().nth(at));
+            address.expect("an input of a reserved case").to_owned()
         };
+        let aliases = [held("birch-01", 1), held("quince-01", 0)];
         let finding = b"cedar finding 01".to_vec();
-        let inputs = [finding.clone(), finding]
-            .into_iter()
-            .map(|bytes| (address(&bytes), Some(bytes)))
-            .collect();
-        let mut with_alias = cases;
-        with_alias.push(case(&spec, inputs, None));
-        let set = set(with_alias);
+        for alias in &aliases {
+            let spec = Spec {
+                id: alias.clone(),
+                split: Split::Dev,
+                label: Label::Duplicate,
+                project: "alder",
+            };
+            let inputs = [finding.clone(), finding.clone()]
+                .into_iter()
+                .map(|bytes| (address(&bytes), Some(bytes)))
+                .collect();
+            cases.push(case(&spec, inputs, None));
+        }
+        let set = set(cases);
+        let named = |form: &str| aliases.iter().any(|alias| form.contains(alias));
         let forward = report(&set, 0, [None; 3], &CURRENT, &Scripted::IgnoreKnown);
         let forward = forward.expect("a report");
         let rendered = text(&forward);
         assert_eq!(starting(&rendered, "regressed "), REGRESSED);
-        let paired = "paired split=dev wins=0 losses=11 pairs=21";
+        let paired = "paired split=dev wins=0 losses=12 pairs=22";
         assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
-        assert!(!rendered.contains(&alias) && !format!("{forward:?}").contains(&alias));
+        assert!(!named(&rendered) && !named(&format!("{forward:?}")));
         let reversed = report(&set, 0, [None; 3], &Scripted::IgnoreKnown, &CURRENT);
         let reversed = reversed.expect("a report");
         let rendered = text(&reversed);
         assert_eq!(starting(&rendered, "recovered ").len(), 10);
-        let paired = "paired split=dev wins=11 losses=0 pairs=21";
+        let paired = "paired split=dev wins=12 losses=0 pairs=22";
         assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
-        assert!(!rendered.contains(&alias) && !format!("{reversed:?}").contains(&alias));
+        assert!(!named(&rendered) && !named(&format!("{reversed:?}")));
     }
 
     #[test]
@@ -640,6 +644,12 @@ mod further {
         let line =
             "holdouts projects-held-out=2 cases-in-held-out-projects=11 cases-in-dev-projects=10";
         assert_eq!(starting(&text, "holdouts "), [line]);
+        let paired = [
+            "paired split=dev wins=0 losses=10 pairs=20",
+            "paired split=holdout wins=0 losses=10 pairs=21",
+            "paired split=probe wins=0 losses=0 pairs=2",
+        ];
+        assert_eq!(starting(&text, "paired "), paired);
         let splits: Vec<&str> = starting(&text, "split ")
             .into_iter()
             .map(|line| line.split(" unreplayable=").next().unwrap_or(line))
@@ -728,13 +738,15 @@ mod acceptance {
         }
 
         mod summary {
-            use tod_sim::eval::case::Verdict;
+            use tod_sim::eval::case::{Split, Verdict};
             use tod_sim::eval::render::text;
             use tod_sim::eval::replay::{Outcome, replay};
             use tod_sim::eval::report::report;
             use tod_sim::eval::version::{Condition, Scripted};
 
-            use crate::fixture::{as_recorded, built, digest, kept, recorded};
+            use crate::fixture::{
+                Spec, as_recorded, built, case, digest, inputs, kept, recorded, set, specs,
+            };
             use crate::t9::{CURRENT, DEV_THRESHOLD, REGRESSED, read, starting, whole};
             use crate::versions::WrongOnAlder11;
 
@@ -848,6 +860,31 @@ mod acceptance {
                     starting(&rendered, "row split=dev arm=candidate"),
                     ["row split=dev arm=candidate passes=10/20 interval=0.299294..0.700706"]
                 );
+            }
+
+            #[test]
+            fn with_the_splits_exchanged_a_reserved_split_s_candidate_row_moves_with_the_seed() {
+                for reserved in [Split::Holdout, Split::Probe] {
+                    let exchange = |spec: Spec| {
+                        let split = if spec.split == Split::Dev {
+                            reserved
+                        } else {
+                            Split::Dev
+                        };
+                        Spec { split, ..spec }
+                    };
+                    let exchanged: Vec<Spec> = specs().into_iter().map(exchange).collect();
+                    let build =
+                        |spec: &Spec| case(spec, inputs(spec, &exchanged), as_recorded(spec));
+                    let set = set(exchanged.iter().map(build).collect());
+                    let name = reserved.word();
+                    for (seed, interval) in [(0, "0.250000..0.750000"), (7, "0.299294..0.700706")] {
+                        let rendered = read(&set, seed, [None; 3], &Scripted::IgnoreKnown);
+                        let candidate = format!("row split={name} arm=candidate passes=10/20 ");
+                        let row = format!("{candidate}interval={interval}");
+                        assert_eq!(starting(&rendered, &candidate), [row.as_str()], "{seed}");
+                    }
+                }
             }
         }
 
@@ -1002,10 +1039,10 @@ mod acceptance {
                     .expect("a late case");
                 let (known, bytes) = inputs(late, &specs).remove(1);
                 assert_eq!(known, address(&bytes.expect("the known findings")));
-                let cases = built(as_recorded, |spec, held| {
-                    if spec.id == "birch-09" {
-                        held[1].1.as_mut().expect("the known findings")[0] ^= 0x20;
-                    }
+                let cases = built(as_recorded, |spec, held| match spec.id.as_str() {
+                    "birch-09" => held[1].1.as_mut().expect("the known findings")[0] ^= 0x20,
+                    "birch-10" => held[0].1.as_mut().expect("the empty finding").push(b'x'),
+                    _ => {}
                 });
                 let (current, candidate) = (Counting::default(), Counting::default());
                 let made = report(&set(cases), 0, [None; 3], &current, &candidate);
@@ -1142,7 +1179,7 @@ mod acceptance {
         mod states {
             use tod_sim::eval::case::{Case, Split};
             use tod_sim::eval::report::{Lists, report};
-            use tod_sim::eval::version::{Scripted, Version};
+            use tod_sim::eval::version::{DoNothing, Scripted, Version};
 
             use crate::fixture::{
                 Spec, as_recorded, as_the_candidate_said, built, expire, kept, right, set,
@@ -1213,6 +1250,19 @@ mod acceptance {
                 assert_eq!(starting(&rendered, "paired "), paired);
                 assert_eq!(starting(&rendered, "regressed "), REGRESSED);
                 assert!(!rendered.contains("threshold="));
+            }
+
+            #[test]
+            fn a_replay_on_a_silent_candidate_s_lower_end_marks_both_splits() {
+                let rendered = states(built(|_| None, kept), &DoNothing, MARKED, [NOT_USABLE; 2]);
+                for split in ["dev", "holdout"] {
+                    for arm in ["candidate", "replay"] {
+                        let row = format!(
+                            "row split={split} arm={arm} passes=0/20 interval=0.000000..0.161131"
+                        );
+                        assert_eq!(starting(&rendered, &row), [row.as_str()]);
+                    }
+                }
             }
 
             #[test]

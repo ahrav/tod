@@ -267,6 +267,11 @@ mod tests {
                 "controlled",
                 Some("change field=model from=model-1 to=model-2"),
             ),
+            (
+                fields(p, Some("Rule-1"), m),
+                "controlled",
+                Some("change field=rule from=rule-1 to=Rule-1"),
+            ),
             (fields(p2, r2, m), "uncontrolled", None),
             (fields(p2, r, m2), "uncontrolled", None),
             (fields(p, r2, m2), "uncontrolled", None),

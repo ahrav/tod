@@ -845,6 +845,48 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "one outcome a case")]
+    fn assemble_names_the_count_of_outcomes_ahead_of_a_changed_input() {
+        let set = quartz(Some(b"quartz finding 02"), Some(FINDING));
+        let _ = assemble(&set, design(&set), &ONE_LOSS[..1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outcomes follow the pins")]
+    fn assemble_names_an_outcome_that_follows_no_pin_ahead_of_another_scorer() {
+        let set = quartz(Some(FINDING), None);
+        let mut design = design(&set);
+        design.scorer = "label-map/2";
+        let _ = assemble(&set, design, &ONE_LOSS);
+    }
+
+    #[test]
+    #[should_panic(expected = "the constants")]
+    fn assemble_names_another_scorer_ahead_of_the_digest_of_another_set() {
+        let (set, other) = (
+            quartz(Some(FINDING), Some(FINDING)),
+            quartz(Some(FINDING), None),
+        );
+        let mut design = design(&other);
+        design.scorer = "label-map/2";
+        let _ = assemble(&set, design, &ONE_LOSS);
+    }
+
+    #[test]
+    fn the_design_line_states_the_largest_seed_in_decimal() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let mut design = design(&set);
+        design.seed = u64::MAX;
+        let rendered = text(&assemble(&set, design, &ONE_LOSS));
+        let line = rendered.lines().nth(1).expect("the design line");
+        let tail = " scorer=label-map/1 attempts=1 seed=18446744073709551615 resamples=999";
+        assert!(
+            line.starts_with("design cases=") && line.ends_with(tail),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn assemble_names_the_changed_input_alone_behind_an_expired_one() {
         let expired = held("quartz-01", b"quartz finding 00", None, None);
         let changed = held("quartz-02", FINDING, Some(b"quartz finding 02"), None);
