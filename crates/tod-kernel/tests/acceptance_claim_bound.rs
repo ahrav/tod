@@ -512,9 +512,14 @@ mod acceptance {
                     fx.rig.observer().advance(fx.draw(0, 1_000));
                     fx.resume();
                 }
-                let expect = fx
-                    .store_row()
-                    .map_or(Expect::Absent, |(_, v)| Expect::Version(v));
+                let row = fx.store_row();
+                assert_eq!(row.is_some(), stored, "{stored}: the store's row");
+                assert_eq!(
+                    fx.kernel.store_scope_row(),
+                    Ok(row.clone()),
+                    "{stored}: the operator's read gives the row that claim reads, with its version"
+                );
+                let expect = row.map_or(Expect::Absent, |(_, v)| Expect::Version(v));
                 let task = fx.task();
                 let (before, version) = fx.row(task);
                 let now = fx.now();
@@ -706,6 +711,13 @@ mod acceptance {
                     std::slice::from_ref(&store),
                     "{stored}: a failed read of the store's row"
                 );
+                fx.store
+                    .fail_get_of(store.clone(), PortErrorKind::Unavailable);
+                assert_eq!(
+                    fx.kernel.store_scope_row(),
+                    Err(KernelError::Unavailable),
+                    "{stored}: the operator's read of the row fails with it"
+                );
             }
             for paused_at in [None, Some(fx.now())] {
                 let mut misshapen = Scope::store(fx.now());
@@ -719,8 +731,20 @@ mod acceptance {
                     std::slice::from_ref(&store),
                     "{paused_at:?}: {what}"
                 );
+                assert_eq!(
+                    fx.kernel.store_scope_row(),
+                    Err(KernelError::Unavailable),
+                    "{paused_at:?}: the operator's read refuses the row that claim refuses"
+                );
             }
-            fx.rig.put(Record::Scope(Scope::store(fx.now())));
+            let own = Scope::store(fx.now());
+            fx.rig.put(Record::Scope(own.clone()));
+            let version = fx.store_row().expect("the store's row").1;
+            assert_eq!(
+                fx.kernel.store_scope_row(),
+                Ok(Some((own, version))),
+                "the operator's read gives the store's own shape"
+            );
             assert!(
                 fx.kernel.claim(task).is_ok(),
                 "the store's own shape grants again"

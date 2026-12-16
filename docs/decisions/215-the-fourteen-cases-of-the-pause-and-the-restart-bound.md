@@ -67,3 +67,10 @@ below the bound answers `OutOfRange` while a task at the bound answers `RestartB
 reads that the cancelled task answers with no clock read. Two unit cases hold the sorts that no verb reaches:
 `is_refusal_holds_neither_refusal_of_claim` in the kernel's tasks module, and
 `map_sorts_the_two_refusals_of_claim_with_lease_held` in the worker's relay.
+
+The mutation runs of the pull request added one reading, of `Kernel::store_scope_row`, the read through which
+the binary's `pause` and `resume` take the store's row. Case 2 reads that it gives `None` where no row stands and,
+behind a pause and a resume, the row with the store version that the claim's commit checks. Case 5 reads that it
+answers `Unavailable` for a failed read and for each row out of the store's shape that `claim` refuses, and that
+it gives a row of the store's own shape with its version.
+"What the mutation runs of ticket 215 added" names the mutant that passed every case before.
