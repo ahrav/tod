@@ -1,7 +1,8 @@
 //! `quarantines_failed_writer`: three faults, each on a store with a model of committed records, each reached
 //! through `from_connection`: a commit the commit hook refuses, a store filled under a page limit, and a damaged
-//! page. `is_autocommit` produces zero progress callbacks, so identifying every SQLite call requires
-//! inspecting the commit path.
+//! page. `is_autocommit()` produces zero progress callbacks, so the case also checks that
+//! `engine_mutex::entries()`, the calling thread's count of the engine's mutex entries, stays unchanged across
+//! each refused commit.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -91,6 +92,8 @@ struct Probe {
 
 impl Probe {
     fn open(dir: &Path, setup: impl FnOnce(&Connection)) -> (SqliteStore, Self) {
+        // The binding's default flags hold `SQLITE_OPEN_NO_MUTEX`. `SQLITE_OPEN_FULL_MUTEX` makes the
+        // `is_autocommit()` probe observable through `engine_mutex::entries()`.
         let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_NO_MUTEX)
             | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
         let mut connection =
@@ -112,7 +115,7 @@ impl Probe {
         );
         let entered = engine_mutex::entries();
         assert!(connection.is_autocommit());
-        engine_mutex::assert_rose(entered);
+        engine_mutex::assert_rose(entered, "the read of the transaction state");
         assert_eq!(
             progress.load(Ordering::Relaxed),
             0,
@@ -754,7 +757,8 @@ fn undecodable_task(case: &Path, seed: u64) {
 }
 
 /// A read of a damaged row returns `Unavailable` and quarantines the handle that read it. The quarantined handle
-/// refuses its next commit with zero progress callbacks. Its clock read triggers the progress handler.
+/// refuses its next commit with zero progress callbacks and an unchanged `engine_mutex::entries()`. Its clock
+/// read triggers the progress handler.
 fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model) {
     let read = store.get(key).map_err(|error| error.kind());
     assert_eq!(

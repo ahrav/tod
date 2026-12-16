@@ -1992,7 +1992,7 @@ mod acceptance {
                     );
                     waived_arm!(
                         "length",
-                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
+                        "acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
                     );
                 } else {
                     let long = OpenError::Length { found: sparse };
@@ -2170,9 +2170,10 @@ mod acceptance {
                 owner_file(&path, &base);
                 fs::set_permissions(&path, Permissions::from_mode(0o200)).expect("set 0200");
                 if fs::File::open(&path).is_ok() {
+                    fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
                     waived_arm!(
                         "denied-open",
-                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
+                        "acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
                     );
                 } else {
                     for failed in [
@@ -2191,8 +2192,8 @@ mod acceptance {
                         );
                     }
                     assert_eq!(store.fault(), None, "a failed open quarantines nothing");
+                    fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
                 }
-                fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
                 assert_eq!(
                     open(&root).get(home, &hash),
                     Ok(Some(payload.clone())),
@@ -2401,6 +2402,12 @@ mod acceptance {
                 };
                 let later = payload(16, 256);
                 let from_child = payload(16, 256);
+                // `cold` holds a file that the tested handle opens only after both refusal loops.
+                let cold = draws.compartment();
+                assert!(
+                    ![home, second, never].contains(&cold),
+                    "the drawn compartments are distinct"
+                );
                 if role().as_deref() == Some("child") {
                     let root = child_dir().join("root");
                     assert_eq!(open(&root).put(home, &from_child), Ok(hash_of(&from_child)));
@@ -2418,17 +2425,23 @@ mod acceptance {
                     ),
                 }
                 let dir = fresh_case(case);
-                let root = made_store(&dir, dir.join("root"), &[home, second, never]);
+                let root = made_store(&dir, dir.join("root"), &[home, second, never, cold]);
                 {
                     let store = create(&dir, &root);
-                    for compartment in [home, second] {
+                    for compartment in [home, second, cold] {
                         assert_eq!(store.put(compartment, &warm), Ok(hash_of(&warm)));
                     }
                 }
                 let store = open(&root);
                 let operations = Arc::new(AtomicU64::new(0));
                 for compartment in [home, second] {
-                    let mut connection = engine_open(&file_of(&root, compartment));
+                    // `SQLITE_OPEN_FULL_MUTEX` makes the `is_autocommit()` probe observable through
+                    // `engine_mutex::entries()`.
+                    let mut connection = Connection::open_with_flags(
+                        file_of(&root, compartment),
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+                    )
+                    .expect("open a compartment's file with a mutex and without the create flag");
                     let counter = Arc::clone(&operations);
                     connection
                         .progress_handler(
@@ -2464,7 +2477,7 @@ mod acceptance {
                     }
                     let entered = engine_mutex::entries();
                     assert!(connection.is_autocommit());
-                    engine_mutex::assert_rose(entered);
+                    engine_mutex::assert_rose(entered, "the read of the transaction state");
                     store
                         .adopt(compartment, connection)
                         .expect("adopt a counted connection");
@@ -2526,6 +2539,7 @@ mod acceptance {
                     (home, &later),
                     (second, &later),
                     (never, &later),
+                    (cold, &later),
                     (home, &warm),
                     (second, &warm),
                 ] {
@@ -2567,7 +2581,7 @@ mod acceptance {
                     );
                 }
                 assert_eq!(store.get(home, &hash_of(&failing)), Ok(None));
-                for compartment in [home, second, never] {
+                for compartment in [home, second, never, cold] {
                     let before = operations.load(Ordering::SeqCst);
                     let entered = engine_mutex::entries();
                     assert_eq!(
@@ -2582,6 +2596,12 @@ mod acceptance {
                     );
                     assert_eq!(operations.load(Ordering::SeqCst), before);
                 }
+                let entered = engine_mutex::entries();
+                assert_eq!(store.get(cold, &hash_of(&warm)), Ok(Some(warm.clone())));
+                engine_mutex::assert_rose(
+                    entered,
+                    "the handle's first get from the cold compartment",
+                );
                 assert_eq!(store.fault(), Some(fault), "the fault stays");
                 let other = open(&root);
                 assert_eq!(
@@ -2603,6 +2623,11 @@ mod acceptance {
                 assert_eq!(
                     rows(&root, home),
                     model_rows([&warm, &failing, &from_child])
+                );
+                assert_eq!(
+                    rows(&root, cold),
+                    model_rows([&warm]),
+                    "the refused puts into the cold compartment stored nothing"
                 );
                 let path = root.to_string_lossy().into_owned();
                 let name = dir
@@ -2939,11 +2964,11 @@ mod acceptance {
                 // Mode 0300 denies the owner the read permission that `create` needs to open `probe`'s handle.
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
+                    fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
                     waived_arm!(
                         "sync",
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_sync_is_reported: the parent sync and the building handle's root sync: the process opens a directory without its read bit"
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_sync_is_reported: the parent sync and the building handle's root sync: the process opens a directory without its read bit"
                     );
-                    fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
                     dir.finish();
                     return;
                 }
@@ -3038,7 +3063,7 @@ mod acceptance {
                 if unbound {
                     waived_arm!(
                         "filesystem-error",
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_filesystem_error_is_unavailable_and_the_handle_stays_usable: every filesystem error the case plants: the process creates an entry in a directory without its write bit"
+                        "acceptance::p1::repeated_payload_stored_once::a_filesystem_error_is_unavailable_and_the_handle_stays_usable: every filesystem error the case plants: the process creates an entry in a directory without its write bit"
                     );
                     dir.finish();
                     return;
@@ -3106,11 +3131,12 @@ mod acceptance {
                 dir.finish();
             }
 
-            /// The case asserts on a building that fails under a file size limit. A run where no shell
-            /// starts the child, or where the limit fails no building, ends before that assertion and
-            /// says so on standard error: such a run shows nothing about a failed building. First, two
-            /// children refuse their handoff and write nothing, so their panics reach standard error: one
-            /// named the scratch root itself, and one whose probe name already exists.
+            /// The cleanup assertion requires a shell that starts the child and a file size limit that
+            /// fails the child's building. A run that lacks either fails the case by the key
+            /// `failed-building`; where `TOD_P1_WAIVED_ARMS` lists that key, the run ends before the
+            /// cleanup assertion and writes the arm's line to standard error. Two children refuse their
+            /// handoff and write nothing, so their panics reach standard error: one named the scratch
+            /// root itself, and one whose probe name already exists.
             #[test]
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
@@ -3202,7 +3228,7 @@ mod acceptance {
                 else {
                     waived_arm!(
                         "failed-building",
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: no shell starts the child"
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: no shell starts the child"
                     );
                     dir.finish();
                     return;
@@ -3220,7 +3246,7 @@ mod acceptance {
                 if matches!(status.code(), Some(UNBOUND | FIT)) {
                     waived_arm!(
                         "failed-building",
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child's file size limit fails no building"
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child's file size limit fails no building"
                     );
                     dir.finish();
                     return;
