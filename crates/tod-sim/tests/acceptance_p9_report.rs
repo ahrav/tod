@@ -495,7 +495,11 @@ mod further {
             let address = case.and_then(|case| case.addresses().nth(at));
             address.expect("an input of a reserved case").to_owned()
         };
-        let aliases = [held("birch-01", 1), held("quince-01", 0)];
+        let aliases = [
+            held("birch-01", 0),
+            held("birch-01", 1),
+            held("quince-01", 0),
+        ];
         let finding = b"cedar finding 01".to_vec();
         for alias in &aliases {
             let spec = Spec {
@@ -516,14 +520,14 @@ mod further {
         let forward = forward.expect("a report");
         let rendered = text(&forward);
         assert_eq!(starting(&rendered, "regressed "), REGRESSED);
-        let paired = "paired split=dev wins=0 losses=12 pairs=22";
+        let paired = "paired split=dev wins=0 losses=13 pairs=23";
         assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
         assert!(!named(&rendered) && !named(&format!("{forward:?}")));
         let reversed = report(&set, 0, [None; 3], &Scripted::IgnoreKnown, &CURRENT);
         let reversed = reversed.expect("a report");
         let rendered = text(&reversed);
         assert_eq!(starting(&rendered, "recovered ").len(), 10);
-        let paired = "paired split=dev wins=12 losses=0 pairs=22";
+        let paired = "paired split=dev wins=13 losses=0 pairs=23";
         assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
         assert!(!named(&rendered) && !named(&format!("{reversed:?}")));
     }
