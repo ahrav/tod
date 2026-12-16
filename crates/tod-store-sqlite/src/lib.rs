@@ -70,6 +70,9 @@ const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
 const HOLD_LOG: &str = "set the close checkpoint";
+const AUTO_OFF: &str = "turn the automatic checkpoint off";
+/// The handle copies the log into the store file behind a commit that leaves this many frames or more.
+pub(crate) const COPY_FRAMES: i64 = 1_000;
 const CHUNK: &str = "clear the store file's chunk size";
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -517,6 +520,14 @@ impl SqliteStore {
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
+        // The engine's automatic checkpoint can mark a prefix of the log copied ahead of the store file's
+        // sync, so a connection that `open` or `create` made turns it off and runs `Inner::copy` behind
+        // each commit. An adopted connection keeps the checkpoint setting and the log hook of its caller.
+        if main.is_some() {
+            connection
+                .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+                .map_err(OpenError::engine(AUTO_OFF))?;
+        }
         Ok(Self::new(connection, clock, meta, schema))
     }
 
