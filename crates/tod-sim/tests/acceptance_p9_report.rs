@@ -360,10 +360,10 @@ mod further {
     use tod_sim::eval::version::{DoNothing, Scripted, Version};
 
     use crate::fixture::{
-        Spec, as_recorded, built, case, digest, expire, expire_at, inputs, kept, recorded, set,
-        specs,
+        Spec, address, as_recorded, built, case, digest, expire, expire_at, inputs, kept, recorded,
+        set, specs,
     };
-    use crate::t9::{CURRENT, holdouts, read, starting};
+    use crate::t9::{CURRENT, REGRESSED, holdouts, read, starting};
 
     fn extra(id: &str, split: Split, project: &'static str) -> Case {
         let spec = Spec {
@@ -486,6 +486,44 @@ mod further {
         let paired = "paired split=dev wins=0 losses=9 pairs=19";
         assert_eq!(starting(&text, "paired split=dev"), [paired]);
     }
+    #[test]
+    fn a_dev_case_named_by_a_reserved_input_s_address_stands_on_neither_list() {
+        let cases = built(as_recorded, kept);
+        let birch = cases.iter().find(|case| case.id().as_str() == "birch-01");
+        let alias = birch
+            .and_then(|case| case.addresses().next())
+            .map(str::to_owned);
+        let alias = alias.expect("an address of birch-01");
+        let spec = Spec {
+            id: alias.clone(),
+            split: Split::Dev,
+            label: Label::Duplicate,
+            project: "alder",
+        };
+        let finding = b"cedar finding 01".to_vec();
+        let inputs = [finding.clone(), finding]
+            .into_iter()
+            .map(|bytes| (address(&bytes), Some(bytes)))
+            .collect();
+        let mut with_alias = cases;
+        with_alias.push(case(&spec, inputs, None));
+        let set = set(with_alias);
+        let forward = report(&set, 0, [None; 3], &CURRENT, &Scripted::IgnoreKnown);
+        let forward = forward.expect("a report");
+        let rendered = text(&forward);
+        assert_eq!(starting(&rendered, "regressed "), REGRESSED);
+        let paired = "paired split=dev wins=0 losses=11 pairs=21";
+        assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
+        assert!(!rendered.contains(&alias) && !format!("{forward:?}").contains(&alias));
+        let reversed = report(&set, 0, [None; 3], &Scripted::IgnoreKnown, &CURRENT);
+        let reversed = reversed.expect("a report");
+        let rendered = text(&reversed);
+        assert_eq!(starting(&rendered, "recovered ").len(), 10);
+        let paired = "paired split=dev wins=11 losses=0 pairs=21";
+        assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
+        assert!(!rendered.contains(&alias) && !format!("{reversed:?}").contains(&alias));
+    }
+
     #[test]
     fn two_splits_read_their_own_thresholds() {
         let rows = [

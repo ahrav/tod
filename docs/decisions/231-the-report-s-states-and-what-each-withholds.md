@@ -107,12 +107,14 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   are `report::Tally`, which holds the counts, the rows, the reading and the paired counts, so neither the
   text nor the value's debug form of a report that `report::assemble` made can hold the id of a reserved case
   from the set's cases. The `version` lines and the `change` line print the two versions' `prompt`, `rule`
-  and `model` as the versions state them. A case id and an input's address share an alphabet (F1), so a
-  keeper who names a `dev` case by an input's address puts that string where ids stand; the report compares
-  no id with an address. The fields of `eval::report::Report` are private to the rig's `eval` module: code
+  and `model` as the versions state them. A case id and an input's address share an alphabet (F1). The
+  `recovered` and `regressed` lists leave out a `dev` case whose id equals an input address of a reserved case
+  of the set, and that case's pairs still count in the paired counts; a `dev` id that equals the address of a
+  `dev` case's input stands on its line. The fields of `eval::report::Report` are private to the rig's `eval` module: code
   outside it obtains a report only from the report's function or the assembler and reads each part through
   an accessor that returns a copy or a shared reference, so no caller changes a part of a report the rig
-  made. Apart from a `dev` id that spells one and the versions' own fields, no part holds an input's address,
+  made. Apart from a `dev` id that spells the address of a `dev` case's input and the versions' own fields, no
+  part holds an input's address,
   and a project's name stands in a report only inside the id of a `dev` case or in the versions' fields.
 - **The projects (D15).** A project with a `holdout` case and no `dev` case is held out whole, judged over the
   whole set, replayable or not. The `holdouts` line counts the projects held out whole, the `holdout` cases of

@@ -409,7 +409,11 @@ fn breaches(cases: &[(&Case, &Option<Outcomes>)]) -> Vec<Breach> {
     breaches
 }
 
-fn listed(replayed: &[(&Case, &Outcomes)], positions: &[usize]) -> Vec<Listed> {
+fn listed(
+    replayed: &[(&Case, &Outcomes)],
+    positions: &[usize],
+    reserved: &BTreeSet<&str>,
+) -> Vec<Listed> {
     let list = |at: &usize| {
         let (case, said) = replayed[*at];
         Listed {
@@ -419,7 +423,8 @@ fn listed(replayed: &[(&Case, &Outcomes)], positions: &[usize]) -> Vec<Listed> {
             candidate: said[Arm::Candidate as usize],
         }
     };
-    positions.iter().map(list).collect()
+    let named = |listed: &Listed| !reserved.contains(listed.case.as_str());
+    positions.iter().map(list).filter(named).collect()
 }
 
 /// `outcomes` contains one entry per case in `set` order: `Some` for each replayable case and `None` for each
@@ -460,6 +465,12 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
     let breaches = breaches(&cases);
     let valid = breaches.is_empty();
     let mut usable = true;
+    let reserved: BTreeSet<&str> = set
+        .cases()
+        .iter()
+        .filter(|case| case.split() != Split::Dev)
+        .flat_map(Case::addresses)
+        .collect();
     let (mut dev, mut holdout, mut probe) = (None, None, None);
     for (split, least) in SPLITS.into_iter().zip(design.thresholds) {
         let all: Vec<_> = cases
@@ -536,8 +547,8 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
         match split {
             Split::Dev => {
                 let lists = found.map(|found| Lists {
-                    recovered: listed(&replayed, &found.recovered),
-                    regressed: listed(&replayed, &found.regressed),
+                    recovered: listed(&replayed, &found.recovered, &reserved),
+                    regressed: listed(&replayed, &found.regressed, &reserved),
                 });
                 dev = Some(Dev { tally, lists });
             }
