@@ -776,8 +776,10 @@ mod tests {
 
     /// The search form of `an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe`. The premise:
     /// a passing run with one failed source read whose failure record a pump's nested step stores inside the
-    /// other pump's read, behind which the outer pump commits twice and meets a conflict at the first commit
-    /// while the failure stands.
+    /// other pump's read, behind which the outer pump commits twice, meets a conflict at the first commit while
+    /// the failure stands, and alone calls a port up to the second. At the default branch's kernel 42 seeds
+    /// below 4096 reach the premise without that last condition; at 28 of them another slot's call comes
+    /// between, and at 17 a probe judges the stored failure.
     #[test]
     fn an_intake_in_flight_clears_a_nested_pump_s_failure_at_a_searched_seed() {
         use tod_core::ports::record_store::CommitError;
@@ -802,7 +804,11 @@ mod tests {
                 return None;
             };
             let refused = matches!(log[conflict].2, Outcome::Refused(CommitError::Conflict(_)));
+            let alone = log[stored + 1..=cleared]
+                .iter()
+                .all(|entry| entry.0 == *outer);
             let reached = report.failure.is_none()
+                && alone
                 && counted == Some(1)
                 && (top, method, outcome) == (nested, &Method::Commit, &Outcome::Done)
                 && outer != nested
@@ -810,23 +816,16 @@ mod tests {
                 && nested.0 < 2
                 && refused
                 && log[conflict].4;
-            reached.then_some((report, log, stored, cleared))
+            reached.then_some((report, log, cleared))
         };
         let premise = "a pump's failure record stored inside the other pump's read, the outer intake's \
-                       commit behind it refused by a conflict";
-        let (seed, (report, log, stored, cleared)) =
+                       commit behind it refused by a conflict, and no other slot's call up to its retry";
+        let (seed, (report, log, cleared)) =
             crate::search::first_seed(0..SEARCH_BOUND, premise, nested_failure);
-        let outer = log[stored].3[0];
         assert_eq!(
             (&log[cleared].2, log[cleared].4),
             (&Outcome::Done, false),
             "seed {seed}: the retry inside the same verb clears the failure"
-        );
-        let between = &log[stored + 1..=cleared];
-        assert!(
-            between.iter().all(|entry| entry.0 == outer),
-            "seed {seed}: the outer pump alone calls a port from the failure record to the retry's commit: \
-             {between:?}"
         );
         let probed = report.witnesses.get(PROBE_FAILURE_STORED).copied();
         assert_eq!(
