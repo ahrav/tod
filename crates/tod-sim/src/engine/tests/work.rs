@@ -608,10 +608,10 @@ fn a_lost_registration_reply_still_counts_the_durable_wait_at_a_searched_seed() 
 }
 
 /// The search form of the seed list's entry 1351, which failed `sim::i3::` by I6.c and I6.d with the lease's
-/// fence taken out of the kernel's further look. The premise: a `register_wait` or `commit_step` in flight
-/// sends a commit that puts a wait the store already holds, the further look's settlement, while the stored
-/// token of the lease's task differs from the lease's. The kernel's fence refuses that commit, and the run
-/// passes.
+/// fence taken out of the kernel's further look. The premise: a `register_wait` or `commit_step` in flight,
+/// behind its first applied commit, sends a commit that puts a wait the store already holds, the further
+/// look's settlement, while the stored token of the lease's task differs from the lease's. The kernel's fence
+/// refuses that commit, and the run passes.
 #[test]
 fn a_further_look_under_a_lost_lease_is_fenced_at_a_searched_seed() {
     use tod_core::ports::record_store::CommitError;
@@ -628,12 +628,16 @@ fn a_further_look_under_a_lost_lease_is_fenced_at_a_searched_seed() {
             let run = hold(&run_at_grant, "run")
                 .upgrade()
                 .expect("the run stands");
-            let mark = run.core().flights.get(&slot).map(|f| f.mark.clone());
+            // A commit behind the verb's first applied commit is a further look's.
+            let flight = run
+                .core()
+                .flights
+                .get(&slot)
+                .map(|f| (f.mark.clone(), f.has_applied));
             let looks =
                 |verb: &Verb| matches!(verb, Verb::RegisterWait(_) | Verb::CommitStep { .. });
-            let lease = mark
-                .filter(|mark| looks(&mark.verb))
-                .and_then(|mark| mark.lease);
+            let mark = flight.filter(|(mark, applied)| *applied && looks(&mark.verb));
+            let lease = mark.and_then(|(mark, _)| mark.lease);
             let (Some(lease), Keys::Puts(puts)) = (lease, &call.keys) else {
                 return;
             };

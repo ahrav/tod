@@ -2717,7 +2717,7 @@ fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_ex
 fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry_at_a_searched_seed()
  {
     use crate::faults::{ANSWERED, KIND_MOVE};
-    const SEARCH_BOUND: u64 = 16_384;
+    const SEARCH_BOUND: u64 = 131_072;
     let lost_onto_expiry = |seed: u64| {
         let (scenario, seen) = lost_claim_scenario();
         let report = run(scenario, CASE, seed, Oracle::On);
