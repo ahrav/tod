@@ -109,11 +109,13 @@ mod tests {
         case.expect("a case")
     }
 
-    fn conditions() -> [Condition; 3] {
+    fn conditions() -> [Condition; 5] {
         let memory = Some(b"build 41 of atlas failed".to_vec());
         [
             Condition::Reset,
+            Condition::Frozen(None),
             Condition::Frozen(memory.clone()),
+            Condition::Updating(None),
             Condition::Updating(memory),
         ]
     }

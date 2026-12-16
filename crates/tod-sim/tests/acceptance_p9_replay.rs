@@ -113,11 +113,13 @@ mod acceptance {
             use crate::eval_world::World;
             use crate::versions::{H1, H2, H3, P1, P2, P3, Recording, case};
 
-            fn conditions() -> [Condition; 3] {
+            fn conditions() -> [Condition; 5] {
                 [
                     Condition::Reset,
+                    Condition::Frozen(None),
                     Condition::Frozen(Some(b"[]".to_vec())),
                     Condition::Updating(None),
+                    Condition::Updating(Some(b"[]".to_vec())),
                 ]
             }
 
