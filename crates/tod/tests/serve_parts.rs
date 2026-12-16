@@ -825,6 +825,40 @@ mod sv_05_setup_acts_by_what_it_finds {
         case.finish(&[outside], &[]);
     }
 
+    type Main = (&'static str, &'static str, Reason);
+    const RECORDS_MAIN: Main = ("records", tod_store_sqlite::FILE_NAME, Reason::Stores);
+    const SPOOL_MAIN: Main = ("spool", tod_intake_spool::FILE_NAME, Reason::Spool);
+
+    fn a_second_name_of_a_main_file_is_refused(name: &str, main: Main, later: Main) {
+        let case = Case::new(name);
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let [(main, reason), (later, behind)] =
+            [main, later].map(|(part, file, reason)| (case.data().join(part).join(file), reason));
+        let second = case.dir().join("second.db");
+        fs::hard_link(&main, &second).expect("a second name outside var/tod");
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(reason), "a second name");
+        fs::set_permissions(&later, Permissions::from_mode(0o400)).expect("a mode");
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(reason), "ahead of the other file's refusal");
+        fs::remove_file(&second).expect("the second name is removed");
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(behind), "the other file's refusal");
+        fs::set_permissions(&later, Permissions::from_mode(0o600)).expect("a mode");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_record_store_whose_main_file_has_a_second_name_is_refused_ahead_of_every_open() {
+        a_second_name_of_a_main_file_is_refused("setup-records-name", RECORDS_MAIN, SPOOL_MAIN);
+    }
+
+    #[test]
+    fn a_spool_whose_main_file_has_a_second_name_is_refused_ahead_of_every_open() {
+        a_second_name_of_a_main_file_is_refused("setup-spool-name", SPOOL_MAIN, RECORDS_MAIN);
+    }
+
     #[test]
     fn a_blob_root_or_a_spool_without_its_owner_bits_is_refused() {
         let case = Case::new("setup-unwritable");

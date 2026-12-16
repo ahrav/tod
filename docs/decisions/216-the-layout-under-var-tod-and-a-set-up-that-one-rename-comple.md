@@ -36,13 +36,21 @@ staging directory as it stands; and the rename of the staging directory to `data
 
 Every start then syncs `var/tod` and opens `data`. Ahead of any adapter's open it reads, with no link followed,
 `data`, `records/`, `blobs/` and `spool/`, each a directory with every owner bit, owned by the run's user, with
-no bit for a group or others, and `sink.jsonl`, a regular file with one name, owned by the run's user, with no bit
-for a group or others; and it requires the owner's write bit on the spool's main file, since the engine opens a
-file without it for reading alone. A refusal answers `stores` for `data` and the two stores, `spool` for the spool
-and `sink` for the sink. It then opens the two stores through `stores::open_on` with the record store's clock and
-refuses a blob store whose root handle did not open (`FsBlobStore::root_fault`), since the adapter answers that
-fault at the first put alone; the spool with `IntakeSpool::open`; and the sink with the file destination's `open`
-as it stands. A standing `data` is opened in place and never rebuilt.
+no bit for a group or others, and `sink.jsonl`, the record store's main file `records/store.db` and the spool's
+main file `spool/spool.db`, each a regular file with one name, owned by the run's user, with no bit for a group
+or others; and it requires the owner's write bit on the spool's main file, since the engine opens a file without
+it for reading alone. So a main file of the record store or of the spool that has a second hard link, under
+`var/tod` or outside it, is refused before its engine opens it; each main file is named by its adapter's
+`FILE_NAME`. The blob store's compartment files are read by no such check: the adapter opens a compartment's file
+at the first put or get that names it, so a read at the start covers only the files that stand then, and a
+builder killed between its link and its removal leaves a private name that is a second link to a published file
+(`38-building-a-compartment-s-file-its-sync-points-and-the-hard-l.md`), which a count of names must admit; that
+rule stands with the adapters' own admission of a standing file, in a later ticket of the stores. A refusal
+answers `stores` for `data` and the two stores, `spool` for the spool and `sink` for the sink. It then opens the
+two stores through `stores::open_on` with the record store's clock and refuses a blob store whose root handle did
+not open (`FsBlobStore::root_fault`), since the adapter answers that fault at the first put alone; the spool with
+`IntakeSpool::open`; and the sink with the file destination's `open` as it stands. A standing `data` is opened in
+place and never rebuilt.
 
 A leftover is an entry of `var/tod` other than `data`, `health.json` and `health.json.new`. Leftovers are counted
 only where `data` is not found. With 8 or more, the set-up builds nothing and answers `stores`. No start opens or

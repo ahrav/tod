@@ -169,11 +169,15 @@ fn open(layout: &Layout, store_clock: &HostClock) -> Result<Opened, Reason> {
     let data = layout.data();
     let uid = stores::run_user().map_err(|_| Reason::Stores)?;
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
+    let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let spool_main = spool.join(tod_intake_spool::FILE_NAME);
     let parts = [
         (data.to_path_buf(), true, Reason::Stores),
         (data.join(RECORDS), true, Reason::Stores),
+        (records_main, false, Reason::Stores),
         (data.join(BLOBS), true, Reason::Stores),
         (spool.clone(), true, Reason::Spool),
+        (spool_main, false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
     if let Some((_, _, reason)) = parts
