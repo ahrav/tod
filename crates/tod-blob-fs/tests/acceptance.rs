@@ -467,15 +467,17 @@ mod acceptance {
                     }
                 }
 
+                /// `framed` consumes the matching frame, so callers must request frames in pipe order.
                 fn framed(&self, word: &str, what: &str) -> bool {
                     let end = Instant::now() + self.deadline;
                     let wanted = format!("{TOKEN} {word};\n");
                     let late = "the child's pipe reaches its end within the deadline";
-                    let mut found = false;
                     while let Some(line) = self.next(end, what, late) {
-                        found |= line == wanted;
+                        if line == wanted {
+                            return true;
+                        }
                     }
-                    found
+                    false
                 }
 
                 fn finish(self, what: &str) {
@@ -3202,6 +3204,11 @@ mod acceptance {
             /// handoff and write nothing, so their panics reach standard error: one named the scratch
             /// root itself, and one whose probe name already exists.
             ///
+            /// After creating its probe file, the limited child calls `report(STARTED)` to emit
+            /// `{TOKEN} started;`. If the shell ends with status 126 or 127 and the pipe lacks
+            /// `{TOKEN} started;`, the parent returns `None`. A `STARTED` frame makes the parent retain
+            /// exit code 126 or 127 in the returned status.
+            ///
             /// After its assertions, the limited child calls `report(DONE)` to emit `{TOKEN} done;`. If the
             /// child succeeds but its pipe lacks `{TOKEN} done;`, the parent invokes `waived_arm!` with
             /// `failed-building`.
@@ -3210,6 +3217,7 @@ mod acceptance {
                 const CASE: &str = "a_failed_building_removes_its_files";
                 const UNBOUND: i32 = 4;
                 const FIT: i32 = 5;
+                const STARTED: &str = "started";
                 const DONE: &str = "done";
                 let mut draws = Draws::new(15);
                 let [home] = draws.compartments::<1>();
@@ -3226,6 +3234,7 @@ mod acceptance {
                         .mode(0o600)
                         .open(&control)
                         .expect("create the probe file, whose name stands free");
+                    report(STARTED);
                     let unbound = probe.write_all(&[0; 1 << 16]).is_ok();
                     drop(probe);
                     fs::remove_file(&control).expect("remove the probe file this child made");
@@ -3297,9 +3306,10 @@ mod acceptance {
                 let result = child.ok().and_then(|mut running| {
                     let protocol = running.protocol();
                     let status = running.wait();
+                    let started = protocol.framed(STARTED, &running.what);
                     let framed = protocol.framed(DONE, &running.what);
                     protocol.finish(&running.what);
-                    (framed || !matches!(status.code(), Some(126 | 127)))
+                    (started || !matches!(status.code(), Some(126 | 127)))
                         .then_some((status, framed))
                 });
                 let Some((status, framed)) = result else {
