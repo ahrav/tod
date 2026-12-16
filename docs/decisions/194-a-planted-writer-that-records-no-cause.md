@@ -33,7 +33,17 @@ A planted run ends at its first fact, so the case shows that the engine hands a 
 that the rule finds the writer's entries, and that a walk's fault becomes `I11.W7`. That the rule compares a
 path's end with the engine's map is held by the rule's unit cases and by the probe stage's second writer.
 
-No committed case observes the following, which a reviewer's reading holds: a refill's gate without the
-switch, since a planted run fails at its first fact, which may come ahead of any refill; and that the rewrite
-leaves the guards, their order, the other puts, their order and expectations, and every field of a trace entry
-but its cause as they were.
+Two unit cases hold the plant itself, each brought forward by a run of the probe stage.
+`the_planted_store_wrapper_rewrites_the_cause_of_each_trace_entry_and_nothing_else` of `ports.rs` hands the
+rewrite one transaction of a fence, two checks and five puts, three of them trace entries (a task's first
+entry, an outcome's entry and a legacy entry), and asks the same transaction with each entry's cause
+`Unrecorded`: the guards, the other puts, the order and the expectations stay. It then commits one entry through
+a wrapper whose gate holds the switch and through one of `slot_ports`, and reads `Unrecorded` and the entry's
+own cause from the adapter. `the_planted_switch_reaches_the_store_wrapper_of_each_fill_and_of_a_refill` of
+`world.rs` fills slot 0, slot 1 and slot 0 again in a world that holds the switch, and reads `Unrecorded` on
+the first entry of the task each fill binds; with the switch off each first entry cites its event. The
+evidence: with a refill's gate built without the switch, the planted run passed at seed 49 of the seeds 0 to
+63 and the second case failed there with `plant.unrejected`; with the rewrite dropping the guards, the planted
+run ended with `I1.f` at the seeds 3 and 27. No test of the suite failed for either at its own seed, and a
+rewrite that changed the first entry alone, an outcome's entries alone, or wrote a legacy cause passed every
+test and every seed.

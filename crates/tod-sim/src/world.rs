@@ -585,10 +585,10 @@ mod tests {
         check_end, check_state,
     };
     use tod_core::records::{
-        Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-        DestinationId, EffectKind, Event, EventId, Key, Operation, OperationId, Position, Scope,
-        ScopeId, Serves, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task, TaskId,
-        Timestamp, Trigger, Wait,
+        Authority, Budget, CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost,
+        DeliveryId, DestinationId, EffectKind, Event, EventId, Key, Operation, OperationId,
+        Position, Scope, ScopeId, Serves, SourceCursor, SourceId, Subject, SubjectId, SubjectKind,
+        Task, TaskId, Timestamp, Trigger, Wait,
     };
 
     use super::testing::{A, B, START, arrival, fixture, rig, source, to};
@@ -744,6 +744,43 @@ mod tests {
         }
         assert_eq!(next(world.host()), next(&host));
         assert_ne!(first.worker, second.worker);
+    }
+
+    /// With `no_cause` set, the store wrapper of each fill, the refill of slot A among them, stores the first
+    /// entry of the task its `bind` makes with `Cause::Unrecorded`. With `no_cause` clear, each first entry
+    /// cites the event of its `bind`.
+    #[test]
+    fn the_planted_switch_reaches_the_store_wrapper_of_each_fill_and_of_a_refill() {
+        for planted in [true, false] {
+            let mut world = World::new(5, START, fixture());
+            world.no_cause = planted;
+            let engine = Arc::new(Scripted::default());
+            let mut expected = Vec::new();
+            for (nth, slot) in [A, B, A].into_iter().enumerate() {
+                let at = format!("planted {planted}, fill {nth}");
+                let filled = world.fill(slot, 0, engine.clone());
+                world.push(0, arrival(&format!("k{nth}")));
+                let taken = filled.kernel.intake(&source(0), 1);
+                let taken = taken.map(|taken| taken.stored);
+                let Ok([event]) = taken.as_deref() else {
+                    panic!("{at}: the intake stores one event: {taken:?}")
+                };
+                let bound = filled.kernel.bind(*event);
+                assert!(matches!(bound, Ok(Some(_))), "{at}: {bound:?}");
+                expected.push(if planted {
+                    Cause::Unrecorded
+                } else {
+                    Cause::By(Key::Event(*event))
+                });
+                let snapshot = world.snapshot();
+                let mut stored: Vec<Cause> = snapshot
+                    .trace_entries()
+                    .map(|entry| entry.cause.clone())
+                    .collect();
+                stored.sort_by_key(|cause| expected.iter().position(|held| held == cause));
+                assert_eq!(stored, expected, "{at}");
+            }
+        }
     }
 
     #[test]

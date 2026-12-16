@@ -53,12 +53,23 @@ stands at 26 seeds, `wait.resumed_elsewhere` at 18, row 9 at 28, and both witnes
 
 A fact stored behind a resumed wait is not asked: the writer of ticket 205 puts no entry at a resumption, so no
 fact's path passes through it in this increment. The checks of the two witnesses here are the sweep's rows,
-which ask one at least, the zero counts of the two scripted cases of `engine/tests/work.rs`, and the unit case
+which ask one at least, the counts of three scripted cases of `engine/tests/work.rs`, and the unit case
 `an_outcome_is_a_confirmed_put_with_its_receipt_or_an_unknown_or_failed_put`, which holds the classing of an
 operation put through `Call::commit`; neither witness takes a row of the table test
-`engine/tests/witness_table.rs`. No committed case observes the following, which a reviewer's reading holds: a
-witness that counts more than once at the commit that owes it, or that counts nothing there, since the sweep
-asks one at least and the scripted cases ask zero; the count of `fact.after_takeover` at a `Confirmed` put with
-no receipt behind a takeover, and at an outcome stored in the commit of the takeover itself; a same-worker
-reclaim of a parked task beside another worker's claim of it; and a plan whose effect rows all stand ahead of
-its wait rows, which only the probe stage's scratch writer shows.
+`engine/tests/witness_table.rs`. The scripted counts: the case of episode 1 counts `fact.after_takeover` once
+in its fired run, at the outcome of the resend behind the takeover, and zero in its run with no takeover; the
+case of episode 3 counts `wait.resumed_elsewhere` zero beside a takeover of an unparked task; and the case of
+episode 2 (`episode_2_counts_row_13_for_request_effect_and_for_dispatch_under_its_own_name`) counts
+`fact.after_takeover` zero where the second worker's claim stands behind a first holder that did not crash and
+that worker stores the outcome. The probe stage brought the first and the third forward: a counter that counted
+twice at the owed commit, and one that counted behind any second worker's claim, passed the sweep's row and both
+zero counts.
+
+No committed case observes the following, which a reviewer's reading holds: a count of
+`wait.resumed_elsewhere` above one at the claim that owes it; the count of `fact.after_takeover` at a
+`Confirmed` put with no receipt behind a takeover, at an outcome stored in the commit of the takeover itself,
+and at an outcome commit behind a takeover that the store refuses, which no forced grant of the engine's test
+hooks produces; a same-worker reclaim of a parked task beside another worker's claim of it, which waits for the
+first scripted fixture that parks a task; a parker recorded for a step that did not park, which changes no
+count while a task reads `Pending` behind its holder's step only through a park; and a plan whose effect rows
+all stand ahead of its wait rows, which only the probe stage's scratch writer shows.

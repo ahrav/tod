@@ -17,7 +17,7 @@ use super::{
 };
 use crate::engine::Point;
 use crate::faults::{KIND_FIRED, KIND_STEP_CLOCK, Profile};
-use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb, hold};
+use crate::ports::{Call, Grant, Keys, Method, OperationPut, Outcome, SlotId, Verb, hold};
 use crate::report::{Failure, FailureId, Oracle, Report};
 use crate::roles::fixture::send_request;
 use crate::roles::{Did, Role, attempt, classify, fenced};
@@ -457,6 +457,8 @@ fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_s
     assert_eq!(operations.len(), 1, "{}", fired.line());
     let ids: BTreeSet<OperationId> = operations.keys().copied().collect();
     assert_eq!(open, ids, "the cut send left its one operation open");
+    let behind = count(&fired, witness::FACT_AFTER_TAKEOVER);
+    assert_eq!(behind, 1, "the resend's outcome: {}", fired.line());
     let (plain, built, changes, delivers, (open, operations)) =
         counted(working(vec![SENDS, IDLE], &[], false), seed);
     passed(&plain);
@@ -537,30 +539,57 @@ fn second_dispatch(ended: Arc<Mutex<Option<bool>>>) -> Box<dyn Role> {
     })
 }
 
-/// At seed 35 slot 1 finishes dispatching the marked operation before slot 0's dispatch returns.
-#[test]
-fn a_dispatch_that_commits_nothing_inside_the_marking_dispatch_leaves_no_attempt_open() {
-    let seed = 35;
+/// `Nested` holds what one run of `nested_dispatch` showed of slot 1's dispatch.
+struct Nested {
+    report: Report,
+    /// Slot 1 made a port call inside a port call of slot 0.
+    inside: bool,
+    /// Slot 1 applied a commit or made a port call at another depth of the stack.
+    spoiled: bool,
+    /// The engine granted `FailBefore` to a commit of slot 1 that puts an operation `Dispatched`.
+    refused: bool,
+    /// The operation read `Dispatched` when slot 1's dispatch returned.
+    stood: Option<bool>,
+    opened: Opened,
+}
+
+/// Slot 0 pumps and sends under grants that proceed, and slot 1 runs `second_dispatch`. With `refuse`, every
+/// port call of slot 1 proceeds except its commits, which fail before they apply.
+fn nested_dispatch(seed: u64, refuse: bool) -> Nested {
     let ended = Arc::new(Mutex::new(None));
     let second = second_dispatch(Arc::clone(&ended));
-    let (nested, spoiled) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
+    let flag = || Arc::new(AtomicBool::new(false));
+    let (inside, spoiled, refused) = (flag(), flag(), flag());
+    let (seen, own, cut) = (
+        Arc::clone(&inside),
+        Arc::clone(&spoiled),
+        Arc::clone(&refused),
     );
-    let (seen, own) = (Arc::clone(&nested), Arc::clone(&spoiled));
     let mut hooks = Hooks {
         watch: Some(Box::new(
             move |slot, call: &Call, outcome, stack: &[SlotId]| {
                 let applied = call.method == Method::Commit && *outcome == Outcome::Done;
                 if slot == SlotId(1) {
-                    let inside = stack == [SlotId(0), SlotId(1)];
-                    seen.fetch_or(inside, Ordering::Relaxed);
-                    own.fetch_or(applied || !inside, Ordering::Relaxed);
+                    let nested = stack == [SlotId(0), SlotId(1)];
+                    seen.fetch_or(nested, Ordering::Relaxed);
+                    own.fetch_or(applied || !nested, Ordering::Relaxed);
                 }
             },
         )),
-        forced: Some(Box::new(|slot, _: &Call| {
-            (slot == SlotId(0)).then_some(Grant::Proceed)
+        grant: Some(Box::new(move |slot, call: &Call, grant| {
+            let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
+            let marks = call.method == Method::Commit && call.operations.iter().any(dispatched);
+            let fails = slot == SlotId(1) && marks && grant == Grant::FailBefore;
+            cut.fetch_or(fails, Ordering::Relaxed);
+        })),
+        forced: Some(Box::new(move |slot, call: &Call| {
+            let fails = refuse && slot == SlotId(1) && call.method == Method::Commit;
+            let grant = if fails {
+                Grant::FailBefore
+            } else {
+                Grant::Proceed
+            };
+            (refuse || slot == SlotId(0)).then_some(grant)
         })),
         ..Hooks::default()
     };
@@ -574,25 +603,41 @@ fn a_dispatch_that_commits_nothing_inside_the_marking_dispatch_leaves_no_attempt
         ..scenario(vec![vec![pump(), worker(SENDS)], vec![second]], arrivals())
     };
     let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
-    let line = report.line();
-    assert!(
-        nested.load(Ordering::Relaxed),
-        "seed {seed}: slot 1 nested: {line}"
-    );
-    assert!(
-        !spoiled.load(Ordering::Relaxed),
-        "seed {seed}: slot 1 applied a commit: {line}"
-    );
-    let stood = *hold(&ended, "ended");
-    assert_eq!(
-        stood,
-        Some(true),
-        "seed {seed}: Dispatched at slot 1's return: {line}"
-    );
-    passed(&report);
-    let (open, operations) = hold(&opened, "the open set").clone();
-    assert_eq!(operations.len(), 1, "seed {seed}: {line}");
-    assert_eq!(open, BTreeSet::new(), "seed {seed}: {line}");
+    let read = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
+    Nested {
+        report,
+        inside: read(&inside),
+        spoiled: read(&spoiled),
+        refused: read(&refused),
+        stood: *hold(&ended, "ended"),
+        opened: hold(&opened, "the open set").clone(),
+    }
+}
+
+/// At seed 35 a failed read ends slot 1's dispatch of the marked operation inside slot 0's dispatch. At seed 6
+/// slot 1's dispatch reaches its own mark of that operation inside slot 0's dispatch, and the mark's commit
+/// fails before it applies.
+#[test]
+fn a_dispatch_that_commits_nothing_inside_the_marking_dispatch_leaves_no_attempt_open() {
+    for (seed, refuse) in [(35, false), (6, true)] {
+        let run = nested_dispatch(seed, refuse);
+        let line = run.report.line();
+        assert!(run.inside, "seed {seed}: slot 1 nested: {line}");
+        assert!(!run.spoiled, "seed {seed}: slot 1 applied a commit: {line}");
+        assert_eq!(
+            run.refused, refuse,
+            "seed {seed}: a commit of slot 1 that marks the operation fails: {line}"
+        );
+        assert_eq!(
+            run.stood,
+            Some(true),
+            "seed {seed}: Dispatched at slot 1's return: {line}"
+        );
+        passed(&run.report);
+        let (open, operations) = run.opened;
+        assert_eq!(operations.len(), 1, "seed {seed}: {line}");
+        assert_eq!(open, BTreeSet::new(), "seed {seed}: {line}");
+    }
 }
 
 const REGISTERS: Work = Work {
@@ -1117,6 +1162,13 @@ fn episode_2_counts_row_13_for_request_effect_and_for_dispatch_under_its_own_nam
                     report.line()
                 );
             }
+            let behind = count(&report, witness::FACT_AFTER_TAKEOVER);
+            assert_eq!(
+                behind,
+                0,
+                "seed {seed}: an outcome behind a claim whose first holder did not crash: {}",
+                report.line()
+            );
         }
         assert!(
             fired_laps > 0,

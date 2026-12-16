@@ -73,7 +73,10 @@ faults for a dangling key and a cycle, which reach `I11.W7` by the arm the plant
 with no cause; a path that reaches the right event through another task's entries; an entry put by an earlier
 call than the one that stored the fact; an error's entry once its `Unknown` is replaced outside the set; a
 send again of another slot whose own mark applied inside the marking call and that joins the set at its own end
-mark, since the scripted case of a nested `dispatch` holds one that commits nothing; and a
+mark, since the scripted case of a nested `dispatch` holds two that commit nothing; a mark read from a commit
+that the store refused, which needs a third slot's commit between a second dispatch's reads and its own mark
+and which no forced grant produces; a map that takes the task keys of a `bind` commit that did not apply, which
+names tasks that no snapshot stores; and a
 missing entry in a committed run, which only the recorded scratch run without the writer of ticket 205 shows.
 The rule's unit cases build each missing entry by hand. The other entries of that list stand with their
 subjects: the plant's in `194-a-planted-writer-that-records-no-cause.md`, the witnesses' and the plans' in
@@ -83,9 +86,13 @@ behind its mark returns and its end mark runs, as the scripted case of episode 1
 the bound of 64 panics past the end mark, and an attempt cut that way joins no set.
 No rule of the rig reads an entry's `run`, `trace`, times, component, fault class or code.
 
-The seed list. The scripted case of a nested `dispatch` holds seed 35, at which a planted wrong set failed it.
-Seed 31 failed the case's first draft, whose search took it; the case holds no seed 31 since, and its line in
-`sim/seeds.txt` records that failure under the rule of
+The seed list. The scripted case of a nested `dispatch` holds two schedules. At seed 35 a failed read ends
+the second slot's `dispatch` inside the marking call, and a planted set that took an operation at the end mark
+of any `dispatch` failed it there. At seed 6 every port call of the second slot proceeds except its commits, so
+its `dispatch` reaches its own mark of the operation inside the marking call and that commit fails before it
+applies; a planted engine that read the mark where a `dispatch` asks its marking commit passed seed 35 and
+failed seed 6 with `I11.W6`. Seed 31 failed the case's first draft, whose search took it; the case holds no
+seed 31 since, and its line in `sim/seeds.txt` records that failure under the rule of
 `29-the-tod-sim-binary-its-command-line-and-the-seed-list.md`, at which the seed run replays the binary's
 listed cases.
 
