@@ -262,11 +262,13 @@ mod remembering {
 
 /// `Flagging` spends each correlation id at its first `call`, ahead of every other check.
 /// `quoted` includes the quote for the call the cap denies.
+/// `asked` records the prompt length and fault even when `Flagging` refuses a call before it reaches `stand_in`.
 struct Flagging {
     stand_in: InMemoryModelAccess,
     limit: usize,
     attempted: Mutex<BTreeSet<CorrelationId>>,
     quoted: Mutex<Vec<(u64, u32)>>,
+    asked: Mutex<Vec<(u64, Option<ModelFault>)>>,
 }
 
 impl Flagging {
@@ -275,26 +277,17 @@ impl Flagging {
         let limit = fixture.limit;
         let attempted = Mutex::default();
         let quoted = Mutex::default();
+        let asked = Mutex::default();
         Self {
             stand_in,
             limit,
             attempted,
             quoted,
+            asked,
         }
     }
-}
 
-impl ModelAccess for Flagging {
-    fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
-        self.stand_in.submit(correlation, request)
-    }
-
-    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
-        locked(&self.quoted).push((prompt_len, max_output));
-        self.stand_in.quote(model, prompt_len, max_output)
-    }
-
-    fn call(
+    fn attempt(
         &self,
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
@@ -333,6 +326,28 @@ impl ModelAccess for Flagging {
             },
             model: answer.model,
         })
+    }
+}
+
+impl ModelAccess for Flagging {
+    fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
+        self.stand_in.submit(correlation, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        locked(&self.quoted).push((prompt_len, max_output));
+        self.stand_in.quote(model, prompt_len, max_output)
+    }
+
+    fn call(
+        &self,
+        correlation: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let answer = self.attempt(correlation, request);
+        let refused = answer.as_ref().err().map(ModelError::fault);
+        locked(&self.asked).push((request.prompt.len() as u64, refused));
+        answer
     }
 }
 
@@ -556,6 +571,7 @@ struct Arm {
     log: Vec<RunEvent>,
     sent: Vec<(Vec<u8>, Vec<u64>, u32)>,
     quoted: Vec<(u64, u32)>,
+    asked: Vec<(u64, Option<ModelFault>)>,
     scope: Scope,
     before: Stores,
     after: Stores,
@@ -621,6 +637,7 @@ fn arm(fixture: &Fixture, items: &[Vec<u8>], plan: &[Range<usize>]) -> Arm {
         log,
         sent,
         quoted,
+        asked: locked(&world.model.asked).clone(),
         scope: world.scope_row(fixture.scope),
         before,
         after: world.stores(),
@@ -899,6 +916,12 @@ mod acceptance {
                 past.sent,
                 vec![],
                 "a call past the limit reaches no stand-in"
+            );
+            let length = fixture.prompt(long.clone()).len() as u64;
+            assert_eq!(
+                past.asked,
+                vec![(length, Some(ModelFault::TooLong))],
+                "the scripted model is asked the long prompt once and refuses it as too long"
             );
             let log = expected_log(&fixture, &[], Some(RunRefusal::Invalid));
             assert_eq!(
