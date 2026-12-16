@@ -1811,6 +1811,8 @@ mod acceptance {
             let far_leaf = world.subject_in(rig.scope, world.far());
             let far_inner = world.note_in(rig.scope, world.home(), vec![far_leaf.clone()]);
             let far_outer = world.note_in(rig.scope, world.home(), vec![far_inner]);
+            let held_leaf = world.subject_in(rig.scope, world.far());
+            let held_note = world.note_in(rig.scope, world.home(), vec![held_leaf.clone()]);
             let leaf = world.subject_in(rig.scope, world.home());
             let rewired = world.note_in(rig.scope, world.home(), vec![leaf.clone()]);
             let relinked = world.note_in(rig.scope, world.home(), vec![leaf.clone()]);
@@ -1828,15 +1830,19 @@ mod acceptance {
                 (&rewired, cites(&rewired, &private), &rewired, Ok(())),
                 (&relinked, cites(&relinked, &private), &above, Ok(())),
                 (&leaf, cites(&far_note, &outside), &top, Err(READ)),
+                (&held_leaf, moved(&held_leaf, unread), &held_note, Err(READ)),
             ] {
-                let (moving, facts) = (put.key(), (false, want.is_ok()));
+                let moving = put.key();
+                let already_private = asked == &held_note;
+                let expected_facts = (false, already_private || want.is_ok());
+                let reader = world.task_in(rig.scope, world.home(), (false, already_private));
                 let (handoff, peer_view) = (Handoff::new(), rig.worker_store());
                 let (peer, hand) = (peer_put(rig, put), handoff.clone());
                 world.store.after_get(trigger.clone(), move || {
                     peer();
                     hand.hand(&peer_view);
                 });
-                let (ran, reader) = (world.store.ran().after_get, world.clean_task());
+                let ran = world.store.ran().after_get;
                 let call = || world.kernel().read(reader, asked);
                 if let Err(refusal) = want {
                     let to = &rig.destination;
@@ -1850,10 +1856,10 @@ mod acceptance {
                     1,
                     "the peer put {moving:?} once, behind the pass's get of {trigger:?}"
                 );
-                let why = "a served read owes read_private alone and a refused one no fact";
+                let why = "a served read sets read_private; a refused read preserves both facts";
                 assert_eq!(
                     world.facts(reader),
-                    facts,
+                    expected_facts,
                     "{asked:?}: {why}, by {moving:?} as the store holds it"
                 );
             }
@@ -2700,15 +2706,21 @@ mod acceptance {
                     "{row}: the proposal puts no blob in any compartment"
                 );
             };
-            let call = || propose(&stale, Key::Scope(rig.scope), stale_payload);
-            assert_refused(
-                observer,
-                caller,
-                &rig.destination,
-                KernelError::LeaseLost,
-                call,
-            );
-            blobless("a stale lease");
+            let target = Key::Scope(rig.scope);
+            let stale_proposal = || {
+                let call = || propose(&stale, target.clone(), stale_payload.clone());
+                assert_refused(
+                    observer,
+                    caller,
+                    &rig.destination,
+                    KernelError::LeaseLost,
+                    call,
+                );
+                blobless("a stale lease");
+            };
+            stale_proposal();
+            rig.put(rig.row(&target).into_record());
+            stale_proposal();
 
             let trace = world.trace_of(task);
             let other = Key::Task(world.clean_task());
