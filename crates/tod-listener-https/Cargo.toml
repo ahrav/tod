@@ -1,0 +1,16 @@
+[package]
+name = "tod-listener-https"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's TLS listener and its gate: eight worker threads that accept on one socket bound to loopback or a private address, one bounded request a connection under total deadlines, and a gate that admits a request by an exact pair of method and target and refuses every other with one answer."
+
+[package.metadata.tod]
+layer = "adapter"
+
+[dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+httparse = { version = "1.10.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
