@@ -834,6 +834,8 @@ mod witness {
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
     const ORACLE_SEED: u64 = 0;
     const FAULT_SEED: u64 = 7;
+    /// Each case of `tasks::cases()` must meet a fault inside a verb at seed 15.
+    const HELD_FAULT_SEED: u64 = 15;
 
     /// The names of the cases whose run at the oracle seed with the oracle off holds a premise or an accepted
     /// count. A run with the oracle off judges nothing, so both maps of its report are empty.
@@ -868,6 +870,7 @@ mod witness {
             engine::FAILED_STORE_READ,
             engine::FAILED_ACK,
         ];
+        let held = crate::tasks::cases();
         for case in crate::cases() {
             let mut faulted = Vec::new();
             for seed in (FAULT_SEED..64).step_by(8) {
@@ -910,6 +913,13 @@ mod witness {
                 "{}: no fault inside a verb at the seeds of cohort 7",
                 case.name
             );
+            if held.iter().any(|held| held.name == case.name) {
+                assert!(
+                    faulted.contains(&HELD_FAULT_SEED),
+                    "{}: no fault inside a verb at seed {HELD_FAULT_SEED}, one at the seeds {faulted:?}",
+                    case.name
+                );
+            }
         }
     }
 

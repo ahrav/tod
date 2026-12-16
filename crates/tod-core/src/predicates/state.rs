@@ -32,6 +32,20 @@ pub fn i1_b(snapshot: &Snapshot) -> Tally {
     check.tally
 }
 
+/// I1.c: each delivery id of a stored event counts one premise, and fails where a second stored event carries it.
+/// Every event counts, whatever its status, binding and correlation id.
+pub fn i1_c(snapshot: &Snapshot) -> Tally {
+    let mut check = Check::new("i1_c");
+    for ((source, key), one) in snapshot.events_by_delivery() {
+        check.premise();
+        if one.is_none() {
+            let delivery = DeliveryId::new(source.clone(), key.clone());
+            check.fail("I1.c", Concern::Delivery(delivery));
+        }
+    }
+    check.tally
+}
+
 pub fn i3_a(snapshot: &Snapshot) -> Tally {
     let mut check = Check::new("i3_a");
     for event in snapshot.events() {
@@ -86,12 +100,12 @@ pub fn i5_e(snapshot: &Snapshot, source: &SourceId, answer: &IntakeHealth) -> Ta
 
 #[cfg(test)]
 mod tests {
-    use super::super::check_state;
     use super::super::snapshot::fixture::{
         Fixture, STALE_AFTER_MS, assert_only, assert_violation, at, correlation, delivery,
         event_id, functions, source, task_id,
     };
-    use super::{Concern, IntakeHealth, Tally, i1_a, i1_b, i3_a, i5_e};
+    use super::super::{Violation, check_state};
+    use super::{Concern, IntakeHealth, Tally, i1_a, i1_b, i1_c, i3_a, i5_e};
     use crate::records::{EventStatus, Key, Position, WaitState};
     use crate::verbs::HealthState;
 
@@ -166,6 +180,7 @@ mod tests {
             1,
             "a1 alone; a2 carries no correlation and b1 is Pending"
         );
+        assert_eq!(tally.premise_count("i1_c"), 4, "a1, a2, b1 and g1");
         for (name, millis, state) in PASSING_PROBES {
             let tally = probe(&history(), name, millis, state);
             assert!(tally.is_clean(), "{name} at {millis}: {tally:?}");
@@ -346,6 +361,7 @@ mod tests {
         }
         assert_eq!(i1_a(&bare.snapshot()), i1_a(&full));
         assert_eq!(i1_b(&bare.snapshot()), i1_b(&full));
+        assert_eq!(i1_c(&bare.snapshot()), i1_c(&full));
         bare.push("gamma", &["g1"], 1, 2);
         assert_only(&i1_b(&bare.snapshot()), "I1.b");
         bare.remove(&Key::Event(event_id(1)));
@@ -417,8 +433,140 @@ mod tests {
         fixture.edit_wait(1, |wait| wait.state = WaitState::Open);
         fixture.remove(&Key::Event(event_id(2)));
         fixture.push("gamma", &["g1"], 1, 2);
+        fixture.event(5, ("gamma", "g1"), EventStatus::Pending, None, None);
         let tally = check_state(&fixture.snapshot());
-        assert_eq!(functions(&tally), ["i1_a", "i1_b", "i3_a"], "{tally:?}");
+        let order = ["i1_a", "i1_b", "i1_c", "i3_a"];
+        assert_eq!(functions(&tally), order, "{tally:?}");
+    }
+
+    #[test]
+    fn i1_c_reports_a_second_event_of_one_delivery_whatever_it_carries() {
+        let a1 = || Violation::new("i1_c", "I1.c", Concern::Delivery(delivery("alpha", "a1")));
+        let statuses = [EventStatus::Pending, EventStatus::Handled];
+        for (id, status, task, correlated) in [0, 9]
+            .into_iter()
+            .flat_map(|id| statuses.map(|status| (id, status)))
+            .flat_map(|(id, status)| [None, Some(1), Some(2)].map(|task| (id, status, task)))
+            .flat_map(|(id, status, task)| {
+                [None, Some(1)].map(|correlated| (id, status, task, correlated))
+            })
+        {
+            let case = format!("event {id}, {status:?}, task {task:?}, correlation {correlated:?}");
+            let mut fixture = history();
+            fixture.event(id, ("alpha", "a1"), status, task, correlated);
+            let tally = i1_c(&fixture.snapshot());
+            assert_eq!(tally.violations, [a1()], "{case}");
+            assert_eq!(tally.premise_count("i1_c"), 4, "{case}");
+            assert!(i1_a(&fixture.snapshot()).is_clean(), "{case}");
+            fixture.event(id + 10, ("alpha", "a1"), status, task, correlated);
+            let tally = i1_c(&fixture.snapshot());
+            assert_eq!(tally.violations, [a1()], "{case}, a third");
+            assert_eq!(tally.premise_count("i1_c"), 4, "{case}, a third");
+        }
+        let mut fixture = history();
+        fixture.event(5, ("alpha", "a1"), EventStatus::Pending, None, None);
+        fixture.event(6, ("gamma", "g1"), EventStatus::Pending, None, None);
+        let g1 = Violation::new("i1_c", "I1.c", Concern::Delivery(delivery("gamma", "g1")));
+        assert_eq!(
+            i1_c(&fixture.snapshot()).violations,
+            [a1(), g1],
+            "two deliveries"
+        );
+        let mut fixture = history();
+        fixture.event(5, ("alpha", "a1"), EventStatus::Pending, None, None);
+        fixture.event(6, ("alpha", "a2"), EventStatus::Pending, None, None);
+        let a2 = Violation::new("i1_c", "I1.c", Concern::Delivery(delivery("alpha", "a2")));
+        let snapshot = fixture.snapshot();
+        assert_eq!(snapshot.events().count(), 6, "two more events");
+        let tally = i1_c(&snapshot);
+        assert_eq!(tally.violations, [a1(), a2], "two deliveries of one source");
+        assert_eq!(
+            tally.premise_count("i1_c"),
+            4,
+            "a1, a2, b1 and g1, each once over six events"
+        );
+        let mut fixture = history();
+        fixture.event(5, ("beta", "a1"), EventStatus::Pending, None, None);
+        let tally = i1_c(&fixture.snapshot());
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(
+            tally.premise_count("i1_c"),
+            5,
+            "a1 of beta is a delivery of its own"
+        );
+    }
+
+    #[test]
+    fn a_second_event_of_one_delivery_fails_i1_c_alone() {
+        for (id, task) in [0, 9]
+            .into_iter()
+            .flat_map(|id| [None, Some(1)].map(|task| (id, task)))
+        {
+            let case = format!("event {id}, task {task:?}");
+            let mut fixture = history();
+            fixture.event(id, ("gamma", "g1"), EventStatus::Pending, task, None);
+            let g1 = Concern::Delivery(delivery("gamma", "g1"));
+            let g1 = Violation::new("i1_c", "I1.c", g1);
+            assert_eq!(
+                i1_c(&fixture.snapshot()).violations,
+                std::slice::from_ref(&g1),
+                "{case}"
+            );
+            assert_eq!(check_state(&fixture.snapshot()).violations, [g1], "{case}");
+        }
+    }
+
+    #[test]
+    fn i1_c_reads_the_stored_events_alone_whatever_their_payload_and_place() {
+        for ((from, key), id) in [("alpha", "a1"), ("beta", "b1")]
+            .into_iter()
+            .flat_map(|delivered| [0, 9].map(|id| (delivered, id)))
+        {
+            let case = format!("{from}/{key}, event {id}");
+            let mut fixture = history();
+            fixture.event(id, (from, key), EventStatus::Pending, None, None);
+            fixture.redeliver(id);
+            let snapshot = fixture.snapshot();
+            let carried = snapshot
+                .events()
+                .filter(|event| event.delivery_id == delivery(from, key));
+            let carried: Vec<_> = carried.collect();
+            let [one, other] = carried[..] else {
+                panic!("{case}: two events of the delivery")
+            };
+            assert!(one.payload_hash != other.payload_hash, "{case}");
+            assert!(
+                one.kind != other.kind && one.subjects != other.subjects,
+                "{case}"
+            );
+            assert!(
+                one.scope != other.scope && one.compartment != other.compartment,
+                "{case}"
+            );
+            assert!(one.created_at != other.created_at, "{case}");
+            assert!(one.delivered_by != other.delivered_by, "{case}");
+            let twice = Concern::Delivery(delivery(from, key));
+            let twice = Violation::new("i1_c", "I1.c", twice);
+            assert_eq!(
+                check_state(&snapshot).violations,
+                std::slice::from_ref(&twice),
+                "{case}"
+            );
+            fixture.pushed.remove(&source(from));
+            let tally = i1_c(&fixture.snapshot());
+            assert_eq!(
+                tally.violations,
+                std::slice::from_ref(&twice),
+                "{case}, no log of {from}"
+            );
+            fixture.pushed.clear();
+            fixture
+                .records
+                .retain(|key, _| matches!(key, Key::Event(_)));
+            let tally = i1_c(&fixture.snapshot());
+            assert_eq!(tally.violations, [twice], "{case}, the events alone");
+            assert_eq!(tally.premise_count("i1_c"), 4, "{case}, the events alone");
+        }
     }
 
     #[test]

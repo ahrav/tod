@@ -16,7 +16,7 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, SourceLog};
 use tod_core::records::{
-    CancelRule, CorrelationId, DeliveryKey, EventKind, EventStatus, FencingToken, Key,
+    CancelRule, CorrelationId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key,
     OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, Lease, Step, StepEnd, WaitRequest};
@@ -102,6 +102,7 @@ fn check_coverage(report: &mut Report) {
     let held = [
         "i1_a",
         "i1_b",
+        "i1_c",
         "i6_c",
         "i2_a",
         "i5_e",
@@ -247,8 +248,8 @@ fn put(records: &mut BTreeMap<Key, Versioned>, key: &Key, change: impl FnOnce(&m
     records.insert(key.clone(), Versioned::new(record, version + 1));
 }
 
-/// One edit of a clean value for each of the nine predicate functions (the eight of the specification
-/// and `i2_a`), the four end conditions, the two call rules and `fact_paths`, each passed through the engine's
+/// One edit of a clean value for each of the ten predicate functions, the four end conditions and the two call
+/// rules, each passed through the engine's
 /// evaluation entry. Each is rejected with exactly its
 /// clause, and the failure text holds the seed, the words, the clause and both replay commands.
 fn edited_values(seed: u64, _: Oracle) -> Report {
@@ -291,6 +292,15 @@ fn judge_edits(
     });
     let acked = edited(&b.claimed, |_, sources| {
         sources[0].acked = sources[0].stored + 1
+    });
+    let twice = edited(&b.claimed, |records, _| {
+        let Record::Event(mut second) = records[&first].record().clone() else {
+            panic!("an event")
+        };
+        second.id = EventId::mint(STORE_START, 9).expect("an id");
+        let key = Key::Event(second.id);
+        let held = records.insert(key, Versioned::new(Record::Event(second), 1));
+        assert!(held.is_none(), "the second event under a key of its own");
     });
     let handled = edited(&b.claimed, |records, _| {
         put(records, &done, |record| {
@@ -407,6 +417,7 @@ fn judge_edits(
     let edits: Vec<(&str, &str, Point<'_>)> = vec![
         ("i1_a", "I1.a", change(None, &no_event)),
         ("i1_b", "I1.b", change(None, &acked)),
+        ("i1_c", "I1.c", change(None, &twice)),
         ("i3_a", "I3.a", change(None, &handled)),
         (
             "i5_e",
@@ -603,6 +614,7 @@ mod tests {
         let held = [
             "i1_a",
             "i1_b",
+            "i1_c",
             "i6_c",
             "i2_a",
             "i5_e",

@@ -66,6 +66,41 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
         Oracle::Off,
     );
     assert_eq!(edited.witnesses.get("edits.rejected"), Some(&16));
+    for case in [
+        "acceptance::p10::every_word_at_once_passes_the_whole_oracle",
+        "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause",
+    ] {
+        assert!(
+            !cases::all()
+                .iter()
+                .any(|registered| registered.name == case)
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+            .args(["--seed", "0", "--case", case])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = String::from_utf8(output.stdout).unwrap();
+        let registered = tod_sim::replay_cases::CASES
+            .iter()
+            .find(|entry| entry.name == case)
+            .unwrap();
+        let expected = (registered.run)(0, Oracle::On);
+        assert_eq!(line, format!("{}\n", expected.line()));
+        if case.ends_with("each_edited_value_is_rejected_by_exactly_its_clause") {
+            assert_eq!(expected.witnesses.get("edits.rejected"), Some(&16));
+        }
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(
+            line.starts_with(&format!("tod-sim case={case} seed=0 ")),
+            "{line}"
+        );
+        assert!(line.contains(" verdict=pass "), "{line}");
+    }
 }
 
 #[test]

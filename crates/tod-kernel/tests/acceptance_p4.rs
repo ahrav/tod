@@ -26,6 +26,8 @@ use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
+#[path = "support/uncalled.rs"]
+mod uncalled;
 
 use support::*;
 
@@ -756,6 +758,22 @@ fn counted_rig<S: RecordStore + 'static>(
     let (kernel, counted) = counted_over(&rig, ports);
     rig.kernel = kernel;
     (rig, store, counted)
+}
+
+const NO_MODEL: &str = "the reply case's rig holds no model port (F1)";
+
+/// Kernels built from `rig.ports` retain the working model.
+fn rig_without_model<S: RecordStore + 'static>(
+    over: impl FnOnce(InMemoryRecordStore) -> Arc<S>,
+) -> (Rig, Arc<S>) {
+    let (mut rig, store) = Rig::over(over);
+    let mut ports = rig.ports.ports();
+    ports.record_store = store.clone();
+    ports.destination = rig.destination.clone();
+    ports.blob_store = rig.blobs.clone();
+    ports.model_access = uncalled::Uncalled::new(NO_MODEL);
+    rig.kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (rig, store)
 }
 
 const CONFIRMED: Result<OperationState, KernelError> = Ok(OperationState::Confirmed);
@@ -1832,7 +1850,7 @@ mod acceptance {
         #[test]
         fn reply_binds_to_named_task_without_model() {
             let mut stream = Stream::new(tod_seed(), "reply_binds_to_named_task_without_model");
-            let (rig, store) = Rig::over(Hooked::over);
+            let (rig, store) = rig_without_model(Hooked::over);
             let name = name_of(&mut stream, "ops");
             amend_scope(&rig, rig.scope, |scope| scope.name = name);
             grant(&rig, &[rig.scope], &owner());

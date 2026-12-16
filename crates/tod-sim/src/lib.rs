@@ -28,6 +28,7 @@ extern crate self as tod_sim;
 pub mod cases;
 pub mod cli;
 pub mod engine;
+pub mod eval;
 pub mod facts;
 pub mod faults;
 pub mod limbo;
