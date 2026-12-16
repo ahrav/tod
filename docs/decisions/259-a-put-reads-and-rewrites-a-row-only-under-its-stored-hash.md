@@ -13,25 +13,25 @@ The probe joins the hash index's entry for the payload's hash (`a`) with the tab
 (`b`). For a row whose stored hash is the payload's, it answers whether the row's bytes equal the payload's. For a
 row of another stored hash it answers no row and loads none of its bytes, and where the index holds no entry for
 the hash it answers no row. The unary plus keeps the term on `b.hash` from constraining the hash index, so the
-planner reaches `b` by its id and reads its `hash` from the table's row. The upsert inserts the payload's row;
-on a conflict in the hash index, its update rewrites the bytes of the row that the index names only where that
-row's stored hash is the payload's and its bytes differ. The engine reads both cells from the table's row and
-compares the stored hash first, so a row of another stored hash has no bytes loaded; that order is the engine's
-code generator's, no document promises it, and the case of a row past the length limit holds it. An answer of
-no row reads as before: the put takes the write lock, runs the upsert and probes again, and a second probe that
-does not answer true fails the put at the step "check the written payload" and quarantines the handle.
+planner cannot search `b` by that term; it reaches `b` by its id and reads its `hash` from the table's row. On the
+engine at 3.54.1 the planner takes that plan without the plus too, so no case holds the plus. The upsert inserts
+the payload's row; on a conflict in the hash index, its update rewrites the bytes of the row that the index names
+only where that row's stored hash is the payload's and its bytes differ. The engine reads both cells from the
+table's row and compares the stored hash first, so a row of another stored hash has no bytes loaded; that order is
+the engine's code generator's, no document promises it, and the case of a row past the length limit holds it.
 
 Three answers change on a file whose hash index names, for the payload's hash, a row of another stored hash.
-Where that row holds another payload's bytes, the put rewrote them and answered `Ok`. Where it holds the
-payload's own bytes, the put answered a repeat. Where its bytes pass the connection's length limit, the put
+Where that row holds another payload's bytes, the put rewrote them and answered `Ok`; where it holds the
+payload's own bytes, the put answered a repeat; where its bytes pass the connection's length limit, the put
 answered `Refused` at the step "probe for the payload" and left the handle usable. In each form the put now
-answers `Unavailable`, the handle is quarantined at the step "check the written payload", its connection
-changes no row, and the named row keeps its stored hash and its bytes. The second form fails on purpose: a row
-filed under the wrong key is damage, and a store that answers `Ok` over it hides the damage from the caller that
-could act on it. `get` of that hash still answers the bytes, since they hash to the key. One more damaged index
-moves its step: where the index's entry for the payload's hash holds an id that the table does not hold, the put
-failed at the step "probe for the payload" with the engine's corruption error; now the probe answers no row, and
-the put takes the write lock and fails at the step "write the payload" with the same error, kind and quarantine.
+answers `Unavailable`, the handle is quarantined at the step "check the written payload", its connection changes
+no row, and the named row keeps its stored hash and its bytes. The second form fails on purpose: a row filed
+under the wrong key is damage, and a store that answers `Ok` over it hides the damage from the caller that could
+act on it. `get` of that hash still answers the bytes, since they hash to the key. One more damaged index moves
+its step, and no case holds it: where the index's entry for the payload's hash holds an id that the table does
+not hold, the put failed at the step "probe for the payload" with the engine's corruption error; now the probe
+answers no row, and the put takes the write lock and fails at the step "write the payload" with the same error,
+kind and quarantine.
 
 The two landed entries keep their bytes, and these sentences of theirs narrow. In
 `38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`, its two statement texts give way to the two above.
@@ -50,6 +50,6 @@ misses a stored hash reads as absence, and the upsert then inserts a second row 
 hash, or a row whose own `hash` cell was rewritten to the payload's, pass as the payload's row, and a put of the
 payload rewrites that row's bytes. Each needs damage by a writer outside the store, which no statement of `put` finds.
 
-An adopted connection that ran the earlier statements runs these under the same limits, as measured on the
-engine at 3.54.1, where the upsert stands at 137 bytes of text and at 42 instructions, the second measured
-through the store with the lookaside off.
+An adopted connection that ran the earlier statements runs these, as measured on the engine at 3.54.1: the upsert
+stands at 137 bytes of text and at 42 instructions by `EXPLAIN`, which fill the engine's first instruction array,
+and a connection at `VDBE_OP` 42 ran the store's puts with the lookaside off. No case holds the last figure.

@@ -712,20 +712,25 @@ fn misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {
     id
 }
 
+const NAMED: &[u8] = b"named payload";
+const MISMATCH: (PortErrorKind, &str) = (
+    PortErrorKind::Refused,
+    "the stored bytes do not match their hash",
+);
+
 fn put_over_a_misindexed_row(
     name: &str,
     (key, bytes): (&ContentHash, &[u8]),
-    limit: Option<i32>,
-    read: Result<Option<Vec<u8>>, PortErrorKind>,
+    length_limit: Option<i32>,
+    expected_get: Result<Option<&[u8]>, (PortErrorKind, &str)>,
 ) {
-    let named = b"named payload";
     let at = compartment(66);
-    let (dir, root) = stored(name, at, named);
+    let (dir, root) = stored(name, at, NAMED);
     let path = open(&root).path(at);
-    let id = misindex(&path, named, key, bytes);
+    let id = misindex(&path, NAMED, key, bytes);
     let store = open(&root);
     let connection = open_file(&path).expect("open the file");
-    if let Some(limit) = limit {
+    if let Some(limit) = length_limit {
         connection
             .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
             .expect("lower the length limit");
@@ -733,7 +738,7 @@ fn put_over_a_misindexed_row(
     store.adopt(at, connection).expect("adopt the connection");
     let before = store.lock().open[&at].connection.total_changes();
     let error = store
-        .put(at, named)
+        .put(at, NAMED)
         .expect_err("the hash index names a row of another stored hash");
     assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
     let fault = store
@@ -744,13 +749,9 @@ fn put_over_a_misindexed_row(
         let state = store.lock();
         let connection = &state.open[&at].connection;
         assert_eq!(
-            connection.total_changes(),
-            before,
-            "the put changed no row, inside its transaction or behind it"
-        );
-        assert!(
-            connection.is_autocommit(),
-            "the failed put ended its transaction"
+            (connection.total_changes(), connection.is_autocommit()),
+            (before, true),
+            "the put changed no row, inside its transaction or behind it, and ended its transaction"
         );
     }
     let row: (Vec<u8>, Vec<u8>) = open_file(&path)
@@ -764,11 +765,13 @@ fn put_over_a_misindexed_row(
         (key.as_bytes().to_vec(), bytes.to_vec()),
         "the row the index names keeps its hash and its bytes"
     );
+    let answer = open(&root).get(at, &ContentHash::of(NAMED));
     assert_eq!(
-        open(&root)
-            .get(at, &ContentHash::of(named))
-            .map_err(|error| error.kind()),
-        read,
+        answer
+            .as_ref()
+            .map(Option::as_deref)
+            .map_err(|error| (error.kind(), error.detail())),
+        expected_get,
         "a get reads the row the index names and checks its bytes against the key"
     );
     drop(store);
@@ -782,7 +785,7 @@ fn a_put_over_a_hash_index_that_names_another_payloads_row_fails_and_keeps_that_
         "a_put_over_another_payloads_row",
         (&ContentHash::of(other), other),
         None,
-        Err(PortErrorKind::Refused),
+        Err(MISMATCH),
     );
 }
 
@@ -790,9 +793,9 @@ fn a_put_over_a_hash_index_that_names_another_payloads_row_fails_and_keeps_that_
 fn a_put_over_a_hash_index_that_names_its_bytes_under_another_hash_fails_and_keeps_that_row() {
     put_over_a_misindexed_row(
         "a_put_over_its_bytes_under_another_hash",
-        (&ContentHash::of(b"other payload"), b"named payload"),
+        (&ContentHash::of(b"other payload"), NAMED),
         None,
-        Ok(Some(b"named payload".to_vec())),
+        Ok(Some(NAMED)),
     );
 }
 
@@ -803,7 +806,7 @@ fn a_put_over_a_hash_index_that_names_a_row_past_the_length_limit_fails_and_keep
         "a_put_over_a_row_past_the_length_limit",
         (&ContentHash::of(&large), &large),
         Some(1000),
-        Err(PortErrorKind::Refused),
+        Err(MISMATCH),
     );
 }
 
@@ -812,14 +815,14 @@ fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
     use rusqlite::limits::Limit;
     let payload = b"stored";
     let hash = ContentHash::of(payload);
-    for length in [137, 85] {
+    for (length, writes_new) in [(137, true), (85, false)] {
         let at = compartment(67);
         let (dir, root) = stored(&format!("a_put_at_the_least_limits_{length}"), at, payload);
         let store = open(&root);
         let connection = open_file(&store.path(at)).expect("open the file");
         let _: i64 = connection
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
-            .expect("load the schema");
+            .expect("load the schema while the table's text fits the length limit");
         for (limit, value) in [
             (Limit::SQLITE_LIMIT_EXPR_DEPTH, 6),
             (Limit::SQLITE_LIMIT_FUNCTION_ARG, 1),
@@ -830,7 +833,7 @@ fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
         store.adopt(at, connection).expect("adopt the connection");
         assert_eq!(store.put(at, payload), Ok(hash), "{length}: a repeat");
         assert_eq!(store.get(at, &hash), Ok(Some(payload.to_vec())), "{length}");
-        if length == 137 {
+        if writes_new {
             let new = numbered(1, 64);
             assert_eq!(
                 store.put(at, &new),
