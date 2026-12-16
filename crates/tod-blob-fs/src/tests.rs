@@ -3260,7 +3260,7 @@ mod batch {
         let at = compartment(67);
         let dir = fresh("an_empty_batch_with_no_file");
         let root = dir.join("root");
-        made_store(&dir, &root, &[]);
+        made_store(&dir, &root, &[at]);
         let store = created(&dir, &root, Durability::Full);
         let before = names(&root);
         assert_eq!(store.put_batch(at, &[]), Ok(Vec::new()));
@@ -3274,7 +3274,31 @@ mod batch {
             "an empty batch opens no compartment"
         );
         assert_eq!(store.fault(), None);
+        let new: [&[u8]; 2] = [b"first", b"second"];
+        assert_eq!(
+            store.put_batch(at, &new),
+            Ok(hashes(&new)),
+            "a batch of two new payloads builds the compartment's file"
+        );
+        assert!(
+            names(&root).contains(
+                &store
+                    .path(at)
+                    .file_name()
+                    .expect("the file's name")
+                    .to_owned()
+            )
+        );
         drop(store);
+        let reopened = open(&root);
+        for bytes in new {
+            assert_eq!(
+                reopened.get(at, &ContentHash::of(bytes)),
+                Ok(Some(bytes.to_vec())),
+                "each payload of the batch that built the file reads back through a new handle"
+            );
+        }
+        drop(reopened);
         dir.finish();
 
         let (dir, root) = stored("an_empty_batch_beside_a_file", at, b"stored");
