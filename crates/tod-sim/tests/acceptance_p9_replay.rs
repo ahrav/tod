@@ -18,7 +18,8 @@ mod versions {
     pub const T1: &str = "build 41 of atlas failed: test login_times_out";
     pub const P1: &[u8] = T1.as_bytes();
     pub const P2: &[u8] = &[0xff, 0x00, 0x62, 0x75, 0x69, 0x6c, 0x64];
-    pub const P3: &[u8] = b"nightly run of cedar: test export_csv fails";
+    pub const T3: &str = "nightly run of cedar: test export_csv fails";
+    pub const P3: &[u8] = T3.as_bytes();
 
     #[derive(Default)]
     pub struct Counting(Cell<u32>);
@@ -278,10 +279,12 @@ mod acceptance {
         }
 
         mod unreplayable {
-            use tod_sim::eval::replay::{Memory, Replayed, directory};
+            use std::path::Path;
+
+            use tod_sim::eval::replay::{Memory, Replayed, directory, summary};
             use tod_sim::eval::version::Condition;
 
-            use crate::versions::{Counting, H1, H3, P1, Recording, T1, file, sound};
+            use crate::versions::{Counting, H1, H3, P1, P3, Recording, T1, T3, file, sound};
 
             #[test]
             fn an_expired_case_is_counted_apart_and_reaches_no_version() {
@@ -291,7 +294,7 @@ mod acceptance {
                     expired.contains(r#""verdict": "new""#),
                     "the expired case holds a recording"
                 );
-                let (first, last) = (sound("a-0"), sound("c-2"));
+                let (first, last) = (sound("a-0"), file("c-2", &[(H3, Some(T3))]));
                 let entries = [
                     ("c-2.json", last.as_str()),
                     ("memory.json", "[]"),
@@ -310,8 +313,22 @@ mod acceptance {
                     judged: 2,
                     unreplayable: 1,
                 };
+                let text = replayed
+                    .as_ref()
+                    .map(|replayed| summary(Path::new("cases"), Memory::Reset, replayed));
                 assert_eq!(replayed, Ok(expected));
                 assert_eq!(counting.calls(), 2, "the expired case reaches no version");
+                assert_eq!(
+                    text.ok().as_deref(),
+                    Some(
+                        r#"eval::replay: dir="cases" memory=reset cases=3 judged=2 unreplayable=1"#
+                    )
+                );
+                let recording = Recording::default();
+                let silent = directory(&entries, None, Memory::Reset, &recording);
+                assert_eq!(silent.map(|replayed| replayed.judged), Ok(0));
+                let calls = [P1, P3].map(|bytes| (vec![bytes.to_vec()], Condition::Reset));
+                assert_eq!(recording.seen(), calls, "a-0 and then c-2");
             }
 
             #[test]
