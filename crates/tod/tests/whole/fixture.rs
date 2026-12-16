@@ -6,8 +6,8 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::predicates::{
-    DestinationLog, ExpectedWork, HeldWrite, PlannedTask, Row, RowKind, Snapshot, SourceLog,
-    Tally, check_end, check_state,
+    DestinationLog, ExpectedWork, HeldWrite, PlannedTask, Row, RowKind, Snapshot, SourceLog, Tally,
+    check_end, check_state,
 };
 use tod_core::records::{
     Authority, Budget, CompartmentId, CorrelationId, Cost, DeliveryId, DeliveryKey, EventKind,
@@ -100,7 +100,8 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut waits_total, mut open, mut traces) = (0, 0, 0);
     let (mut cursor_at, mut failure) = (Position::START, false);
     let (mut event_blob, mut operation_blob) = (true, true);
-    let (mut held, mut ids, mut pushed, mut owners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut held, mut ids, mut pushed, mut owners) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for goal in 1..=goals() {
         pushed.push(goal_key(goal));
     }
@@ -205,7 +206,10 @@ pub fn report(root: &Path) -> Vec<String> {
             violations(&check_state(&snapshot)),
             violations(&check_end(&snapshot, &expected))
         ),
-        format!("~ tokens={tokens:?} traces={traces} appended={}", ordinal(last, base)),
+        format!(
+            "~ tokens={tokens:?} traces={traces} appended={}",
+            ordinal(last, base)
+        ),
         format!("~ tasks={}", ids.join(",")),
     ]
 }
