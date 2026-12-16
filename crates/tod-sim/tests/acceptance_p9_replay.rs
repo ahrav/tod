@@ -203,7 +203,13 @@ mod acceptance {
                 for entries in [&[][..], &[("memory.json", "[]"), ("notes.txt", "x")]] {
                     let counting = Counting::default();
                     let replayed = directory(entries, Some(b"[]"), Memory::Frozen, &counting);
-                    assert_eq!(replayed, Ok(Replayed::default()), "{entries:?}");
+                    let expected = Replayed {
+                        lines: Vec::new(),
+                        cases: 0,
+                        judged: 0,
+                        unreplayable: 0,
+                    };
+                    assert_eq!(replayed, Ok(expected), "{entries:?}");
                     assert_eq!(counting.calls(), 0);
                 }
             }
@@ -325,8 +331,10 @@ mod acceptance {
                     let entries = [("a-0.json", case.as_str())];
                     let replayed = directory(&entries, bytes, memory, &recording);
                     let expected = Replayed {
+                        lines: Vec::new(),
                         cases: 1,
-                        ..Replayed::default()
+                        judged: 0,
+                        unreplayable: 0,
                     };
                     assert_eq!(replayed, Ok(expected), "{memory:?}");
                     assert_eq!(recording.seen(), [(vec![P1.to_vec()], condition)]);
