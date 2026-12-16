@@ -217,7 +217,6 @@ pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
     found.class() == ErrorClass::Busy && idle
 }
 
-/// A read refuses a body version newer than the binary supports; stored-row damage quarantines the handle.
 enum Bad {
     Refused(PortError),
     Damaged,
@@ -414,7 +413,7 @@ enum Wanted<'a> {
 }
 
 /// The reader classifies a malformed key as damage at any body level. With a valid key, the reader refuses a
-/// body whose level exceeds the supported level and reports the stored and supported levels. A decoded record
+/// body above its kind's level and reports the stored level and the kind's level. A decoded record
 /// must match the key and the selected entry, and its row version must be positive.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
     let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
@@ -479,8 +478,8 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 
 /// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
-/// task row that `checked` refuses as damage, also a body above the binary's level, since the `meta` row read
-/// in this transaction holds the binary's level.
+/// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
+/// in this transaction holds the binary's form level.
 fn judge(
     connection: &Connection,
     guards: &[Guard],
