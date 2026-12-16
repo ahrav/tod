@@ -11,13 +11,13 @@ INSERT INTO blob(hash,data) VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=?
 The probe joins the hash index's entry for the payload's hash (`a`) with the table's row of that entry's id (`b`). For
 a row whose stored hash is the payload's, it answers whether the row's bytes equal the payload's. For a row of another
 stored hash it loads the `hash` cell alone and answers no row, as it does for a hash the index lacks. The unary plus
-keeps the term on `b.hash` from constraining the hash index, so the planner cannot search `b` by that term; it reaches
-`b` by its id and reads its `hash` from the table's row. On the engine at 3.54.1 the planner takes that plan without
-the plus too, so no case holds the plus. The upsert inserts the payload's row; on a conflict in the hash index, its
-update rewrites the bytes of the row that the index names only where that row's stored hash is the payload's and its
-bytes differ. The engine reads both cells from the table's row and compares the stored hash first, so a row of another
-stored hash has no bytes loaded; that order is the engine's code generator's, no document promises it, and the case of
-a row past the length limit holds it.
+keeps the term on `b.hash` from constraining the hash index; no case holds it. At 3.54.1 the planner, with or without
+the plus, reaches `b` by its id and reads `hash` from the table's row, as it offers no scan of the hash index, which
+lacks `data`; no document promises that, and the second and third form's cases hold it. The upsert inserts the
+payload's row; on a conflict in the hash index, its update rewrites the bytes of the row that the index names only
+where that row's stored hash is the payload's and its bytes differ. The engine reads both cells from the table's row
+and compares the stored hash first, so a row of another stored hash has no bytes loaded; that order is the engine's
+code generator's, no document promises it, and the third form's case holds it.
 
 Three answers change on a file whose hash index names, for the payload's hash, a row of another stored hash. Where
 that row holds another payload's bytes, the put rewrote them and answered `Ok`; where it holds the payload's own
@@ -34,22 +34,22 @@ the engine's corruption error; now the probe answers no row and the put, under t
 "write the payload" with that error, kind and quarantine, or under such a `SQL_LENGTH` with that `Refused`.
 
 The two landed entries keep their bytes, and these sentences of theirs narrow. In
-`38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`, its two statement texts give way to the two above.
-"An equal row is a repeat: the put takes no write lock, writes nothing and returns the hash." and "A missing or
-unequal row is written by one upsert inside one `BEGIN IMMEDIATE` transaction" hold for the row that the index
-names where that row's stored hash is the payload's. "a row that does not hold the bytes then, since an
-authorizer or a trigger turned the upsert into no operation, fails the put and quarantines the handle" gains a
-cause: a hash index that names a row of another stored hash. "a put of the right bytes repairs a row whose bytes
-were damaged" holds on the same condition. In `38-get-returns-bytes-only-when-their-hash-equals-the-key.md`, "so a
-put of the same bytes through the same handle repairs the row" holds on the same condition; where the index names
-a row of another stored hash, the put fails and quarantines, and the row stays. The specification's own sentence
-"a put of the right bytes repairs a damaged row" (#19) reads on the same condition.
+`38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`, "An equal row is a repeat: the put takes no write lock,
+writes nothing and returns the hash." and "A missing or unequal row is written by one upsert inside one `BEGIN
+IMMEDIATE` transaction" hold for the row that the index names where that row's stored hash is the payload's. "a row
+that does not hold the bytes then, since an authorizer or a trigger turned the upsert into no operation, fails the put
+and quarantines the handle" gains a cause: a hash index that names a row of another stored hash. "a put of the right
+bytes repairs a row whose bytes were damaged" holds on the same condition. In
+`38-get-returns-bytes-only-when-their-hash-equals-the-key.md`, "so a put of the same bytes through the same handle
+repairs the row" holds on the same condition. The specification's sentence "a put of the right bytes repairs a damaged
+row" (#19) reads on the same condition. As before, each repair needs the damaged bytes to load under the connection's
+length limit; else the put answers `Refused` at the step "probe for the payload" and the row stays damaged.
 
-The statements check the row that an index entry names; that the index is whole stays unchecked. An index that
-misses a stored hash reads as absence, and the upsert then inserts a second row of that hash. Two entries for one
-hash, or a row whose own `hash` cell was rewritten to the payload's, pass as the payload's row, and a put of the
-payload rewrites that row's bytes. Each needs damage by a writer outside the store, which no statement of `put` finds.
+The statements check the row that an index entry names; that the index is whole stays unchecked. An index that misses
+a stored hash reads as absence, and the upsert inserts a second row of that hash. Two entries for one hash, or a row
+whose own `hash` cell was rewritten to the payload's, can pass as the payload's row: a put then repeats, rewrites that
+row's bytes or fails its check. Each needs damage by a writer outside the store, which no statement of `put` finds.
 
-An adopted connection that ran the earlier statements runs these, as measured on the engine at 3.54.1: the upsert
-stands at 137 bytes of text and at 42 instructions by `EXPLAIN`, which fill the engine's first instruction array,
-and a connection at `VDBE_OP` 42 ran the store's puts with the lookaside off. No case holds the last figure.
+An adopted connection that ran the earlier texts runs these, as measured on the workspace's engine at 3.54.1: the
+upsert stands at 137 bytes of text and 42 instructions by `EXPLAIN`, which fill the engine's first instruction array
+from the heap, and a connection at `VDBE_OP` 42 ran the store's puts with the lookaside off, which no case holds.
