@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tod::stores::{self, BLOBS, RECORDS};
@@ -61,14 +62,22 @@ pub fn worker(seed: u64) -> WorkerId {
 /// `CASES` serializes the cases of a test process from `Case::under` to the case's drop, so only the case's own
 /// children inherit its descriptors. The kernel queues `close-nowrite` when the last reference to the listing's open
 /// file description closes.
+#[cfg(target_os = "linux")]
 static CASES: Mutex<()> = Mutex::new(());
 
 pub struct Case {
+    #[cfg(target_os = "linux")]
     _turn: MutexGuard<'static, ()>,
     scratch: Scratch,
     pub spool: PathBuf,
     pub root: PathBuf,
 }
+
+#[cfg(not(target_os = "linux"))]
+const _: () = {
+    const fn movable<T: Send>() {}
+    movable::<Case>();
+};
 
 impl Case {
     pub fn new(name: &str) -> Self {
@@ -80,6 +89,7 @@ impl Case {
         let spool = scratch.path().join(SPOOL);
         let root = scratch.path().join(STORES);
         Self {
+            #[cfg(target_os = "linux")]
             _turn: CASES.lock().unwrap_or_else(PoisonError::into_inner),
             scratch,
             spool,
@@ -259,51 +269,80 @@ impl StoreWatch {
             }
             let of = |kind| [top, own].map(|wd| (wd, Path::new(STORES).join(name), vec![kind]));
             let [opens, access, closes] = ["open", "access", "close-nowrite"].map(of);
-            let (mut seen, mut want) = (watch.events(), [opens, closes].concat());
-            seen.retain(|event| !access.contains(event));
-            seen.sort();
-            want.sort();
-            assert_eq!(seen, want, "each watch reports the listing of {name} once");
+            let mut missing = [opens, closes].concat();
+            loop {
+                let batch = watch.events();
+                if batch.is_empty() {
+                    break;
+                }
+                for event in batch {
+                    if !access.contains(&event) {
+                        let at = missing.iter().position(|expected| *expected == event);
+                        missing.swap_remove(
+                            at.unwrap_or_else(|| panic!("unexpected listing event: {event:?}")),
+                        );
+                    }
+                }
+            }
+            assert!(
+                missing.is_empty(),
+                "missing listing events for {name}: {missing:?}"
+            );
         }
         watch
     }
 
-    /// `quiet` drains the queue without waiting and fails on any event queued since the final read of `new`. The queue
-    /// includes events from every process at the watched directories, so call `quiet` after the observed process exits.
     pub fn quiet(mut self, site: &str) {
         let events = self.events();
         let shown: Vec<_> = events.iter().map(|(_, at, kinds)| (at, kinds)).collect();
         assert!(events.is_empty(), "{site} touched the stores: {shown:?}");
     }
 
-    /// `events` drains the queue. For an event of a watched directory itself, `join` appends the empty name and a
-    /// separator, which path comparison ignores; a record of the whole queue, such as an overflow, has an empty path.
     fn events(&mut self) -> Vec<(i32, PathBuf, Vec<&'static str>)> {
         use std::io::{ErrorKind, Read};
         let (mut events, mut buffer) = (Vec::new(), [0; 4096]);
-        loop {
-            let length = match self.queue.read(&mut buffer) {
-                Ok(length) => length,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return events,
-                Err(error) => panic!("read the watch queue: {error}"),
-            };
-            assert!(length > 0, "a read of the watch queue returns bytes");
-            let mut rest = &buffer[..length];
-            // Each `struct inotify_event` holds wd, mask, cookie and len, 4 bytes each, then len bytes of name.
-            while !rest.is_empty() {
-                let word = |at: usize| -> [u8; 4] { rest[at..at + 4].try_into().expect("a word") };
-                let (wd, mask) = (i32::from_ne_bytes(word(0)), u32::from_ne_bytes(word(4)));
-                let end = 16 + u32::from_ne_bytes(word(12)) as usize;
-                let name = String::from_utf8_lossy(&rest[16..end]).replace('\0', "");
-                let found = self.dirs.iter().find(|(at, _)| *at == wd);
-                let path = found.map_or_else(PathBuf::new, |(_, dir)| dir.join(&name));
-                let kinds = Self::KINDS.split(' ').enumerate();
-                let kinds = kinds.filter(|(bit, _)| (mask >> bit) & 1 == 1);
-                events.push((wd, path, kinds.map(|(_, kind)| kind).collect()));
-                rest = &rest[end..];
-            }
+        let length = match self.queue.read(&mut buffer) {
+            Ok(length) => length,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return events,
+            Err(error) => panic!("read the watch queue: {error}"),
+        };
+        assert!(length > 0, "a read of the watch queue returns bytes");
+        let mut rest = &buffer[..length];
+        // Each `struct inotify_event` holds wd, mask, cookie and len, 4 bytes each, then len bytes of name.
+        while !rest.is_empty() {
+            let word = |at: usize| -> [u8; 4] { rest[at..at + 4].try_into().expect("a word") };
+            let (wd, mask) = (i32::from_ne_bytes(word(0)), u32::from_ne_bytes(word(4)));
+            let end = 16 + u32::from_ne_bytes(word(12)) as usize;
+            let name = String::from_utf8_lossy(&rest[16..end]).replace('\0', "");
+            let found = self.dirs.iter().find(|(at, _)| *at == wd);
+            let path = found.map_or_else(PathBuf::new, |(_, dir)| dir.join(&name));
+            let kinds = Self::KINDS.split(' ').enumerate();
+            let kinds = kinds.filter(|(bit, _)| (mask >> bit) & 1 == 1);
+            events.push((wd, path, kinds.map(|(_, kind)| kind).collect()));
+            rest = &rest[end..];
         }
+        events
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quiet_rejects_the_first_batch_before_reading_another() {
+    use std::{os::fd::OwnedFd, os::unix::net::UnixDatagram};
+    let (input, output) = UnixDatagram::pair().unwrap();
+    input.set_nonblocking(true).unwrap();
+    let watch = StoreWatch {
+        queue: fs::File::from(OwnedFd::from(input.try_clone().unwrap())),
+        dirs: vec![(1, PathBuf::from(STORES))],
+    };
+    let open = [1_u32, 0x20, 0, 0].map(u32::to_ne_bytes).concat();
+    output.send(&open).unwrap();
+    output.send(&open).unwrap();
+    let failure = std::panic::catch_unwind(|| watch.quiet("producer")).unwrap_err();
+    assert!(failure.downcast_ref::<String>().unwrap().contains("open"));
+    let mut next = [0; 16];
+    assert_eq!(input.recv(&mut next).unwrap(), open.len());
+    assert_eq!(next.as_slice(), open);
 }
 
 fn owned(dir: &Path, user: u32) -> Result<(), String> {
