@@ -29,6 +29,26 @@ const PLACES: (usize, usize) = (24, 974);
 /// use tod_sim::eval::interval::Interval;
 /// let _ = Interval { lower: 700_000, upper: 300_000 };
 /// ```
+///
+/// External callers have read-only access to the bounds through `lower()` and `upper()`.
+///
+/// ```
+/// use tod_sim::eval::interval::Interval;
+/// let interval = Interval::new(300_000, 700_000).expect("ordered bounds in parts per million");
+/// assert_eq!((interval.lower(), interval.upper()), (300_000, 700_000));
+/// ```
+///
+/// ```compile_fail,E0616
+/// use tod_sim::eval::interval::Interval;
+/// let interval = Interval::new(300_000, 700_000).expect("ordered bounds in parts per million");
+/// let _ = interval.lower;
+/// ```
+///
+/// ```compile_fail,E0616
+/// use tod_sim::eval::interval::Interval;
+/// let interval = Interval::new(300_000, 700_000).expect("ordered bounds in parts per million");
+/// let _ = interval.upper;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
     lower: u32,
