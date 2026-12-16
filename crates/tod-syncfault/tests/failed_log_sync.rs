@@ -262,9 +262,9 @@ fn behind_the_second_process(scenario: Scenario, pages: Pages) -> Vec<Reading> {
     vec![case.read("synced", label)]
 }
 
-/// The harness stops the second process before selected main-file writes during close, starting with the
+/// The harness stops the second process before selected main-file writes of a checkpoint, starting with the
 /// second write. The image holds the main files as written beside the logs as synced.
-fn inside_the_close(scenario: Scenario, pages: Pages) -> Vec<Reading> {
+fn inside_the_copy(scenario: Scenario, pages: Pages) -> Vec<Reading> {
     let call = log_sync(scenario);
     let probe = Case::new(scenario.store);
     probe.first(scenario, pages, call);
@@ -273,8 +273,10 @@ fn inside_the_close(scenario: Scenario, pages: Pages) -> Vec<Reading> {
     let copy: Vec<usize> = events
         .lines()
         .filter_map(|line| match fields(line).as_slice() {
-            [_, number, "pwrite", name, _, _, "second: close", _]
-                if !name.ends_with("-wal") && !name.ends_with("-shm") =>
+            [_, number, "pwrite", name, _, _, step, _]
+                if step.starts_with("second: ")
+                    && !name.ends_with("-wal")
+                    && !name.ends_with("-shm") =>
             {
                 number.parse().ok()
             }
@@ -283,7 +285,7 @@ fn inside_the_close(scenario: Scenario, pages: Pages) -> Vec<Reading> {
         .collect();
     assert!(
         copy.len() >= 2,
-        "the close copies two pages or more: {copy:?}"
+        "the second process copies two pages or more: {copy:?}"
     );
     let stride = (copy.len() / 12).max(1);
     let cuts = (1..copy.len()).step_by(stride);
@@ -292,7 +294,7 @@ fn inside_the_close(scenario: Scenario, pages: Pages) -> Vec<Reading> {
         case.first(scenario, pages, call);
         case.second(Some(copy[at]));
         let label = format!(
-            "ahead of write {} of {} of the close's copy",
+            "ahead of write {} of {} of the second process's copy",
             at + 1,
             copy.len()
         );
@@ -398,22 +400,22 @@ scenario!(
     Rest
 );
 scenario!(
-    record_store_opens_inside_the_next_handles_close,
-    inside_the_close,
+    record_store_opens_inside_the_next_handles_copy,
+    inside_the_copy,
     "records-closer",
     "m7",
     Call
 );
 scenario!(
-    spool_opens_inside_the_next_handles_close,
-    inside_the_close,
+    spool_opens_inside_the_next_handles_copy,
+    inside_the_copy,
     "spool-closer",
     "b7",
     Rest
 );
 scenario!(
-    blob_store_keeps_its_puts_inside_the_next_handles_close,
-    inside_the_close,
+    blob_store_keeps_its_puts_inside_the_next_handles_copy,
+    inside_the_copy,
     "blobs-closer",
     "c1:p6",
     Call
