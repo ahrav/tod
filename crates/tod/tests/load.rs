@@ -1,8 +1,10 @@
 #[path = "service/support.rs"]
 mod support;
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
+use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -11,10 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tod::load::{self, Figure, Load, Word};
-use tod_core::records::Timestamp;
+use tod::serve::layout::{Layout, SINK, SPOOL};
+use tod::stores::{BLOBS, RECORDS, Scratch};
+use tod_core::ports::record_store::RecordStore;
+use tod_core::records::{CompartmentId, ScopeId, Timestamp};
 use tod_store_sqlite::HostClock;
 
-use support::{Case, START, words};
+use support::{START, words};
 
 fn binary(words: &[OsString], tmpdir: &Path, cwd: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tod"))
@@ -26,11 +31,132 @@ fn binary(words: &[OsString], tmpdir: &Path, cwd: &Path) -> Output {
         .expect("the binary runs")
 }
 
-fn at_mode(case: &Case, name: &str, mode: u32) -> PathBuf {
-    let dir = case.root().join(name);
-    fs::create_dir(&dir).expect("a new directory");
-    fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
-    dir
+/// `Fixture` is the directory of one case with the names the case recorded under it. `remove` takes each
+/// recorded name away by that name, a file with `remove_file` and a directory with `remove_dir`, the deepest
+/// first, and then the fixture's directory. It lists no directory, so an entry that the case did not record
+/// stays with its content and fails the removal of the directory that holds it.
+struct Fixture {
+    dir: PathBuf,
+    made: (u64, u64),
+    names: RefCell<Vec<(PathBuf, bool)>>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root =
+            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root resolves");
+        let scratch = Scratch::new(&root, name).expect("a new case directory");
+        let dir = scratch.path().to_path_buf();
+        let made = fs::symlink_metadata(&dir).expect("the case directory reads");
+        Self {
+            dir,
+            made: (made.dev(), made.ino()),
+            names: RefCell::default(),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        &self.dir
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::new(&self.dir)
+    }
+
+    /// Records `path` once, as a directory where `dir` is set and as a file otherwise, and returns it.
+    fn keep(&self, path: &Path, dir: bool) -> PathBuf {
+        let mut names = self.names.borrow_mut();
+        if !names.iter().any(|(kept, _)| kept == path) {
+            names.push((path.to_path_buf(), dir));
+        }
+        path.to_path_buf()
+    }
+
+    fn dir(&self, name: &str, mode: u32) -> PathBuf {
+        let dir = self.keep(&self.dir.join(name), true);
+        fs::create_dir(&dir).expect("a new directory");
+        fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
+        dir
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let file = self.keep(&self.dir.join(name), false);
+        fs::write(&file, b"a file").expect("a file of the case");
+        file
+    }
+
+    /// Records an engine's file with its `-wal`, `-shm` and `-journal` names.
+    fn engine(&self, file: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = file.as_os_str().to_owned();
+            name.push(suffix);
+            self.keep(Path::new(&name), false);
+        }
+    }
+
+    /// Records the names that the service's set-up, the service and a load make under `root`: the layout's
+    /// directories, the health file, the sink, the spool's files, the record store's files and the blob files
+    /// of the scope that `records` registers and of the store's scope.
+    fn stores(&self, root: &Path, records: &dyn RecordStore) {
+        let layout = Layout::new(root);
+        let data = layout.data();
+        let (blobs, rows, spool) = (data.join(BLOBS), data.join(RECORDS), data.join(SPOOL));
+        for dir in [&root.join("var"), layout.tod(), data, &blobs, &rows, &spool] {
+            self.keep(dir, true);
+        }
+        let blob = |scope: ScopeId| {
+            let bytes = CompartmentId::of(scope).scope().to_bytes();
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            blobs.join(hex + ".db")
+        };
+        let engines = [
+            blob(support::registered(records)),
+            blob(ScopeId::STORE),
+            rows.join(tod_store_sqlite::FILE_NAME),
+            spool.join(tod_intake_spool::FILE_NAME),
+        ];
+        for engine in &engines {
+            self.engine(engine);
+        }
+        let files = [
+            layout.health(),
+            layout.health_new(),
+            &blobs.join("LAYOUT"),
+            &blobs.join(".new-LAYOUT"),
+            &data.join(SINK),
+            &spool.join(tod_intake_spool::LOCK_FILE),
+        ];
+        for file in files {
+            self.keep(file, false);
+        }
+    }
+
+    /// Removes each recorded name and then the fixture's directory. A recorded file that is absent passes; a
+    /// recorded directory that is absent or holds an entry fails, and the names behind it stay recorded.
+    fn remove(&self) -> io::Result<()> {
+        let found = fs::symlink_metadata(&self.dir)?;
+        if !found.is_dir() || (found.dev(), found.ino()) != self.made {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut names = self.names.borrow_mut();
+        names.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        while let Some((path, dir)) = names.first() {
+            let removed = match dir {
+                true => fs::remove_dir(path),
+                false => fs::remove_file(path),
+            };
+            match removed {
+                Err(error) if *dir || error.kind() != ErrorKind::NotFound => return Err(error),
+                _ => names.remove(0),
+            };
+        }
+        fs::remove_dir(&self.dir)
+    }
+
+    fn finish(self) {
+        let removed = self.remove();
+        removed.unwrap_or_else(|error| panic!("{}: {error}", self.dir.display()));
+    }
 }
 
 fn mode(path: &Path) -> u32 {
@@ -52,12 +178,56 @@ fn store_clock(read: impl Fn(u64) -> u64 + Send + Sync + 'static) -> HostClock {
     Arc::new(move || Timestamp::from_millis(read(reads.fetch_add(1, Ordering::SeqCst))))
 }
 
+mod teardown {
+    use super::*;
+
+    #[test]
+    fn the_teardown_removes_each_recorded_name_and_leaves_an_entry_that_no_case_recorded() {
+        let case = Fixture::new("load-teardown");
+        let recorded = case.dir("recorded", 0o700);
+        let file = case.keep(&recorded.join("file"), false);
+        fs::write(&file, b"recorded").expect("a recorded file");
+        let below = recorded.join("below");
+        let sentinel = below.join("sentinel");
+        fs::create_dir(&below).expect("a directory that the case does not record");
+        fs::write(&sentinel, b"kept").expect("a file that the case does not record");
+        let removed = case.remove();
+        assert_eq!(
+            fs::read(&sentinel).expect("the sentinel reads"),
+            b"kept",
+            "a file below a name that the case did not record keeps its bytes"
+        );
+        assert_eq!(
+            removed.map_err(|error| error.kind()),
+            Err(ErrorKind::DirectoryNotEmpty),
+            "the recorded directory holds the entry and stays"
+        );
+        assert!(
+            fs::symlink_metadata(&file).is_err(),
+            "the recorded file is gone"
+        );
+        let held: Vec<String> = support::listing(&recorded)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(held, ["below"]);
+        case.keep(&sentinel, false);
+        case.keep(&below, true);
+        let root = case.root().to_path_buf();
+        case.finish();
+        assert!(
+            fs::symlink_metadata(&root).is_err(),
+            "the fixture's directory is gone"
+        );
+    }
+}
+
 mod ld_3_one_line_and_status {
     use super::*;
 
     fn measured(load: Load) {
-        let case = Case::new("load-measured");
-        let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
+        let case = Fixture::new("load-measured");
+        let (parent, cwd) = (case.dir("tmp", 0o1777), case.dir("cwd", 0o700));
         let before = (support::listing(&parent), support::listing(&cwd));
         let output = binary(&words(&["load", load.name(), "--json"]), &parent, &cwd);
         let err = String::from_utf8_lossy(&output.stderr);
@@ -98,7 +268,7 @@ mod ld_3_one_line_and_status {
 
     #[test]
     fn growth_over_a_prefix_of_its_mix_prints_empty_figures() {
-        let case = Case::new("load-growth");
+        let case = Fixture::new("load-growth");
         let figures = load::growth(case.root(), 90);
         assert_eq!(figures, Err(Word::Reading));
         assert_eq!(
@@ -328,11 +498,10 @@ mod ld_3_one_line_and_status {
 
     #[test]
     fn a_failed_workload_reads_status_0_with_empty_figures_and_an_error_word() {
-        let case = Case::new("load-failed");
-        let (open, cwd) = (at_mode(&case, "open", 0o777), at_mode(&case, "cwd", 0o700));
-        let sticky = at_mode(&case, "sticky", 0o1777);
-        let file = case.root().join("file");
-        fs::write(&file, b"a file").expect("a file at TMPDIR");
+        let case = Fixture::new("load-failed");
+        let (open, cwd) = (case.dir("open", 0o777), case.dir("cwd", 0o700));
+        let sticky = case.dir("sticky", 0o1777);
+        let file = case.file("file");
         for (load, parent) in [(Load::Recovery, &open), (Load::Burst, &file)] {
             let output = binary(&words(&["load", load.name(), "--json"]), parent, &cwd);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -349,9 +518,9 @@ mod ld_3_one_line_and_status {
             [],
             "a parent that others can change takes no directory"
         );
-        let mut long = at_mode(&case, &"l".repeat(200), 0o700);
+        let mut long = case.dir(&"l".repeat(200), 0o700);
         for name in ["o".repeat(200), "n".repeat(200)] {
-            long = long.join(name);
+            long = case.keep(&long.join(name), true);
             fs::create_dir(&long).expect("a long name");
         }
         fs::set_permissions(&long, Permissions::from_mode(0o1777)).expect("the mode is set");
@@ -373,12 +542,26 @@ mod ld_3_one_line_and_status {
             2,
             "each failed load's directory stays: {left:?}"
         );
+        let mut runs = Vec::new();
         for (name, _) in &left {
-            assert_eq!(mode(&long.join(name)), 0o700, "{name}");
+            let dir = case.keep(&long.join(name), true);
+            assert_eq!(mode(&dir), 0o700, "{name}");
+            let held = support::listing(&dir).into_iter();
+            runs.extend(held.map(|(run, _)| (dir.join(&run), run)));
         }
+        let [(run, name)] = &runs[..] else {
+            panic!(
+                "the burst driver's run directory stays and the recovery load's is empty: {runs:?}"
+            )
+        };
+        assert!(name.starts_with("burst-0-"), "{name}");
+        let spool = case.keep(&case.keep(run, true).join("spool"), true);
+        case.engine(&spool.join(tod_intake_spool::FILE_NAME));
+        case.keep(&spool.join(tod_intake_spool::LOCK_FILE), false);
         let failed = load::within(&sticky, |dir| {
-            fs::create_dir(dir.join("var")).expect("the root's var");
-            fs::write(dir.join("var").join("tod"), b"a file").expect("a file at var/tod");
+            let var = case.keep(&case.keep(dir, true).join("var"), true);
+            fs::create_dir(&var).expect("the root's var");
+            fs::write(case.keep(&var.join("tod"), false), b"a file").expect("a file at var/tod");
             load::concurrent(dir, &load::host_clock())
         });
         assert_eq!(failed, Err(Word::Workload));
@@ -431,11 +614,12 @@ mod ld_4_private_directory {
 
     #[test]
     fn a_failed_run_leaves_one_directory_of_mode_0700_under_a_sticky_parent() {
-        let case = Case::new("load-left");
-        let parent = at_mode(&case, "tmp", 0o1777);
+        let case = Fixture::new("load-left");
+        let parent = case.dir("tmp", 0o1777);
         let before = nanos();
         let failed: Result<(), Word> = load::within(&parent, |dir| {
-            fs::write(dir.join("written"), b"the run's bytes").expect("a file under the directory");
+            let written = case.keep(&case.keep(dir, true).join("written"), false);
+            fs::write(written, b"the run's bytes").expect("a file under the directory");
             Err(Word::Workload)
         });
         let after = nanos();
@@ -461,8 +645,8 @@ mod ld_4_private_directory {
     }
 
     fn under_umask(mask: &str) {
-        let case = Case::new("load-umask");
-        let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
+        let case = Fixture::new("load-umask");
+        let (parent, cwd) = (case.dir("tmp", 0o1777), case.dir("cwd", 0o700));
         let output = Command::new("sh")
             .args(["-c", &format!("umask {mask} && exec \"$0\" \"$@\"")])
             .arg(env!("CARGO_BIN_EXE_tod"))
@@ -497,8 +681,8 @@ mod ld_4_private_directory {
 
     #[test]
     fn a_relative_parent_takes_the_directory_beneath_it() {
-        let case = Case::new("load-relative");
-        let parent = at_mode(&case, "tmp", 0o1777);
+        let case = Fixture::new("load-relative");
+        let parent = case.dir("tmp", 0o1777);
         let cwd = std::env::current_dir().expect("the working directory");
         let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
         let relative = up.join(parent.strip_prefix("/").expect("an absolute parent"));
@@ -519,14 +703,17 @@ mod ld_4_private_directory {
 
     #[test]
     fn a_directory_under_a_set_group_id_parent_holds_mode_0700() {
-        let case = Case::new("load-setgid");
-        let parent = at_mode(&case, "tmp", 0o2700);
+        let case = Fixture::new("load-setgid");
+        let parent = case.dir("tmp", 0o2700);
         assert_eq!(
             mode(&parent),
             0o2700,
             "the parent holds the set-group-id bit"
         );
-        let failed: Result<(), Word> = load::within(&parent, |_| Err(Word::Workload));
+        let failed: Result<(), Word> = load::within(&parent, |dir| {
+            case.keep(dir, true);
+            Err(Word::Workload)
+        });
         assert_eq!(failed, Err(Word::Workload));
         let listed = support::listing(&parent);
         assert_eq!(listed.len(), 1, "{listed:?}");
@@ -536,10 +723,9 @@ mod ld_4_private_directory {
 
     #[test]
     fn a_line_that_cannot_be_written_reads_status_1_and_one_line_on_standard_error() {
-        let case = Case::new("load-unwritten");
-        let cwd = at_mode(&case, "cwd", 0o700);
-        let file = case.root().join("file");
-        fs::write(&file, b"a file").expect("a file at TMPDIR");
+        let case = Fixture::new("load-unwritten");
+        let cwd = case.dir("cwd", 0o700);
+        let file = case.file("file");
         let (read, write) = std::io::pipe().expect("a pipe");
         drop(read);
         let output = Command::new(env!("CARGO_BIN_EXE_tod"))
@@ -560,14 +746,15 @@ mod ld_4_private_directory {
 
     #[test]
     fn a_measured_run_removes_its_directory_by_name_alone() {
-        let case = Case::new("load-removed");
-        let parent = at_mode(&case, "tmp", 0o1777);
+        let case = Fixture::new("load-removed");
+        let parent = case.dir("tmp", 0o1777);
         let made = load::within(&parent, |dir| Ok::<_, Word>(dir.to_path_buf()));
         let made = made.expect("the run measures");
         assert!(made.starts_with(&parent), "{made:?}");
         assert_eq!(support::listing(&parent), [], "the directory is gone");
         let kept = load::within(&parent, |dir| {
-            fs::write(dir.join("kept"), b"kept").expect("a file under the directory");
+            let kept = case.keep(&case.keep(dir, true).join("kept"), false);
+            fs::write(kept, b"kept").expect("a file under the directory");
             Ok::<_, Word>(dir.to_path_buf())
         });
         assert_eq!(
@@ -579,12 +766,11 @@ mod ld_4_private_directory {
         assert_eq!(listed.len(), 1, "{listed:?}");
         let file = parent.join(&listed[0].0).join("kept");
         assert_eq!(fs::read(file).expect("the file reads"), b"kept");
-        let file = case.root().join("file");
-        fs::write(&file, b"a file").expect("a file as the parent");
+        let file = case.file("file");
         let unmade = load::within(&file, |_| -> Result<(), Word> { panic!("no run") });
         assert_eq!(unmade, Err(Word::Directory));
-        let open = at_mode(&case, "open", 0o777);
-        let closed = open.join("closed");
+        let open = case.dir("open", 0o777);
+        let closed = case.keep(&open.join("closed"), true);
         fs::create_dir(&closed).expect("a directory beneath the open one");
         fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("the mode is set");
         let beneath = load::within(&closed, |_| -> Result<(), Word> { panic!("no run") });
@@ -607,7 +793,6 @@ mod ld_5_concurrent_ends_300_runs {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, PoisonError};
-    use tod::serve::layout::{Layout, SPOOL};
     use tod::serve::setup::Opened;
     use tod::serve::wire::{self, Fixed};
     use tod_core::port_error::{PortError, PortErrorKind};
@@ -627,15 +812,16 @@ mod ld_5_concurrent_ends_300_runs {
     use tod_host_os::{OsClock, OsEntropy};
     use tod_intake_spool::IntakeSpool;
 
-    fn set_up(case: &Case) -> support::StoreClock {
+    fn set_up(case: &Fixture) -> support::StoreClock {
         let clock = support::StoreClock::at(START);
-        drop(load::set_up(case.root(), &clock.host()).expect("the service's set-up"));
+        let opened = load::set_up(case.root(), &clock.host()).expect("the service's set-up");
+        case.stores(case.root(), &*opened.records);
         clock
     }
 
     #[test]
     fn concurrent_leaves_300_events_handled_300_tasks_done_and_a_drained_spool() {
-        let case = Case::new("load-concurrent");
+        let case = Fixture::new("load-concurrent");
         let clock = set_up(&case);
         let layout = case.layout();
         let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the spool opens");
@@ -698,7 +884,7 @@ mod ld_5_concurrent_ends_300_runs {
         let ticking: fn(u64) -> u64 = |reads| START + 1_000 + reads;
         let still: fn(u64) -> u64 = |_| START + 1_000;
         for read in [ticking, still] {
-            let case = Case::new("load-paused");
+            let case = Fixture::new("load-paused");
             let clock = set_up(&case);
             support::pause(&case.layout(), &clock);
             let figures = load::concurrent(case.root(), &store_clock(read));
@@ -729,7 +915,7 @@ mod ld_5_concurrent_ends_300_runs {
     fn the_age_follows_the_store_clock_by_its_schedule() {
         let mut ages = Vec::new();
         for (jump_at, by) in [(100, 9_000), (200, 21_250)] {
-            let case = Case::new("load-schedule");
+            let case = Fixture::new("load-schedule");
             let clock = set_up(&case);
             let at = START + 1_000;
             let schedule = store_clock(move |reads| if reads < jump_at { at } else { at + by });
@@ -751,7 +937,7 @@ mod ld_5_concurrent_ends_300_runs {
             ages[0].contains(":9,") && ages[1].contains(":21.25,"),
             "{ages:?}"
         );
-        let case = Case::new("load-still");
+        let case = Fixture::new("load-still");
         let clock = set_up(&case);
         let still = store_clock(|_| START + 1_000);
         let figures = load::concurrent(case.root(), &still);
@@ -767,7 +953,7 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn the_age_is_the_greatest_sample_of_two_jumps() {
-        let case = Case::new("load-two-jumps");
+        let case = Fixture::new("load-two-jumps");
         let clock = set_up(&case);
         let at = START + 1_000;
         let schedule = store_clock(move |reads| match reads {
@@ -781,7 +967,7 @@ mod ld_5_concurrent_ends_300_runs {
         case.finish();
     }
 
-    fn positions(case: &Case) -> (u64, u64) {
+    fn positions(case: &Fixture) -> (u64, u64) {
         let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
         let last = spool
             .last(&support::source())
@@ -794,7 +980,7 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn a_root_that_holds_work_takes_no_append() {
-        let case = Case::new("load-used");
+        let case = Fixture::new("load-used");
         let clock = set_up(&case);
         let ticking = store_clock(|reads| START + 1_000 + reads);
         let ran = load::concurrent(case.root(), &ticking);
@@ -813,7 +999,7 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(positions(&case), before, "no append");
         support::ended(&support::open_records(&case.layout(), &clock), 300);
         case.finish();
-        let case = Case::new("load-events");
+        let case = Fixture::new("load-events");
         let clock = set_up(&case);
         support::pause(&case.layout(), &clock);
         let paused = load::concurrent(case.root(), &store_clock(|reads| START + 1_000 + reads));
@@ -838,7 +1024,7 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(support::tasks(&records).len(), 0);
         drop(records);
         case.finish();
-        let case = Case::new("load-queued");
+        let case = Fixture::new("load-queued");
         let clock = set_up(&case);
         support::append(&case.layout(), &["queued"]);
         let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
@@ -911,12 +1097,13 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn a_last_acknowledgement_that_fails_ends_the_load_as_stalled_and_leaves_its_directory() {
-        let case = Case::new("load-unacked");
-        let parent = at_mode(&case, "tmp", 0o1777);
+        let case = Fixture::new("load-unacked");
+        let parent = case.dir("tmp", 0o1777);
         let (mut root, mut driven) = (PathBuf::new(), None);
         let figures = load::within(&parent, |dir| {
-            let (run, opened) = load::open_on_host(dir)?;
-            root = run.path().to_path_buf();
+            let (run, opened) = load::open_on_host(case.keep(dir, true).as_path())?;
+            root = case.keep(run.path(), true);
+            case.stores(&root, &*opened.records);
             let (figures, refused) = closing(&opened, usize::MAX);
             driven = Some((figures.clone(), refused));
             figures
@@ -953,10 +1140,11 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn a_last_acknowledgement_that_fails_once_and_then_passes_leaves_the_figures() {
-        let case = Case::new("load-acked-later");
+        let case = Fixture::new("load-acked-later");
         let clock = support::StoreClock::at(START);
         let ticking = store_clock(|reads| START + 1_000 + reads);
         let opened = load::set_up(case.root(), &ticking).expect("the service's set-up");
+        case.stores(case.root(), &*opened.records);
         let (figures, refused) = closing(&opened, 1);
         drop(opened);
         assert_eq!(refused, 1, "one acknowledgement failed");
@@ -1015,9 +1203,10 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn runs_that_end_at_their_deadline_over_a_drained_intake_read_stalled_at_the_bound() {
-        let case = Case::new("load-deadline");
+        let case = Fixture::new("load-deadline");
         let clock = support::StoreClock::at(START);
         let opened = load::set_up(case.root(), &clock.host()).expect("the service's set-up");
+        case.stores(case.root(), &*opened.records);
         let fixed = Fixed::default();
         let runner = Arc::new(Expiring {
             runner: fixed.runner.clone(),
@@ -1126,7 +1315,7 @@ mod ld_5_concurrent_ends_300_runs {
     fn a_root_that_a_service_ran_on_is_refused_by_the_read_of_its_cursor_ahead_of_each_scan() {
         let cursor = Call::Get(Key::SourceCursor(support::source()));
         let refused = |ids: &[&str]| {
-            let case = Case::new("load-served");
+            let case = Fixture::new("load-served");
             let clock = support::StoreClock::at(START);
             let serve = || {
                 let wait = support::done_at_first_wait();
@@ -1142,6 +1331,7 @@ mod ld_5_concurrent_ends_300_runs {
             let before = positions(&case);
             assert_eq!(before.0, before.1, "{ids:?}: the spool is drained");
             let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
+            case.stores(case.root(), &*opened.records);
             let (figures, calls) = watched(&opened, false);
             drop(opened);
             assert_eq!(figures, Err(Word::Workload), "{ids:?}");
@@ -1156,7 +1346,23 @@ mod ld_5_concurrent_ends_300_runs {
         };
         refused(&["a", "b", "c"]);
         refused(&[]);
-        let case = Case::new("load-unminted");
+        let case = Fixture::new("load-queued-unscanned");
+        let clock = set_up(&case);
+        support::append(&case.layout(), &["queued"]);
+        let before = positions(&case);
+        assert_eq!(before.0 - before.1, 1, "the spool holds one delivery");
+        let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
+        let (figures, calls) = watched(&opened, false);
+        drop(opened);
+        assert_eq!(figures, Err(Word::Workload), "a queued delivery");
+        assert_eq!(
+            calls,
+            std::slice::from_ref(&cursor),
+            "the spool's positions refuse ahead of each scan"
+        );
+        assert_eq!(positions(&case), before, "a queued delivery: no append");
+        case.finish();
+        let case = Fixture::new("load-unminted");
         let clock = set_up(&case);
         let before = positions(&case);
         let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
@@ -1183,7 +1389,7 @@ mod ld_5_concurrent_ends_300_runs {
         use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
         use tod_core::records::{Budget, Cost, Scope};
 
-        let case = Case::new("load-unread");
+        let case = Fixture::new("load-unread");
         let clock = set_up(&case);
         let records = support::open_records(&case.layout(), &clock);
         let mut row = Scope::store(Timestamp::from_millis(START));
@@ -1211,8 +1417,8 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn a_directory_that_others_can_change_takes_no_run() {
-        let case = Case::new("load-open-dir");
-        let open = at_mode(&case, "open", 0o777);
+        let case = Fixture::new("load-open-dir");
+        let open = case.dir("open", 0o777);
         assert!(matches!(load::open_on_host(&open), Err(Word::Workload)));
         assert_eq!(load::growth(&open, 90), Err(Word::Workload));
         assert_eq!(
@@ -1220,11 +1426,10 @@ mod ld_5_concurrent_ends_300_runs {
             [],
             "a refused directory takes no run"
         );
-        let file = case.root().join("file");
-        fs::write(&file, b"a file").expect("a file as the directory");
+        let file = case.file("file");
         assert_eq!(load::growth(&file, 90), Err(Word::Workload));
         assert!(matches!(load::open_on_host(&file), Err(Word::Workload)));
-        let closed = open.join("closed");
+        let closed = case.keep(&open.join("closed"), true);
         fs::create_dir(&closed).expect("a directory beneath the open one");
         fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("the mode is set");
         assert!(matches!(load::open_on_host(&closed), Err(Word::Workload)));
@@ -1244,9 +1449,10 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn the_store_that_the_binary_opens_reads_the_hosts_clock() {
-        let case = Case::new("load-host-clock");
+        let case = Fixture::new("load-host-clock");
         let now = || tod_store_sqlite::system_clock().as_millis();
-        let (_, opened) = load::open_on_host(case.root()).expect("the set-up");
+        let (run, opened) = load::open_on_host(case.root()).expect("the set-up");
+        case.stores(&case.keep(run.path(), true), &*opened.records);
         let before = now();
         let read = opened.records.now().expect("the store's clock").as_millis();
         let after = now();
@@ -1268,8 +1474,8 @@ mod a3_usage {
             tod::cli::LOAD_USAGE,
             "usage: tod load burst|concurrent|growth|recovery --json"
         );
-        let case = Case::new("load-usage");
-        let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
+        let case = Fixture::new("load-usage");
+        let (parent, cwd) = (case.dir("tmp", 0o1777), case.dir("cwd", 0o700));
         let mut lines = vec![
             words(&["load"]),
             words(&["load", "burst"]),

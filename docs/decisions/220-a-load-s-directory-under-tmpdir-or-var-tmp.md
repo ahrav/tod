@@ -91,3 +91,23 @@ each measured load, an empty parent of mode 0777 after a refused `load recovery`
 under a sticky parent whose path is too long for the record store after a failed `load recovery` and a failed
 `load burst`; in process, one
 more entry at mode 0700 under a parent of mode 1777 after a `load concurrent` whose set-up the case made fail.
+
+The cases of `crates/tod/tests/load.rs` remove what they made by name, as
+`40-each-run-of-a-bench-or-an-on-disk-case-makes-a-scratch-direc.md` asks of an on-disk case, by the decision
+panel's ruling on this pull request. Their fixture, `Fixture` of that file, makes the case's directory with
+`stores::Scratch::new` beneath `CARGO_TARGET_TMPDIR`, records its device and inode, and records each name that
+the case makes: a directory or a file of the case's own, the directory that `load::within` hands the run, a run
+directory of `load::open_on_host`, and for a root of the service's set-up the layout's directories, the health
+file, the sink, the spool's files, the record store's files and the blob files of the registered scope and of
+the store's scope, each engine file with its `-wal`, `-shm` and `-journal` names. The teardown reads the
+case's directory with no link followed, requires the recorded device and inode, and removes each recorded name
+by that name, the deepest first, a file with `fs::remove_file` and a directory with `fs::remove_dir`, and last
+the case's directory; it lists no directory. A recorded file that is absent passes. An entry that no case
+recorded stays with its content, and the removal of the directory that holds it fails the case, which the case
+`the_teardown_removes_each_recorded_name_and_leaves_an_entry_that_no_case_recorded` holds with a file below an
+unrecorded directory. Two names come from a listing that a case reads for its own assertion: the directory
+that a failed load of the built binary leaves, named for the child's process id and a nanosecond reading, and
+the burst driver's run directory inside it. The fixture of the service's cases,
+`crates/tod/tests/service/support.rs`, keeps the removal of
+`216-the-service-s-cases-remove-their-case-directory-whole.md`; the load's cases call that file's other
+helpers and make no case directory through it.

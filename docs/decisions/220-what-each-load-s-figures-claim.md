@@ -40,10 +40,10 @@ of one of them judges the reading itself; `load` passes each reading through the
   `Stepped::Unread`, prints `workload`: the last of its 64 steps in a row with no progress read no store scope
   row. After each step it also reads the oldest pending event of `intake`, whose time is the store's time of
   its take-in, and then the store's clock, and keeps the greatest difference: `oldest_pending_age` is that
-  greatest age in seconds, and the summary's own query time
-  stands inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300
-  events, each `Handled`, and 300 tasks, each `Done`, and 300 steps answered a finished run, in the order of
-  words that `220-the-command-load-its-words-its-statuses-and-its-line.md` gives. The decision panel's ruling
+  greatest age in seconds, and the summary's own query time stands inside it. `runs` is the count of tasks
+  `Done`, and both figures print only where the store holds 300 events, each `Handled`, and 300 tasks, each
+  `Done`, and 300 steps answered a finished run, in the order of words that
+  `220-the-command-load-its-words-its-statuses-and-its-line.md` gives. The decision panel's ruling
   on this pull request withdraws the reading that the store's counts alone condition the print, and this
   sentence replaces it: after its last step, ahead of the figures and of every removal, the load reads the
   spool's acknowledged position of `intake` and its last position, and where either read fails or the two
@@ -67,15 +67,18 @@ of one of them judges the reading itself; `load` passes each reading through the
   empty spool is the spool's base, so a root on which a service or a load stepped once, over an empty spool
   too, is refused by the cursor's read; before this ruling such a root with no event and no task passed. A root
   that the service's set-up made and that no worker stepped on, paused or not, passes, and the scans read its
-  two kinds whole. The check reads the root once, ahead of the append,
+  two kinds whole. The case `a_root_that_a_service_ran_on_is_refused_by_the_read_of_its_cursor_ahead_of_each_scan`
+  holds the order through a record store that keeps its calls: a root on which the service handled three
+  arrivals, a root on which it stepped over an empty spool and a set-up root with one queued delivery are each
+  refused with the cursor's read as the store's one call, and a root that passes shows the cursor's read and
+  then the scan of the events and the scan of the tasks. The check reads the root once, ahead of the append,
   so the figures count the load's own work where the caller of `load::concurrent` holds the root for the load
   alone until it returns, as `load concurrent` does with the directory it makes. The command opens the record
-  store on the host's clock, `load::host_clock`, the system clock, through
-  `load::open_on_host`, which checks the directory it is given, makes a run directory whose name starts
-  `concurrent-` in it and calls `load::set_up` there; the library function `load::concurrent` takes a root that
-  its caller set up and a store clock, so a case pauses the store or moves the clock before it calls.
-  Under the store's pause the step function takes the arrivals in and makes no task, and the load ends with
-  `stalled`.
+  store on the host's clock, `load::host_clock`, the system clock, through `load::open_on_host`, which checks
+  the directory it is given, makes a run directory whose name starts `concurrent-` in it and calls
+  `load::set_up` there; the library function `load::concurrent` takes a root that its caller set up and a
+  store clock, so a case pauses the store or moves the clock before it calls. Under the store's pause the step
+  function takes the arrivals in and makes no task, and the load ends with `stalled`.
 
 The cases of `concurrent`'s age hold that it is read from the store's clock: under two schedules of a store clock
 that stands at one reading and then jumps once, by 9 and by 21.25 seconds, while the first events taken in still

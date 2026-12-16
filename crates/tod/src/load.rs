@@ -375,10 +375,10 @@ mod workloads {
         let mut taken = cursor(records)?.position;
         while finished < ARRIVALS && idle < STALL {
             let stepped = stepper.step();
-            let ended = matches!(&stepped, Stepped::Passed(pass) if pass.did == end);
-            finished += usize::from(ended);
+            let finish = matches!(&stepped, Stepped::Passed(pass) if pass.did == end);
+            finished += usize::from(finish);
             let at = cursor(records)?.position;
-            idle = if ended || at > taken { 0 } else { idle + 1 };
+            idle = if finish || at > taken { 0 } else { idle + 1 };
             taken = at;
             unread = stepped == Stepped::Unread;
             let summary = records.pending_event_summary(&source);
