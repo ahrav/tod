@@ -849,21 +849,34 @@ mod tests {
 
     #[test]
     fn a_reply_fits_one_frame_up_to_the_encoded_bound() {
-        let encoded = |len: usize| {
-            let reply = RunReply::Model(vec![0; len]);
-            let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
-            (reply, bytes.len())
+        let model = |len: usize| RunReply::Model(vec![0; len]);
+        let context = |len: usize| {
+            let versions = vec![GoalVersion::INITIAL; len];
+            RunReply::WakeContext(WakeContext::new(task(), versions, vec![], vec![], vec![]))
         };
-        let envelope = encoded(MAX_FRAME_BODY_LEN).1 - MAX_FRAME_BODY_LEN;
-        let payload = MAX_FRAME_BODY_LEN - envelope;
-        let ends = [
-            (payload, MAX_FRAME_BODY_LEN, true),
-            (payload + 1, MAX_FRAME_BODY_LEN + 1, false),
-        ];
-        for (len, want, fits) in ends {
-            let (reply, bytes) = encoded(len);
-            assert_eq!(bytes, want, "the encoder's bytes of a payload of {len}");
-            assert_eq!(reply.fits_one_frame(), fits, "{bytes} encoded bytes");
+        let replies: [(&str, &dyn Fn(usize) -> RunReply); 2] =
+            [("a model reply", &model), ("a wake context", &context)];
+        for (name, reply_of) in replies {
+            let encoded = |len: usize| {
+                let reply = reply_of(len);
+                let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+                (reply, bytes.len())
+            };
+            let envelope = encoded(MAX_FRAME_BODY_LEN).1 - MAX_FRAME_BODY_LEN;
+            let payload = MAX_FRAME_BODY_LEN - envelope;
+            let ends = [
+                (payload, MAX_FRAME_BODY_LEN, true),
+                (payload + 1, MAX_FRAME_BODY_LEN + 1, false),
+            ];
+            for (len, want, fits) in ends {
+                let (reply, bytes) = encoded(len);
+                assert_eq!(bytes, want, "the encoder's bytes of {name} of {len}");
+                assert_eq!(
+                    reply.fits_one_frame(),
+                    fits,
+                    "{bytes} encoded bytes of {name}"
+                );
+            }
         }
         let mut later = task();
         later.schema_version = SchemaVersion::new(2).expect("a version");

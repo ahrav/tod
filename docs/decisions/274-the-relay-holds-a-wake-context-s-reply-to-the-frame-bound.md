@@ -80,10 +80,12 @@ The sentences this entry narrows, from `84-the-relay-s-cases-also-observe-a-cont
 
 The cases. `run::tests::a_reply_fits_one_frame_up_to_the_encoded_bound` in `crates/tod-core/src/run.rs` sizes a
 model reply's payload from the encoder's own bytes so that its encoded form is exactly `MAX_FRAME_BODY_LEN`
-bytes, where the function answers `true`, and one byte longer, where it answers `false`, and holds a reply that
-fails to encode as `false`; it ties the function's count to the encoder's bytes at the bound. It also holds
+bytes, where the function answers `true`, and one byte longer, where it answers `false`. It does the same for a
+wake context reply, sized by the count of its goal versions, each one byte in the encoder's form, so the function
+is held at the byte for the reply that the relay asks it about. It holds a reply that fails to encode as `false`;
+it ties the function's count to the encoder's bytes at the bound. It also holds
 `FrameRoom` itself at a room of 3 bytes: a write of 2 bytes is taken, a second write of 2 bytes is refused whole,
-one byte is taken and the next byte is refused. The model reply crosses the bound by single-byte writes, and
+one byte is taken and the next byte is refused. Both replies cross the bound by single-byte writes, and
 that direct leg holds a refused write of more than one byte.
 `acceptance::p5::wake_context_whose_reply_passes_the_frame_bound_is_too_large` in
 `crates/tod-kernel/tests/acceptance_p5_takeover.rs` stores operations and waits so that the stored sum stands
