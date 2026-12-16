@@ -27,13 +27,20 @@ of one of them judges the reading itself; `load` passes each reading through the
   (`load::KIND`) and no subject, task or correlation id, and appends them to the spool of a root that the
   service's set-up made with the empty publish set. It then steps the service's step function,
   `serve::run::Stepper::step`, over the service's ports, which `serve::wire::service_ports` builds, and the
-  fixed peer's runner, from which `serve::run::Stepper::new` builds the worker. It steps until 300 steps answered a finished run, or
-  until 64 steps in a row answered idle by `Stepped::idle`: a paused take-in that stored nothing, an unread row,
-  an idle or a quiet pass. 64 (`load::STALL`) is a working figure, which a later decision replaces where a
-  reading needs another. A load whose last step answered an unread row, `Stepped::Unread`, prints `workload`:
-  the last of its 64 idle steps in a row read no store scope row. After each step it reads the oldest pending
-  event of `intake`, whose time is the store's time of its take-in, and then the store's clock, and keeps the
-  greatest difference: `oldest_pending_age` is that greatest age in seconds, and the summary's own query time
+  fixed peer's runner, from which `serve::run::Stepper::new` builds the worker. It steps until 300 steps
+  answered a finished run, or until 64 steps in a row made no progress. A step makes progress where the stored
+  cursor of `intake` stands at a later position than it stood after the step before, or where the step
+  answered a run that finished, `EndCause::Finished`; the load reads the cursor's position ahead of the first
+  step and after each step. By the decision panel's ruling on this pull request this rule replaces the count
+  by `Stepped::idle`, under which a claim, a start and a run that ended at its deadline each reset the streak,
+  so that runs that ended at their deadline again and again over a drained intake stepped on until the restart
+  bound of `claim` held every task. A take-in that consumes duplicates alone moves the cursor and is progress;
+  a paused take-in is progress while it moves the cursor. 64 (`load::STALL`) is a working figure, which a
+  later decision replaces where a reading needs another. A load whose last step answered an unread row,
+  `Stepped::Unread`, prints `workload`: the last of its 64 steps in a row with no progress read no store scope
+  row. After each step it also reads the oldest pending event of `intake`, whose time is the store's time of
+  its take-in, and then the store's clock, and keeps the greatest difference: `oldest_pending_age` is that
+  greatest age in seconds, and the summary's own query time
   stands inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300
   events, each `Handled`, and 300 tasks, each `Done`, and 300 steps answered a finished run, in the order of
   words that `220-the-command-load-its-words-its-statuses-and-its-line.md` gives. The decision panel's ruling
@@ -72,9 +79,14 @@ above zero reads 9 there. On the binary's path the store's clock is the greatest
 store's high-water mark. A forward step of the system's time during the run raises the age by up to its size,
 and by nothing while the system's time stays below the mark; a backward step holds the clock at its mark, so the
 age reads low by up to the step's size; a hold over every sample gives an age of 0, which prints `reading` with
-the directory left. No check compares the age with the elapsed time of the run. No case holds the count of 64
-or the reset of the idle streak after a step that is not idle; the cases hold the words the bound ends with,
-`stalled` under the pause and `workload` on a store row that stays unread.
+the directory left. No check compares the age with the elapsed time of the run. The case
+`runs_that_end_at_their_deadline_over_a_drained_intake_read_stalled_at_the_bound` holds the streak: its runner
+moves the store's clock past each run's deadline at the run's start, so each run takes three steps, a claim, a
+start and an end at the deadline. The take-in of step 13 is the last that moves the cursor, the load prints
+`stalled` after 64 further steps, and the case counts 26 runs started and 26 tasks `Running`, which the bounds
+64 and 65 give and no other. Under the count by `Stepped::idle` the same case starts 2,400 runs, eight for
+each task. No case holds a take-in of duplicates alone. The cases of the pause and of a store row that stays
+unread hold the words `stalled` and `workload`.
 
 Each figure holds for one run of its workload on the host and the disk the command runs on. `concurrent`'s figures
 hold for one worker in one process over a spool that holds the 300 arrivals before the first step; its age counts

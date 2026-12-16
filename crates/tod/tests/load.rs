@@ -611,10 +611,13 @@ mod ld_5_concurrent_ends_300_runs {
     use tod::serve::wire::{self, Fixed};
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::runner::{RunPoll, Runner, Submitted};
     use tod_core::ports::wiring::Ports;
     use tod_core::records::{
-        ContentHash, DeliveryId, DeliveryKey, EventStatus, Position, SourceId,
+        ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventStatus, Position, SourceId,
+        TaskId, TaskState,
     };
+    use tod_core::run::RunReply;
     use tod_host_os::{OsClock, OsEntropy};
     use tod_intake_spool::IntakeSpool;
 
@@ -964,6 +967,81 @@ mod ld_5_concurrent_ends_300_runs {
             "a later acknowledgement drained the spool"
         );
         support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
+    }
+
+    /// `Expiring` passes each call to `runner`. After each submit that `runner` accepts, it counts the submit in
+    /// `started` and moves the store's clock forward by the deadline of a run.
+    struct Expiring {
+        runner: Arc<dyn Runner>,
+        clock: support::StoreClock,
+        started: AtomicUsize,
+    }
+
+    impl Runner for Expiring {
+        fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
+            let answer = self.runner.submit(run, task);
+            if answer.is_ok() {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.clock.advance(tod::serve::run::LIMITS.deadline_ms);
+            }
+            answer
+        }
+
+        fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
+            self.runner.poll(run, task)
+        }
+
+        fn answer(
+            &self,
+            run: CorrelationId,
+            task: TaskId,
+            seq: u64,
+            reply: RunReply,
+        ) -> Result<(), PortError> {
+            self.runner.answer(run, task, seq, reply)
+        }
+
+        fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
+            self.runner.stop(run, task)
+        }
+    }
+
+    #[test]
+    fn runs_that_end_at_their_deadline_over_a_drained_intake_read_stalled_at_the_bound() {
+        let case = Case::new("load-deadline");
+        let clock = support::StoreClock::at(START);
+        let opened = load::set_up(case.root(), &clock.host()).expect("the service's set-up");
+        let fixed = Fixed::default();
+        let runner = Arc::new(Expiring {
+            runner: fixed.runner.clone(),
+            clock: clock.clone(),
+            started: AtomicUsize::new(0),
+        });
+        let figures = load::drive(&opened, host_ports(&opened, &fixed), runner.clone());
+        drop(opened);
+        assert_eq!(figures, Err(Word::Stalled));
+        let moved = 3 * (load::ARRIVALS.div_ceil(tod::serve::run::PAGE.get()) - 1) + 1;
+        let steps = moved + load::STALL;
+        assert_eq!(
+            runner.started.load(Ordering::SeqCst),
+            (steps + 1) / 3,
+            "a run takes three steps, a claim, a start and an end at its deadline; the take-in of step {moved} \
+             is the last that moves the cursor, and {} steps follow it",
+            load::STALL
+        );
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(support::events(&records).len(), 300);
+        let tasks = support::tasks(&records);
+        let running = tasks.iter().filter(|task| task.state == TaskState::Running);
+        assert_eq!(running.count(), steps.div_ceil(3), "the claims: {tasks:?}");
+        assert!(
+            tasks.iter().all(|task| task.state != TaskState::Done),
+            "no run finished: {tasks:?}"
+        );
+        drop(records);
+        let (last, acked) = positions(&case);
+        assert_eq!(acked, last, "the intake is drained");
         case.finish();
     }
 

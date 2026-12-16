@@ -146,7 +146,7 @@ mod workloads {
     use tod_core::ports::runner::Runner;
     use tod_core::ports::wiring::Ports;
     use tod_core::records::{
-        CompartmentId, DeliveryKey, EventKind, EventStatus, Key, ScopeId, TaskState,
+        CompartmentId, DeliveryKey, EventKind, EventStatus, Key, ScopeId, SourceCursor, TaskState,
     };
     use tod_host_os::{OsClock, OsEntropy};
     use tod_kernel::{EndCause, PassKind};
@@ -300,18 +300,20 @@ mod workloads {
 
     fn concurrent_in(dir: &Path) -> Result<Vec<Figure>, Word> {
         let (run, opened) = open_on_host(dir)?;
-        let key = Key::SourceCursor(setup::source());
-        let Ok(Some(Record::SourceCursor(cursor))) = opened
-            .records
-            .get(&key)
-            .map(|row| row.map(Versioned::into_record))
-        else {
-            return Err(Word::Workload);
-        };
+        let cursor = cursor(&*opened.records)?;
         let figures = steps(&opened)?;
         drop(opened);
         removed(&run, cursor.compartment).map_err(|_| Word::Workload)?;
         Ok(figures)
+    }
+
+    /// `cursor` returns the stored cursor of `setup::source()`, and `Workload` for a failed read or another row.
+    fn cursor(records: &dyn RecordStore) -> Result<SourceCursor, Word> {
+        let row = records.get(&Key::SourceCursor(setup::source()));
+        match row.map(|row| row.map(Versioned::into_record)) {
+            Ok(Some(Record::SourceCursor(cursor))) => Ok(cursor),
+            _ => Err(Word::Workload),
+        }
     }
 
     fn append(opened: &Opened) -> Result<(), Word> {
@@ -368,10 +370,14 @@ mod workloads {
         let records = &*opened.records;
         let (mut finished, mut idle, mut oldest) = (0, 0, 0);
         let (end, mut unread) = (PassKind::Ended(EndCause::Finished), false);
+        let mut taken = cursor(records)?.position;
         while finished < ARRIVALS && idle < STALL {
             let stepped = stepper.step();
-            finished += usize::from(matches!(&stepped, Stepped::Passed(pass) if pass.did == end));
-            idle = if stepped.idle() { idle + 1 } else { 0 };
+            let ended = matches!(&stepped, Stepped::Passed(pass) if pass.did == end);
+            finished += usize::from(ended);
+            let at = cursor(records)?.position;
+            idle = if ended || at > taken { 0 } else { idle + 1 };
+            taken = at;
             unread = stepped == Stepped::Unread;
             let summary = records.pending_event_summary(&source);
             let pending = summary.map_err(|_| Word::Workload)?.oldest();
