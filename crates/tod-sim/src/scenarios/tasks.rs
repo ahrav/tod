@@ -98,6 +98,9 @@ pub fn cases() -> Vec<Case> {
 }
 
 #[cfg(test)]
+mod claims;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex, Weak};
