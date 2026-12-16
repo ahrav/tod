@@ -74,7 +74,7 @@ ahead of the pass in the first leg and left open in the second, plus the reads o
 or blob put of its own; `jobs` reads the call note of each open wait, so each twin holds the wait in the state
 that `jobs` finds in its leg. Each leg also asserts that the pass drew from the worker's entropy as often as its
 twin, the two ids and none for the repeat: both fixtures hold the same stream, and their next draws are equal.
-`acceptance::p5::waking_read_contended_eight_times_ends_the_wake` has two legs and one more fixture. In the first
+`acceptance::p5::waking_read_contended_eight_times_ends_the_wake` has two retry legs and two error fixtures. In the first
 leg another handle puts the task's row behind the first read of it by each call of the worker's own
 `wake_context`, eight times: the pass answers `Ended(NotStarted)` after 16 reads of the row. In the second leg the
 put lands behind the second read of the row by each call of `begin_run`, the read of its inner `wake_context`,
@@ -86,7 +86,9 @@ fixture that made the claim pass alone, and that a later pass starts the run onc
 millisecond past its expiry. The third fixture fails `begin_run`'s lease read, its first read of the task's row,
 as `Unavailable`: the pass answers `Ended(NotStarted)` after 3 reads of the row and one fault, with no run
 submitted and the store equal, so an answer of `begin_run` other than `Contended` ends its repeat at that call.
-What no case observes: a `Contended` answer of `begin_run` behind its own checkpoint write, the reads of a repeat
-behind a moved scope or on a larger context, and a `Contended` answer of `reconcile_task`, which the pass calls
-once. The landed case `acceptance::p5::failed_waking_read_ends_the_wake` holds that a failed read of the worker's
+The fourth fixture forces all eight outcome commits of `reconcile_task` to conflict. The wake ends `NotStarted`
+after eight commit attempts, with the operation still `Dispatched` and no run submitted.
+No case observes a `Contended` answer of `begin_run` after its checkpoint write or counts the reads of a repeat
+behind a moved scope or on a larger context. The landed case `acceptance::p5::failed_waking_read_ends_the_wake`
+holds that a failed read of the worker's
 own `wake_context` ends the wake with no repeat.

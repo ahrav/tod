@@ -26,8 +26,9 @@ child dies.
   write that the child does not read.
 - Nothing rests on `Ok` beyond acceptance. The worker makes one call of `answer` in its running pass
   (`crates/tod-kernel/src/worker/mod.rs`): behind a committed park or finish it drops the call's result and ends
-  the run; an error ends the run as `AnswerFailed`; and `Ok` lets the pass answer `Relayed`. The verb has
-  committed before the call, and an accepted reply that is lost shows as an ended run at the next `poll`, which
+  the run; an error ends the run as `AnswerFailed`; and `Ok` lets the pass answer `Relayed`. A successful park
+  or finish commits before `answer`; a `WakeContext` read makes no commit. An accepted reply lost when the run
+  ends shows as an ended run at the next `poll`, which
   leaves the task `Running` as a failed answer does.
 - What stands: the port's next sentence ("While the run lives, a repeat under a number that already has an
   accepted answer returns `Ok` and delivers nothing."); the port's conformance suite, which reads one delivery in
