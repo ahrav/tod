@@ -309,7 +309,7 @@ mod acceptance {
 
             #[test]
             fn the_memory_condition_is_a_function_of_the_word_and_the_file() {
-                let held: &[u8] = b"[\"build 7 of atlas failed\"]";
+                let (held, empty): (&[u8], &[u8]) = (b"[\"build 7 of atlas failed\"]", b"");
                 let rows = [
                     (Memory::Reset, None, Condition::Reset),
                     (
@@ -323,6 +323,17 @@ mod acceptance {
                         Condition::Updating(Some(held.to_vec())),
                     ),
                     (Memory::Frozen, None, Condition::Frozen(None)),
+                    (Memory::Updating, None, Condition::Updating(None)),
+                    (
+                        Memory::Frozen,
+                        Some(empty),
+                        Condition::Frozen(Some(Vec::new())),
+                    ),
+                    (
+                        Memory::Updating,
+                        Some(empty),
+                        Condition::Updating(Some(Vec::new())),
+                    ),
                     (Memory::Reset, Some(held), Condition::Reset),
                 ];
                 let case = sound("a-0");
