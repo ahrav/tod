@@ -20,6 +20,11 @@
 //! the process ends, ahead of the call with `SYNCFAULT_SIDE` set to `ahead` and behind it otherwise, so the
 //! shadow directory holds the image of a power loss at that instant.
 //!
+//! With `SYNCFAULT_BEFORE` and `SYNCFAULT_AFTER` set, those two programs run around sync call
+//! `SYNCFAULT_FAIL`, which then returns the kernel's own answer. With `SYNCFAULT_AROUND` set to `truncate`,
+//! they run around the first truncation of a main file behind sync call `SYNCFAULT_FAIL` instead: the
+//! truncation a checkpoint makes between its copy and its sync of the main file.
+//!
 //! The gate stops one thread inside one call. `hold.arm` of the shadow directory names a thread id and a
 //! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
 //! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. The
@@ -65,6 +70,9 @@ struct Config {
     /// When set, `around` disables failure injection. Its programs bracket call `fail`, which returns the
     /// kernel's result when `kernel` is true and 0 otherwise.
     around: Option<(PathBuf, PathBuf)>,
+    /// When `truncation` is true, the programs of `around` bracket the first truncation of a main file
+    /// behind call `fail`, and no sync call.
+    truncation: bool,
     page: u64,
 }
 
@@ -90,6 +98,7 @@ fn load() -> Option<Config> {
         crash: text("SYNCFAULT_EXIT") == "crash",
         kernel: text("SYNCFAULT_KERNEL") != "skip",
         rest: text("SYNCFAULT_SHAPE") == "rest",
+        truncation: text("SYNCFAULT_AROUND") == "truncate",
         skip: text("SYNCFAULT_SKIP").parse().unwrap_or(0),
         cut: text("SYNCFAULT_CUT").parse().unwrap_or(0),
         ahead: text("SYNCFAULT_SIDE") == "ahead",
@@ -323,7 +332,8 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
             record("CUT ahead");
             unsafe { libc::_exit(0) };
         }
-        let around = config.around.as_ref().filter(|_| number == config.fail);
+        let around = config.around.as_ref();
+        let around = around.filter(|_| number == config.fail && !config.truncation);
         let failed = config.around.is_none()
             && (number == config.fail || (config.rest && config.fail > 0 && number > config.fail));
         let skipped = !failed && number == config.skip;
@@ -552,13 +562,49 @@ fn truncated(done: c_int, fd: c_int, length: off_t) -> c_int {
     done
 }
 
+static BRACKETED: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs `call`, the truncation of `fd`, between the two programs of `around` where this is the first
+/// truncation of a main file behind sync call `fail`, and logs the kernel's answer.
+fn bracketed(fd: c_int, call: impl FnOnce() -> c_int) -> c_int {
+    let chosen = track(|config| {
+        let (before, after) = config.around.as_ref().filter(|_| config.truncation)?;
+        let name = descriptor_name(fd);
+        let main = !name.ends_with("-wal") && !name.ends_with("-journal");
+        let due = CALLS.load(Ordering::SeqCst) == config.fail && main;
+        let first = due && matches!(config.fid_of_fd(fd), Some((_, false)));
+        (first && BRACKETED.swap(1, Ordering::SeqCst) == 0).then(|| (before.clone(), after.clone()))
+    });
+    let Some((before, after)) = chosen.flatten() else {
+        return call();
+    };
+    run(&before);
+    let done = call();
+    let errno = unsafe { *libc::__errno_location() };
+    run(&after);
+    track(|config| {
+        let result = if done == 0 {
+            "ok"
+        } else {
+            "FAIL by the kernel"
+        };
+        let (name, step) = (descriptor_name(fd), config.step());
+        config.append(
+            "sync.log",
+            &format!("-\tftruncate\tfile\t{name}\t{step}\t{result}\n"),
+        );
+    });
+    unsafe { *libc::__errno_location() = errno };
+    done
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
     truncated(
-        {
+        bracketed(fd, || {
             let call = real!("ftruncate", Truncate);
             unsafe { call(fd, length) }
-        },
+        }),
         fd,
         length,
     )
@@ -567,10 +613,10 @@ pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
     truncated(
-        {
+        bracketed(fd, || {
             let call = real!("ftruncate64", Truncate);
             unsafe { call(fd, length) }
-        },
+        }),
         fd,
         length,
     )
