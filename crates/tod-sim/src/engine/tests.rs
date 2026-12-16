@@ -481,97 +481,143 @@ fn a_check_that_fails_inside_a_nested_step_ends_the_run() {
     stops_at_the_failure(&first, seed);
 }
 
-#[test]
-fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
+/// What one run of the nested step's scenario saw.
+struct NestedStep {
+    failure: Option<FailureId>,
+    /// The snapshots the nested step and the outer role took, in that order.
+    snapshots: Vec<tod_core::predicates::Snapshot>,
+    /// The last port call ahead of the nested step: the outer call it runs inside.
+    host: Option<(SlotId, Method)>,
+    /// Whether the read fault the nested step armed stands behind the outer verb.
+    armed: Option<bool>,
+}
+
+/// Slot 0 runs one `intake`; slot 1's step, nested inside it, takes a snapshot, arms a read fault and, with
+/// `fail`, fails.
+fn nested_step(seed: u64, fail: bool) -> NestedStep {
     use tod_core::ports::intake::Intake;
     use tod_core::records::Position;
 
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let inside = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(Mutex::new(None));
+    let (mark, behind) = (Arc::clone(&inside), Arc::clone(&snapshots));
+    let left = Arc::clone(&armed);
+    let outer = script(move |ctx| {
+        if !hold(&behind, "snapshots").is_empty() {
+            return Ok(Did::Idle);
+        }
+        mark.store(true, Ordering::Relaxed);
+        let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        mark.store(false, Ordering::Relaxed);
+        let mut held = hold(&behind, "snapshots");
+        if !held.is_empty() {
+            held.push(ctx.world().snapshot());
+            let intake = ctx.world().host().intake();
+            let read = intake.read(&source(0), Position::START, 1);
+            *hold(&left, "armed") = Some(read.is_err());
+        }
+        Ok(if polled.is_ok() {
+            Did::Acted
+        } else {
+            Did::Idle
+        })
+    });
+    let calls: Arc<Mutex<Vec<(SlotId, Method)>>> = Arc::default();
+    let host = Arc::new(Mutex::new(None));
+    let (at_failure, made) = (Arc::clone(&snapshots), Arc::clone(&calls));
+    let hosted = Arc::clone(&host);
+    let nested = script(move |ctx| {
+        if !inside.load(Ordering::Relaxed) || !hold(&at_failure, "snapshots").is_empty() {
+            return Ok(Did::Idle);
+        }
+        *hold(&hosted, "host") = hold(&made, "calls").last().copied();
+        hold(&at_failure, "snapshots").push(ctx.world().snapshot());
+        // Only an adapter read consumes this fault; snapshots leave it armed.
+        ctx.world().host().intake().fail_next_reads(&source(0), 1);
+        if !fail {
+            return Ok(Did::Idle);
+        }
+        Err(crate::report::Failure {
+            id: FailureId::UnclassifiedError,
+            detail: "failure inside intake".to_owned(),
+        })
+    });
+    let case = scenario(vec![vec![outer], vec![nested]], arrivals(4));
+    let hooks = Hooks {
+        forced: Some(Box::new(move |slot, call: &Call| {
+            hold(&calls, "calls").push((slot, call.method));
+            None
+        })),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(case, CASE, seed, Oracle::On, hooks);
+    NestedStep {
+        failure: report.failure.map(|f| f.id),
+        snapshots: std::mem::take(&mut *hold(&snapshots, "snapshots")),
+        host: *hold(&host, "host"),
+        armed: *hold(&armed, "armed"),
+    }
+}
+
+/// The assertions of one nested step that ran inside the outer call `hosting`.
+fn judge_nested_step(seed: u64, hosting: Method, fail: bool, seen: &NestedStep) {
+    assert_eq!(
+        seen.failure,
+        fail.then_some(FailureId::UnclassifiedError),
+        "seed {seed}"
+    );
+    let [at_failure, after_outer] = seen.snapshots.as_slice() else {
+        panic!("seed {seed}: expected snapshots inside and after the outer call");
+    };
+    assert_eq!(
+        at_failure == after_outer,
+        fail,
+        "seed {seed}: nested failure = {fail}"
+    );
+    assert_eq!(
+        seen.host,
+        Some((SlotId(0), hosting)),
+        "seed {seed}: the outer call that the nested step runs inside"
+    );
+    assert_eq!(
+        seen.armed,
+        Some(fail || hosting != Method::Read),
+        "seed {seed}, nested failure = {fail}: whether the read fault armed inside the outer call \
+         stands behind the outer verb"
+    );
+}
+
+#[test]
+fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
     for (seed, hosting, fail) in [
         (1, Method::Commit, false),
         (1, Method::Commit, true),
         (54, Method::Read, false),
         (54, Method::Read, true),
     ] {
-        let snapshots = Arc::new(Mutex::new(Vec::new()));
-        let inside = Arc::new(AtomicBool::new(false));
-        let armed = Arc::new(Mutex::new(None));
-        let (mark, behind) = (Arc::clone(&inside), Arc::clone(&snapshots));
-        let left = Arc::clone(&armed);
-        let outer = script(move |ctx| {
-            if !hold(&behind, "snapshots").is_empty() {
-                return Ok(Did::Idle);
-            }
-            mark.store(true, Ordering::Relaxed);
-            let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
-                kernel.intake(&source(0), 1)
-            });
-            mark.store(false, Ordering::Relaxed);
-            let mut held = hold(&behind, "snapshots");
-            if !held.is_empty() {
-                held.push(ctx.world().snapshot());
-                let intake = ctx.world().host().intake();
-                let read = intake.read(&source(0), Position::START, 1);
-                *hold(&left, "armed") = Some(read.is_err());
-            }
-            Ok(if polled.is_ok() {
-                Did::Acted
-            } else {
-                Did::Idle
-            })
-        });
-        let calls: Arc<Mutex<Vec<(SlotId, Method)>>> = Arc::default();
-        let host = Arc::new(Mutex::new(None));
-        let (at_failure, made) = (Arc::clone(&snapshots), Arc::clone(&calls));
-        let hosted = Arc::clone(&host);
-        let nested = script(move |ctx| {
-            if !inside.load(Ordering::Relaxed) || !hold(&at_failure, "snapshots").is_empty() {
-                return Ok(Did::Idle);
-            }
-            *hold(&hosted, "host") = hold(&made, "calls").last().copied();
-            hold(&at_failure, "snapshots").push(ctx.world().snapshot());
-            // Only an adapter read consumes this fault; snapshots leave it armed.
-            ctx.world().host().intake().fail_next_reads(&source(0), 1);
-            if !fail {
-                return Ok(Did::Idle);
-            }
-            Err(crate::report::Failure {
-                id: FailureId::UnclassifiedError,
-                detail: "failure inside intake".to_owned(),
-            })
-        });
-        let case = scenario(vec![vec![outer], vec![nested]], arrivals(4));
-        let hooks = Hooks {
-            forced: Some(Box::new(move |slot, call: &Call| {
-                hold(&calls, "calls").push((slot, call.method));
-                None
-            })),
-            ..Hooks::default()
+        judge_nested_step(seed, hosting, fail, &nested_step(seed, fail));
+    }
+}
+
+/// The search form of `a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter`. The premise,
+/// for the commit and for the read of slot 0's `intake`: a passing run whose nested step runs inside that call.
+#[test]
+fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter_at_a_searched_seed() {
+    const SEARCH_BOUND: u64 = 4096;
+    for hosting in [Method::Commit, Method::Read] {
+        let hosted = |seed: u64| {
+            let seen = nested_step(seed, false);
+            // At some seeds the scenario ends with an arrival unpushed; such a run reaches no premise.
+            (seen.failure.is_none() && seen.host == Some((SlotId(0), hosting))).then_some(())
         };
-        let (report, _) = execute(case, CASE, seed, Oracle::On, hooks);
-        let held = hold(&snapshots, "snapshots");
-        assert_eq!(
-            report.failure.map(|f| f.id),
-            fail.then_some(FailureId::UnclassifiedError)
-        );
-        let [at_failure, after_outer] = held.as_slice() else {
-            panic!("seed {seed}: expected snapshots inside and after the outer call");
-        };
-        assert_eq!(
-            at_failure == after_outer,
-            fail,
-            "seed {seed}: nested failure = {fail}"
-        );
-        assert_eq!(
-            *hold(&host, "host"),
-            Some((SlotId(0), hosting)),
-            "seed {seed}: the outer call that the nested step runs inside"
-        );
-        assert_eq!(
-            *hold(&armed, "armed"),
-            Some(fail || hosting != Method::Read),
-            "seed {seed}, nested failure = {fail}: whether the read fault armed inside the outer call \
-             stands behind the outer verb"
-        );
+        let premise = format!("slot 1's step nests inside slot 0's {hosting:?}");
+        let (seed, ()) = crate::search::first_seed(0..SEARCH_BOUND, &premise, hosted);
+        for fail in [false, true] {
+            judge_nested_step(seed, hosting, fail, &nested_step(seed, fail));
+        }
     }
 }
 
@@ -2662,6 +2708,67 @@ fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_ex
         "the new holder finishes the task"
     );
     assert_eq!(report.premises.get("end_work"), Some(&1));
+}
+
+/// The search form of `a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry`.
+/// The premise: slot 1's claim applied under an apply-and-fail grant and returned no lease, the fault plan
+/// moved the store clock onto the stored expiry, and the liveness phase starts at that expiry with one task
+/// and no wait.
+#[test]
+fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry_at_a_searched_seed()
+ {
+    use crate::faults::{ANSWERED, KIND_MOVE};
+    const SEARCH_BOUND: u64 = 16_384;
+    let lost_onto_expiry = |seed: u64| {
+        let (scenario, seen) = lost_claim_scenario();
+        let report = run(scenario, CASE, seed, Oracle::On);
+        let seen = std::mem::take(&mut *hold(&seen, "seen"));
+        let (slot, _, _, expiry) = seen.lost?;
+        let records = report.trace.records();
+        let apply_and_fail = (ANSWERED << 48) | 1;
+        let granted = |d: &crate::report::Decision| {
+            d.kind == KIND_GRANT && d.slot == 1 && d.value == apply_and_fail
+        };
+        let onto =
+            |d: &crate::report::Decision| d.kind == KIND_MOVE && d.value == expiry.as_millis();
+        let reached = report.failure.is_none()
+            && slot == 1
+            && records.iter().any(granted)
+            && records.iter().any(onto)
+            && seen.first_liveness_step == Some((expiry, 1, 0));
+        reached.then_some((report, seen))
+    };
+    let premise =
+        "a claim whose reply is lost, with the store clock moved onto its expiry at the stop";
+    let cohort = (2..SEARCH_BOUND).step_by(8);
+    let (seed, (report, seen)) = crate::search::first_seed(cohort, premise, lost_onto_expiry);
+    passed(&report);
+    let (_, holder, token, expiry) = seen.lost.expect("the premise");
+    assert_eq!(
+        clock_moves(&report),
+        [expiry.as_millis() + 1],
+        "seed {seed}: one move, one millisecond past the expiry: {}",
+        report.line()
+    );
+    let [(claimer, worker, next, at)] = seen.leased[..] else {
+        panic!("seed {seed}: one claim returned a lease: {:?}", seen.leased);
+    };
+    assert_eq!(
+        claimer, 0,
+        "seed {seed}: slot 0 runs first in the liveness round"
+    );
+    assert_eq!(at, crate::roles::fixture::past(expiry), "seed {seed}");
+    assert_ne!(worker, holder, "seed {seed}: another worker takes the task");
+    assert!(
+        next > token,
+        "seed {seed}: the claim raises the fencing token"
+    );
+    assert_eq!(
+        seen.finished,
+        Some((0, worker)),
+        "seed {seed}: the new holder finishes the task"
+    );
+    assert_eq!(report.premises.get("end_work"), Some(&1), "seed {seed}");
 }
 
 #[test]

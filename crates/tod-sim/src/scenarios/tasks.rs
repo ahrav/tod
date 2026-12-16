@@ -70,6 +70,21 @@ pub fn run_shape(shape: &Shape, case: &'static str, seed: u64, oracle: Oracle) -
     })
 }
 
+/// `run_shape` with a unit test's hooks on the engine.
+#[cfg(test)]
+pub(crate) fn run_shape_with(
+    shape: &Shape,
+    case: &'static str,
+    seed: u64,
+    oracle: Oracle,
+    hooks: crate::engine::Hooks,
+) -> Report {
+    captured(case, seed, || {
+        let plan = TaskPlan::new(shape, case, seed);
+        crate::engine::execute(scenario(&plan, shape), case, seed, oracle, hooks).0
+    })
+}
+
 pub(crate) fn captured(case: &'static str, seed: u64, body: impl FnOnce() -> Report) -> Report {
     let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(report) => return report,
