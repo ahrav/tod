@@ -122,11 +122,16 @@ mod tests {
     fn the_scripted_rule_gives_one_word_for_each_row_under_every_condition() {
         let (f, g): (&[u8], &[u8]) = (b"build 41 of atlas failed", b"build 42 of atlas failed");
         let known = [g, b"\n", f].concat();
-        let rows: [(Scripted, &[&[u8]], Verdict); 5] = [
+        let middle = [g, b"\n", f, b"\n", g].concat();
+        let padded = [f, b"\r\n", g].concat();
+        let rows: [(Scripted, &[&[u8]], Verdict); 8] = [
             (Scripted::MatchKnown, &[b""], Verdict::Quiet),
             (Scripted::IgnoreKnown, &[b""], Verdict::Quiet),
+            (Scripted::MatchKnown, &[b"", b"\n"], Verdict::Quiet),
             (Scripted::MatchKnown, &[f], Verdict::New),
             (Scripted::MatchKnown, &[f, &known], Verdict::Repeat),
+            (Scripted::MatchKnown, &[f, g, &middle], Verdict::Repeat),
+            (Scripted::MatchKnown, &[f, &padded], Verdict::New),
             (Scripted::IgnoreKnown, &[f, f], Verdict::New),
         ];
         for (version, inputs, word) in rows {

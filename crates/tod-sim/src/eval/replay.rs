@@ -175,24 +175,27 @@ pub fn read_directory(
     memory: Memory,
     version: &dyn Version,
 ) -> Result<Replayed, Refusal> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir).map_err(failed(dir))? {
-        let entry = entry.map_err(failed(dir))?;
-        names.push((
-            entry.file_name().to_string_lossy().into_owned(),
-            entry.path(),
-        ));
-    }
-    listed(&names, memory, version, |path| fs::read(path))
+    let entries = fs::read_dir(dir).map_err(failed(dir))?;
+    let names = entries.map(|entry| {
+        entry.map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+    });
+    listed(dir, names, memory, version, |path| fs::read(path))
 }
 
 /// `listed` completes all reads before `version` runs.
 fn listed(
-    names: &[(String, PathBuf)],
+    dir: &Path,
+    names: impl Iterator<Item = io::Result<(String, PathBuf)>>,
     memory: Memory,
     version: &dyn Version,
     read: impl Fn(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Replayed, Refusal> {
+    let names: Vec<_> = names.collect::<io::Result<_>>().map_err(failed(dir))?;
     let read = |path: &Path| read(path).map_err(failed(path));
     let selected = cases(names.iter().map(|(name, path)| (name.as_str(), path)));
     let mut texts = Vec::with_capacity(selected.len());
@@ -272,6 +275,7 @@ mod tests {
     use crate::eval::case::{Case, CaseId, Label, Pinned, Split, Verdict};
     use crate::eval::version::{Condition, Design, Version};
 
+    const H0: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
     const H1: &str = "16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c";
     const H3: &str = "830769eee6342a032a27ee66d06dfed7df956b07874e764340fc3f9bb5f4c73e";
     const P1: &[u8] = b"build 41 of atlas failed: test login_times_out";
@@ -330,6 +334,10 @@ mod tests {
             (
                 case(&[(H1, Some(P1)), (H3, None)]),
                 Outcome::Unreplayable(vec![H3.to_owned()]),
+            ),
+            (
+                case(&[(H3, None), (H1, Some(P1)), (H0, None)]),
+                Outcome::Unreplayable(vec![H3.to_owned(), H0.to_owned()]),
             ),
         ];
         for (case, outcome) in rows {
@@ -434,10 +442,9 @@ mod tests {
             ),
         ];
         for (number, (listing, memory, files, seen)) in rows.into_iter().enumerate() {
-            let names: Vec<(String, PathBuf)> = listing
+            let names = listing
                 .iter()
-                .map(|name| ((*name).to_owned(), path(name)))
-                .collect();
+                .map(|name| Ok(((*name).to_owned(), path(name))));
             let reads = RefCell::new(Vec::new());
             let read = |at: &Path| {
                 let (name, bytes) = files
@@ -448,7 +455,7 @@ mod tests {
                 bytes.map(<[u8]>::to_vec).map_err(io::Error::from)
             };
             let conditions = Conditions::default();
-            let replayed = listed(&names, memory, &conditions, read);
+            let replayed = listed(Path::new("cases"), names, memory, &conditions, read);
             let cases = replayed.map(|replayed| replayed.cases);
             assert_eq!(
                 (cases, conditions.0.take(), reads.take()),
@@ -456,13 +463,31 @@ mod tests {
                 "row {number}"
             );
         }
+        let listing = [
+            Ok(("a-0.json".to_owned(), path("a-0.json"))),
+            Err(io::Error::from(denied)),
+        ];
+        let conditions = Conditions::default();
+        let unread = |_: &Path| Err(io::Error::from(ErrorKind::Unsupported));
+        let dir = Path::new("cases");
+        let replayed = listed(dir, listing.into_iter(), Memory::Reset, &conditions, unread);
+        assert_eq!(replayed, Err(Refusal::Path(dir.to_path_buf(), denied)));
+        assert_eq!(conditions.0.take(), Vec::new());
         let shown = Refusal::Path(PathBuf::from("memory.json"), ErrorKind::NotFound).to_string();
         assert_eq!(shown, r#""memory.json" does not read: entity not found"#);
     }
 
     #[test]
     fn the_names_of_a_directory_give_its_cases_in_id_order() {
-        let names = ["b.json", "memory.json", "a.json", "a-b.json"].map(|name| (name, ()));
+        let names = [
+            "b.json",
+            "memory.json",
+            "c.json.bak",
+            "a.json",
+            "djson",
+            "a-b.json",
+        ];
+        let names = names.map(|name| (name, ()));
         let listed: Vec<_> = cases(names).into_iter().map(|(name, ())| name).collect();
         assert_eq!(listed, ["a.json", "a-b.json", "b.json"]);
     }
