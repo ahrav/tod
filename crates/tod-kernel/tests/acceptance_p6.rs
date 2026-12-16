@@ -864,8 +864,10 @@ const PUT_KINDS: [RecordKind; 5] = [
     RecordKind::SourceCursor,
 ];
 
-/// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit.
-const VERB_PUTS: [(&str, RecordKind); 8] = [
+/// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit, except the `TraceEntry` rows of `bind`
+/// and of `OUTCOME_VERBS`: a commit of `bind` holds exactly one `TraceEntry` where it puts a `Task` and none where
+/// it puts none, and a commit of an outcome verb holds at most two, and an `Operation` where it holds any.
+const VERB_PUTS: [(&str, RecordKind); 13] = [
     ("reserve_spend", RecordKind::Spend),
     ("settle_spend", RecordKind::Spend),
     ("begin_run", RecordKind::TraceEntry),
@@ -874,7 +876,15 @@ const VERB_PUTS: [(&str, RecordKind); 8] = [
     ("model_call", RecordKind::Note),
     ("run_tool", RecordKind::Note),
     ("ask_person", RecordKind::Note),
+    ("bind", RecordKind::TraceEntry),
+    ("dispatch", RecordKind::TraceEntry),
+    ("reconcile", RecordKind::TraceEntry),
+    ("reconcile_task", RecordKind::TraceEntry),
+    ("record_receipt", RecordKind::TraceEntry),
 ];
+
+/// The verbs that store an operation's outcome through the ledger's one outcome commit.
+const OUTCOME_VERBS: [&str; 4] = ["dispatch", "reconcile", "reconcile_task", "record_receipt"];
 
 /// One applied commit of the rig kernel's handle: the verb of the sweep's call that made it, `None` outside a
 /// sweep's call, and the kind of each row it put.
@@ -889,8 +899,8 @@ fn puts_of(commits: &[Commit], verb: &str) -> Vec<Vec<RecordKind>> {
     made.map(|(_, kinds)| kinds.clone()).collect()
 }
 
-/// Each commit puts kinds of `PUT_KINDS`, and the commit of a verb that `VERB_PUTS` names may also put one row
-/// of that verb's kind.
+/// Each commit puts kinds of `PUT_KINDS`, and the commit of a verb that `VERB_PUTS` names may also put rows of
+/// that verb's kind: one row, or for `TraceEntry` under `bind` and `OUTCOME_VERBS` the bounds `VERB_PUTS` states.
 fn assert_put_kinds(commits: &[Commit], what: &str) {
     for (verb, kinds) in commits {
         let named = |(name, _): &&(&str, RecordKind)| Some(*name) == *verb;
@@ -906,10 +916,27 @@ fn assert_put_kinds(commits: &[Commit], what: &str) {
         }
         for kind in own {
             let rows = kinds.iter().filter(|put| **put == kind).count();
-            assert!(
-                rows <= 1,
-                "{what}: {verb} puts {rows} {kind:?} rows in one commit"
-            );
+            match kind {
+                RecordKind::TraceEntry if verb == "bind" => {
+                    let task = kinds.contains(&RecordKind::Task);
+                    assert_eq!(
+                        rows,
+                        usize::from(task),
+                        "{what}: bind puts {rows} TraceEntry rows beside {kinds:?}"
+                    );
+                }
+                RecordKind::TraceEntry if OUTCOME_VERBS.contains(&verb) => {
+                    let operation = kinds.contains(&RecordKind::Operation);
+                    assert!(
+                        rows <= 2 && (rows == 0 || operation),
+                        "{what}: {verb} puts {rows} TraceEntry rows beside {kinds:?}"
+                    );
+                }
+                _ => assert!(
+                    rows <= 1,
+                    "{what}: {verb} puts {rows} {kind:?} rows in one commit"
+                ),
+            }
         }
     }
 }
@@ -920,7 +947,7 @@ fn run_puts(verb: &str, kind: RecordKind) -> usize {
     match (verb, kind) {
         ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
         ("model_call", RecordKind::Spend) => 2,
-        ("begin_run", RecordKind::TraceEntry) => 1,
+        ("begin_run" | "bind", RecordKind::TraceEntry) => 1,
         ("model_call", RecordKind::TraceEntry) => 3,
         _ => 0,
     }
@@ -2997,6 +3024,22 @@ mod acceptance {
                     assert!(own.contains(&&RecordKind::Note), "{verb} puts its note");
                 }
             }
+            for verb in ["bind"].into_iter().chain(OUTCOME_VERBS) {
+                let traced = puts_of(&puts, verb);
+                assert!(
+                    traced
+                        .iter()
+                        .any(|kinds| kinds.contains(&RecordKind::TraceEntry)),
+                    "the clean sweep sees {verb} apply a commit that puts a TraceEntry"
+                );
+            }
+            let mut made = puts_of(&puts, "bind");
+            made.retain(|kinds| kinds.contains(&RecordKind::Task));
+            let order = [RecordKind::Task, RecordKind::TraceEntry, RecordKind::Event];
+            assert!(
+                !made.is_empty() && made.iter().all(|kinds| kinds[..] == order),
+                "a creating bind puts the task, its first entry and the event in that order: {made:?}"
+            );
             assert_eq!(
                 puts_of(&puts, "begin_run"),
                 [[RecordKind::TraceEntry]],
