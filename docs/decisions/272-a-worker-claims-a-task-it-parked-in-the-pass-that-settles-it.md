@@ -159,7 +159,9 @@ claim and the grant whose answer is lost, each walk-ended pass with no page read
 `Contended` claim of the task parked first, which holds the greater id, behind which the walk claims the task
 parked next, and a full page of refused claims behind a `Waiting` entry, where the next pass reads behind that
 page's cursor, and where a failed read, a grant whose answer is lost and a grant each end a pass, after which the
-next seeking pass reads the first page. `task_outside_its_workers_kept_list_waits_for_the_expiry` holds a list of
+next seeking pass reads the first page; and three settled kept tasks, where the claim of the task parked first is
+`Contended`, the pass claims the second, and the next seeking pass claims the first ahead of the third.
+`task_outside_its_workers_kept_list_waits_for_the_expiry` holds a list of
 one page with one
 task more parked, where the task parked first is not the least id and a settled task kept behind a `Waiting` one
 is claimed while that one stays kept; a kept task whose lease expired while it stood `Waiting`; a task that
@@ -171,7 +173,9 @@ runs that end `PeerGone`, `AnswerFailed`, `TurnCap` and `LeaseLost`, behind whic
 task's row as often as the next one; an entry whose lease expired ahead of a settled one, which the walk claims in
 the same pass; and a task claimed through the page behind a `Contended` claim of the walk, with the clock moved
 past the kept expiry inside the pass, whose next park enters it a second time: the walk reads its row twice a
-pass, one grant removes one entry, and the entry left reads the row `Done` once and leaves.
+pass, one grant removes one entry, and the entry left reads the row `Done` once and leaves; and a settled kept
+task one millisecond past its kept expiry, which the page claims, and whose row the first seeking pass behind its
+run reads no more.
 The leg of a tool wait with no job in
 `acceptance::p5::fresh_session_finishes_after_a_worker_kill` asserted that the pass behind the tool's result was
 `Idle` while the parked run's lease stood; by the sentence of #174's entry quoted above it now asserts that the

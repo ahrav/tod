@@ -4757,6 +4757,32 @@ mod acceptance {
                 assert_eq!(fx.rig.task(healthy).0.state, TaskState::Pending);
                 assert_eq!(fx.rig.task(kept).0.state, ends, "{exit}");
             }
+
+            let mut fx = Fixture::new(limits(200, LONG, page.max(3)), 0, &[]);
+            parks_first(&fx, seed, 1);
+            for n in 0..3 {
+                fx.task(&format!("kept-{n}"));
+            }
+            let parks = park_each(&mut fx, step, 3);
+            for (n, &(_, wait)) in parks.iter().enumerate() {
+                settle(&fx, &format!("done-{n}"), wait);
+            }
+            let [(first, _), (second, _), (third, _)] = parks[..] else {
+                panic!("three parks")
+            };
+            contend(&fx, first);
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(first).0.state, TaskState::Pending, "refused");
+            assert_eq!(fx.rig.task(second).0.state, TaskState::Running);
+            finish(&mut fx, step);
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            let state = fx.rig.task(first).0.state;
+            assert_eq!(
+                state,
+                TaskState::Running,
+                "the refused entry keeps its place"
+            );
+            assert_eq!(fx.rig.task(third).0.state, TaskState::Pending);
         }
 
         #[test]
@@ -5038,6 +5064,16 @@ mod acceptance {
             assert_eq!(fx.store.reads(&key), reads + 1, "the entry left reads Done");
             assert_eq!(stepped(&mut fx, step), PassKind::Idle);
             assert_eq!(fx.store.reads(&key), reads + 1, "the Done entry left");
+
+            let (mut fx, task, wait) = parked(seed, page, step);
+            let key = Key::Task(task);
+            settle(&fx, "done", wait);
+            fx.at(fx.expiry(task) + 1 - START);
+            assert_eq!(fx.did(), PassKind::Claimed, "the page's claim");
+            finish(&mut fx, step);
+            let reads = fx.store.reads(&key);
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle);
+            assert_eq!(fx.store.reads(&key), reads, "the expired entry left");
         }
     }
 }
