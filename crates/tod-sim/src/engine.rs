@@ -188,6 +188,8 @@ struct Core {
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
+    /// Episode 4 uses this slot to match the targeted `deliver` to its outcome.
+    lost_answer: Option<SlotId>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
     snapshots: u64,
@@ -446,6 +448,7 @@ pub(crate) fn execute(
         taken_over: BTreeSet::new(),
         lost_send: None,
         granted: None,
+        lost_answer: None,
         stale: None,
         last: None,
         snapshots: 0,
@@ -1185,6 +1188,7 @@ impl Run {
             }
         }
         report.words = core.plan.landed().clone();
+        report.enabled_words = core.plan.enabled().clone();
         report.fault_calls = core.spent[0];
         report.liveness_calls = core.spent[1];
         drop(core);
@@ -1384,6 +1388,10 @@ impl Engine for Run {
                 {
                     core.lost_send = Some((*operation, core.workers[at]));
                 }
+                let episode_4 = core.plan.episode() == Some(Episode::LostAnswer);
+                if !fired && core.plan.fired() && episode_4 {
+                    core.lost_answer = Some(slot);
+                }
                 answer
             }
         };
@@ -1463,6 +1471,19 @@ impl Engine for Run {
         }
         if wrote {
             self.written.fetch_add(1, Ordering::Relaxed);
+        }
+        if call.method == Method::Deliver && self.core().lost_answer == Some(slot) {
+            let held = matches!(&call.keys, Keys::Operation(id, _) if matches!(
+                self.world.read(&Key::Operation(*id)),
+                Some(Record::Operation(held)) if self.world.holds_write(&held)
+            ));
+            let mut core = self.core();
+            core.lost_answer = None;
+            let lost =
+                core.grants[at] == Grant::ApplyAndFail && matches!(outcome, Outcome::Failed(_));
+            if held && lost {
+                core.count(witness::EPISODE_4);
+            }
         }
         let (mark, first, ahead, worker) = {
             let mut core = self.core();
