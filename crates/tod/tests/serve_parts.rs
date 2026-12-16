@@ -67,7 +67,7 @@ impl Case {
     }
 
     fn layout(&self) -> Layout {
-        Layout::new(self.dir())
+        Layout::new(self.dir()).expect("the case root resolves")
     }
 
     fn tod(&self) -> PathBuf {
@@ -482,7 +482,7 @@ mod sv_02_args_refused_line {
     /// `reads` reports each `env::var` path, and each `use` of `std::env` that names a reader, a glob or an
     /// alias.
     fn reads(text: &str) -> Vec<String> {
-        let kept = outside_tests(text);
+        let kept = outside_tests(text).replace("r#", "");
         let mut found: Vec<String> = kept
             .lines()
             .filter(|line| line.contains("env::var"))
@@ -551,6 +551,7 @@ mod sv_02_args_refused_line {
     fn the_guard_reports_each_form_of_a_read_and_passes_the_rest() {
         let reported = [
             "fn f() { std::env::var(\"A\"); }",
+            "fn f() { std::env::r#var_os(\"A\"); }",
             "use std::env::{args_os, var_os};",
             "use std::env::var as get;",
             "use std::env as host;",
@@ -615,7 +616,10 @@ mod sv_05_setup_acts_by_what_it_finds {
                 let case = Case::new("setup-umask");
                 let layout = if relative {
                     std::env::set_current_dir(case.dir()).expect("the case directory");
-                    Layout::new(Path::new("."))
+                    let layout = Layout::new(Path::new(".")).expect("the case root resolves");
+                    std::env::set_current_dir(case.dir().parent().unwrap()).expect("the parent");
+                    assert_eq!(layout.tod(), case.tod());
+                    layout
                 } else {
                     case.layout()
                 };
