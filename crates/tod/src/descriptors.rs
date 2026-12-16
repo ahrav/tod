@@ -277,6 +277,17 @@ mod tests {
             .take(63)
             .chain([Ok(CLEAR.to_vec())]);
         assert_eq!(scripted(last, stands()), (Ok(Some(true)), 64, 63));
+        let set = std::iter::repeat_with(missing)
+            .take(63)
+            .chain([Ok(SET.to_vec())]);
+        assert_eq!(scripted(set, stands()), (Ok(Some(false)), 64, 63));
+        let denied = std::iter::repeat_with(missing)
+            .take(63)
+            .chain([Err(Error::from(ErrorKind::PermissionDenied))]);
+        assert_eq!(
+            scripted(denied, stands()),
+            (Err(Refusal::Unreadable), 64, 63)
+        );
         let closed = scripted(
             std::iter::repeat_with(missing).take(64),
             stands().take(63).chain([gone()]),
