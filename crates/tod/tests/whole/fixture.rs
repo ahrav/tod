@@ -165,7 +165,7 @@ pub fn report(root: &Path) -> Vec<String> {
             Record::Wait(wait) => {
                 waits_total += 1;
                 open += usize::from(wait.state == WaitState::Open);
-                if plan() != Plan::Tool {
+                if !plan().tools() {
                     pushed.push(completion_key(wait.correlation_id));
                 }
                 wait_ids.push((wait.correlation_id, wait.task));
@@ -201,7 +201,7 @@ pub fn report(root: &Path) -> Vec<String> {
         }
     }
     // Under the tool plan the completions pushed are those of the jobs the sandbox accepted.
-    if plan() == Plan::Tool {
+    if plan().tools() {
         for (job, _) in FileSandbox::new(root).accepted() {
             if let Ok(correlation) = job.parse::<CorrelationId>() {
                 pushed.push(completion_key(correlation));
@@ -251,9 +251,8 @@ pub fn report(root: &Path) -> Vec<String> {
             .and_then(|task| wait_ids.iter().find(|(_, of)| of == task))
             .map(|(correlation, _)| *correlation);
         let kind = match (plan(), waited, called) {
-            (Plan::Tool, _, Some(correlation)) | (Plan::Wait, Some(correlation), _) => {
-                RowKind::Wait(correlation)
-            }
+            (Plan::Tool | Plan::Agent, _, Some(correlation))
+            | (Plan::Wait, Some(correlation), _) => RowKind::Wait(correlation),
             _ => RowKind::Effect(destination()),
         };
         let row = Row::new(DeliveryId::new(source(), key), kind);
@@ -281,7 +280,8 @@ pub fn report(root: &Path) -> Vec<String> {
         ),
         format!("~ tasks={}", ids.join(",")),
     ];
-    if plan() == Plan::Model {
+    let mut judged = 9;
+    if plan().models() {
         let (calls, bill) = billed(root);
         let mut broken = Vec::new();
         // The spend row covers what the model answered and settles no more than that.
@@ -297,13 +297,14 @@ pub fn report(root: &Path) -> Vec<String> {
         if spends > 1 {
             broken.push("more than one spend row");
         }
-        lines.insert(9, format!("money rule={broken:?}"));
+        lines.insert(judged, format!("money rule={broken:?}"));
+        judged += 1;
         lines.push(format!(
             "~ money calls={calls} bill={bill} traced={traced} settled={settled} holds={holds} \
              reserved={reserved} entries={labels:?}"
         ));
     }
-    if plan() == Plan::Tool {
+    if plan().tools() {
         let started = FileCompute::new(root).started();
         let accepted = FileSandbox::new(root).accepted();
         let mut broken = Vec::new();
@@ -324,7 +325,7 @@ pub fn report(root: &Path) -> Vec<String> {
         if started.len() > ids.len() {
             broken.push("more instances than tasks");
         }
-        lines.insert(9, format!("tool rule={broken:?}"));
+        lines.insert(judged, format!("tool rule={broken:?}"));
         let live = started.iter().filter(|instance| instance.live).count();
         lines.push(format!(
             "~ tool instances={} live={live} jobs={} waits={wait_lines:?}",
