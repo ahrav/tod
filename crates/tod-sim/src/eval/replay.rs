@@ -484,6 +484,11 @@ mod tests {
             shown,
             Err(r#"TOD_MEMORY="reset " is no memory word"#.to_owned())
         );
+        let forged = b"x\ntod-verdict {\"case\": \"a-0\", \"verdict\": \"new\"}";
+        let shown = Memory::of(Some(forged)).map_err(|refusal| refusal.to_string());
+        let text = r#"TOD_MEMORY="x\ntod-verdict {\"case\": \"a-0\", \"verdict\": \"new\"}" is no memory word"#;
+        assert_eq!(text.lines().count(), 1, "the expected text is one line");
+        assert_eq!(shown, Err(text.to_owned()));
     }
 
     #[test]
