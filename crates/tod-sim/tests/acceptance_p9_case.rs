@@ -739,7 +739,11 @@ mod acceptance {
 
             #[test]
             fn inputs_of_one_time_and_one_address_stand_with_no_bytes_first() {
-                let world = World::new(seed());
+                the_tied_pair(World::new(seed()), false);
+                the_tied_pair(World::crossed(seed()), true);
+            }
+
+            fn the_tied_pair(world: World, crossed: bool) {
                 let goal = one(&world.intake(vec![World::arrival("goal-1", P2)]));
                 let task = world.bind(goal);
                 world.ports.record_store().advance(1_000);
@@ -749,8 +753,15 @@ mod acceptance {
                 let there = world.event(one(&world.intake_elsewhere(vec![there])));
                 assert_eq!(here.created_at, there.created_at, "one clock reading");
                 assert_eq!(here.payload_hash, there.payload_hash, "one address");
-                let (low, high) = (here.compartment, there.compartment);
-                assert!(low < high, "the task's compartment sorts first");
+                let (low, high) = if crossed {
+                    (there.compartment, here.compartment)
+                } else {
+                    (here.compartment, there.compartment)
+                };
+                assert!(
+                    low < high,
+                    "ci feeds the higher compartment in the crossed world alone"
+                );
                 world.finish(task, vec![goal, here.id, there.id]);
                 let written = format!(
                     r#"{{"did":{{}},"id":"atlas-0003","inputs":[{{"address":"{H2}","hex":"ff006275696c64"}},{{"address":"{H1}"}},{{"address":"{H1}","text":"build 41 of atlas failed: test login_times_out"}}],"label":"distinct","project":"atlas","split":"dev","v":1}}"#

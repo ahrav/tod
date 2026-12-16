@@ -28,12 +28,22 @@ pub struct World {
 
 impl World {
     pub fn new(seed: u64) -> Self {
+        Self::with(seed, [1, 3])
+    }
+
+    /// `crossed` swaps the two scope draws used by `World::new`.
+    pub fn crossed(seed: u64) -> Self {
+        Self::with(seed, [3, 1])
+    }
+
+    fn with(seed: u64, draws: [u128; 2]) -> Self {
         let ports = InMemoryPorts::new(seed);
         let at = Timestamp::from_millis(START);
         ports.record_store().set(at);
-        let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
+        let scope = ScopeId::mint(at, draws[0]).expect("a time inside the id range");
         let compartment = CompartmentId::of(scope);
-        let other = CompartmentId::of(ScopeId::mint(at, 3).expect("a time inside the id range"));
+        let other = ScopeId::mint(at, draws[1]).expect("a time inside the id range");
+        let other = CompartmentId::of(other);
         let authority = Authority::empty().with_read(compartment).with_read(other);
         let budget = Budget::capped_at(Cost::from_billionths(1));
         let source = SourceId::new("ci").expect("a source name");
