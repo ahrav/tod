@@ -4435,6 +4435,13 @@ mod first_use {
 
     #[test]
     fn admission_checks_the_log_access_held_by_the_engine() {
+        macro_rules! arm {
+            () => {
+                "tests::first_use::admission_checks_the_log_access_held_by_the_engine: the refusal of a log that the engine holds read-only: the process writes a file of mode 0400"
+            };
+        }
+        let waived = std::env::var("TOD_P1_WAIVED_ARMS")
+            .is_ok_and(|keys| keys.split(',').any(|key| key.trim() == "denied-open"));
         for mode in [0o400, 0o600] {
             let peer = peer(
                 "admission_refuses_a_log_the_engine_holds_read_only",
@@ -4445,6 +4452,17 @@ mod first_use {
             fs::set_permissions(&log, fs::Permissions::from_mode(mode))
                 .expect("set the log's mode");
             let expected = match File::options().read(true).write(true).open(&log) {
+                Ok(_) if mode == 0o400 => {
+                    assert!(
+                        waived,
+                        concat!(
+                            "TOD_P1_WAIVED_ARMS does not list the key denied-open: ",
+                            arm!()
+                        )
+                    );
+                    eprintln!(concat!("passed over: ", arm!()));
+                    Ok(())
+                }
                 Ok(_) => Ok(()),
                 Err(error) if mode == 0o400 && error.kind() == ErrorKind::PermissionDenied => {
                     Err(OpenError::Failed {
