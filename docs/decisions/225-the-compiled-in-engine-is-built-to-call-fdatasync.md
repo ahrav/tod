@@ -162,9 +162,12 @@ read at `ee1c63a` on the hardware class:
 The limits of this entry's evidence: no run cuts power. A trace shows which sync calls were made, on which file and
 in which order, for the workload the bench runs, and what each returned, and not that the storage made the bytes
 durable. No check observes that no store reads a file's time stamp: that sentence rests on a read of the stores' code
-and of the engine's source at this ticket's base. No case plants a masked or a root-owned index: the paragraph on the
-engine's index rests on a read of the stores' code and of the engine's source. No run checks what XFS's `fdatasync`
+and of the engine's source at this ticket's base. The record store's `open_refuses_an_engine_file_without_the_owners_write_bit`
+plants an empty index at `0400` and checks that open refuses it. The blob store's `refused_compartment_files` plants
+an empty index at `0400`, `0200` and `0000`; in each case the read returns the stored payload and the mode becomes `0600`.
+These cases test the stores' responses to those modes. Neither produces the index by cutting power or tests its ownership
+after a root opener. No run checks what XFS's `fdatasync`
 syncs: the paragraph on XFS rests on a read of the source of upstream Linux 6.18, which no record of this entry ties
 to the kernel of the hardware class's hosts. No case is added: on a host that keeps running, the setting changes no
-answer of any call, and no compile option of the engine records it; the one answer it can change is that of an open
+answer of any call, and no compile option of the engine records it; an open or first write can fail
 behind a power loss inside the window of the paragraph on the engine's index, which no run makes.
