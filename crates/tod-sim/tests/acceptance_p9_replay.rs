@@ -1,0 +1,325 @@
+#[path = "support/eval_world.rs"]
+#[allow(
+    dead_code,
+    reason = "each test binary that mounts the world uses a part of it"
+)]
+mod eval_world;
+
+mod versions {
+    use std::cell::{Cell, RefCell};
+
+    use tod_core::records::ContentHash;
+    use tod_sim::eval::case::{Case, CaseId, Label, Pinned, Split, Verdict, hex};
+    use tod_sim::eval::version::{Condition, Design, Version};
+
+    pub const H1: &str = "16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c";
+    pub const H2: &str = "aea17f7eb5ecf5d920b56499902fcec6b5ef2e92c00a93cd3f1a1e38d87a5383";
+    pub const H3: &str = "830769eee6342a032a27ee66d06dfed7df956b07874e764340fc3f9bb5f4c73e";
+    pub const P1: &[u8] = b"build 41 of atlas failed: test login_times_out";
+    pub const P2: &[u8] = &[0xff, 0x00, 0x62, 0x75, 0x69, 0x6c, 0x64];
+    pub const P3: &[u8] = b"nightly run of cedar: test export_csv fails";
+
+    #[derive(Default)]
+    pub struct Counting(Cell<u32>);
+
+    impl Counting {
+        pub fn calls(&self) -> u32 {
+            self.0.get()
+        }
+    }
+
+    impl Version for Counting {
+        fn design(&self) -> Design {
+            Design::default()
+        }
+
+        fn attempt(&self, _: &Pinned, _: &Condition) -> Option<Verdict> {
+            self.0.set(self.0.get() + 1);
+            Some(Verdict::New)
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Recording(RefCell<Vec<(Vec<Vec<u8>>, Condition)>>);
+
+    impl Recording {
+        pub fn seen(&self) -> Vec<(Vec<Vec<u8>>, Condition)> {
+            self.0.borrow().clone()
+        }
+    }
+
+    impl Version for Recording {
+        fn design(&self) -> Design {
+            Design::default()
+        }
+
+        fn attempt(&self, pinned: &Pinned, memory: &Condition) -> Option<Verdict> {
+            let call = (pinned.inputs().to_vec(), memory.clone());
+            self.0.borrow_mut().push(call);
+            None
+        }
+    }
+
+    pub fn address(bytes: &[u8]) -> String {
+        hex(ContentHash::of(bytes).as_bytes())
+    }
+
+    pub fn case(id: &str, inputs: &[&[u8]]) -> Case {
+        let id = CaseId::new(id).expect("a valid id");
+        let inputs = inputs
+            .iter()
+            .map(|bytes| (address(bytes), Some(bytes.to_vec())));
+        let built = Case::new(
+            id,
+            Split::Dev,
+            Label::Distinct,
+            "atlas",
+            inputs.collect(),
+            None,
+        );
+        built.expect("a case")
+    }
+
+    pub fn file(id: &str, inputs: &[(&str, Option<&str>)]) -> String {
+        let inputs: Vec<String> = inputs
+            .iter()
+            .map(|(address, text)| match text {
+                Some(text) => format!(r#"{{"address": "{address}", "text": "{text}"}}"#),
+                None => format!(r#"{{"address": "{address}"}}"#),
+            })
+            .collect();
+        let inputs = inputs.join(", ");
+        format!(
+            r#"{{"v": 1, "id": "{id}", "split": "dev", "label": "distinct", "project": "atlas", "inputs": [{inputs}], "did": {{}}}}"#
+        )
+    }
+}
+
+mod acceptance {
+    mod p9 {
+        mod seam {
+            use tod_sim::eval::case::{CaseId, Label, Limits, Split, read, render};
+            use tod_sim::eval::recorder::record;
+            use tod_sim::eval::replay::{Outcome, replay};
+            use tod_sim::eval::version::{Condition, DoNothing};
+            use tod_sim::seed::read_seed;
+
+            use crate::eval_world::World;
+            use crate::versions::{H1, H2, H3, P1, P2, P3, Recording, case};
+
+            fn conditions() -> [Condition; 3] {
+                [
+                    Condition::Reset,
+                    Condition::Frozen(Some(b"[]".to_vec())),
+                    Condition::Updating(None),
+                ]
+            }
+
+            #[test]
+            fn a_version_receives_the_pinned_bytes_in_order_and_the_condition() {
+                let built = case("atlas-0001", &[P1, P2]);
+                let held: Vec<_> = built.addresses().collect();
+                assert_eq!(held, [H1, H2], "the companion's addresses");
+                for memory in conditions() {
+                    let recording = Recording::default();
+                    let outcome = replay(&built, &recording, &memory);
+                    assert_eq!(outcome, Outcome::Judged(None));
+                    assert_eq!(recording.seen(), [(vec![P1.to_vec(), P2.to_vec()], memory)]);
+                }
+            }
+
+            #[test]
+            fn a_recorded_case_read_back_hands_its_arrivals_in_arrival_order() {
+                assert!(H3 > H1, "the addresses oppose the arrivals");
+                let world = World::new(read_seed().expect("TOD_SEED reads as a seed"));
+                let [goal] = world.intake(vec![World::arrival("goal-1", P3)])[..] else {
+                    panic!("one event for one arrival");
+                };
+                let task = world.bind(goal);
+                world.ports.record_store().advance(1_000);
+                let step = World::arrival("step-1", P1).with_task(task);
+                let [next] = world.intake(vec![step])[..] else {
+                    panic!("one event for one arrival");
+                };
+                world.finish(task, vec![goal, next]);
+                let room = Limits {
+                    text: usize::MAX,
+                    inputs: usize::MAX,
+                    bytes: usize::MAX,
+                };
+                let id = CaseId::new("atlas-0003").expect("a valid id");
+                let (store, blobs) = (world.ports.record_store(), world.blobs(&[]));
+                let about = (Split::Dev, Label::Distinct);
+                let recorded = record(store, &blobs, task, id, about.0, about.1, "atlas", &room);
+                let written = render(&recorded.expect("a recorded case"));
+                let case = read(&written).expect("the written case reads back");
+                let held: Vec<_> = case.addresses().collect();
+                assert_eq!(held, [H3, H1], "the arrivals in arrival order");
+                for memory in conditions() {
+                    let recording = Recording::default();
+                    assert_eq!(replay(&case, &recording, &memory), Outcome::Judged(None));
+                    assert_eq!(recording.seen(), [(vec![P3.to_vec(), P1.to_vec()], memory)]);
+                }
+            }
+
+            #[test]
+            fn the_do_nothing_version_states_no_verdict_on_any_row() {
+                let (f, g): (&[u8], &[u8]) = (P1, P3);
+                let known = [g, b"\n", f].concat();
+                let rows: [&[&[u8]]; 4] = [&[b""], &[f], &[f, &known], &[f, f]];
+                for inputs in rows {
+                    for memory in conditions() {
+                        let outcome = replay(&case("atlas-0004", inputs), &DoNothing, &memory);
+                        assert_eq!(outcome, Outcome::Judged(None), "{inputs:?} {memory:?}");
+                    }
+                }
+            }
+        }
+
+        mod directory {
+            use std::io::ErrorKind;
+            use std::path::Path;
+
+            use tod_sim::eval::case::{CaseId, Refusal as CaseRefusal};
+            use tod_sim::eval::replay::{Memory, Refusal, Replayed, directory, read_directory};
+
+            use crate::versions::{Counting, H1, P1, file};
+
+            fn sound(id: &str) -> String {
+                let text = std::str::from_utf8(P1).expect("ASCII");
+                file(id, &[(H1, Some(text))])
+            }
+
+            #[track_caller]
+            fn refused(entries: &[(&str, &str)]) -> Refusal {
+                let counting = Counting::default();
+                let replayed = directory(entries, None, Memory::Reset, &counting);
+                assert_eq!(counting.calls(), 0, "no version runs ahead of a refusal");
+                replayed.expect_err("a refusal")
+            }
+
+            #[test]
+            fn a_directory_with_no_case_gives_zero_counts() {
+                for entries in [&[][..], &[("memory.json", "[]"), ("notes.txt", "x")]] {
+                    let counting = Counting::default();
+                    let replayed = directory(entries, Some(b"[]"), Memory::Frozen, &counting);
+                    assert_eq!(replayed, Ok(Replayed::default()), "{entries:?}");
+                    assert_eq!(counting.calls(), 0);
+                }
+            }
+
+            #[test]
+            fn a_changed_input_refuses_the_directory_with_its_entry_and_address() {
+                let changed = file("b-1", &[(H1, Some("build 42 of atlas failed"))]);
+                let entries = [
+                    ("b-1.json", changed.as_str()),
+                    ("a-0.json", &sound("a-0")),
+                    ("memory.json", "[]"),
+                ];
+                let expected = Refusal::Changed("b-1.json".to_owned(), H1.to_owned());
+                assert_eq!(refused(&entries), expected);
+                assert_eq!(
+                    expected.to_string(),
+                    format!("\"b-1.json\" holds a changed input at \"{H1}\"")
+                );
+            }
+
+            #[test]
+            fn a_file_that_is_no_case_refuses_the_directory_by_its_name() {
+                let entries = [("a-0.json", sound("a-0")), ("b-1.json", "{".to_owned())];
+                let entries: Vec<_> = entries.iter().map(|(n, t)| (*n, t.as_str())).collect();
+                let expected = Refusal::Case("b-1.json".to_owned(), CaseRefusal::Json);
+                assert_eq!(refused(&entries), expected);
+            }
+
+            #[test]
+            fn a_file_whose_id_is_not_its_name_refuses_the_directory() {
+                let entries = [("a-0.json", sound("a-0")), ("copy.json", sound("dev-d0"))];
+                let entries: Vec<_> = entries.iter().map(|(n, t)| (*n, t.as_str())).collect();
+                let id = CaseId::new("dev-d0").expect("a valid id");
+                assert_eq!(refused(&entries), Refusal::Name("copy.json".to_owned(), id));
+            }
+
+            #[test]
+            fn an_absent_path_and_the_empty_path_are_refusals_that_name_the_path() {
+                let absent = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/no-cases-here");
+                assert!(!absent.exists(), "the path is absent");
+                for path in [absent.as_path(), Path::new("")] {
+                    let counting = Counting::default();
+                    let replayed = read_directory(path, Memory::Reset, &counting);
+                    let expected = Refusal::Path(path.to_path_buf(), ErrorKind::NotFound);
+                    assert_eq!(replayed, Err(expected.clone()));
+                    assert!(expected.to_string().starts_with(&format!("{path:?} ")));
+                    assert_eq!(counting.calls(), 0);
+                }
+            }
+        }
+
+        mod unreplayable {
+            use tod_sim::eval::replay::{Memory, Replayed, directory};
+            use tod_sim::eval::version::Condition;
+
+            use crate::versions::{Counting, H1, H3, P1, Recording, file};
+
+            fn sound(id: &str) -> String {
+                let text = std::str::from_utf8(P1).expect("ASCII");
+                file(id, &[(H1, Some(text))])
+            }
+
+            #[test]
+            fn an_expired_case_is_counted_apart_and_reaches_no_version() {
+                let text = std::str::from_utf8(P1).expect("ASCII");
+                let expired = file("b-1", &[(H1, Some(text)), (H3, None)]);
+                let (first, last) = (sound("a-0"), sound("c-2"));
+                let entries = [
+                    ("c-2.json", last.as_str()),
+                    ("memory.json", "[]"),
+                    ("b-1.json", &expired),
+                    ("a-0.json", &first),
+                ];
+                let counting = Counting::default();
+                let replayed = directory(&entries, None, Memory::Reset, &counting);
+                let lines = [
+                    r#"tod-verdict {"case": "a-0", "verdict": "new"}"#,
+                    r#"tod-verdict {"case": "c-2", "verdict": "new"}"#,
+                ];
+                let expected = Replayed {
+                    lines: lines.map(str::to_owned).to_vec(),
+                    cases: 3,
+                    judged: 2,
+                    unreplayable: 1,
+                };
+                assert_eq!(replayed, Ok(expected));
+                assert_eq!(counting.calls(), 2, "the expired case reaches no version");
+            }
+
+            #[test]
+            fn the_memory_condition_is_a_function_of_the_word_and_the_file() {
+                let held: &[u8] = b"[\"build 7 of atlas failed\"]";
+                let rows = [
+                    (Memory::Reset, None, Condition::Reset),
+                    (
+                        Memory::Frozen,
+                        Some(held),
+                        Condition::Frozen(Some(held.to_vec())),
+                    ),
+                    (
+                        Memory::Updating,
+                        Some(held),
+                        Condition::Updating(Some(held.to_vec())),
+                    ),
+                    (Memory::Frozen, None, Condition::Frozen(None)),
+                    (Memory::Reset, Some(held), Condition::Reset),
+                ];
+                let case = sound("a-0");
+                for (memory, bytes, condition) in rows {
+                    let recording = Recording::default();
+                    let entries = [("a-0.json", case.as_str())];
+                    let replayed = directory(&entries, bytes, memory, &recording);
+                    assert_eq!(replayed.map(|replayed| replayed.judged), Ok(0));
+                    assert_eq!(recording.seen(), [(vec![P1.to_vec()], condition)]);
+                }
+            }
+        }
+    }
+}
