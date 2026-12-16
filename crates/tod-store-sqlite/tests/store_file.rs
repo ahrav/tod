@@ -1996,9 +1996,12 @@ fn adoption_preserves_the_callers_close_checkpoint_policy() {
         let db = Connection::open(dir.join(FILE_NAME)).expect("open the store");
         db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, retain)
             .expect("set the caller's close policy");
-        db.execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
+        let store = SqliteStore::from_connection(db, clock()).expect("adopt");
+        let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
+        peer.execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
             .expect("commit a frame");
-        drop(SqliteStore::from_connection(db, clock()).expect("adopt"));
+        drop(peer);
+        drop(store);
         let wal = dir.join(format!("{FILE_NAME}-wal"));
         assert_eq!(wal.try_exists().expect("check the closed WAL"), retain);
         if retain {

@@ -3486,6 +3486,11 @@ mod directory_sync {
             connection
         };
         let open = |path: &Path| File::open(path);
+        let sync = |_: &File| Err(Error::from_raw_os_error(5));
+        let store = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &sync)
+            .expect("the store opens");
+        let phase = store.fault().map(|fault| fault.phase());
+        assert_eq!(phase, Some(Phase::DirectorySync));
         let seeded = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &File::sync_all)
             .expect("the store opens");
         let put = Transaction::new().put(subject(3), Expect::Absent);
@@ -3497,11 +3502,6 @@ mod directory_sync {
             Some(true),
             "the log holds the record's frames"
         );
-        let sync = |_: &File| Err(Error::from_raw_os_error(5));
-        let store = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &sync)
-            .expect("the store opens");
-        let phase = store.fault().map(|fault| fault.phase());
-        assert_eq!(phase, Some(Phase::DirectorySync));
         drop(store);
         assert_eq!(
             framed().ok(),

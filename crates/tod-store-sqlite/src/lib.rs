@@ -30,7 +30,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
@@ -71,6 +71,11 @@ const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
 const HOLD_LOG: &str = "set the close checkpoint";
 const CHUNK: &str = "clear the store file's chunk size";
+const EMPTY_LOG: &str = "empty the store's log";
+const SYNC_LOG: &str = "sync the store's log";
+const PAUSE: Duration = Duration::from_millis(1);
+/// When another checkpoint holds the checkpoint lock, the engine reports busy and uses `-1` for both frame counts.
+const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
@@ -354,10 +359,18 @@ impl SqliteStore {
             return Err(OpenError::setting(OPEN_FILE));
         }
         compared?;
+        let stood = stands(&path);
         let held = open(dir);
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
-            .and_then(|()| validate(&connection, layout::STEPS, &path));
+            .and_then(|()| gate(&path, stood, sync))
+            .and_then(|filled| {
+                let checked = validate(&connection, layout::STEPS, &path)?;
+                if filled {
+                    empty_log(&connection, &path, sync)?;
+                }
+                Ok(checked)
+            });
         Self::settle(connection, clock, false, true, Some(&path), checked)
             .map(|store| store.synced(held, sync))
     }
@@ -462,18 +475,24 @@ impl SqliteStore {
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
+        let stood = connection.path().map(Path::new).is_some_and(stands);
         let held = match connection.path().map(Path::new).and_then(Path::parent) {
             Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
             _ => Err(ErrorKind::NotFound.into()),
         };
         let mut full = false;
         let checked = admit(&connection, &mut full).and_then(|main| {
+            let filled = gate(&main, stood, sync)?;
             if !main.as_os_str().is_empty() {
                 connection
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate(&connection, steps, &main)
+            let checked = validate(&connection, steps, &main)?;
+            if filled {
+                empty_log(&connection, &main, sync)?;
+            }
+            Ok(checked)
         });
         Self::settle(connection, clock, keep, full, None, checked)
             .map(|store| store.synced(held, sync))
@@ -857,6 +876,77 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
     let mut name = main.as_os_str().to_owned();
     name.push(suffix);
     name.into()
+}
+
+fn stands(main: &Path) -> bool {
+    !main.as_os_str().is_empty()
+        && !matches!(fs::symlink_metadata(sidecar(main, "-wal")), Err(error) if absent(&error))
+}
+
+fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> {
+    if main.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    match regular(&sidecar(main, "-wal"))? {
+        Some(found) if has_second_link(&found) => Err(OpenError::NotRegularFile),
+        Some(found) if found.len() > 0 => Ok(true),
+        Some(_) if stood => sync_log(main, sync, || Ok(())).map(|()| false),
+        _ => Ok(false),
+    }
+}
+
+fn empty_log(connection: &Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
+    let filled = match fs::symlink_metadata(sidecar(main, "-wal")) {
+        Ok(found) => found.len() > 0,
+        Err(error) if absent(&error) => return Ok(()),
+        Err(error) => return Err(OpenError::io(EMPTY_LOG)(error)),
+    };
+    sync_log(main, sync, || {
+        if filled {
+            checkpoint(connection)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// `sync_log` holds the log's read-only descriptor across `before`, so `sync` runs on the file it opened.
+fn sync_log(
+    main: &Path,
+    sync: SyncDir<'_>,
+    before: impl FnOnce() -> Result<(), OpenError>,
+) -> Result<(), OpenError> {
+    let log = File::open(sidecar(main, "-wal")).map_err(OpenError::io(SYNC_LOG))?;
+    before()?;
+    sync(&log).map_err(OpenError::io(SYNC_LOG))
+}
+
+fn checkpoint(connection: &Connection) -> Result<(), OpenError> {
+    let busy = OpenError::Failed {
+        step: EMPTY_LOG,
+        class: ErrorClass::Busy,
+        code: rusqlite::ffi::SQLITE_BUSY,
+    };
+    let began = Instant::now();
+    loop {
+        let answer: (i64, i64, i64) = connection
+            .query_one("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(OpenError::engine(EMPTY_LOG))?;
+        match answer {
+            (0, 0, 0) => return Ok(()),
+            UNCOUNTED => {}
+            (1, _, _) => return Err(busy),
+            _ => return Err(OpenError::setting(EMPTY_LOG)),
+        }
+        let timeout: u32 = scalar(connection, "PRAGMA busy_timeout", EMPTY_LOG)?;
+        let timeout = Duration::from_millis(timeout.into());
+        std::thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));
+        if began.elapsed() >= timeout {
+            return Err(busy);
+        }
+    }
 }
 
 fn clean_empty_log(main: &Path) {
