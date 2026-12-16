@@ -39,7 +39,9 @@ fn variant() -> &'static str {
 /// no stop. `process` is `reader` with the second handle in a process of its own. `opener` opens the second
 /// handle ahead of the fill, stops its read, commits once more through
 /// the first handle and then opens a third handle and puts through it, so that a checkpoint which a
-/// handle's first use runs meets a reader's snapshot behind the log's end.
+/// handle's first use runs meets a reader's snapshot behind the log's end. `popener` is `opener` with the
+/// reader in a process of its own, which opens behind the fill. `pwriter` is `writer` with the committing
+/// handle in a process of its own.
 fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Option<Vec<Op>> {
     use Op::{Busy, Create, Fill, Hold, Peer, PeerPut, Put, Puts, Release, Third};
     let kind = variant();
@@ -64,6 +66,21 @@ fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Op
     match fill.first() {
         Some(&frames) => script.push(Fill(frames)),
         None => script.extend([Put(ids[5]), Put(ids[6])]),
+    }
+    if kind == "popener" {
+        script.extend([Op::HoldProcess(ids[0]), Put(ids[7]), Third, Release]);
+        match (big, fill.get(1)) {
+            (Some(id), _) => script.push(Put(id)),
+            (None, Some(&frames)) => script.push(Fill(frames)),
+            (None, None) => {}
+        }
+        script.extend(ids[1..5].iter().copied().map(Put));
+        return Some(script);
+    }
+    if kind == "pwriter" {
+        script.extend([Op::PeerProcess, Put(ids[0]), Busy(big), Op::PeerGo, Release]);
+        script.extend(ids[1..5].iter().copied().map(Put));
+        return Some(script);
     }
     script.extend([Peer, Put(ids[0])]);
     let grow = |script: &mut Vec<Op>| match (big, fill.get(1)) {
@@ -146,6 +163,10 @@ enum Op {
     /// and lets the second process read again, which the library stops ahead of its first read of a store
     /// file.
     HoldProcess(&'static str),
+    /// Starts a second process that opens the store, puts one id of its own and waits.
+    PeerProcess,
+    /// Lets the second process put a second id of its own, and waits for that process's end.
+    PeerGo,
     /// Lets the stopped thread go on and waits for its end.
     Release,
 }
@@ -212,6 +233,17 @@ impl Store for Records {
     }
 
     fn put(&self, id: &str) -> Result<String, String> {
+        if id.starts_with('m') {
+            // One commit of 300 records, which writes many pages of the store file in one transaction.
+            let mut transaction = Transaction::new();
+            for at in 0..300 {
+                transaction = transaction.put(subject(number(id) * 1000 + at), Expect::Absent);
+            }
+            let done = self.0.commit(transaction);
+            return done
+                .map(|()| String::new())
+                .map_err(|error| format!("{error:?}"));
+        }
         let record = subject(number(id));
         let expect = if id.starts_with('u') {
             match self.0.get(&record.key()) {
@@ -240,6 +272,12 @@ impl Store for Records {
     }
 
     fn present(&self, id: &str, detail: &str) -> bool {
+        if id.starts_with('m') {
+            return (0..300).all(|at| {
+                let key = subject(number(id) * 1000 + at).key();
+                matches!(self.0.get(&key), Ok(Some(_)))
+            });
+        }
         let least: u64 = detail.parse().unwrap_or(0);
         matches!(self.0.get(&subject(number(id)).key()), Ok(Some(held)) if held.version() >= least)
     }
@@ -253,6 +291,12 @@ impl Store for Records {
             // One handle. The first automatic checkpoint grows the store file and syncs it; the second
             // one, behind the rewrites, copies pages of records the first one wrote.
             return vec![Create, Op::Fill(1000), Op::Updates(1400)];
+        }
+        if variant() == "torn" && phase == "first" {
+            // The commit behind the second open writes many pages, so a log that holds its frames alone
+            // is copied into the store file page by page.
+            let early = [Create, Put("r1"), Put("r2"), Put("m3"), Close, Open];
+            return early.into_iter().chain([Put("m7"), Put("r4")]).collect();
         }
         let ids = ["r5001", "r5002", "r5003", "r5004", "r5005", "", "", "r5009"];
         if let Some(script) = paired(&[950, 1000], None, ids).filter(|_| phase == "first") {
@@ -403,7 +447,8 @@ impl Store for Spool {
         }
         let key = DeliveryKey::new(id).expect("a valid key");
         let kind = EventKind::new("note").expect("a valid kind");
-        let arrival = Arrival::new(key, kind, Vec::new(), vec![number(id) as u8; 200]);
+        let len = if id.starts_with('b') { 300_000 } else { 200 };
+        let arrival = Arrival::new(key, kind, Vec::new(), vec![number(id) as u8; len]);
         let at = self
             .spool
             .append(&source(), &arrival)
@@ -437,6 +482,18 @@ impl Store for Spool {
         use Op::{Close, Create, Open, Put};
         if let Some(script) = split(long("a", 325, ["a1001", "a1002"]), phase) {
             return script;
+        }
+        if variant() == "torn" && phase == "first" {
+            let early = [
+                Create,
+                Put("a1"),
+                Put("a2"),
+                Put("b3"),
+                Put("k2"),
+                Close,
+                Open,
+            ];
+            return early.into_iter().chain([Put("b7"), Put("a4")]).collect();
         }
         let ids = ["a5001", "a5002", "a5003", "a5004", "a5005", "", "", "a5009"];
         if let Some(script) = paired(&[950, 1000, 4], None, ids).filter(|_| phase == "first") {
@@ -666,6 +723,80 @@ fn stop(
     thread
 }
 
+/// Starts a second process of this binary on the same store and acks file, in the named phase.
+fn spawn(dir: &Path, log: &Log, phase: &str) -> std::process::Child {
+    let store = std::env::args().nth(2).unwrap_or_default();
+    std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args(["work", &store, phase])
+        .arg(dir)
+        .arg(&log.acks)
+        .env("SYNCFAULT_FAIL", "0")
+        .env("SYNCFAULT_SKIP", "0")
+        .env("SYNCFAULT_CUT", "0")
+        .env("SYNCFAULT_CUT_EVENT", "0")
+        .spawn()
+        .expect("start the second process")
+}
+
+/// Waits for the gate's file `name`. Returns false where the second process ended first.
+fn wait(child: &mut std::process::Child, name: &str) -> bool {
+    let started = Instant::now();
+    loop {
+        if gate(name).is_some_and(|mark| mark.exists()) {
+            break true;
+        }
+        if child
+            .try_wait()
+            .expect("the second process's state")
+            .is_some()
+        {
+            break false;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the second process neither stopped nor ended"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The second process of the `pwriter` schedule: it opens the store, puts one id, waits for the first
+/// process's go, puts a second id and ends with its handle open. Its lines in the acks file carry its own
+/// phase, and a refused put is a line of the schedule and no fault.
+fn putter<S: Store>(dir: &Path, log: &Log) -> ! {
+    let first = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == first {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::process::exit(0)
+    });
+    let store = match S::open(dir) {
+        Ok((store, _)) => store,
+        Err(text) => {
+            log.line("open", "", "REFUSED", &text);
+            std::process::exit(3);
+        }
+    };
+    let ids = [format!("{}8001", S::FILL), format!("{}8002", S::FILL)];
+    let put = |id: &str| match store.put(id) {
+        Ok(detail) => log.line("put", id, "OK", &detail),
+        Err(text) => log.line("peer put", id, "BUSY", &text),
+    };
+    put(&ids[0]);
+    let _ = gate("hold.ready").map(|ready| fs::write(ready, ""));
+    let started = Instant::now();
+    while !gate("hold.go").is_some_and(|go| go.exists()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the first process gave no go"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    put(&ids[1]);
+    std::process::exit(0)
+}
+
 fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
     let mut handle: Option<Arc<S>> = None;
     let mut peer: Option<Arc<S>> = None;
@@ -687,6 +818,8 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::Release => ("release", ""),
             Op::Third => ("third", ""),
             Op::HoldProcess(id) => ("hold process", id),
+            Op::PeerProcess => ("peer process", ""),
+            Op::PeerGo => ("peer go", ""),
         };
         log.step(&format!("{name} {id}"));
         let answer = match op {
@@ -767,39 +900,8 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 ] {
                     let _ = gate(name).map(fs::remove_file);
                 }
-                let store = std::env::args().nth(2).unwrap_or_default();
-                let child =
-                    std::process::Command::new(std::env::current_exe().expect("this binary"))
-                        .args(["work", &store, "held"])
-                        .arg(dir)
-                        .arg(&log.acks)
-                        .env("SYNCFAULT_FAIL", "0")
-                        .env("SYNCFAULT_SKIP", "0")
-                        .env("SYNCFAULT_CUT", "0")
-                        .env("SYNCFAULT_CUT_EVENT", "0")
-                        .spawn()
-                        .expect("start the second process");
-                let child = reader.insert(child);
-                let mut wait = |name: &str| {
-                    let started = Instant::now();
-                    loop {
-                        if gate(name).is_some_and(|mark| mark.exists()) {
-                            break true;
-                        }
-                        if child
-                            .try_wait()
-                            .expect("the second process's state")
-                            .is_some()
-                        {
-                            break false;
-                        }
-                        assert!(
-                            started.elapsed() < Duration::from_secs(120),
-                            "the second process neither stopped nor ended"
-                        );
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                };
+                let child = reader.insert(spawn(dir, log, "held"));
+                let mut wait = |name: &str| wait(child, name);
                 let ready = wait("hold.ready");
                 let answer = put(handle.as_ref(), log, id);
                 let _ = gate("hold.go").map(|go| fs::write(go, ""));
@@ -810,6 +912,29 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                     "ended with no stop"
                 };
                 answer.map(|()| format!("the second process {state}; frames {}", frames::<S>(dir)))
+            }
+            Op::PeerProcess => {
+                for name in ["hold.ready", "hold.go"] {
+                    let _ = gate(name).map(fs::remove_file);
+                }
+                let child = reader.insert(spawn(dir, log, "putter"));
+                let ready = wait(child, "hold.ready");
+                Ok(format!(
+                    "the second process {}; frames {}",
+                    if ready {
+                        "put and waits"
+                    } else {
+                        "ended early"
+                    },
+                    frames::<S>(dir)
+                ))
+            }
+            Op::PeerGo => {
+                let _ = gate("hold.go").map(|go| fs::write(go, ""));
+                if let Some(mut child) = reader.take() {
+                    child.wait().expect("the second process's end");
+                }
+                Ok(format!("frames {}", frames::<S>(dir)))
             }
             Op::Third => match S::open(dir) {
                 Ok((opened, note)) => {
@@ -856,7 +981,13 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Ok(detail)
                 if matches!(
                     op,
-                    Op::Hold | Op::Busy(_) | Op::Release | Op::Third | Op::HoldProcess(_)
+                    Op::Hold
+                        | Op::Busy(_)
+                        | Op::Release
+                        | Op::Third
+                        | Op::HoldProcess(_)
+                        | Op::PeerProcess
+                        | Op::PeerGo
                 ) =>
             {
                 log.line(name, id, "NOTE", &detail);
@@ -934,7 +1065,9 @@ fn held<S: Store>(dir: &Path) -> ! {
 }
 
 fn base(store: &str) -> &str {
-    for kind in ["reader", "writer", "plain", "opener", "process", "rewrite"] {
+    for kind in [
+        "popener", "pwriter", "reader", "writer", "plain", "opener", "process", "rewrite", "torn",
+    ] {
         if let Some(short) = store
             .strip_suffix(kind)
             .and_then(|short| short.strip_suffix('-'))
@@ -965,6 +1098,13 @@ pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
             "records" => held::<Records>(dir),
             "blobs" => held::<Blobs>(dir),
             _ => held::<Spool>(dir),
+        }
+    }
+    if phase == "putter" {
+        match base(store) {
+            "records" => putter::<Records>(dir, &log),
+            "blobs" => putter::<Blobs>(dir, &log),
+            _ => putter::<Spool>(dir, &log),
         }
     }
     match base(store) {
