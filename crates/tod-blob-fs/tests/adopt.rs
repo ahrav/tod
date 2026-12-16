@@ -7,7 +7,7 @@ mod scratch;
 mod adopt {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Weak};
 
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
@@ -173,6 +173,64 @@ mod adopt {
             assert_eq!(open(&root).get(at, &ContentHash::of(b"staged")), Ok(None));
             dir.finish();
         }
+    }
+
+    /// Once armed, the authorizer ignores the commit and the transaction guard's rollback, and allows the write
+    /// path's rollback.
+    #[test]
+    fn a_rollback_the_engine_skips_once_is_ended_by_the_write_paths_own() {
+        let at = compartment(12);
+        let (dir, root) = stored("a_rollback_the_engine_skips_once", at, b"warm");
+        let store = open(&root);
+        let mut connection = engine_open(&file_of(&root, at));
+        let armed = Arc::new(AtomicBool::new(false));
+        let rollbacks = Arc::new(AtomicUsize::new(0));
+        let (is_armed, seen) = (Arc::clone(&armed), Arc::clone(&rollbacks));
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                let skipped = is_armed.load(Ordering::SeqCst)
+                    && (commit(&context.action)
+                        || (rollback(&context.action) && seen.fetch_add(1, Ordering::SeqCst) == 0));
+                if skipped {
+                    Authorization::Ignore
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .expect("install the authorizer");
+        store.adopt(at, connection).expect("adopt the connection");
+        armed.store(true, Ordering::SeqCst);
+        let error = store
+            .put(at, b"staged")
+            .expect_err("a skipped commit fails");
+        assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
+        let fault = store.fault().expect("the handle is quarantined");
+        assert_eq!(fault.step, "commit the payload", "{fault}");
+        assert_eq!(
+            rollbacks.load(Ordering::SeqCst),
+            2,
+            "the guard's rollback, which the engine skipped, and the write path's own"
+        );
+        assert_eq!(
+            store.adopt(at, engine_open(&file_of(&root, at))),
+            Err(OpenError::AlreadyOpen),
+            "a connection the write path's rollback freed stays installed"
+        );
+        assert_eq!(store.get(at, &ContentHash::of(b"staged")), Ok(None));
+        let other = open(&root);
+        assert_eq!(
+            other.put(at, b"peer"),
+            Ok(ContentHash::of(b"peer")),
+            "the file's write lock is free"
+        );
+        assert_eq!(other.get(at, &ContentHash::of(b"staged")), Ok(None));
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"peer")),
+            Ok(Some(b"peer".to_vec()))
+        );
+        drop((store, other));
+        assert_eq!(open(&root).get(at, &ContentHash::of(b"staged")), Ok(None));
+        dir.finish();
     }
 
     fn pragma_assignment(action: &AuthAction<'_>) -> bool {

@@ -1784,6 +1784,7 @@ fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound
         .adopt(home, chunked(&path, 40 << 10))
         .expect("adopt the first chunked connection");
     while pragma(&store, home, "page_count") <= 160 {
+        assert!(acknowledged.len() < 1024, "the puts pass 160 pages");
         let payload = numbered(acknowledged.len(), 4000);
         assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
         acknowledged.push(payload);
