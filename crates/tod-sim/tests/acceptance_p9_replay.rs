@@ -188,7 +188,7 @@ mod acceptance {
             use tod_sim::eval::case::{CaseId, Refusal as CaseRefusal};
             use tod_sim::eval::replay::{Memory, Refusal, Replayed, directory, read_directory};
 
-            use crate::versions::{Counting, H1, file, sound};
+            use crate::versions::{Counting, H1, H3, T1, file, sound};
 
             #[track_caller]
             fn refused(entries: &[(&str, &str)]) -> Refusal {
@@ -231,6 +231,13 @@ mod acceptance {
                     expected.to_string(),
                     format!("\"b-1.json\" holds a changed input at \"{H1}\"")
                 );
+                let expired = file("b-0", &[(H1, Some(T1)), (H3, None)]);
+                let behind_an_expired_case = [
+                    ("b-1.json", changed.as_str()),
+                    ("b-0.json", &expired),
+                    ("a-0.json", &sound("a-0")),
+                ];
+                assert_eq!(refused(&behind_an_expired_case), expected);
             }
 
             #[test]
