@@ -23,6 +23,11 @@ required-features = ["blob-fs", "store-sqlite"]
 name = "start"
 required-features = ["runner-child"]
 
+[[test]]
+name = "whole"
+harness = false
+required-features = ["blob-fs", "store-sqlite", "intake-spool", "runner-child"]
+
 [[bench]]
 name = "burst_intake"
 harness = false
