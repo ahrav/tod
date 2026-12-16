@@ -473,6 +473,19 @@ mod tests {
             "two deliveries"
         );
         let mut fixture = history();
+        fixture.event(5, ("alpha", "a1"), EventStatus::Pending, None, None);
+        fixture.event(6, ("alpha", "a2"), EventStatus::Pending, None, None);
+        let a2 = Violation::new("i1_c", "I1.c", Concern::Delivery(delivery("alpha", "a2")));
+        let snapshot = fixture.snapshot();
+        assert_eq!(snapshot.events().count(), 6, "two more events");
+        let tally = i1_c(&snapshot);
+        assert_eq!(tally.violations, [a1(), a2], "two deliveries of one source");
+        assert_eq!(
+            tally.premise_count("i1_c"),
+            4,
+            "a1, a2, b1 and g1, each once over six events"
+        );
+        let mut fixture = history();
         fixture.event(5, ("beta", "a1"), EventStatus::Pending, None, None);
         let tally = i1_c(&fixture.snapshot());
         assert!(tally.is_clean(), "{tally:?}");
