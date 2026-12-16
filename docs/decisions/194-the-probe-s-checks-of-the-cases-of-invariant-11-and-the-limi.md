@@ -31,19 +31,20 @@ first entry, and the first case failed with `I11.W7` at 47 of the 64 seeds. The 
 whose id leaves the operation out, collides at a task's second receipt and ends the run at the liveness bound.
 The missing entry of an `Unknown` outcome failed the first case at two seeds, 34 and 42.
 
-**What the cases leave unjudged.** Each line is a planted defect that every test and every seed of 0 to 63
-passed, with the reason it stays.
+**What the cases leave unjudged.** Seven planted defects passed every test and every seed of 0 to 63. Each
+needs a fixture or a hook of the rig's engine or roles that the files of issue 194 do not hold, and the lead
+put the seven on the list of the rig's next cycle, in the order of the lines below.
 
 - A writer defect in the branch of `bind` that binds a wait's completion. The host step of the `tasks` scenario
   hands `bind` the first event of each task alone, and a completion is bound by its settlement or its
   registration, so that branch runs in no case. The case adds no role step.
-- A mark read from a marking commit that the store refused, and a map that takes the task keys of a `bind`
-  commit that did not apply. The first needs a third slot's commit between a second dispatch's reads and its
-  own mark, and a forced grant of the engine's test hooks fails a commit before it reaches the engine's read of
-  the commit; the second names tasks that no snapshot stores.
-- A map that takes the event of a later `bind` that puts the task again. The reference kernel's `bind` puts a
-  task only where it makes one.
-- A count of `fact.after_takeover` at an outcome commit that the store refuses behind a takeover, and a count
-  of `wait.resumed_elsewhere` at the parker's own reclaim of its parked task. The first needs a refused commit
-  as above; the second waits for the first scripted fixture that parks a task, which the lead listed for the
-  rig's next cycle.
+- A mark read from a marking commit that the store refused, and a count of `fact.after_takeover` at an outcome
+  commit that the store refused behind a takeover. A forced grant of the engine's test hooks fails a commit
+  before it reaches the engine's read of the commit, so no scripted case holds a refused commit; the first also
+  needs a third slot's commit between a second dispatch's reads and its own mark.
+- A count of `wait.resumed_elsewhere` at the parker's own reclaim of its parked task, and a parker recorded for
+  a step that did not park. Both wait for the first scripted fixture that parks a task; the second changes no
+  count while a task reads `Pending` behind its holder's step only through a park.
+- A map that takes the event of a later `bind` that puts the task again, and a map that takes the task keys of
+  a `bind` commit that did not apply. The reference kernel's `bind` puts a task only where it makes one, and
+  the keys of a commit that did not apply name tasks that no snapshot stores.
