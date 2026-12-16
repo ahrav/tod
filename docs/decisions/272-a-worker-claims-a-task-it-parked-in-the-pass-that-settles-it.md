@@ -157,13 +157,21 @@ work queue does not list it yet, once with the clock held there and once with th
 the pass's reading. `worker_keeps_a_task_it_parked_across_a_busy_store` holds the failed read, the `Contended`
 claim and the grant whose answer is lost, each walk-ended pass with no page read, the lost grant's fresh term, a
 `Contended` claim of the task parked first, which holds the greater id, behind which the walk claims the task
-parked next, and a failed read that ends a pass behind a full page of refused claims, after which the next pass
-reads the first page. `task_outside_its_workers_kept_list_waits_for_the_expiry` holds a list of one page with one
+parked next, and a full page of refused claims behind a `Waiting` entry, where the next pass reads behind that
+page's cursor, and where a failed read, a grant whose answer is lost and a grant each end a pass, after which the
+next seeking pass reads the first page. `task_outside_its_workers_kept_list_waits_for_the_expiry` holds a list of
+one page with one
 task more parked, where the task parked first is not the least id and a settled task kept behind a `Waiting` one
 is claimed while that one stays kept; a kept task whose lease expired while it stood `Waiting`; a task that
 another worker took over behind the expiry, which the walk reads once and claims by no call; and four kept tasks,
 the first `Waiting`, the second cancelled, the last two settled, where the walk removes the cancelled entry and
-reads it no more, and the `Waiting` one, once its wait settles, is claimed ahead of the task parked last.
+reads it no more, and the `Waiting` one, once its wait settles, is claimed ahead of the task parked last; a park
+whose commit applied and whose answer was lost, which enters no list and waits for one millisecond past its expiry;
+runs that end `PeerGone`, `AnswerFailed`, `TurnCap` and `LeaseLost`, behind which the first seeking pass reads the
+task's row as often as the next one; an entry whose lease expired ahead of a settled one, which the walk claims in
+the same pass; and a task claimed through the page behind a `Contended` claim of the walk, with the clock moved
+past the kept expiry inside the pass, whose next park enters it a second time: the walk reads its row twice a
+pass, one grant removes one entry, and the entry left reads the row `Done` once and leaves.
 The leg of a tool wait with no job in
 `acceptance::p5::fresh_session_finishes_after_a_worker_kill` asserted that the pass behind the tool's result was
 `Idle` while the parked run's lease stood; by the sentence of #174's entry quoted above it now asserts that the
