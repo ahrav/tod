@@ -73,6 +73,7 @@ const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
+const FOLD: &str = "fold the log into the spool file";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -439,7 +440,7 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
-                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated);
+                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated, true);
                     }
                     Ok(base) => {
                         if let Some(kept) = joined(&connect, &path)? {
@@ -481,7 +482,7 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
-        Self::admit(connection, path, live, expected, sync, true)
+        Self::admit(connection, path, live, expected, sync, true, false)
     }
 
     fn admit(
@@ -491,6 +492,7 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         share: bool,
+        first: bool,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let connection = LiveConnection {
@@ -531,6 +533,17 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
+        if first && fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() > 0) {
+            let busy: i64 = connection
+                .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(OpenError::engine(FOLD))?;
+            if busy != 0 {
+                return Err(OpenError::Failed {
+                    step: FOLD,
+                    code: 5,
+                });
+            }
+        }
         if let Some(live) = &connection.live {
             if let Err(error) = sync(live) {
                 if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
