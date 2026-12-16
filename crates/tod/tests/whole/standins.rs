@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::compute::{Compute, Instance, LiveInstance};
 use tod_core::ports::model_access::{
-    InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelRequest,
+    InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest,
 };
 use tod_core::ports::runner::Submitted;
 use tod_core::ports::sandbox::{
@@ -17,7 +17,7 @@ use tod_core::ports::sandbox::{
 };
 use tod_core::records::{CorrelationId, Cost, ModelVersion, TaskId, Timestamp};
 
-use crate::{INSTANCES, JOBS, MODEL_LOG};
+use crate::{FAULT, INSTANCES, JOBS, MODEL_LOG};
 
 fn unavailable(error: &std::io::Error) -> PortError {
     PortError::new(PortErrorKind::Unavailable, &error.to_string())
@@ -41,9 +41,20 @@ pub struct ModelStandIn {
 }
 
 impl ModelStandIn {
+    /// With `TOD_WHOLE_FAULT` set to `server` or `throttled`, the first call of this value faults with that
+    /// class.
     pub fn new(root: &Path) -> Self {
+        let inner = InMemoryModelAccess::new(7);
+        let fault = match std::env::var(FAULT).as_deref() {
+            Ok("server") => Some(ModelFault::Server),
+            Ok("throttled") => Some(ModelFault::Throttled),
+            _ => None,
+        };
+        if let Some(fault) = fault {
+            inner.fail_next(ModelError::new(fault, "scripted"));
+        }
         Self {
-            inner: InMemoryModelAccess::new(7),
+            inner,
             log: root.join(MODEL_LOG),
         }
     }

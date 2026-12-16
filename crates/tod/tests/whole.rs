@@ -39,6 +39,7 @@ pub const REFUSE_SPEND: &str = "TOD_WHOLE_REFUSE_SPEND";
 pub const RETOOL: &str = "TOD_WHOLE_RETOOL";
 pub const SUBMIT_AGAIN: &str = "TOD_WHOLE_SUBMIT_AGAIN";
 pub const ADAPTERS: &str = "TOD_WHOLE_ADAPTERS";
+pub const FAULT: &str = "TOD_WHOLE_FAULT";
 pub const JOB_MS: &str = "TOD_WHOLE_JOB_MS";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
