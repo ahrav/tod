@@ -113,8 +113,9 @@ instant, and the record store's port checks a set of versions together inside a 
 the pass and names no kind of call, since the verb's loop can read again and plan again into a later commit: a
 call that ends in a commit can hold such a pass.
 
-The cost is at most 63 point reads of the record store in a pass that commits nothing, since that pass ends in
-`TooLarge` or in a new plan. A call over a stable, unpaused chain of 61 scopes makes 126 point reads, where the
+The cost is at most 63 added point reads of the record store in a pass that commits nothing, since that pass ends
+in `TooLarge`, in `Unavailable` where one of those reads fails, or in a new plan. A call over a stable, unpaused
+chain of 61 scopes makes 126 point reads, where the
 base made 63 and committed, and the take-in of the worker loop makes them at each retry of such an event. The
 cost falls on no serving path: a pass of `bind` that commits reads each of its rows once, as on the base, and
 the refusal of a chain of 62 scopes or more read its rows twice on the base as well. The case
@@ -196,6 +197,13 @@ Each convention binds the writer named with it.
   reads of its two legs: 62 where `bind` commits 60 scopes and 126 where it refuses 61.
 - The rig's unit case of a claim over a nested dispatch lists three keys: the task, the operation and the
   operation's failed entry.
+- "A run that plans a task adds its intake cost to the liveness bound"
+  (`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`) states the figures of its two cases in
+  `engine/tests/waves.rs`: 29 port calls of the worker and 86 in all where eight deliveries of one planned key
+  pass, and 121 where five further deliveries pass. The worker's dispatch reads the store's clock once in the pass
+  that commits its outcome, one port call more, so those figures now read 30, 87 and 122. The pump's 57 calls, the
+  planned figure of 56, the intake cost of 70, the bound of 126 and the sixth delivery's failure at 126 calls
+  stay as that entry states them.
 - The line of `.config/nextest.toml` that skipped the main case of the test of invariant 11 is removed, as "The
   walk of a trace entry's causal path and the failing case of invariant 11"
   (`191-the-walk-of-a-trace-entry-s-causal-path-and-the-failing-case.md`) announced under "The filter line and its
