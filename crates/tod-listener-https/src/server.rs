@@ -344,10 +344,19 @@ fn handshake<T: Transport>(stream: &mut Stream<'_, T>) -> io::Result<()> {
     Ok(())
 }
 
+/// `send` uses the transport in write-only mode.
 fn send<T: Transport>(stream: &mut Stream<'_, T>, bytes: &[u8]) -> io::Result<()> {
-    stream.conn.set_buffer_limit(None);
-    stream.conn.writer().write_all(bytes)?;
+    let mut left = bytes;
+    while !left.is_empty() {
+        let taken = stream.conn.writer().write(left)?;
+        left = &left[taken..];
+        drain(stream)?;
+    }
     stream.conn.send_close_notify();
+    drain(stream)
+}
+
+fn drain<T: Transport>(stream: &mut Stream<'_, T>) -> io::Result<()> {
     while stream.conn.wants_write() {
         stream.conn.write_tls(&mut stream.sock)?;
     }

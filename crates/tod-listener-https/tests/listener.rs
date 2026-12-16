@@ -899,6 +899,8 @@ mod gt_5_no_bypass {
             "tracing",
             "stderr",
             "stdout",
+            "include!",
+            "#[path",
         ];
         assert_eq!(hits(&files, &needles), Vec::new());
         let manifest =
@@ -1079,4 +1081,44 @@ fn a_dropped_serving_ends_its_workers_and_closes_its_socket() {
     drop(serving);
     let refused = TcpStream::connect(at).err().map(|error| error.kind());
     assert_eq!(refused, Some(io::ErrorKind::ConnectionRefused));
+}
+
+#[test]
+fn a_handle_taken_before_the_workers_start_reads_their_later_refusals() {
+    let keys = keys();
+    let bound = listener(&keys)
+        .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .expect("a bind on loopback");
+    let refusals = bound.refusals();
+    let (handler, _) = counting();
+    let serving = bound.serve(handler);
+    assert_eq!(refusals.read().direct, 0);
+    let probe = b"GET /v1/health HTTP/1.1\r\n\r\n";
+    assert_eq!(
+        exchange(serving.address(), &client(&keys, &TLS13), probe),
+        REFUSAL
+    );
+    assert_eq!((refusals.read().direct, refusals.read().verified), (1, 0));
+}
+
+#[test]
+fn the_refusals_write_takes_the_time_left_to_the_answers_deadline() {
+    let keys = keys();
+    for version in VERSIONS {
+        let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
+        let duplex = Duplex::new(&client(&keys, version), head, 1, Duration::from_millis(5));
+        assert_eq!(
+            duplex.served(&listener(&keys)),
+            Outcome::Refused,
+            "{version:?}"
+        );
+        let script = duplex.script();
+        assert_eq!(script.received, REFUSAL, "{version:?}");
+        let (at, left) = *script.limits.last().expect("the write's limit");
+        assert_eq!(at + left, tod_listener_https::ANSWER, "{version:?}");
+        assert!(
+            at < HEAD,
+            "{version:?}: the head arrived inside its deadline"
+        );
+    }
 }

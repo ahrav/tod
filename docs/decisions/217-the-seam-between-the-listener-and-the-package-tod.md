@@ -18,7 +18,8 @@ The seam below is the one the wired gate's and the endpoints' changes build on, 
   binds a port the system picks. It is the one bind call of the workspace's sources.
 - The gate is asked with the parsed head. A handler is called with the gate's `Admission`, which shows the
   action and the declared length, and with a reader of the body that yields at most that length, under the
-  body's deadline.
+  body's deadline: a body that ends short of the length reads `UnexpectedEof`, and a passed deadline reads
+  `TimedOut` or `WouldBlock`. The reader takes the bytes that the head's last read carried past its end first.
 - A handler answers an `Answer`: a `Code` of 200, 202, 400 or 503 and the body's bytes. The listener writes the
   status line, `Content-Length`, `Content-Type: application/json` exactly where the body holds a byte, and
   `Connection: close`.

@@ -144,7 +144,7 @@ pub struct Refused {
 }
 
 /// Clones share the gate's refusal counters.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Refusals(Arc<[AtomicU64; 2]>);
 
 impl Refusals {
@@ -169,7 +169,7 @@ impl Gate {
     pub fn unwired() -> Self {
         Self {
             anchor: Vec::new(),
-            refusals: Refusals::default(),
+            refusals: Refusals(Arc::default()),
         }
     }
 
@@ -187,7 +187,11 @@ impl Gate {
     pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {
         let judged = self.judge(head);
         if judged.is_err() {
-            self.refusals.0[connection as usize].fetch_add(1, Ordering::SeqCst);
+            let slot = match connection {
+                Connection::Direct => 0,
+                Connection::Verified => 1,
+            };
+            self.refusals.0[slot].fetch_add(1, Ordering::SeqCst);
         }
         judged
     }

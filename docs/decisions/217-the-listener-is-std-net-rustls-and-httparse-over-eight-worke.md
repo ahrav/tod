@@ -29,5 +29,5 @@ pull request's base and with `cargo deny check` under the kit's dependency polic
 
 Weighed against the request loop of the workspace: an async runtime with an HTTP server crate costs sixteen
 more crates for about 250 fewer lines of the workspace, so the loop stands in the workspace: the crate holds
-561 lines of code after the formatter, blank lines and comments aside. What it leaves unsupported, each a matter of a later decision: a second request on one connection
+550 lines of code after the formatter, blank lines and comments aside. What it leaves unsupported, each a matter of a later decision: a second request on one connection
 (keep-alive), a body framed by chunks (`Transfer-Encoding` reads the refusal), and HTTP/2.

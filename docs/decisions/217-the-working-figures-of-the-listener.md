@@ -28,18 +28,20 @@ The limits that stand, each stated by issue #209:
 - A peer past the eight waits in the system's backlog, whose length is the standard library's and the host's and
   no figure of this file.
 - A handler that panics ends its connection with no HTTP byte, and its worker goes on to its next accept; the
-  case of that leg needs an admitted request and lands with the wired gate. The default panic hook writes one
-  line to standard error for such a panic.
+  case of that leg needs an admitted request and lands with the wired gate. The default panic hook writes the
+  panic's location and message to standard error, so a handler's panic message must hold no request text.
 - The standard library's backlog reads 128 on this toolchain, so at this head a peer at the tail of a backlog of
-  silent peers waits up to 16 head deadlines, 160 s.
+  silent peers waits about 16 head deadlines, near 160 s.
 - The handler's own work holds no deadline: the body's reads and the answer's write do. An admitted connection
   holds its worker for up to 40 s and the handler's time, and a handler that returns past 40 s has its answer
   dropped after its effect committed, so its caller reads an unknown outcome.
-- The listener holds the whole answer, and the TLS library encrypts it whole before the first write: up to two
-  copies of the body for each worker. The handler alone bounds an answer's size.
+- The listener holds the answer's bytes whole, and hands them to the TLS library in parts that its default
+  buffer of 64 KiB takes, each written before the next: the answer and at most one buffer for each worker. The
+  handler alone bounds an answer's size.
 - A refusal closes the connection with the body's bytes unread. Where a peer sent body bytes that the kernel
   still holds, the close reads as a reset, and such a peer can miss the refusal; the deployment's probes carry
   no body. A refused POST with a large body, from the front once the gate is wired, can meet the same reset.
 - A dropped `Serving` joins its workers once every wake connects, so its drop waits for each connection in
   service: up to the head deadline at this head, and up to the answer's deadline and the handler's time once a
-  gate admits. Where a wake fails it joins none, and each worker ends at its next accept.
+  gate admits. Where a wake fails the drop takes up to 8 s, one connect timeout a worker, and joins none; the
+  socket then stays open until each worker's next accept ends it.
