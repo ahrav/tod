@@ -359,6 +359,9 @@ mod tests {
         let path = |name: &str| Path::new("cases").join(name);
         let refused = |name: &str, kind| Err(Refusal::Path(path(name), kind));
         let both = ["a-0.json", "memory.json"];
+        let late = ["b-1.json", "a-0.json"];
+        let in_id_order = vec!["a-0.json", "b-1.json"];
+        let raw: &[u8] = b" \xff\r\n";
         let denied = ErrorKind::PermissionDenied;
         type Seen = (Result<usize, Refusal>, Vec<Condition>, Vec<&'static str>);
         let rows: [(&[&str], Memory, &[Read], Seen); 9] = [
@@ -393,10 +396,10 @@ mod tests {
             (
                 &both,
                 Memory::Updating,
-                &[sound, ("memory.json", Ok(b"[]"))],
+                &[sound, ("memory.json", Ok(raw))],
                 (
                     Ok(1),
-                    vec![Condition::Updating(Some(b"[]".to_vec()))],
+                    vec![Condition::Updating(Some(raw.to_vec()))],
                     both.to_vec(),
                 ),
             ),
@@ -417,19 +420,19 @@ mod tests {
                 (refused("memory.json", denied), Vec::new(), both.to_vec()),
             ),
             (
-                &both,
+                &late,
                 Memory::Reset,
-                &[("a-0.json", Err(denied))],
-                (refused("a-0.json", denied), Vec::new(), vec!["a-0.json"]),
+                &[sound, ("b-1.json", Err(denied))],
+                (refused("b-1.json", denied), Vec::new(), in_id_order.clone()),
             ),
             (
-                &both,
+                &late,
                 Memory::Reset,
-                &[("a-0.json", Ok(&[0xff]))],
+                &[sound, ("b-1.json", Ok(&[0xff]))],
                 (
-                    refused("a-0.json", ErrorKind::InvalidData),
+                    refused("b-1.json", ErrorKind::InvalidData),
                     Vec::new(),
-                    vec!["a-0.json"],
+                    in_id_order,
                 ),
             ),
         ];
@@ -456,11 +459,8 @@ mod tests {
                 "row {number}"
             );
         }
-        let shown = Refusal::Path(path("memory.json"), ErrorKind::NotFound).to_string();
-        assert_eq!(
-            shown,
-            r#""cases/memory.json" does not read: entity not found"#
-        );
+        let shown = Refusal::Path(PathBuf::from("memory.json"), ErrorKind::NotFound).to_string();
+        assert_eq!(shown, r#""memory.json" does not read: entity not found"#);
     }
 
     #[test]
