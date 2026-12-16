@@ -1821,6 +1821,12 @@ mod acceptance {
             let far_note = world.note_in(rig.scope, world.far(), vec![leaf.clone()]);
             let middle = world.note_in(rig.scope, world.home(), vec![far_note.clone()]);
             let top = world.note_in(rig.scope, world.home(), vec![middle]);
+            // Each note cites two home subjects, and one of them moves out of the read set during the
+            // other's get: the first cited under `paired`, the last cited under `mirrored`.
+            let [head, tail, lead, rear] =
+                [(); 4].map(|()| world.subject_in(rig.scope, world.home()));
+            let paired = world.note_in(rig.scope, world.home(), vec![head.clone(), tail.clone()]);
+            let mirrored = world.note_in(rig.scope, world.home(), vec![lead.clone(), rear.clone()]);
             for (trigger, put, asked, want) in [
                 (&requested, moved(&requested, unread), &requested, Err(READ)),
                 (&lifted, moved(&lifted, unread), &lifted, Err(READ)),
@@ -1831,6 +1837,8 @@ mod acceptance {
                 (&relinked, cites(&relinked, &private), &above, Ok(())),
                 (&leaf, cites(&far_note, &outside), &top, Err(READ)),
                 (&held_leaf, moved(&held_leaf, unread), &held_note, Err(READ)),
+                (&tail, moved(&head, unread), &paired, Err(READ)),
+                (&lead, moved(&rear, unread), &mirrored, Err(READ)),
             ] {
                 let moving = put.key();
                 let already_private = asked == &held_note;
