@@ -357,7 +357,8 @@ impl SqliteStore {
         let held = open(dir);
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
-            .and_then(|()| validate(&connection, layout::STEPS, &path));
+            .and_then(|()| validate(&connection, layout::STEPS, &path))
+            .and_then(|found| fold(&connection, &path).map(|()| found));
         Self::settle(connection, clock, false, true, Some(&path), checked)
             .map(|store| store.synced(held, sync))
     }
@@ -721,6 +722,16 @@ fn migrate(
             }
         },
     )
+}
+
+/// A nonempty log at `open` can contain frames from a commit whose sync failed. `fold` requests a `TRUNCATE`
+/// checkpoint.
+fn fold(connection: &Connection, main: &Path) -> Result<(), OpenError> {
+    const FOLD: &str = "fold the log into the store file";
+    if log_len(main).map_err(OpenError::io(FOLD))? == 0 {
+        return Ok(());
+    }
+    scalar::<i64>(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", FOLD).map(|_| ())
 }
 
 fn up_to_date(current: usize, steps: &[&str], meta: Meta) -> bool {
