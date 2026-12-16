@@ -239,6 +239,13 @@ mod acceptance {
                     ("a-0.json", &sound("a-0")),
                 ];
                 assert_eq!(refused(&behind_an_expired_case), expected);
+                let later = file("c-2", &[(H3, Some("build 42 of atlas failed"))]);
+                let two_changed = [
+                    ("c-2.json", later.as_str()),
+                    ("b-1.json", &changed),
+                    ("a-0.json", &sound("a-0")),
+                ];
+                assert_eq!(refused(&two_changed), expected, "the first in id order");
             }
 
             #[test]
