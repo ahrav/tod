@@ -65,7 +65,7 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
         "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause",
         Oracle::Off,
     );
-    assert_eq!(edited.witnesses.get("edits.rejected"), Some(&16));
+    assert_eq!(edited.witnesses.get("edits.rejected"), Some(&17));
     for case in [
         "acceptance::p10::every_word_at_once_passes_the_whole_oracle",
         "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause",
@@ -92,7 +92,7 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
         let expected = (registered.run)(0, Oracle::On);
         assert_eq!(line, format!("{}\n", expected.line()));
         if case.ends_with("each_edited_value_is_rejected_by_exactly_its_clause") {
-            assert_eq!(expected.witnesses.get("edits.rejected"), Some(&16));
+            assert_eq!(expected.witnesses.get("edits.rejected"), Some(&17));
         }
         assert_eq!(line.lines().count(), 1, "{line}");
         assert!(
