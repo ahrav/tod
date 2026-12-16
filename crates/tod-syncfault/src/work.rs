@@ -294,6 +294,21 @@ impl Store for Records {
             // one, behind the rewrites, copies pages of records the first one wrote.
             return vec![Create, Op::Fill(1000), Op::Updates(1400)];
         }
+        if variant() == "restart" {
+            // The second process carries the log to its checkpoint and commits again, which starts the
+            // log anew.
+            return if phase == "first" {
+                vec![Create, Op::Fill(950)]
+            } else {
+                vec![
+                    Open,
+                    Op::Fill(1000),
+                    Put("r5001"),
+                    Put("r5002"),
+                    Put("r5003"),
+                ]
+            };
+        }
         if variant() == "torn" && phase == "first" {
             // The commit behind the second open writes many pages, so a log that holds its frames alone
             // is copied into the store file page by page.
@@ -379,6 +394,14 @@ impl Store for Blobs {
             "c1:p5001", "c1:p5002", "c1:p5003", "c1:p5004", "c1:p5005", "c1:p5006", "c1:p5007",
             "c1:p5009",
         ];
+        if variant() == "restart" {
+            return if phase == "first" {
+                vec![Create, Put("c1:p5006"), Put("c1:p5007")]
+            } else {
+                let late = [Put("c1:p5001"), Put("c1:p5002"), Put("c1:p5003")];
+                [Open, Put("c1:big5000")].into_iter().chain(late).collect()
+            };
+        }
         if variant() == "getter" && phase != "first" {
             // The second process reads and closes, so its handle never reaches a first put.
             return vec![Open, Op::Peek, Close];
@@ -491,6 +514,19 @@ impl Store for Spool {
         use Op::{Close, Create, Open, Put};
         if let Some(script) = split(long("a", 325, ["a1001", "a1002"]), phase) {
             return script;
+        }
+        if variant() == "restart" {
+            return if phase == "first" {
+                vec![Create, Op::Fill(950)]
+            } else {
+                vec![
+                    Open,
+                    Op::Fill(1000),
+                    Put("a5001"),
+                    Put("a5002"),
+                    Put("a5003"),
+                ]
+            };
         }
         if variant() == "torn" && phase == "first" {
             let early = [
@@ -810,12 +846,74 @@ fn putter<S: Store>(dir: &Path, log: &Log) -> ! {
     std::process::exit(0)
 }
 
+/// The live peer of the `restart` schedule, a process that the caller starts beside the workload's own. It
+/// opens the store, puts once and waits for the mark `peer.go` beside the acks file, which the caller
+/// writes once another process has ended inside its restart of the log. It then puts and reads each put
+/// back through its own handle: five puts, enough puts to carry the log past the checkpoint's bound, and
+/// five more. It ends with its handle open.
+fn peer<S: Store>(dir: &Path, log: &Log) -> ! {
+    let mark = |name: &str| log.acks.with_file_name(name);
+    let store = match S::open(dir) {
+        Ok((store, _)) => store,
+        Err(text) => {
+            log.line("open", "", "ERR", &text);
+            std::process::exit(3);
+        }
+    };
+    log.line("open", "", "OK", "");
+    let put = |number: usize, read: bool| {
+        let id = format!("{}{number}", S::FILL);
+        match store.put(&id) {
+            Ok(detail) => {
+                log.line("put", &id, "OK", &detail);
+                if read {
+                    let state = if store.present(&id, &detail) {
+                        "PRESENT"
+                    } else {
+                        "ABSENT"
+                    };
+                    log.line("read back", &id, state, "through the peer's own handle");
+                }
+            }
+            Err(text) => log.line("peer put", &id, "REFUSED", &text),
+        }
+    };
+    put(900_000, true);
+    fs::write(mark("peer.ready"), "").expect("write the peer's mark");
+    let started = Instant::now();
+    while !mark("peer.go").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the caller gave no go"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for at in 1..=5 {
+        put(900_000 + at, true);
+    }
+    let fill = std::env::var("SYNCFAULT_PEER_PUTS");
+    let fill: usize = fill
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1_100);
+    for at in 0..fill {
+        put(910_000 + at, false);
+    }
+    for at in 6..=10 {
+        put(900_000 + at, true);
+    }
+    log.line("end", "", "NOTE", &format!("frames {}", frames::<S>(dir)));
+    std::process::exit(0)
+}
+
 fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
     let mut handle: Option<Arc<S>> = None;
     let mut peer: Option<Arc<S>> = None;
     let mut stopped: Option<JoinHandle<()>> = None;
     let mut reader: Option<std::process::Child> = None;
-    let next = Arc::new(AtomicUsize::new(0));
+    // A later process generates ids apart from the first one's.
+    let start = if log.phase == "first" { 0 } else { 100_000 };
+    let next = Arc::new(AtomicUsize::new(start));
     for op in S::script(&log.phase) {
         let (name, id) = match op {
             Op::Create => ("create", ""),
@@ -1088,7 +1186,7 @@ fn held<S: Store>(dir: &Path) -> ! {
 fn base(store: &str) -> &str {
     for kind in [
         "popener", "pwriter", "reader", "writer", "plain", "opener", "process", "rewrite", "torn",
-        "getter",
+        "getter", "restart",
     ] {
         if let Some(short) = store
             .strip_suffix(kind)
@@ -1120,6 +1218,13 @@ pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
             "records" => held::<Records>(dir),
             "blobs" => held::<Blobs>(dir),
             _ => held::<Spool>(dir),
+        }
+    }
+    if phase == "peer" {
+        match base(store) {
+            "records" => peer::<Records>(dir, &log),
+            "blobs" => peer::<Blobs>(dir, &log),
+            _ => peer::<Spool>(dir, &log),
         }
     }
     if phase == "putter" {
