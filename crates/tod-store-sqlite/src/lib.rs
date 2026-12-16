@@ -258,11 +258,8 @@ impl SqliteStore {
     /// engine can reset the mode of an empty log or index.
     ///
     /// The caller gives a store whose files the engine can write, as for `from_connection`: `open` reads the
-    /// owner's write bit of the main file and of each engine file, and the main file's access. A store whose
-    /// log or index is read-only for a cause the owner bit does not show (an immutable attribute, a read-only
-    /// mount) opens, since the engine opens such a file read-only, and the engine refuses the handle's first
-    /// write. If a pending layout step or form-level raise requires a write, `open` fails when the engine refuses
-    /// the write.
+    /// owner's write bit of the main file and of each engine file, and the main file's access. If a pending layout
+    /// step or form-level raise requires a write, `open` fails when the engine refuses the write.
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
@@ -408,9 +405,7 @@ impl SqliteStore {
     /// `readonly_shm` and with writable engine files. The checks read the connection at adoption. The `synchronous` readback covers this connection, and on a
     /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
     /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
-    /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable:
-    /// a store whose log or index is read-only for a cause the owner bit does not show (an immutable attribute, a
-    /// read-only mount) opens, and the engine refuses the handle's first write.
+    /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable.
     /// If a pending layout step or form-level raise requires a write, `from_connection` fails when the engine
     /// refuses the write.
     /// A recovery that the caller ran before adoption stands. The caller hands over a connection with no

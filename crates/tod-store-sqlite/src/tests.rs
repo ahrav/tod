@@ -3884,11 +3884,11 @@ mod directory_sync {
             assert!(holds(&store, 3), "the new handle reads record B");
             peer.commit(put(4)).expect("the peer commits");
             store.commit(put(5)).expect("the new handle commits");
-            for handle in [&peer, &store] {
+            for (name, handle) in [("the peer", &peer), ("the new handle", &store)] {
                 for draw in 1..=5 {
-                    assert!(holds(handle, draw), "each handle reads record {draw}");
+                    assert!(holds(handle, draw), "{name} reads record {draw}");
                 }
-                assert_eq!(handle.fault(), None, "no handle holds a fault");
+                assert_eq!(handle.fault(), None, "{name} holds no fault");
             }
             assert!(len(&dir) > Some(0), "the log has started again");
             drop((peer, store));
