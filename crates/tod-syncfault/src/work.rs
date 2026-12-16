@@ -231,6 +231,13 @@ impl Store for Records {
 
     fn open(dir: &Path) -> Result<(Self, String), String> {
         let clock = Arc::new(tod_store_sqlite::system_clock);
+        if variant() == "adopted" {
+            // The workload opens the store file itself and hands the connection to the store.
+            let file = dir.join("records").join("store.db");
+            let connection =
+                rusqlite::Connection::open(file).map_err(|error| format!("{error:?}"))?;
+            return Self::admitted(SqliteStore::from_connection(connection, clock));
+        }
         Self::admitted(SqliteStore::open(&dir.join("records"), clock))
     }
 
@@ -350,13 +357,16 @@ impl Store for Records {
             };
         }
         let ids = ["r5001", "r5002", "r5003", "r5004", "r5005", "", "", "r5009"];
-        if let Some(script) = paired(&[950, 1000], None, ids).filter(|_| phase == "first") {
+        // `adopted` runs the plain workload, and each of its opens hands the store a connection.
+        let plain = variant().is_empty() || variant() == "adopted";
+        if let Some(script) = paired(&[950, 1000], None, ids).filter(|_| phase == "first" && !plain)
+        {
             return script;
         }
         if phase == "first" {
             let (r1, r2, r3, r4, r5) = (Put("r1"), Put("r2"), Put("r3"), Put("r4"), Put("r5"));
             vec![Create, r1, r2, Close, Open, r3, r4, Close, Open, r5]
-        } else if variant().is_empty() {
+        } else if plain {
             vec![Open, Put("r101"), Put("r102")]
         } else {
             // The schedules of two handles generate r101 themselves.
@@ -1266,7 +1276,7 @@ fn held<S: Store>(dir: &Path) -> ! {
 fn base(store: &str) -> &str {
     for kind in [
         "popener", "pwriter", "reader", "writer", "plain", "opener", "process", "rewrite", "torn",
-        "getter", "restart", "closer", "prefix", "idle", "onward", "whole",
+        "getter", "restart", "closer", "prefix", "idle", "onward", "whole", "adopted",
     ] {
         if let Some(short) = store
             .strip_suffix(kind)

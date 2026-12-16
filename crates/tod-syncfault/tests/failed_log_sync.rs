@@ -376,6 +376,13 @@ scenario!(
     Call
 );
 scenario!(
+    record_store_keeps_the_puts_of_an_adopted_connection,
+    behind_the_second_process,
+    "records-adopted",
+    "r1",
+    Call
+);
+scenario!(
     blob_store_keeps_the_next_handles_puts,
     behind_the_second_process,
     "blobs",
