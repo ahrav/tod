@@ -125,15 +125,17 @@ and the engine's open of it fails in a process of the owner, in each store. By t
 `ask:pr234-c18-index-mode-repair`, the repair of the index's mode in the record store and the spool is a ticket of
 its own, ahead of the ticket that deploys Tod. Both entries of ticket 38 keep their bytes.
 
-Recovery reads 397.831 items/s at `db8644d7`, the commit of this ticket whose code lines are the final head's, and
-358.722 items/s at its base `f11809ee`: the medians of five runs a side on one aarch64 host outside the hardware
-class, so neither reading gives a distance from the derived limit of 3,000 items/s of the entry "Recovery's derived
-limit is 384 synced commits". The distance at the head is that limit over the measure gate's median for the head on
-the hardware class, which the pull request's description states once the gate has run there. The specification's
-reading on the hardware class, 362.33 items/s at `ee1c63a`, stands at a distance of 8.28, and rung 3's per-sync
-figures put this change's worth there at about 2.2 percent of an item, an estimate that no run on the hardware class
-has measured. Recovery's word stays `owed`: its span holds 768 synced commits, each one sync, where its derived limit
-counts 384.
+On the hardware class recovery reads 399.580 items/s at `0cbc4c39` and 359.974 items/s at its base `6a9d755f`: the
+medians of the measure gate's five runs a side. The head stands at a distance of 7.51 from the derived limit of 3,000
+items/s of the entry "Recovery's derived limit is 384 synced commits", and the base at a distance of 8.33. The gate's
+figures are those of commit `0cbc4c39`, whose build lines are the final head's, since the commit that writes them
+into this entry changes no build line. On one aarch64 host outside the hardware class recovery read 397.831 items/s
+at `db8644d7` and 358.722 items/s at its base `f11809ee`, the medians of five runs a side, and neither of those two
+readings gives a distance from that limit. The specification's reading on the hardware class, 362.33 items/s at
+`ee1c63a`, stands at a distance of 8.28, and rung 3's per-sync figures put this change's worth there at about 2.2
+percent of an item. The gate's head reading is 11.0 percent above its base reading, which is larger than rung 3's
+estimate, and this ticket does not attribute the difference. Recovery's word stays `owed`: its span holds 768 synced
+commits, each one sync, where its derived limit counts 384.
 
 The evidence of the change's reach is a system-call trace of each of two benches at both ends, from binaries that
 cargo built at the root of each commit's tree with `LIBSQLITE3_FLAGS` unset. A whole run of the recovery bench reads
