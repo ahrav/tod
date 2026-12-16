@@ -27,6 +27,10 @@
 2251 # failed: sim::i6::two_workers_crash_one_other_finishes, unclassified-error, with that defect planted in a scratch copy of 7ef1614; passes at 7ef1614
 2915 # failed: sim::i3::waits_settle_once_under_racing_settlers, unclassified-error, with that defect planted in a scratch copy of 7ef1614; passes at 7ef1614
 5590 # failed: sim::i2::one_action_one_write_across_workers, unclassified-error, with that defect planted in a scratch copy of 7ef1614; passes at 7ef1614
+22 # failed: sim::i6::stale_holder_is_fenced_inside_a_verb, unclassified-error, with that defect planted in a scratch copy of f82a2ef, whose outcome commits read the store's clock; passes at f82a2ef
+441 # failed: sim::i6::stale_holder_is_fenced_inside_a_verb, unclassified-error, with that defect planted in a scratch copy of f82a2ef; passes at f82a2ef
+851 # failed: sim::i6::two_workers_crash_one_other_finishes, unclassified-error, with that defect planted in a scratch copy of f82a2ef; passes at f82a2ef
+3483 # failed: sim::i2::one_action_one_write_across_workers, unclassified-error, with that defect planted in a scratch copy of f82a2ef; passes at f82a2ef
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
