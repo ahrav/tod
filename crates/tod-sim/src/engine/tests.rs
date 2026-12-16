@@ -953,6 +953,8 @@ fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
         "tests::opaque_panic_fixtur",
         "panic_fixture_passes_or_panics",
         "--nocapture",
+        // One test thread keeps the output of separate tests apart under `--nocapture`.
+        "--test-threads=1",
     ];
     for case in [nested::NESTED_PANIC, OPAQUE_PANIC] {
         let panics = |seed: &u64| {
