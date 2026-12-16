@@ -2,7 +2,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use tod::cli;
+use tod::cli::{self, Line};
+use tod::load;
 use tod::operator::{self, Exit};
 use tod::stores;
 use tod_core::ports::clock::InMemoryClock;
@@ -17,12 +18,19 @@ use tod_core::records::Timestamp;
 
 fn main() -> ExitCode {
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
-    let exit = match cli::parse(std::env::args_os().skip(1)) {
+    let exit = match cli::line(std::env::args_os().skip(1)) {
         Err(usage) => {
             let _ = writeln!(err, "{usage}");
             Exit::Usage
         }
-        Ok(command) => match stores::open(command.root()) {
+        Ok(Line::Load(name)) => {
+            let line = load::run(name, &load::parent(std::env::var_os("TMPDIR")));
+            match writeln!(out, "{line}").and_then(|()| out.flush()) {
+                Ok(()) => Exit::Ran,
+                Err(_) => Exit::Failed,
+            }
+        }
+        Ok(Line::Operator(command)) => match stores::open(command.root()) {
             Err(_) => {
                 let _ = writeln!(err, "tod {}: the stores did not open", command.word());
                 Exit::Failed

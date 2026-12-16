@@ -314,9 +314,11 @@ mod sv_02_args_refused_line {
         }
     }
 
-    /// The closed list of environment names that `tod`'s sources read outside their test modules is empty.
+    /// The closed list of environment names that `tod`'s sources read outside their test modules.
+    const NAMES: [&str; 1] = ["TMPDIR"];
+
     #[test]
-    fn the_sources_read_no_environment_value() {
+    fn the_sources_read_the_environment_by_the_closed_list_alone() {
         let mut found = Vec::new();
         sources(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
@@ -327,18 +329,23 @@ mod sv_02_args_refused_line {
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
         );
-        let mut reads = Vec::new();
+        let (mut reads, mut named) = (Vec::new(), std::collections::BTreeSet::new());
         for (path, text) in &found {
             for (at, line) in outside_tests(text).lines().enumerate() {
-                if ["env::var", "env::vars", "use std::env"]
+                if ["env::var", "env::vars", "use std::env", "env::temp_dir"]
                     .iter()
                     .any(|call| line.contains(call))
                 {
-                    reads.push(format!("{path}:{at}: {line}"));
+                    let read = |name: &&&str| line.contains(&format!("env::var_os(\"{name}\")"));
+                    match NAMES.iter().find(read) {
+                        Some(name) => _ = named.insert(*name),
+                        None => reads.push(format!("{path}:{at}: {line}")),
+                    }
                 }
             }
         }
         assert_eq!(reads, Vec::<String>::new());
+        assert_eq!(named, NAMES.into(), "each name of the list is read");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");

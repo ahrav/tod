@@ -11,6 +11,7 @@ pub mod connections;
 pub mod descriptors;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
+pub mod load;
 pub mod mix;
 pub mod operator;
 pub mod recovery;

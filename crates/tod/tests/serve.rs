@@ -218,7 +218,7 @@ mod sv_02_args_refused_line {
     }
 
     /// Strips each `#[cfg(test)]` module from `text` by counting its braces.
-    fn outside_tests(text: &str) -> String {
+    pub(super) fn outside_tests(text: &str) -> String {
         let mut kept = String::new();
         let mut lines = text.lines();
         while let Some(line) = lines.next() {
@@ -252,9 +252,11 @@ mod sv_02_args_refused_line {
         }
     }
 
-    /// The closed list of environment names that `tod`'s sources read outside their test modules is empty.
+    /// The closed list of environment names that `tod`'s sources read outside their test modules.
+    const NAMES: [&str; 1] = ["TMPDIR"];
+
     #[test]
-    fn the_sources_read_no_environment_value() {
+    fn the_sources_read_the_environment_by_the_closed_list_alone() {
         let mut found = Vec::new();
         sources(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
@@ -265,19 +267,24 @@ mod sv_02_args_refused_line {
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
         );
-        let mut reads = Vec::new();
+        let (mut reads, mut named) = (Vec::new(), std::collections::BTreeSet::new());
         for (path, text) in &found {
             let text = outside_tests(text);
             for (at, line) in text.lines().enumerate() {
-                if ["env::var", "env::vars", "use std::env"]
+                if ["env::var", "env::vars", "use std::env", "env::temp_dir"]
                     .iter()
                     .any(|call| line.contains(call))
                 {
-                    reads.push(format!("{path}:{at}: {line}"));
+                    let read = |name: &&&str| line.contains(&format!("env::var_os(\"{name}\")"));
+                    match NAMES.iter().find(read) {
+                        Some(name) => _ = named.insert(*name),
+                        None => reads.push(format!("{path}:{at}: {line}")),
+                    }
                 }
             }
         }
         assert_eq!(reads, Vec::<String>::new());
+        assert_eq!(named, NAMES.into(), "each name of the list is read");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -714,41 +721,64 @@ mod sv_16_the_peer_asks_twice {
         ));
     }
 
-    /// The service's modules name no item of the child-process runner, so the service builds and runs its
-    /// cases with the feature `runner-child` off.
     #[test]
-    fn the_service_names_no_item_of_the_child_process_runner() {
+    fn no_command_names_an_item_of_the_child_process_runner() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();
-        super::sv_02_args_refused_line::sources(&src.join("serve"), &mut found);
-        let entry = std::fs::read_to_string(src.join("serve.rs")).expect("the entry's module");
-        found.push(("serve.rs".to_owned(), entry));
-        assert!(
-            found.len() >= 9,
-            "{:?}",
-            found.iter().map(|(path, _)| path).collect::<Vec<_>>()
-        );
-        let named: Vec<&str> = found
-            .iter()
-            .filter(|(_, text)| {
-                [
-                    "tod_runner_child",
-                    "ChildRunner",
-                    "child_runner",
-                    "runner-child",
-                ]
+        super::sv_02_args_refused_line::sources(&src, &mut found);
+        let named = |names: &[&str]| {
+            let mut files: Vec<String> = found
                 .iter()
-                .any(|name| text.contains(name))
-            })
-            .map(|(path, _)| path.as_str())
-            .collect();
-        assert_eq!(named, Vec::<&str>::new());
+                .filter(|(_, text)| {
+                    let text = super::sv_02_args_refused_line::outside_tests(text);
+                    names.iter().any(|name| text.contains(name))
+                })
+                .map(|(path, _)| path.rsplit('/').next().unwrap_or(path).to_owned())
+                .collect();
+            files.sort();
+            files
+        };
+        let on_the_path = [
+            "main.rs",
+            "cli.rs",
+            "load.rs",
+            "burst.rs",
+            "disk.rs",
+            "footprint.rs",
+            "run.rs",
+        ];
+        for file in on_the_path {
+            assert!(found.iter().any(|(path, _)| path.ends_with(file)), "{file}");
+        }
+        let items = [
+            "tod_runner_child",
+            "ChildRunner",
+            "child_runner",
+            "runner-child",
+            "runner_child",
+        ];
+        assert_eq!(named(&items), ["descriptors.rs"]);
+        assert_eq!(named(&["descriptors::", "mod descriptors"]), ["lib.rs"]);
         let manifest = include_str!("../Cargo.toml");
         let tables: Vec<&str> = manifest
             .split("[[")
-            .filter(|table| table.contains("name = \"serve") || table.contains("name = \"shadow\""))
+            .filter(|table| table.starts_with("bin]]") || table.starts_with("test]]"))
+            .filter(|table| {
+                [
+                    "name = \"serve",
+                    "name = \"shadow\"",
+                    "name = \"tod\"",
+                    "name = \"load\"",
+                ]
+                .iter()
+                .any(|name| table.contains(name))
+            })
             .collect();
-        assert_eq!(tables.len(), 4, "the service's four test tables");
+        assert_eq!(
+            tables.len(),
+            6,
+            "the binary's table and the five tables of its cases"
+        );
         assert!(
             tables.iter().all(|table| !table.contains("runner-child")),
             "{tables:?}"

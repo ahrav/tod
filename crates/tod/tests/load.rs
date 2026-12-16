@@ -1,0 +1,605 @@
+#[path = "service/support.rs"]
+mod support;
+
+use std::ffi::OsString;
+use std::fs::{self, Permissions};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tod::load::{self, Figure, Load, Word};
+use tod_core::records::Timestamp;
+use tod_store_sqlite::HostClock;
+
+use support::{Case, START};
+
+fn binary(words: &[OsString], tmpdir: &Path, cwd: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tod"))
+        .args(words)
+        .env("TMPDIR", tmpdir)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary runs")
+}
+
+fn words(line: &[&str]) -> Vec<OsString> {
+    line.iter().map(OsString::from).collect()
+}
+
+fn at_mode(case: &Case, name: &str, mode: u32) -> PathBuf {
+    let dir = case.root().join(name);
+    fs::create_dir(&dir).expect("a new directory");
+    fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
+    dir
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).expect("the name reads").mode() & 0o7777
+}
+
+fn one_line(out: &[u8]) -> (String, serde_json::Value) {
+    let text = String::from_utf8(out.to_vec()).expect("UTF-8");
+    let line = text.strip_suffix('\n').filter(|line| !line.contains('\n'));
+    let line = line
+        .unwrap_or_else(|| panic!("one line: {text:?}"))
+        .to_owned();
+    let value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("JSON: {line}"));
+    (line, value)
+}
+
+fn store_clock(read: impl Fn(u64) -> u64 + Send + Sync + 'static) -> HostClock {
+    let reads = AtomicU64::new(0);
+    Arc::new(move || Timestamp::from_millis(read(reads.fetch_add(1, Ordering::SeqCst))))
+}
+
+mod ld_3_one_line_and_status {
+    use super::*;
+
+    fn measured(load: Load) {
+        let case = Case::new("load-measured");
+        let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
+        let before = (support::listing(&parent), support::listing(&cwd));
+        let output = binary(&words(&["load", load.name(), "--json"]), &parent, &cwd);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{err}");
+        assert_eq!(err, "", "the load writes nothing to standard error");
+        let (line, value) = one_line(&output.stdout);
+        assert_eq!(value["v"], 1, "{line}");
+        assert_eq!(value["load"], load.name(), "{line}");
+        let figures = value["figures"].as_object().expect("an object of figures");
+        let names: Vec<&str> = figures.keys().map(String::as_str).collect();
+        let mut expected = load.figures().to_vec();
+        expected.sort_unstable();
+        assert_eq!(names, expected, "{line}");
+        for (name, figure) in figures {
+            let number = figure.as_f64().unwrap_or_else(|| panic!("{name}: {line}"));
+            assert!(number.is_finite() && number > 0.0, "{name}: {line}");
+        }
+        assert!(value.get("error").is_none(), "{line}");
+        let after = (support::listing(&parent), support::listing(&cwd));
+        assert_eq!(after, before, "the load's directory is gone: {line}");
+        case.finish();
+    }
+
+    #[test]
+    fn the_built_binary_prints_one_line_of_the_burst_figures() {
+        measured(Load::Burst);
+    }
+
+    #[test]
+    fn the_built_binary_prints_one_line_of_the_concurrent_figures() {
+        measured(Load::Concurrent);
+    }
+
+    #[test]
+    fn the_built_binary_prints_one_line_of_the_recovery_figures() {
+        measured(Load::Recovery);
+    }
+
+    #[test]
+    fn growth_over_a_prefix_of_its_mix_prints_empty_figures() {
+        let case = Case::new("load-growth");
+        let figures = load::growth(case.root(), 90);
+        assert_eq!(figures, Err(Word::Reading));
+        assert_eq!(
+            load::line(Load::Growth, &figures),
+            r#"{"v":1,"load":"growth","figures":{},"error":"reading"}"#
+        );
+        assert_eq!(
+            support::listing(case.root()),
+            [],
+            "the footprint removed its run"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn each_load_prints_a_reading_its_bench_takes_and_refuses_a_short_or_unbounded_one() {
+        use tod::Footprint;
+        use tod::burst::Reading;
+        use tod::recovery::Drained;
+
+        let refused = |load: Load| {
+            let name = load.name();
+            format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"reading"}}"#)
+        };
+        let whole = Reading {
+            stored: 1_920,
+            duplicates: 640,
+            burst_intake: 531.5,
+            oldest_pending_age: 3.538,
+        };
+        let burst = |reading: Reading| load::line(Load::Burst, &load::burst_figures(&reading));
+        assert_eq!(
+            burst(whole),
+            r#"{"v":1,"load":"burst","figures":{"burst_intake":531.5,"oldest_pending_age":3.538}}"#
+        );
+        for part in [
+            Reading {
+                stored: 1_919,
+                ..whole
+            },
+            Reading {
+                duplicates: 639,
+                ..whole
+            },
+            Reading {
+                burst_intake: f64::INFINITY,
+                ..whole
+            },
+            Reading {
+                oldest_pending_age: f64::NAN,
+                ..whole
+            },
+            Reading {
+                oldest_pending_age: 0.0,
+                ..whole
+            },
+        ] {
+            assert_eq!(burst(part), refused(Load::Burst), "{part:?}");
+        }
+        let drained = Drained {
+            polls: 6,
+            claims: 384,
+            contexts: 384,
+            steps: 384,
+            items: 384,
+            elapsed: std::time::Duration::from_millis(2_500),
+        };
+        let recovery =
+            |drained: Drained| load::line(Load::Recovery, &load::recovery_figures(&drained));
+        assert_eq!(
+            recovery(drained),
+            r#"{"v":1,"load":"recovery","figures":{"recovery_throughput":153.6,"items":384}}"#
+        );
+        for part in [
+            Drained {
+                items: 383,
+                ..drained
+            },
+            Drained {
+                steps: 383,
+                ..drained
+            },
+            Drained {
+                elapsed: std::time::Duration::ZERO,
+                ..drained
+            },
+        ] {
+            assert_eq!(recovery(part), refused(Load::Recovery), "{part:?}");
+        }
+        let footprint = Footprint {
+            events: 100_000,
+            writes: 75_000,
+            distinct_bytes: 307_200_000,
+            bytes: 400_012_345,
+        };
+        let growth = |taken: Footprint| load::line(Load::Growth, &load::growth_figures(&taken));
+        assert_eq!(
+            growth(footprint),
+            r#"{"v":1,"load":"growth","figures":{"hot_bytes":400012345,"bytes_per_event":4000.12345,"events":100000}}"#
+        );
+        for part in [
+            Footprint {
+                events: 99_999,
+                ..footprint
+            },
+            Footprint {
+                writes: 74_999,
+                ..footprint
+            },
+            Footprint {
+                bytes: 300_000_000,
+                ..footprint
+            },
+        ] {
+            assert_eq!(growth(part), refused(Load::Growth), "{part:?}");
+        }
+    }
+
+    #[test]
+    fn the_line_holds_each_name_once_and_refuses_a_value_outside_finite_positive() {
+        let printed = |figures: Vec<Figure>| load::line(Load::Concurrent, &Ok(figures));
+        assert_eq!(
+            printed(vec![Figure::Value(0.001), Figure::Count(0)]),
+            r#"{"v":1,"load":"concurrent","figures":{"oldest_pending_age":0.001,"runs":0}}"#
+        );
+        assert_eq!(
+            printed(vec![Figure::Value(1e21), Figure::Count(u64::MAX)]),
+            r#"{"v":1,"load":"concurrent","figures":{"oldest_pending_age":1000000000000000000000,"runs":18446744073709551615}}"#
+        );
+        let refused = r#"{"v":1,"load":"concurrent","figures":{},"error":"reading"}"#;
+        for figures in [
+            vec![Figure::Value(f64::NAN), Figure::Count(300)],
+            vec![Figure::Value(f64::INFINITY), Figure::Count(300)],
+            vec![Figure::Value(f64::NEG_INFINITY), Figure::Count(300)],
+            vec![Figure::Value(0.0), Figure::Count(300)],
+            vec![Figure::Value(-0.0), Figure::Count(300)],
+            vec![Figure::Value(-1.5), Figure::Count(300)],
+            vec![Figure::Value(1.5)],
+            vec![Figure::Value(1.5), Figure::Count(300), Figure::Count(1)],
+            Vec::new(),
+        ] {
+            assert_eq!(printed(figures.clone()), refused, "{figures:?}");
+        }
+        for word in [
+            Word::Directory,
+            Word::Workload,
+            Word::Reading,
+            Word::Stalled,
+        ] {
+            for load in Load::ALL {
+                let (name, said) = (load.name(), word.word());
+                let line = format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"{said}"}}"#);
+                assert_eq!(load::line(load, &Err(word)), line);
+                let parsed: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+                assert_eq!(parsed["figures"], serde_json::json!({}));
+            }
+        }
+        let said: Vec<&str> = [
+            Word::Directory,
+            Word::Workload,
+            Word::Reading,
+            Word::Stalled,
+        ]
+        .map(Word::word)
+        .to_vec();
+        assert_eq!(said, ["directory", "workload", "reading", "stalled"]);
+    }
+
+    #[test]
+    fn the_burst_workload_under_clocks_that_put_the_age_at_150_prints_150() {
+        use std::time::Duration;
+        use tod::burst::{self, Workload};
+        use tod_core::ports::wiring::InMemoryPorts;
+
+        let workload = Workload::new(burst::SEED).expect("the workload builds");
+        let memory = InMemoryPorts::new(burst::SEED);
+        let (hosts, steps) = ([0, 0, 150_000], [1, 150_000, 1]);
+        let calls = std::cell::Cell::new(0);
+        let host = || {
+            let call = calls.get();
+            calls.set(call + 1);
+            memory.record_store().advance(steps[call]);
+            Duration::from_millis(hosts[call])
+        };
+        let push = |source: &_, arrival: &tod_core::ports::intake::Arrival| {
+            Ok(memory.intake().push(source, arrival.clone()))
+        };
+        let reading = burst::drive(&memory.ports(), &workload, &push, &host);
+        let reading = reading.expect("the burst takes its reading");
+        assert_eq!(
+            load::line(Load::Burst, &load::burst_figures(&reading)),
+            r#"{"v":1,"load":"burst","figures":{"burst_intake":12.8,"oldest_pending_age":150}}"#
+        );
+    }
+
+    #[test]
+    fn a_failed_workload_reads_status_0_with_empty_figures_and_an_error_word() {
+        let case = Case::new("load-failed");
+        let (open, cwd) = (at_mode(&case, "open", 0o777), at_mode(&case, "cwd", 0o700));
+        let file = case.root().join("file");
+        fs::write(&file, b"a file").expect("a file at TMPDIR");
+        let failed = [
+            (Load::Recovery, &open, "workload"),
+            (Load::Burst, &file, "directory"),
+        ];
+        for (load, parent, word) in failed {
+            let output = binary(&words(&["load", load.name(), "--json"]), parent, &cwd);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let (line, value) = one_line(&output.stdout);
+            let name = load.name();
+            let expected = format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"{word}"}}"#);
+            assert_eq!(line, expected);
+            assert_eq!(value["figures"], serde_json::json!({}));
+            assert!(!line.contains('/'), "the line names no path: {line}");
+        }
+        let left = support::listing(&open);
+        assert_eq!(left.len(), 1, "the failed load's directory stays: {left:?}");
+        let dir = open.join(&left[0].0);
+        assert_eq!(mode(&dir), 0o700, "{}", left[0].0);
+        assert_eq!(
+            support::listing(&cwd),
+            [],
+            "the working directory stays empty"
+        );
+        assert_eq!(fs::read(&file).expect("the file reads"), b"a file");
+        case.finish();
+    }
+}
+
+mod ld_4_private_directory {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn nanos() -> u128 {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        since.expect("a clock past the epoch").as_nanos()
+    }
+
+    #[test]
+    fn the_parent_is_an_absolute_tmpdir_and_var_tmp_otherwise() {
+        let cases: [(Option<&str>, &str); 6] = [
+            (None, "/var/tmp"),
+            (Some(""), "/var/tmp"),
+            (Some("tmp"), "/var/tmp"),
+            (Some("./tmp"), "/var/tmp"),
+            (Some("/srv/scratch"), "/srv/scratch"),
+            (Some("/"), "/"),
+        ];
+        for (tmpdir, parent) in cases {
+            let named = tmpdir.map(OsString::from);
+            assert_eq!(load::parent(named), PathBuf::from(parent), "{tmpdir:?}");
+        }
+        assert_eq!(load::FALLBACK, "/var/tmp");
+        let raw = OsString::from_vec(b"/srv/\xff".to_vec());
+        assert_eq!(load::parent(Some(raw.clone())), PathBuf::from(raw));
+    }
+
+    #[test]
+    fn a_failed_run_leaves_one_directory_of_mode_0700_under_a_sticky_parent() {
+        let case = Case::new("load-left");
+        let parent = at_mode(&case, "tmp", 0o1777);
+        let before = nanos();
+        let failed: Result<(), Word> = load::within(&parent, |dir| {
+            fs::write(dir.join("written"), b"the run's bytes").expect("a file under the directory");
+            Err(Word::Workload)
+        });
+        let after = nanos();
+        assert_eq!(failed, Err(Word::Workload));
+        let listed = support::listing(&parent);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let name = &listed[0].0;
+        let stamp = name
+            .strip_prefix(&format!("tod-{}-", std::process::id()))
+            .and_then(|stamp| stamp.parse::<u128>().ok())
+            .unwrap_or_else(|| panic!("tod-<process id>-<nanoseconds>: {name}"));
+        assert!(
+            (before..=after).contains(&stamp),
+            "{name}: {before} to {after}"
+        );
+        let dir = parent.join(name);
+        assert_eq!(mode(&dir), 0o700, "{name}");
+        assert_eq!(
+            fs::read(dir.join("written")).expect("the file reads"),
+            b"the run's bytes"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_measured_run_removes_its_directory_by_name_alone() {
+        let case = Case::new("load-removed");
+        let parent = at_mode(&case, "tmp", 0o1777);
+        let made = load::within(&parent, |dir| Ok::<_, Word>(dir.to_path_buf()));
+        let made = made.expect("the run measures");
+        assert!(made.starts_with(&parent), "{made:?}");
+        assert_eq!(support::listing(&parent), [], "the directory is gone");
+        let kept = load::within(&parent, |dir| {
+            fs::write(dir.join("kept"), b"kept").expect("a file under the directory");
+            Ok::<_, Word>(dir.to_path_buf())
+        });
+        assert_eq!(
+            kept,
+            Err(Word::Directory),
+            "a directory that holds an entry stays"
+        );
+        let listed = support::listing(&parent);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let file = parent.join(&listed[0].0).join("kept");
+        assert_eq!(fs::read(file).expect("the file reads"), b"kept");
+        let file = case.root().join("file");
+        fs::write(&file, b"a file").expect("a file as the parent");
+        let unmade = load::within(&file, |_| -> Result<(), Word> { panic!("no run") });
+        assert_eq!(unmade, Err(Word::Directory));
+        case.finish();
+    }
+}
+
+mod ld_5_concurrent_ends_300_runs {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tod::serve::layout::SPOOL;
+    use tod_core::ports::intake::Intake;
+    use tod_core::records::{DeliveryId, DeliveryKey, EventStatus};
+    use tod_intake_spool::IntakeSpool;
+
+    fn set_up(case: &Case) -> support::StoreClock {
+        let clock = support::StoreClock::at(START);
+        drop(load::set_up(case.root(), &clock.host()).expect("the service's set-up"));
+        clock
+    }
+
+    #[test]
+    fn concurrent_leaves_300_events_handled_300_tasks_done_and_a_drained_spool() {
+        let case = Case::new("load-concurrent");
+        let clock = set_up(&case);
+        let figures = load::concurrent(case.root(), &load::host_clock());
+        let line = load::line(Load::Concurrent, &figures);
+        let figures = figures.expect("the runs end");
+        assert_eq!(figures.len(), 2, "{line}");
+        assert!(
+            matches!(figures[0], Figure::Value(age) if age > 0.0),
+            "{line}"
+        );
+        assert_eq!(figures[1], Figure::Count(300), "{line}");
+        let layout = case.layout();
+        let records = support::open_records(&layout, &clock);
+        support::ended(&records, load::ARRIVALS);
+        let events = support::events(&records);
+        let mix = tod::mix::events(tod::footprint::SEED);
+        let keys: BTreeSet<DeliveryId> = mix[..load::ARRIVALS]
+            .iter()
+            .map(|event| {
+                let key = DeliveryKey::new(&event.delivery_key).expect("a key");
+                DeliveryId::new(support::source(), key)
+            })
+            .collect();
+        let stored: BTreeSet<DeliveryId> = events
+            .iter()
+            .map(|event| event.delivery_id.clone())
+            .collect();
+        assert_eq!(stored, keys, "each arrival is a mix event's delivery key");
+        for event in &events {
+            assert_eq!(event.kind.as_str(), load::KIND);
+            assert_eq!(event.status, EventStatus::Handled);
+            assert!(event.subjects.is_empty() && event.correlation_id.is_none());
+        }
+        drop(records);
+        let spool = IntakeSpool::open(&layout.data.join(SPOOL)).expect("the spool opens");
+        let read = spool
+            .read(&support::source(), tod_core::records::Position::START, 1)
+            .expect("the spool reads");
+        assert!(read.arrivals().is_empty(), "the spool is drained");
+        let acked = spool
+            .acked(&support::source())
+            .expect("the spool's acknowledgement");
+        assert_eq!(
+            read.position(),
+            acked,
+            "the acknowledgement covers every append"
+        );
+        drop(spool);
+        case.finish();
+    }
+
+    #[test]
+    fn a_paused_store_prints_empty_figures_and_leaves_no_task() {
+        let case = Case::new("load-paused");
+        let clock = set_up(&case);
+        support::pause(&case.layout(), &clock);
+        let ticking = store_clock(|reads| START + 1_000 + reads);
+        let figures = load::concurrent(case.root(), &ticking);
+        assert_eq!(figures, Err(Word::Stalled));
+        assert_eq!(
+            load::line(Load::Concurrent, &figures),
+            r#"{"v":1,"load":"concurrent","figures":{},"error":"stalled"}"#
+        );
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(support::tasks(&records), [], "the pause makes no task");
+        let events = support::events(&records);
+        assert_eq!(events.len(), 300, "the paused take-in stores the arrivals");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.status == EventStatus::Pending)
+        );
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn the_age_follows_the_store_clock_by_its_schedule() {
+        let mut ages = Vec::new();
+        for (jump_at, by) in [(100, 9_000), (200, 21_250)] {
+            let case = Case::new("load-schedule");
+            let clock = set_up(&case);
+            let at = START + 1_000;
+            let schedule = store_clock(move |reads| if reads < jump_at { at } else { at + by });
+            let figures = load::concurrent(case.root(), &schedule);
+            let age = by as f64 / 1_000.0;
+            assert_eq!(figures, Ok(vec![Figure::Value(age), Figure::Count(300)]));
+            let line = load::line(Load::Concurrent, &figures);
+            assert_eq!(
+                line,
+                format!(
+                    r#"{{"v":1,"load":"concurrent","figures":{{"oldest_pending_age":{age},"runs":300}}}}"#
+                )
+            );
+            support::ended(&support::open_records(&case.layout(), &clock), 300);
+            ages.push(line);
+            case.finish();
+        }
+        assert!(
+            ages[0].contains(":9,") && ages[1].contains(":21.25,"),
+            "{ages:?}"
+        );
+    }
+
+    #[test]
+    fn the_store_that_the_binary_opens_reads_the_hosts_clock() {
+        let case = Case::new("load-host-clock");
+        let now = || tod_store_sqlite::system_clock().as_millis();
+        let opened = load::set_up(case.root(), &load::host_clock()).expect("the set-up");
+        let before = now();
+        let read = opened.records.now().expect("the store's clock").as_millis();
+        let after = now();
+        assert!(
+            (before..=after).contains(&read),
+            "{before} <= {read} <= {after}"
+        );
+        drop(opened);
+        case.finish();
+    }
+}
+
+mod a3_usage {
+    use super::*;
+
+    #[test]
+    fn a_wrong_line_of_load_reads_status_2_and_the_usage_line_of_load() {
+        assert_eq!(
+            tod::cli::LOAD_USAGE,
+            "usage: tod load burst|concurrent|growth|recovery --json"
+        );
+        let case = Case::new("load-usage");
+        let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
+        let mut lines = vec![
+            words(&["load"]),
+            words(&["load", "burst"]),
+            words(&["load", "--json"]),
+            words(&["load", "--json", "burst"]),
+            words(&["load", "burst", "--json", "x"]),
+            words(&["load", "growth", "--json", "--json"]),
+            words(&["load", "Burst", "--json"]),
+            words(&["load", "burst ", "--json"]),
+            words(&["load", "drill", "--json"]),
+            words(&["load", "burst", "-json"]),
+            words(&["load", "burst", "--JSON"]),
+            words(&["load", "burst", "--json="]),
+        ];
+        lines.push(vec![
+            OsString::from("load"),
+            OsString::from_vec(vec![0xff]),
+            OsString::from("--json"),
+        ]);
+        for line in lines {
+            let output = binary(&line, &parent, &cwd);
+            assert_eq!(output.status.code(), Some(2), "{line:?}");
+            assert_eq!(output.stdout, b"", "{line:?}");
+            let usage = format!("{}\n", tod::cli::LOAD_USAGE);
+            assert_eq!(String::from_utf8_lossy(&output.stderr), usage, "{line:?}");
+        }
+        assert_eq!(
+            support::listing(&parent),
+            [],
+            "a refused line makes no directory"
+        );
+        assert_eq!(support::listing(&cwd), []);
+        case.finish();
+    }
+}

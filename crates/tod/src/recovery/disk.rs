@@ -34,6 +34,10 @@ pub fn on_disk(scratch: &Path) -> Result<String, String> {
     run_in(scratch, store_in)
 }
 
+pub fn reading(scratch: &Path) -> Result<Drained, String> {
+    drained_in(scratch, store_in)
+}
+
 /// `bench` runs `on_disk` for the bench target. A run that passes writes its `tod-measure` line to standard
 /// output and returns `ExitCode::SUCCESS`. A run that fails writes one line to standard error, leaves standard
 /// output empty and returns `ExitCode::FAILURE`.
@@ -65,6 +69,14 @@ fn run_in(
     scratch: &Path,
     drain: impl FnOnce(&Path) -> (Option<Held>, Result<Drained, String>),
 ) -> Result<String, String> {
+    let drained = drained_in(scratch, drain)?;
+    crate::drained_line(&drained).ok_or_else(|| format!("read a line from the drain {drained:?}"))
+}
+
+fn drained_in(
+    scratch: &Path,
+    drain: impl FnOnce(&Path) -> (Option<Held>, Result<Drained, String>),
+) -> Result<Drained, String> {
     let root = stores::resolve(scratch)
         .and_then(|root| stores::check_private_root(&root).map(|_| root))
         .map_err(|error| format!("the scratch root {scratch:?}: {error}"))?;
@@ -102,8 +114,7 @@ fn run_in(
     drop(made);
     drop(held);
     match (drained, removed) {
-        (Ok(drained), Ok(())) => crate::drained_line(&drained)
-            .ok_or_else(|| format!("read a line from the drain {drained:?}")),
+        (Ok(drained), Ok(())) => Ok(drained),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
         (Err(error), Err(removal)) => Err(format!("{error}; {removal}")),
     }
