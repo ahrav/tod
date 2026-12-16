@@ -115,11 +115,14 @@ impl Case {
             .args(["work", self.store, phase])
             .arg(self.dir.join("world"))
             .arg(self.dir.join("acks"));
+        // `SYNCFAULT_DIRECT` alone passes from the test's own environment to the workload.
+        let direct = std::env::var_os("SYNCFAULT_DIRECT");
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("SYNCFAULT_") {
                 command.env_remove(name);
             }
         }
+        command.envs(direct.map(|value| ("SYNCFAULT_DIRECT", value)));
         command
             .env("LD_PRELOAD", library())
             .env("SYNCFAULT_SHADOW", self.dir.join("shadow"))

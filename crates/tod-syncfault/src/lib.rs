@@ -44,7 +44,8 @@
 //! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
 //! the file's dirty pages into the durable copy, as the kernel writes a range back ahead of a direct read,
 //! and then answers from the durable copy. A page that a failed sync left clean and unwritten therefore
-//! reads as the device holds it.
+//! reads as the device holds it. With `SYNCFAULT_DIRECT` set to `cache`, such a read answers from the live
+//! file instead, as a file system does that serves a direct read from its page cache.
 //!
 //! The state lives in files, so a later process on the same shadow directory continues from it. The
 //! tracking covers `write`, `pwrite`, `ftruncate`, `fallocate` and `posix_fallocate`. A bookkeeping error
@@ -89,6 +90,8 @@ struct Config {
     cut_event: usize,
     /// While the workload's step holds this word, sync calls take no number and no fault.
     quiet: Option<String>,
+    /// When `cached` is true, a read through a descriptor opened with `O_DIRECT` answers from the live file.
+    cached: bool,
     /// The log of this process's sync calls: `sync.child.log` for a process that a workload started.
     log: &'static str,
     /// When set, `around` disables failure injection. Its programs bracket call `fail`, which returns the
@@ -132,6 +135,7 @@ fn load() -> Option<Config> {
         events: !text("SYNCFAULT_EVENTS").is_empty(),
         cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
         quiet: Some(text("SYNCFAULT_QUIET")).filter(|word| !word.is_empty()),
+        cached: text("SYNCFAULT_DIRECT") == "cache",
         log: if text("SYNCFAULT_ROLE") == "child" {
             "sync.child.log"
         } else {
@@ -535,6 +539,9 @@ fn direct_read(fd: c_int, buffer: *mut c_void, count: size_t, at: off_t) -> Opti
         return None;
     }
     track(|config| {
+        if config.cached {
+            return None;
+        }
         let fid = config.fid(dev, ino)?;
         config.flush(fid, fd);
         let copy = fs::File::open(config.shadow.join(format!("data/{fid}")))
