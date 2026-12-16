@@ -193,6 +193,7 @@ mod acceptance {
 
         mod recorder {
             use tod_core::port_error::PortErrorKind;
+            use tod_core::ports::blob_store::BlobStore;
             use tod_core::ports::record_store::{
                 Expect, Record, RecordKind, RecordStore, Transaction,
             };
@@ -437,6 +438,18 @@ mod acceptance {
                 assert_eq!(call(added, &quiet, &ATLAS), Err(RecordError::BadRow));
                 let again = RowFault::ScanAdds(Record::Event(world.event(goal)));
                 assert_eq!(call(again, &quiet, &ATLAS), Err(RecordError::BadRow));
+                let scanned = world.ports.record_store().scan(RecordKind::Event);
+                let scanned = scanned.expect("a scan");
+                assert!(scanned.len() > 1, "the scan holds a first and a last event");
+                for row in [scanned.first(), scanned.last()] {
+                    let row = row.expect("an event").record().clone();
+                    let refused = call(RowFault::ScanAdds(row), &quiet, &ATLAS);
+                    assert_eq!(refused, Err(RecordError::BadRow));
+                }
+                let unfinished = RowFault::Get(Record::Task(world.task(other)));
+                let unread = world.blobs(&quiet);
+                let refused = recorded_with(&world, unfinished, &unread, other, (&ATLAS, &ROOM));
+                assert_eq!(refused, Err(RecordError::NotDone(TaskState::Pending)));
                 let project = About {
                     project: "Atlas",
                     ..ATLAS
@@ -555,6 +568,13 @@ mod acceptance {
                 };
                 let after = [(ContentHash::of(P1), Reply::Forbidden)];
                 assert_eq!(call(&first, &after), over);
+                let none = Limits { bytes: 0, ..fits };
+                let other = [
+                    (ContentHash::of(P2), Reply::Other),
+                    (ContentHash::of(P1), Reply::Forbidden),
+                ];
+                let changed = Err(RecordError::Changed(H2.to_owned()));
+                assert_eq!(call(&none, &other), changed);
             }
 
             #[test]
@@ -596,6 +616,9 @@ mod acceptance {
                     about,
                     ("case-0042", Split::Holdout, Label::Duplicate, "memory")
                 );
+                let compartment = world.task(task).compartment;
+                assert_eq!(blobs.put(compartment, P2), Ok(ContentHash::of(P2)));
+                assert_eq!(blobs.puts(), 1, "the wrapper counts a put");
             }
 
             #[test]

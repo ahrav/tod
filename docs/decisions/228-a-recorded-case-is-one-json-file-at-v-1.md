@@ -40,8 +40,9 @@ at each level. It judges `v` first, read as an unsigned integer equal to 1 (`Val
 `1.0`, `1e0`, `-0` and `2` are refused as a wrong version ahead of every other rule, an unknown key among them.
 A key written twice reads by its last value, as the grader's library reads it, since `serde_json`'s map keeps
 the last insert. Behind `v` and the closed keys, the reader judges the fields in this order: `id`, `split`,
-`label`, `project` with the rule of a project, `inputs`, each input in list order with its `address` and its
-form ahead of its bytes, then `did`. The refusal `Refusal` names the broken rule and the key or part it concerns, and its text is
+`label`, `project` with the rule of a project, `inputs` as a list, each input in list order with its form and
+its address ahead of its bytes, then `did`, and last, through `Case::new`, the rule that the list holds one
+input or more. The refusal `Refusal` names the broken rule and the key or part it concerns, and its text is
 its derived `Debug` form, which quotes any content of the file in Rust's debug form; ticket 1b prints it to
 standard error, where no line but a verdict line starts with `tod-verdict `.
 

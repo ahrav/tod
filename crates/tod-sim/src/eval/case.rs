@@ -807,8 +807,91 @@ mod tests {
                 edit(&format!(r#""address":"{H1}","#), ""),
                 Refusal::Missing("address"),
             ),
+            (edit(r#""v":1}"#, r#""v":"1"}"#), Refusal::Version),
+            (edit(r#""v":1}"#, r#""v":1e0}"#), Refusal::Version),
+            (edit(r#""v":1}"#, r#""v":-0}"#), Refusal::Version),
+            (edit(r#""v":1}"#, r#""v":-1}"#), Refusal::Version),
+            (edit(r#""v":1}"#, r#""v":4294967297}"#), Refusal::Version),
+            (edit(r#""v":1}"#, r#""v":true}"#), Refusal::Version),
+            (edit(r#""v":1}"#, r#""v":null}"#), Refusal::Version),
+            (edit(r#""v":1}"#, r#""v":[1]}"#), Refusal::Version),
+            (edit("atlas-0001", "atlas_0001"), Refusal::Value("id")),
+            (edit("atlas-0001", "atlas 0001"), Refusal::Value("id")),
+            (edit("atlas-0001", "Atlas-0001"), Refusal::Value("id")),
+            (edit("atlas-0001", r"caf\u00e9"), Refusal::Value("id")),
+            (edit(r#""id":"atlas-0001","#, ""), Refusal::Missing("id")),
+            (edit(r#""split":"dev","#, ""), Refusal::Missing("split")),
+            (
+                edit(r#""label":"distinct","#, ""),
+                Refusal::Missing("label"),
+            ),
+            (
+                edit(r#""split":"dev""#, r#""split":"Dev""#),
+                Refusal::Value("split"),
+            ),
+            (
+                edit(r#""split":"dev""#, r#""split":"dev ""#),
+                Refusal::Value("split"),
+            ),
+            (
+                edit(r#""label":"distinct""#, r#""label":"Distinct""#),
+                Refusal::Value("label"),
+            ),
+            (
+                edit(r#""label":"distinct""#, r#""label":" distinct""#),
+                Refusal::Value("label"),
+            ),
+            (
+                edit(r#""verdict":"new""#, r#""verdict":"New""#),
+                Refusal::Value("verdict"),
+            ),
+            (
+                edit(r#""verdict":"new""#, r#""verdict":"new ""#),
+                Refusal::Value("verdict"),
+            ),
         ];
         for (text, refusal) in rows {
+            assert_eq!(read(&text), Err(refusal), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_reader_names_the_first_broken_rule_in_its_order() {
+        let unknown = (r#""v":1}"#, r#""state":"open","v":1}"#);
+        let id = ("atlas-0001", "Atlas-0001");
+        let split = (r#""split":"dev""#, r#""split":"test""#);
+        let label = (r#""label":"distinct""#, r#""label":"new""#);
+        let project = (r#""project":"atlas""#, r#""project":"Atlas""#);
+        let verdict = (r#""verdict":"new""#, r#""verdict":"maybe""#);
+        let no_list = (A_INPUTS, "null");
+        let no_input = (A_INPUTS, "[]");
+        let first_address = (H1, &H1[..63]);
+        let second_address = (H2, &H2[..63]);
+        let hex = r#""hex":"ff006275696c64""#;
+        let second_hex = (hex, r#""hex":"6G""#);
+        let second_both = (hex, r#""hex":"ff006275696c64","text":"""#);
+        let second_key = (hex, r#""hex":"ff006275696c64","txt":"""#);
+        let rows = [
+            ([unknown, id], Refusal::Unknown("state".to_owned())),
+            ([id, split], Refusal::Value("id")),
+            ([id, project], Refusal::Value("id")),
+            ([split, label], Refusal::Value("split")),
+            ([label, project], Refusal::Value("label")),
+            ([project, no_list], Refusal::Value("project")),
+            ([no_list, verdict], Refusal::Value("inputs")),
+            ([first_address, second_hex], Refusal::Value("address")),
+            (
+                [second_address, second_key],
+                Refusal::Unknown("txt".to_owned()),
+            ),
+            ([second_address, second_both], Refusal::Value("address")),
+            ([second_hex, verdict], Refusal::Value("hex")),
+            ([no_input, verdict], Refusal::Value("verdict")),
+        ];
+        for ([one, two], refusal) in rows {
+            let text = edit(one.0, one.1);
+            assert_eq!(text.matches(two.0).count(), 1, "{:?} once", two.0);
+            let text = text.replacen(two.0, two.1, 1);
             assert_eq!(read(&text), Err(refusal), "{text}");
         }
     }
@@ -828,6 +911,9 @@ mod tests {
             Ok("memory".to_owned())
         );
         assert_eq!(read(A), Ok(example_a()));
+        let stated = |text| read(text).map(|case| case.verdict());
+        assert_eq!(stated(A), Ok(Some(Verdict::New)));
+        assert_eq!(stated(B), Ok(Some(Verdict::Repeat)));
         let deep = format!(
             r#""label":{}{},"label":"distinct""#,
             "[".repeat(126),
@@ -945,12 +1031,20 @@ mod tests {
             r#"{{"did":{{}},"id":"atlas-0002","inputs":[{{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":"a\n\"\\\t\u0000\b\f\r\u001f{}"}}],"label":"quiet","project":"atlas","split":"dev","v":1}}"#,
             '\x7f'
         );
+        let spaced: &[u8] = b" \t build 41 \n";
+        let spaced = build(ABOUT_C, &[(H0, Some(spaced))], None).expect("white space at both ends");
+        let spaced_written = r#"{"did":{},"id":"atlas-0002","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","text":" \t build 41 \n"}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
+        let edge =
+            build(ABOUT_C, &[(H0, Some(&[0x80]))], None).expect("the first byte beyond ASCII");
+        let edge_written = r#"{"did":{},"id":"atlas-0002","inputs":[{"address":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","hex":"80"}],"label":"quiet","project":"atlas","split":"dev","v":1}"#;
         let rows = [
             (example_a(), A),
             (example_b(), B),
             (example_c(), C),
             (h4, h4_written),
             (controls, controls_written.as_str()),
+            (spaced, spaced_written),
+            (edge, edge_written),
         ];
         for (case, written) in rows {
             assert_eq!(render(&case), written);
@@ -1052,6 +1146,8 @@ mod tests {
         };
         let over = Err(Bounded::Oversize(Oversize::Inputs));
         assert_eq!(single.read(&twice), over);
+        let neither = Limits { bytes: 0, ..single };
+        assert_eq!(neither.read(&twice), over);
         let short = Limits {
             bytes: 2 * P1.len() - 1,
             ..limits
@@ -1082,6 +1178,33 @@ mod tests {
             ..fits
         };
         assert_eq!(over(bytes), Err(Bounded::Oversize(Oversize::Bytes)));
+        let hexed = Limits {
+            text: A.len(),
+            inputs: 2,
+            bytes: P1.len() + P2.len(),
+        };
+        assert_eq!(hexed.read(A), Ok(example_a()));
+        let short = Limits {
+            bytes: hexed.bytes - 1,
+            ..hexed
+        };
+        assert_eq!(short.read(A), Err(Bounded::Oversize(Oversize::Bytes)));
+        let escaped = with_input(&format!(
+            r#"{{"address":"{H4}","text":"caf\u00e9 build \ud83d\ude00"}}"#
+        ));
+        let wide = Limits {
+            text: usize::MAX,
+            inputs: 1,
+            bytes: P4.len(),
+        };
+        let pinned = wide.read(&escaped).map(|case| pin(&case));
+        assert_eq!(pinned, Ok(Pin::Replayable(Pinned(vec![P4.to_vec()]))));
+        let narrow = Limits {
+            bytes: P4.len() - 1,
+            ..wide
+        };
+        let over = Err(Bounded::Oversize(Oversize::Bytes));
+        assert_eq!(narrow.read(&escaped), over);
         let malformed = "{".repeat(B.len() + 1);
         assert_eq!(
             fits.read(&malformed),
@@ -1100,6 +1223,13 @@ mod tests {
         assert_eq!(CaseId::new("memory"), Err(Refusal::Value("id")));
         let short = build(ABOUT_A, &[(&H1[..63], Some(P1))], None);
         assert_eq!(short, Err(Refusal::Value("address")));
+        let second = build(ABOUT_A, &[(H1, Some(P1)), (&H2[..63], Some(P2))], None);
+        assert_eq!(second, Err(Refusal::Value("address")));
+        for project in ["Atlas", "at las", ""] {
+            let about = ("atlas-0001", Split::Dev, Label::Distinct, project);
+            let refused = build(about, &[(H1, Some(P1))], None);
+            assert_eq!(refused, Err(Refusal::Value("project")), "{project:?}");
+        }
         for address in [&H1[..62], &format!("{H1}00")] {
             let wrong = build(ABOUT_A, &[(address, None)], None);
             assert_eq!(wrong, Err(Refusal::Value("address")), "{address}");
@@ -1135,5 +1265,16 @@ mod tests {
         let expired = expired.map(|case| pin(&case));
         let both = vec![H4.to_owned(), H2.to_owned()];
         assert_eq!(expired, Ok(Pin::Unreplayable(both)));
+    }
+
+    #[test]
+    fn the_pin_check_compares_every_digit_of_an_address() {
+        for at in 0..H1.len() {
+            let digit = if &H1[at..=at] == "0" { "1" } else { "0" };
+            let address = format!("{}{digit}{}", &H1[..at], &H1[at + 1..]);
+            let case = build(ABOUT_A, &[(address.as_str(), Some(P1))], None);
+            let answer = case.map(|case| pin(&case));
+            assert_eq!(answer, Ok(Pin::Refused(address)), "digit {at}");
+        }
     }
 }
