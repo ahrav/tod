@@ -98,6 +98,26 @@ fn child() {
 
 const CHILD: &str = "child";
 
+/// `flood out` writes `support::CAPTURE + 1` bytes to stdout; `flood err` writes the same number to stderr.
+#[test]
+fn guarded() {
+    use std::io::Write;
+    let Some((role, _)) = support::role() else {
+        return;
+    };
+    let flood = vec![b'x'; support::CAPTURE + 1];
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    match role.as_str() {
+        "flood out" => out.write_all(&flood).and_then(|()| out.flush()),
+        "flood err" => err.write_all(&flood),
+        _ => Ok(()),
+    }
+    .expect("the stream takes the flood");
+    loop {
+        std::thread::park();
+    }
+}
+
 mod sv_02_args_refused_line {
     use super::*;
 
@@ -2422,5 +2442,66 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         replanted(&case, &clock, |scope| scope.scope = other);
         refused(&case);
         case.finish();
+    }
+}
+
+mod the_guard_of_a_test_child {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use support::{Child, OUT};
+
+    fn role(case: &Case, role: &str) -> Command {
+        let mut command = support::rerun("guarded", role, case.root(), &[]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn a_child_that_writes_past_a_pipes_bound_is_killed_and_reaped() {
+        let case = Case::new("guard-bound");
+        let mut child = Child::start(role(&case, "flood out"), "flood out");
+        let stopped = child
+            .read_line(OUT, "@")
+            .expect_err("a read past the bound");
+        assert!(stopped.why.contains("past the bound of pipe 0"));
+        assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.status);
+        let child = Child::start(role(&case, "flood err"), "flood err");
+        let stopped = child.settled().expect_err("a capture past the bound");
+        assert!(stopped.why.contains("past the bound of pipe 1"));
+        assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.status);
+        case.finish();
+    }
+
+    #[test]
+    fn a_child_at_its_deadline_is_killed_and_reaped_while_another_writer_holds_its_pipe() {
+        let case = Case::new("guard-deadline");
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let kept = writer.try_clone().expect("a second writer");
+        let mut command = support::rerun("guarded", "park", case.root(), &[]);
+        command.stdout(writer).stderr(Stdio::piped());
+        let mut child = Child::within(command, "park", Duration::ZERO);
+        child.attach(OUT, reader, support::CAPTURE);
+        let stopped = child.settled().expect_err("a child past its deadline");
+        assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+        assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.status);
+        drop(kept);
+        case.finish();
+    }
+
+    #[test]
+    fn a_child_that_outlives_its_pipes_is_killed_at_their_end() {
+        let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
+        let shell = shells.into_iter().find(|shell| shell.is_file());
+        let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
+        command
+            .args(["-c", "exec >&- 2>&-; read hold"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let ran = Child::start(command, "mute").ended();
+        assert_eq!(ran.status.signal(), Some(9), "{ran:?}");
+        assert_eq!((ran.stdout.len(), ran.stderr.len()), (0, 0), "{ran:?}");
     }
 }

@@ -23,6 +23,16 @@ a link at a name and follows none. `Case` holds no constructor over a directory 
 only over a directory that `Case::new` made; the kill child builds its layout from the parent's directory with
 `Layout::new`. A case that fails leaves its directory, which the build's own clean removes.
 
+Each child process of these cases runs under one guard of the fixture, `support::Child`. A reader thread takes
+each pipe of the child in chunks and ends at the read that passes the pipe's bound, 64 KiB for a piped stream. The
+guard's waits for a line of the kill harness's protocol, for each pipe's end and for the exit share one deadline,
+set at the spawn. Past a bound or at the deadline the guard kills the child, reaps it and fails the case; it joins
+no reader, so a pipe that another process keeps open holds no wait past the deadline. At the end of the child's
+last pipe the guard sends the kill signal and then reaps: a child that is exiting keeps its own status, since the
+kernel drops a signal sent to a process in its exit, and a child that closed its pipes and runs on reads as killed.
+`support::ran` and the protocol reads of `serve_kill.rs` go through the guard, so the kill harness's own child
+type, which reads lines of any length, serves the spool's cases alone.
+
 What is left: the identity read and the walk resolve the name apart, so a process of the run's user that replaces
 the directory between the two can turn the walk to the replacement, and the walk descends into a filesystem
 mounted beneath the case's directory. The cases mount nothing and run as the run's user beneath a scratch root

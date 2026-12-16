@@ -5,10 +5,8 @@ mod kill;
 #[path = "service/support.rs"]
 mod support;
 
-use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc::Receiver;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::serve::health::Status;
@@ -18,10 +16,11 @@ use tod::serve::stop::Stop;
 use tod_core::ports::record_store::RecordKind;
 use tod_kernel::{EndCause, PassKind};
 
-use kill::{Child, Tally};
+use kill::Tally;
 use support::{Case, START, StoreClock};
 
 const TEST: &str = "child";
+const TOKEN: &str = "@tod-kill ";
 
 const SETUP: [&str; 11] = [
     "health written",
@@ -114,10 +113,35 @@ fn successor(case: &Case, clock: &StoreClock, append: bool) -> u8 {
     tod::serve::entry(support::line(), case.root(), host)
 }
 
+fn started(case: &Case, role: &str) -> support::Child {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let mut command = Command::new(exe);
+    command
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", role)
+        .env("TOD_KILL_DIR", case.root())
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .env("TOD_SEED", kill::seed().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    support::Child::start(command, role)
+}
+
+fn reports(out: &[u8]) -> Vec<String> {
+    let out = String::from_utf8_lossy(out);
+    let lines = out.lines().filter(|line| line.starts_with(TOKEN));
+    lines.map(str::to_owned).collect()
+}
+
 fn killed_at(case: &Case, point: &str) {
-    let child = Child::spawn(TEST, &format!("kill {point}"), kill::seed(), case.root());
-    assert_eq!(child.line(point), format!("at {point}"));
-    child.kill(point);
+    let mut child = started(case, &format!("kill {point}"));
+    let report = format!("{TOKEN}at {point}");
+    assert_eq!(child.line(support::OUT, TOKEN), report);
+    let ran = child.kill();
+    let signal = ran.status.signal();
+    assert_eq!(signal, Some(9), "SIGKILL ended the child at {point}");
+    assert_eq!(reports(&ran.stdout), [report], "one report by {point}");
 }
 
 fn recovered(case: &Case, clock: &StoreClock) {
@@ -258,71 +282,15 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
     case.finish();
 }
 
-struct Term {
-    process: std::process::Child,
-    reaped: bool,
-}
-
-impl Term {
-    fn status(&mut self, ended: &Receiver<()>) -> ExitStatus {
-        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-            ended.recv_timeout(support::DEADLINE)
-        {
-            panic!("the child's pipe ended in time");
-        }
-        let status = self.process.wait().expect("the child is reaped");
-        self.reaped = true;
-        status
-    }
-}
-
-impl Drop for Term {
-    fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.process.kill();
-            let _ = self.process.wait();
-        }
-    }
-}
-
 #[test]
 fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recovers() {
     let case = Case::new("serve-kill-term");
-    let exe = std::env::current_exe().expect("the test binary's path");
-    let mut process = Command::new(exe)
-        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-        .env("TOD_KILL_ROLE", "term")
-        .env("TOD_KILL_DIR", case.root())
-        .env("TOD_KILL_PARENT", std::process::id().to_string())
-        .env("TOD_SEED", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("start a child");
-    let (stdin, out) = (process.stdin.take(), process.stdout.take());
-    let pid = process.id();
-    let mut term = Term {
-        process,
-        reaped: false,
-    };
-    let (send, lines) = std::sync::mpsc::channel();
-    let (eof, ended) = std::sync::mpsc::channel::<()>();
-    let reader = std::thread::spawn(move || {
-        let mut lines = BufReader::new(out.expect("the child's pipe"))
-            .lines()
-            .map(|line| line.expect("a line"));
-        let _ = send.send(lines.find(|line| line.starts_with("@tod-kill ")));
-        lines.for_each(drop);
-        drop(eof);
-    });
-    let line = lines
-        .recv_timeout(kill::DEADLINE)
-        .expect("the child's line in time");
-    assert_eq!(line.as_deref(), Some("@tod-kill at appended"));
-    assert!(support::signal(pid, support::SIGTERM), "the signal is sent");
-    drop(stdin);
-    let status = term.status(&ended);
-    reader.join().expect("the pipe's reader ends");
+    let mut child = started(&case, "term");
+    let line = child.line(support::OUT, TOKEN);
+    assert_eq!(line, "@tod-kill at appended");
+    assert!(child.signal(support::SIGTERM), "the signal is sent");
+    child.close_input();
+    let status = child.ended().status;
     assert_eq!(status.signal(), Some(support::SIGTERM), "{status}");
     let clock = StoreClock::at(START);
     assert_eq!(successor(&case, &clock, false), 0);
