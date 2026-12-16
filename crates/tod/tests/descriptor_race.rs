@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tod::descriptors;
 
@@ -23,18 +23,22 @@ impl Drop for Stop<'_> {
 fn the_table_reads_beside_threads_that_open_and_close() {
     let first = descriptors::inherited().expect("the table reads on one thread");
     let stop = AtomicBool::new(false);
+    let opened: [AtomicUsize; OPENERS] = std::array::from_fn(|_| AtomicUsize::new(0));
     let mut refused = 0;
     let mut differing = 0;
     let mut differed = None;
-    std::thread::scope(|scope| {
+    let (before, after) = std::thread::scope(|scope| {
         let _stop = Stop(&stop);
-        for _ in 0..OPENERS {
-            scope.spawn(|| {
+        for count in &opened {
+            let stop = &stop;
+            scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     drop(File::open("/dev/null").expect("an opener opens /dev/null"));
+                    count.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
+        let before = opened.each_ref().map(|count| count.load(Ordering::Relaxed));
         for _ in 0..READS {
             match descriptors::inherited() {
                 Ok(held) if held != first => {
@@ -45,10 +49,16 @@ fn the_table_reads_beside_threads_that_open_and_close() {
                 Err(_) => refused += 1,
             }
         }
+        let after = opened.each_ref().map(|count| count.load(Ordering::Relaxed));
+        (before, after)
     });
     assert_eq!(
         (refused, differing),
         (0, 0),
         "of {READS} reads beside {OPENERS} opening threads; first {first:?}, differing {differed:?}"
+    );
+    assert!(
+        (0..OPENERS).all(|opener| after[opener] > before[opener]),
+        "each opener opens /dev/null during the reads: {before:?} before them, {after:?} after"
     );
 }
