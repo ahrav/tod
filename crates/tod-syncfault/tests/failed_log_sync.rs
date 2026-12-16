@@ -400,6 +400,13 @@ scenario!(
     Rest
 );
 scenario!(
+    blob_store_keeps_its_puts_behind_the_next_handles_close,
+    behind_the_second_process,
+    "blobs-prefix",
+    "c1:p7",
+    Call
+);
+scenario!(
     record_store_opens_inside_the_next_handles_copy,
     inside_the_copy,
     "records-closer",

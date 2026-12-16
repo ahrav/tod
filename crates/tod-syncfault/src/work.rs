@@ -436,6 +436,16 @@ impl Store for Blobs {
             // the compartment's log.
             return vec![Open, Put("c1:p101"), Close];
         }
+        if variant() == "prefix" {
+            // The commit of c1:p4 stands in the compartment's log ahead of the commit of c1:p7.
+            return if phase == "first" {
+                let early = [Create, Put("c1:p1"), Put("c1:p2"), Close, Open];
+                let late = [Put("c1:p4"), Put("c1:p7"), Put("c1:p8")];
+                early.into_iter().chain(late).collect()
+            } else {
+                vec![Open, Put("c1:p101"), Close]
+            };
+        }
         let getter = matches!(variant(), "getter" | "closer");
         if let Some(script) =
             paired(&[], Some("c1:big5000"), ids).filter(|_| phase == "first" && !getter)
