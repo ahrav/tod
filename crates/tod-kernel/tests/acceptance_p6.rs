@@ -1789,30 +1789,32 @@ mod acceptance {
             let requested = world.subject_in(rig.scope, world.home());
             let cited = world.subject_in(rig.scope, world.home());
             let note = world.note_in(rig.scope, world.home(), vec![cited.clone()]);
-            let served = rig.row(&note).into_record();
+            let deep = world.subject_in(rig.scope, world.home());
+            let inner = world.note_in(rig.scope, world.home(), vec![deep.clone()]);
+            let outer = world.note_in(rig.scope, world.home(), vec![inner]);
+            let served = |key: &Key| Ok(rig.row(key).into_record());
             for (subject, to, asked, want, facts) in [
                 (&requested, unread, &requested, Err(READ), (false, false)),
-                (&cited, world.far(), &note, Ok(served), (false, true)),
+                (&cited, world.far(), &note, served(&note), (false, true)),
+                (&deep, world.far(), &outer, served(&outer), (false, true)),
             ] {
                 let Record::Subject(mut moved) = rig.row(subject).into_record() else {
                     unreachable!("a subject key")
                 };
                 moved.compartment = to;
-                let move_row = peer_put(rig, Record::Subject(moved));
-                let fired = Arc::new(AtomicBool::new(false));
-                let flag = fired.clone();
-                world.store.after_get(subject.clone(), move || {
-                    move_row();
-                    flag.store(true, Ordering::SeqCst);
-                });
+                let ran = world.store.ran().after_get;
+                world
+                    .store
+                    .after_get(subject.clone(), peer_put(rig, Record::Subject(moved)));
                 let reader = world.clean_task();
                 assert_eq!(
                     world.kernel().read(reader, asked),
                     want,
                     "{asked:?}: the read compares the version of {subject:?} that its pass read"
                 );
-                assert!(
-                    fired.load(Ordering::SeqCst),
+                assert_eq!(
+                    world.store.ran().after_get - ran,
+                    1,
                     "the peer moved {subject:?} after the pass read it"
                 );
                 assert_eq!(
@@ -2349,8 +2351,11 @@ mod acceptance {
                     .clone();
                 lost.push((id, receipt));
             }
-            let mut marked = Vec::new();
-            for tag in ["marked-reconciled", "marked-receipted", "marked-swept"] {
+            let [
+                (marked_reconciled, marked_receipt),
+                (marked_receipted, issued),
+                (marked_swept, marked_swept_receipt),
+            ] = ["marked-reconciled", "marked-receipted", "marked-swept"].map(|tag| {
                 let id = world.intend(&held, home, world.effect(tag, &tracker()));
                 let (ports, stopped) = rig.worker_ports();
                 stopped.records().kill_after(1);
@@ -2364,8 +2369,8 @@ mod acceptance {
                 let writes = rig.ports.destination().writes(&tracker());
                 let write = writes.iter().find(|write| write.operation_id() == id);
                 let receipt = write.expect("the destination holds the write").receipt();
-                marked.push((id, receipt.clone()));
-            }
+                (id, receipt.clone())
+            });
             assert!(kernel.read(held.task, &private).is_ok());
             assert_eq!(world.facts(held.task), (true, true), "the task is held");
             let clean = kernel.claim(world.clean_task()).unwrap();
@@ -2467,28 +2472,20 @@ mod acceptance {
                 Ok(OperationState::Confirmed)
             );
             settled(receipted, receipt);
-            let [
-                (marked_reconciled, marked_receipt),
-                (marked_receipted, issued),
-                (marked_swept, marked_swept_receipt),
-            ] = &marked[..]
-            else {
-                panic!("three held marks")
-            };
             assert_eq!(
-                kernel.reconcile(*marked_reconciled),
+                kernel.reconcile(marked_reconciled),
                 Ok(OperationState::Confirmed),
                 "a reconcile confirms a held task's Dispatched operation"
             );
-            settled(marked_reconciled, marked_receipt);
+            settled(&marked_reconciled, &marked_receipt);
             assert_eq!(
-                kernel.record_receipt(*marked_receipted, issued.clone()),
+                kernel.record_receipt(marked_receipted, issued.clone()),
                 Ok(OperationState::Confirmed),
                 "a receipt confirms a held task's Dispatched operation"
             );
-            settled(marked_receipted, issued);
+            settled(&marked_receipted, &issued);
             assert_eq!(
-                rig.operation(*marked_swept).state,
+                rig.operation(marked_swept).state,
                 OperationState::Dispatched,
                 "the sweep's Dispatched row is open"
             );
@@ -2502,7 +2499,17 @@ mod acceptance {
             settled(reconciled, reconciled_receipt);
             settled(receipted, receipt);
             settled(swept, swept_receipt);
-            settled(marked_swept, marked_swept_receipt);
+            assert_eq!(
+                rig.operation(marked_swept).state,
+                OperationState::Confirmed,
+                "the sweep confirms a held task's Dispatched operation"
+            );
+            settled(&marked_swept, &marked_swept_receipt);
+            assert_eq!(
+                rig.operation(dispatched).state,
+                OperationState::Dispatched,
+                "a held Dispatched operation whose write is absent rests through every recovery"
+            );
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             unmoved("Confirmed", &|| {
                 assert_eq!(
