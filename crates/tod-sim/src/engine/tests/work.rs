@@ -1,7 +1,7 @@
 //! These tests run one task through the engine and pin the witnesses of rows 9, 11 and 13 and of episode 3.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, Tally};
@@ -20,7 +20,7 @@ use crate::report::{Failure, FailureId, Oracle, Report};
 use crate::roles::fixture::send_request;
 use crate::roles::{Did, Role, attempt, classify, fenced};
 use crate::scenarios::{Push, Scenario};
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, Phase, SlotContext};
 use crate::world::testing::to;
 
 /// When a worker takes a part of its work: at every lease, under the first lease its role claimed, or never.
@@ -55,6 +55,9 @@ const PLAIN: Work = Work {
     sends: When::Never,
     finish: When::Always,
 };
+
+/// The worker increments `DISPATCH_START` before each `dispatch` starts, and the run's report carries the count.
+const DISPATCH_START: &str = "test.dispatch_start";
 
 /// The stored event of the delivery `k0`, the bound one where two are stored, with the task it is bound to.
 fn task_event(snapshot: &Snapshot) -> Option<(EventId, Option<TaskId>)> {
@@ -217,6 +220,7 @@ fn worker_told(work: Work, unmet: Arc<AtomicBool>, again: Arc<AtomicU64>) -> Box
             Some(held) if held.state != OperationState::Confirmed => {
                 let id = held.id;
                 return named(ctx, "dispatch", |ctx| {
+                    ctx.count(DISPATCH_START);
                     judged(fenced(ctx, Verb::Dispatch(id), |kernel, lease| {
                         kernel.dispatch(lease, id)
                     }))
@@ -282,6 +286,10 @@ const IDLE: Work = Work {
 
 fn count(report: &Report, name: &'static str) -> u64 {
     report.witnesses.get(name).copied().unwrap_or(0)
+}
+
+fn dispatch_starts(report: &Report) -> u64 {
+    count(report, DISPATCH_START)
 }
 
 /// The report of `scenario` at `seed` with the state of each task in the run's last snapshot of a change.
@@ -998,21 +1006,29 @@ fn episodes_1_and_4_fire_by_whether_the_plan_cancels_the_dispatching_task() {
 enum End {
     Passes,
     AtEndWork,
+    AtI1c,
 }
 
-/// Asserts that `scenario`'s task reads as not planned for cancellation under each episode's profile: episode 1
-/// fires and episode 4 does not. The run then passes or ends at `end_work`, whose plan row the stored events
-/// may leave unmet.
+/// Episode 1 fires and episode 4 stays idle, so the task reads as not planned for cancellation. `AtEndWork`
+/// checks firing in the oracle-on report; `AtI1c` checks firing in the report from `unjudged`.
 fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8]) -> Scenario) {
     for episode in [1, 4] {
         let (episodes, seed) = aimed(episode);
-        let report = run(scenario(episodes), CASE, seed, Oracle::On);
+        let at = format!("{name}, episode {episode}");
+        let report = if end == End::AtI1c {
+            judge_twins(scenario(episodes), seed, &at)
+        } else {
+            run(scenario(episodes), CASE, seed, Oracle::On)
+        };
+        let episodic = (end == End::AtI1c).then(|| unjudged(scenario(episodes), seed, &at));
         let expected = (episode == 1).then_some(1);
-        assert_eq!(fired(&report), expected, "{name}, episode {episode}");
+        let read = episodic.as_ref().unwrap_or(&report);
+        assert_eq!(fired(read), expected, "{name}, episode {episode}");
         let at_end_work = |failure: &Failure| matches!(&failure.id, FailureId::End { name, .. } if name == "end_work");
         let ended = match report.failure.as_ref() {
             None => Some(End::Passes),
             Some(failure) if at_end_work(failure) => Some(End::AtEndWork),
+            Some(failure) if failure.id == FailureId::Clause("I1.c".into()) => Some(End::AtI1c),
             Some(_) => None,
         };
         assert_eq!(
@@ -1022,6 +1038,82 @@ fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8])
             report.failure
         );
     }
+}
+
+/// In the oracle-on run of the two-event case, the first judgment over both events reads `I1.c` while the
+/// snapshot's operation set is empty, and the report's count of dispatch starts is zero at the run's end.
+/// The trace's count of recorded decisions stays constant from that judgment through the run's end.
+fn judge_twins(scenario: Scenario, seed: u64, at: &str) -> Report {
+    let first = Arc::new(OnceLock::new());
+    let seen = Arc::clone(&first);
+    let hooks = Hooks {
+        judgment: Some(Box::new(move |run, point, report| {
+            if let crate::engine::Point::Change { after, .. } = point
+                && events_of(after, "k0").count() == 2
+            {
+                seen.get_or_init(|| {
+                    (
+                        report.failure.as_ref().map(|failure| failure.id.clone()),
+                        after.operations().next().is_none(),
+                        run.core().report.trace.records().len(),
+                    )
+                });
+            }
+        })),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    let (failure, no_operation, decided) = first.get().expect("a snapshot containing both events");
+    assert_eq!(failure, &Some(FailureId::Clause("I1.c".into())), "{at}");
+    assert!(
+        no_operation,
+        "{at}: the worker has no operation to dispatch"
+    );
+    assert_eq!(
+        report.trace.records().len(),
+        *decided,
+        "{at}: the trace's records at the run's end and at the judgment that reads I1.c: {}",
+        report.line()
+    );
+    assert_eq!(
+        dispatch_starts(&report),
+        0,
+        "{at}: no dispatch starts behind the judgment that reads I1.c: {}",
+        report.line()
+    );
+    report
+}
+
+/// A `deliver` counts where the fault plan answers it: under a `dispatch`, in the fault phase and inside its
+/// bound. The oracle-off run of the same scenario counts at least one dispatch start, which shows that the
+/// count `judge_twins` reads is live.
+fn unjudged(scenario: Scenario, seed: u64, at: &str) -> Report {
+    let (mut hooks, cell) = super::run_handle();
+    let delivers = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&delivers);
+    hooks.grant = Some(Box::new(move |slot, call: &Call, _| {
+        let Some(run) = hold(&cell, "run").upgrade() else {
+            return;
+        };
+        let core = run.core();
+        let dispatch = core.flights.get(&slot);
+        let dispatch = dispatch.is_some_and(|flight| matches!(flight.mark.verb, Verb::Dispatch(_)));
+        let spent = core.spent[0].saturating_add(core.silent[0]);
+        let answered = core.phase == Phase::Fault && spent <= crate::engine::FAULT_BOUND;
+        if call.method == Method::Deliver && dispatch && answered {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
+    let (report, _) = execute(scenario, CASE, seed, Oracle::Off, hooks);
+    passed(&report);
+    let delivers = delivers.load(Ordering::Relaxed);
+    assert!(delivers > 0, "{at}: a deliver that the fault plan answers");
+    assert!(
+        dispatch_starts(&report) > 0,
+        "{at}: the worker's count of dispatch starts: {}",
+        report.line()
+    );
+    report
 }
 
 #[test]
@@ -1075,8 +1167,9 @@ fn host_put(ctx: &SlotContext, record: Record, version: Option<u64>) {
 
 #[test]
 fn a_planned_delivery_with_two_events_names_no_cancelled_task_in_either_key_order() {
-    for (twin_first, end) in [(false, End::AtEndWork), (true, End::Passes)] {
-        reads_as_not_cancelled("two events of one delivery", end, |episodes| {
+    for twin_first in [false, true] {
+        let name = format!("two events of one delivery, the second first {twin_first}");
+        reads_as_not_cancelled(&name, End::AtI1c, |episodes| {
             let twin = move |ctx: &mut SlotContext| {
                 let snapshot = ctx.world().snapshot();
                 let mut stored = events_of(&snapshot, "k0");
