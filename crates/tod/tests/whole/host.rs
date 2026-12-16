@@ -1,7 +1,9 @@
 //! Each host process steps one worker over the five adapters of a single root.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tod::{descriptors, stores};
@@ -13,15 +15,20 @@ use tod_core::ports::record_store::{PageLimit, Record, RecordKind, RecordStore, 
 use tod_core::ports::runner::Runner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{EventStatus, TaskState};
+use tod_core::ports::intake::Arrival;
+use tod_core::records::{DeliveryId, EventKind, EventStatus, TaskState};
 use tod_destination_file::FileDestination;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{PassKind, RunLimits, Worker};
 use tod_runner_child::Launch;
 use tod_store_sqlite::system_clock;
 
+use crate::fixture::completion_key;
 use crate::sites::{Sited, Sites};
-use crate::{DESTINATION_FILE, KILL_AT, LIMIT_MS, ROLE, ROOT, SITE_LOG, SPOOL, STORES, source};
+use crate::{
+    DESTINATION_FILE, GOALS, KILL_AT, LIMIT_MS, PLAN, ROLE, ROOT, SITE_LOG, SPOOL, STORES, goals,
+    source, waits,
+};
 
 pub const OPEN_STORES: i32 = 20;
 pub const OPEN_SPOOL: i32 = 21;
@@ -40,13 +47,51 @@ fn settled(store: &dyn RecordStore) -> bool {
     let Ok(events) = store.scan(RecordKind::Event) else {
         return false;
     };
+    let cancelled = |row: &Versioned| {
+        matches!(row.record(), Record::Task(task) if task.state == TaskState::Cancelled)
+    };
     let done = |row: &Versioned| {
         matches!(row.record(), Record::Task(task) if task.state == TaskState::Done)
+            || cancelled(row)
     };
     let handled = |row: &Versioned| {
         matches!(row.record(), Record::Event(event) if event.status == EventStatus::Handled)
     };
-    !tasks.is_empty() && tasks.iter().all(done) && events.iter().all(handled)
+    let arrivals = if waits() { 2 * goals() } else { goals() };
+    let ended = tasks.len() == goals() && tasks.iter().all(done);
+    let taken = events.len() == arrivals && events.iter().all(handled);
+    ended && (taken || tasks.iter().any(cancelled))
+}
+
+/// Appends one completion to the spool for each stored wait whose completion's delivery key has no stored
+/// event, through the producer's own spool handle. A wait the producer already served in this process is
+/// skipped, so a restarted host can append a completion a second time under the same delivery key.
+fn produce(root: &Path, records: &Arc<dyn RecordStore>, stop: &AtomicBool) {
+    let spool = IntakeSpool::open(&root.join(SPOOL)).expect("the producer's spool handle opens");
+    let kind = EventKind::new("answer").expect("a label");
+    let mut served = BTreeSet::new();
+    while !stop.load(Ordering::Relaxed) {
+        for row in records.scan(RecordKind::Wait).unwrap_or_default() {
+            let Record::Wait(wait) = row.record() else {
+                continue;
+            };
+            let correlation = wait.correlation_id;
+            if !served.insert(correlation) {
+                continue;
+            }
+            let key = completion_key(correlation);
+            let delivery = DeliveryId::new(source(), key.clone());
+            if matches!(records.event_by_delivery(&delivery), Ok(Some(_))) {
+                continue;
+            }
+            let arrival = Arrival::new(key, kind.clone(), vec![], b"answer".to_vec())
+                .with_correlation_id(correlation);
+            if spool.append(&source(), &arrival).is_err() {
+                served.remove(&correlation);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
 }
 
 /// The exit status is 0 for a settled store, `TIMED_OUT` at the limit, and an `OPEN_*` code for an adapter
@@ -81,7 +126,12 @@ pub fn run(root: &Path) -> i32 {
         descriptors::inherited()
     );
     let exe = std::env::current_exe().expect("the test binary's path");
-    let launch = Launch::new(exe).env(ROLE, "peer").env(ROOT, root);
+    let plan = std::env::var(PLAN).unwrap_or_default();
+    let launch = Launch::new(exe)
+        .env(ROLE, "peer")
+        .env(ROOT, root)
+        .env(GOALS, goals().to_string())
+        .env(PLAN, plan);
     let runner = match descriptors::child_runner(launch) {
         Ok(runner) => runner,
         Err(refusal) => {
@@ -131,9 +181,50 @@ pub fn run(root: &Path) -> i32 {
             return 24;
         }
     };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        if waits() {
+            scope.spawn(|| produce(root, &records, &stop));
+        }
+        let status = step(&mut worker, records.as_ref(), started, limit);
+        stop.store(true, Ordering::Relaxed);
+        drop(worker);
+        status
+    })
+}
+
+/// Each task's state with the whole seconds its stored lease has left, and each wait's state.
+fn stored_states(records: &dyn RecordStore) -> String {
+    let now = records.now().map_or(0, |now| now.as_millis());
+    let mut states = Vec::new();
+    for row in records.scan(RecordKind::Task).unwrap_or_default() {
+        if let Record::Task(task) = row.record() {
+            let left = task
+                .lease_expires_at
+                .map(|expiry| expiry.as_millis().saturating_sub(now) / 1_000);
+            states.push(format!("task {:?} lease-left-s {left:?}", task.state));
+        }
+    }
+    for row in records.scan(RecordKind::Wait).unwrap_or_default() {
+        if let Record::Wait(wait) = row.record() {
+            states.push(format!("wait {:?}", wait.state));
+        }
+    }
+    states.join(", ")
+}
+
+fn step(worker: &mut Worker, records: &dyn RecordStore, started: Instant, limit: Duration) -> i32 {
     let mut last = None;
+    let mut stored = String::new();
     loop {
         let pass = worker.pass();
+        if goals() == 1 && pass.did == PassKind::Idle {
+            let states = stored_states(records);
+            if states != stored {
+                eprintln!("host: {:>6} ms stored: {states}", started.elapsed().as_millis());
+                stored = states;
+            }
+        }
         if last.as_ref() != Some(&pass.did) {
             eprintln!(
                 "host: {:>6} ms {:?}",
@@ -143,8 +234,7 @@ pub fn run(root: &Path) -> i32 {
             last = Some(pass.did.clone());
         }
         let resting = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
-        if matches!(pass.did, PassKind::Idle | PassKind::Ended(_)) && settled(records.as_ref()) {
-            drop(worker);
+        if matches!(pass.did, PassKind::Idle | PassKind::Ended(_)) && settled(records) {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             return 0;
         }
