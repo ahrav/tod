@@ -320,6 +320,33 @@ impl World {
         pushed > position.get() || self.host.intake().acked(source) < position
     }
 
+    /// Reports repeats within the slice and against its prefix only when every delivery in the slice has a stored event.
+    pub(crate) fn repeats(&self, source: &SourceId, from: u64, to: u64) -> (bool, bool) {
+        let pushes = hold(&self.pushes, "the world's pushes");
+        let log = pushes.get(source).map_or(&[][..], Vec::as_slice);
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return (false, false);
+        };
+        let Some(chunk) = log.get(from..to) else {
+            return (false, false);
+        };
+        let store = self.host.record_store();
+        let mut seen = BTreeSet::new();
+        let mut inside = false;
+        for key in chunk {
+            if !seen.insert(key) {
+                inside = true;
+                continue;
+            }
+            let id = DeliveryId::new(source.clone(), key.clone());
+            if stored(store.event_by_delivery(&id)).is_none() {
+                return (false, false);
+            }
+        }
+        let across = log[..from].iter().any(|key| seen.contains(key));
+        (inside, across)
+    }
+
     /// Fills `slot` with a fresh worker whose clock stands `offset` milliseconds from the store clock, and whose
     /// wrappers ask `engine` for their grants.
     ///
@@ -721,6 +748,44 @@ mod tests {
         mail.deliver(&own, b"x").expect("the operation's own write");
         assert!(world.holds_write(&own), "its own write at its destination");
         assert_eq!(builds.load(Ordering::Relaxed), 0, "no snapshot was built");
+    }
+
+    #[test]
+    fn task_operations_reads_each_operation_of_a_task_that_holds_more_than_two_pages() {
+        use std::collections::BTreeSet;
+
+        let world = World::new(5, START, fixture());
+        let store = world.host().record_store();
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let [task, other] =
+            [2, 3].map(|draw| TaskId::mint(START, draw).expect("a time inside the id range"));
+        let operation = |of: TaskId, ordinal: usize| {
+            let kind = EffectKind::new(&format!("send-{ordinal}")).expect("a valid label");
+            let id = OperationId::derive(compartment, of, Serves::Goal, &kind, &to(0));
+            let hash = ContentHash::of(b"x");
+            Operation::new(id, of, hash, to(0), scope, compartment, START)
+        };
+        let count = 2 * super::PageLimit::MAX.get() + 1;
+        let mut puts: Vec<Operation> = (0..count).map(|n| operation(task, n)).collect();
+        puts.push(operation(other, 0));
+        for batch in puts.chunks(TRANSACTION_BOUND) {
+            let batch = batch.iter().fold(Transaction::new(), |batch, put| {
+                batch.put(Record::Operation(put.clone()), Expect::Absent)
+            });
+            store.commit(batch).expect("the store takes the operations");
+        }
+
+        let read = world.task_operations(task);
+        let read: Vec<OperationId> = read.iter().map(|held| held.id).collect();
+        let snapshot = world.snapshot();
+        let of_task = snapshot.operations().filter(|held| held.task == task);
+        let held: BTreeSet<OperationId> = of_task.map(|held| held.id).collect();
+        assert_eq!(held.len(), count, "the snapshot holds each of them");
+        assert_eq!(read.len(), held.len(), "the read's count is the snapshot's");
+        let distinct: BTreeSet<OperationId> = read.iter().copied().collect();
+        assert_eq!(distinct.len(), read.len(), "the read returns no id twice");
+        assert_eq!(distinct, held, "the read's ids are the snapshot's");
     }
 
     #[test]

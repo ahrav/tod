@@ -37,10 +37,21 @@ pub const EPISODE_3: &str = "episode3";
 pub const NESTED_COMMIT: &str = "fault.nested_commit";
 pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
 pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
+/// The slot crashes after its `intake` commit applies and before it acknowledges the source.
+pub const CRASH_BEFORE_ACK: &str = "fault.crash_before_ack";
 pub const FAILED_STORE_READ: &str = "fault.failed_store_read";
+pub const FAILED_INTAKE_STORE_READ: &str = "fault.failed_store_read.intake";
 pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
 pub const FAILED_ACK: &str = "fault.failed_ack";
 pub const ACK_AGAIN: &str = "fault.ack_again";
+/// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
+/// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
+pub const SPLIT_READ: &str = "workload.split_read";
+/// An applied `intake` commit whose consumed deliveries repeat a key among themselves, one count a commit.
+pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
+/// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
+/// commit.
+pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
 
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 
@@ -269,9 +280,15 @@ impl Ahead {
         }
         ahead
     }
+
+    /// The source positions the call may move, as `read` found them: stored for a commit, acknowledged for an
+    /// `ack`.
+    pub(crate) fn positions(&self) -> &[(SourceId, u64)] {
+        &self.positions
+    }
 }
 
-fn position(world: &World, source: &SourceId, method: Method) -> u64 {
+pub(crate) fn position(world: &World, source: &SourceId, method: Method) -> u64 {
     if method == Method::Ack {
         return world.host().intake().acked(source).get();
     }

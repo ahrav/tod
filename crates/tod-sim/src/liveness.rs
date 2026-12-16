@@ -93,8 +93,15 @@ fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
     nearest.as_millis().checked_add(1)
 }
 
+/// A round in which `engine.probed_failures()` moved starts another round ahead of the push sweep, because a pump's hold may wait on that probe.
 /// `fail_at_bound` checks the phase's spend against its bound at every port call that reaches the engine and
-/// after every step. With the oracle on, the end conditions run once on the final snapshot.
+/// after every step. A phase that ends at quiescence with a planned arrival unpushed fails as `arrival-held`
+/// ahead of the verdict, so a workload that stood short of its plan never passes on the end conditions; with the
+/// oracle on, the failure's detail adds the end conditions' finding on the final snapshot. A phase that ends at
+/// its bound fails as `liveness-bound`, whose diagnostic end conditions may read a workload short of its plan.
+/// With every arrival pushed, a slot that still holds an attempt last answered `Contended` on the final state
+/// fails the run as `not-live`, ahead of the verdict. Else, with the oracle on, the end conditions run once on
+/// the final snapshot.
 pub(crate) fn run(engine: &Run) {
     if engine.fail_at_bound() {
         return;
@@ -103,6 +110,7 @@ pub(crate) fn run(engine: &Run) {
     let mut last = None;
     loop {
         let pushed = engine.world().pushed();
+        let probed = engine.probed_failures();
         engine.begin_round(last);
         let mut acted = false;
         for at in 0..engine.slots() {
@@ -121,7 +129,7 @@ pub(crate) fn run(engine: &Run) {
         let (changed, _) = engine.round();
         last = Some(changed);
         // A step that acted may have enabled an earlier slot through state the engine does not observe.
-        if changed || acted {
+        if changed || acted || engine.probed_failures() != probed {
             continue;
         }
         engine.push_ready();
@@ -145,6 +153,15 @@ pub(crate) fn run(engine: &Run) {
         };
         engine.record(KIND_LIVENESS_CLOCK, next);
         engine.move_store(Timestamp::from_millis(next));
+    }
+    let held = engine.held_arrivals();
+    if !held.is_empty() {
+        let detail = format!(
+            "the run ended with {} planned arrival(s) unpushed, their conditions never holding: ordinals {held:?}",
+            held.len()
+        );
+        conclude(engine, FailureId::ArrivalHeld, detail);
+        return;
     }
     if let Some((slot, attempt)) = engine.held_contended().into_iter().next() {
         let detail = format!(

@@ -418,7 +418,9 @@ fn a_registration_that_starts_with_its_completion_pending_counts_one_premise_of_
     let report = run(scenario, CASE, 0, Oracle::On);
     passed(&report);
     assert_eq!(premises(&report, "registration"), 1, "{}", report.line());
-    let unmet = completed(vec![REGISTERS, IDLE], Box::new(|_| false));
+    // A completion that never arrives is left out of the plan, since a run that ends with a planned arrival
+    // unpushed fails as `arrival-held`.
+    let unmet = working(vec![REGISTERS, IDLE], &[], false);
     let report = run(unmet, CASE, 0, Oracle::On);
     passed(&report);
     assert_eq!(premises(&report, "registration"), 0, "{}", report.line());

@@ -89,6 +89,7 @@ const fn profile(episodes: &'static [u8]) -> Profile {
 
 fn scenario(slots: Vec<Vec<Box<dyn Role>>>, arrivals: Vec<Push>) -> Scenario {
     Scenario {
+        decisions: Vec::new(),
         slots,
         fixture: fixture(),
         arrivals,
@@ -482,10 +483,20 @@ fn a_check_that_fails_inside_a_nested_step_ends_the_run() {
 
 #[test]
 fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
-    for fail in [false, true] {
+    use tod_core::ports::intake::Intake;
+    use tod_core::records::Position;
+
+    for (seed, hosting, fail) in [
+        (1, Method::Commit, false),
+        (1, Method::Commit, true),
+        (54, Method::Read, false),
+        (54, Method::Read, true),
+    ] {
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let inside = Arc::new(AtomicBool::new(false));
+        let armed = Arc::new(Mutex::new(None));
         let (mark, behind) = (Arc::clone(&inside), Arc::clone(&snapshots));
+        let left = Arc::clone(&armed);
         let outer = script(move |ctx| {
             if !hold(&behind, "snapshots").is_empty() {
                 return Ok(Did::Idle);
@@ -498,6 +509,9 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
             let mut held = hold(&behind, "snapshots");
             if !held.is_empty() {
                 held.push(ctx.world().snapshot());
+                let intake = ctx.world().host().intake();
+                let read = intake.read(&source(0), Position::START, 1);
+                *hold(&left, "armed") = Some(read.is_err());
             }
             Ok(if polled.is_ok() {
                 Did::Acted
@@ -505,12 +519,18 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
                 Did::Idle
             })
         });
-        let at_failure = Arc::clone(&snapshots);
+        let calls: Arc<Mutex<Vec<(SlotId, Method)>>> = Arc::default();
+        let host = Arc::new(Mutex::new(None));
+        let (at_failure, made) = (Arc::clone(&snapshots), Arc::clone(&calls));
+        let hosted = Arc::clone(&host);
         let nested = script(move |ctx| {
             if !inside.load(Ordering::Relaxed) || !hold(&at_failure, "snapshots").is_empty() {
                 return Ok(Did::Idle);
             }
+            *hold(&hosted, "host") = hold(&made, "calls").last().copied();
             hold(&at_failure, "snapshots").push(ctx.world().snapshot());
+            // Only an adapter read consumes this fault; snapshots leave it armed.
+            ctx.world().host().intake().fail_next_reads(&source(0), 1);
             if !fail {
                 return Ok(Did::Idle);
             }
@@ -520,19 +540,37 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
             })
         });
         let case = scenario(vec![vec![outer], vec![nested]], arrivals(4));
-        let report = run(case, CASE, 1, Oracle::On);
+        let hooks = Hooks {
+            forced: Some(Box::new(move |slot, call: &Call| {
+                hold(&calls, "calls").push((slot, call.method));
+                None
+            })),
+            ..Hooks::default()
+        };
+        let (report, _) = execute(case, CASE, seed, Oracle::On, hooks);
         let held = hold(&snapshots, "snapshots");
         assert_eq!(
             report.failure.map(|f| f.id),
             fail.then_some(FailureId::UnclassifiedError)
         );
         let [at_failure, after_outer] = held.as_slice() else {
-            panic!("seed 1: expected snapshots inside and after the outer call");
+            panic!("seed {seed}: expected snapshots inside and after the outer call");
         };
         assert_eq!(
             at_failure == after_outer,
             fail,
-            "seed 1: nested failure = {fail}"
+            "seed {seed}: nested failure = {fail}"
+        );
+        assert_eq!(
+            *hold(&host, "host"),
+            Some((SlotId(0), hosting)),
+            "seed {seed}: the outer call that the nested step runs inside"
+        );
+        assert_eq!(
+            *hold(&armed, "armed"),
+            Some(fail || hosting != Method::Read),
+            "seed {seed}, nested failure = {fail}: whether the read fault armed inside the outer call \
+             stands behind the outer verb"
         );
     }
 }
@@ -655,6 +693,7 @@ fn registrar() -> Box<dyn Role> {
 
 fn registering(episodes: &'static [u8]) -> Scenario {
     Scenario {
+        decisions: Vec::new(),
         profile: Profile {
             drawn_crashes: false,
             ..profile(episodes)
@@ -1276,7 +1315,36 @@ fn episode_2_nests_the_claim_inside_the_holders_commit_and_refuses_that_commit()
 
 #[test]
 fn a_refused_step_meets_the_fence_and_is_not_judged() {
-    let (report, seen) = watched(mismarked(true, 0, false), 0);
+    let (mut hooks, cell) = run_handle();
+    let world = move || {
+        let run = hold(&cell, "the run's handle").upgrade();
+        run.expect("the run stands at its port call")
+            .world()
+            .snapshot()
+    };
+    let ahead = Arc::new(Mutex::new(None));
+    let (held, read) = (Arc::clone(&ahead), world.clone());
+    hooks.forced = Some(Box::new(move |_, call: &Call| {
+        if call.method == Method::Commit {
+            *hold(&held, "the store ahead of a commit") = Some(read());
+        }
+        None
+    }));
+    let seen: Seen = Arc::default();
+    let refusals = Arc::new(Mutex::new(Vec::new()));
+    let (sink, fenced) = (Arc::clone(&seen), Arc::clone(&refusals));
+    hooks.watch = Some(Box::new(
+        move |slot, call: &Call, outcome: &Outcome, stack: &[SlotId]| {
+            let keys = call.keys.clone();
+            hold(&sink, "seen").push((slot, call.method, outcome.clone(), stack.to_vec(), keys));
+            if matches!(outcome, Outcome::Refused(CommitError::Fenced(_))) {
+                let before = hold(&ahead, "the store ahead of a commit").take();
+                hold(&fenced, "the refusals").push((before, world()));
+            }
+        },
+    ));
+    let (report, _) = execute(mismarked(true, 0, false), CASE, 0, Oracle::On, hooks);
+    let seen = hold(&seen, "seen").clone();
     passed(&report);
     let fenced = seen.iter().any(|(_, method, outcome, ..)| {
         *method == Method::Commit && matches!(outcome, Outcome::Refused(CommitError::Fenced(_)))
@@ -1287,6 +1355,20 @@ fn a_refused_step_meets_the_fence_and_is_not_judged() {
         report.witnesses.get(witness::ROW_10),
         Some(&1),
         "a stale lease's commit meets the fence"
+    );
+    let refusals = hold(&refusals, "the refusals");
+    let [(Some(before), after)] = refusals.as_slice() else {
+        panic!("one commit is answered Fenced: {}", refusals.len());
+    };
+    let moved = tod_core::predicates::RecordDiff::between(before, after);
+    assert_eq!(
+        moved.keys(),
+        [],
+        "the refused commit leaves every record at its version"
+    );
+    assert!(
+        before == after,
+        "the refused commit leaves the sources and the destinations as they were"
     );
 }
 
@@ -1887,7 +1969,12 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
     assert_eq!(failure.id, FailureId::Panic);
     assert!(failure.detail.contains("a role's capture fails to drop"));
     assert!(weak.upgrade().is_none(), "the run frees its adapters");
-    let capture = on_drop::OnDrop::new(|| panic!("a held arrival's capture fails to drop"));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&dropped);
+    let capture = on_drop::OnDrop::new(move || {
+        seen.store(true, Ordering::Relaxed);
+        panic!("a held arrival's capture fails to drop")
+    });
     let never = Push {
         source: 0,
         ready: Box::new(move |_| {
@@ -1905,11 +1992,17 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
     let failure = report
         .failure
         .as_ref()
-        .expect("the drop's panic fails the run");
+        .expect("the held arrival fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::ArrivalHeld,
+        "the held arrival's failure stands first, and its capture's panic at the drop stays inside the catch, \
+         since the run returned: {}",
+        failure.detail
+    );
     assert!(
-        failure
-            .detail
-            .contains("a held arrival's capture fails to drop")
+        dropped.load(Ordering::Relaxed),
+        "the held arrival's capture was dropped inside the run"
     );
 }
 
@@ -2102,6 +2195,7 @@ fn the_bound_names_the_last_completed_round_and_not_an_earlier_one_that_wrote() 
     );
     let planned = tod_core::predicates::PlannedTask::new(vec![row], false);
     let build = || Scenario {
+        decisions: Vec::new(),
         expected: ExpectedWork::new(vec![planned.clone()]),
         profile: Profile {
             drawn_crashes: false,
@@ -2155,6 +2249,7 @@ fn an_idle_liveness_round_moves_the_store_clock_past_each_nearest_instant_until_
         },
     ];
     let scenario = Scenario {
+        decisions: Vec::new(),
         profile: Profile {
             drawn_crashes: false,
             ..profile(&[])
@@ -2346,6 +2441,7 @@ fn a_push_inside_a_read_only_verb_starts_another_round() {
 fn a_lease_expiry_at_the_store_time_moves_the_clock_past_it() {
     let lease = tod_core::verbs::LEASE_TERM_MS;
     let scenario = Scenario {
+        decisions: Vec::new(),
         profile: Profile {
             drawn_crashes: false,
             ..profile(&[])
@@ -2592,6 +2688,7 @@ fn the_liveness_clock_skips_a_finished_task_s_expiry_and_the_staleness_bounds() 
         Some(taken(result))
     });
     let scenario = Scenario {
+        decisions: Vec::new(),
         profile: Profile {
             drawn_crashes: false,
             ..profile(&[])
@@ -2982,6 +3079,7 @@ fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
         Some(taken(result))
     });
     let scenario = Scenario {
+        decisions: Vec::new(),
         profile: Profile {
             drawn_crashes: false,
             ..profile(&[])
@@ -3081,6 +3179,830 @@ fn a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap() {
             Some(u64::from(commits) + 1),
             "direct {direct}, {oracle:?}: the store applied the commits of the calls under the cap"
         );
+    }
+}
+
+#[test]
+fn a_scenario_s_decisions_lead_the_trace_and_enter_the_digest() {
+    let planned = |decisions: Vec<(u16, u64)>| Scenario {
+        decisions,
+        ..pumps(2)
+    };
+    let one = run(planned(vec![(0x0410, 7), (0x0411, 9)]), CASE, 3, Oracle::On);
+    passed(&one);
+    let head: Vec<(u16, u16, u64)> = one.trace.records()[..2]
+        .iter()
+        .map(|d| (d.kind, d.slot, d.value))
+        .collect();
+    let whole = crate::report::Decision::NO_SLOT;
+    assert_eq!(head, [(0x0410, whole, 7), (0x0411, whole, 9)]);
+    let other = run(planned(vec![(0x0410, 7), (0x0411, 8)]), CASE, 3, Oracle::On);
+    assert_ne!(one.digest(), other.digest(), "one changed value");
+    let none = run(planned(Vec::new()), CASE, 3, Oracle::On);
+    assert_eq!(
+        none.trace.records(),
+        &one.trace.records()[2..],
+        "the rest of the trace is the run's own"
+    );
+}
+
+#[test]
+fn a_run_that_ends_with_an_arrival_held_fails_as_arrival_held_with_either_oracle() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let mut pushes = arrivals(4);
+        pushes.push(Push {
+            source: 0,
+            ready: Box::new(|_| false),
+            content: Box::new(|_| arrival("never")),
+        });
+        let report = run(scenario(vec![vec![pump()]], pushes), CASE, 0, oracle);
+        let failure = report.failure.expect("the held arrival fails the run");
+        assert_eq!(failure.id, FailureId::ArrivalHeld, "{oracle:?}");
+        assert!(
+            failure.detail.contains("ordinals [4]"),
+            "{}",
+            failure.detail
+        );
+        let ends = failure.detail.contains("\nend conditions: ");
+        assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
+    }
+}
+
+/// `keys` on source 0, each ready once the store holds `after[i]` events, for one pump slot with the batch
+/// `batch`, at seed 0, which enables no word, so the fault plan lands no fault; `grant` stands in for the plan's
+/// grant at the calls it names.
+fn pumped(
+    keys: &[String],
+    after: &[usize],
+    batch: std::ops::RangeInclusive<usize>,
+    grant: Option<super::TestForce>,
+) -> Report {
+    let pushes = keys
+        .iter()
+        .zip(after)
+        .map(|(key, &after)| {
+            let key = key.clone();
+            Push {
+                source: 0,
+                ready: Box::new(move |view| events(view) >= after),
+                content: Box::new(move |_| arrival(&key)),
+            }
+        })
+        .collect();
+    let pump: Box<dyn Role> = Box::new(Pump {
+        batch,
+        hold: Box::new(|_| false),
+    });
+    let hooks = Hooks {
+        forced: grant,
+        ..Hooks::default()
+    };
+    let (report, _) = execute(
+        scenario(vec![vec![pump]], pushes),
+        CASE,
+        0,
+        Oracle::On,
+        hooks,
+    );
+    passed(&report);
+    report
+}
+
+fn one_pump(keys: &[String], batch: std::ops::RangeInclusive<usize>) -> Report {
+    pumped(keys, &vec![0; keys.len()], batch, None)
+}
+
+fn counted(report: &Report, name: &str) -> u64 {
+    report.witnesses.get(name).copied().unwrap_or(0)
+}
+
+fn keys(count: usize) -> Vec<String> {
+    (0..count).map(|at| format!("k{at}")).collect()
+}
+
+/// `grant` at the `nth` call of `method`, counted from 0 over the run's calls of that method.
+fn at_nth(method: Method, nth: usize, grant: crate::ports::Grant) -> Option<super::TestForce> {
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    Some(Box::new(move |_, call: &Call| {
+        if call.method != method {
+            return None;
+        }
+        let at = seen.fetch_add(1, Ordering::Relaxed);
+        (at == nth).then_some(grant)
+    }))
+}
+
+/// `workload.split_read` counts an intake whose second chunk moved the cursor after a first chunk of the
+/// commit bound taken from a larger backlog, and nothing where the backlog at the first read held the bound
+/// alone, or the first chunk took less.
+#[test]
+fn split_read_counts_a_second_chunk_behind_one_cut_at_the_commit_bound() {
+    use super::witness::SPLIT_READ;
+    use tod_core::ports::intake::COMMIT_BOUND;
+
+    let wide = COMMIT_BOUND + 1;
+    let report = one_pump(&keys(wide), wide..=wide);
+    assert_eq!(counted(&report, SPLIT_READ), 1, "{}", report.line());
+    let report = one_pump(&keys(COMMIT_BOUND), wide..=wide);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "a bound's read, then an empty one"
+    );
+    let report = one_pump(&keys(wide), COMMIT_BOUND..=COMMIT_BOUND);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "two intakes of one chunk each"
+    );
+    let mut after = vec![0; COMMIT_BOUND];
+    after.push(COMMIT_BOUND);
+    let report = pumped(&keys(wide), &after, wide..=wide, None);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "the last delivery came after the first chunk"
+    );
+    let mut after = vec![0; 27];
+    after.extend([27; 9]);
+    let report = pumped(&keys(36), &after, 36..=36, None);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "27, then 9 inside one intake"
+    );
+    let picks = report
+        .trace
+        .records()
+        .iter()
+        .filter(|record| record.kind == crate::roles::intake::PUMP);
+    assert_eq!(picks.count(), 1, "one intake took both chunks");
+}
+
+/// The backlog behind a read is its own source's. With five deliveries on the peer source: a first chunk that
+/// takes all `COMMIT_BOUND` deliveries of source 0 counts no `workload.split_read` where one more lands inside
+/// the verb, and a first chunk cut out of `COMMIT_BOUND + 1` counts one.
+#[test]
+fn split_read_reads_the_backlog_of_its_own_source() {
+    use super::witness::SPLIT_READ;
+    use tod_core::ports::intake::COMMIT_BOUND;
+
+    let wide = COMMIT_BOUND + 1;
+    let two_sources = |at_once: usize, late: bool| {
+        let free = |source, key: String| Push {
+            source,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&key)),
+        };
+        let mut pushes: Vec<Push> = keys(at_once).into_iter().map(|key| free(0, key)).collect();
+        pushes.extend((0..5).map(|at| free(1, format!("p{at}"))));
+        if late {
+            pushes.push(Push {
+                source: 0,
+                ready: Box::new(move |view| {
+                    let cursor = crate::roles::intake::cursor(view.world, &source(0));
+                    let stored = cursor.map_or(0, |cursor| cursor.position.get());
+                    usize::try_from(stored).is_ok_and(|stored| stored >= at_once)
+                }),
+                content: Box::new(|_| arrival("late")),
+            });
+        }
+        let pump: Box<dyn Role> = Box::new(Pump {
+            batch: wide..=wide,
+            hold: Box::new(|_| false),
+        });
+        let report = run(scenario(vec![vec![pump]], pushes), CASE, 0, Oracle::On);
+        passed(&report);
+        report
+    };
+    let report = two_sources(COMMIT_BOUND, true);
+    assert_eq!(counted(&report, SPLIT_READ), 0, "{}", report.line());
+    let picks = report
+        .trace
+        .records()
+        .iter()
+        .filter(|record| record.kind == crate::roles::intake::PUMP);
+    assert_eq!(
+        picks.count(),
+        2,
+        "one intake of each source: the late delivery landed inside the verb"
+    );
+    let report = two_sources(wide, false);
+    assert_eq!(counted(&report, SPLIT_READ), 1, "{}", report.line());
+}
+
+/// A read whose deliveries repeat a key among themselves counts `REPEAT_INSIDE`, one that meets a key a push
+/// ahead of it holds counts `REPEAT_ACROSS`; both land `duplicate`, from the applied commit. Distinct deliveries
+/// count and land neither.
+#[test]
+fn a_commit_that_consumed_a_repeat_counts_its_form_and_lands_duplicate() {
+    use super::witness::{REPEAT_ACROSS, REPEAT_INSIDE};
+    use crate::report::Word;
+
+    let list = |list: &[&str]| list.iter().map(|&key| key.to_owned()).collect::<Vec<_>>();
+    let report = one_pump(&list(&["k0", "k0", "k1"]), 3..=3);
+    assert_eq!(counted(&report, REPEAT_INSIDE), 1, "{}", report.line());
+    assert_eq!(counted(&report, REPEAT_ACROSS), 0);
+    assert!(report.words.contains(&Word::Duplicate));
+    let report = pumped(&list(&["k0", "k1", "k0"]), &[0, 0, 2], 2..=2, None);
+    assert_eq!(counted(&report, REPEAT_INSIDE), 0, "{}", report.line());
+    assert_eq!(counted(&report, REPEAT_ACROSS), 1);
+    assert!(report.words.contains(&Word::Duplicate));
+    let report = one_pump(&list(&["k0", "k1", "k2"]), 3..=3);
+    assert_eq!(
+        counted(&report, REPEAT_INSIDE) + counted(&report, REPEAT_ACROSS),
+        0
+    );
+    assert!(!report.words.contains(&Word::Duplicate));
+}
+
+/// The repeat and the split count at the applied commit, so a refused `ack` behind it, and the recovery after,
+/// take nothing back.
+#[test]
+fn a_refused_ack_behind_the_commit_keeps_its_repeat_and_its_split() {
+    use super::witness::{ACK_AGAIN, FAILED_ACK, REPEAT_INSIDE, SPLIT_READ};
+    use crate::ports::Grant;
+    use crate::report::Word;
+    use tod_core::ports::intake::COMMIT_BOUND;
+
+    let list = ["k0", "k0", "k1"].map(str::to_owned);
+    let report = pumped(
+        &list,
+        &[0; 3],
+        3..=3,
+        at_nth(Method::Ack, 0, Grant::FailBefore),
+    );
+    assert_eq!(counted(&report, FAILED_ACK), 1, "{}", report.line());
+    assert_eq!(counted(&report, REPEAT_INSIDE), 1);
+    assert!(report.words.contains(&Word::Duplicate));
+    let wide = COMMIT_BOUND + 1;
+    let report = pumped(
+        &keys(wide),
+        &vec![0; wide],
+        wide..=wide,
+        at_nth(Method::Ack, 1, Grant::FailBefore),
+    );
+    assert_eq!(counted(&report, FAILED_ACK), 1, "{}", report.line());
+    assert_eq!(counted(&report, SPLIT_READ), 1);
+    assert_eq!(
+        counted(&report, ACK_AGAIN),
+        1,
+        "the empty retry acknowledges the lost 31"
+    );
+}
+
+/// `grants` stand in for the fault plan's grant at the `nth` call of each method, counted from 0 over the run's
+/// calls of that method.
+fn scripted(grants: Vec<(Method, usize, crate::ports::Grant)>) -> Option<super::TestForce> {
+    let seen = Mutex::new(BTreeMap::<String, usize>::new());
+    Some(Box::new(move |_, call: &Call| {
+        let mut seen = hold(&seen, "seen");
+        let count = seen.entry(format!("{:?}", call.method)).or_insert(0);
+        let at = *count;
+        *count += 1;
+        grants
+            .iter()
+            .find(|(method, nth, _)| *method == call.method && *nth == at)
+            .map(|(_, _, grant)| *grant)
+    }))
+}
+
+/// Through the engine's own hooks: an acknowledgement lost by a refused `ack` or by a commit applied and
+/// reported unavailable counts once where the empty retry makes it again; a retry that consumes new deliveries,
+/// and a failure-record commit reported unavailable, count nothing.
+#[test]
+fn ack_again_counts_a_lost_acknowledgement_made_again_by_the_empty_retry_alone() {
+    use super::witness::{ACK_AGAIN, APPLIED_UNAVAILABLE, FAILED_ACK, FAILED_SOURCE_READ};
+    use crate::ports::Grant;
+
+    let refused = pumped(
+        &keys(3),
+        &[0; 3],
+        3..=3,
+        scripted(vec![(Method::Ack, 0, Grant::FailBefore)]),
+    );
+    assert_eq!(counted(&refused, FAILED_ACK), 1, "{}", refused.line());
+    assert_eq!(counted(&refused, ACK_AGAIN), 1);
+    let unavailable = pumped(
+        &keys(3),
+        &[0; 3],
+        3..=3,
+        scripted(vec![(Method::Commit, 0, Grant::ApplyAndFail)]),
+    );
+    assert_eq!(
+        counted(&unavailable, APPLIED_UNAVAILABLE),
+        1,
+        "{}",
+        unavailable.line()
+    );
+    assert_eq!(counted(&unavailable, ACK_AGAIN), 1);
+    let consuming = pumped(
+        &keys(3),
+        &[0, 0, 2],
+        2..=2,
+        scripted(vec![(Method::Ack, 0, Grant::FailBefore)]),
+    );
+    assert_eq!(counted(&consuming, FAILED_ACK), 1, "{}", consuming.line());
+    assert_eq!(
+        counted(&consuming, ACK_AGAIN),
+        0,
+        "the retry consumed a new delivery"
+    );
+    let failure_record = pumped(
+        &keys(3),
+        &[0; 3],
+        3..=3,
+        scripted(vec![
+            (Method::Read, 0, Grant::FailBefore),
+            (Method::Commit, 0, Grant::ApplyAndFail),
+        ]),
+    );
+    assert_eq!(
+        counted(&failure_record, FAILED_SOURCE_READ),
+        1,
+        "{}",
+        failure_record.line()
+    );
+    assert_eq!(counted(&failure_record, APPLIED_UNAVAILABLE), 1);
+    assert_eq!(
+        counted(&failure_record, ACK_AGAIN),
+        0,
+        "a failure record owes no ack"
+    );
+}
+
+/// When the `grant` hook returns `Some`, its grant overrides the fault plan's grant for that call. The second
+/// pump slot rests while `rest` holds.
+fn two_pumps(grant: Option<super::TestForce>, rest: impl Fn() -> bool + Send + 'static) -> Report {
+    let pushes = keys(3)
+        .into_iter()
+        .map(|key| Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&key)),
+        })
+        .collect();
+    let first: Box<dyn Role> = Box::new(Pump {
+        batch: 3..=3,
+        hold: Box::new(|_| false),
+    });
+    let second: Box<dyn Role> = Box::new(Pump {
+        batch: 3..=3,
+        hold: Box::new(move |_| rest()),
+    });
+    let hooks = Hooks {
+        forced: grant,
+        ..Hooks::default()
+    };
+    let slots = vec![vec![first], vec![second]];
+    let (report, _) = execute(scenario(slots, pushes), CASE, 0, Oracle::On, hooks);
+    passed(&report);
+    report
+}
+
+/// `fault.crash_before_ack` counts a crash at the `ack` behind an applied `intake` commit. A crash at another
+/// call behind an applied commit, here the slot's first call after the commit of a failure record, counts
+/// `fault.crash_after_commit` alone.
+#[test]
+fn crash_before_ack_counts_a_crash_at_the_ack_behind_an_intake_commit_alone() {
+    use super::witness::{
+        ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_ACK, FAILED_SOURCE_READ,
+    };
+    use crate::ports::Grant;
+
+    let at_the_ack = two_pumps(scripted(vec![(Method::Ack, 0, Grant::Crash)]), || false);
+    assert_eq!(
+        counted(&at_the_ack, CRASH_AFTER_COMMIT),
+        1,
+        "{}",
+        at_the_ack.line()
+    );
+    assert_eq!(counted(&at_the_ack, CRASH_BEFORE_ACK), 1);
+    assert_eq!(
+        counted(&at_the_ack, ACK_AGAIN),
+        1,
+        "the other pump acknowledges the position the crash cut"
+    );
+
+    let failed = AtomicBool::new(false);
+    let crashed = Arc::new(AtomicBool::new(false));
+    let alive = Arc::clone(&crashed);
+    let last = Mutex::new(BTreeMap::<SlotId, Method>::new());
+    let grant: super::TestForce = Box::new(move |slot, call: &Call| {
+        let before = hold(&last, "last").insert(slot, call.method);
+        if call.method == Method::Read && !failed.swap(true, Ordering::Relaxed) {
+            return Some(Grant::FailBefore);
+        }
+        let behind_commit = before == Some(Method::Commit) && call.method != Method::Ack;
+        (behind_commit && !crashed.swap(true, Ordering::Relaxed)).then_some(Grant::Crash)
+    });
+    let behind_a_failure_record = two_pumps(Some(grant), move || !alive.load(Ordering::Relaxed));
+    let line = behind_a_failure_record.line();
+    assert_eq!(
+        counted(&behind_a_failure_record, FAILED_SOURCE_READ),
+        1,
+        "{line}"
+    );
+    assert_eq!(
+        counted(&behind_a_failure_record, CRASH_AFTER_COMMIT),
+        1,
+        "{line}"
+    );
+    assert_eq!(
+        counted(&behind_a_failure_record, CRASH_BEFORE_ACK),
+        0,
+        "the crashed call is no ack: {line}"
+    );
+
+    let repeated = two_pumps(
+        scripted(vec![
+            (Method::Ack, 0, Grant::FailBefore),
+            (Method::Ack, 1, Grant::Crash),
+        ]),
+        || false,
+    );
+    let line = repeated.line();
+    assert_eq!(counted(&repeated, FAILED_ACK), 1, "{line}");
+    assert_eq!(counted(&repeated, ACK_AGAIN), 1, "{line}");
+    assert_eq!(
+        counted(&repeated, CRASH_AFTER_COMMIT),
+        1,
+        "the crash lands at the repeated ack, behind an applied commit: {line}"
+    );
+    assert_eq!(
+        counted(&repeated, CRASH_BEFORE_ACK),
+        0,
+        "the repeated ack's verb holds no pending position: {line}"
+    );
+}
+
+fn nesting_plan(seed: u64) -> crate::faults::FaultPlan {
+    let streams = crate::seed::Streams::new(CASE, seed, 2);
+    let profile = Profile {
+        drawn_crashes: false,
+        ..profile(&[])
+    };
+    crate::faults::FaultPlan::new(seed, 2, &profile, streams.fault, streams.clock)
+}
+
+fn nested_retry(nest: u64, outer: crate::ports::Grant, one_verb: bool) -> (Report, bool) {
+    use crate::ports::Grant;
+    use std::sync::atomic::AtomicUsize;
+
+    let pushes = keys(3).into_iter().enumerate();
+    let pushes = pushes.map(|(at, key)| Push {
+        source: 0,
+        ready: Box::new(move |view| at < 2 || events(view) >= 2),
+        content: Box::new(move |_| arrival(&key)),
+    });
+    let in_ack = Arc::new(AtomicBool::new(false));
+    let (enter, leave, open) = (
+        Arc::clone(&in_ack),
+        Arc::clone(&in_ack),
+        Arc::clone(&in_ack),
+    );
+    let mut entered = false;
+    let first: Box<dyn Role> = if one_verb {
+        script(move |ctx| {
+            if std::mem::replace(&mut entered, true) {
+                return Ok(Did::Idle);
+            }
+            let _ = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                let _ = kernel.intake(&source(0), 2);
+                kernel.intake(&source(0), 2)
+            });
+            Ok(Did::Acted)
+        })
+    } else {
+        Box::new(Pump {
+            batch: 2..=2,
+            hold: Box::new(|_| false),
+        })
+    };
+    let second: Box<dyn Role> = Box::new(Pump {
+        batch: 2..=2,
+        hold: Box::new(move |_| !open.load(Ordering::Relaxed)),
+    });
+    let (mut hooks, cell) = run_handle();
+    let (commits, acks) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    hooks.forced = Some(Box::new(move |slot, call: &Call| {
+        if slot != SlotId(0) {
+            return None;
+        }
+        match call.method {
+            Method::Commit if commits.fetch_add(1, Ordering::Relaxed) == 1 => {
+                let run = hold(&cell, "run").upgrade().expect("the run stands");
+                run.core().plan = nesting_plan(nest);
+                None
+            }
+            Method::Ack => match acks.fetch_add(1, Ordering::Relaxed) {
+                0 => Some(Grant::FailBefore),
+                1 => {
+                    enter.store(true, Ordering::Relaxed);
+                    Some(outer)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }));
+    hooks.grant = Some(Box::new(move |slot, _: &Call, _| {
+        if slot == SlotId(0) {
+            leave.store(false, Ordering::Relaxed);
+        }
+    }));
+    let nested = Arc::new(AtomicBool::new(false));
+    let inside = Arc::clone(&nested);
+    hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, stack| {
+        let acked = call.method == Method::Ack && *outcome == Outcome::Done;
+        if slot == SlotId(1) && acked && stack == [SlotId(0), SlotId(1)] {
+            inside.store(true, Ordering::Relaxed);
+        }
+    }));
+    let slots = vec![vec![first], vec![second]];
+    let (report, _) = execute(
+        scenario(slots, pushes.collect()),
+        CASE,
+        0,
+        Oracle::On,
+        hooks,
+    );
+    passed(&report);
+    (report, nested.load(Ordering::Relaxed))
+}
+
+#[test]
+fn ack_again_counts_a_retry_nested_in_a_peer_s_ack_that_is_refused_or_crashed() {
+    use super::witness::{ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_ACK};
+    use crate::ports::Grant;
+
+    for (outer, again) in [
+        (Grant::FailBefore, 1),
+        (Grant::Crash, 1),
+        (Grant::Proceed, 0),
+    ] {
+        let (report, nested) = nested_retry(177, outer, false);
+        let line = report.line();
+        assert!(
+            nested,
+            "{outer:?}: the plan of seed 177 orders slot 1's step at slot 0's ack of 3, and slot 1's empty \
+             intake acknowledges inside that call: {line}"
+        );
+        assert_eq!(
+            counted(&report, ACK_AGAIN),
+            again,
+            "{outer:?}: the nested ack retires the lost 2, and counts where slot 0's own ack is refused or \
+             crashed: {line}"
+        );
+        let refused = 1 + u64::from(outer == Grant::FailBefore);
+        assert_eq!(counted(&report, FAILED_ACK), refused, "{outer:?}: {line}");
+        let crashed = u64::from(outer == Grant::Crash);
+        assert_eq!(
+            counted(&report, CRASH_AFTER_COMMIT),
+            crashed,
+            "{outer:?}: {line}"
+        );
+        assert_eq!(
+            counted(&report, CRASH_BEFORE_ACK),
+            0,
+            "{outer:?}: the nested ack covered slot 0's position ahead of the cut: {line}"
+        );
+    }
+    let (report, nested) = nested_retry(177, Grant::Proceed, true);
+    let line = report.line();
+    assert!(
+        nested,
+        "slot 0's two intakes stand in one verb, and slot 1 acknowledges inside the second one's ack: {line}"
+    );
+    assert_eq!(counted(&report, FAILED_ACK), 1, "{line}");
+    assert_eq!(
+        counted(&report, ACK_AGAIN),
+        0,
+        "the mark of slot 0's refused ack ended where its grant was applied, so the verb's next pending \
+         position covers the loss: {line}"
+    );
+}
+
+/// The pump and the probe share a scenario over seeds 0 to 63: every failed store read inside `intake` is a
+/// failed store read, and a failed store read of the probe's `intake_health` counts under the general counter
+/// alone. The probe alone on slot 0, the pump's slot in the other runs, counts no intake read.
+#[test]
+fn the_intake_store_read_counter_counts_reads_inside_intake_alone() {
+    use crate::roles::intake::Probe;
+
+    let (mut outside, mut inside, mut probed) = (0, 0, 0);
+    for seed in 0..64 {
+        let probe: Box<dyn Role> = Box::new(Probe::new(vec![0, 1]));
+        let report = run(
+            scenario(vec![vec![pump()], vec![probe]], arrivals(8)),
+            CASE,
+            seed,
+            Oracle::Off,
+        );
+        passed(&report);
+        let all = counted(&report, witness::FAILED_STORE_READ);
+        let intake = counted(&report, witness::FAILED_INTAKE_STORE_READ);
+        assert!(intake <= all, "seed {seed}: {intake} of {all}");
+        outside += all - intake;
+        inside += intake;
+        let pumps = run(pumps(1), CASE, seed, Oracle::Off);
+        passed(&pumps);
+        assert_eq!(
+            counted(&pumps, witness::FAILED_INTAKE_STORE_READ),
+            counted(&pumps, witness::FAILED_STORE_READ),
+            "seed {seed}: a pump's store reads all stand inside intake"
+        );
+        let probe: Box<dyn Role> = Box::new(Probe::new(vec![0, 1]));
+        let alone = run(
+            scenario(vec![vec![probe]], Vec::new()),
+            CASE,
+            seed,
+            Oracle::Off,
+        );
+        passed(&alone);
+        assert_eq!(
+            counted(&alone, witness::FAILED_INTAKE_STORE_READ),
+            0,
+            "seed {seed}"
+        );
+        probed += counted(&alone, witness::FAILED_STORE_READ);
+    }
+    assert!(
+        inside > 0 && outside > 0,
+        "{inside} inside, {outside} outside"
+    );
+    assert!(probed > 0, "the probe alone met a failed store read");
+}
+
+/// A delivery pushed and never stored, and a second held until the store holds an event: the run fails as
+/// `arrival-held`, and with the oracle on its detail names the end condition the pushed delivery breaks.
+#[test]
+fn an_arrival_held_failure_names_the_broken_end_condition_with_the_oracle_on() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let pushes = vec![
+            Push {
+                source: 0,
+                ready: Box::new(|_| true),
+                content: Box::new(|_| arrival("k0")),
+            },
+            Push {
+                source: 0,
+                ready: Box::new(|view| events(view) >= 1),
+                content: Box::new(|_| arrival("k1")),
+            },
+        ];
+        let idle = script(|_| Ok(Did::Idle));
+        let report = run(scenario(vec![vec![idle]], pushes), CASE, 0, oracle);
+        let failure = report.failure.expect("the held arrival fails the run");
+        assert_eq!(failure.id, FailureId::ArrivalHeld, "{oracle:?}");
+        assert!(
+            failure.detail.contains("ordinals [1]"),
+            "{}",
+            failure.detail
+        );
+        let named = failure
+            .detail
+            .contains("\nend conditions: end_intake(I1.e)");
+        assert_eq!(named, oracle == Oracle::On, "{}", failure.detail);
+        assert_eq!(
+            failure.detail.contains("end conditions"),
+            oracle == Oracle::On
+        );
+    }
+}
+
+mod acks {
+    use super::super::Acks;
+    use crate::ports::SlotId;
+    use crate::world::testing::source;
+
+    const A: SlotId = SlotId(0);
+    const B: SlotId = SlotId(1);
+    const C: SlotId = SlotId(2);
+
+    /// A lost acknowledgement, by a cut `ack` or by a commit reported unavailable, counts once where a later
+    /// intake that found the position stored acknowledges it; an acknowledgement past its start's position
+    /// earns nothing and retires the loss it covered.
+    #[test]
+    fn a_lost_acknowledgement_made_again_by_a_later_intake_counts_once() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 0);
+        assert!(acks.cut(A, 0), "a cut ack");
+        assert!(acks.answered(B, &source(0), Some(3), Some(3)));
+        assert!(!acks.answered(C, &source(0), Some(3), Some(3)), "retired");
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 0);
+        assert!(acks.cut(A, 0), "reported unavailable");
+        assert!(
+            !acks.answered(B, &source(0), Some(5), Some(3)),
+            "new deliveries"
+        );
+        assert!(!acks.answered(C, &source(0), Some(5), Some(5)), "retired");
+    }
+
+    /// A commit at the acknowledged position loses nothing, nor does a cut ack whose position a peer already
+    /// acknowledged, nor a cut of a slot that holds no pending position.
+    #[test]
+    fn an_acknowledgement_already_made_is_never_lost() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 3);
+        assert!(!acks.cut(A, 3));
+        assert!(!acks.cut(B, 0), "nothing pending");
+        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 0);
+        assert!(
+            !acks.answered(B, &source(0), Some(3), Some(3)),
+            "nothing lost"
+        );
+        assert!(!acks.cut(A, 3), "covered by the peer");
+        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
+    }
+
+    /// An older loss at 2, then a commit through 5 whose ack is pending: an empty intake nested inside that
+    /// ack covers both and earns nothing, since the peer's pending ack covers the loss too.
+    #[test]
+    fn an_intake_nested_ahead_of_a_peer_s_covering_ack_earns_nothing() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 2, 0);
+        assert!(acks.cut(A, 0));
+        acks.committed(C, source(0), 5, 0);
+        assert!(!acks.answered(B, &source(0), Some(5), Some(5)));
+        assert!(!acks.answered(C, &source(0), None, Some(0)));
+        assert!(!acks.answered(A, &source(0), Some(6), Some(6)), "retired");
+    }
+
+    /// A peer whose pending position lies below the loss covers none of it: the retry at the loss counts once.
+    #[test]
+    fn a_peer_pending_below_the_loss_leaves_the_retry_its_count() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 4, 0);
+        assert!(acks.cut(A, 0));
+        acks.committed(C, source(0), 2, 0);
+        assert!(acks.answered(B, &source(0), Some(4), Some(4)));
+    }
+
+    /// A pending position ends with its slot's verb. A loss at 4 and a peer whose intake committed through 4:
+    /// while the peer's verb runs, its pending ack covers the loss and the retry counts nothing; once the verb
+    /// ended with no ack, the retry at 4 counts.
+    #[test]
+    fn a_pending_position_ends_with_its_verb() {
+        let lost_beside_a_peer = || {
+            let mut acks = Acks::default();
+            acks.committed(A, source(0), 4, 0);
+            assert!(acks.cut(A, 0));
+            acks.committed(C, source(0), 4, 0);
+            acks
+        };
+        let mut running = lost_beside_a_peer();
+        assert!(!running.answered(B, &source(0), Some(4), Some(4)));
+        let mut ended = lost_beside_a_peer();
+        ended.ended(C);
+        assert!(ended.answered(B, &source(0), Some(4), Some(4)));
+    }
+
+    #[test]
+    fn a_peer_whose_ack_is_refused_covers_no_loss_until_its_verb_ends() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 2, 0);
+        assert!(acks.cut(A, 0));
+        acks.committed(C, source(0), 5, 0);
+        acks.refused.insert(C);
+        assert!(
+            acks.answered(B, &source(0), Some(5), Some(5)),
+            "the nested ack through 5 retires the loss at 2 beside a peer whose ack is refused"
+        );
+        assert!(
+            !acks.cut(C, 5),
+            "the nested ack covered the peer's position"
+        );
+        acks.ended(C);
+        acks.committed(A, source(0), 7, 5);
+        assert!(acks.cut(A, 5));
+        acks.committed(C, source(0), 7, 5);
+        assert!(
+            !acks.answered(B, &source(0), Some(7), Some(7)),
+            "the mark ended with the peer's verb, so its next pending position covers a loss"
+        );
+    }
+
+    /// Two pumps on one source: the outer ack of 2 waits while a nested pump loses its ack of 4. The outer ack
+    /// retires nothing past 2; an ack of another source, at the same position, neither counts nor retires the
+    /// loss; and a retry at 4 counts once, beside a pending position on the other source.
+    #[test]
+    fn an_older_acknowledgement_leaves_a_later_loss_outstanding() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 2, 0);
+        acks.committed(B, source(0), 4, 0);
+        assert!(acks.cut(B, 0));
+        assert!(!acks.answered(A, &source(0), Some(2), Some(0)));
+        assert!(
+            !acks.answered(A, &source(1), Some(4), Some(4)),
+            "another source"
+        );
+        acks.committed(B, source(1), 6, 0);
+        assert!(acks.answered(C, &source(0), Some(4), Some(4)));
+        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
     }
 }
 
@@ -3486,9 +4408,7 @@ fn bound_by_the_host(
     (host, bound.expect("a new task"))
 }
 
-/// One slot whose one step commits source 0's cursor at `position` through the slot's wrapped record store,
-/// inside an `intake` mark, with one arrival pushed on source 0 ahead of it.
-fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
+fn cursor_at(position: u64, store_first: bool) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     let (hooks, cell) = run_handle();
     let applied = Arc::new(Mutex::new(None));
@@ -3496,6 +4416,12 @@ fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
     let role = script(move |ctx| {
         if hold(&seen, "applied").is_some() {
             return Ok(Did::Idle);
+        }
+        if store_first {
+            let first = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            assert_eq!(first.expect("the first intake succeeds").stored.len(), 1);
         }
         let ports = wrappers(&cell, ctx, SlotId(0));
         let key = tod_core::records::Key::SourceCursor(source(0));
@@ -3529,7 +4455,7 @@ fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
 #[test]
 fn a_commit_that_moves_the_stored_position_past_the_last_push_counts_no_row_1() {
     for (position, counted) in [(1, Some(&1)), (2, None)] {
-        let (scenario, hooks, applied) = cursor_at(position);
+        let (scenario, hooks, applied) = cursor_at(position, false);
         assert_eq!(crate::seed::cohort(0), 0, "seed 0 draws no fault");
         let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
         passed(&report);
@@ -3541,6 +4467,41 @@ fn a_commit_that_moves_the_stored_position_past_the_last_push_counts_no_row_1() 
             report.line()
         );
     }
+}
+
+#[test]
+fn repeat_credit_requires_a_covered_range_of_stored_deliveries() {
+    use crate::report::Word;
+
+    let observed = [
+        (2, false, false),
+        (2, true, false),
+        (3, true, false),
+        (3, true, true),
+    ]
+    .map(|(position, store_first, extra_key)| {
+        let (mut scenario, hooks, applied) = cursor_at(position, store_first);
+        scenario.arrivals.extend(one_arrival());
+        if extra_key {
+            scenario.arrivals.push(Push {
+                source: 0,
+                ready: Box::new(|_| true),
+                content: Box::new(|_| arrival("unstored")),
+            });
+        }
+        let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+        passed(&report);
+        assert_eq!(*hold(&applied, "applied"), Some(true));
+        (
+            counted(&report, witness::REPEAT_INSIDE),
+            counted(&report, witness::REPEAT_ACROSS),
+            report.words.contains(&Word::Duplicate),
+        )
+    });
+    assert_eq!(
+        observed,
+        [(0, 0, false), (0, 1, true), (0, 0, false), (0, 0, false)]
+    );
 }
 
 /// A role step that calls slot 0's wrapped clock, or its wrapped entropy port, 100,000 times inside an `intake`

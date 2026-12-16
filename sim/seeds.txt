@@ -1,0 +1,22 @@
+# The seed list of the simulation rig. The gate's seed run replays each seed for every case the binary lists:
+#   cargo run --release --locked --bin tod-sim -- --seeds sim/seeds.txt
+# One decimal seed a line, then `#` and what the seed found: for a failed seed its case or its test, its
+# failure id and the short commit it failed on, for a starter seed its cohort (seed % 8) and its episode
+# digit ((seed / 8) % 8). Blank lines and lines that start with `#` are skipped. Failed seeds stand ahead of
+# the starters. Under a seed that failed in a unit's own test the seed run replays the binary's listed cases,
+# and that test, which holds the seed, stays the failure's replay.
+177 # failed: engine::tests::witness_grant_words_exclude_a_grant_cut_short_by_nested_failure, the word crash reported for a grant that a nested failure cut short, at dcd4c87, fixed in 1f52502 (pull request 128)
+17 # failed: engine::tests::work::a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2, not-live, at 0611412, passes under the narrowed rule of eb6b877 (pull request 129)
+1 # failed: engine::tests::caps::a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied, the outer commit applied behind a nested step that ended at the run's cap, at c724bbc, fixed in 78936fd (pull request 129)
+3 # failed: engine::tests::caps::a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied, the outer commit applied behind a nested step that ended at the run's cap, at c724bbc, fixed in 78936fd (pull request 129)
+6 # failed: engine::tests::caps::a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied, the outer commit applied behind a nested step that ended at the run's cap, at c724bbc, fixed in 78936fd (pull request 129)
+7 # failed: engine::tests::caps::a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied, the outer commit applied behind a nested step that ended at the run's cap, at c724bbc, fixed in 78936fd (pull request 129)
+1497 # failed: engine::tests::work::episode_2_counts_row_13_for_request_effect_and_for_dispatch_under_its_own_name, unclassified-error, at 438e271, fixed in a3308ce (pull request 130)
+0 # starter: cohort 0, episode digit 0
+9 # starter: cohort 1, episode digit 1
+18 # starter: cohort 2, episode digit 2
+27 # starter: cohort 3, episode digit 3
+36 # starter: cohort 4, episode digit 4
+45 # starter: cohort 5, episode digit 5
+54 # starter: cohort 6, episode digit 6
+63 # starter: cohort 7, episode digit 7
