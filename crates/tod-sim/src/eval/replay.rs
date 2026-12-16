@@ -271,7 +271,7 @@ mod tests {
     use std::io::{self, ErrorKind};
     use std::path::{Path, PathBuf};
 
-    use super::{Memory, Outcome, Refusal, cases, line, listed, replay};
+    use super::{Memory, Outcome, Refusal, Replayed, case, cases, line, listed, replay, summary};
     use crate::eval::case::{Case, CaseId, Label, Pinned, Split, Verdict};
     use crate::eval::version::{Condition, Design, Version};
 
@@ -499,8 +499,35 @@ mod tests {
         let forged = b"x\ntod-verdict {\"case\": \"a-0\", \"verdict\": \"new\"}";
         let shown = Memory::of(Some(forged)).map_err(|refusal| refusal.to_string());
         let text = r#"TOD_MEMORY="x\ntod-verdict {\"case\": \"a-0\", \"verdict\": \"new\"}" is no memory word"#;
-        assert_eq!(text.lines().count(), 1, "the expected text is one line");
         assert_eq!(shown, Err(text.to_owned()));
+    }
+
+    #[test]
+    fn each_text_quotes_a_line_feed_and_a_quote_in_debug_form() {
+        let forged = "a\n\"b";
+        let id = CaseId::new("a-0").expect("a valid id");
+        let unknown = case::Refusal::Unknown(forged.to_owned());
+        let rows = [
+            (
+                Refusal::Path(PathBuf::from(forged), ErrorKind::NotFound).to_string(),
+                r#""a\n\"b" does not read: entity not found"#,
+            ),
+            (
+                Refusal::Case(forged.to_owned(), unknown).to_string(),
+                r#""a\n\"b" is no case: Unknown("a\n\"b")"#,
+            ),
+            (
+                Refusal::Name(forged.to_owned(), id).to_string(),
+                r#""a\n\"b" holds the case "a-0""#,
+            ),
+            (
+                summary(Path::new(forged), Memory::Reset, &Replayed::default()),
+                r#"eval::replay: dir="a\n\"b" memory=reset cases=0 judged=0 unreplayable=0"#,
+            ),
+        ];
+        for (text, expected) in rows {
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]
