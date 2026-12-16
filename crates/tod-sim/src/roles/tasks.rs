@@ -1381,8 +1381,9 @@ mod tests {
         rig.engine.release();
     }
 
-    /// The slot handles a repeated receipt through `record_receipt`. If the nested put reopens the operation as
-    /// `Unknown`, the operation ends the call in `Confirmed`.
+    /// The slot calls `record_receipt` for a repeated receipt. When the nested put reopens the operation as
+    /// `Unknown`, `record_receipt` ends `Contended` and preserves the row and version from the put. On the next
+    /// receipt step, the slot retries `record_receipt` on the `Unknown` row and again gets `Contended`.
     #[test]
     fn a_receipt_recorded_again_reports_duplicate_where_the_operation_moved() {
         for nested in [None, Some(Confirmed), Some(OperationState::Unknown)] {
@@ -1405,12 +1406,16 @@ mod tests {
                         panic!("an operation under its key");
                     };
                     held.state = state;
+                    if state == OperationState::Unknown {
+                        held.receipt = None;
+                    }
                     let put = Transaction::new()
                         .put(Record::Operation(held), Expect::Version(row.version()));
                     store.commit(put).unwrap();
                 });
             }
             let before = stored(&world, id);
+            let held = version(&slot, &Key::Operation(id));
             let mut host = Host::new(plan(expected, None));
             let first = before_calls(&rig, A);
             let started = |rig: &Rig| {
@@ -1429,6 +1434,44 @@ mod tests {
                 rig.engine.unused().is_empty(),
                 "moved={moved}: the nested put"
             );
+            if nested == Some(OperationState::Unknown) {
+                let reopened = Operation {
+                    state: OperationState::Unknown,
+                    receipt: None,
+                    ..before.clone()
+                };
+                assert!(
+                    before.receipt.is_some(),
+                    "reopened: the nested put cleared a receipt"
+                );
+                let put = held.map(|held| held + 1);
+                let contended = [Attempt("receipt", 0, 0)];
+                let rule = "reopened: Contended (W8), as in p4::failed_operation_is_terminal";
+                assert_eq!(slot.held_contended(), contended, "{rule}");
+                let rule = "reopened: the row stands as the nested put left it";
+                assert_eq!(stored(&world, id), reopened, "{rule}");
+                assert_eq!(version(&slot, &Key::Operation(id)), put, "{rule}");
+                let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+                assert_eq!(again, None, "reopened");
+                assert!(slot.take_changed().is_empty(), "reopened");
+                world.push(0, arrival("k2"));
+                let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+                    kernel.intake(&source(0), 1)
+                });
+                assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+                let rule = "reopened: the next receipt step calls record_receipt over the row";
+                assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "{rule}");
+                assert_eq!(started(&rig), (2, 0), "{rule}");
+                let rule = "reopened: the second call ends Contended and stores nothing";
+                assert_eq!(slot.held_contended(), contended, "{rule}");
+                assert_eq!(stored(&world, id), reopened, "{rule}");
+                assert_eq!(version(&slot, &Key::Operation(id)), put, "{rule}");
+                let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+                assert_eq!(again, None, "reopened: no call confirmed the operation");
+                assert!(slot.take_changed().is_empty(), "reopened");
+                rig.engine.release();
+                continue;
+            }
             assert_eq!(stored(&world, id), before, "moved={moved}");
             let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
             assert_eq!(again, Some(1), "moved={moved}");
