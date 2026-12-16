@@ -1239,6 +1239,7 @@ mod acceptance {
                         false
                     }))
                     .expect("install the commit hook");
+                // An installed log hook replaces the engine's automatic checkpoint, so cut 2 alone installs one.
                 if cut == 2 {
                     let log_armed = Arc::clone(&armed);
                     connection
@@ -1297,6 +1298,10 @@ mod acceptance {
                         "{what}: the child starts with no frame in the log"
                     );
                     let main_before = regular_len(&main);
+                    assert!(
+                        main_before > 0,
+                        "{what}: the compartment's file stands ahead of the child"
+                    );
                     let mut running =
                         Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
                     running.what = format!("{}, {what}", running.what);
@@ -1320,7 +1325,9 @@ mod acceptance {
                         );
                     }
                     if *cut == 3 && len == HALF_MIB {
-                        let grown = regular_len(&main) - main_before;
+                        let grown = regular_len(&main)
+                            .checked_sub(main_before)
+                            .expect("the compartment's file keeps its length behind the kill");
                         assert!(
                             grown >= 3 * HALF_MIB as u64,
                             "{what}: the automatic checkpoint behind the commit grew the compartment's file by \
@@ -1375,6 +1382,25 @@ mod acceptance {
                     checked += 1;
                     eprintln!("{what}: the log held {log_len} bytes after the kill");
                 }
+                assert_eq!(
+                    regular_len(&log),
+                    0,
+                    "the last handle's close leaves no frame in the log"
+                );
+                let store = open(&root);
+                for earlier in model_set(&held) {
+                    assert_eq!(
+                        store.get(plan.home, &hash_of(earlier)),
+                        Ok(Some(earlier.clone())),
+                        "every acknowledged payload reads back whole behind the last close"
+                    );
+                }
+                drop(store);
+                assert_eq!(
+                    rows(&root, plan.home),
+                    model_rows(&held),
+                    "the rows behind the last close"
+                );
                 let planned = CUTS.len() * 2;
                 assert_eq!(
                     (reached, killed, reopened, checked),

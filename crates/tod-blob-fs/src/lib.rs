@@ -105,23 +105,30 @@
 //! hashes. Otherwise the payloads the probe found unstored, in input order, take one `BEGIN IMMEDIATE` transaction
 //! at the handle's `synchronous` level, each its upsert and a second probe of the written row, and one `COMMIT`;
 //! two equal payloads of a batch are one row and two equal hashes. Under [`Durability::Full`] the batch's durable
-//! point is the engine's one sync of the log at that commit, beside the header's sync of a log that restarts, the
+//! point is the engine's one sync of the log at that commit, for a transaction that writes a row; if another
+//! connection commits every payload the probe missed before the batch acquires the write lock, that connection's
+//! commit sync makes those rows durable. Beside the commit's sync stand the header's sync of a log that restarts, the
 //! syncs of a checkpoint the commit triggers and, at a connection's first sync of its log, the engine's sync of the
 //! root; frames that the connection spills into the log ahead of the commit, where the batch outgrows its page
 //! cache and its cache spill is on, carry no commit mark, and that one sync covers them. Each failure takes the
-//! class, the quarantine and the fault of a put's step, and a failed step rolls the transaction back, so no row of
-//! a failed batch is stored by a later commit. After `OutcomeUnknown` from a failed sync inside `COMMIT` no live
-//! handle sees the batch, and a later recovery of the file may apply all of it with no sync of its own, as after a
-//! put's. An error that an adopted connection's log hook returns behind the commit also answers `OutcomeUnknown`
-//! and quarantines the handle; the batch then stands committed and live handles see it. A row that another
+//! class, the quarantine and the fault of a put's step, and a failed step rolls back a transaction that is still
+//! active, so no row of a failed batch is stored by a later commit. After `OutcomeUnknown` from a sync that fails
+//! inside `COMMIT` before the engine publishes the commit in the log's index, a read that starts afterwards reads
+//! the file without the batch, and a later recovery of the file may apply all of it with no sync of its own, as
+//! after a put's. An error that an adopted connection's log hook returns behind the commit also answers
+//! `OutcomeUnknown` and quarantines the handle; the batch then stands committed, a read that starts afterwards sees
+//! it, and the rollback has no transaction left to end. A row that another
 //! connection removes between a batch's probe and its write lock stays absent behind the batch's `Ok`, as behind a
 //! put's repeat. For a batch that holds a payload, the order for callers, the first-use syncs and the repeat stated
 //! above, and the errors and the quarantine stated below, apply to the batch as a whole. The caller determines the
-//! batch size. The handle's lock is held through the batch, and the file's write lock from `BEGIN IMMEDIATE`
-//! through `COMMIT`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
+//! batch size. The handle's lock is held through the batch, the log hook and the automatic checkpoint included, and
+//! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
+//! the log hook and the automatic checkpoint. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
 //! those that wait in the log under the engine's checkpoint threshold, and a reader's snapshot can hold back the
-//! log's restart. The store leaves `journal_size_limit` at the engine's default, so the log keeps its greatest
-//! length until the compartment's last connection closes; an adopted connection's own limit can cut it sooner.
+//! log's restart. The store leaves `journal_size_limit` at the engine's default and runs no truncating checkpoint,
+//! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
+//! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
+//! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
 //! # Errors and the quarantine
@@ -158,7 +165,12 @@
 //! is quarantined by an engine error of the
 //! probe, `BEGIN`, the upsert or `COMMIT` other than a busy probe or `BEGIN` or an oversized payload, by
 //! a failed sync that the adapter runs or that an engine call reports, by a connection closed inside its
-//! transaction, and by the engine's corruption error on a payload read. A sync inside the engine's
+//! transaction, by a `BEGIN` that leaves the connection outside a transaction, by a second probe that finds the
+//! payload unwritten, as behind a hash index that names a row of another stored hash, and by the engine's
+//! corruption error on a payload read. A probe reads the row the hash index names and compares that row's stored
+//! hash and bytes, while `get` reads the same row and returns its bytes where they hash to the key, so over a hash
+//! index that names a row of another stored hash whose bytes are the payload's, `get` answers the bytes and a put or
+//! a batch of that payload fails. A sync inside the engine's
 //! automatic checkpoint reports no result, so its failure quarantines nothing; the log keeps the committed
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
@@ -285,8 +297,8 @@ impl FsBlobStore {
     }
 
     /// The error that quarantined this handle, or `None` while puts still reach the engine. A handle whose root
-    /// never opened at `open` reads `None` before its first put or batch of a payload, which answers that open's
-    /// fault.
+    /// never opened at `open` reads `None` until a put or a batch of a payload reaches the root's first-use sync,
+    /// which answers that open's fault.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
         self.lock().fault

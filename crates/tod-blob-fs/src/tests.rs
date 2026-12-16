@@ -2901,8 +2901,8 @@ mod directory_sync {
     }
 }
 
-/// The batch's unit cases: one commit for a batch's new rows, a refusal at the probe's bind and at the row's
-/// write, a refused commit, and the first-use syncs ahead of a batch of stored payloads.
+/// The batch tests verify that new rows commit together and cover failures during probe binding, row writing, and
+/// commit.
 mod batch {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2970,7 +2970,9 @@ mod batch {
     fn rows(root: &Path, at: CompartmentId) -> i64 {
         open_file(&root.join(crate::hex(at) + ".db"))
             .expect("open the file")
-            .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM blob NOT INDEXED", [], |row| {
+                row.get(0)
+            })
             .expect("count the rows")
     }
 
@@ -3235,9 +3237,29 @@ mod batch {
 
     #[test]
     fn a_batch_over_a_hash_index_that_names_another_row_fails_and_keeps_that_row() {
-        let (named, other) = (b"named payload".as_slice(), b"other payload".as_slice());
-        let other_key = ContentHash::of(other);
-        for (leg, bytes) in [("another payload's row", other), ("another key", named)] {
+        let (named, other, large) = (
+            b"named payload".as_slice(),
+            b"other payload".as_slice(),
+            vec![7; 2000],
+        );
+        type Read = Result<Option<Vec<u8>>, PortErrorKind>;
+        let refused: Read = Err(PortErrorKind::Refused);
+        let legs: [(&str, &[u8], Option<i32>, Read); 3] = [
+            ("another payload's row", other, None, refused.clone()),
+            ("another key", named, None, Ok(Some(named.to_vec()))),
+            (
+                "another payload's row past the length limit",
+                &large,
+                Some(1000),
+                refused,
+            ),
+        ];
+        for (leg, bytes, limit, read) in legs {
+            let key = if bytes == named {
+                ContentHash::of(other)
+            } else {
+                ContentHash::of(bytes)
+            };
             let at = compartment(64);
             let name = format!(
                 "a_batch_over_a_misindexed_row_{}",
@@ -3245,9 +3267,20 @@ mod batch {
             );
             let (dir, root) = stored(&name, at, named);
             let path = open(&root).path(at);
-            let id = misindex(&path, named, &other_key, bytes);
+            let id = misindex(&path, named, &key, bytes);
             let store = open(&root);
             let new = numbered(1, 64);
+            match limit {
+                Some(limit) => {
+                    let connection = open_file(&path).expect("open the file");
+                    connection
+                        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
+                        .expect("lower the length limit");
+                    store.adopt(at, connection).expect("adopt the connection");
+                }
+                None => assert_eq!(store.get(at, &ContentHash::of(&new)), Ok(None)),
+            }
+            let (before, _) = changes(&store, at);
             let batch: [&[u8]; 2] = [&new, named];
             let error = store
                 .put_batch(at, &batch)
@@ -3257,6 +3290,13 @@ mod batch {
                 .fault()
                 .expect("the failed check quarantines the handle");
             assert_eq!(fault.step, "check the written payload", "{leg}: {fault}");
+            let (after, outside) = changes(&store, at);
+            assert_eq!(
+                after - before,
+                1,
+                "{leg}: the batch writes its new row and leaves the row the index names unwritten"
+            );
+            assert!(outside, "{leg}: the failed batch ends its transaction");
             drop(store);
             let row: (Vec<u8>, Vec<u8>) = open_file(&path)
                 .expect("open the file")
@@ -3266,11 +3306,120 @@ mod batch {
                 .expect("read the row by its id");
             assert_eq!(
                 row,
-                (other_key.as_bytes().to_vec(), bytes.to_vec()),
+                (key.as_bytes().to_vec(), bytes.to_vec()),
                 "{leg}: the row the index names keeps its hash and its bytes"
             );
             assert_eq!(rows(&root, at), 1, "{leg}: the batch stores no row");
             none_stored(&root, at, &[&new], leg);
+            assert_eq!(
+                open(&root)
+                    .get(at, &ContentHash::of(named))
+                    .map_err(|error| error.kind()),
+                read,
+                "{leg}: a get of the named payload reads the row the index names and checks its bytes"
+            );
+            dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_log_hook_error_behind_a_batchs_commit_is_an_unknown_outcome_with_the_batch_committed() {
+        let at = compartment(65);
+        let (dir, root) = stored("a_log_hook_error_behind_a_batchs_commit", at, b"stored");
+        let store = open(&root);
+        let mut connection = open_file(&store.path(at)).expect("open the file");
+        let hooked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hooked);
+        connection
+            .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                    None,
+                ))
+            }))
+            .expect("install the log hook");
+        store
+            .adopt(at, connection)
+            .expect("adopt the hooked connection");
+        let (first, second) = (numbered(1, 64), numbered(2, 64));
+        let batch: [&[u8]; 3] = [&first, b"stored", &second];
+        let error = store
+            .put_batch(at, &batch)
+            .expect_err("the log hook's error reaches the commit");
+        assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
+        assert_eq!(
+            hooked.load(Ordering::SeqCst),
+            1,
+            "the commit ran the log hook once"
+        );
+        let fault = store
+            .fault()
+            .expect("the commit's error quarantines the handle");
+        assert_eq!(fault.step, "commit the payload", "{fault}");
+        let peer = open(&root);
+        for bytes in batch {
+            assert_eq!(
+                peer.get(at, &ContentHash::of(bytes)),
+                Ok(Some(bytes.to_vec())),
+                "another handle reads the committed batch while its writer stays open"
+            );
+        }
+        let error = store
+            .put_batch(at, &[b"stored"])
+            .expect_err("the handle stays quarantined");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        drop(peer);
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_batch_runs_within_the_sql_text_length_of_the_base_statements() {
+        const BASE_UPSERT: i32 = 137;
+        const ADMISSION: i32 = 85;
+        for limit in [BASE_UPSERT, ADMISSION] {
+            let at = compartment(66);
+            let name = format!("a_batch_within_sql_text_length_{limit}");
+            let (dir, root) = stored(&name, at, b"stored");
+            let store = open(&root);
+            let connection = open_file(&store.path(at)).expect("open the file");
+            let objects: i64 = connection
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+                .expect("load the schema");
+            assert!(objects > 0);
+            connection
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH, limit)
+                .expect("lower the text length limit");
+            store.adopt(at, connection).expect("adopt the connection");
+            assert_eq!(
+                store.put_batch(at, &[b"stored"]),
+                Ok(vec![ContentHash::of(b"stored")]),
+                "{limit}: a batch of a stored payload"
+            );
+            if limit == BASE_UPSERT {
+                let (first, second) = (numbered(1, 64), numbered(2, 64));
+                assert_eq!(
+                    store.put(at, &first),
+                    Ok(ContentHash::of(&first)),
+                    "{limit}: a new put"
+                );
+                let batch: [&[u8]; 2] = [&second, b"stored"];
+                assert_eq!(
+                    store.put_batch(at, &batch),
+                    Ok(hashes(&batch)),
+                    "{limit}: a new batch"
+                );
+                let peer = open(&root);
+                for bytes in [first.as_slice(), &second] {
+                    assert_eq!(
+                        peer.get(at, &ContentHash::of(bytes)),
+                        Ok(Some(bytes.to_vec()))
+                    );
+                }
+            }
+            assert_eq!(store.fault(), None, "{limit}");
+            drop(store);
             dir.finish();
         }
     }

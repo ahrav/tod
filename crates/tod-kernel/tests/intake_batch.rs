@@ -1,5 +1,5 @@
 //! `Batches` captures the source's pending-event count at entry to `put_batch` so tests can check commit
-//! ordering. A failed or miscounted batch fails the call before any record commits. See
+//! ordering. A failed or miscounted batch of a call's first chunk fails the call before any record commits. See
 //! `docs/decisions/226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`.
 
 mod support;
@@ -226,7 +226,7 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
 }
 
 #[test]
-fn a_failed_or_miscounted_batch_fails_the_call_and_commits_no_record() {
+fn a_failed_or_miscounted_first_batch_fails_the_call_and_commits_no_record() {
     let failed = [
         PortErrorKind::Unavailable,
         PortErrorKind::Refused,

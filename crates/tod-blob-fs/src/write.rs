@@ -8,10 +8,12 @@ use crate::error::{Failure, Fault, settle, write_failure};
 use crate::file::sidecar;
 use crate::{Durability, FsBlobStore, State};
 
-/// PROBE uses the indexed id to verify the candidate against the blob row's stored hash and data.
+/// PROBE uses the indexed id to verify the candidate against the blob row's stored hash, and reads the row's data
+/// only where that hash matches.
 const PROBE: &str =
-    "SELECT data = ?2 AND hash = ?1 FROM blob WHERE id = (SELECT id FROM blob WHERE hash = ?1);";
-const UPSERT: &str = "INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = excluded.data WHERE blob.hash = excluded.hash AND blob.data IS NOT excluded.data;";
+    "SELECT iif(hash=?1, data=?2) FROM blob WHERE id=(SELECT id FROM blob WHERE hash=?1);";
+/// UPSERT's conflict update also requires the row's stored hash, since a damaged unique index can name another row.
+const UPSERT: &str = "INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = ?2 WHERE hash = ?1 AND data IS NOT ?2;";
 const BEGIN: &str = "begin the write";
 const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";

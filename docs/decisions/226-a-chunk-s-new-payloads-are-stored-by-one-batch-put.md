@@ -41,31 +41,58 @@ of the port. In order:
   leaves the handle usable, at the probe's bind or at the row's write; a busy probe or `BEGIN` answers
   `Unavailable` and leaves it usable; an engine error of a step, the page cap among them, answers `Unavailable`
   and quarantines; an error from `COMMIT`, or a `COMMIT` that leaves its transaction open, answers
-  `OutcomeUnknown` and quarantines. After a failed step the adapter rolls back and reads the connection's
-  autocommit state, as `put` does, so no row of a failed batch is stored by a later commit.
+  `OutcomeUnknown` and quarantines. After a failed step the adapter rolls back a transaction that is still
+  active and reads the connection's autocommit state, as `put` does, so no row of a failed batch is stored by a
+  later commit.
 
 `put` and the batch share one write path over a list of rows, `put` with a list of one, so `put`'s existing
 cases judge the batch's statements for a busy lock, the page cap and a failed sync. Every case of `put` passed
 unedited on the shared path before the batch's own cases ran.
 
-On that path a probe takes the row that the hash index names and compares that row's own stored hash and bytes,
-and the upsert's update on a conflict rewrites only a row whose stored hash is the payload's. Where a damaged hash
-index names another row for a payload's hash, the second probe finds the payload unwritten: the put or the batch
-fails at the step "check the written payload", answers `Unavailable`, quarantines the handle and rolls back, and
-the row the index names keeps its hash and its bytes. On a sound file both statements read and write as before,
-so `put`'s behavior there is unchanged, and the repair of a row whose bytes were damaged under a sound index
-entry stands. The case `a_batch_over_a_hash_index_that_names_another_row_fails_and_keeps_that_row` builds both
-forms of such an index, a row of another payload and a row of another key, and reads the row by its id.
+On that path a probe takes the row that the hash index names, compares that row's own stored hash and reads its
+bytes only where that hash is the payload's, and the upsert's update on a conflict rewrites only a row whose stored
+hash is the payload's:
+
+```sql
+SELECT iif(hash=?1, data=?2) FROM blob WHERE id=(SELECT id FROM blob WHERE hash=?1);
+INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = ?2 WHERE hash = ?1 AND data IS NOT ?2;
+```
+
+Where a damaged hash index names, for a payload's hash, a row whose stored hash is another's, the second probe finds
+the payload unwritten: the put or the batch fails at the step "check the written payload", answers `Unavailable`,
+quarantines the handle and rolls back, and the row the index names keeps its hash and its bytes, whatever their
+length and even where those bytes are the payload's. A `get` of that hash reads the same row and returns its bytes
+where they hash to the key, so there `get` answers the bytes while a put or a batch of the payload fails. On a sound
+file both statements read and write as before, so `put`'s behavior there is unchanged, and the repair of a row whose
+bytes were damaged under its own stored hash stands. Both statements fit the SQL text length that the base's
+statements took: the probe within the 85 bytes of the longest statement that admission runs, and the upsert within
+the base upsert's 137, so an adopted connection that ran the base's put runs these. The case
+`a_batch_over_a_hash_index_that_names_another_row_fails_and_keeps_that_row` builds three forms of such an index, a
+row of another payload, a row of another key and a row of another payload past an adopted length limit, and reads
+the row by its id and the payload by `get`; `a_batch_runs_within_the_sql_text_length_of_the_base_statements`
+holds the two lengths.
+
+The two statements check the row an index entry names; they do not establish that the index is whole. An index
+that misses a stored hash reads as absence, and the upsert then inserts a second row of that hash beside the one
+the index misses; two index entries for one hash, or a row whose own stored hash cell was rewritten to the
+payload's, pass as the payload's row, and the repair then writes that row. Each needs damage to the file by a
+writer outside the store, and finding it would take a scan of the table or the index on each write.
 
 The batch's durable point under the full mode is the engine's one sync of the log at the commit, ahead of the
-batch's `Ok`; beside it stand, as for a put, the header's sync of a log that restarts, the syncs of a
-checkpoint the commit triggers and, at a connection's first sync of its log, the engine's sync of the root. A
-batch that outgrows the connection's page cache, on a connection whose cache spill is on, writes frames into the
-log ahead of its commit; they carry no commit mark, and the one sync covers them. After `OutcomeUnknown` from a failed sync inside `COMMIT`, the
-commit's frames can stand in the log: no live handle sees the batch, and a later recovery of the file may apply
-all of it with no sync of its own. An error that an adopted connection's log hook returns behind the commit also
-answers `OutcomeUnknown` and quarantines the handle; there the batch stands committed, every live handle sees
-it, and nothing is rolled back, since the engine runs the hook behind the commit.
+batch's `Ok`, for a transaction that writes a row; beside it stand, as for a put, the header's sync of a log that
+restarts, the syncs of a checkpoint the commit triggers and, at a connection's first sync of its log, the engine's
+sync of the root. Where another connection committed every payload the probe missed before the batch took the
+write lock, the batch's upserts change no row, its commit writes no frame and makes no sync, and that connection's
+commit sync stands for those rows, as for a repeat. Frames that the connection spills into the log ahead of the
+commit carry no commit mark, and the one sync covers them; whether a batch spills depends on the connection's page
+cache and its `cache_spill` setting. After `OutcomeUnknown` from a sync that fails inside `COMMIT` before the engine
+publishes the commit in the log's index, the commit's frames can stand in the log: a read that starts afterwards
+reads the file without the batch, and a later recovery of the file may apply all of it with no sync of its own. An
+error that an adopted connection's log hook returns behind the commit also answers `OutcomeUnknown` and
+quarantines the handle; there the batch stands committed, a read that starts afterwards sees it, and the rollback
+has no transaction left to end, since the engine runs the hook behind the commit. The case
+`a_log_hook_error_behind_a_batchs_commit_is_an_unknown_outcome_with_the_batch_committed` reads that batch through
+another handle while its writer stays open.
 
 What each answer leaves stored. At the port (PB-2 of issue 213's catalog): after `Ok`, every payload of the
 batch; after an `Err`, any subset of the batch, each payload whole or absent. At the adapter (PB-4): after
@@ -86,17 +113,21 @@ batch's `Ok` the step mints the ids, reads the events' date, judges and builds t
 acknowledgement follows the commit. The one reading of the store's time ahead of the lookups stays where it was.
 The chunk's step is the port's only caller of the method, and its bound of 30 deliveries a chunk bounds a batch
 at 30 payloads. The file adapter takes the caller's bound as given: it checks no count, byte total or frame total
-of a batch, so the caller keeps a batch's transaction under the engine's frame limit that "The frame bound stands
-at the engine's Unix index limit" (`67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md`) names.
+of a batch, and the engine's frame limit that "The frame bound stands at the engine's Unix index limit"
+(`67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md`) names counts the whole live log. A log that a
+reader's snapshot keeps long can reach that limit for a put or a batch alike; the caller keeps the log under it,
+and a budget of the log's length stays with the checkpoint policy's own work.
 
 Callers see three changes. Inside a chunk every payload is put ahead of every event id's mint, so a failed batch
 draws no event id where a failed put had drawn some. A store that answers another count of hashes than payloads
 fails the chunk with `Unavailable`. Over the file adapter a chunk's new payloads are one transaction: after a
-kill a whole batch can stand unreferenced where one payload could, and the open log grows to its largest batch.
+kill a whole batch can stand unreferenced where one payload could, and the open log grows to its largest batch,
+and past it as the paragraph "Read with these" below states.
 
 ## The landed sentences it replaces and the ones read with it
 
-Two landed sentences are replaced; each replaced entry keeps its bytes.
+Two landed sentences of the batch, and the statements and the repair sentences of two entries that the review's
+finding C47 changes, are replaced; each replaced entry keeps its bytes.
 
 - In "A payload is a row of its compartment's file" (`38-a-payload-is-a-row-of-its-compartment-s-file.md`),
   "no put of several payloads" no longer holds: the file adapter keeps a put of several payloads, the batch
@@ -104,6 +135,17 @@ Two landed sentences are replaced; each replaced entry keeps its bytes.
 - In "Two durability modes" (`38-two-durability-modes.md`), "one log sync for each new payload" becomes one log
   sync for each commit, a put's or a batch's, beside the header syncs of a log restart and the syncs of each
   checkpoint.
+- In "A repeat is found by comparing bytes in the engine"
+  (`38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`), the probe `SELECT data = ?2 FROM blob WHERE hash =
+  ?1;` and the upsert whose conflict update ends `WHERE blob.data IS NOT excluded.data` become the two statements
+  above. A hash index that names a row of another stored hash joins "an authorizer or a trigger" as a cause of a
+  second probe that fails the put and quarantines the handle, even where that row's bytes are the payload's. "A
+  put of the right bytes repairs a row whose bytes were damaged" holds where the row the index names stores the
+  payload's hash.
+- In "`get` returns bytes only when their hash equals the key"
+  (`38-get-returns-bytes-only-when-their-hash-equals-the-key.md`), "a put of the same bytes through the same
+  handle repairs the row" holds on the same condition; where the index names a row of another stored hash, the put
+  fails at "check the written payload", quarantines the handle, and that row keeps its hash and its bytes.
 
 These landed sentences are read with the batch and keep their words:
 
@@ -111,29 +153,32 @@ These landed sentences are read with the batch and keep their words:
   (`173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md`) that name a chunk's payload puts are
   each read with "the chunk's batch".
 - The sentences of ticket 38's entries on the order for callers (`38-the-order-for-callers.md`), on the
-  quarantine (`38-the-quarantine-and-its-results.md`), on a repeat
+  quarantine (`38-the-quarantine-and-its-results.md`), the other sentences on a repeat
   (`38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`) and on a handle's first put into a compartment
   (`38-two-durability-modes.md`), and those of
   `160-the-blob-store-keeps-the-root-s-handle-and-compares-it-with.md` on a compartment's first put on a
   handle, each hold for a batch that holds a payload, taken as a whole; an empty batch stands outside the
   quarantine's sentence.
 - The rule after a failed sync inside `COMMIT` (`38-after-a-failed-sync-inside-commit.md`) takes the batch as
-  its unit: no live handle sees the batch's transaction, and a later recovery of the file may apply all of it.
+  its unit: where the sync fails before the engine publishes the commit in the log's index, a read that starts
+  afterwards reads the file without the batch's transaction, and a later recovery of the file may apply all of it.
 - The error kinds' "the call took no effect" (`crates/tod-core/src/port_error.rs`), for a batch, speaks of the
   step that failed (Q22); a clause in the kinds' own text waits for a recorded ruling.
 - In "The footprint takes the mix in as intake will, and its counting rule"
   (`40-the-footprint-takes-the-mix-in-as-intake-will-and-its-counti.md`), "after one `put` of each event's
-  payload" and "the wiring's `Full` syncs each new payload" describe the footprint's own take-in, which still calls
-  `put` once an event on a store in the mode with no sync, so `bytes_per_event` and `hot_bytes` read as they did.
-  Intake itself now makes one `put_batch` call for a plan with pending payloads and no blob call for a plan with
-  none, and under `Full` the batch's one commit sync covers its new rows, beside the first-use, log restart and
-  checkpoint syncs.
+  payload" describes the footprint's own take-in, which still calls `put` once an event on its store with
+  `NoSync`, so `bytes_per_event` and `hot_bytes` read as they did; that mode still syncs at checkpoints and log
+  restarts. "The wiring's `Full` syncs each new payload" speaks of the production wiring, the entry's reason for
+  `NoSync`: under that wiring intake now makes one `put_batch` call for a plan with pending payloads and no blob
+  call for a plan with none, and a batch that writes new rows takes one commit sync, beside the first-use, log
+  restart and checkpoint syncs.
 
 Read with these: the open log grows to the frames of its largest batch and can pass them, since a batch's frames
 join those that wait in the log under the engine's checkpoint threshold and a reader's snapshot can hold back the
-log's restart; the store leaves `journal_size_limit` at the engine's default, so the log keeps its greatest length,
-which later commits reuse from its start after a restart, until the compartment's last connection closes, and an
-adopted connection's own limit or a peer's truncating checkpoint can cut it sooner. In bytes, a batch adds to the
+log's restart; the store leaves `journal_size_limit` at the engine's default and runs no truncating checkpoint, so
+in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start after
+a restart, until the compartment's last connection closes, and a truncating checkpoint that any connection
+completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner. In bytes, a batch adds to the
 log about the sum of its new payloads, with 24 bytes of frame header for each 1,024-byte page and the tree's pages;
 that is the batch's own share, and it bounds neither the log's length nor the time the write lock is held. A full
 filesystem in the middle of a batch quarantines the handle: a failed write stores none of the batch, and a failed
@@ -143,9 +188,10 @@ engine's own log hook and the log holds the engine's threshold of frames, the en
 checkpoint inside the call, after the write lock is released, its result unobserved as before. The pass copies the
 log's pages, the batch's among them, into the file where no reader's snapshot stops it short, no other connection
 holds the checkpoint lock and no step of the pass fails; a pass that stops short or fails leaves the committed
-batch in the log, which under the full mode is its durable home, and the batch still answers `Ok`. The handle's lock is held through the batch, and the file's write lock
-from `BEGIN IMMEDIATE` through `COMMIT` or the failed step's rollback; the first probes and the first-use syncs
-run ahead of the write lock. After a kill a whole batch can stand unreferenced, which the published specification
+batch in the log, which under the full mode is its durable home, and the batch still answers `Ok`. The handle's
+lock is held through the batch, the log hook and the automatic checkpoint included; the file's write lock is held
+from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of the log hook and the
+automatic checkpoint; the first probes and the first-use syncs run ahead of the write lock. After a kill a whole batch can stand unreferenced, which the published specification
 of issue 53 admits for one payload ("a payload may stand unreferenced after a put").
 
 ## The limits of its evidence
@@ -159,11 +205,14 @@ engine's commit, a checkpoint or the build of a file; a kill of a writer that st
 frames, since each killed child starts from an empty log and the parent's batch beside that log runs to its end;
 a put that fails under the default body; another writer
 between a batch's probe and its write lock, where a row that writer removes stays absent behind the batch's `Ok`,
-as behind a put's repeat; a busy lock, the page cap, a failed second probe of a later row and a failed sync met by
-a batch of several rows, and that a first batch of stored payloads in the mode with no sync makes no sync of the
+as behind a put's repeat; a busy lock, the page cap, an engine error of a later row's second probe and a failed
+sync met by a batch of several rows, and that a first batch of stored payloads in the mode with no sync makes no sync of the
 log, all of which `put`'s cases hold only while the write path is shared; a plan narrowed behind a refused
 arrival; that an empty batch makes no call on a sound handle; that a wiring hands the kernel a store whose batch
-reaches the override, which the trace's 88 payload commits show for the bench's wiring alone.
+reaches the override, which the trace's 88 payload commits show for the bench's wiring alone; a hash index that
+misses a stored hash, or holds two entries for one hash. A second probe that finds the payload unwritten is
+observed over a hash index that names a row of another stored hash, and a log hook's error behind the commit by
+its own case.
 
 ## The span's syncs at the base and at the head
 

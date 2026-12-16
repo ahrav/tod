@@ -194,6 +194,11 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
                 "a batch's new payload is absent from the other compartment after its {call} call"
             );
         }
+        assert_eq!(
+            get(home, &empty),
+            Some(Vec::new()),
+            "a blob outside the batch keeps its bytes after its {call} call"
+        );
     }
     for (payload, hash) in batch.iter().zip(&hashes) {
         assert_eq!(
@@ -216,6 +221,42 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         );
     }
     assert_eq!(
+        get(other, &hash),
+        Some(bytes.clone()),
+        "a blob of the other compartment outside its batch keeps its bytes"
+    );
+    let second_hash = ContentHash::of(&second);
+    assert_eq!(
+        get(other, &second_hash),
+        None,
+        "a payload held in one compartment is absent from the other ahead of its batch there"
+    );
+    let pair: [&[u8]; 2] = [&second, &bytes];
+    assert_eq!(
+        store.put_batch(other, &pair),
+        Ok(vec![second_hash, hash]),
+        "a batch of a payload held in another compartment and one held here gives both hashes in order"
+    );
+    for compartment in [home, other] {
+        for (payload, payload_hash) in pair.iter().zip([second_hash, hash]) {
+            assert_eq!(
+                get(compartment, &payload_hash),
+                Some(payload.to_vec()),
+                "each payload of a batch into a second compartment reads back from both"
+            );
+        }
+    }
+    assert_eq!(
+        get(other, &new_hash),
+        Some(new.clone()),
+        "a blob outside a batch of two keeps its bytes"
+    );
+    assert_eq!(
+        get(home, &empty),
+        Some(Vec::new()),
+        "empty bytes stand in the first compartment ahead of their batch into the other"
+    );
+    assert_eq!(
         get(other, &empty),
         None,
         "empty bytes are absent from the other compartment ahead of its batch"
@@ -225,10 +266,17 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         Ok(vec![empty]),
         "a batch of one empty payload gives one hash"
     );
+    for compartment in [home, other] {
+        assert_eq!(
+            get(compartment, &empty),
+            Some(Vec::new()),
+            "the empty payload of a batch reads back from both compartments"
+        );
+    }
     assert_eq!(
-        get(other, &empty),
-        Some(Vec::new()),
-        "the empty payload of a batch reads back"
+        get(other, &new_hash),
+        Some(new),
+        "a blob outside a batch of one empty payload keeps its bytes"
     );
 }
 
