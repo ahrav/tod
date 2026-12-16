@@ -22,6 +22,7 @@ const CHECK: &str = "check the written payload";
 const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
 const PAUSE: Duration = Duration::from_millis(1);
+const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -137,15 +138,15 @@ fn empty(connection: &Connection) -> Result<(), Failure> {
             })
             .map_err(failed)?;
         match answer {
-            (0, 0, 0) => return Ok(()),
-            (1, -1, -1) => {}
+            (0, 0, 0) => return connection.release_memory().map_err(failed),
+            UNCOUNTED => {}
             (1, _, _) => return Err(busy.usable()),
             _ => return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
         }
-        let timeout: i64 = connection
+        let timeout: u32 = connection
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .map_err(failed)?;
-        let timeout = Duration::from_millis(u64::try_from(timeout).unwrap_or(0));
+        let timeout = Duration::from_millis(timeout.into());
         thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));
         if began.elapsed() >= timeout {
             return Err(busy.usable());

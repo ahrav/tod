@@ -1172,8 +1172,19 @@ mod acceptance {
                 let mut log_name = path.clone().into_os_string();
                 log_name.push("-wal");
                 let log = PathBuf::from(log_name);
-                let log_len = || fs::metadata(&log).map_or(0, |found| found.len());
-                let cut = log_len();
+                let log_len = |absent_reads_zero: bool| match fs::symlink_metadata(&log) {
+                    Err(error)
+                        if absent_reads_zero && error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        0
+                    }
+                    found => {
+                        let found = found.expect("read the log's entry");
+                        assert!(found.is_file(), "the log is a regular file");
+                        found.len()
+                    }
+                };
+                let cut = log_len(true);
                 assert_eq!(cut, 0, "the creating handle's close left no log");
                 let bytes = &plan.activations[0].1;
                 let mut running = Running::start(CASE, &dir, "first-use", Stdio::piped());
@@ -1183,20 +1194,15 @@ mod acceptance {
                 let status = running.wait();
                 assert_eq!(status.signal(), Some(9), "the child died of signal 9");
                 protocol.finish(&running.what);
-                assert!(log_len() > cut, "the log holds the child's frames");
+                assert!(log_len(false) > cut, "the log holds the child's frames");
                 let store = open(&root);
                 assert_eq!(
                     store.put(plan.home, bytes),
                     Ok(hash_of(bytes)),
                     "the put again"
                 );
-                assert_eq!(log_len(), 0, "the log holds no byte");
-                let image = dir.made_dir(dir.join("image"));
-                DirBuilder::new()
-                    .mode(0o700)
-                    .create(&image)
-                    .expect("make the image's directory");
-                dir.made_dir(&image);
+                assert_eq!(log_len(false), 0, "the log holds no byte");
+                let image = dir.owner_dir(dir.join("image"));
                 let copy = dir.made_database(file_of(&image, plan.home));
                 owner_file(
                     &copy,
@@ -1205,10 +1211,27 @@ mod acceptance {
                 let mut copy_log = copy.clone().into_os_string();
                 copy_log.push("-wal");
                 owner_file(Path::new(&copy_log), &[]);
-                let check: String = engine_open(&copy)
+                let engine = engine_open(&copy);
+                let check: String = engine
                     .query_row("PRAGMA integrity_check", [], |row| row.get(0))
                     .expect("check the image");
                 assert_eq!(check, "ok", "the image is whole");
+                let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = [&plan.warm, bytes]
+                    .into_iter()
+                    .map(|payload| (hash_of(payload).as_bytes().to_vec(), payload.clone()))
+                    .collect();
+                pairs.sort();
+                let mut read = engine
+                    .prepare("SELECT hash, data FROM blob ORDER BY hash")
+                    .expect("prepare the image's read");
+                let found: Vec<(Vec<u8>, Vec<u8>)> = read
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .expect("read the image")
+                    .collect::<Result<_, _>>()
+                    .expect("read every row of the image");
+                assert_eq!(found, pairs, "the image holds each payload under its hash");
+                drop(read);
+                drop(engine);
                 assert_eq!(
                     rows(&image, plan.home),
                     model_rows([&plan.warm, bytes]),
