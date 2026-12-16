@@ -573,8 +573,9 @@ mod acceptance {
                     (ContentHash::of(P2), Reply::Other),
                     (ContentHash::of(P1), Reply::Forbidden),
                 ];
+                assert_eq!(call(&none, &other), over, "no byte is left for the blob");
                 let changed = Err(RecordError::Changed(H2.to_owned()));
-                assert_eq!(call(&none, &other), changed);
+                assert_eq!(call(&fits, &other), changed, "the budget holds the blob");
             }
 
             #[test]

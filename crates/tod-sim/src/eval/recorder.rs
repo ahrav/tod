@@ -38,6 +38,13 @@ pub enum RecordError {
 /// Each input's address is the event's `payload_hash` as the record holds it; a missing blob gives an input
 /// whose bytes are `None`.
 ///
+/// When the count of matching `Handled` events fits `limits.inputs`, `Limits::count` returns `limits.bytes` as
+/// the initial byte budget. `store.scan` returns every `RecordKind::Event` row before `record` counts the
+/// matching events, so the memory of one call grows with the count of events in the store. `blobs.get` returns
+/// each blob whole before `Limits::charge` takes its length from the budget, and `record` hashes the blob
+/// after that charge. If the blob exceeds the remaining budget, `blobs.get` still allocates it before
+/// `Limits::charge` returns `Oversize::Bytes`.
+///
 /// # Errors
 ///
 /// `record` requires a `Done` task with at least one matching `Handled` event. Each returned blob must hash to
@@ -91,10 +98,10 @@ pub fn record(
             .map_err(RecordError::Port)?;
         let address = hex(event.payload_hash.as_bytes());
         if let Some(bytes) = &bytes {
+            left = Limits::charge(left, bytes.len()).map_err(RecordError::Oversize)?;
             if ContentHash::of(bytes) != event.payload_hash {
                 return Err(RecordError::Changed(address));
             }
-            left = Limits::charge(left, bytes.len()).map_err(RecordError::Oversize)?;
         }
         held.push((event.created_at, address, bytes));
     }

@@ -123,8 +123,13 @@ since the caller gives the bound as well, and from D5's list of three refusals. 
 and C5 asked for the bound, and the lead's ruling of 15 December keeps it. `record` reads `inputs` and `bytes`
 and never reads `text`. It counts the task's handled events during its scan
 and holds at most `inputs` of them, refuses `Oversize(Inputs)` after the scan and before its first blob read,
-and charges each blob's bytes once its hash holds, before it reads the next blob. The bound covers the bytes the
-recording holds: the event scan and the allocation of one blob read are the adapter's.
+and charges each blob's length once the blob store returns it, ahead of its hash and of the next blob read. So
+a blob past what is left of `bytes` ends the call as `Oversize(Bytes)` and is not hashed. Where its bytes
+also hash to another address, the call names no address: a third departure from D5, whose sentence ends a call
+on such bytes with their address. The decision panel's hold on review round 2's finding C22 asked for that
+order, and the lead's ruling of 16 December takes it. The bound covers the bytes the recording holds: the event
+scan and the allocation of one blob read are the adapter's, and the last two of the recorder's limits below
+state each.
 
 **The pin check (D4).** `pin` is one total function over a case with three answers: `Replayable` with the
 inputs' bytes in input order, `Refused` with the recorded address of the first input whose bytes hash to another
@@ -153,16 +158,17 @@ no history of events, since a scan that leaves out an event is well formed. `Bad
 three, a departure from D5's list that review round 1's finding C16 and round 2's C28 asked for and the lead's
 ruling of 15 December keeps. Each input's address is the event's `payload_hash` as the record holds it,
 never a hash of the bytes read, so wrong bytes cannot certify themselves. An absent blob gives an input with
-no bytes; bytes that hash to another address end the call with the event's recorded `payload_hash`, or with the adapter's own
+no bytes; bytes inside the budget that hash to another address end the call with the event's recorded
+`payload_hash`, or with the adapter's own
 refusal where the adapter checks, as the local blob store does. The inputs stand in the order of the events'
 `created_at`, then of the address, then of the bytes read, an input with no bytes ahead of one with bytes;
 the order reads no event key and no scan order, since an event's id takes its time from the worker's clock
 and its low bits from a draw. The recorder reads the blobs in an order of its own: by `created_at`, then
 address, then compartment, set before its first blob read. It differs from the input order only among events of
 one `created_at` and one address, which the input order sets by the bytes read. Each blob read ends the call at
-the first of three: the adapter's refusal, bytes that hash to another address, or bytes past what is left of
-`bytes`; no later blob is read. So where two blobs of different addresses hash to another address, the recorder
-names the first in input order, as the pin check does. The recorder records no verdict,
+the first of three: the adapter's refusal, bytes past what is left of `bytes`, or bytes that hash to another
+address; no later blob is read. So where two blobs of different addresses hash to another address, a call that
+ends as `Changed` names the first in input order, as the pin check does. The recorder records no verdict,
 since no stored record states one before the triage agent, so a recorded case's `did` is `{}`.
 
 The recorder's limits, for which the module's documentation names this entry:
@@ -184,12 +190,20 @@ The recorder's limits, for which the module's documentation names this entry:
   same answer; a blob missing from one event's compartment, or removed between the two reads, gives one input
   with bytes and one without.
 - The reads of the task row, the events and the blobs are not one snapshot.
-- A call that passes its project check and finds a `Done` task row scans every event of the store, so its time
-  and memory grow with the store's whole history of events, and a row of any task that the store cannot read
-  ends the call before any blob read. A refused project, a failed or absent task read, a `BadRow` task row and a
-  task that is not `Done` end the call before the scan. A recorder of many tasks that shares
-  one scan keeps this order of inputs and reads no scan across two live calls, since a late completion can
-  become `Handled` after a task's finish.
+- A call that passes its project check and finds a `Done` task row scans every event of the store, and a row of
+  any task that the store cannot read ends the call before any blob read. A refused project, a failed or absent
+  task read, a `BadRow` task row and a task that is not `Done` end the call before the scan. A recorder of many
+  tasks that shares one scan keeps this order of inputs and reads no scan across two live calls, since a late
+  completion can become `Handled` after a task's finish.
+- `record` asks the record store for the whole event kind and counts the task's handled events against `Limits`
+  behind that read, so the time and the memory of one `record` call grow with the count of events in the store,
+  on a store that the kernel alone wrote too; a bound ahead of the read needs a port read of one task's handled
+  events, which is a later change of the record store's port and no part of this ticket (review round 2's
+  finding C25).
+- `record` takes each blob whole from the blob store and charges its length behind that read and ahead of its
+  hash, so one blob over the budget is allocated before it is refused, and it is not hashed; a bound ahead of
+  the read needs a size-aware read on the blob store's port, which is a later change of that port and no part of
+  this ticket (review round 2's finding C22).
 
 **A change of the form.** The form at `"v": 1` is closed: a change of its keys takes another `v`, and a reader
 of that form judges it by its own `v`.
