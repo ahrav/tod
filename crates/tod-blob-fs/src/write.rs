@@ -143,7 +143,7 @@ fn empty(connection: &Connection) -> Result<(), Failure> {
     let began = Instant::now();
     loop {
         let answer: (i64, i64, i64) = connection
-            .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+            .query_one("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .map_err(failed)?;
@@ -158,7 +158,7 @@ fn empty(connection: &Connection) -> Result<(), Failure> {
             _ => return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
         }
         let timeout: u32 = connection
-            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .query_one("PRAGMA busy_timeout", [], |row| row.get(0))
             .map_err(failed)?;
         let timeout = Duration::from_millis(timeout.into());
         thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));

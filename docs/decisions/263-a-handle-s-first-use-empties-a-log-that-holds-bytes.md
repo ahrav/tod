@@ -7,7 +7,8 @@ its name, as before, and reads one byte at the log's start through that descript
 reads no byte, the handle syncs
 the log, as before, and the first use goes on: it prepares no statement and takes no lock of the engine. Where the
 log holds bytes, the handle runs one truncating checkpoint on the compartment's connection, the statement
-`PRAGMA main.wal_checkpoint(TRUNCATE)`, and goes on only where the answer's one row reads 0, 0 and 0: no busy
+`PRAGMA main.wal_checkpoint(TRUNCATE)`, steps the statement to its end, and goes on only where that ends with no
+error and the answer's one row reads 0, 0 and 0: no busy
 lock, and a log of no frames. The engine gives that answer to this statement only where the log holds no frame
 left to copy and the log is truncated to no bytes (`sqlite3.c` 69315 to 69338 of SQLite 3.54.1, the engine that
 the workspace's binding compiles in; the columns at 71356 to 71360 and 104484 to 104488). Where frames were left
@@ -80,7 +81,8 @@ On the answer busy 1 with -1 and -1, and on no other, the handle runs the statem
 busy timeout has passed since the step began. It reads that timeout from the connection with
 `PRAGMA busy_timeout` behind each such answer, keeps it nowhere and sets none, so an adopted connection keeps its
 own and a zero timeout gives the answer at once, after one run of the statement. An engine error of that read is
-answered as an engine error of the statement. Each run prepares the statement anew, and no run starts once the
+answered as an engine error of the statement; the handle steps the read to its end too, so an error that the
+engine reports behind the read's row is one. Each run prepares the statement anew, and no run starts once the
 timeout has passed. A checkpoint that started and ended short, behind a writer or a reader, has waited the busy
 timeout inside the engine already, so that answer is busy for the handle with no second run; so no copy, no commit
 and no sync is tried twice. The pause between two runs is one named constant, `PAUSE` of 1 millisecond, and the
@@ -131,8 +133,16 @@ a power loss.
 Every other failure of the step quarantines, as a failed sync of the log does: the put answers `Unavailable`, the
 handle's fault is set, and every later put is refused ahead of any engine call. That covers an engine error of the
 statement that is not busy (an interrupt, an error of the checkpoint's own writes or syncs, a statement that an
-authorizer denies), an answer that is not busy and does not read 0, 0 and 0, and a statement that returns no row,
-as one that an authorizer ignores does. The fault's step is a new value of the public field `Fault::step`,
+authorizer denies), at the statement's row or at the step that ends the statement, an answer that is not busy and
+does not read 0, 0 and 0, and a statement that returns no row,
+as one that an authorizer ignores does. The engine reports an interrupt behind the row where the interrupt is
+raised while the statement is active and its row is out (`sqlite3.c` 97235). The handle then quarantines though
+the checkpoint has run, with the mark unset and the checkpoint on close off. Where that row read 0, 0 and 0 the
+log is empty and the handle has not synced it, so the first limit's window stays open until a later first use,
+which reads no byte there, syncs the log. An interrupt raised while no statement of the connection is active, the
+pause between two runs included, is cleared by the engine where the next statement is prepared (187594 to
+187597), and the step goes on as though none came.
+The fault's step is a new value of the public field `Fault::step`,
 `empty the compartment's log`, which names a step and no path. A failed open of the log, a failed read of its
 first byte and a failed sync of it keep the step `sync the compartment's log`. A failure of the statement behind its
 copy leaves the file ahead of the log, as the first limit states, and a caller takes a fault at the step in the

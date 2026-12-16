@@ -4450,4 +4450,119 @@ mod first_use {
         drop(store);
         dir.finish();
     }
+
+    /// Each leg's progress handler raises one interrupt inside the step that returns the statement's row, and
+    /// the engine reports that interrupt at the statement's next step.
+    #[test]
+    fn an_engine_error_behind_a_statements_row_quarantines() {
+        const INTERRUPTED: &str = "empty the compartment's log failed: other error, code 9";
+        for (leg, draw) in [("checkpoint", 89), ("timeout", 90)] {
+            let mut peer = peer(
+                &format!("an_engine_error_behind_the_{leg}s_row"),
+                draw,
+                Durability::Full,
+            );
+            let counts = Arc::new(Counts::default());
+            let armed = Arc::new(AtomicBool::new(false));
+            let (seen, due, path) = (Arc::clone(&counts), Arc::clone(&armed), peer.path.clone());
+            let store = adopted(&peer, |connection| {
+                no_wait(connection);
+                threshold(connection);
+                counting(connection, &counts);
+                let interrupt = connection.get_interrupt_handle();
+                connection
+                    .progress_handler(
+                        1,
+                        Some(move || {
+                            let answered = if leg == "checkpoint" {
+                                log_len(&path) == 0
+                            } else {
+                                seen.read().1 > 0
+                            };
+                            if answered && due.swap(false, Ordering::SeqCst) {
+                                interrupt.interrupt();
+                            }
+                            false
+                        }),
+                    )
+                    .expect("install the progress handler");
+            });
+            let store = Arc::new(store);
+            let (checkpoints, timeouts) = counts.read();
+            assert_eq!(timeouts, 0, "{leg}: admission reads no timeout");
+            armed.store(true, Ordering::SeqCst);
+            let answer = if leg == "checkpoint" {
+                store.put(peer.at, B)
+            } else {
+                let reader = open_file(&peer.path).expect("open the peer's reader");
+                reader
+                    .execute_batch("BEGIN; SELECT count(*) FROM blob;")
+                    .expect("hold a reader's snapshot");
+                insert(&peer.connection, b"the peer's payload C");
+                let (answers, answered) = mpsc::channel();
+                let (handle, at) = (Arc::clone(&store), peer.at);
+                peer.connection
+                    .busy_handler(Some(move |_| {
+                        let _ = answers.send(handle.put(at, B));
+                        false
+                    }))
+                    .expect("install the peer's busy handler");
+                let busy: i64 = peer
+                    .connection
+                    .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+                    .expect("run the peer's checkpoint");
+                assert_eq!(busy, 1, "the peer's checkpoint ended at its reader");
+                answered
+                    .try_recv()
+                    .expect("the peer's checkpoint waited at its reader")
+            };
+            assert!(
+                !armed.load(Ordering::SeqCst),
+                "{leg}: the handler raised the interrupt"
+            );
+            let error = answer.expect_err("the statement's last step reports the interrupt");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
+            assert_eq!(error.detail(), INTERRUPTED, "{leg}");
+            let fault = store.fault().expect("the handle is quarantined");
+            assert_eq!(
+                (fault.step, fault.class, fault.code),
+                ("empty the compartment's log", ErrorClass::Other, 9),
+                "{leg}"
+            );
+            let ran = (checkpoints + 1, usize::from(leg == "timeout"));
+            assert_eq!(counts.read(), ran, "{leg}: each statement ran once");
+            assert_eq!(
+                log_len(&peer.path) == 0,
+                leg == "checkpoint",
+                "{leg}: the checkpoint's row stands behind the truncation, and the timeout's read copies nothing"
+            );
+            assert!(
+                !store.lock().open[&peer.at].synced,
+                "{leg}: the mark of the first use stays unset"
+            );
+            let refused = store
+                .put(peer.at, B)
+                .expect_err("the quarantined handle refuses a put");
+            assert_eq!(
+                (refused.kind(), refused.detail()),
+                (
+                    PortErrorKind::Unavailable,
+                    &*format!("the handle is quarantined by its first fault: {INTERRUPTED}")
+                ),
+                "{leg}"
+            );
+            assert_eq!(
+                counts.read(),
+                ran,
+                "{leg}: the refused put prepares no statement"
+            );
+            assert_eq!(
+                settings(&store, peer.at),
+                (77, true),
+                "{leg}: a quarantining step turns the checkpoint on close off"
+            );
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+    }
 }
