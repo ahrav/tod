@@ -1920,13 +1920,12 @@ mod sv_02_the_child_role_and_the_refused_pair {
             let case = Case::new("serve-wire-pair");
             let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
             args.destination = destination;
-            let tls = support::tls();
             let wired = tod::serve::wire::wire(
                 &args,
                 case.root(),
                 &clock.host(),
                 &support::no_stops(),
-                &tls,
+                support::tls(),
             );
             assert!(wired.is_none(), "{destination:?}");
             let listed: Vec<_> = std::fs::read_dir(case.root()).expect("a listing").collect();
@@ -2420,13 +2419,10 @@ mod sv_27_the_start_line_follows_the_settled_start {
     }
 }
 
-fn line_with(bind: &'static str) -> Vec<&'static str> {
+fn line_with<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
     let mut words = LINE.to_vec();
-    let at = words
-        .iter()
-        .position(|word| *word == "--bind")
-        .expect("the bind's word");
-    words[at + 1] = bind;
+    let at = words.iter().position(|word| *word == option);
+    words[at.expect("the option's word") + 1] = value;
     words
 }
 
@@ -2451,13 +2447,6 @@ mod sv_27_the_listeners_rows {
         (status, support::words_of(&written))
     }
 
-    fn listener_reason() -> (String, serde_json::Value) {
-        (
-            "unhealthy".to_owned(),
-            serde_json::Value::String("listener".to_owned()),
-        )
-    }
-
     #[test]
     fn a_key_that_the_tls_library_refuses_ends_unhealthy_with_listener_at_status_1() {
         let (keys, other) = (support::keys(), support::keys());
@@ -2472,7 +2461,10 @@ mod sv_27_the_listeners_rows {
             let tls = tod::serve::Tls { key_pem, chain_pem };
             let (status, written) = written_by(&case, &LINE, tls);
             assert_eq!(status, 1);
-            assert_eq!(support::status(&case.layout()), listener_reason());
+            assert_eq!(
+                support::status(&case.layout()),
+                support::unhealthy("listener")
+            );
             assert_eq!(
                 written,
                 ["starting", "unhealthy"],
@@ -2487,15 +2479,13 @@ mod sv_27_the_listeners_rows {
         let case = Case::new("serve-row-bind");
         let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
         let port = taken.local_addr().expect("the port").port().to_string();
-        let mut words = LINE.to_vec();
-        let at = words
-            .iter()
-            .position(|word| *word == "--port")
-            .expect("the port's word");
-        words[at + 1] = &port;
+        let words = line_with("--port", &port);
         let (status, written) = written_by(&case, &words, support::tls());
         assert_eq!(status, 1);
-        assert_eq!(support::status(&case.layout()), listener_reason());
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
         assert_eq!(
             written,
             ["starting", "unhealthy"],
@@ -2508,7 +2498,8 @@ mod sv_27_the_listeners_rows {
     #[test]
     fn the_unwired_start_writes_starting_then_unhealthy_with_gate_and_no_version_reads_healthy() {
         let case = Case::new("serve-row-unwired");
-        let (status, written) = written_by(&case, &line_with("127.0.0.2"), support::tls());
+        let (status, written) =
+            written_by(&case, &line_with("--bind", "127.0.0.2"), support::tls());
         assert_eq!(status, 0);
         assert_eq!(written, ["starting", "unhealthy"]);
         assert_eq!(support::status(&case.layout()), support::gate());
@@ -2519,7 +2510,7 @@ mod sv_27_the_listeners_rows {
     fn the_unwired_gate_binds_127_0_0_1_refuses_every_request_and_the_process_stays_up() {
         let case = Case::new("serve-row-gate");
         let keys = support::keys();
-        let words = line_with("127.0.0.2");
+        let words = line_with("--bind", "127.0.0.2");
         let mut up = support::Up::start(CHILD, case.root(), &words, &keys.text());
         let address = up.address().expect("the child's start line");
         assert_eq!(

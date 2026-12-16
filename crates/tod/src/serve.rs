@@ -62,9 +62,7 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
         let _ = writeln!(std::io::stderr(), "{}", args::USAGE);
         return 2;
     };
-    let wired = wire::wire(&args, root, &host.store_clock, &host.stops, &tls);
-    drop(tls);
-    let Some(wired) = wired else {
+    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, tls) else {
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
@@ -83,9 +81,7 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
     let serving = wired.listener.serve(unavailable());
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{STARTED} {}", serving.address()).and_then(|()| out.flush());
-    let status = run::run(ports, &faults, worker, host.wait, &host.stops, &mut health);
-    drop(serving);
-    status
+    run::run(ports, &faults, worker, host.wait, &host.stops, &mut health)
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]

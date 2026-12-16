@@ -28,7 +28,7 @@ host's clock. The listener writes no `Date` in any answer.
 
 The cause moves one of two counts, refusals on a direct and on a verified connection, before the refusal's bytes
 are written, and no log line. A connection that sends no request moves neither. The caller reads both through
-`Serving::refused`; at this head every connection is direct, since no client certificate is asked for.
+a `Refusals` handle; at this head every connection is direct, since no client certificate is asked for.
 
 A handler runs only with an `Admission`, whose fields are private to the gate's module, so the gate's judgement of
 a head is its one constructor. A `compile_fail` doc test builds the value outside the crate, beside a doc test

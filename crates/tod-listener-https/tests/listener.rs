@@ -75,8 +75,7 @@ fn counting() -> (Handler, Arc<AtomicUsize>) {
 }
 
 fn serve(keys: &Keys) -> (Serving, Arc<AtomicUsize>) {
-    let listener = Listener::new(&keys.key, &keys.chain, Gate::unwired()).expect("the listener");
-    let bound = listener
+    let bound = listener(keys)
         .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
         .expect("a bind on loopback");
     let (handler, calls) = counting();
@@ -109,6 +108,7 @@ struct Script {
     late: usize,
     on_late: Vec<u8>,
     received: Vec<u8>,
+    limits: Vec<(Duration, Duration)>,
 }
 
 #[derive(Clone)]
@@ -130,6 +130,7 @@ impl Duplex {
             late: 0,
             on_late: Vec::new(),
             received: Vec::new(),
+            limits: Vec::new(),
         })))
     }
 
@@ -202,7 +203,10 @@ impl Write for Duplex {
 }
 
 impl Transport for Duplex {
-    fn bound(&mut self, _: Duration) -> io::Result<()> {
+    fn limit(&mut self, within: Duration) -> io::Result<()> {
+        let mut script = self.0.borrow_mut();
+        let elapsed = script.elapsed;
+        script.limits.push((elapsed, within));
         Ok(())
     }
 }
@@ -311,7 +315,7 @@ mod ls_7_closed_outcome_set {
             }
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(serving.refused().direct, 16);
+        assert_eq!(serving.refusals().read().direct, 16);
     }
 
     #[test]
@@ -366,7 +370,7 @@ mod ls_7_closed_outcome_set {
             assert_eq!(answer, b"", "{:?}", String::from_utf8_lossy(request));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(serving.refused().direct, 0);
+        assert_eq!(serving.refusals().read().direct, 0);
     }
 }
 
@@ -395,6 +399,12 @@ mod ls_6_one_deadline_of_handshake_and_head {
                 "{version:?}: one byte a read up to the deadline"
             );
             assert_eq!(script.elapsed, HEAD, "{version:?}");
+            let lefts: Vec<Duration> = script.limits.iter().map(|(_, left)| *left).collect();
+            let expected: Vec<Duration> = (1..=10).rev().map(Duration::from_secs).collect();
+            assert_eq!(
+                lefts, expected,
+                "{version:?}: each read takes the time left"
+            );
             assert!(script.client.is_handshaking(), "{version:?}");
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
         }
@@ -419,6 +429,12 @@ mod ls_6_one_deadline_of_handshake_and_head {
                 script.given, 2_000,
                 "{version:?}: the reads up to the one deadline"
             );
+            assert!(
+                script.limits.iter().all(|(at, left)| *at + *left == HEAD),
+                "{version:?}: each read and write takes the time left: {:?}",
+                script.limits
+            );
+            assert!(script.limits.len() >= 2_000, "{version:?}");
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
         }
     }
@@ -512,7 +528,10 @@ mod gt_2_the_direct_count {
         let keys = keys();
         let (serving, _) = serve(&keys);
         assert_eq!(
-            (serving.refused().direct, serving.refused().verified),
+            (
+                serving.refusals().read().direct,
+                serving.refusals().read().verified
+            ),
             (0, 0)
         );
         let config = client(&keys, &TLS13);
@@ -535,13 +554,19 @@ mod gt_2_the_direct_count {
         let _ = closing.read_to_end(&mut rest);
         assert_eq!(rest, b"", "no HTTP byte");
         assert_eq!(
-            (serving.refused().direct, serving.refused().verified),
+            (
+                serving.refusals().read().direct,
+                serving.refusals().read().verified
+            ),
             (0, 0)
         );
         let probe = b"GET /v1/health HTTP/1.1\r\n\r\n";
         assert_eq!(exchange(serving.address(), &config, probe), REFUSAL);
         assert_eq!(
-            (serving.refused().direct, serving.refused().verified),
+            (
+                serving.refusals().read().direct,
+                serving.refusals().read().verified
+            ),
             (1, 0)
         );
         let mut silent = TcpStream::connect(serving.address()).expect("a connection");
@@ -551,7 +576,10 @@ mod gt_2_the_direct_count {
         let mut rest = Vec::new();
         let _ = silent.read_to_end(&mut rest);
         assert_eq!(
-            (serving.refused().direct, serving.refused().verified),
+            (
+                serving.refusals().read().direct,
+                serving.refusals().read().verified
+            ),
             (1, 0)
         );
     }
@@ -645,7 +673,7 @@ impl Write for Raw {
 }
 
 impl Transport for Raw {
-    fn bound(&mut self, _: Duration) -> io::Result<()> {
+    fn limit(&mut self, _: Duration) -> io::Result<()> {
         Ok(())
     }
 }
@@ -735,6 +763,12 @@ mod ep_14_no_request_text_and_no_key {
             .served(&listener(&keys)),
             refused(&keys),
         ];
+        let expected = [
+            Outcome::Closed(Closed::Handshake),
+            Outcome::Closed(Closed::Head(HeadError::Malformed)),
+            Outcome::Refused,
+        ];
+        assert_eq!(outcomes, expected, "each path reached its outcome");
         for outcome in outcomes {
             texts.push((format!("{outcome:?}"), format!("{outcome:?}")));
         }
@@ -817,13 +851,13 @@ mod gt_5_no_bypass {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     }
 
-    pub(super) fn hits(files: &[PathBuf], needles: &[String]) -> Vec<(PathBuf, String)> {
+    pub(super) fn hits(files: &[PathBuf], needles: &[&str]) -> Vec<(PathBuf, String)> {
         let mut hits = Vec::new();
         for file in files {
             let text = std::fs::read_to_string(file).expect("a source file reads");
             for needle in needles {
-                if text.contains(needle.as_str()) {
-                    hits.push((file.clone(), needle.clone()));
+                if text.contains(needle) {
+                    hits.push((file.clone(), (*needle).to_owned()));
                 }
             }
         }
@@ -836,10 +870,10 @@ mod gt_5_no_bypass {
         sources(&crate_dir().join(".."), &mut files);
         assert!(files.len() > 50, "the workspace's sources: {}", files.len());
         let needles = [
-            concat!("Client", "CertVerifier").to_owned(),
-            concat!("Server", "CertVerifier").to_owned(),
-            concat!("::dan", "ger").to_owned(),
-            concat!("dan", "ger::").to_owned(),
+            concat!("Client", "CertVerifier"),
+            concat!("Server", "CertVerifier"),
+            concat!("::dan", "ger"),
+            concat!("dan", "ger::"),
         ];
         assert_eq!(hits(&files, &needles), Vec::new());
     }
@@ -849,15 +883,14 @@ mod gt_5_no_bypass {
         let mut files = Vec::new();
         sources(&crate_dir().join("src"), &mut files);
         assert_eq!(files.len(), 4, "{files:?}");
-        let needles: Vec<String> = [
+        let needles = [
             "std::env",
             "env::",
             "env!",
             "var_os",
-            "cfg(feature",
-            "cfg!(feature",
-            "cfg(test",
-            "cfg!(test",
+            "cfg(",
+            "cfg!(",
+            "cfg_attr(",
             "print!",
             "println!",
             "eprint",
@@ -866,11 +899,14 @@ mod gt_5_no_bypass {
             "tracing",
             "stderr",
             "stdout",
-        ]
-        .iter()
-        .map(|needle| (*needle).to_owned())
-        .collect();
+        ];
         assert_eq!(hits(&files, &needles), Vec::new());
+        let manifest =
+            std::fs::read_to_string(crate_dir().join("Cargo.toml")).expect("the manifest");
+        assert!(
+            !manifest.contains("[features]"),
+            "the crate declares no feature"
+        );
         let planted = crate_dir().join("tests").join("listener.rs");
         assert!(
             !hits(&[planted], &needles).is_empty(),
@@ -906,7 +942,10 @@ mod gt_5_no_bypass {
             }
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler ran");
-        println!("\n@gt5 seen {seen} refused {}", serving.refused().direct);
+        println!(
+            "\n@gt5 seen {seen} refused {}",
+            serving.refusals().read().direct
+        );
     }
 
     #[test]
@@ -970,17 +1009,14 @@ mod ls_1_one_bind_site {
     #[test]
     fn one_bind_call_stands_in_the_workspaces_sources() {
         let (crates, files) = workspace_sources();
-        let needles: Vec<String> = [
+        let needles = [
             "TcpListener::bind",
             "UdpSocket::bind",
             "UnixListener::bind",
             "UnixDatagram::bind",
             "TcpSocket",
             "listen(",
-        ]
-        .iter()
-        .map(|needle| (*needle).to_owned())
-        .collect();
+        ];
         let found = relative(&crates, hits(&files, &needles));
         let expected = vec![(
             "tod-listener-https/src/server.rs".to_owned(),
@@ -995,7 +1031,7 @@ mod ls_1_one_bind_site {
     #[test]
     fn no_wildcard_address_stands_in_the_workspaces_sources_outside_the_model_lanes_refusal() {
         let (crates, files) = workspace_sources();
-        let needles: Vec<String> = [
+        let needles = [
             "\"0.0.0.0\"",
             "\"[::]\"",
             "\"::\"",
@@ -1003,10 +1039,7 @@ mod ls_1_one_bind_site {
             "INADDR_ANY",
             "Ipv4Addr::new(0, 0, 0, 0)",
             "Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)",
-        ]
-        .iter()
-        .map(|needle| (*needle).to_owned())
-        .collect();
+        ];
         let found = relative(&crates, hits(&files, &needles));
         let files: Vec<&str> = found.iter().map(|(file, _)| file.as_str()).collect();
         assert!(
@@ -1018,4 +1051,32 @@ mod ls_1_one_bind_site {
             "the control: the model lane's refusal names the wildcards"
         );
     }
+}
+
+#[test]
+fn a_tcp_stream_takes_the_time_left_as_its_read_and_write_timeouts() {
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").expect("a peer on loopback");
+    let mut stream = TcpStream::connect(peer.local_addr().expect("the peer")).expect("a stream");
+    let left = Duration::from_millis(3_250);
+    stream.limit(left).expect("the limit");
+    assert_eq!(stream.read_timeout().expect("a read timeout"), Some(left));
+    assert_eq!(stream.write_timeout().expect("a write timeout"), Some(left));
+}
+
+#[test]
+fn a_dropped_serving_ends_its_workers_and_closes_its_socket() {
+    let keys = keys();
+    let (serving, _) = serve(&keys);
+    let at = serving.address();
+    assert_eq!(
+        exchange(
+            at,
+            &client(&keys, &TLS13),
+            b"GET /v1/health HTTP/1.1\r\n\r\n"
+        ),
+        REFUSAL
+    );
+    drop(serving);
+    let refused = TcpStream::connect(at).err().map(|error| error.kind());
+    assert_eq!(refused, Some(io::ErrorKind::ConnectionRefused));
 }

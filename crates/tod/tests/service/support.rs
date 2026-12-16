@@ -385,7 +385,7 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
 
 pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops(), &tls());
+    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops(), tls());
     wired.expect("the root wires")
 }
 
@@ -651,11 +651,12 @@ pub fn read_tls() -> Tls {
     Tls { key_pem, chain_pem }
 }
 
+pub fn unhealthy(reason: &str) -> (String, serde_json::Value) {
+    ("unhealthy".to_owned(), serde_json::Value::from(reason))
+}
+
 pub fn gate() -> (String, serde_json::Value) {
-    (
-        "unhealthy".to_owned(),
-        serde_json::Value::String("gate".to_owned()),
-    )
+    unhealthy("gate")
 }
 
 pub const PATHS: [&str; 4] = ["/v1/intake", "/v1/health", "/v1/reports", "/v1/operator"];

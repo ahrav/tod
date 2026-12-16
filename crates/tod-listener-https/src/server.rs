@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::NoServerSessionStorage;
-use rustls::{ServerConfig, ServerConnection};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use crate::gate::{Admission, Connection, Gate, Refused, refusal};
+use crate::gate::{Admission, Connection, Gate, Refusals, refusal};
 use crate::http::{self, HeadError};
 
 /// The count of worker threads that accept on the listening socket.
@@ -25,6 +25,10 @@ pub const BODY: Duration = Duration::from_secs(30);
 
 /// The deadline of the answer's write, counted from the worker's accept.
 pub const ANSWER: Duration = Duration::from_secs(40);
+
+/// After a failed accept, the worker waits `PAUSE` before retrying. The delay limits retries while the
+/// descriptor table is full.
+pub const PAUSE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
@@ -63,13 +67,13 @@ impl Answer {
 /// A handler reads at most the admitted body length.
 pub type Handler = Box<dyn Fn(&Admission, &mut dyn Read) -> Answer + Send + Sync>;
 
-/// A stream that the listener bounds before each read and each write.
+/// A stream that the listener limits before each read and each write.
 pub trait Transport: Read + Write {
-    fn bound(&mut self, within: Duration) -> io::Result<()>;
+    fn limit(&mut self, within: Duration) -> io::Result<()>;
 }
 
 impl Transport for TcpStream {
-    fn bound(&mut self, within: Duration) -> io::Result<()> {
+    fn limit(&mut self, within: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(within))?;
         self.set_write_timeout(Some(within))
     }
@@ -166,17 +170,19 @@ impl Listener {
             return Outcome::Closed(Closed::Handshake);
         };
         let deadline = accepted + HEAD;
-        let io = Timed {
-            transport,
-            now,
-            deadline,
-        };
-        let mut conn = Conn { tls, io };
-        if let Err(error) = conn.handshake() {
+        let mut stream = StreamOwned::new(
+            tls,
+            Timed {
+                transport,
+                now,
+                deadline,
+            },
+        );
+        if let Err(error) = handshake(&mut stream) {
             return Outcome::Closed(closed(&error, Closed::Handshake));
         }
         let connection = Connection::Direct;
-        let (head, rest) = match http::read_head(&mut conn) {
+        let (head, rest) = match http::read_head(&mut stream) {
             Ok(read) => read,
             Err(HeadError::Stream(kind)) if late(kind) => return Outcome::Closed(Closed::Deadline),
             Err(error) => return Outcome::Closed(Closed::Head(error)),
@@ -184,21 +190,14 @@ impl Listener {
         let (bytes, outcome) = match self.gate.admit(connection, &head) {
             Err(cause) => (refusal(cause, connection).to_vec(), Outcome::Refused),
             Ok(admission) => {
-                conn.io.deadline = accepted + BODY;
-                let (left, conn) = (admission.length(), &mut conn);
-                let answer = handler(
-                    &admission,
-                    &mut Body {
-                        rest: &rest,
-                        left,
-                        conn,
-                    },
-                );
+                stream.sock.deadline = accepted + BODY;
+                let body = rest.as_slice().chain(&mut stream).take(admission.length());
+                let answer = handler(&admission, &mut Body(body));
                 (answer.bytes(), Outcome::Answered(answer.code))
             }
         };
-        conn.io.deadline = accepted + ANSWER;
-        let sent = conn.send(&bytes);
+        stream.sock.deadline = accepted + ANSWER;
+        let sent = send(&mut stream, &bytes);
         sent.map_or_else(
             |error| Outcome::Closed(closed(&error, Closed::Stream)),
             |()| outcome,
@@ -223,6 +222,12 @@ impl Bound {
         self.listener.gate.wired()
     }
 
+    /// `refusals` returns a handle to the gate's refusal counts.
+    #[must_use]
+    pub fn refusals(&self) -> Refusals {
+        self.listener.gate.refusals()
+    }
+
     /// `serve` starts [`WORKERS`] threads that each accept on the bound socket.
     #[must_use]
     pub fn serve(self, handler: Handler) -> Serving {
@@ -241,7 +246,8 @@ impl Bound {
     }
 }
 
-/// Dropping a `Serving` ends its workers.
+/// Dropping a `Serving` sets the stop flag, attempts `WORKERS` wake connections with a one-second timeout each,
+/// and joins the workers if every attempt succeeds.
 pub struct Serving {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
@@ -254,8 +260,8 @@ impl Serving {
     }
 
     #[must_use]
-    pub fn refused(&self) -> Refused {
-        self.shared.bound.listener.gate.refused()
+    pub fn refusals(&self) -> Refusals {
+        self.shared.bound.refusals()
     }
 }
 
@@ -263,8 +269,9 @@ impl Drop for Serving {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         let address = self.address();
-        let wake = |_: &_| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
-        if self.workers.iter().all(wake) {
+        let wake = |_| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
+        let woken = (0..WORKERS).map(wake).filter(|woke| *woke).count();
+        if woken == WORKERS {
             for worker in self.workers.drain(..) {
                 let _ = worker.join();
             }
@@ -284,11 +291,13 @@ fn work(shared: &Shared) {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
-        if let Ok((stream, _)) = accepted {
-            let (at, listener) = (Instant::now(), &shared.bound.listener);
-            let serve = || listener.connection(stream, at, &Instant::now, &shared.handler);
-            let _ = panic::catch_unwind(AssertUnwindSafe(serve));
-        }
+        let Ok((stream, _)) = accepted else {
+            thread::sleep(PAUSE);
+            continue;
+        };
+        let (at, listener) = (Instant::now(), &shared.bound.listener);
+        let serve = || listener.connection(stream, at, &Instant::now, &shared.handler);
+        let _ = panic::catch_unwind(AssertUnwindSafe(serve));
     }
 }
 
@@ -299,25 +308,25 @@ struct Timed<'a, T> {
 }
 
 impl<T: Transport> Timed<'_, T> {
-    fn bound(&mut self) -> io::Result<()> {
+    fn limit(&mut self) -> io::Result<()> {
         let left = self.deadline.saturating_duration_since((self.now)());
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.transport.bound(left)
+        self.transport.limit(left)
     }
 }
 
 impl<T: Transport> Read for Timed<'_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.bound()?;
+        self.limit()?;
         self.transport.read(buf)
     }
 }
 
 impl<T: Transport> Write for Timed<'_, T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bound()?;
+        self.limit()?;
         self.transport.write(buf)
     }
 
@@ -326,63 +335,33 @@ impl<T: Transport> Write for Timed<'_, T> {
     }
 }
 
-struct Conn<'a, T> {
-    tls: ServerConnection,
-    io: Timed<'a, T>,
+type Stream<'a, T> = StreamOwned<ServerConnection, Timed<'a, T>>;
+
+fn handshake<T: Transport>(stream: &mut Stream<'_, T>) -> io::Result<()> {
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock)?;
+    }
+    Ok(())
 }
 
-impl<T: Transport> Conn<'_, T> {
-    fn handshake(&mut self) -> io::Result<()> {
-        while self.tls.is_handshaking() {
-            self.tls.complete_io(&mut self.io)?;
-        }
-        Ok(())
+fn send<T: Transport>(stream: &mut Stream<'_, T>, bytes: &[u8]) -> io::Result<()> {
+    stream.conn.set_buffer_limit(None);
+    stream.conn.writer().write_all(bytes)?;
+    stream.conn.send_close_notify();
+    while stream.conn.wants_write() {
+        stream.conn.write_tls(&mut stream.sock)?;
     }
-
-    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.tls.set_buffer_limit(None);
-        self.tls.writer().write_all(bytes)?;
-        self.tls.send_close_notify();
-        while self.tls.wants_write() {
-            self.tls.write_tls(&mut self.io)?;
-        }
-        self.io.flush()
-    }
+    stream.sock.flush()
 }
 
-impl<T: Transport> Read for Conn<'_, T> {
+struct Body<R>(io::Take<R>);
+
+impl<R: Read> Read for Body<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.tls.reader().read(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                read => return read,
-            }
-            self.tls.read_tls(&mut self.io)?;
-            let processed = self.tls.process_new_packets();
-            processed.map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-        }
-    }
-}
-
-struct Body<'a, 'b, T> {
-    rest: &'a [u8],
-    left: u64,
-    conn: &'a mut Conn<'b, T>,
-}
-
-impl<T: Transport> Read for Body<'_, '_, T> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let room = buf
-            .len()
-            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
-        let read = match self.rest.is_empty() {
-            true => self.conn.read(&mut buf[..room])?,
-            false => self.rest.read(&mut buf[..room])?,
-        };
-        if read == 0 && room > 0 {
+        let read = self.0.read(buf)?;
+        if read == 0 && !buf.is_empty() && self.0.limit() > 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        self.left -= read as u64;
         Ok(read)
     }
 }

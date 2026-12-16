@@ -79,7 +79,7 @@ pub fn wire(
     root: &Path,
     store_clock: &HostClock,
     stops: &Stops,
-    tls: &Tls,
+    tls: Tls,
 ) -> Option<Wired> {
     if !args::admitted(args.mode, args.destination) {
         return None;

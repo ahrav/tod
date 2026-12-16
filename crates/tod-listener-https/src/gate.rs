@@ -93,8 +93,10 @@ pub fn framing(head: &Head) -> Result<u64, Framing> {
 }
 
 fn digits(value: &[u8]) -> Option<u64> {
-    let digits = !value.is_empty() && value.iter().all(u8::is_ascii_digit);
-    digits.then(|| std::str::from_utf8(value).ok()?.parse().ok())?
+    let digits = value.iter().all(u8::is_ascii_digit);
+    digits
+        .then(|| std::str::from_utf8(value).ok()?.parse().ok())
+        .flatten()
 }
 
 /// Handlers obtain an `Admission` only through `Gate::admit`.
@@ -134,23 +136,32 @@ impl Admission {
     }
 }
 
-/// The gate's two counts of refusals, one for each kind of [`Connection`].
+/// A reading of the gate's two counts of refusals, one for each kind of [`Connection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused {
     pub direct: u64,
     pub verified: u64,
 }
 
-#[derive(Default)]
-struct Counts {
-    direct: AtomicU64,
-    verified: AtomicU64,
+/// Clones share the gate's refusal counters.
+#[derive(Clone, Default)]
+pub struct Refusals(Arc<[AtomicU64; 2]>);
+
+impl Refusals {
+    #[must_use]
+    pub fn read(&self) -> Refused {
+        let [direct, verified] = &*self.0;
+        Refused {
+            direct: direct.load(Ordering::SeqCst),
+            verified: verified.load(Ordering::SeqCst),
+        }
+    }
 }
 
 /// A gate with an empty trust anchor refuses admission with [`Cause::Unwired`].
 pub struct Gate {
     anchor: Vec<CertificateDer<'static>>,
-    counts: Arc<Counts>,
+    refusals: Refusals,
 }
 
 impl Gate {
@@ -158,7 +169,7 @@ impl Gate {
     pub fn unwired() -> Self {
         Self {
             anchor: Vec::new(),
-            counts: Arc::default(),
+            refusals: Refusals::default(),
         }
     }
 
@@ -168,22 +179,15 @@ impl Gate {
     }
 
     #[must_use]
-    pub fn refused(&self) -> Refused {
-        Refused {
-            direct: self.counts.direct.load(Ordering::SeqCst),
-            verified: self.counts.verified.load(Ordering::SeqCst),
-        }
+    pub fn refusals(&self) -> Refusals {
+        self.refusals.clone()
     }
 
     /// `admit` increments the refusal count for the connection's kind before returning a refusal.
     pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {
         let judged = self.judge(head);
         if judged.is_err() {
-            let count = match connection {
-                Connection::Direct => &self.counts.direct,
-                Connection::Verified => &self.counts.verified,
-            };
-            count.fetch_add(1, Ordering::SeqCst);
+            self.refusals.0[connection as usize].fetch_add(1, Ordering::SeqCst);
         }
         judged
     }

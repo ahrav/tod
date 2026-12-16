@@ -1,8 +1,8 @@
 use std::io::{self, Read};
 
-use tod_listener_https::http::{HEAD_BYTES, HEADERS};
 use tod_listener_https::{
-    Action, Cause, Connection, Framing, Head, HeadError, framing, read_head, refusal,
+    Action, Cause, Connection, Framing, HEAD_BYTES, HEADERS, Head, HeadError, framing, read_head,
+    refusal,
 };
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -207,9 +207,10 @@ mod ls_3_head_bounds_and_framing {
         struct Endless(usize);
         impl Read for Endless {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                buf.fill(b'a');
-                self.0 += buf.len();
-                Ok(buf.len())
+                let given = buf.len().min(2 * HEAD_BYTES - self.0);
+                buf[..given].fill(b'a');
+                self.0 += given;
+                Ok(given)
             }
         }
         let mut endless = Endless(0);
