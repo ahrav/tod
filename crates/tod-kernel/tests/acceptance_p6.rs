@@ -1785,6 +1785,93 @@ mod acceptance {
             );
             assert_eq!(world.facts(overlapped), (false, true));
 
+            let unread = CompartmentId::of(world.scope_id());
+            let stored = |key: &Key| rig.row(key).into_record();
+            let moved = |key: &Key, to| {
+                let Record::Subject(mut row) = stored(key) else {
+                    unreachable!("a subject key")
+                };
+                row.compartment = to;
+                Record::Subject(row)
+            };
+            let cites = |key: &Key, source: &Key| {
+                let Record::Note(mut row) = stored(key) else {
+                    unreachable!("a note key")
+                };
+                row.sources = vec![source.clone()];
+                Record::Note(row)
+            };
+            let requested = world.subject_in(rig.scope, world.home());
+            let lifted = world.subject_in(rig.scope, world.far());
+            let quoted = world.subject_in(rig.scope, world.home());
+            let quoting = world.note_in(rig.scope, world.home(), vec![quoted.clone()]);
+            let nested = world.subject_in(rig.scope, world.home());
+            let inner = world.note_in(rig.scope, world.home(), vec![nested.clone()]);
+            let outer = world.note_in(rig.scope, world.home(), vec![inner]);
+            let far_leaf = world.subject_in(rig.scope, world.far());
+            let far_inner = world.note_in(rig.scope, world.home(), vec![far_leaf.clone()]);
+            let far_outer = world.note_in(rig.scope, world.home(), vec![far_inner]);
+            let held_leaf = world.subject_in(rig.scope, world.far());
+            let held_note = world.note_in(rig.scope, world.home(), vec![held_leaf.clone()]);
+            let leaf = world.subject_in(rig.scope, world.home());
+            let rewired = world.note_in(rig.scope, world.home(), vec![leaf.clone()]);
+            let relinked = world.note_in(rig.scope, world.home(), vec![leaf.clone()]);
+            let above = world.note_in(rig.scope, world.home(), vec![relinked.clone()]);
+            let outside = world.subject_in(rig.scope, unread);
+            let far_note = world.note_in(rig.scope, world.far(), vec![leaf.clone()]);
+            let middle = world.note_in(rig.scope, world.home(), vec![far_note.clone()]);
+            let top = world.note_in(rig.scope, world.home(), vec![middle]);
+            // Each note cites two home subjects, and one of them moves out of the read set during the
+            // other's get: the first cited under `paired`, the last cited under `mirrored`.
+            let [head, tail, lead, rear] =
+                [(); 4].map(|()| world.subject_in(rig.scope, world.home()));
+            let paired = world.note_in(rig.scope, world.home(), vec![head.clone(), tail.clone()]);
+            let mirrored = world.note_in(rig.scope, world.home(), vec![lead.clone(), rear.clone()]);
+            for (trigger, put, asked, want) in [
+                (&requested, moved(&requested, unread), &requested, Err(READ)),
+                (&lifted, moved(&lifted, unread), &lifted, Err(READ)),
+                (&quoted, moved(&quoted, world.far()), &quoting, Ok(())),
+                (&nested, moved(&nested, world.far()), &outer, Ok(())),
+                (&far_leaf, moved(&far_leaf, unread), &far_outer, Err(READ)),
+                (&rewired, cites(&rewired, &private), &rewired, Ok(())),
+                (&relinked, cites(&relinked, &private), &above, Ok(())),
+                (&leaf, cites(&far_note, &outside), &top, Err(READ)),
+                (&held_leaf, moved(&held_leaf, unread), &held_note, Err(READ)),
+                (&tail, moved(&head, unread), &paired, Err(READ)),
+                (&lead, moved(&rear, unread), &mirrored, Err(READ)),
+            ] {
+                let moving = put.key();
+                let already_private = asked == &held_note;
+                let expected_facts = (false, already_private || want.is_ok());
+                let reader = world.task_in(rig.scope, world.home(), (false, already_private));
+                let (handoff, peer_view) = (Handoff::new(), rig.worker_store());
+                let (peer, hand) = (peer_put(rig, put), handoff.clone());
+                world.store.after_get(trigger.clone(), move || {
+                    peer();
+                    hand.hand(&peer_view);
+                });
+                let ran = world.store.ran().after_get;
+                let call = || world.kernel().read(reader, asked);
+                if let Err(refusal) = want {
+                    let to = &rig.destination;
+                    assert_refused_after_hook(observer, caller, to, &handoff, refusal, call);
+                } else {
+                    let why = "the read answers the row as the store holds it behind the put of";
+                    assert_eq!(call(), Ok(stored(asked)), "{asked:?}: {why} {moving:?}");
+                }
+                assert_eq!(
+                    world.store.ran().after_get - ran,
+                    1,
+                    "the peer put {moving:?} once, behind the pass's get of {trigger:?}"
+                );
+                let why = "a served read sets read_private; a refused read preserves both facts";
+                assert_eq!(
+                    world.facts(reader),
+                    expected_facts,
+                    "{asked:?}: {why}, by {moving:?} as the store holds it"
+                );
+            }
+
             let reads = [world.home(), world.far()];
             let mut chain = vec![rig.scope];
             while chain.len() < TRANSACTION_BOUND - 1 {
@@ -2294,6 +2381,14 @@ mod acceptance {
                 Ok(OperationState::Failed),
                 "the definite refusal fired"
             );
+            let receipt_of = |id: OperationId| {
+                let writes = rig.ports.destination().writes(&tracker());
+                let write = writes.iter().find(|write| write.operation_id() == id);
+                write
+                    .expect("the destination holds the write")
+                    .receipt()
+                    .clone()
+            };
             let mut lost = Vec::new();
             for tag in ["reconciled", "receipted", "swept"] {
                 let id = world.intend(&held, home, world.effect(tag, &tracker()));
@@ -2304,16 +2399,50 @@ mod acceptance {
                     Ok(OperationState::Unknown),
                     "{tag}: the lost response fired"
                 );
-                let writes = rig.ports.destination().writes(&tracker());
-                let write = writes.iter().find(|write| write.operation_id() == id);
-                let receipt = write
-                    .expect("the destination holds the write")
-                    .receipt()
-                    .clone();
-                lost.push((id, receipt));
+                lost.push((id, receipt_of(id)));
             }
+            let ungranted = rig.leased_task(&format!("ungranted-{}", world.draw()));
+            let [
+                (marked_reconciled, marked_reconciled_receipt),
+                (marked_receipted, marked_receipt),
+                (marked_swept, marked_swept_receipt),
+                ungranted_reconciled,
+                ungranted_receipted,
+                ungranted_swept,
+            ] = [
+                (&held, "marked-reconciled"),
+                (&held, "marked-receipted"),
+                (&held, "marked-swept"),
+                (&ungranted, "ungranted-reconciled"),
+                (&ungranted, "ungranted-receipted"),
+                (&ungranted, "ungranted-swept"),
+            ]
+            .map(|(lease, tag)| {
+                let id = world.intend(lease, home, world.effect(tag, &tracker()));
+                let (ports, stopped) = rig.worker_ports();
+                stopped.records().kill_after(1);
+                let sender = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+                assert_eq!(
+                    sender.dispatch(lease, id),
+                    Err(KernelError::Unavailable),
+                    "{tag}: the send's outcome commit stops"
+                );
+                assert_eq!(
+                    (stopped.records().commits(), stopped.records().killed()),
+                    (1, true),
+                    "{tag}: the send's mark committed and the kill refused the next commit"
+                );
+                assert_eq!(rig.operation(id).state, OperationState::Dispatched);
+                (id, receipt_of(id))
+            });
             assert!(kernel.read(held.task, &private).is_ok());
             assert_eq!(world.facts(held.task), (true, true), "the task is held");
+            assert!(kernel.read(ungranted.task, &private).is_ok());
+            assert_eq!(
+                world.facts(ungranted.task),
+                (true, true),
+                "the second task is held"
+            );
             let clean = kernel.claim(world.clean_task()).unwrap();
             let blocked = world.intend(&clean, home, world.effect("blocked", &tracker()));
 
@@ -2325,6 +2454,46 @@ mod acceptance {
                 let call = || kernel.dispatch(lease, id);
                 assert_refused(observer, caller, &rig.destination, PUBLISH, call);
             }
+            let recovered = |(id, receipt): &(OperationId, Receipt), by: &str| {
+                let stored = rig.operation(*id);
+                assert_eq!(
+                    (stored.state, stored.receipt.as_ref()),
+                    (OperationState::Confirmed, Some(receipt)),
+                    "{by} confirms a held task's Dispatched operation with its issued receipt while the scope lacks the grant"
+                );
+            };
+            let ungranted_from = rig.destination.log().len();
+            assert_eq!(
+                kernel.reconcile(ungranted_reconciled.0),
+                Ok(OperationState::Confirmed),
+                "a reconcile of a held Dispatched operation needs no publishing grant"
+            );
+            recovered(&ungranted_reconciled, "a reconcile");
+            assert_eq!(
+                kernel.record_receipt(ungranted_receipted.0, ungranted_receipted.1.clone()),
+                Ok(OperationState::Confirmed),
+                "a receipt of a held Dispatched operation needs no publishing grant"
+            );
+            recovered(&ungranted_receipted, "a receipt");
+            assert_eq!(
+                rig.operation(ungranted_swept.0).state,
+                OperationState::Dispatched,
+                "the ungranted sweep's row is open"
+            );
+            assert_eq!(kernel.reconcile_task(ungranted.task), Ok(()));
+            recovered(&ungranted_swept, "the sweep");
+            let asked: Vec<_> = rig.destination.log()[ungranted_from..]
+                .iter()
+                .map(|call| (call.verb, call.operation))
+                .collect();
+            assert_eq!(
+                asked,
+                [
+                    ("lookup", ungranted_reconciled.0),
+                    ("lookup", ungranted_swept.0)
+                ],
+                "the three recoveries look up the reconciled and the swept operation once each and send nothing"
+            );
             world.put_scope(rig.scope, None, &reads, true);
             let lifted = kernel.dispatch(&clean, blocked);
             assert_eq!(
@@ -2406,23 +2575,73 @@ mod acceptance {
                 calls,
                 "a state-only answer reaches no destination"
             );
+            let receive = |id: OperationId, receipt: &Receipt| {
+                let log = rig.destination.log();
+                let answer = kernel.record_receipt(id, receipt.clone());
+                let why =
+                    "a receipt confirms with the receipt it is given and calls no destination";
+                assert_eq!(rig.destination.log(), log, "{id:?}: {why}");
+                answer
+            };
             assert_eq!(kernel.reconcile(*reconciled), Ok(OperationState::Confirmed));
             settled(reconciled, reconciled_receipt);
-            assert_eq!(
-                kernel.record_receipt(*receipted, receipt.clone()),
-                Ok(OperationState::Confirmed)
-            );
+            assert_eq!(receive(*receipted, receipt), Ok(OperationState::Confirmed));
             settled(receipted, receipt);
+            assert_eq!(
+                kernel.reconcile(marked_reconciled),
+                Ok(OperationState::Confirmed),
+                "a reconcile confirms a held task's Dispatched operation"
+            );
+            settled(&marked_reconciled, &marked_reconciled_receipt);
+            assert_eq!(
+                receive(marked_receipted, &marked_receipt),
+                Ok(OperationState::Confirmed),
+                "a receipt confirms a held task's Dispatched operation"
+            );
+            settled(&marked_receipted, &marked_receipt);
+            assert_eq!(
+                rig.operation(marked_swept).state,
+                OperationState::Dispatched,
+                "the sweep's Dispatched row is open"
+            );
             assert_eq!(
                 rig.operation(*swept).state,
                 OperationState::Unknown,
                 "the sweep's row is open"
             );
+            let unwritten = Key::Operation(dispatched);
+            let resting = rig.row(&unwritten);
+            assert_eq!(
+                kernel.reconcile(dispatched),
+                Ok(OperationState::Dispatched),
+                "a reconcile leaves a held Dispatched operation whose write is absent as stored"
+            );
+            assert_eq!(rig.row(&unwritten), resting, "the reconcile writes no row");
+            let from = rig.destination.log().len();
             assert_eq!(world.facts(held.task), (true, true));
             assert_eq!(kernel.reconcile_task(held.task), Ok(()));
             settled(reconciled, reconciled_receipt);
             settled(receipted, receipt);
             settled(swept, swept_receipt);
+            let marked = rig.operation(marked_swept);
+            assert_eq!(
+                (marked.state, marked.receipt.as_ref()),
+                (OperationState::Confirmed, Some(&marked_swept_receipt)),
+                "the sweep confirms a held task's Dispatched operation with its issued receipt"
+            );
+            let looked = rig.destination.log().into_iter().skip(from);
+            let looked =
+                looked.filter(|call| call.verb == "lookup" && call.operation == dispatched);
+            assert_eq!(
+                looked.count(),
+                1,
+                "the sweep looks up the held mark whose write is absent"
+            );
+            assert_eq!(
+                rig.row(&unwritten),
+                resting,
+                "a held Dispatched operation whose write is absent keeps its row through the sweep"
+            );
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             unmoved("Confirmed", &|| {
                 assert_eq!(
@@ -2520,8 +2739,30 @@ mod acceptance {
                 kernel.dispatch(&stale, unsent)
             });
             let lease = kernel.claim(task).unwrap();
+            let holding = world.task_in(rig.scope, home, (true, true));
+            let holding = kernel.claim(holding).unwrap();
             let propose = |lease: &Lease, target: Key, payload: Vec<u8>| {
-                kernel.propose_change(lease, ChangeRequest::new(target, payload))
+                let (reads, gets) = (world.store.gets().len(), locked(&rig.blobs.gets).clone());
+                let tries = world.store.commit_attempts().len();
+                let answer = kernel.propose_change(lease, ChangeRequest::new(target, payload));
+                assert_eq!(
+                    world.store.gets()[reads..],
+                    [Key::Task(lease.task)],
+                    "a proposal makes one RecordStore::get, of its lease's task key, and no other"
+                );
+                assert_eq!(*locked(&rig.blobs.gets), gets, "a proposal reads no blob");
+                let fenced = [Err(CommitError::Fenced(lease.task))];
+                let want: &[_] = if answer == Err(KernelError::LeaseLost) {
+                    &fenced
+                } else {
+                    &[]
+                };
+                assert_eq!(
+                    world.store.commit_attempts()[tries..],
+                    *want,
+                    "a proposal attempts no commit but a stale lease's one fence, refused"
+                );
+                answer
             };
             let payload = |target: &Key| format!("widen {target:?} {}", world.draw()).into_bytes();
             let stale_payload = payload(&Key::Scope(rig.scope));
@@ -2533,15 +2774,21 @@ mod acceptance {
                     "{row}: the proposal puts no blob in any compartment"
                 );
             };
-            let call = || propose(&stale, Key::Scope(rig.scope), stale_payload);
-            assert_refused(
-                observer,
-                caller,
-                &rig.destination,
-                KernelError::LeaseLost,
-                call,
-            );
-            blobless("a stale lease");
+            let target = Key::Scope(rig.scope);
+            let stale_proposal = || {
+                let call = || propose(&stale, target.clone(), stale_payload.clone());
+                assert_refused(
+                    observer,
+                    caller,
+                    &rig.destination,
+                    KernelError::LeaseLost,
+                    call,
+                );
+                blobless("a stale lease");
+            };
+            stale_proposal();
+            rig.put(rig.row(&target).into_record());
+            stale_proposal();
 
             let trace = world.trace_of(task);
             let other = Key::Task(world.clean_task());
@@ -2579,6 +2826,8 @@ mod acceptance {
                 let reads = world.store.reads(&target);
                 let call = || propose(&lease, target.clone(), bytes.clone());
                 assert_refused(observer, caller, &rig.destination, OVERSIGHT, call);
+                let call = || propose(&holding, target.clone(), bytes.clone());
+                assert_refused(observer, caller, &rig.destination, OVERSIGHT, call);
                 if target != Key::Task(lease.task) {
                     assert_eq!(world.store.reads(&target), reads, "{target:?} is not read");
                 }
@@ -2590,6 +2839,11 @@ mod acceptance {
                 assert_eq!(blob, Ok(None), "{target:?}: the payload is stored nowhere");
                 blobless(&format!("{target:?}"));
             }
+            assert_eq!(
+                world.facts(holding.task),
+                (true, true),
+                "the second proposer of each target holds both facts"
+            );
             let fill = u8::try_from(world.draw() % 251).unwrap();
             for bytes in [Vec::new(), vec![fill; 70_000]] {
                 let call = || propose(&lease, Key::Scope(rig.scope), bytes.clone());

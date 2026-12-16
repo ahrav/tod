@@ -1326,12 +1326,15 @@ mod acceptance {
             let sampled = kernel_of(&rig, hooked.clone(), sharing);
             let watch = rig.worker_store();
             hooked.before_read(move || watch.set(at(deadline)));
+            let reads = hooked.clock_reads();
             let work = quiet(&rig, hooked.records(), || sampled.next_work(limit(64)));
+            let reads = hooked.clock_reads() - reads;
             assert_eq!(
                 hooked.ran().before_read,
                 1,
                 "{run}: the clock moved inside the poll"
             );
+            assert_eq!(reads, 1, "{run}: the poll reads the store's clock once");
             assert_eq!(
                 work,
                 Ok(Work {
@@ -2123,6 +2126,7 @@ mod acceptance {
         /// commit conflicts on the task's key and its next plan reads the open waits again. Where the
         /// registration stores its wait `Open`, the finish is refused `IllegalTransition` and the task stays
         /// `Running`; where a pending completion stores the wait `Completed`, the finish commits `Done`.
+        /// In both inputs the hook sees the task record from the lease check at `version + 1`.
         #[test]
         fn a_registration_behind_a_finish_leaves_no_done_task_beside_an_open_wait() {
             let seed = tod_seed();
@@ -2155,9 +2159,17 @@ mod acceptance {
                     rig.take_in(arrival("completion").with_correlation_id(correlation));
                 }
                 let (peer, held, label) = (rig.other_worker(), lease.clone(), run.clone());
+                let (as_read, version) = rig.task(lease.task);
+                let watch = rig.worker_store();
                 hooked.after_read(move || {
                     let registered = peer.register_wait(&held, wait_on(correlation, deadline));
                     assert_eq!(registered, Ok(stored), "{label}: the registration's answer");
+                    let row = watch.get(&Key::Task(held.task));
+                    assert_eq!(
+                        row,
+                        Ok(Some(Versioned::new(Record::Task(as_read), version + 1))),
+                        "{label}: the registration put the task's row as its lease check read it"
+                    );
                 });
                 let (from, reads) = (hooked.commit_attempts().len(), hooked.wait_limits().len());
                 let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
@@ -2781,6 +2793,8 @@ mod acceptance {
 
         /// After a settlement sets `woken`, a claim, a renewal, or a `read` fact commit writes the task row
         /// and preserves `woken`. The next park leaves the task `Pending`.
+        /// A registration whose pending completion stores the new wait as `Completed` increments the task row's
+        /// version by one and preserves the task record, including `woken`.
         #[test]
         fn a_commit_between_a_settlement_and_a_park_carries_the_bit() {
             let seed = tod_seed();
@@ -2832,6 +2846,17 @@ mod acceptance {
                 );
                 fx.parks_pending(&rig.kernel, &lease, bare_park(), &run);
             }
+            let run = format!("{CARRIED} at TOD_SEED={seed}, Registration");
+            let fx = Parker::new(offset);
+            let (set, version) = fx.woken(&run);
+            let (correlation, far) = (fx.rig.correlation(), fx.claimed + LEASE_TERM_MS);
+            let completion = arrival("registered").with_correlation_id(correlation);
+            fx.rig.take_in(completion);
+            let request = wait_on(correlation, far);
+            let stored = fx.rig.kernel.register_wait(&fx.lease, request);
+            assert_eq!(stored, Ok(WaitState::Completed), "{run}: the registration");
+            let row = fx.rig.task(fx.lease.task);
+            assert_eq!(row, (set, version + 1), "{run}: the row kept its bit");
         }
 
         const HELD: &str = "acceptance::p3::a_woken_park_stores_pending_whatever_its_step_holds";
