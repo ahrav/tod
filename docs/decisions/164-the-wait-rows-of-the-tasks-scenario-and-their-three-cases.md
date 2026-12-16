@@ -51,7 +51,9 @@ once a row, and reports `duplicate` where the wait's store version moved.
 **The three cases** follow decision 11 of issue 17. `sim::i3::` runs two to three slots over wait rows alone,
 with drawn crashes and no episode. `sim::i6::two_workers_crash_one_other_finishes` runs exactly two slots over
 mixed rows with drawn crashes and episode 3. `sim::i6::stale_holder_is_fenced_inside_a_verb` runs exactly two
-slots over mixed rows registered and requested ahead, a cancel set of one, no drawn crash and episode 2.
+slots over mixed rows registered and requested ahead, a cancel set of one, no drawn crash and episode 2. The
+three wait profiles draw no pair of goal-serving tasks, and apart from the stale-holder case's cancel set of one
+they draw no cancel set.
 
 **Witness counters of the wait rows**, counted at the outcome through the slot context:
 
