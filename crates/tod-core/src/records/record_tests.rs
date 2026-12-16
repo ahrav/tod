@@ -1,13 +1,14 @@
 use super::{
     Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
-    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, GoalVersion,
-    Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion,
-    Note, NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position,
-    Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves,
-    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
-    TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    CompartmentId, Component, ComponentName, ComponentVersion, Connection, ConnectionId,
+    ConnectionState, ContentHash, CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey,
+    DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FaultClass,
+    FaultCode, FencingToken, GoalVersion, Hold, InstructionVersion, IntakeFailure, Key, Link,
+    LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation, OperationId, OperationState,
+    Origin, Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
+    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait,
+    WaitState, WorkerId,
 };
 use crate::port_error::{PortError, PortErrorKind};
 
@@ -646,6 +647,8 @@ fn keys_order_by_kind_then_identity() {
         Key::Claim(ClaimId::mint(late, 0).unwrap()),
         Key::SourceCursor(SourceId::new("zz").unwrap()),
         Key::Note(NoteId::mint(at(0), 0).unwrap()),
+        Key::Spend(ScopeId::mint(late, u128::MAX).unwrap()),
+        Key::Connection(ConnectionId::new("a").unwrap()),
     ];
     for (i, earlier) in in_kind_order.iter().enumerate() {
         for later in &in_kind_order[i + 1..] {
@@ -692,7 +695,14 @@ fn records_and_key_derive_debug_clone_and_eq() {
     derives::<Claim>();
     derives::<SourceCursor>();
     derives::<Note>();
+    derives::<Connection>();
     derives::<Key>();
+}
+
+#[test]
+fn connection_state_derives_as_its_sibling_states_do() {
+    fn derives<T: core::fmt::Debug + Copy + Eq + core::hash::Hash>() {}
+    derives::<ConnectionState>();
 }
 
 #[test]
@@ -721,7 +731,7 @@ fn spend_builds_empty_and_full() {
 }
 
 #[test]
-fn spend_key_sorts_last_and_derives() {
+fn spend_key_sorts_after_note_and_derives() {
     fn derives<T: core::fmt::Debug + Clone + Eq>() {}
     derives::<Spend>();
     derives::<Hold>();

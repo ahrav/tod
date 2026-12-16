@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
-use tod_core::ports::sandbox::{COMMAND_V1, JobLog, Sandbox};
+use tod_core::ports::sandbox::{COMMAND_V1, JobLog, Presence, Sandbox};
 use tod_core::records::{CorrelationId, Key, Timestamp};
 use tod_core::run::{MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::ToolRequest;
@@ -351,11 +351,15 @@ mod acceptance {
             let cut = first + maxes[1] as usize;
             let pages = [
                 (&body[..first], first),
-                (&body[first..first], first),
                 (&body[first..cut], cut),
                 (&body[cut..], body.len()),
             ];
-            let replies = answers(&runner, run);
+            let mut replies = answers(&runner, run);
+            assert_eq!(
+                replies.remove(2),
+                RunReply::Presence(Presence::Live),
+                "a read whose max is 0 answers the job's presence"
+            );
             let (reads, refused) = replies[1..].split_at(pages.len());
             assert_pages(job, reads, &pages);
             assert_eq!(

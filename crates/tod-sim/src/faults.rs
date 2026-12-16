@@ -1,10 +1,9 @@
 //! The fault plan of a run as a pure value: the cohort, the fault rate, the clock instants and the aimed episodes.
 //!
-//! At each port call of a live slot the engine passes a `CallContext` to `FaultPlan::at_call` and applies the
-//! `Answer` in its fixed order: the clock move, the nested step, the grant. At the top frame, between two steps
-//! of the loop, it applies `FaultPlan::between_steps`, and at each fill the slot's clock takes
-//! `FaultPlan::fill_offset`. The plan reads no store: each value it reads stands in its context, and each of its
-//! decisions stands in a `Choice` that the engine writes to the trace.
+//! The engine applies the clock move, runs the nested step, then uses the grant. A nested failure ends this
+//! sequence before the wrapper receives the selected grant. Between steps, `FaultPlan::between_steps` supplies
+//! refills and clock moves. Each fill takes its clock offset from `FaultPlan::fill_offset`. The plan reads its
+//! inputs from `CallContext` and records its decisions as `Choice` values for the trace.
 
 use std::collections::BTreeSet;
 
@@ -12,9 +11,9 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::records::{FencingToken, TaskId, Timestamp};
 use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
-use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
+use crate::ports::{Call, Grant, Method, Outcome, SlotId, Verb};
 use crate::report::Word;
-use crate::seed::{below, cohort, episode_digit};
+use crate::seed::{below, cohort, episode_digit, index};
 
 /// At most this many crashes land in a run, an episode's crash among them.
 pub const MAX_CRASHES: u32 = 3;
@@ -98,19 +97,7 @@ const OFFSETS: [i64; 5] = [0, -SKEW_NEAR_MS, SKEW_NEAR_MS, -SKEW_FAR_MS, SKEW_FA
 pub enum FencedVerb {
     RegisterWait,
     RequestEffect,
-    /// The commit that moves the operation from `Intended`.
     Dispatch,
-}
-
-impl FencedVerb {
-    const fn holds(self, verb: Option<&Verb>) -> bool {
-        matches!(
-            (self, verb),
-            (Self::RegisterWait, Some(Verb::RegisterWait(_)))
-                | (Self::RequestEffect, Some(Verb::RequestEffect(_)))
-                | (Self::Dispatch, Some(Verb::Dispatch(_)))
-        )
-    }
 }
 
 /// The four aimed episodes. Each fires once, at the first occurrence of its trigger, in every cohort but 0, and
@@ -172,6 +159,18 @@ pub struct Profile {
     pub all_words: bool,
 }
 
+impl Profile {
+    /// The words a run at `seed` enables: all five under `all_words`, else the cohort's.
+    #[must_use]
+    pub fn words(&self, seed: u64) -> &'static [Word] {
+        if self.all_words {
+            &ALL_WORDS
+        } else {
+            COHORTS[usize::from(cohort(seed))]
+        }
+    }
+}
+
 /// The lease of the verb in flight, with the stored values of its task as the engine read them before the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Holder<'a> {
@@ -204,8 +203,9 @@ pub struct CallContext<'a> {
     pub holder: Option<Holder<'a>>,
     /// The workload plan cancels the task of the verb in flight.
     pub cancel_planned: bool,
-    /// The call is a commit of `dispatch` that moves its operation from `Intended`.
-    pub from_intended: bool,
+    /// The fenced verb in flight whose defining write the call makes for the lease's task, as
+    /// `engine::witness::defines` reads the call against the store ahead of it.
+    pub defines: Option<FencedVerb>,
     /// The slots with a frame on the stack, outermost first; the calling slot's is the last.
     pub stack: &'a [SlotId],
     /// The store clock's reading.
@@ -270,11 +270,10 @@ const fn packed(status: u64, payload: u64) -> u64 {
     (status << 48) | (payload & 0xffff_ffff_ffff)
 }
 
-fn index(value: u64) -> usize {
-    usize::try_from(value).expect("a draw below a small bound fits in usize")
-}
-
-fn slot_id(index: usize) -> SlotId {
+/// # Panics
+///
+/// Where `index` does not fit in `u16`.
+pub(crate) fn slot_id(index: usize) -> SlotId {
     SlotId(u16::try_from(index).expect("a plan holds at most u16::MAX slots"))
 }
 
@@ -328,11 +327,7 @@ impl FaultPlan {
         let listed = profile.episodes.iter().all(|n| (1..=4).contains(n));
         assert!(listed, "a profile lists episodes 1 to 4 alone");
         let cohort = cohort(seed);
-        let words = if profile.all_words {
-            &ALL_WORDS[..]
-        } else {
-            COHORTS[usize::from(cohort)]
-        };
+        let words = profile.words(seed);
         let episode = Episode::of_digit(episode_digit(seed))
             .filter(|episode| cohort != 0 && profile.episodes.contains(&episode.number()));
         let rate = RATE_DENOMINATORS[index(below(&fault, width(RATE_DENOMINATORS.len())))];
@@ -385,8 +380,8 @@ impl FaultPlan {
     }
 
     /// Records a word whose fault, or whose role action, changed an event: the engine passes each word a role
-    /// step reports, and `Word::Reorder` for an ordered nested step, `Order::Step` or `Order::Claim`, that
-    /// changed one.
+    /// step reports, `Word::Reorder` for an ordered nested step, `Order::Step` or `Order::Claim`, that changed
+    /// one, and `Word::Duplicate` for an applied `intake` commit whose consumed deliveries repeat a key.
     pub fn land(&mut self, word: Word) {
         self.landed.insert(word);
     }
@@ -418,6 +413,12 @@ impl FaultPlan {
     ///
     /// Where the calling slot is outside the plan or dead, or the stack does not end with it.
     pub fn at_call(&mut self, ctx: &CallContext<'_>) -> Answer {
+        let answer = self.choose(ctx);
+        self.use_grant(ctx.slot, ctx.call.method, answer.grant);
+        answer
+    }
+
+    pub(crate) fn choose(&mut self, ctx: &CallContext<'_>) -> Answer {
         let live = self.slots.get(usize::from(ctx.slot.0)) == Some(&Life::Live);
         assert!(
             live && ctx.stack.last() == Some(&ctx.slot),
@@ -448,22 +449,26 @@ impl FaultPlan {
         let (order, order_value) = self.drawn_order(ctx, order_draw);
         let (grant, grant_value) = self.drawn_grant(ctx, grant_draw);
         self.record_call(slot, [clock_value, order_value, grant_value], clock);
-        match grant {
-            Grant::Crash => {
-                let steps = below(&self.fault, REFILL_STEPS).saturating_add(1);
-                self.kill(ctx.slot, Some(steps));
-            }
-            Grant::FailBefore => self.land(Word::Delay),
-            Grant::ApplyAndFail if ctx.call.method == Method::Commit => {
-                self.pending[usize::from(ctx.slot.0)] = true;
-            }
-            Grant::ApplyAndFail => self.land(Word::Duplicate),
-            Grant::Proceed => {}
+        if grant == Grant::Crash {
+            let steps = below(&self.fault, REFILL_STEPS).saturating_add(1);
+            self.kill(ctx.slot, Some(steps));
         }
         Answer {
             clock,
             order,
             grant,
+        }
+    }
+
+    pub(crate) fn use_grant(&mut self, slot: SlotId, method: Method, grant: Grant) {
+        match grant {
+            Grant::FailBefore => self.land(Word::Delay),
+            Grant::ApplyAndFail if method == Method::Commit => {
+                self.pending[usize::from(slot.0)] = true
+            }
+            Grant::ApplyAndFail => self.land(Word::Duplicate),
+            Grant::Crash => self.land(Word::Crash),
+            Grant::Proceed => {}
         }
     }
 
@@ -482,10 +487,11 @@ impl FaultPlan {
     }
 
     /// The refills and clock moves due before the loop's next step, given which slots have nothing enabled
-    /// (index `n` for slot `n`; a missing entry, and the entry of a slot this call refills, read as not idle). The engine calls it once between two steps of the loop, and each call counts one step
-    /// of every drawn refill delay: a delay of `n` refills the slot at the `n`-th call. Timed refills come first,
-    /// in slot order. Episode 3 then refills its slot and moves the store clock one millisecond past the stored
-    /// expiry, once every other live slot idles.
+    /// (index `n` for slot `n`; a missing entry, and the entry of a slot this call refills, read as not idle).
+    /// The engine calls it once between two steps of the loop, and each call counts one step of every drawn
+    /// refill delay: a delay of `n` refills the slot at the `n`-th call. Timed refills come first, in slot order.
+    /// Episode 3 then refills its slot and moves the store clock one millisecond past the stored expiry, once
+    /// every other live slot idles.
     pub fn between_steps(&mut self, now: Timestamp, idle: &[bool]) -> Vec<Between> {
         let mut acts = Vec::new();
         self.quiet = None;
@@ -580,13 +586,8 @@ impl FaultPlan {
             Episode::StaleHolder(verb) => {
                 let holder = ctx.holder.filter(Holder::fence_holds)?;
                 let other = self.other(ctx.slot)?;
-                let met = method == Method::Commit
-                    && verb.holds(ctx.verb)
-                    && (verb != FencedVerb::Dispatch || ctx.from_intended);
-                let writes = !matches!(&ctx.call.keys, Keys::Puts(puts) if puts.is_empty());
                 const LAST_CLAIM_MS: u64 = u64::MAX - LEASE_TERM_MS - 1;
-                if !met
-                    || !writes
+                if ctx.defines != Some(verb)
                     || !self.may_nest(ctx, other)
                     || holder.lease.token.get() >= u64::MAX - 1
                     || holder.stored_expiry.as_millis() >= LAST_CLAIM_MS
@@ -615,7 +616,6 @@ impl FaultPlan {
                 if method != Method::Deliver || !dispatch || !ctx.cancel_planned {
                     return None;
                 }
-                self.land(Word::Duplicate);
                 answer.grant = Grant::ApplyAndFail;
             }
         }
@@ -695,11 +695,11 @@ impl FaultPlan {
         ctx.stack.len() < MAX_DEPTH && !ctx.stack.contains(&target) && !self.is_dead(target)
     }
 
-    /// Marks the slot dead before any nested step of the call runs, so the next crash counts it.
+    /// `kill` counts the crash and marks the slot dead before any nested step runs. `use_grant` lands the crash's
+    /// word.
     fn kill(&mut self, slot: SlotId, refill_in: Option<u64>) {
         self.crashes = self.crashes.saturating_add(1);
         self.slots[usize::from(slot.0)] = Life::Dead(refill_in);
-        self.land(Word::Crash);
         if let Some(steps) = refill_in {
             self.record(KIND_REFILL_DELAY, Some(slot), steps);
         }
@@ -761,12 +761,14 @@ fn later(base: Timestamp, add: u64, now: Timestamp) -> Option<Timestamp> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
+    use tod_core::ports::record_store::{Expect, Record, Versioned};
     use tod_core::records::{
-        CompartmentId, CorrelationId, DestinationId, EffectKind, EventId, FencingToken,
-        OperationId, ScopeId, Serves, SourceId, TaskId, Timestamp,
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
+        FencingToken, Operation, OperationId, OperationState, ScopeId, Serves, SourceId, Task,
+        TaskId, Timestamp, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{LEASE_TERM_MS, Lease, Settlement};
 
@@ -776,7 +778,8 @@ mod tests {
         KIND_STEP_CLOCK, MAX_CLOCK_OFFSET_MS, MAX_CRASHES, Order, Profile, QUIET, SKEW_FAR_MS,
         SKEW_NEAR_MS, UNCHANGED, index, packed,
     };
-    use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
+    use crate::engine::witness::defines as defines_of;
+    use crate::ports::{Call, Grant, Keys, Method, OperationPut, Outcome, SlotId, Verb, WaitPut};
     use crate::report::Word;
     use crate::seed::Streams;
     use crate::seed::below;
@@ -879,6 +882,7 @@ mod tests {
 
     fn commit_step() -> Verb {
         Verb::CommitStep {
+            then: tod_core::verbs::StepEnd::Continue,
             handled: Vec::new(),
             waits: Vec::new(),
             destinations: Vec::new(),
@@ -907,8 +911,9 @@ mod tests {
         }
     }
 
-    /// One value of each verb, at the index `ordinal` gives it.
-    fn verbs() -> [Verb; 12] {
+    /// One value of each verb, at the index `ordinal` gives it. The fault plan's tests compare these values with
+    /// their own builders, and the slot's fencing table test in `slot::tests` takes them as its verbs.
+    pub(crate) fn verbs() -> [Verb; 12] {
         let source = SourceId::new("ci").expect("a valid source id");
         let event = EventId::mint(at(1), 7).expect("a time inside the id range");
         let wait = CorrelationId::mint(at(1), 9).expect("a time inside the id range");
@@ -944,21 +949,81 @@ mod tests {
         cancelled: bool,
         first_holder: bool,
         cancel_planned: bool,
+        /// Under `dispatch`, the store holds the marked operation as `Intended` for `task()` at version 1.
         from_intended: bool,
+        /// The store holds no wait.
+        wait_absent: bool,
         stack: Vec<SlotId>,
         now: Timestamp,
         instants: Vec<Timestamp>,
         stored_expiry: Timestamp,
     }
 
+    fn tracker() -> DestinationId {
+        DestinationId::new("tracker").expect("a valid destination id")
+    }
+
+    /// A put of `operation()` under `expect` that proposes `state` for `task` at `to`.
+    fn proposed(
+        task: TaskId,
+        state: OperationState,
+        to: DestinationId,
+        expect: Expect,
+    ) -> OperationPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
+        OperationPut {
+            id: operation(),
+            task,
+            compartment: CompartmentId::of(scope),
+            state,
+            destination: to,
+            expect,
+        }
+    }
+
+    /// A put that creates the wait `id` as `Open` for `task()`.
+    fn created(id: CorrelationId) -> WaitPut {
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
+        WaitPut {
+            id,
+            task: task(),
+            compartment: CompartmentId::of(scope),
+            state: WaitState::Open,
+            expect: Expect::Absent,
+        }
+    }
+
     impl Site {
+        /// A commit under `register_wait` creates the marked wait as `Open` for `task()` while the store holds
+        /// none. A commit under `request_effect` creates `operation()` of `task()` as `Intended` at the marked
+        /// destination. A commit under `dispatch` proposes `Dispatched` for the marked operation of `task()` at
+        /// version 1. Every other call names no key.
         fn new(slot: u16, method: Method, verb: Option<Verb>) -> Self {
+            let mut call = Call::plain(method);
+            let mut wait_absent = false;
+            match &verb {
+                Some(Verb::RegisterWait(wait)) if method == Method::Commit => {
+                    call.keys = Keys::Puts(vec![Key::Wait(*wait)]);
+                    call.waits = vec![created(*wait)];
+                    wait_absent = true;
+                }
+                Some(Verb::RequestEffect(to)) if method == Method::Commit => {
+                    call.keys = Keys::Puts(vec![Key::Operation(operation())]);
+                    let intent =
+                        proposed(task(), OperationState::Intended, to.clone(), Expect::Absent);
+                    call.operations = vec![intent];
+                }
+                Some(Verb::Dispatch(id)) if method == Method::Commit => {
+                    call.keys = Keys::Puts(vec![Key::Operation(*id)]);
+                    let state = OperationState::Dispatched;
+                    let sent = proposed(task(), state, tracker(), Expect::Version(1));
+                    call.operations = vec![OperationPut { id: *id, ..sent }];
+                }
+                _ => {}
+            }
             Self {
                 slot: SlotId(slot),
-                call: Call {
-                    method,
-                    keys: Keys::None,
-                },
+                call,
                 verb,
                 lease: None,
                 stored_token: None,
@@ -966,6 +1031,7 @@ mod tests {
                 first_holder: false,
                 cancel_planned: false,
                 from_intended: false,
+                wait_absent,
                 stack: vec![SlotId(slot)],
                 now: at(NOW),
                 instants: Vec::new(),
@@ -980,7 +1046,40 @@ mod tests {
             self
         }
 
+        /// The store as the site's flags state it, for `engine::witness::defines`.
+        fn stored(&self, key: &Key) -> Option<Versioned> {
+            let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
+            let compartment = CompartmentId::of(scope);
+            let record = match (key, &self.verb) {
+                (Key::Task(id), _) if *id == task() => {
+                    Record::Task(Task::new(*id, Serves::Goal, scope, compartment, at(1)))
+                }
+                (Key::Operation(id), Some(Verb::Dispatch(_))) if self.from_intended => {
+                    let payload = ContentHash::of(b"payload");
+                    let (task, to) = (task(), tracker());
+                    let held = Operation::new(*id, task, payload, to, scope, compartment, at(1));
+                    Record::Operation(held)
+                }
+                (Key::Wait(id), _) if !self.wait_absent => Record::Wait(Wait::new(
+                    *id,
+                    task(),
+                    Trigger::CompletionEvent,
+                    at(EXPIRY),
+                    CancelRule::WithTask,
+                    scope,
+                    compartment,
+                    at(1),
+                )),
+                _ => return None,
+            };
+            Some(Versioned::new(record, 1))
+        }
+
         fn ctx(&self) -> CallContext<'_> {
+            let defines = self.verb.as_ref().zip(self.lease.as_ref());
+            let defines = defines.and_then(|(verb, lease)| {
+                defines_of(verb, lease, &self.call, &|key| self.stored(key), false)
+            });
             let holder = self.lease.as_ref().map(|lease| Holder {
                 lease,
                 stored_token: self.stored_token,
@@ -994,7 +1093,7 @@ mod tests {
                 verb: self.verb.as_ref(),
                 holder,
                 cancel_planned: self.cancel_planned,
-                from_intended: self.from_intended,
+                defines,
                 stack: &self.stack,
                 now: self.now,
                 instants: &self.instants,
@@ -1510,6 +1609,7 @@ mod tests {
                 let mut built = plan(seed(cohort, digit, 0), 2, &EPISODES);
                 let mut empty = site(NOW, EXPIRY, 1);
                 empty.call.keys = Keys::Puts(Vec::new());
+                (empty.call.waits, empty.call.operations) = (Vec::new(), Vec::new());
                 for decoy in [
                     empty,
                     site(NOW, EXPIRY, max),
@@ -1526,6 +1626,80 @@ mod tests {
                 assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
                 assert_eq!(answer.clock, Some(at(last_claim)));
             }
+        }
+    }
+
+    #[test]
+    fn episode_2_passes_a_commit_that_puts_another_record_than_the_one_its_verb_names() {
+        let put = |task, state, to| proposed(task, state, to, Expect::Absent);
+        let mail = DestinationId::new("mail").expect("a valid destination id");
+        let other_wait = CorrelationId::mint(at(1), 10).expect("a time inside the id range");
+        let cursor = Key::SourceCursor(SourceId::new("ci").expect("a valid source id"));
+        let intent = Key::Operation(operation());
+        let other_task = TaskId::mint(at(1), 3).expect("a time inside the id range");
+        assert_ne!(other_task, task());
+        for cohort in 1..8 {
+            let mut built = plan(seed(cohort, 2, 0), 2, &EPISODES);
+            for (puts, waits) in [
+                (vec![cursor.clone()], Vec::new()),
+                (vec![Key::Task(task())], Vec::new()),
+                (
+                    vec![Key::Wait(other_wait), intent.clone()],
+                    vec![created(other_wait)],
+                ),
+            ] {
+                let mut decoy = Site::new(0, Method::Commit, Some(register())).leased(1);
+                decoy.call.keys = Keys::Puts(puts);
+                decoy.call.waits = waits;
+                assert_eq!(fires_last(&mut built, &[decoy]), None, "cohort {cohort}");
+            }
+            let mut rewrite = Site::new(0, Method::Commit, Some(register())).leased(1);
+            rewrite.wait_absent = false;
+            assert_eq!(
+                fires_last(&mut built, &[rewrite]),
+                None,
+                "cohort {cohort}: a put of the marked wait over a stored one"
+            );
+            let marked = Site::new(0, Method::Commit, Some(register())).leased(1);
+            let answer = fires_last(&mut built, &[marked]).expect("the marked wait's put fires");
+            assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
+
+            let mut built = plan(seed(cohort, 3, 0), 2, &EPISODES);
+            let site = |puts: Vec<Key>, operations| {
+                let mut site = Site::new(0, Method::Commit, Some(request())).leased(1);
+                site.call.keys = Keys::Puts(puts);
+                site.call.operations = operations;
+                site
+            };
+            let both = || vec![Key::Task(task()), intent.clone()];
+            for decoy in [
+                site(vec![cursor.clone()], Vec::new()),
+                site(vec![Key::Task(task())], Vec::new()),
+                site(
+                    both(),
+                    vec![put(task(), OperationState::Intended, mail.clone())],
+                ),
+                site(
+                    both(),
+                    vec![put(task(), OperationState::Dispatched, tracker())],
+                ),
+                site(
+                    both(),
+                    vec![put(other_task, OperationState::Intended, tracker())],
+                ),
+            ] {
+                assert_eq!(fires_last(&mut built, &[decoy]), None, "cohort {cohort}");
+            }
+            let marked = site(
+                both(),
+                vec![
+                    put(task(), OperationState::Dispatched, mail.clone()),
+                    put(other_task, OperationState::Intended, tracker()),
+                    put(task(), OperationState::Intended, tracker()),
+                ],
+            );
+            let answer = fires_last(&mut built, &[marked]).expect("the intent's put fires");
+            assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
         }
     }
 

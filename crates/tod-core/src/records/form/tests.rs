@@ -4,14 +4,15 @@ use crate::ports::record_store::{Record, RecordKind};
 use crate::records::text::tests::HIDDEN;
 use crate::records::{
     Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
-    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, GoalVersion,
-    Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion,
-    Note, NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position,
-    Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves,
-    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
-    TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    CompartmentId, Component, ComponentName, ComponentVersion, Connection, ConnectionId,
+    ConnectionState, ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost,
+    CredentialRef, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId,
+    EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, GoalVersion, Hold,
+    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
+    NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position, Purpose,
+    Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor,
+    SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
+    Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 
 pub(in crate::records) fn hex(text: &str) -> Vec<u8> {
@@ -282,6 +283,14 @@ fn full(kind: RecordKind) -> Record {
                 Hold::new(other_correlation(), Cost::from_billionths(7), at(601)),
             ];
         }
+        Record::Connection(connection) => {
+            connection.definition = Some(hash(0x90));
+            connection.credentials = vec![
+                text(CredentialRef::new, "tracker-token"),
+                text(CredentialRef::new, "intake-key"),
+            ];
+            connection.state = ConnectionState::Admitted;
+        }
     }
     record
 }
@@ -388,6 +397,15 @@ fn plain(kind: RecordKind) -> Record {
             created,
         )),
         RecordKind::Spend => Record::Spend(Spend::new(scope, compartment, created)),
+        RecordKind::Connection => Record::Connection(Connection::new(
+            text(ConnectionId::new, "intake"),
+            text(ConnectorName::new, "intake-spool"),
+            text(ConnectorVersion::new, "1"),
+            hash(0x80),
+            scope,
+            compartment,
+            created,
+        )),
     }
 }
 
@@ -512,6 +530,14 @@ goldens! {
     spend_full: Spend, full, "010902436f7272656c6174696f6e203030303805d804436f7272656c6174696f\
         6e203030313807d90453636f70652069642030303030303031436f6d70617274\
         6d656e742030303033c80101";
+    connection_plain: Connection, plain, "0106696e74616b650c696e74616b652d73706f6f6c0131808182838485868788\
+        898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f00000053636f706520\
+        69642030303030303031436f6d706172746d656e742030303033c80101";
+    connection_full: Connection, full, "0106696e74616b650c696e74616b652d73706f6f6c0131808182838485868788\
+        898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f019091929394959697\
+        98999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf020d747261636b65\
+        722d746f6b656e0a696e74616b652d6b65790153636f70652069642030303030\
+        303031436f6d706172746d656e742030303033c80101";
 }
 
 pub(in crate::records) const LEVEL_1_GOLDENS: [(RecordKind, &str, &str); 4] = [
@@ -812,9 +838,10 @@ fn a_level_1_event_body_at_the_bound_reads_and_its_record_is_too_large() {
 fn every_shape_of_every_kind_has_a_golden() {
     assert_eq!(
         GOLDENS.len(),
-        21 - 4 + 4 + 2,
+        21 - 4 + 4 + 2 + 2,
         "the 21 goldens of the eleven kinds before Spend, the four level 1 goldens of Event and TraceEntry \
-         moved to the frozen reader's table, their four level 2 goldens, and the two goldens of Spend"
+         moved to the frozen reader's table, their four level 2 goldens, the two goldens of Spend and the \
+         two of Connection"
     );
     for kind in RecordKind::ALL {
         let shapes: Vec<&str> = GOLDENS
@@ -1136,6 +1163,13 @@ variants!(key_variants: Key {
     Key::SourceCursor(text(SourceId::new, "ci")) => Key::SourceCursor(_) => "09026369",
     Key::Note(note_id()) => Key::Note(_) => "0a4e6f7465206964203030303030303136",
     Key::Spend(scope_id()) => Key::Spend(_) => "0b53636f70652069642030303030303031",
+    Key::Connection(text(ConnectionId::new, "intake")) => Key::Connection(_) => "0c06696e74616b65",
+});
+variants!(connection_state_variants: ConnectionState {
+    ConnectionState::Proposed => ConnectionState::Proposed => "00",
+    ConnectionState::Admitted => ConnectionState::Admitted => "01",
+    ConnectionState::Suspended => ConnectionState::Suspended => "02",
+    ConnectionState::Revoked => ConnectionState::Revoked => "03",
 });
 
 #[test]
@@ -1153,6 +1187,7 @@ fn kind_codes_are_the_fixed_table() {
         (RecordKind::SourceCursor, 10),
         (RecordKind::Note, 11),
         (RecordKind::Spend, 12),
+        (RecordKind::Connection, 13),
     ];
     assert_eq!(codes.map(|(kind, _)| kind), RecordKind::ALL);
     for (kind, code) in codes {
@@ -1178,12 +1213,34 @@ fn key_bytes_of_each_kind() {
         (RecordKind::SourceCursor, "6369"),
         (RecordKind::Note, "4e6f7465206964203030303030303136"),
         (RecordKind::Spend, "53636f70652069642030303030303031"),
+        (RecordKind::Connection, "696e74616b65"),
     ];
     assert_eq!(goldens.map(|(kind, _)| kind), RecordKind::ALL);
     for (kind, golden) in goldens {
         let key = plain(kind).key();
         assert_eq!(key.to_bytes(), hex(golden), "{kind:?}");
         assert_eq!(Key::from_bytes(kind, &hex(golden)), Ok(key));
+    }
+}
+
+#[test]
+fn connection_key_bytes_are_a_label() {
+    let kind = RecordKind::Connection;
+    let refused = || Err(FormError::NotAKey(kind));
+    let longest = "a".repeat(64);
+    let over = "a".repeat(65);
+    let given: [(&[u8], Result<Key, FormError>); 5] = [
+        (
+            longest.as_bytes(),
+            Ok(Key::Connection(text(ConnectionId::new, &longest))),
+        ),
+        (b"", refused()),
+        (over.as_bytes(), refused()),
+        (b"Intake", refused()),
+        (b"intake\xff", refused()),
+    ];
+    for (bytes, expected) in given {
+        assert_eq!(Key::from_bytes(kind, bytes), expected, "{bytes:02x?}");
     }
 }
 
@@ -1335,6 +1392,7 @@ impl Draws {
             RecordKind::SourceCursor => {
                 Key::SourceCursor(self.text(SourceId::MAX_LEN, SourceId::new))
             }
+            RecordKind::Connection => Key::Connection(self.label(ConnectionId::new)),
             kind => minted_key(kind, self.bytes()),
         }
     }
@@ -1576,6 +1634,24 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
             created_at: created,
             schema_version: version,
         }),
+        RecordKind::Connection => Record::Connection(Connection {
+            id: d.label(ConnectionId::new),
+            connector: d.label(ConnectorName::new),
+            connector_version: d.label(ConnectorVersion::new),
+            manifest: d.hash(),
+            definition: set(0).then(|| d.hash()),
+            credentials: d.list(|d| d.label(CredentialRef::new)),
+            state: d.pick(&[
+                ConnectionState::Proposed,
+                ConnectionState::Admitted,
+                ConnectionState::Suspended,
+                ConnectionState::Revoked,
+            ]),
+            scope,
+            compartment,
+            created_at: created,
+            schema_version: version,
+        }),
     }
 }
 
@@ -1779,6 +1855,19 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             created_at: _,
             schema_version: _,
         }) => (vec![], vec![holds.len()]),
+        Record::Connection(Connection {
+            id: _,
+            connector: _,
+            connector_version: _,
+            manifest: _,
+            definition,
+            credentials,
+            state: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => (vec![definition.is_some()], vec![credentials.len()]),
     }
 }
 
@@ -1993,7 +2082,7 @@ fn ids_and_hashes_of_one_repeated_byte_keep_their_bytes() {
         assert_eq!(stored(&operation), [fill; 32]);
         for kind in RecordKind::ALL {
             let (raw, key) = match kind {
-                RecordKind::SourceCursor => continue,
+                RecordKind::SourceCursor | RecordKind::Connection => continue,
                 RecordKind::Operation => (vec![fill; 32], Key::Operation(operation)),
                 _ => (vec![fill; 16], minted_key(kind, [fill; 16])),
             };
@@ -2043,6 +2132,9 @@ fn an_option_holding_zero_bytes_stays_set() {
                 ));
                 entry.outcome = Some(Outcome::Completed);
             }
+            Record::Connection(connection) => {
+                connection.definition = Some(hash_of_bytes([0; 32]));
+            }
             // A nonempty text contributes a nonzero length prefix to the optional field's encoding.
             Record::Wait(_)
             | Record::Operation(_)
@@ -2060,9 +2152,9 @@ fn an_option_holding_zero_bytes_stays_set() {
     }
     assert_eq!(
         checked,
-        11 + 7,
-        "the ten optional ids, times and failures, a purpose of one space, and the seven options of a trace \
-         entry"
+        11 + 7 + 1,
+        "the ten optional ids, times and failures, a purpose of one space, the seven options of a trace \
+         entry, and a connection's definition"
     );
 }
 
@@ -2289,6 +2381,7 @@ fn encode_refuses_a_record_off_the_level() {
                 Record::SourceCursor(r) => r.schema_version = schema_version,
                 Record::Note(r) => r.schema_version = schema_version,
                 Record::Spend(r) => r.schema_version = schema_version,
+                Record::Connection(r) => r.schema_version = schema_version,
             }
             assert_eq!(
                 encode(&record),
@@ -2298,7 +2391,7 @@ fn encode_refuses_a_record_off_the_level() {
     }
     assert_eq!(
         RecordKind::ALL.map(|kind| kind.level().get()),
-        [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1]
+        [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1]
     );
 }
 
@@ -2434,7 +2527,10 @@ fn each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte() {
         ComponentName,
         ComponentVersion,
         FaultCode,
-        ConnectionId
+        ConnectionId,
+        ConnectorName,
+        ConnectorVersion,
+        CredentialRef
     );
 }
 
@@ -3016,7 +3112,7 @@ fn minted_key(kind: RecordKind, bytes: [u8; 16]) -> Key {
         RecordKind::Claim => Key::Claim(minted(bytes)),
         RecordKind::Note => Key::Note(minted(bytes)),
         RecordKind::Spend => Key::Spend(minted(bytes)),
-        RecordKind::Operation | RecordKind::SourceCursor => {
+        RecordKind::Operation | RecordKind::SourceCursor | RecordKind::Connection => {
             unreachable!("{kind:?} has no minted id")
         }
     }
@@ -3031,7 +3127,7 @@ fn key_pair(kind: RecordKind, d: &mut Draws) -> [(Key, Vec<u8>); 2] {
     let mut second: [u8; 32] = d.bytes();
     let (from, len) = match kind {
         RecordKind::Operation => (0, 32),
-        RecordKind::SourceCursor => (1, 5),
+        RecordKind::SourceCursor | RecordKind::Connection => (1, 5),
         _ => (0, 16),
     };
     let shared = d.below(len) as usize;
@@ -3049,6 +3145,15 @@ fn key_pair(kind: RecordKind, d: &mut Draws) -> [(Key, Vec<u8>); 2] {
                 .collect();
             let raw = source.as_bytes().to_vec();
             (Key::SourceCursor(text(SourceId::new, &source)), raw)
+        }
+        RecordKind::Connection => {
+            let len = 1 + bytes[0] as usize % 4;
+            let id: String = bytes[1..=len]
+                .iter()
+                .map(|b| ['a', 'b', '-'][*b as usize % 3])
+                .collect();
+            let raw = id.as_bytes().to_vec();
+            (Key::Connection(text(ConnectionId::new, &id)), raw)
         }
         _ => {
             let id: [u8; 16] = bytes[..16].try_into().expect("16 of 32 bytes");
@@ -3070,7 +3175,7 @@ fn key_bytes_sort_as_keys_sort() {
             );
         }
     }
-    let (mut prefix_pairs, mut apart_pairs) = (0, 0);
+    let mut pairs = [RecordKind::SourceCursor, RecordKind::Connection].map(|kind| (kind, 0, 0));
     for seed in SEEDS {
         let mut d = Draws(seed);
         for kind in RecordKind::ALL {
@@ -3090,20 +3195,27 @@ fn key_bytes_sort_as_keys_sort() {
                     "{a:?} {b:?} seed {seed}"
                 );
             }
-            if kind == RecordKind::SourceCursor && left_raw != right_raw {
-                if left_raw.starts_with(&right_raw) || right_raw.starts_with(&left_raw) {
-                    prefix_pairs += 1;
-                } else {
-                    apart_pairs += 1;
+            for (text_kind, prefix_pairs, apart_pairs) in &mut pairs {
+                if kind == *text_kind && left_raw != right_raw {
+                    if left_raw.starts_with(&right_raw) || right_raw.starts_with(&left_raw) {
+                        *prefix_pairs += 1;
+                    } else {
+                        *apart_pairs += 1;
+                    }
                 }
             }
         }
     }
-    assert!(prefix_pairs > 0, "a source a proper prefix of the other");
-    assert!(
-        apart_pairs > 0,
-        "two sources, neither a prefix of the other"
-    );
+    for (kind, prefix_pairs, apart_pairs) in pairs {
+        assert!(
+            prefix_pairs > 0,
+            "a {kind:?} key a proper prefix of the other"
+        );
+        assert!(
+            apart_pairs > 0,
+            "two {kind:?} keys, neither a prefix of the other"
+        );
+    }
 }
 
 /// A source, the same source followed by a NUL and the same source followed by a space are three keys, in that
@@ -3365,7 +3477,8 @@ fn records_keep_the_largest_numbers() {
             | Record::Subject(Subject { created_at, .. })
             | Record::Link(Link { created_at, .. })
             | Record::Claim(Claim { created_at, .. })
-            | Record::Note(Note { created_at, .. }) => {
+            | Record::Note(Note { created_at, .. })
+            | Record::Connection(Connection { created_at, .. }) => {
                 *created_at = largest;
                 1
             }
@@ -3381,6 +3494,12 @@ fn records_keep_the_largest_numbers() {
         };
         records.push((kind, record, fields));
     }
+    let total: usize = records.iter().map(|(_, _, fields)| fields).sum();
+    assert_eq!(
+        total,
+        32 + 1,
+        "the base's 32 largest numbers and a connection's created_at"
+    );
     for (kind, record, fields) in records {
         let body = encode(&record).expect("a record at the level encodes");
         let written = body
@@ -3621,9 +3740,44 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
                 spend.settled = amount;
                 spend.holds = vec![Hold::new(correlation, amount, spend.created_at); 2];
             }
+            Record::Connection(connection) => {
+                connection.connector = text(ConnectorName::new, connection.id.as_str());
+                connection.connector_version = text(ConnectorVersion::new, connection.id.as_str());
+                connection.definition = Some(connection.manifest);
+                connection.credentials = vec![text(CredentialRef::new, connection.id.as_str()); 2];
+            }
         }
         records.push((kind, record));
     }
+    let connection = records
+        .iter()
+        .find_map(|(_, record)| match record {
+            Record::Connection(connection) => Some(connection),
+            _ => None,
+        })
+        .expect("the fixtures hold a connection");
+    let id = connection.id.as_str();
+    assert_eq!(
+        connection.connector.as_str(),
+        id,
+        "the connector holds the id's text"
+    );
+    assert_eq!(
+        connection.connector_version.as_str(),
+        id,
+        "the version holds the id's text"
+    );
+    assert_eq!(
+        connection.definition,
+        Some(connection.manifest),
+        "the definition is the manifest"
+    );
+    let credentials: Vec<&str> = connection
+        .credentials
+        .iter()
+        .map(CredentialRef::as_str)
+        .collect();
+    assert_eq!(credentials, [id, id], "two credentials of the id's text");
     for (kind, record) in records {
         let body = encode(&record).expect("a record at the level encodes");
         assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");
@@ -3703,6 +3857,7 @@ fn every_list_of_128_members_keeps_its_order_and_repeats() {
         1 => Key::SourceCursor(text(SourceId::new, &format!("source {n}"))),
         _ => Key::Operation(OperationId::from_bytes([n; 32])),
     });
+    let credentials = members_128(|n| text(CredentialRef::new, &format!("credential-{n}")));
     let spend_holds = members_128(|n| {
         let correlation = CorrelationId::from_bytes([n; 16]);
         Hold::new(
@@ -3745,6 +3900,10 @@ fn every_list_of_128_members_keeps_its_order_and_repeats() {
                 spend.holds.clone_from(&spend_holds);
                 cases.push((record, stored(&spend_holds)));
             }
+            Record::Connection(connection) => {
+                connection.credentials.clone_from(&credentials);
+                cases.push((record, stored(&credentials)));
+            }
             Record::Scope(_)
             | Record::Task(_)
             | Record::Wait(_)
@@ -3754,8 +3913,8 @@ fn every_list_of_128_members_keeps_its_order_and_repeats() {
     }
     assert_eq!(
         cases.len(),
-        6 + 1 + 1,
-        "the eight lists of the twelve kinds"
+        6 + 1 + 1 + 1,
+        "the nine lists of the thirteen kinds"
     );
     for (record, list) in cases {
         let kind = record.kind();
