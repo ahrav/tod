@@ -67,6 +67,9 @@ and its form F3 for that module, as one list.
   give: `nested` at seed 0 reads [277777, 944445], and [277777, 888889] with its runs kept in place. At another
   suite or seed the two draws can give equal ends. Where a case's runs agree, as at one run a case, the inner
   draw adds no spread, though each inner draw still takes one value of the generator.
+- **A suite's form.** `suite` and `pairs` take a suite as a slice of cases, each case an `AsRef<[bool]>` over
+  its runs in order with `true` for a pass. The specification names no type for a suite, and this form is the
+  module's choice: the report can hand vectors and the unit tables hand arrays, with no copy of either.
 - **Sources.** The Wilson score interval: the NIST/SEMATECH e-Handbook of Statistical Methods, section 7.2.4.1
   (https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm). The study at
   https://arxiv.org/abs/2605.08261 pairs Wilson intervals over runs with a bootstrap over the levels of a suite
