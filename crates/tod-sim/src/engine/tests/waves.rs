@@ -231,11 +231,11 @@ fn eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_t
         let seen = hold(&seen, "seen");
         assert_eq!(
             seen.calls,
-            [57, 29, 0],
+            [57, 30, 0],
             "{at}: the pump's eight calls for the first delivery and seven for each repeat, and the \
              worker's bind, claim, step, dispatch and finish"
         );
-        assert_eq!(report.liveness_calls, 86, "{at}");
+        assert_eq!(report.liveness_calls, 87, "{at}");
         assert_eq!(PLANNED, 56);
         assert!(
             report.liveness_calls > PLANNED,
@@ -257,7 +257,7 @@ fn a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound() {
         let (scenario, hooks, seen) = repeated_deliveries(false, 5);
         let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
         passed(&report);
-        assert_eq!(report.liveness_calls, PLANNED + INTAKE - 5, "{oracle:?}");
+        assert_eq!(report.liveness_calls, PLANNED + INTAKE - 4, "{oracle:?}");
         assert_eq!(hold(&seen, "seen").bound, Some(PLANNED + INTAKE));
 
         let (scenario, hooks, seen) = repeated_deliveries(false, 6);

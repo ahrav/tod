@@ -246,8 +246,12 @@ impl Burst {
             let deliveries = self.plan.deliveries(wave, side);
             if !deliveries.is_empty() {
                 let role = format!("produce {wave} {side}");
+                #[cfg(target_os = "linux")]
+                let stores = crate::shared::StoreWatch::new(&self.case);
                 self.watch
                     .with(|books| books.ledger.produce(test, &role, &self.case, &deliveries));
+                #[cfg(target_os = "linux")]
+                stores.quiet(&format!("the child {role}"));
             }
         }
     }
@@ -522,6 +526,9 @@ pub fn run(test: &str) {
     if let Some(role) = kill::role() {
         let (wave, side) = self::role(&role);
         producer(&kill::dir(), &plan.deliveries(wave, side));
+    }
+    if cfg!(not(target_os = "linux")) {
+        crate::shared::unwatched(test);
     }
     let case = Case::new("burst");
     let now = Timestamp::from_millis(plan.now);

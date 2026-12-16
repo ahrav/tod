@@ -714,6 +714,7 @@ fn misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {
 
 const NAMED: &[u8] = b"named payload";
 const TWIN: &[u8] = b"twin payload";
+const LATER: &[u8] = b"later payload";
 const MISMATCH: (PortErrorKind, &str) = (
     PortErrorKind::Refused,
     "the stored bytes do not match their hash",
@@ -739,10 +740,13 @@ fn put_over_a_misindexed_row(
     if twin {
         rows.push((misindex(&path, TWIN, &named, NAMED), &named, NAMED));
     }
+    let (beside, unbuilt) = (compartment(70), compartment(71));
+    dir.made_database(open(&root).path(beside));
+    assert_eq!(open(&root).put(beside, NAMED), Ok(named));
     let store = open(&root);
     let mut connection = open_file(&path).expect("open the file");
-    let operations = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&operations);
+    let progress_calls = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&progress_calls);
     connection
         .progress_handler(
             1,
@@ -751,7 +755,7 @@ fn put_over_a_misindexed_row(
                 false
             }),
         )
-        .expect("count the connection's engine operations");
+        .expect("install the SQLite progress counter");
     if let Some(limit) = length_limit {
         connection
             .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
@@ -771,7 +775,15 @@ fn put_over_a_misindexed_row(
         ("check the written payload", crate::ErrorClass::Other, 0),
         "{fault}"
     );
-    let ran = operations.load(Ordering::SeqCst);
+    let before_retry = progress_calls.load(Ordering::SeqCst);
+    assert!(store.lock().open[&at].connection.is_autocommit());
+    let installed = store.lock().open[&at]
+        .connection
+        .limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH);
+    assert!(
+        length_limit.is_none_or(|limit| installed == Ok(limit)),
+        "the failed put leaves the adopted connection its length limit: {installed:?}"
+    );
     let later = store
         .put(at, NAMED)
         .expect_err("a quarantined handle puts nothing");
@@ -779,15 +791,50 @@ fn put_over_a_misindexed_row(
         (
             later.kind(),
             later.detail(),
-            operations.load(Ordering::SeqCst)
+            progress_calls.load(Ordering::SeqCst)
         ),
         (
             PortErrorKind::Unavailable,
             &*format!("the handle is quarantined by its first fault: {fault}"),
-            ran
+            before_retry
         ),
-        "the later put ends ahead of the engine"
+        "the later put returns the quarantine error without SQLite VM progress"
     );
+    let refusal = format!("the handle is quarantined by its first fault: {fault}");
+    let refused = |behind: &str| {
+        for (put, compartment, bytes) in [
+            ("the named payload", at, NAMED),
+            ("another payload", at, LATER),
+            ("the named payload into a sound compartment", beside, NAMED),
+            ("another payload into a sound compartment", beside, LATER),
+            ("a payload into a compartment with no file", unbuilt, LATER),
+        ] {
+            let (held, progress) = (store.fault(), progress_calls.load(Ordering::SeqCst));
+            let answer = store.put(compartment, bytes);
+            assert_eq!(
+                (
+                    held,
+                    answer
+                        .as_ref()
+                        .map_err(|error| (error.kind(), error.detail())),
+                    progress_calls.load(Ordering::SeqCst),
+                    store.fault()
+                ),
+                (
+                    Some(fault),
+                    Err((PortErrorKind::Unavailable, &*refusal)),
+                    progress,
+                    Some(fault)
+                ),
+                "{behind}, the quarantined handle refuses {put} and keeps its fault"
+            );
+        }
+        assert!(
+            !store.path(unbuilt).exists(),
+            "{behind}, the quarantined handle builds no file"
+        );
+    };
+    refused("behind the failed check");
     let over_the_limit = (
         PortErrorKind::Refused,
         "read the payload failed: other error, code 18",
@@ -805,9 +852,15 @@ fn put_over_a_misindexed_row(
         );
     }
     assert!(
-        operations.load(Ordering::SeqCst) > ran,
+        progress_calls.load(Ordering::SeqCst) > before_retry,
         "the quarantined handle's get ran on the counted connection"
     );
+    assert_eq!(
+        store.get(beside, &named),
+        Ok(Some(NAMED.to_vec())),
+        "the quarantined handle answers the bytes of a sound row"
+    );
+    refused("behind a get that answered its bytes");
     {
         let state = store.lock();
         let connection = &state.open[&at].connection;
@@ -833,6 +886,13 @@ fn put_over_a_misindexed_row(
             row,
             (key.as_bytes().to_vec(), bytes.to_vec()),
             "row {id} keeps its hash and its bytes"
+        );
+    }
+    for compartment in [at, beside] {
+        assert_eq!(
+            open(&root).get(compartment, &ContentHash::of(LATER)),
+            Ok(None),
+            "the refused puts stored nothing"
         );
     }
     drop(store);
@@ -961,6 +1021,22 @@ fn put_that_ends_before_its_check(
         expected_fault,
         "{name}"
     );
+    if let Some(fault) = store.fault() {
+        let refusal = format!("the handle is quarantined by its first fault: {fault}");
+        for (put, bytes) in [("the named payload", NAMED), ("another payload", LATER)] {
+            let answer = store.put(at, bytes);
+            assert_eq!(
+                (
+                    answer
+                        .as_ref()
+                        .map_err(|error| (error.kind(), error.detail())),
+                    store.fault()
+                ),
+                (Err((PortErrorKind::Unavailable, &*refusal)), Some(fault)),
+                "{name}: the quarantined handle refuses {put} and keeps its fault"
+            );
+        }
+    }
     {
         let state = store.lock();
         let connection = &state.open[&at].connection;
@@ -1035,6 +1111,7 @@ fn a_put_over_a_misindexed_row_whose_hash_cell_passes_the_length_limit_is_refuse
 fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     let at = compartment(69);
     let (dir, root) = stored("a_put_that_loses_a_race", at, b"stored");
@@ -1044,10 +1121,29 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
     let rival = open_file(&path).expect("open the file for the rival");
     let armed = Arc::new(AtomicBool::new(false));
     let begins = Arc::clone(&armed);
+    let route = Arc::new(Mutex::new(Vec::new()));
+    let (compiled, ran) = (Arc::clone(&route), Arc::clone(&route));
     let mut connection = open_file(&path).expect("open the file");
     connection
         .authorizer(Some(move |context: AuthContext<'_>| {
             let begin = TransactionOperation::Begin;
+            let statement = match context.action {
+                AuthAction::Select => Some("select"),
+                AuthAction::Insert { .. } => Some("insert"),
+                AuthAction::Transaction { operation } => Some(match operation {
+                    TransactionOperation::Begin => "begin",
+                    TransactionOperation::Rollback => "rollback",
+                    _ => "commit",
+                }),
+                _ => None,
+            };
+            // A compile's first listed action names its statement in the record.
+            {
+                let mut route = compiled.lock().expect("the route");
+                if route.last().is_none_or(|last| *last == "ran") {
+                    route.extend(statement);
+                }
+            }
             if matches!(context.action, AuthAction::Transaction { operation } if operation == begin)
                 && begins.swap(false, Ordering::SeqCst)
             {
@@ -1057,10 +1153,23 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
                         rusqlite::params![&hash.as_bytes()[..], NAMED],
                     )
                     .expect("the rival stores the payload behind the put's probe");
+                compiled.lock().expect("the route").push("rival");
             }
             Authorization::Allow
         }))
         .expect("install the authorizer");
+    connection
+        .progress_handler(
+            1,
+            Some(move || {
+                let mut route = ran.lock().expect("the route");
+                if route.last() != Some(&"ran") {
+                    route.push("ran");
+                }
+                false
+            }),
+        )
+        .expect("install the progress handler");
     store.adopt(at, connection).expect("adopt the connection");
     let changes = || {
         let state = store.lock();
@@ -1068,12 +1177,22 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
         (connection.total_changes(), connection.is_autocommit())
     };
     let before = changes();
+    route.lock().expect("the route").clear();
     armed.store(true, Ordering::SeqCst);
     assert_eq!(store.put(at, NAMED), Ok(hash));
+    let route = std::mem::take(&mut *route.lock().expect("the route"));
     assert_eq!(
         (armed.load(Ordering::SeqCst), changes()),
         (false, before),
         "the rival stored the payload between the probe and the write lock, and the upsert changed no row"
+    );
+    assert_eq!(
+        route,
+        [
+            "select", "ran", "begin", "rival", "ran", "insert", "ran", "select", "ran", "commit",
+            "ran"
+        ],
+        "the put's first probe ran ahead of the rival's write, and one upsert ran behind its BEGIN"
     );
     assert_eq!(store.get(at, &hash), Ok(Some(NAMED.to_vec())));
     assert_eq!(store.fault(), None);
