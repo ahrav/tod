@@ -432,6 +432,32 @@ fn a_parked_task_runs_again_soon_after_its_wait_settles() {
     );
 }
 
+/// The peer sleeps 20,000 ms behind its wake context, and the host is killed at the site behind that reply.
+/// The case counts the peers that stand 5,000 ms after the kill. A sleeping peer ends at its next write.
+fn a_killed_host_leaves_no_peer_running() {
+    let run = new_run();
+    let shape = Shape::of_env();
+    let (sites, _) = clean(&run, shape);
+    let answered = sites
+        .iter()
+        .position(|site| site.ends_with("runner.answer:after"))
+        .expect("the clean run answers its peer");
+    let busy = Shape {
+        held: Some((3_600_000, 20_000)),
+        ..shape
+    };
+    let root = scratch(&run, "busy", busy);
+    let cut = Cut::Site(answered as u64 + 1);
+    let killed = run_host(&root, busy, &cut, "killed", &mut (None, Vec::new()));
+    let standing = standing_peers(&root, Duration::from_millis(5_000));
+    println!("host {killed:?}, peers standing 5,000 ms after the kill: {standing}");
+    for line in lines_of(&root.join(PEER_LOG)) {
+        println!("  peer {line}");
+    }
+    assert_eq!(killed.signal, Some(9), "the host was killed at its site");
+    assert_eq!(standing, 0, "no peer of the killed host runs on");
+}
+
 struct Outcome {
     label: String,
     first: HostEnd,
@@ -741,8 +767,13 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 7] = [
+const CASES: [Case; 8] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "a_killed_host_leaves_no_peer_running",
+        true,
+        a_killed_host_leaves_no_peer_running,
+    ),
     (
         "a_parked_task_runs_again_soon_after_its_wait_settles",
         true,
