@@ -54,17 +54,25 @@ is live at its expiry, as in `claim`.
   lease expired is listed by the work queue from the next millisecond, so a page read of the same or a later pass
   can claim it.
 - The cost in port calls: each seeking pass makes one point read of the task's row for each entry its walk
-  reaches, ahead of its page read, beside the reads of each `claim` it makes. A kept task leaves the list at the
-  first seeking pass that reads its row past its kept lease's expiry, which is at most one lease term behind its
-  last grant or renewal; until then the walk calls `claim` for it only while the pass's reading stands at or
-  before that expiry.
+  reaches, ahead of its page read, beside the reads of each `claim` it makes. The walk reaches at most
+  `RunLimits::page` entries, and it calls `claim` only for an entry whose row it read `Pending` under this
+  worker's live lease; each `claim` makes at most eight plans, and each plan makes one read of the row, one
+  reading of the store's clock and at most one commit attempt. A grant, a failed read or an `Unavailable` claim
+  ends the walk early. These are counts of calls to the record store and state no time.
+- An entry leaves the list at the first seeking pass whose walk reads its row in the table's third row: another
+  state, another holder or none, or an expiry before the pass's reading, where the expiry is the one that row
+  holds. A later park or renewal of the task by this worker stores a later expiry, so an entry stays while its
+  row stands `Waiting` or `Pending` under this worker's live lease, and until then the walk calls `claim` for it
+  only while the pass's reading stands at or before that expiry.
 
 **What a caller sees.** `Worker::pass` answers `Claimed` in the seeking pass that takes the settling arrival in,
 where before it answered `Idle` until the store's clock passed the kept lease's expiry. Behind a completion that
 another handle's take-in settled, it answers `Claimed` in the worker's next seeking pass. `WorkerPass`,
 `PassKind` and `EndCause` keep their variants, no record, verb or port changes, a park stores what it stored,
 and the worker gains no option: every worker claims this way. A caller that steps one worker over one store sees
-a parked task's next run start within the passes of one take-in and one wake, not one lease term later.
+a parked task's next run start within the passes of one take-in and one wake, not one lease term later. The walk
+grants one task a pass, its first entry that a claim grants: where one take-in settles the waits of two kept
+tasks, the second waits for the first one's run to end, as limit 4 states.
 
 **The landed sentences this entry narrows.** Each landed entry and the specification's body keep their bytes.
 
@@ -92,9 +100,10 @@ a parked task's next run start within the passes of one take-in and one wake, no
 2. A task that left a full list waits the same way.
 3. A park whose step answered `Unavailable` and whose commit applied enters no list and waits the same way. The
    worker cannot tell whether that step committed; adding the task would be safe, since the walk judges the
-   stored row, but the list holds the tasks of committed parks.
-4. A settlement reaches the worker only through a take-in. While the worker holds another run it seeks nothing, so
-   a kept task waits for that run's end or for the expiry.
+   stored row, but the list holds the tasks of committed parks. An earlier entry of the same task that still
+   stands is judged by its row as every entry is, so the walk can claim such a task under the new lease.
+4. A settlement reaches the walk once it is stored, by this worker's take-in or by another handle. While the
+   worker holds another run it seeks nothing, so a kept task waits for that run's end or for the expiry.
 5. The claim is made in the worker's order: a kept task is claimed ahead of the work queue's page, whatever that
    page lists. Nothing here bounds it: a task whose run parks and whose wait settles ahead of each seeking pass is
    claimed at every such pass, and older listed work waits for as long as that goes on. A fairness rule would
@@ -102,9 +111,12 @@ a parked task's next run start within the passes of one take-in and one wake, no
    first, or by a claim of a kept task only where its park is older than the page's first listed time. Neither is
    built, and a workload of two tasks, one that parks and wakes in a loop and one that is queued, is the evidence
    that would size it.
-6. Under a failed store the pass ends at the first failed read or `Unavailable` claim. A kept row that cannot be
-   read ends every seeking pass `Idle` until it reads again or the worker is replaced, as a first claim page that
-   fails its contract does.
+6. Under a failed store the walk and the page end the pass at their first failed read or `Unavailable` claim; the
+   take-in keeps its own rule and reads on past a failed read. A kept row that cannot be read ends `Idle` each
+   seeking pass whose walk reaches it, until it reads again or the worker is replaced, as a first claim page that
+   fails its contract does. A grant of the walk whose answer is lost leaves the task `Running` under the new
+   lease and the pass `Idle`; the next seeking pass reads that row in the table's third row and removes the
+   entry, so the task waits for one millisecond past the new lease's expiry.
 
 **The forms weighed.** A park that stores no expiry lets every worker claim at once and needs no memory, but it
 changes what #174's entry says a park keeps ("every other field as read, its holder, expiry and token among
@@ -115,20 +127,25 @@ claim keeps the task: a claim of a row
 that read `Pending` under this worker's live lease is refused where the row moved inside the pass (`Contended`
 past the kernel's plans, or a cancel or a takeover that the next read shows), or where a token or an expiry
 cannot rise, and keeping the task costs one read and at most one refused claim for each of its entries in each
-seeking pass until its kept lease expires, and loses no wake. No check removes a task's earlier entry before the
-task enters again.
+seeking pass while its row stands `Pending` under this worker's live lease, and loses no wake. No check removes a
+task's earlier entry before the task enters again.
 
 **The cases.** Three cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the change, each with the
 store's clock moved by a step drawn from the seed ahead of each pass, so a count of passes is a count of store
 time. `worker_claims_a_task_it_parked_in_the_pass_that_settles_its_wait` counts one pass from a completion's
 arrival to the claim, inside the kept lease, with the token raised by one and the passes behind the park `Idle`
 while the wait is open; it parks a task `Pending` behind a settlement inside its run and claims it in the next
-pass; and it claims a settled task at the kept lease's expiry, where the work queue does not list it yet.
+pass, with the park's answer to the run failed; and it claims a settled task at the kept lease's expiry, where the
+work queue does not list it yet, by the pass's reading of the clock though the take-in moves the clock past it.
 `worker_keeps_a_task_it_parked_across_a_busy_store` holds the failed read, the `Contended` claim and the grant
-whose answer is lost. `task_outside_its_workers_kept_list_waits_for_the_expiry` holds a list of one page with one
-task more parked, where a settled task kept behind a `Waiting` one is claimed while that one stays kept, a kept
-task whose lease expired while it stood `Waiting`, and a task that another worker took over behind the expiry,
-which the walk reads once and claims by no call. The leg of a tool wait with no job in
+whose answer is lost, each walk-ended pass with no page read, and a `Contended` claim of the task parked first
+behind which the walk claims the task parked next. `task_outside_its_workers_kept_list_waits_for_the_expiry`
+holds a list of one page with one task more parked, where the task parked first is not the least id, a settled
+task kept behind a `Waiting` one is claimed while that one stays kept, and that one is claimed ahead of the
+tasks parked after it once its wait settles; a kept task whose lease expired while it stood `Waiting`; a task
+that another worker took over behind the expiry, which the walk reads once and claims by no call; and a
+cancelled entry between a `Waiting` one and a settled one, which the walk removes on its way to the settled one.
+The leg of a tool wait with no job in
 `acceptance::p5::fresh_session_finishes_after_a_worker_kill` asserted that the pass behind the tool's result was
 `Idle` while the parked run's lease stood; by the sentence of #174's entry quoted above it now asserts that the
 pass claims the task, which stands `Running`.

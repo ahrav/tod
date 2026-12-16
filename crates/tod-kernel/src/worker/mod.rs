@@ -333,7 +333,7 @@ impl Worker {
                     Err(KernelError::Unavailable) => return Some((Phase::Seeking, PassKind::Idle)),
                     Err(_) => at += 1,
                 },
-                _ => {
+                None | Some(TaskState::Running | TaskState::Done | TaskState::Cancelled) => {
                     self.kept.remove(at);
                 }
             }
