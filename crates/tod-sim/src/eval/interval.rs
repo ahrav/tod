@@ -114,13 +114,17 @@ const fn places(sorted: &[u64; RESAMPLES]) -> (u64, u64) {
 /// run count exceeds `MOST_RUNS`.
 #[must_use]
 pub fn suite<R: AsRef<[bool]>>(cases: &[R], seed: u64) -> Option<Interval> {
-    let (count, runs) = shape(cases)?;
-    let passes = cases
+    if wide(cases.len()) > MOST_RUNS {
+        return None;
+    }
+    let views: Vec<&[bool]> = cases.iter().map(AsRef::as_ref).collect();
+    let (count, runs) = shape(&views)?;
+    let passes = views
         .iter()
-        .map(|case| case.as_ref().iter().filter(|run| **run).count())
+        .map(|case| case.iter().filter(|run| **run).count())
         .sum::<usize>();
     let wilson = over_cases(wide(passes), count, runs)?;
-    let drawn = bootstrap(cases, seed)?;
+    let drawn = bootstrap(&views, seed)?;
     Some(Interval {
         lower: drawn.lower.min(wilson.lower),
         upper: drawn.upper.max(wilson.upper),
@@ -205,6 +209,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::{
         Interval, Pairs, RESAMPLES, bootstrap, differ, inside, meets, over_cases, pairs, places,
         shape, suite, wilson,
@@ -229,6 +235,23 @@ mod tests {
         [F, F, F],
         [T, T, T],
     ];
+
+    struct Counted {
+        runs: Vec<bool>,
+        calls: Cell<usize>,
+    }
+
+    impl AsRef<[bool]> for Counted {
+        fn as_ref(&self) -> &[bool] {
+            let earlier = self.calls.replace(self.calls.get() + 1);
+            &self.runs[..self.runs.len().saturating_sub(earlier.min(1))]
+        }
+    }
+
+    fn counted(runs: &[bool]) -> Counted {
+        let (runs, calls) = (runs.to_vec(), Cell::new(0));
+        Counted { runs, calls }
+    }
 
     #[test]
     fn wilson_gives_the_pinned_vectors() {
@@ -381,6 +404,19 @@ mod tests {
         let flipped = NESTED.map(|case| case.map(|run| !run));
         assert_eq!(suite(&flipped, 0), at(55555, 739910));
         assert_eq!(suite(&flipped, 7), at(111111, 739910));
+    }
+
+    #[test]
+    fn the_union_reads_one_view_of_each_case_and_none_above_the_bound_on_cases() {
+        let cases = NESTED.map(|runs| counted(&runs));
+        assert_eq!(suite(&cases, 0), at(260090, 944445));
+        assert_eq!(cases.map(|case| case.calls.get()), [1; 6]);
+        let most: Vec<Counted> = (0..1000000).map(|_| counted(&[])).collect();
+        assert_eq!(suite(&most, 0), None);
+        assert!(most.iter().all(|case| case.calls.get() == 1));
+        let over: Vec<Counted> = (0..1000001).map(|_| counted(&[])).collect();
+        assert_eq!(suite(&over, 0), None);
+        assert!(over.iter().all(|case| case.calls.get() == 0));
     }
 
     #[test]
