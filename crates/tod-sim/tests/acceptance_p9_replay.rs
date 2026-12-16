@@ -216,7 +216,10 @@ mod acceptance {
                     ("a-0.json", &sound("a-0")),
                     ("memory.json", "[]"),
                 ];
-                let expected = Refusal::Changed("b-1.json".to_owned(), H1.to_owned());
+                let expected = Refusal::Changed {
+                    entry: "b-1.json".to_owned(),
+                    address: H1.to_owned(),
+                };
                 assert_eq!(refused(&entries), expected);
                 assert_eq!(
                     expected.to_string(),

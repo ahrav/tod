@@ -129,8 +129,11 @@ pub fn directory(
         read.push(case);
     }
     let set = CaseSet::new(read).map_err(Refusal::Set)?;
-    let entry = |case: &CaseId| format!("{}.json", case.as_str());
-    check(&set).map_err(|changed| Refusal::Changed(entry(&changed.case), changed.address))?;
+    let changed = |case: &CaseId, address| Refusal::Changed {
+        entry: format!("{}.json", case.as_str()),
+        address,
+    };
+    check(&set).map_err(|Changed { case, address }| changed(&case, address))?;
     let condition = memory.condition(file);
     let mut replayed = Replayed {
         cases: set.cases().len(),
@@ -140,7 +143,7 @@ pub fn directory(
         match replay(case, version, &condition) {
             Outcome::Judged(Some(verdict)) => replayed.lines.push(line(case.id(), verdict)),
             Outcome::Judged(None) => {}
-            Outcome::Refused(address) => return Err(Refusal::Changed(entry(case.id()), address)),
+            Outcome::Refused(address) => return Err(changed(case.id(), address)),
             Outcome::Unreplayable(_) => replayed.unreplayable += 1,
         }
     }
@@ -230,7 +233,7 @@ pub enum Refusal {
     Case(String, case::Refusal),
     Name(String, CaseId),
     Set(SetRefusal),
-    Changed(String, String),
+    Changed { entry: String, address: String },
 }
 
 impl fmt::Display for Refusal {
@@ -241,7 +244,7 @@ impl fmt::Display for Refusal {
             Self::Case(entry, refusal) => write!(f, "{entry:?} is no case: {refusal:?}"),
             Self::Name(entry, id) => write!(f, "{entry:?} holds the case {:?}", id.as_str()),
             Self::Set(refusal) => write!(f, "the cases form no set: {refusal:?}"),
-            Self::Changed(entry, address) => {
+            Self::Changed { entry, address } => {
                 write!(f, "{entry:?} holds a changed input at {address:?}")
             }
         }
