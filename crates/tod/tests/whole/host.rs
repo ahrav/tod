@@ -26,8 +26,8 @@ use tod_store_sqlite::system_clock;
 use crate::fixture::completion_key;
 use crate::sites::{Sited, Sites};
 use crate::{
-    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, LIMIT_MS, PLAN, ROLE, ROOT, SITE_LOG, SPOOL,
-    STORES, goals, source, waits,
+    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, LIMIT_MS, NAP_MS, PLAN, ROLE, ROOT, SITE_LOG,
+    SPOOL, STORES, goals, source, waits,
 };
 
 pub const OPEN_STORES: i32 = 20;
@@ -137,6 +137,7 @@ pub fn run(root: &Path) -> i32 {
         .env(ROLE, "peer")
         .env(ROOT, root)
         .env(GOALS, goals().to_string())
+        .env(NAP_MS, std::env::var(NAP_MS).unwrap_or_default())
         .env(PLAN, plan);
     let runner = match descriptors::child_runner(launch) {
         Ok(runner) => runner,

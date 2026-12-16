@@ -29,6 +29,8 @@ pub const GOALS: &str = "TOD_WHOLE_GOALS";
 pub const PLAN: &str = "TOD_WHOLE_PLAN";
 pub const CLAIM_WOKEN: &str = "TOD_WHOLE_CLAIM_WOKEN";
 pub const FEED: &str = "TOD_WHOLE_FEED";
+pub const STALE_MS: &str = "TOD_WHOLE_STALE_MS";
+pub const NAP_MS: &str = "TOD_WHOLE_NAP_MS";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
@@ -41,7 +43,7 @@ const WAIT: &str = "wait";
 
 static HELD: OnceLock<Vec<u32>> = OnceLock::new();
 
-fn number(name: &str) -> Option<usize> {
+pub fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok().and_then(|text| text.parse().ok())
 }
 
@@ -75,6 +77,8 @@ pub fn effect() -> EffectRequest {
 struct Shape {
     goals: usize,
     waits: bool,
+    /// The cursor's `stale_after_ms`, and the time the peer sleeps behind its wake context.
+    held: Option<(u64, u64)>,
 }
 
 impl Shape {
@@ -82,6 +86,7 @@ impl Shape {
         Self {
             goals: goals(),
             waits: waits(),
+            held: None,
         }
     }
 
@@ -125,6 +130,10 @@ fn role(root: &Path, role: &str, shape: Shape) -> Command {
         .env(PLAN, if shape.waits { WAIT } else { "effect" })
         .env_remove(KILL_AT)
         .stdin(Stdio::null());
+    if let Some((stale, nap)) = shape.held {
+        command.env(STALE_MS, stale.to_string());
+        command.env(NAP_MS, nap.to_string());
+    }
     command
 }
 
@@ -377,6 +386,34 @@ fn clean_run_settles() {
         println!("  site {site}");
     }
     assert!(!sites.is_empty(), "the clean run passes a site");
+}
+
+/// The cursor's `stale_after_ms` is 2,000 and the one run lasts 8,000 ms. The operator's status is read
+/// 4,000 ms into the run, while the host is alive and the spool holds nothing unread.
+fn a_held_run_keeps_its_source_fresh() {
+    let run = new_run();
+    let shape = Shape {
+        held: Some((2_000, 8_000)),
+        ..Shape::of_env()
+    };
+    let root = scratch(&run, "held", shape);
+    let (status, end) = std::thread::scope(|scope| {
+        let host =
+            scope.spawn(|| run_host(&root, shape, &Cut::None, "held", &mut (None, Vec::new())));
+        std::thread::sleep(Duration::from_millis(4_000));
+        let status = operator(&root, "status", None);
+        (status, host.join().expect("the host's thread"))
+    });
+    println!("{status}");
+    println!("host {end:?}");
+    for line in report(&root, shape) {
+        println!("  {line}");
+    }
+    assert_eq!(end.code, Some(0), "the host settles, root {root:?}");
+    assert!(
+        !status.contains("alert kind=stale"),
+        "the status read during the run names no stale source"
+    );
 }
 
 struct Outcome {
@@ -688,8 +725,13 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 5] = [
+const CASES: [Case; 6] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "a_held_run_keeps_its_source_fresh",
+        true,
+        a_held_run_keeps_its_source_fresh,
+    ),
     (
         "hosts_killed_at_drawn_times_settle_one_root",
         true,
