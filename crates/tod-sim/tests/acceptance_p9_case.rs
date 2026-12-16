@@ -651,6 +651,22 @@ mod acceptance {
                 assert_eq!(call(&none, &other), over, "no byte is left for the blob");
                 let changed = Err(RecordError::Changed(H2.to_owned()));
                 assert_eq!(call(&fits, &other), changed, "the budget holds the blob");
+                let missing = [(ContentHash::of(P1), Reply::Missing)];
+                let held = Limits {
+                    bytes: P2.len(),
+                    ..fits
+                };
+                let case = call(&held, &missing).expect("a missing blob takes no byte");
+                assert_eq!(case.addresses().collect::<Vec<_>>(), [H2, H1, H1]);
+                let expired = vec![H1.to_owned(), H1.to_owned()];
+                assert_eq!(pin(&case), Pin::Unreplayable(expired));
+                let missing = [
+                    (ContentHash::of(P2), Reply::Missing),
+                    (ContentHash::of(P1), Reply::Missing),
+                ];
+                let case = call(&none, &missing).expect("three missing blobs take no byte");
+                let expired = vec![H2.to_owned(), H1.to_owned(), H1.to_owned()];
+                assert_eq!(pin(&case), Pin::Unreplayable(expired));
             }
 
             #[test]
