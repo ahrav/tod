@@ -384,9 +384,9 @@ const SENDS: Work = Work {
     ..PLAIN
 };
 
-/// `counted` returns the report, snapshot count, change count, deliver count, and `Opened`, in that order. The
-/// change count includes applied commits, applied acknowledgements, and every deliver that reached its adapter.
-fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64, Opened) {
+/// The counters track snapshots, changes, and deliveries, in that order.
+/// Changes include applied commits, applied acknowledgements, and every deliver that reached its adapter.
+fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64, OpenSets) {
     let cell = || Arc::new(AtomicU64::new(0));
     let (built, changes, delivers) = (cell(), cell(), cell());
     let (count, sent) = (Arc::clone(&changes), Arc::clone(&delivers));
@@ -417,12 +417,18 @@ fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64, Opened) {
 /// The attempts left open that a judged change carries, with that change's stored operations.
 type Opened = (BTreeSet<OperationId>, BTreeMap<OperationId, OperationState>);
 
-/// The returned `Opened` starts empty and tracks the last judged `Point::Change` with `paths: Some(_)`.
-fn watch_open(hooks: &mut Hooks) -> Arc<Mutex<Opened>> {
-    let opened = Arc::new(Mutex::new(Opened::default()));
+#[derive(Clone, Default)]
+struct OpenSets {
+    at_takeover: Option<BTreeSet<OperationId>>,
+    last: Opened,
+}
+
+fn watch_open(hooks: &mut Hooks) -> Arc<Mutex<OpenSets>> {
+    let opened = Arc::new(Mutex::new(OpenSets::default()));
     let sink = Arc::clone(&opened);
     hooks.judgment = Some(Box::new(move |_, point, _| {
         if let Point::Change {
+            before,
             after,
             paths: Some(paths),
             ..
@@ -432,7 +438,18 @@ fn watch_open(hooks: &mut Hooks) -> Arc<Mutex<Opened>> {
                 .operations()
                 .map(|held| (held.id, held.state))
                 .collect();
-            *hold(&sink, "the open set") = (paths.open.clone(), operations);
+            let mut seen = hold(&sink, "the open set");
+            // The replacement worker claims the task while its cut send is still Dispatched.
+            if after.operations().any(|op| {
+                op.state == OperationState::Dispatched
+                    && before
+                        .and_then(|s| s.task(op.task))
+                        .zip(after.task(op.task))
+                        .is_some_and(|(old, new)| old.fencing_token != new.fencing_token)
+            }) {
+                seen.at_takeover.get_or_insert_with(|| paths.open.clone());
+            }
+            seen.last = (paths.open.clone(), operations);
         }
     }));
     opened
@@ -441,7 +458,7 @@ fn watch_open(hooks: &mut Hooks) -> Arc<Mutex<Opened>> {
 #[test]
 fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_snapshot() {
     let seed = seed_of(1);
-    let (fired, built, changes, delivers, (open, operations)) =
+    let (fired, built, changes, delivers, seen) =
         counted(working(vec![SENDS, IDLE], &[1], false), seed);
     passed(&fired);
     assert_eq!(count(&fired, witness::ROW_11), 1, "{}", fired.line());
@@ -454,16 +471,24 @@ fn episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_s
         1 + changes,
         "one snapshot for the fixture and one for each change"
     );
+    let (open, operations) = seen.last;
     assert_eq!(operations.len(), 1, "{}", fired.line());
     let ids: BTreeSet<OperationId> = operations.keys().copied().collect();
+    assert_eq!(
+        seen.at_takeover
+            .expect("the replacement worker claimed the task"),
+        ids,
+        "the cut send must already be open before the resend begins"
+    );
     assert_eq!(open, ids, "the cut send left its one operation open");
     let behind = count(&fired, witness::FACT_AFTER_TAKEOVER);
     assert_eq!(behind, 1, "the resend's outcome: {}", fired.line());
-    let (plain, built, changes, delivers, (open, operations)) =
+    let (plain, built, changes, delivers, seen) =
         counted(working(vec![SENDS, IDLE], &[], false), seed);
     passed(&plain);
     assert_eq!(count(&plain, witness::ROW_11), 0, "{}", plain.line());
     assert_eq!((delivers, built), (1, 1 + changes));
+    let (open, operations) = seen.last;
     let states: Vec<OperationState> = operations.into_values().collect();
     assert_eq!(open, BTreeSet::new(), "{}", plain.line());
     assert_eq!(states, [OperationState::Confirmed], "the send confirmed");
@@ -610,7 +635,7 @@ fn nested_dispatch(seed: u64, refuse: bool) -> Nested {
         spoiled: read(&spoiled),
         refused: read(&refused),
         stood: *hold(&ended, "ended"),
-        opened: hold(&opened, "the open set").clone(),
+        opened: hold(&opened, "the open set").last.clone(),
     }
 }
 

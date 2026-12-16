@@ -39,9 +39,10 @@ put the seven on the list of the rig's next cycle, in the order of the lines bel
   hands `bind` the first event of each task alone, and a completion is bound by its settlement or its
   registration, so that branch runs in no case. The case adds no role step.
 - A mark read from a marking commit that the store refused, and a count of `fact.after_takeover` at an outcome
-  commit that the store refused behind a takeover. A forced grant of the engine's test hooks fails a commit
-  before it reaches the engine's read of the commit, so no scripted case holds a refused commit; the first also
-  needs a third slot's commit between a second dispatch's reads and its own mark.
+  commit that the store refused behind a takeover. The scripted cases cover store refusals on other commits.
+  The nested dispatch case stops the marking commit before it reaches the store, so the engine observes no
+  store refusal for that mark. The missing schedule needs a third slot to commit between the second dispatch's
+  reads and its mark. No scripted case observes a store refusal on the post-takeover outcome commit either.
 - A count of `wait.resumed_elsewhere` at the parker's own reclaim of its parked task, and a parker recorded for
   a step that did not park. Both wait for the first scripted fixture that parks a task; the second changes no
   count while a task reads `Pending` behind its holder's step only through a park.

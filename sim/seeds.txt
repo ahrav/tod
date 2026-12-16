@@ -26,10 +26,58 @@
 3 # failed: sim::i11::a_writer_that_records_no_cause_is_rejected, I1.f, with the planted rewrite dropping a transaction's guards in a scratch copy of the tree of 7b7ff72a, also at seed 27; the control passes at 7b7ff72a, and ports::tests::the_planted_store_wrapper_rewrites_the_cause_of_each_trace_entry_and_nothing_else holds the rewrite since (ticket 194)
 25 # failed: engine::tests::work::episode_2_counts_row_13_for_request_effect_and_for_dispatch_under_its_own_name, fact.after_takeover counted 1, with the witness counting behind any second worker's claim planted in a scratch copy of the tree of 7b7ff72a; the case asks a count of zero since and passes on the reference engine (ticket 194)
 9 # failed: engine::tests::work::episode_1_counts_row_11_at_another_worker_s_resend_and_each_deliver_takes_a_snapshot, fact.after_takeover counted 2, with the witness counting twice at the commit that owes it planted in a scratch copy of the tree of 7b7ff72a; the case asks a count of one in its fired run since and passes on the reference engine (ticket 194)
+# Ticket 194: at ceaa148c the scratch writer K02 omitted the receipt entry. Its case
+# sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task failed I11.W5
+# at every seed 0 through 63, plus 177, 199, 1351 and 1497. This includes the starters below.
+# The K02 entries complete that replay set. PR 240 groups the failures by plant, case, id and fault words.
+2 # failed: K02
+5 # failed: K02
+8 # failed: K02
+11 # failed: K02
+12 # failed: K02
+13 # failed: K02
+14 # failed: K02
+16 # failed: K02
+19 # failed: K02
+20 # failed: K02
+21 # failed: K02
+22 # failed: K02
+23 # failed: K02
+24 # failed: K02
+26 # failed: K02
+28 # failed: K02
+29 # failed: K02
+30 # failed: K02
+32 # failed: K02
+33 # failed: K02
+34 # failed: K02; missing Unknown entry (K03), same case, I11.W6, duplicate,delay
+37 # failed: K02
+38 # failed: K02
+39 # failed: K02
+40 # failed: K02
+41 # failed: K02
+42 # failed: K02; missing Unknown entry (K03), same case, I11.W6, crash,duplicate,delay
+43 # failed: K02
+44 # failed: K02
+46 # failed: K02
+47 # failed: K02
+48 # failed: K02
+50 # failed: K02
+51 # failed: K02
+52 # failed: K02
+53 # failed: K02
+55 # failed: K02
+56 # failed: K02
+57 # failed: K02
+58 # failed: K02
+59 # failed: K02
+60 # failed: K02
+61 # failed: K02
+62 # failed: K02
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
-27 # starter: cohort 3, episode digit 3
+27 # starter: cohort 3, episode digit 3; also failed the dropped-guards control above (T07), I1.f, reorder,delay,skew
 36 # starter: cohort 4, episode digit 4
 45 # starter: cohort 5, episode digit 5
 54 # starter: cohort 6, episode digit 6
