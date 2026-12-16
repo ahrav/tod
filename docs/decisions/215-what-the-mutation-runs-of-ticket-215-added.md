@@ -5,8 +5,10 @@ The mutation stage of this ticket ran cargo-mutants with `.cargo/mutants.toml` o
 file that the ticket's diff touches, each mutant judged by the tests of its own package: `leases/mod.rs`,
 `operator/status.rs`, `tasks/mod.rs`, `lib.rs`, `worker/relay.rs` and `gate/mod.rs` of `tod-kernel`;
 `records/alert.rs`, `records/day_one.rs` and `verbs.rs` of `tod-core`; `roles/mod.rs` of `tod-sim`; and
-`operator.rs` and `render.rs` of `tod`. The run figures stand in the pull request's text. This entry records the
-readings the runs added, the mutants this ticket reads as equivalent, how a timeout counts, and what the tool
+`operator.rs` and `render.rs` of `tod`. The fix of the seek's cursor brought `worker/mod.rs` of `tod-kernel` into
+the diff behind that stage: step `215-seek-cursor` ran the same tool at `265843fb` over the fix's lines and over
+the whole of that file, with no mutant missed. The run figures stand in the pull request's text. This entry records
+the readings the runs added, the mutants this ticket reads as equivalent, how a timeout counts, and what the tool
 generates no mutant for.
 
 **The readings the runs added.** `Kernel::store_scope_row` read as `Ok(None)` passed every case of `tod-kernel`.

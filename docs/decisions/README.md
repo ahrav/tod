@@ -27,10 +27,12 @@ line of this file that opens with `- ` is an area:
 - Measures
 - Formal evidence
 - Simulation rig
+- Tasks scenario
 - Benchmarks
 - File destination
 - Worker loop
 - Service
+- Eval rig
 
 An area is added as one line of this list, in the commit that adds its first decision; the test `decisions` of
 the package `tod` reads the areas from this list. Formal evidence holds the decisions of the first formal

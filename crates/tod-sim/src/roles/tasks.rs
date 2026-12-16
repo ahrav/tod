@@ -20,6 +20,7 @@ use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destinat
 use crate::ports::{Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
+use crate::roles::waits;
 use crate::roles::{Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb};
 use crate::slot::{Attempt, SlotContext};
 
@@ -158,7 +159,7 @@ pub(crate) fn changed_again(ctx: &mut SlotContext, again: bool, key: &Key, befor
 }
 
 /// `moved` reads the store after the call only for `IllegalTransition`.
-fn class_after(
+pub(crate) fn class_after(
     ctx: &SlotContext,
     error: &KernelError,
     moved: impl FnOnce(&Snapshot) -> bool,
@@ -167,8 +168,22 @@ fn class_after(
     classify(error, illegal && moved(&ctx.world().snapshot())).map(Some)
 }
 
-fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
+pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
+}
+
+/// `Some(Some(event))` selects the step; `Some(None)` selects the call ahead of the step under attempt `name`.
+pub(crate) fn step_form(
+    ctx: &mut SlotContext,
+    (at, row): (usize, usize),
+    event: EventId,
+    (name, required): (&'static str, bool),
+    stored: bool,
+) -> Option<Option<EventId>> {
+    let step = !ctx.tried(Attempt("step", at, row)) && (stored || !required);
+    let step = step.then_some((0, Some(event)));
+    let ahead = (!stored && !ctx.tried(Attempt(name, at, row))).then_some((1, None));
+    ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect())
 }
 
 fn done(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
@@ -330,7 +345,7 @@ impl Host {
         for (at, task) in tasks.iter().enumerate() {
             let Some((task, state)) = *task else { continue };
             for (row, kind) in self.plan.tasks[at].rows.iter().enumerate() {
-                let RowPlan::Effect(to) = *kind;
+                let RowPlan::Effect(to) = *kind else { continue };
                 let found = operation_at(&snapshot, task, to);
                 let found = found.and_then(|held| Some((held, receipt_of(&snapshot, held)?)));
                 let Some((held, receipt)) = found else {
@@ -426,7 +441,7 @@ impl Host {
 
 impl Role for Host {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        let actions: [Action<Self>; 3] = [Self::bind, Self::receipt, Self::cancel];
+        let actions: [Action<Self>; 4] = [Self::bind, Self::receipt, Self::cancel, waits::settle];
         first_enabled(self, ctx, KIND_HOST_ORDER, &actions)
     }
 }
@@ -477,15 +492,15 @@ pub(crate) type Sending = Arc<Mutex<BTreeSet<OperationId>>>;
 const SENDING: &str = "the dispatches in flight";
 
 /// The lease's task with its plan ordinal, where the slot holds a lease value on a planned task.
-struct Held {
-    lease: Lease,
-    at: usize,
-    view: Snapshot,
+pub(crate) struct Held {
+    pub(crate) lease: Lease,
+    pub(crate) at: usize,
+    pub(crate) view: Snapshot,
 }
 
 impl Run {
     #[must_use]
-    const fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
+    pub(crate) const fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
         Self {
             plan,
             again: BTreeSet::new(),
@@ -516,7 +531,7 @@ impl Run {
         };
         let rows = &self.plan.tasks[held.at].rows;
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
-            return Ok(Did::Idle);
+            return waits::park(ctx, &held, rows);
         };
         let event = event_at(&held.view, &delivery(held.at, row));
         let Some(event) = event.filter(|event| {
@@ -524,11 +539,13 @@ impl Run {
         }) else {
             return Ok(Did::Idle);
         };
-        let RowPlan::Effect(to) = rows[row];
+        let to = match rows[row] {
+            RowPlan::Effect(to) => to,
+            RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
+        };
         let stored = operation_at(&held.view, held.lease.task, to).is_some();
-        let step = (!ctx.tried(Attempt("step", held.at, row))).then_some((0, Some(event.id)));
-        let ahead = (!stored && !ctx.tried(Attempt("request", held.at, row))).then_some((1, None));
-        let Some(step) = ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect()) else {
+        let ahead = ("request", self.plan.ahead);
+        let Some(step) = step_form(ctx, (held.at, row), event.id, ahead, stored) else {
             return Ok(Did::Idle);
         };
         self.request(ctx, &held, row, to, step)
@@ -612,7 +629,7 @@ impl Run {
         let planned = &self.plan.tasks[held.at];
         let mut candidates = Vec::new();
         for (row, kind) in planned.rows.iter().enumerate() {
-            let RowPlan::Effect(to) = *kind;
+            let RowPlan::Effect(to) = *kind else { continue };
             let Some(operation) = operation_at(&held.view, held.lease.task, to) else {
                 continue;
             };
@@ -652,17 +669,30 @@ impl Run {
         };
         let mut candidates = Vec::new();
         for (row, kind) in self.plan.tasks[held.at].rows.iter().enumerate() {
-            let RowPlan::Effect(to) = *kind;
-            let stored = operation_at(&held.view, held.lease.task, to).is_some();
-            let open = !ctx.tried(Attempt("request", held.at, row));
+            let (stored, open) = match *kind {
+                RowPlan::Effect(to) => {
+                    let stored = operation_at(&held.view, held.lease.task, to).is_some();
+                    (stored, !ctx.tried(Attempt("request", held.at, row)))
+                }
+                RowPlan::Wait(wait) => {
+                    let stored = held.view.wait(wait.correlation);
+                    let stored = stored.is_some_and(|stored| stored.task == held.lease.task);
+                    (stored, !ctx.tried(Attempt("register", held.at, row)))
+                }
+            };
             if stored && open && !self.again.contains(&(held.at, row)) {
-                candidates.push((row, (row, to)));
+                candidates.push((row, (row, *kind)));
             }
         }
-        let Some((row, to)) = ctx.pick(KIND_AGAIN, candidates) else {
+        let Some((row, kind)) = ctx.pick(KIND_AGAIN, candidates) else {
             return Ok(Did::Idle);
         };
-        self.request(ctx, &held, row, to, None)
+        match kind {
+            RowPlan::Effect(to) => self.request(ctx, &held, row, to, None),
+            RowPlan::Wait(wait) => {
+                waits::register(ctx, &held, row, wait, None, Some(&mut self.again))
+            }
+        }
     }
 
     fn finish(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
@@ -736,6 +766,7 @@ mod tests {
             expected,
             slots: 2,
             findings: 0,
+            ahead: false,
         })
     }
 
@@ -1350,8 +1381,9 @@ mod tests {
         rig.engine.release();
     }
 
-    /// The slot handles a repeated receipt through `record_receipt`. If the nested put reopens the operation as
-    /// `Unknown`, the operation ends the call in `Confirmed`.
+    /// The slot calls `record_receipt` for a repeated receipt. When the nested put reopens the operation as
+    /// `Unknown`, `record_receipt` ends `Contended` and preserves the row and version from the put. On the next
+    /// receipt step, the slot retries `record_receipt` on the `Unknown` row and again gets `Contended`.
     #[test]
     fn a_receipt_recorded_again_reports_duplicate_where_the_operation_moved() {
         for nested in [None, Some(Confirmed), Some(OperationState::Unknown)] {
@@ -1380,6 +1412,7 @@ mod tests {
                 });
             }
             let before = stored(&world, id);
+            let held = version(&slot, &Key::Operation(id));
             let mut host = Host::new(plan(expected, None));
             let first = before_calls(&rig, A);
             let started = |rig: &Rig| {
@@ -1398,6 +1431,39 @@ mod tests {
                 rig.engine.unused().is_empty(),
                 "moved={moved}: the nested put"
             );
+            if nested == Some(OperationState::Unknown) {
+                let reopened = Operation {
+                    state: OperationState::Unknown,
+                    ..before.clone()
+                };
+                let put = held.map(|held| held + 1);
+                let contended = [Attempt("receipt", 0, 0)];
+                let rule = "reopened: Contended (W8), as in p4::failed_operation_is_terminal";
+                assert_eq!(slot.held_contended(), contended, "{rule}");
+                let rule = "reopened: the row stands as the nested put left it";
+                assert_eq!(stored(&world, id), reopened, "{rule}");
+                assert_eq!(version(&slot, &Key::Operation(id)), put, "{rule}");
+                let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+                assert_eq!(again, None, "reopened");
+                assert!(slot.take_changed().is_empty(), "reopened");
+                world.push(0, arrival("k2"));
+                let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+                    kernel.intake(&source(0), 1)
+                });
+                assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+                let rule = "reopened: the next receipt step calls record_receipt over the row";
+                assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "{rule}");
+                assert_eq!(started(&rig), (2, 0), "{rule}");
+                let rule = "reopened: the second call ends Contended and stores nothing";
+                assert_eq!(slot.held_contended(), contended, "{rule}");
+                assert_eq!(stored(&world, id), reopened, "{rule}");
+                assert_eq!(version(&slot, &Key::Operation(id)), put, "{rule}");
+                let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+                assert_eq!(again, None, "reopened: no call confirmed the operation");
+                assert!(slot.take_changed().is_empty(), "reopened");
+                rig.engine.release();
+                continue;
+            }
             assert_eq!(stored(&world, id), before, "moved={moved}");
             let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
             assert_eq!(again, Some(1), "moved={moved}");
@@ -1495,6 +1561,7 @@ mod tests {
                 expected: expected.clone(),
                 slots: 2,
                 findings: 0,
+                ahead: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -1511,5 +1578,109 @@ mod tests {
             }
             rig.engine.release();
         }
+    }
+
+    #[test]
+    fn a_stored_wait_is_registered_again_once_where_duplicate_is_on() {
+        use tod_core::predicates::{PlannedTask, Row, RowKind};
+
+        use crate::plan_waits::{Class, WaitRow, correlation};
+        use crate::roles::fixture::starts;
+        use crate::slot::Phase;
+
+        let wait = WaitRow {
+            correlation: correlation(0, 0),
+            class: Class::Late,
+            deadline_ms: 20_000,
+            ahead: true,
+        };
+        for duplicate in [true, false] {
+            let mut rig = rig();
+            if duplicate {
+                rig.shared.words = [Word::Duplicate].into();
+            }
+            let mut slot = rig.slot(A, 0);
+            let _ = another(&rig, &mut slot, "t0r0", 0);
+            let row = Row::new(delivery(0, 0), RowKind::Wait(wait.correlation));
+            let expected = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+            let plan = Arc::new(TaskPlan {
+                slots: 2,
+                tasks: vec![PlanTask {
+                    finding: None,
+                    rows: vec![RowPlan::Wait(wait)],
+                    cancelled: false,
+                }],
+                closing: Closing::Reconcile,
+                findings: 0,
+                expected: expected.clone(),
+                ahead: true,
+            });
+            let mut run = Run::new(plan, Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "no wait is stored");
+            let held = run.held(&slot).expect("a lease value on the planned task");
+            let first = waits::register(&mut slot, &held, 0, wait, None, None);
+            assert_eq!(first, Ok(Did::Acted));
+            let key = Key::Wait(wait.correlation);
+            let stored = (version(&slot, &key), slot.world().read(&key));
+            let registering = |verb: &Verb| matches!(verb, Verb::RegisterWait(_));
+            let before = starts(&rig, A, registering);
+            slot.set_phase(Phase::Liveness);
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "the liveness phase");
+            slot.set_phase(Phase::Fault);
+            let repeated = if duplicate { Did::Acted } else { Did::Idle };
+            assert_eq!(run.again(&mut slot), Ok(repeated), "duplicate {duplicate}");
+            let calls = starts(&rig, A, registering) - before;
+            assert_eq!(calls, usize::from(duplicate), "duplicate {duplicate}");
+            assert_eq!((version(&slot, &key), slot.world().read(&key)), stored);
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "once a row");
+            let marked: BTreeSet<(usize, usize)> = if duplicate {
+                [(0, 0)].into()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(run.again, marked);
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn an_ahead_plan_requests_an_effect_row_s_intent_before_its_step() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let plan = Arc::new(TaskPlan {
+            ahead: true,
+            ..(*plan(expected.clone(), None)).clone()
+        });
+        let mut run = Run::new(plan, Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let row = &expected.tasks[0].rows[0];
+        let status = |slot: &SlotContext| {
+            let view = slot.world().snapshot();
+            let event = view.events().find(|e| e.delivery_id == row.delivery);
+            event.map(|e| e.status)
+        };
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        assert_eq!(slot.world().task_operations(task).len(), 1, "the intent");
+        assert_eq!(status(&slot), Some(EventStatus::Pending), "no step yet");
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        assert_eq!(status(&slot), Some(EventStatus::Handled));
+        assert_eq!(slot.world().task_operations(task).len(), 1);
+        let named = slot.counters().get(witness::NAMED_STORED).copied();
+        assert_eq!(named, Some(1));
+        let forms: Vec<u64> = rig
+            .decisions()
+            .into_iter()
+            .filter(|decision| decision.1 == KIND_AHEAD)
+            .map(|decision| decision.2)
+            .collect();
+        assert_eq!(
+            forms,
+            [(1 << 32) | 1, 1 << 32],
+            "one form stands at each pick"
+        );
+        rig.engine.release();
     }
 }

@@ -2,7 +2,7 @@
 //! `tod_sim::seed::read_seed` and fails by its own assertion with the text that `run_case` returns. A failure
 //! replays with `TOD_SEED=<seed> cargo test -p tod-sim -- <case> --exact`.
 
-use std::io;
+use std::io::{self, Write as _};
 
 use tod_sim::report::{Case, Report, run_case};
 use tod_sim::scenarios::{tasks, waits};
@@ -23,8 +23,61 @@ fn path(full: &'static str) -> &'static str {
 fn graded(cases: &[Case], path: &'static str) -> Report {
     match run_case(cases, path, read_seed(), &mut io::stderr()) {
         Ok(report) => report,
-        Err(text) => panic!("{text}"),
+        Err(text) => {
+            // Libtest captures the panic. Write to process stderr for graders that read it directly.
+            let detail = text.strip_suffix('\n').unwrap_or(&text);
+            let _ = writeln!(io::stderr().lock(), "{detail}");
+            panic!("{text}");
+        }
     }
+}
+
+#[test]
+fn graded_failure_reaches_stderr_under_capture() {
+    use tod_sim::report::{Decision, Failure, FailureId, Oracle};
+
+    const NAME: &str = "graded_failure_reaches_stderr_under_capture";
+    const CHILD: &str = "TOD_SIM_GRADED_STDERR_CHILD";
+    let case = Case {
+        name: NAME,
+        invariant: 2,
+        run: |seed, _| {
+            let mut report = Report::new(NAME, seed);
+            report.trace.push(Decision {
+                kind: 1,
+                slot: 0,
+                call: 1,
+                value: 2,
+            });
+            report.failure = Some(Failure {
+                id: FailureId::NotLive,
+                detail: "fixture did not settle".into(),
+            });
+            report
+        },
+    };
+    if std::env::var_os(CHILD).is_some() {
+        let _report = graded(&[case], NAME);
+        return;
+    }
+    let seed = 7;
+    let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", NAME])
+        .env(CHILD, "1")
+        .env("TOD_SEED", seed.to_string())
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .output()
+        .expect("run the graded failure under libtest capture");
+    assert!(
+        !child.status.success(),
+        "the graded failure must fail the test"
+    );
+    let report = (case.run)(seed, Oracle::On);
+    let detail = report.failure_text().expect("the fixture fails");
+    assert_eq!(
+        String::from_utf8_lossy(&child.stderr),
+        format!("{}\n{detail}", report.line())
+    );
 }
 
 macro_rules! graded {
@@ -44,6 +97,20 @@ mod sim {
     mod i2 {
         graded!(one_action_one_write_across_workers);
     }
+    mod i3 {
+        graded!(waits_settle_once_under_racing_settlers);
+    }
+    mod i6 {
+        graded!(two_workers_crash_one_other_finishes);
+        graded!(stale_holder_is_fenced_inside_a_verb);
+    }
+    mod i11 {
+        graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
+        graded!(
+            a_writer_that_records_no_cause_is_rejected,
+            tod_sim::replay_cases::CASES
+        );
+    }
 }
 
 use tod_sim::replay_cases::{ALL_WORDS, ALL_WORDS_SHAPE};
@@ -57,15 +124,41 @@ mod plan {
     use tod_core::records::DestinationId;
     use tod_sim::faults::COHORTS;
     use tod_sim::plan_tasks::{Closing, RowPlan, Shape, TaskPlan, delivery, destination};
-    use tod_sim::report::{Oracle, Word};
+    use tod_sim::plan_waits::{Class, DEADLINES_MS, Rows, WaitRow, Waits, correlation};
+    use tod_sim::report::{Decision, Oracle, Word};
     use tod_sim::roles::tasks::{KIND_RECEIPT_VERB, witness};
+    use tod_sim::roles::waits::witness::WAIT_AGAIN;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
+    use tod_sim::scenarios::waits;
     use tod_sim::seed::cohort;
+
+    fn registered(name: &str) -> tod_sim::report::Case {
+        let mut cases = waits::cases().into_iter();
+        let case = cases.find(|case| case.name == name);
+        case.unwrap_or_else(|| panic!("{name} is registered"))
+    }
 
     /// Literal bounds keep the test's size limits independent of the planner's constants.
     #[test]
     fn each_plan_keeps_its_sizes() {
-        for (shape, case) in [(I2_SHAPE, I2), (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS)] {
+        let by_cohort = Shape {
+            profile: tod_sim::faults::Profile {
+                all_words: false,
+                ..crate::ALL_WORDS_SHAPE.profile
+            },
+            ..crate::ALL_WORDS_SHAPE
+        };
+        let shapes = [
+            (I2_SHAPE, I2, 2, 1),
+            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS, 2, 1),
+            (by_cohort, "plan::early_first_by_cohort", 2, 1),
+            (waits::I3_SHAPE, waits::I3, 0, 0),
+            (waits::I6_CRASH_SHAPE, waits::I6_CRASH, 0, 0),
+            (waits::I6_STALE_SHAPE, waits::I6_STALE, 0, 1),
+            (waits::I11_SHAPE, waits::I11, 0, 0),
+        ];
+        for (shape, case, goal_tasks, cancel_set) in shapes {
+            let mut forced_rows = BTreeSet::new();
             for seed in 0..64 {
                 let plan = TaskPlan::new(&shape, case, seed);
                 let at = format!("{case} seed {seed}");
@@ -76,42 +169,362 @@ mod plan {
                 let bound = tod_sim::liveness::bound(&plan.expected, plan.arrivals().len(), 1);
                 assert!(bound <= 600, "{at}: the liveness bound {bound}");
                 assert_eq!(plan.expected.tasks.len(), tasks, "{at}");
+                assert_eq!(plan.ahead, shape.waits.ahead, "{at}");
+                let reorder = shape.profile.words(seed).contains(&Word::Reorder);
+                let mut kinds = BTreeSet::new();
+                let mut ids = BTreeSet::new();
                 for (ordinal, task) in plan.tasks.iter().enumerate() {
                     assert!((1..=3).contains(&task.rows.len()), "{at}");
-                    let to: Vec<usize> = task
-                        .rows
-                        .iter()
-                        .map(|row| match row {
-                            RowPlan::Effect(to) => *to,
-                        })
-                        .collect();
-                    assert!(to.len() <= 2, "{at}: two effect rows at most");
                     let expected = &plan.expected.tasks[ordinal];
                     assert_eq!(expected.cancelled, task.cancelled, "{at}");
-                    assert_eq!(expected.rows.len(), to.len(), "{at}");
-                    for (row, (planned, &to)) in expected.rows.iter().zip(&to).enumerate() {
+                    assert_eq!(expected.rows.len(), task.rows.len(), "{at}");
+                    let mut to = Vec::new();
+                    for (row, (planned, kind)) in expected.rows.iter().zip(&task.rows).enumerate() {
                         assert_eq!(planned.delivery, delivery(ordinal, row), "{at}");
-                        assert_eq!(planned.kind, RowKind::Effect(destination(to)), "{at}");
-                        let named = ["mail", "tracker"].map(|name| DestinationId::new(name).ok());
-                        assert!(named.contains(&Some(destination(to))), "{at}");
+                        let named = match *kind {
+                            RowPlan::Effect(at) => {
+                                to.push(destination(at));
+                                kinds.insert("effect");
+                                RowKind::Effect(destination(at))
+                            }
+                            RowPlan::Wait(wait) => {
+                                kinds.insert("wait");
+                                assert!(ids.insert(wait.correlation), "{at}: a shared id");
+                                let forced = shape.waits.early_first
+                                    && reorder
+                                    && task.finding == Some(0)
+                                    && row == 0;
+                                check_wait(
+                                    &at,
+                                    wait,
+                                    (ordinal, row),
+                                    shape.waits.ahead,
+                                    reorder,
+                                    forced,
+                                );
+                                RowKind::Wait(wait.correlation)
+                            }
+                        };
+                        assert_eq!(planned.kind, named, "{at}");
                     }
-                    let ids: BTreeSet<DestinationId> =
-                        to.iter().map(|&to| destination(to)).collect();
-                    assert_eq!(ids.len(), task.rows.len(), "{at}: distinct destinations");
+                    let named = ["mail", "tracker"].map(|name| DestinationId::new(name).ok());
+                    assert!(
+                        to.iter().all(|to| named.contains(&Some(to.clone()))),
+                        "{at}"
+                    );
+                    let ids: BTreeSet<&DestinationId> = to.iter().collect();
+                    assert!(
+                        to.len() <= 2 && ids.len() == to.len(),
+                        "{at}: distinct destinations"
+                    );
+                    if task.cancelled {
+                        assert!(!to.is_empty(), "{at}: a cancelled task has an effect row");
+                    }
+                }
+                let expected_kinds: BTreeSet<&str> = match shape.waits.rows {
+                    Rows::Effects => ["effect"].into(),
+                    Rows::Waits => ["wait"].into(),
+                    Rows::Mixed => ["effect", "wait"].into(),
+                };
+                assert_eq!(kinds, expected_kinds, "{at}");
+                if shape.waits.early_first {
+                    let first = plan.tasks.iter().find(|task| task.finding == Some(0));
+                    let row = first.and_then(|task| task.rows.first()).copied();
+                    let early =
+                        matches!(row, Some(RowPlan::Wait(w)) if w.class == Class::Early && w.ahead);
+                    assert_eq!(
+                        early, reorder,
+                        "{at}: the first wait row is early and ahead where the run enables reorder"
+                    );
+                    assert!(
+                        reorder || !shape.profile.all_words,
+                        "{at}: every word is enabled"
+                    );
+                    forced_rows.insert(early);
                 }
                 let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
                 assert_eq!(findings, (0..plan.findings).collect::<Vec<_>>(), "{at}");
                 let goals = plan.tasks.iter().filter(|task| task.finding.is_none());
-                assert!(goals.clone().count() == 2 && goals.clone().all(|task| !task.cancelled));
+                assert_eq!(
+                    goals.clone().count(),
+                    if shape.goal_pair { 2 } else { 0 },
+                    "{at}"
+                );
+                assert_eq!(
+                    goals.clone().count(),
+                    goal_tasks,
+                    "{at}: goal-serving tasks"
+                );
+                assert!(goals.clone().all(|task| !task.cancelled), "{at}");
                 let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
-                assert_eq!(cancelled, 1, "{at}");
+                assert_eq!(cancelled, usize::from(shape.cancel), "{at}");
+                assert_eq!(cancelled, cancel_set, "{at}: cancelled tasks");
             }
+            let expected_rows: BTreeSet<bool> = match shape.waits.early_first {
+                true if shape.profile.all_words => [true].into(),
+                true => [false, true].into(),
+                false => BTreeSet::new(),
+            };
+            assert_eq!(
+                forced_rows, expected_rows,
+                "{case}: the seeds with a forced early row and those without"
+            );
+        }
+    }
+
+    fn check_wait(
+        at: &str,
+        wait: WaitRow,
+        (ordinal, row): (usize, usize),
+        ahead: bool,
+        reorder: bool,
+        forced: bool,
+    ) {
+        assert_eq!(wait.correlation, correlation(ordinal, row), "{at}");
+        assert!(DEADLINES_MS.contains(&wait.deadline_ms), "{at}");
+        assert_eq!(wait.ahead, ahead || forced, "{at}: row {ordinal}.{row}");
+        if forced {
+            assert_eq!(wait.class, Class::Early, "{at}: the forced early row");
+        } else if !reorder {
+            assert_ne!(wait.class, Class::Early, "{at}: reorder is off");
+            let short = wait.deadline_ms < 20_000;
+            assert!(wait.class == Class::Never || !short, "{at}: reorder is off");
+        }
+    }
+
+    #[test]
+    fn the_wait_rows_draw_each_class_and_deadline_and_the_trace_holds_the_plan() {
+        use tod_sim::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE};
+        let (mut classes, mut deadlines) = (BTreeSet::new(), BTreeSet::new());
+        for seed in 0..64 {
+            let plan = TaskPlan::new(&waits::I3_SHAPE, waits::I3, seed);
+            for row in plan.tasks.iter().flat_map(|task| &task.rows) {
+                if let RowPlan::Wait(wait) = row {
+                    classes.insert(wait.class);
+                    deadlines.insert(wait.deadline_ms);
+                }
+            }
+            let report = run_shape(&waits::I3_SHAPE, waits::I3, seed, Oracle::Off);
+            let plans =
+                |d: &&tod_sim::report::Decision| (KIND_PLAN..=KIND_PLAN_DEADLINE).contains(&d.kind);
+            let recorded: Vec<(u16, u64)> = report
+                .trace
+                .records()
+                .iter()
+                .filter(plans)
+                .map(|d| (d.kind, d.value))
+                .collect();
+            assert_eq!(recorded, plan.decisions(), "seed {seed}");
+        }
+        assert_eq!(classes.len(), 4, "{classes:?}");
+        assert_eq!(deadlines.into_iter().collect::<Vec<_>>(), DEADLINES_MS);
+    }
+
+    /// Each `Profile` describes one wait-row case.
+    struct Profile {
+        name: &'static str,
+        shape: Shape,
+        mixed: bool,
+        ahead: bool,
+        cancels: usize,
+        episodes: &'static [u8],
+        crashes: bool,
+        slots: (usize, usize),
+        tasks: (usize, usize),
+    }
+
+    const PROFILES: [Profile; 4] = [
+        Profile {
+            name: waits::I3,
+            shape: waits::I3_SHAPE,
+            mixed: false,
+            ahead: false,
+            cancels: 0,
+            episodes: &[],
+            crashes: true,
+            slots: (2, 3),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I6_CRASH,
+            shape: waits::I6_CRASH_SHAPE,
+            mixed: true,
+            ahead: false,
+            cancels: 0,
+            episodes: &[3],
+            crashes: true,
+            slots: (2, 2),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I6_STALE,
+            shape: waits::I6_STALE_SHAPE,
+            mixed: true,
+            ahead: true,
+            cancels: 1,
+            episodes: &[2],
+            crashes: false,
+            slots: (2, 2),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I11,
+            shape: waits::I11_SHAPE,
+            mixed: true,
+            ahead: false,
+            cancels: 0,
+            episodes: &[3],
+            crashes: true,
+            slots: (2, 2),
+            tasks: (2, 4),
+        },
+    ];
+
+    #[test]
+    fn each_wait_case_records_its_plan_and_runs_its_profile() {
+        use tod_sim::faults::KIND_EPISODE;
+        use tod_sim::plan_tasks::Closing;
+        use tod_sim::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE, KIND_PLAN_ROW, KIND_PLAN_TASK};
+        let codes = [Class::Early, Class::Racing, Class::Late, Class::Never];
+        let registered = waits::cases();
+        for profile in PROFILES {
+            let Profile {
+                name,
+                shape,
+                mixed,
+                ahead,
+                cancels,
+                episodes,
+                crashes,
+                slots,
+                tasks,
+            } = profile;
+            let case = registered.iter().find(|case| case.name == name);
+            let case = case.unwrap_or_else(|| panic!("{name} is registered"));
+            assert_eq!(shape.profile.episodes, episodes, "{name}");
+            assert_eq!(shape.profile.drawn_crashes, crashes, "{name}");
+            let (mut slot_counts, mut task_counts) = (BTreeSet::new(), BTreeSet::new());
+            let (mut selected, mut drawn) = (BTreeSet::new(), false);
+            for seed in 0..64 {
+                let at = format!("{name} seed {seed}");
+                let report = (case.run)(seed, Oracle::Off);
+                let cohort_words = COHORTS[usize::from(cohort(seed))].iter().copied();
+                assert_eq!(
+                    report.enabled_words,
+                    cohort_words.collect(),
+                    "{at}: enabled words"
+                );
+                let digit = (seed / 8) % 8;
+                let number: u8 = match digit {
+                    1 => 1,
+                    2..=4 => 2,
+                    5 => 3,
+                    6 => 4,
+                    _ => 0,
+                };
+                let aimed = seed % 8 != 0 && episodes.contains(&number);
+                let mut plan_records = report.trace.records().iter();
+                let episode = plan_records.find(|d| d.kind == KIND_EPISODE);
+                assert_eq!(
+                    episode.map(|d| d.value),
+                    Some(if aimed { digit } else { 0 }),
+                    "{at}: the episode the registered case selects"
+                );
+                let crashed = report.words.contains(&Word::Crash);
+                if aimed {
+                    selected.insert(number);
+                }
+                if !(aimed && matches!(number, 1 | 3)) {
+                    assert!(crashes || !crashed, "{at}: a drawn crash");
+                    drawn |= crashed;
+                }
+                let plan = TaskPlan::new(&shape, name, seed);
+                assert!((slots.0..=slots.1).contains(&plan.slots), "{at}");
+                slot_counts.insert(plan.slots);
+                task_counts.insert(plan.tasks.len());
+                let records = report.trace.records();
+                let used: BTreeSet<u16> = records.iter().map(|d| d.slot).collect();
+                let used: Vec<usize> = used
+                    .into_iter()
+                    .filter(|&slot| slot != Decision::NO_SLOT)
+                    .map(usize::from)
+                    .collect();
+                assert_eq!(used, (0..plan.slots).collect::<Vec<_>>(), "{at}");
+                let kinds = KIND_PLAN..=KIND_PLAN_DEADLINE;
+                let mut plans = records.iter().filter(|d| kinds.contains(&d.kind));
+                let mut next = |kind: u16| {
+                    let record = plans.next().unwrap_or_else(|| panic!("{at}: no record"));
+                    assert_eq!(record.kind, kind, "{at}");
+                    record.value
+                };
+                let wide = |value: usize| u64::try_from(value).expect("small");
+                let head = next(KIND_PLAN);
+                let closing = u64::from(plan.closing == Closing::Reconcile);
+                assert_eq!(head, (wide(plan.slots) << 32) | closing, "{at}");
+                let mut found = BTreeSet::new();
+                for (ordinal, task) in plan.tasks.iter().enumerate() {
+                    let value = next(KIND_PLAN_TASK);
+                    let finding = task.finding.map_or(0, |finding| wide(finding) + 1);
+                    assert_eq!(value >> 32, finding, "{at}");
+                    assert_eq!((value >> 16) & 0xffff, u64::from(task.cancelled), "{at}");
+                    assert_eq!(value & 0xffff, wide(task.rows.len()), "{at}");
+                    for (row, kind) in task.rows.iter().enumerate() {
+                        let value = next(KIND_PLAN_ROW);
+                        let place = (wide(ordinal) << 40) | (wide(row) << 32);
+                        assert_eq!(value & !0xffff_ffff, place, "{at}");
+                        match *kind {
+                            RowPlan::Effect(to) => {
+                                found.insert("effect");
+                                assert_eq!(value & 0xffff_ffff, wide(to), "{at}");
+                            }
+                            RowPlan::Wait(wait) => {
+                                found.insert("wait");
+                                assert_eq!(wait.ahead, ahead, "{at}");
+                                let code = (value >> 8) & 0xff;
+                                let class = codes[usize::try_from(code).expect("small")];
+                                let bits = (1 << 31) | (code << 8) | u64::from(wait.ahead);
+                                assert_eq!(
+                                    (value & 0xffff_ffff, class),
+                                    (bits, wait.class),
+                                    "{at}"
+                                );
+                                assert_eq!(next(KIND_PLAN_DEADLINE), wait.deadline_ms, "{at}");
+                            }
+                        }
+                    }
+                }
+                assert!(plans.next().is_none(), "{at}: a record outside the plan");
+                let expected: BTreeSet<&str> = if mixed {
+                    ["effect", "wait"].into()
+                } else {
+                    ["wait"].into()
+                };
+                assert_eq!(found, expected, "{at}");
+                assert_eq!(plan.ahead, ahead, "{at}");
+                let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
+                assert_eq!(cancelled, cancels, "{at}");
+            }
+            assert_eq!(slot_counts, (slots.0..=slots.1).collect(), "{name}: slots");
+            assert_eq!(task_counts, (tasks.0..=tasks.1).collect(), "{name}: tasks");
+            assert_eq!(
+                selected,
+                episodes.iter().copied().collect(),
+                "{name}: each listed episode is selected at some seed"
+            );
+            assert_eq!(
+                drawn, crashes,
+                "{name}: a crash at some seed whose episode crashes no slot"
+            );
         }
     }
 
     #[test]
     fn the_plans_of_the_seeds_reach_the_sizes_of_their_shape() {
-        for (shape, case) in [(I2_SHAPE, I2), (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS)] {
+        let shapes = [
+            (I2_SHAPE, I2, 2),
+            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS, 3),
+        ];
+        for (shape, case, most) in shapes {
             let plans: Vec<TaskPlan> = (0..64)
                 .map(|seed| TaskPlan::new(&shape, case, seed))
                 .collect();
@@ -124,16 +537,18 @@ mod plan {
                 tasks.filter(|task| task.finding.is_some())
             };
             let rows: BTreeSet<usize> = findings().map(|task| task.rows.len()).collect();
-            assert_eq!(rows, BTreeSet::from([1, 2]), "{case}: rows of a task");
-            let first = findings().map(|task| {
-                let RowPlan::Effect(to) = task.rows[0];
-                to
+            assert_eq!(rows, (1..=most).collect(), "{case}: rows of a task");
+            let first = findings().filter_map(|task| {
+                task.rows.iter().find_map(|row| match row {
+                    RowPlan::Effect(to) => Some(*to),
+                    RowPlan::Wait(_) => None,
+                })
             });
             let first: BTreeSet<usize> = first.collect();
             assert_eq!(
                 first,
                 BTreeSet::from([0, 1]),
-                "{case}: the first row's destination"
+                "{case}: the first effect row's destination"
             );
             let closing = |verb| plans.iter().any(|plan| plan.closing == verb);
             assert!(
@@ -183,17 +598,65 @@ mod plan {
                 },
                 "shape.tasks 0..=1 outside 1..=4",
             ),
+            (
+                Shape {
+                    waits: Waits {
+                        rows: Rows::Waits,
+                        ahead: false,
+                        early_first: false,
+                    },
+                    ..I2_SHAPE
+                },
+                "shape.waits: wait rows alone beside a cancel set or a goal pair",
+            ),
+            (
+                Shape {
+                    goal_pair: false,
+                    tasks: (1, 4),
+                    waits: Waits {
+                        rows: Rows::Waits,
+                        ahead: false,
+                        early_first: false,
+                    },
+                    ..I2_SHAPE
+                },
+                "shape.waits: wait rows alone beside a cancel set or a goal pair",
+            ),
+            (
+                Shape {
+                    waits: Waits {
+                        rows: Rows::Effects,
+                        ahead: true,
+                        early_first: true,
+                    },
+                    ..I2_SHAPE
+                },
+                "shape.waits: early_first without wait rows",
+            ),
+            (
+                Shape {
+                    tasks: (0, 2),
+                    goal_pair: false,
+                    cancel: false,
+                    waits: Waits {
+                        rows: Rows::Mixed,
+                        ahead: false,
+                        early_first: false,
+                    },
+                    ..I2_SHAPE
+                },
+                "shape.tasks 0..=2 outside 1..=4",
+            ),
         ];
         for (shape, message) in shapes {
             let refused = catch_unwind(AssertUnwindSafe(|| TaskPlan::new(&shape, I2, 0)));
             let text = refused
                 .err()
-                .and_then(|panic| panic.downcast::<String>().ok());
-            assert_eq!(
-                text.as_deref().map(String::as_str),
-                Some(message),
-                "{shape:?}"
-            );
+                .and_then(|panic| match panic.downcast::<String>() {
+                    Ok(text) => Some(*text),
+                    Err(panic) => panic.downcast::<&str>().ok().map(|text| (*text).to_owned()),
+                });
+            assert_eq!(text.as_deref(), Some(message), "{shape:?}");
         }
     }
 
@@ -250,6 +713,34 @@ mod plan {
             };
             assert_eq!(count(other), 0, "seed {seed}");
         }
+        for case in [waits::I3, waits::I6_CRASH, waits::I6_STALE, waits::I11] {
+            let run = registered(case).run;
+            let mut repeated = false;
+            for seed in 0..64 {
+                let report = run(seed, Oracle::Off);
+                let again = report.witnesses.get(WAIT_AGAIN).copied().unwrap_or(0);
+                let enabled = COHORTS[usize::from(cohort(seed))].contains(&Word::Duplicate);
+                assert!(enabled || again == 0, "{case} seed {seed}: {again}");
+                repeated |= again > 0;
+            }
+            assert!(repeated, "{case}: no run repeats a registration");
+        }
+    }
+
+    #[test]
+    fn a_run_without_reorder_reports_no_reorder() {
+        for case in [waits::I3, waits::I6_CRASH, waits::I11] {
+            let run = registered(case).run;
+            let mut reported = false;
+            for seed in 0..64 {
+                let report = run(seed, Oracle::Off);
+                let enabled = COHORTS[usize::from(cohort(seed))].contains(&Word::Reorder);
+                let words = report.words.contains(&Word::Reorder);
+                assert!(enabled || !words, "{case} seed {seed}: {:?}", report.words);
+                reported |= words;
+            }
+            assert!(reported, "{case}: no run reports reorder");
+        }
     }
 
     #[test]
@@ -286,25 +777,43 @@ mod plan {
 }
 
 mod witness {
+    use std::collections::BTreeSet;
+
     use tod_sim::engine::witness as engine;
     use tod_sim::faults::{KIND_FIRED, Profile};
     use tod_sim::plan_tasks::Shape;
     use tod_sim::report::{Case, Decision, Oracle, sweep};
     use tod_sim::roles::tasks::witness as roles;
+    use tod_sim::roles::waits::witness as waits;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
+    use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 19] = [
+    const WITNESSES: [(&str, Option<&str>); 39] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
         (roles::ROW_4_RECORD_RECEIPT, Some("sim::i2::")),
         (roles::ROW_4_RECONCILE, Some("sim::i2::")),
+        (waits::ROW_5_EARLY, None),
+        (waits::ROW_5_NO_WAIT, None),
+        (waits::ROW_5_REGISTER, None),
+        (engine::PUSH_DURING_REGISTRATION, Some("sim::i3::")),
+        (waits::WAIT_AGAIN, Some("sim::i3::")),
+        (waits::ROW_6_AFTER_TIMEOUT, None),
+        (waits::ROW_6_AFTER_COMPLETION, None),
         (engine::ROW_9, None),
         (engine::ROW_10, None),
         (engine::ROW_11, Some("sim::i2::")),
-        (engine::ROW_14, None),
+        (waits::ROW_12_STORE, Some("sim::i3::")),
+        (waits::ROW_12_SLOT_CLOCK, Some("sim::i3::")),
+        (engine::ROW_13_REGISTER_WAIT, Some("sim::i6::")),
+        (engine::ROW_13_REQUEST_EFFECT, Some("sim::i6::")),
+        (engine::ROW_13_DISPATCH, Some("sim::i6::")),
+        (engine::ROW_14, Some("sim::i6::")),
         (engine::EPISODE_3, None),
+        (engine::EPISODE_3, Some(tod_sim::scenarios::waits::I6_CRASH)),
+        (engine::ROW_9, Some(tod_sim::scenarios::waits::I6_CRASH)),
         (engine::EPISODE_4, Some("sim::i2::")),
         (roles::GOAL_PAIR, None),
         (engine::NESTED_COMMIT, None),
@@ -314,15 +823,25 @@ mod witness {
         (engine::FAILED_ACK, None),
         (roles::RECEIPT_AGAIN, None),
         (roles::NAMED_STORED, None),
+        (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I3)),
+        (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_CRASH)),
+        (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_STALE)),
+        (engine::ROW_9, Some(wait_cases::I11)),
+        (engine::FACT_AFTER_TAKEOVER, Some(wait_cases::I11)),
+        (engine::WAIT_RESUMED_ELSEWHERE, Some(wait_cases::I11)),
     ];
 
-    const ORACLE_SEED: u64 = 15;
+    /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
+    const ORACLE_SEED: u64 = 0;
+    const FAULT_SEED: u64 = 7;
+    /// Each case of `tasks::cases()` must meet a fault inside a verb at seed 15.
+    const HELD_FAULT_SEED: u64 = 15;
 
     /// The names of the cases whose run at the oracle seed with the oracle off holds a premise or an accepted
     /// count. A run with the oracle off judges nothing, so both maps of its report are empty.
-    fn judged_with_the_oracle_off(cases: &[Case]) -> Vec<&'static str> {
+    fn judged_with_the_oracle_off(cases: &[Case], seed: u64) -> Vec<&'static str> {
         let judged = |case: &&Case| {
-            let off = (case.run)(ORACLE_SEED, Oracle::Off);
+            let off = (case.run)(seed, Oracle::Off);
             !(off.premises.is_empty() && off.accepted.is_empty())
         };
         cases.iter().filter(judged).map(|case| case.name).collect()
@@ -330,27 +849,98 @@ mod witness {
 
     #[test]
     fn dev_seeds_reach_every_witness() {
-        let premises = [("end_work", "sim::i2::")];
+        let premises = [
+            ("end_work", "sim::i2::"),
+            ("i6_c", "sim::i6::"),
+            ("fact_paths", "sim::i11::"),
+        ];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
         assert!(found.is_empty(), "{}", found.join("\n"));
-        let judged = judged_with_the_oracle_off(&crate::cases());
-        assert!(judged.is_empty(), "judged with the oracle off: {judged:?}");
-        for case in crate::cases() {
-            let report = (case.run)(ORACLE_SEED, Oracle::On);
-            let inside = [
-                engine::NESTED_COMMIT,
-                engine::APPLIED_UNAVAILABLE,
-                engine::CRASH_AFTER_COMMIT,
-                engine::FAILED_STORE_READ,
-                engine::FAILED_ACK,
-            ];
-            let count = |name: &&str| report.witnesses.get(*name).copied().unwrap_or(0);
+        for seed in [ORACLE_SEED, FAULT_SEED] {
+            let judged = judged_with_the_oracle_off(&crate::cases(), seed);
             assert!(
-                inside.iter().any(|name| count(name) > 0),
-                "{}: no fault inside a verb",
-                case.name
+                judged.is_empty(),
+                "seed {seed}: judged with the oracle off: {judged:?}"
             );
         }
+        let inside = [
+            engine::NESTED_COMMIT,
+            engine::APPLIED_UNAVAILABLE,
+            engine::CRASH_AFTER_COMMIT,
+            engine::FAILED_STORE_READ,
+            engine::FAILED_ACK,
+        ];
+        let held = crate::tasks::cases();
+        for case in crate::cases() {
+            let mut faulted = Vec::new();
+            for seed in (FAULT_SEED..64).step_by(8) {
+                let report = (case.run)(seed, Oracle::On);
+                let off = (case.run)(seed, Oracle::Off);
+                assert_eq!(report.failure, None, "{} at seed {seed}", case.name);
+                assert!(
+                    off.premises.is_empty() && off.accepted.is_empty(),
+                    "{} at seed {seed}: judged with the oracle off",
+                    case.name
+                );
+                for (premise, prefix) in premises {
+                    if case.name.starts_with(prefix) {
+                        let held = report.premises.get(premise).copied().unwrap_or(0);
+                        assert!(
+                            held > 0,
+                            "{} at seed {seed}: no premise of {premise}",
+                            case.name
+                        );
+                    }
+                }
+                assert_eq!(
+                    report.digest(),
+                    off.digest(),
+                    "{} at seed {seed}",
+                    case.name
+                );
+                assert_eq!(
+                    report.witnesses, off.witnesses,
+                    "{} at seed {seed}",
+                    case.name
+                );
+                let count = |name: &&str| report.witnesses.get(*name).copied().unwrap_or(0);
+                if inside.iter().any(|name| count(name) > 0) {
+                    faulted.push(seed);
+                }
+            }
+            assert!(
+                !faulted.is_empty(),
+                "{}: no fault inside a verb at the seeds of cohort 7",
+                case.name
+            );
+            if held.iter().any(|held| held.name == case.name) {
+                assert!(
+                    faulted.contains(&HELD_FAULT_SEED),
+                    "{}: no fault inside a verb at seed {HELD_FAULT_SEED}, one at the seeds {faulted:?}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    /// Decision 11 of issue 17 gives `sim::i3::` a completion during registration. At `RACING_SEED` the engine
+    /// pushes a planned completion while the call that creates its wait is in flight.
+    const RACING_SEED: u64 = 0;
+
+    #[test]
+    fn a_named_seed_pushes_a_completion_while_its_registration_is_in_flight() {
+        let report = run_shape(
+            &wait_cases::I3_SHAPE,
+            wait_cases::I3,
+            RACING_SEED,
+            Oracle::On,
+        );
+        assert_eq!(report.failure, None, "seed {RACING_SEED}");
+        let pushed = report.witnesses.get(engine::PUSH_DURING_REGISTRATION);
+        assert!(
+            pushed.is_some_and(|count| *count > 0),
+            "seed {RACING_SEED}: no completion pushed during its registration"
+        );
     }
 
     #[test]
@@ -360,7 +950,79 @@ mod witness {
             invariant: 2,
             run: |seed, _| run_shape(&I2_SHAPE, I2, seed, Oracle::On),
         };
-        assert_eq!(judged_with_the_oracle_off(&[always_on]), [I2]);
+        assert_eq!(judged_with_the_oracle_off(&[always_on], ORACLE_SEED), [I2]);
+    }
+
+    /// Each tuple names a wait case. The first list identifies oracle functions that must record a premise for
+    /// every seed in `0..64`; the second list identifies those that must record one for one seed at least.
+    const JUDGED: [(&str, &[&str], &[&str]); 4] = [
+        (
+            wait_cases::I3,
+            &["i3_c", "end_waits", "commit_step", "end_work"],
+            &["i3_a", "i3_d", "registration"],
+        ),
+        (
+            wait_cases::I6_CRASH,
+            &["i6_c", "commit_step", "end_work"],
+            &[],
+        ),
+        (
+            wait_cases::I6_STALE,
+            &["i6_c", "commit_step", "end_work"],
+            &["i6_h"],
+        ),
+        (
+            wait_cases::I11,
+            &["fact_paths", "i6_c", "commit_step", "end_work"],
+            &[],
+        ),
+    ];
+
+    /// For each seed in `0..64`, `unjudged` reports one line per `every` premise that lacks a positive count.
+    /// It reports one more line per `some` premise that lacks a positive count at all 64 seeds.
+    fn unjudged(case: &Case, every: &[&str], some: &[&str]) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut reached = BTreeSet::new();
+        for seed in 0..64 {
+            let report = (case.run)(seed, Oracle::On);
+            assert_eq!(report.failure, None, "{} seed {seed}", case.name);
+            let held = |premise: &&str| report.premises.get(*premise).is_some_and(|n| *n > 0);
+            let zero = every.iter().filter(|premise| !held(premise));
+            found.extend(zero.map(|premise| format!("seed {seed}: no premise of {premise}")));
+            reached.extend(some.iter().copied().filter(|premise| held(premise)));
+        }
+        let never = some.iter().filter(|premise| !reached.contains(*premise));
+        found.extend(never.map(|premise| format!("seeds 0 to 63: no premise of {premise}")));
+        found
+    }
+
+    #[test]
+    fn each_wait_case_judges_the_functions_of_its_invariant() {
+        let cases = wait_cases::cases();
+        for (name, every, some) in JUDGED {
+            let case = cases.iter().find(|case| case.name == name);
+            let case = case.unwrap_or_else(|| panic!("{name} is registered"));
+            let found = unjudged(case, every, some);
+            assert!(found.is_empty(), "{name}:\n{}", found.join("\n"));
+        }
+    }
+
+    #[test]
+    fn a_wait_case_that_runs_with_the_oracle_off_judges_no_function() {
+        use wait_cases::{I3, I3_SHAPE};
+        let off = Case {
+            name: I3,
+            invariant: 3,
+            run: |seed, _| run_shape(&I3_SHAPE, I3, seed, Oracle::Off),
+        };
+        let (_, every, some) = JUDGED[0];
+        let found = unjudged(&off, every, some);
+        assert_eq!(found.len(), 64 * every.len() + some.len(), "{found:?}");
+        assert_eq!(found[0], "seed 0: no premise of i3_c");
+        assert_eq!(
+            found.last().map(String::as_str),
+            Some("seeds 0 to 63: no premise of registration")
+        );
     }
 
     /// `episode4` counts episode 4 firings. The episodes 1 and 3 profile isolates drawn lost answers, which
