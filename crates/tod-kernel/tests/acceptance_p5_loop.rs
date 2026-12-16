@@ -87,6 +87,7 @@ impl Fixture {
             fail_summary: AtomicBool::new(false),
             fail_due: Mutex::new(None),
             show_claimable: Mutex::new(None),
+            after_now: Mutex::new(None),
         });
         let own = rig.ports.worker();
         let at = START.checked_add_signed(skew).unwrap();
@@ -393,6 +394,9 @@ struct Clocked {
     fail_due: Mutex<Option<usize>>,
     /// The next `ClaimableFrom` read consumes the stored pair and inserts the row at the stored index.
     show_claimable: Mutex<Option<(usize, Versioned)>>,
+    /// With `after_now` set, the next `now` that reaches `inner.now()` consumes the timestamp, sets the clock to it,
+    /// and returns the pre-update result.
+    after_now: Mutex<Option<Timestamp>>,
 }
 
 impl RecordStore for Clocked {
@@ -407,6 +411,11 @@ impl RecordStore for Clocked {
                 PortErrorKind::Unavailable,
                 "an armed clock failure",
             ));
+        }
+        if let Some(at) = locked(&self.after_now).take() {
+            let now = self.inner.now();
+            self.inner.records().set(at);
+            return now;
         }
         self.inner.now()
     }
@@ -4524,26 +4533,29 @@ mod acceptance {
             assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
             assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
 
-            let (mut fx, task, wait) = parked(seed, page, step);
-            let expiry = fx.expiry(task);
-            arrive(&fx, "done", wait);
-            assert_eq!(fx.worker.take_in().settled, 1, "the caller's take-in");
-            assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
-            let rival = fx.task("rival");
-            fx.at(expiry - START);
-            assert!(!fx.listed(task), "the work queue waits for the expiry");
-            let clock = fx.rig.worker_store();
-            let past = Timestamp::from_millis(expiry + 1);
-            fx.store.before_read(move || clock.set(past));
-            assert_eq!(fx.did(), PassKind::Claimed, "live at its expiry");
-            assert_eq!(fx.now(), expiry + 1, "the take-in moved the clock");
-            let state = fx.rig.task(task).0.state;
-            assert_eq!(
-                state,
-                TaskState::Running,
-                "the walk judges by the pass's reading"
-            );
-            assert_eq!(fx.rig.task(rival).0.state, TaskState::Pending);
+            for moving in [false, true] {
+                let (mut fx, task, wait) = parked(seed, page, step);
+                let expiry = fx.expiry(task);
+                arrive(&fx, "done", wait);
+                assert_eq!(fx.worker.take_in().settled, 1, "the caller's take-in");
+                assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
+                let rival = fx.task("rival");
+                fx.at(expiry - START);
+                assert!(!fx.listed(task), "the work queue waits for the expiry");
+                if moving {
+                    *locked(&fx.clocked.after_now) = Some(Timestamp::from_millis(expiry + 1));
+                }
+                assert_eq!(fx.did(), PassKind::Claimed, "live at its expiry");
+                let moved = expiry + u64::from(moving);
+                assert_eq!(fx.now(), moved, "the clock moves past the pass's reading");
+                let state = fx.rig.task(task).0.state;
+                assert_eq!(
+                    state,
+                    TaskState::Running,
+                    "the walk judges by the pass's reading"
+                );
+                assert_eq!(fx.rig.task(rival).0.state, TaskState::Pending);
+            }
         }
 
         #[test]
@@ -4613,6 +4625,8 @@ mod acceptance {
                 before.fencing_token.get() + 1,
                 "one more grant"
             );
+            let fresh = granted.lease_expires_at > before.lease_expires_at;
+            assert!(fresh, "the lost grant set a fresh term");
             let reads = fx.store.reads(&Key::Task(kept));
             assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
             assert_eq!(fx.rig.task(second).0.state, TaskState::Running);
@@ -4626,11 +4640,14 @@ mod acceptance {
             finish(&mut fx, step);
             assert_eq!(stepped(&mut fx, step), PassKind::Idle);
             assert_eq!(fx.store.reads(&Key::Task(kept)), reads + 1, "left the list");
+            fx.listed_past_expiry(kept);
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             parks_first(&fx, seed, 1);
             fx.task("kept-0");
             fx.task("kept-1");
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            contend(&fx, listed[0]);
             let parks = park_each(&mut fx, step, 2);
             for (n, &(_, wait)) in parks.iter().enumerate() {
                 arrive(&fx, &format!("done-{n}"), wait);
@@ -4639,13 +4656,19 @@ mod acceptance {
             let [(first, _), (behind, _)] = parks[..] else {
                 panic!("two parks")
             };
+            assert!(behind < first, "the task parked first holds the greater id");
             let queued = fx.task("queued");
             let unclaimed = fx.rig.row(&Key::Task(queued));
             contend(&fx, first);
+            let attempts = fx.store.commit_attempts().len();
             assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
             let ran = fx.store.ran();
             let tried = (ran.before_get, ran.before_commit);
-            assert_eq!(tried, (1, 8), "the walk tries the task parked first");
+            assert_eq!(tried, (2, 16), "the walk tries the task parked first");
+            let tried = &fx.store.commit_attempts()[attempts..];
+            let conflict = Err(CommitError::Conflict(Key::Task(first)));
+            let conflicts = tried.iter().filter(|tried| **tried == conflict).count();
+            assert_eq!(conflicts, 8, "a Contended claim: {tried:?}");
             let state = fx.rig.task(behind).0.state;
             assert_eq!(
                 state,
@@ -4661,6 +4684,39 @@ mod acceptance {
             finish(&mut fx, step);
             assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
             assert_eq!(fx.rig.task(first).0.state, TaskState::Running);
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            parks_first(&fx, seed, 1);
+            fx.task("kept");
+            let [(kept, _)] = park_each(&mut fx, step, 1)[..] else {
+                panic!("one park")
+            };
+            let at = fx.rig.at();
+            for n in 0..=page {
+                fx.task(&format!("listed-{n}"));
+            }
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            let Some((&healthy, refused)) = listed.split_last() else {
+                panic!("a listed task behind the page")
+            };
+            assert_eq!(refused.len() as u64, page, "one page of refused claims");
+            for &task in refused {
+                let mut half = fx.rig.task(task).0;
+                half.lease_holder = Some(WorkerId::mint(at, fx.rig.draw()).unwrap());
+                fx.rig.put(Record::Task(half));
+            }
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle, "a refused page");
+            fx.store
+                .fail_get_of(Key::Task(kept), PortErrorKind::Unavailable);
+            assert_eq!(stepped(&mut fx, step), PassKind::Idle, "a failed read");
+            let mut repaired = fx.rig.task(refused[0]).0;
+            repaired.lease_expires_at = Some(Timestamp::from_millis(START - 3));
+            fx.rig.put(Record::Task(repaired));
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            let state = fx.rig.task(refused[0]).0.state;
+            assert_eq!(state, TaskState::Running, "the pass reads the first page");
+            assert_eq!(fx.rig.task(healthy).0.state, TaskState::Pending);
+            assert_eq!(fx.rig.task(kept).0.state, TaskState::Waiting);
         }
 
         #[test]
@@ -4748,26 +4804,39 @@ mod acceptance {
             }
             assert_eq!(fx.store.reads(&key), reads + 1, "no later read");
 
-            let mut fx = Fixture::new(limits(200, LONG, page.max(3)), 0, &[]);
+            let mut fx = Fixture::new(limits(200, LONG, page.max(4)), 0, &[]);
             parks_first(&fx, seed, 1);
-            for n in 0..3 {
+            for n in 0..4 {
                 fx.task(&format!("kept-{n}"));
             }
-            let parks = park_each(&mut fx, step, 3);
-            let [(waiting, wait), (cancelled, _), (ready, done)] = parks[..] else {
-                panic!("three parks")
+            let parks = park_each(&mut fx, step, 4);
+            let [
+                (waiting, wait),
+                (cancelled, _),
+                (ready, done),
+                (later, also),
+            ] = parks[..]
+            else {
+                panic!("four parks")
             };
             fx.rig.kernel.cancel_task(cancelled).unwrap();
             arrive(&fx, "done", done);
-            assert_eq!(fx.worker.take_in().settled, 1, "the caller's take-in");
+            arrive(&fx, "also", also);
+            assert_eq!(fx.worker.take_in().settled, 2, "the caller's take-in");
             let queued = fx.task("queued");
             let unclaimed = fx.rig.row(&Key::Task(queued));
+            let (gone, reads) = (Key::Task(cancelled), fx.store.reads(&Key::Task(cancelled)));
             assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
             let state = fx.rig.task(ready).0.state;
             assert_eq!(
                 state,
                 TaskState::Running,
                 "the walk goes on past a removed entry"
+            );
+            assert_eq!(
+                fx.store.reads(&gone),
+                reads + 1,
+                "one read of the cancelled row"
             );
             assert_eq!(
                 fx.rig.row(&Key::Task(queued)),
@@ -4781,7 +4850,19 @@ mod acceptance {
             assert_eq!(
                 state,
                 TaskState::Running,
-                "the removal takes the cancelled entry"
+                "the Waiting entry keeps its place"
+            );
+            assert_eq!(fx.rig.task(later).0.state, TaskState::Pending);
+            finish(&mut fx, step);
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(later).0.state, TaskState::Running);
+            finish(&mut fx, step);
+            assert_eq!(stepped(&mut fx, step), PassKind::Claimed);
+            assert_eq!(fx.rig.task(queued).0.state, TaskState::Running);
+            assert_eq!(
+                fx.store.reads(&gone),
+                reads + 1,
+                "the cancelled entry left the list"
             );
         }
     }
