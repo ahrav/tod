@@ -1429,7 +1429,7 @@ mod acceptance {
             handle.replies.record_applied();
             handle.call(&revoked, &lease, &appends[0]).unwrap();
             let applied = handle.replies.take_applied();
-            assert_eq!(applied.len(), 5);
+            assert_eq!(applied.len(), 6);
             for (commit, label) in [
                 (INPUT_COMMIT, TraceLabel::Input),
                 (REQUEST_COMMIT, TraceLabel::Request),
@@ -1867,9 +1867,9 @@ mod acceptance {
         fn model_call_survives_a_kill_at_each_commit() {
             let mut draws = stream("model_call_survives_a_kill_at_each_commit");
             let mut policy = policy(&mut draws);
-            // An answer's cost then falls below its quote, so kill 5's charge tells the hold from the cost.
+            // The test expects settlement to charge the answer's cost exactly once and clear the hold.
             policy.max_output = u32::try_from(draws.between(33, 48)).unwrap();
-            let plans: Vec<KillPlan> = (1..=5)
+            let plans: Vec<KillPlan> = (1..=6)
                 .map(|kill| {
                     let earlier = draws.between(0, 2);
                     let earlier = (0..earlier).map(|n| text(&mut draws, &format!("earlier {n}:")));
@@ -1881,7 +1881,7 @@ mod acceptance {
             let (put_later, third) = (text(&mut draws, "put later:"), text(&mut draws, "third:"));
             let later = draws.between(1, 3);
             let (mut plans_killed, mut plans_successor) = (Vec::new(), Vec::new());
-            for (kill, (earlier, killed, successor)) in (1..=5).zip(plans) {
+            for (kill, (earlier, killed, successor)) in (1..=6).zip(plans) {
                 if kill == 1 {
                     plans_killed.clone_from(&killed);
                     plans_successor.clone_from(&successor);
@@ -1945,18 +1945,23 @@ mod acceptance {
                         );
                         assert_eq!(
                             answer,
-                            Ok(ModelOutcome::Answered {
-                                output: adapter.output,
-                                stop: adapter.stop,
-                                charge: hold,
-                            })
+                            Err(KernelError::Unavailable),
+                            "kill {kill}: the release guard meets the dead store"
                         );
                     }
                 }
                 let holds = spend_of(rig, case.scope).map_or_else(Vec::new, |(row, _)| row.holds);
                 let stood =
                     spend_of(rig, case.scope).map_or(0, |(row, _)| row.settled.billionths());
-                assert_eq!(stood, settled, "kill {kill} settles nothing");
+                let settled = if kill == 6 {
+                    settled + first.quotes.last_answer().cost.billionths()
+                } else {
+                    settled
+                };
+                assert_eq!(
+                    stood, settled,
+                    "kill {kill} settles the turn's cost at kill 6 alone"
+                );
                 let stands = |label| case.entry(label, p).is_some();
                 let entries =
                     [TraceLabel::Input, TraceLabel::Request, TraceLabel::Output].map(stands);
@@ -1976,6 +1981,11 @@ mod acceptance {
                 );
                 if kill == 1 {
                     assert!(holds.is_empty(), "a refused reservation holds nothing");
+                } else if kill == 6 {
+                    assert!(
+                        holds.is_empty(),
+                        "the settle ahead of kill 6 released the hold"
+                    );
                 } else {
                     let held: Vec<(Cost, _)> = holds
                         .iter()
@@ -2029,7 +2039,11 @@ mod acceptance {
                 assert_eq!(case.stand_in().calls().pop().unwrap().prompt, bytes);
                 let after = spend_of(rig, case.scope).unwrap().0.holds;
                 let left: Vec<Cost> = after.iter().map(|hold| hold.amount).collect();
-                let want: Vec<Cost> = if kill == 1 { vec![] } else { vec![hold] };
+                let want: Vec<Cost> = if matches!(kill, 1 | 6) {
+                    vec![]
+                } else {
+                    vec![hold]
+                };
                 assert_eq!(left, want, "kill {kill}: the dead turn's hold still counts");
                 assert_eq!(
                     after, holds,
@@ -3582,7 +3596,8 @@ mod acceptance {
                     );
                     let want = terminals.map(|label| label == own);
                     assert_eq!(stands.map(|row| row.is_some()), want, "{leg}");
-                    assert_eq!(attempts, vec![Ok(()); 5], "{leg}");
+                    let commits = if faulted { 5 } else { 6 };
+                    assert_eq!(attempts, vec![Ok(()); commits], "{leg}");
                     continue;
                 };
                 assert_eq!(answer, Err(refused.clone()), "{leg}");
@@ -3744,7 +3759,7 @@ mod acceptance {
                 );
                 assert_eq!(wrote.len(), 4, "{point}: then the manifest and the output");
                 assert_eq!(wrote[3], output, "{point}");
-                let mut want = vec![Ok(()); 5];
+                let mut want = vec![Ok(()); 6];
                 match point {
                     "the snapshot" => {}
                     "the input commit" => want.insert(1, conflict(&lease)),
@@ -3817,7 +3832,7 @@ mod acceptance {
                     let mut want = vec![Ok(()); commit - 1];
                     want.extend(vec![conflict(&lease); renewals]);
                     let sent = renewals < KERNEL_ATTEMPTS;
-                    let rest = if sent { 6 - commit } else { 1 };
+                    let rest = if sent { 7 - commit } else { 1 };
                     want.extend(vec![Ok(()); rest]);
                     assert_eq!(hooked.commit_attempts()[tried..], want, "{leg}");
                     let stands = [TraceLabel::Input, TraceLabel::Request, TraceLabel::Output]

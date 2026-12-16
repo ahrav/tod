@@ -12,3 +12,8 @@ layer = "tool"
 tod-core = { path = "../tod-core" }
 tod-kernel = { path = "../tod-kernel" }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[[bin]]
+name = "tod-sim"
+path = "src/main.rs"
+test = false

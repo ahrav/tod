@@ -281,6 +281,7 @@ dependencies = [
  "tod-destination-file",
  "tod-intake-spool",
  "tod-kernel",
+ "tod-runner-child",
  "tod-store-sqlite",
 ]
 
@@ -334,6 +335,7 @@ dependencies = [
  "libc",
  "postcard",
  "tod-core",
+ "tod-kernel",
 ]
 
 [[package]]
@@ -368,6 +370,9 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "tod-core",
+]
 
 [[package]]
 name = "zmij"
