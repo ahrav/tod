@@ -6,8 +6,10 @@ pub mod waits;
 
 use tod_core::ports::intake::Arrival;
 use tod_core::predicates::ExpectedWork;
+use tod_core::records::CorrelationId;
 
 use crate::faults::Profile;
+use crate::ports::Verb;
 use crate::roles::Role;
 use crate::slot::Mark;
 use crate::world::{Fixture, World};
@@ -17,6 +19,16 @@ pub struct View<'a> {
     /// The count of the scenario's arrivals that the engine has pushed.
     pub pushed: usize,
     pub in_flight: &'a [Mark],
+}
+
+impl View<'_> {
+    pub(crate) fn registering(&self, id: CorrelationId) -> bool {
+        self.in_flight.iter().any(|mark| match &mark.verb {
+            Verb::RegisterWait(at) => *at == id,
+            Verb::CommitStep { waits, .. } => waits.contains(&id),
+            _ => false,
+        })
+    }
 }
 
 pub type Read<T> = Box<dyn Fn(&View<'_>) -> T + Send>;

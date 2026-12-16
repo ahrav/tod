@@ -21,8 +21,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, FencingToken, Key, OperationId, SourceId, TaskId, TaskState, Timestamp,
-    WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, SourceId, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -33,6 +33,7 @@ use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, Outcome, Port, Probe, SlotId, Verb, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
+use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
 use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
@@ -54,6 +55,8 @@ struct Flight {
     /// The run's last snapshot at the start mark.
     start: Option<Arc<Snapshot>>,
     has_applied: bool,
+    /// A completion eligible for the marked registration was pending at the verb's start.
+    pending_completion: bool,
     commit_attempts: u32,
     /// The lease's token differed from its task's stored token at the start mark.
     stale: bool,
@@ -777,6 +780,9 @@ impl Run {
                 continue;
             }
             let arrival = (push.content)(&view);
+            let registering = arrival.correlation_id().is_some_and(|id| {
+                view.registering(id) && self.world.read(&Key::Wait(id)).is_none()
+            });
             let starts_wave = self.in_liveness().then(|| {
                 let source = &self.world.fixture().sources[push.source].source;
                 self.unacked(source) == 0
@@ -786,6 +792,9 @@ impl Run {
             pushed += 1;
             {
                 let mut core = self.core();
+                if registering {
+                    core.count(witness::PUSH_DURING_REGISTRATION);
+                }
                 if let Some(starts_wave) = starts_wave {
                     core.intake_cost.add(1, starts_wave);
                 }
@@ -866,6 +875,39 @@ impl Run {
         let rows = self.world.host().record_store().scan(kind);
         let rows = rows.expect("the in-memory store answers every read");
         rows.into_iter().map(Versioned::into_record).collect()
+    }
+
+    fn pending_completion(&self, id: CorrelationId, task: TaskId) -> bool {
+        self.scan(RecordKind::Event).iter().any(|row| {
+            matches!(row, Record::Event(event)
+            if event.correlation_id == Some(id) && event.status == EventStatus::Pending
+                && event.task.is_none_or(|owner| owner == task))
+        })
+    }
+
+    /// Version one identifies a creation among the keys of an applied commit.
+    fn created(&self, key: &Key) -> Option<Record> {
+        let read = self.world.host().record_store().get(key);
+        read.expect("the in-memory store answers every read")
+            .filter(|row| row.version() == 1)
+            .map(Versioned::into_record)
+    }
+
+    fn completion_order(&self, puts: &[Key]) -> (u64, bool) {
+        let (mut early, mut late) = (0, false);
+        for key in puts {
+            if matches!(key, Key::Event(_))
+                && let Some(Record::Event(event)) = self.created(key)
+                && let Some(id) = event.correlation_id
+            {
+                match self.world.read(&Key::Wait(id)) {
+                    None => early += 1,
+                    Some(Record::Wait(wait)) => late |= wait.state != WaitState::Open,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        (early, late)
     }
 
     /// Returns the instants the store clock may move one millisecond past, then for the liveness phase the
@@ -1497,6 +1539,11 @@ impl Engine for Run {
         };
         let verb = mark.as_ref().map(|mark| &mark.verb);
         let intake = matches!(verb, Some(Verb::Intake(_))) && applied;
+        let (early, late) = if intake {
+            self.completion_order(puts)
+        } else {
+            (0, false)
+        };
         let intake_host = self.world.host().intake();
         let facts: Vec<_> = ahead
             .positions()
@@ -1518,10 +1565,22 @@ impl Engine for Run {
         } else {
             witness::Applied::default()
         };
+        let created_wait = match verb {
+            Some(Verb::RegisterWait(id)) if applied && puts.contains(&Key::Wait(*id)) => {
+                self.created(&Key::Wait(*id)).is_some()
+            }
+            _ => false,
+        };
         let (fence, rules) = {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
             core.round.0 |= wrote;
+            if early > 0 {
+                add_all(&mut core.report.witnesses, [(ROW_5_EARLY, early)]);
+            }
+            if (early > 0 || late) && core.plan.enabled().contains(&Word::Reorder) {
+                core.plan.land(Word::Reorder);
+            }
             if changed {
                 core.effects = core.effects.wrapping_add(1);
                 core.changed();
@@ -1616,6 +1675,9 @@ impl Engine for Run {
                 Verb::RegisterWait(correlation)
                     if applied && puts.contains(&Key::Wait(*correlation)) =>
                 {
+                    if flight.pending_completion && created_wait {
+                        core.count(ROW_5_REGISTER);
+                    }
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
                 Verb::CancelTask(_) if shown.cancels && flight.commit_attempts == 1 => {
@@ -1648,6 +1710,8 @@ impl Engine for Run {
             Verb::Intake(source) => Some(self.stored_position(source)),
             _ => None,
         };
+        let pending_completion = matches!((verb, lease), (Verb::RegisterWait(id), Some(lease))
+            if self.world.read(&Key::Wait(*id)).is_none() && self.pending_completion(*id, lease.task));
         let completion_pending = match (verb, lease) {
             (Verb::RegisterWait(wait), Some(lease)) => {
                 witness::pending_completion(&self.world, *wait, lease)
@@ -1663,6 +1727,7 @@ impl Engine for Run {
             },
             start: core.last.clone(),
             has_applied: false,
+            pending_completion,
             commit_attempts: 0,
             stale,
             stored: position,

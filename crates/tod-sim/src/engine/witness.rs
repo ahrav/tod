@@ -25,6 +25,7 @@ use crate::world::World;
 pub const ROW_1_STORED: &str = "row1.stored";
 pub const ROW_1_ACKED: &str = "row1.acked";
 pub const ROW_2: &str = "row2";
+pub const PUSH_DURING_REGISTRATION: &str = "wait.push_during_registration";
 pub const ROW_7: &str = "row7";
 pub const ROW_9: &str = "row9";
 pub const ROW_10: &str = "row10";
