@@ -11,7 +11,7 @@ layer = "tool"
 # The dynamic linker loads the library through LD_PRELOAD into the workload's process, where its symbols
 # intercept the C library's file and sync calls.
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 test = false
 doctest = false
 

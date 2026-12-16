@@ -72,15 +72,22 @@ fn run(command: &mut Command) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// `cargo test` can place `libtod_syncfault.so` in a separate build unit from the test executable.
 fn library() -> PathBuf {
-    let beside = Path::new(EXE).with_file_name("libtod_syncfault.so");
-    let deps = Path::new(EXE)
-        .with_file_name("deps")
-        .join("libtod_syncfault.so");
-    [beside, deps]
+    let profile = Path::new(EXE).parent().expect("the binary's directory");
+    let name = "libtod_syncfault.so";
+    let mut found = vec![profile.join(name), profile.join("deps").join(name)];
+    let units = fs::read_dir(profile.join("build/tod-syncfault"));
+    let units = units.into_iter().flatten().flatten();
+    found.extend(units.map(|unit| unit.path().join("out").join(name)));
+    let modified = |path: &PathBuf| fs::metadata(path).and_then(|data| data.modified()).ok();
+    let dated = found
         .into_iter()
-        .find(|path| path.is_file())
-        .expect("the harness's library in the binary's directory or its deps directory")
+        .filter_map(|path| Some((modified(&path)?, path)));
+    let (_, newest) = dated
+        .max()
+        .expect("the harness's library in the target directory");
+    newest
 }
 
 fn fields(line: &str) -> Vec<&str> {
