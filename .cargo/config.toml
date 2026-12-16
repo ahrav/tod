@@ -1,2 +1,5 @@
 [alias]
 xtask = "run --quiet --locked --package xtask --"
+
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"
