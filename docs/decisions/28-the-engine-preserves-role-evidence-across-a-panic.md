@@ -19,27 +19,42 @@ during unwinding could abort the process. A double panic within user code, an ab
 invalid scenario rejected before the catch are outside the report guarantee.
 
 The exact test name `engine::tests::nested_panic_fixture` names a test fixture, the nested-panic diagnostic
-case. The unit test of that name runs it at the seed that `TOD_SEED` gives, and `crates/tod-sim/tests/replay.rs`
-runs it in process through the library function `cli::run` with a case list that holds it, at the seed that
-`--seed` gives. Both use the case runner's report line, digest and failure text; `cli::run` returns status 1
-when the nested role panics, and the unit test fails there where the test binary is asked for it by its name.
-The failure text prints both replay lines, and the test's line is the one that replays the fixture: the binary
-resolves `--case` against `cases::all()` alone and answers the fixture's name as an unknown case. The
+case. The unit test of that name is the fixture's replay target: it is marked `#[ignore]`, so a run of the
+suite leaves it unstarted, and started with `--ignored` it runs the fixture at the seed that `TOD_SEED` gives.
+`crates/tod-sim/tests/replay.rs` runs the fixture in process through the library function `cli::run` with a
+case list that holds it, at the seed that `--seed` gives. Both use the case runner's report line, digest and
+failure text; `cli::run` returns status 1 when the nested role panics, and the replay target fails there with
+the failure text. The failure text of a fixture prints one replay line, the line of cargo's test harness with
+`--exact --ignored`, and no line of the binary: the binary resolves `--case` against `cases::all()` alone and
+answers the fixture's name as an unknown case with status 2. The field `replay` of `report::Report` chooses
+the form: its default, `Replay::TestAndBinary`, prints both lines, as every other case's failure text does,
+and a fixture's `run` sets `Replay::IgnoredTest` on the report it returns. One field on the report is the
+smallest form that reaches `cli::run` and `run_case`, which build the text from the report alone:
+`report::Case` keeps its three fields, and the engine, the scenarios and the roles keep every signature. The
 diagnostic stays out of the graded case list so ordinary sweeps do not run it.
 
+For these two fixtures' reports alone, the one line narrows the sentence of
+`25-a-run-is-named-by-commit-case-and-seed-and-its-digest-covers.md` and of
+`28-what-a-failing-run-reports.md` that a failure text holds two replay commands; both files keep their bytes,
+and the sentence holds for every report whose `replay` is the default. The engine's own report of each panic
+is such a report: the report that `execute` returns for the nested panic and for the opaque-payload panic
+holds the failure id `panic`, the seed and both commands, and `tests/replay.rs` holds both commands for the
+nested panic's own report through `cli::run`.
+
 The two panic fixtures read the seed of the whole test run, and a nested step panics at 31 of the seeds 0 to
-63: the nested-panic fixture's at 28 of them and the opaque-payload fixture's at 27. In a run of more tests
-each fixture's expectation therefore follows the seed: its run passes, or it fails with the id `panic` and the
-fixture's payload text, and any other failure fails the test. Asked for by its exact name, as the failure
-text's libtest line and the replaying tests ask, a fixture fails with the failure text. That replay form holds
-where the test binary's arguments hold `--exact` and one filter, the fixture's full name, and the process is
-none that nextest started. nextest starts one process for each test with those same arguments and sets the
-variable `NEXTEST` in it, so under nextest, as in a libtest run that is given both full names, each fixture's
-expectation follows the seed; the replaying tests start their child without that variable.
+63: the nested-panic fixture's at 28 of them and the opaque-payload fixture's at 27. Each fixture is therefore
+two tests. The suite's case, `the_nested_panic_fixture_passes_or_panics_with_its_planned_detail` and its
+opaque twin, runs in every run of the crate's tests, and its expectation follows the seed: the run passes, or
+it fails with the id `panic` and the fixture's payload text, and any other failure fails the case. The replay
+target keeps the fixture's name, the name that a failure text prints, and gives one verdict for one seed: it
+fails with the failure text where the run at `TOD_SEED` fails and passes where that run passes. Each test's
+verdict is a function of the seed alone, with the process arguments and nextest's variable `NEXTEST` unread:
+the cases on the fixtures start their children with that variable set and with it removed and hold the same
+results, and they hold that a run of more tests and a runner that names each test start no replay target.
 
 The exact test name `engine::tests::opaque_panic_fixture` selects the opaque-payload panic, whose payload's own
 destructor panics, in the unit tests alone: its payload type stands in the test build, so the binary refuses the
-name as an unknown case, and only the failure text's libtest line reruns it. The engine's other failure
-fixtures, a check that fails at step 5, a check that fails inside a nested step and the edited I1.b value
-judged through `evaluate`, rest on test-only hooks or a direct call; their tests check the form of the two
-replay lines and claim no replay.
+name as an unknown case, and the failure text's one line, with `--ignored`, reruns it. The engine's other
+failure fixtures, a check that fails at step 5, a check that fails inside a nested step and the edited I1.b
+value judged through `evaluate`, rest on test-only hooks or a direct call; their tests check the form of the
+two replay lines and claim no replay.

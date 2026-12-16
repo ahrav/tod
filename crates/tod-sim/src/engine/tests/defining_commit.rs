@@ -1251,7 +1251,7 @@ fn a_send_defines_where_the_stored_and_the_proposed_owner_are_the_lease_s_task()
             (*key == Key::Operation(stored.id)).then_some(row)
         };
         let verb = Verb::Dispatch(marked);
-        witness::defines(&verb, &lease, &Call::commit(&transaction), &held)
+        witness::defines(&verb, &lease, &Call::commit(&transaction), &held, false)
     };
     let sent = |task| {
         let mut proposed = intent(task);

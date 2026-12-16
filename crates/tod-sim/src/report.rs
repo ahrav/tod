@@ -151,6 +151,14 @@ impl Oracle {
 
 pub type Counts = BTreeMap<&'static str, u64>;
 
+/// When `oracle == Oracle::On`, `Replay` selects the commands that `Report::failure_text` appends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Replay {
+    #[default]
+    TestAndBinary,
+    IgnoredTest,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use = "inspect the simulation verdict"]
 pub struct Report {
@@ -166,6 +174,7 @@ pub struct Report {
     pub accepted: Counts,
     pub fault_calls: u32,
     pub liveness_calls: u32,
+    pub replay: Replay,
 }
 
 impl Report {
@@ -233,7 +242,11 @@ impl Report {
             let _ = writeln!(text, "  #{index} {decision}");
         }
         if oracle == Oracle::On {
-            text.push_str(&replay(case, seed));
+            let test = format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact");
+            let _ = match self.replay {
+                Replay::TestAndBinary => text.write_str(&replay(case, seed)),
+                Replay::IgnoredTest => writeln!(text, "{test} --ignored"),
+            };
         }
         text
     }
@@ -573,6 +586,31 @@ mod tests {
         ] {
             assert!(text.lines().any(|held| held == line), "{line}\n{text}");
         }
+    }
+
+    #[test]
+    fn a_report_s_replay_value_selects_the_replay_lines_of_its_failure_text() {
+        let replay = |report: &Report| -> Vec<String> {
+            let text = report.failure_text().expect("a failed report");
+            assert!(text.ends_with('\n'), "{text}");
+            let lines = text
+                .lines()
+                .skip_while(|line| !line.starts_with("replay: "));
+            lines.map(str::to_owned).collect()
+        };
+        let mut report = failed("sim::i6::a", 9);
+        assert_eq!(
+            replay(&report),
+            [
+                "replay: TOD_SEED=9 cargo test -p tod-sim -- sim::i6::a --exact",
+                "replay: cargo run --release --locked --bin tod-sim -- --seed 9 --case sim::i6::a",
+            ]
+        );
+        report.replay = super::Replay::IgnoredTest;
+        assert_eq!(
+            replay(&report),
+            ["replay: TOD_SEED=9 cargo test -p tod-sim -- sim::i6::a --exact --ignored"]
+        );
     }
 
     #[test]

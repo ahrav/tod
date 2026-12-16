@@ -1,6 +1,5 @@
 //! A stored body starts with the record's `schema_version` as a varint tag, followed by the `postcard` encoding
-//! of the record's struct. The form level is `SchemaVersion::INITIAL`, the version every record constructor
-//! stamps. `encode` writes `SchemaVersion::INITIAL` as the tag, and `decode` requires that tag.
+//! of the record's struct.
 
 use std::fmt;
 
@@ -15,9 +14,38 @@ use super::{
 use crate::ports::record_store::{Record, RecordKind};
 
 /// The longest stored body, in bytes. `encode` refuses a record whose body would be longer, and `decode` refuses
-/// longer bytes at the current level after it reads the tag and before it reads any field, so every body `encode`
-/// writes is one `decode` reads.
+/// longer bytes at every tag up to the kind's level after it reads the tag and before it reads any field, so every
+/// body `encode` writes is one `decode` reads.
 pub const MAX_BODY_LEN: usize = 1 << 20;
+
+const LEVEL_2: SchemaVersion = SchemaVersion::new(2).expect("2 lies above the initial version");
+
+pub const FORM_LEVEL: SchemaVersion = {
+    let mut highest = SchemaVersion::INITIAL;
+    let mut at = 0;
+    while at < RecordKind::ALL.len() {
+        let level = RecordKind::ALL[at].level();
+        if level.get() > highest.get() {
+            highest = level;
+        }
+        at += 1;
+    }
+    highest
+};
+
+const _: () = {
+    let mut at = 0;
+    while at < RecordKind::ALL.len() {
+        let kind = RecordKind::ALL[at];
+        let raised = matches!(kind, RecordKind::Event | RecordKind::TraceEntry);
+        assert!(
+            kind.level().get() == if raised { 2 } else { 1 },
+            "decode reads a tag below a kind's level through the level 1 copies of Event and TraceEntry \
+             alone, and a raise of any kind takes FORM_LEVEL plus one"
+        );
+        at += 1;
+    }
+};
 
 /// The failures of `encode`, `decode` and `Key::from_bytes`.
 #[non_exhaustive]
@@ -49,11 +77,10 @@ pub enum FormError {
     /// conversion refuses, such as an empty label, a counter below its initial value, or a `PortError` detail
     /// over its bound.
     InvalidValue,
-    /// The body decodes to a record whose own body differs from these bytes, such as a set out of order or a
-    /// varint with a needless byte, or its tag above the reader's level carries a needless byte.
+    /// The body decodes to a value whose own encoding under the body's tag differs from these bytes, such as a set
+    /// out of order or a varint with a needless byte, or its tag above the reader's level carries a needless byte.
     NotCanonical,
-    /// `encode` refuses a record of `kind` whose `schema_version`, `version`, differs from
-    /// `SchemaVersion::INITIAL`.
+    /// `encode` refuses a record of `kind` whose `schema_version`, `version`, differs from `kind.level()`.
     NotCurrent { kind: RecordKind, version: u64 },
     /// `Key::from_bytes` refuses bytes that are no key of the kind: an id of the wrong length, or source bytes
     /// that are not a valid `SourceId`.
@@ -85,7 +112,7 @@ impl fmt::Display for FormError {
             Self::NotCanonical => f.write_str("the body differs from the record's own body"),
             Self::NotCurrent { kind, version } => write!(
                 f,
-                "the {kind:?} record is at schema version {version}, off the form level"
+                "the {kind:?} record is at schema version {version}, off its kind's level"
             ),
             Self::NotAKey(kind) => write!(f, "the bytes are no {kind:?} key"),
             Self::TooLarge => write!(f, "the body is longer than {MAX_BODY_LEN} bytes"),
@@ -190,7 +217,7 @@ fn body<T: Serialize, F: Flavor>(
     record: &T,
     output: F,
 ) -> Result<F::Output, FormError> {
-    if version != SchemaVersion::INITIAL {
+    if version != kind.level() {
         return Err(FormError::NotCurrent {
             kind,
             version: version.get(),
@@ -202,9 +229,9 @@ fn body<T: Serialize, F: Flavor>(
     })
 }
 
-/// The stored body of `record`: its tag, then its struct. Equal records give equal bytes. A record whose
-/// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`, and a record whose body
-/// would be longer than `MAX_BODY_LEN` gives `TooLarge`.
+/// `encode` serializes `record.schema_version.get()` followed by the record struct. Equal records produce equal
+/// bytes. `encode` returns `NotCurrent` when `record.schema_version` differs from the record kind's level and
+/// `TooLarge` when the encoded body would exceed `MAX_BODY_LEN`.
 pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
     serialize_body(record, Bounded::new(MAX_BODY_LEN))
 }
@@ -234,19 +261,20 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
 
 /// The record of `kind` that `bytes` hold, read as the shape of `kind`.
 ///
-/// `kind` alone selects the shape, and a body holds no kind code, so bytes written for one kind may decode as
-/// another; a store reads `kind` from its row and compares the decoded record's key with the row's key. On
-/// success the record is the one value whose `encode` gives `bytes`. The refusals, in the order `decode` makes
+/// For a
+/// body at the kind's level, the record is the one value whose `encode` gives `bytes`. For an `Event` or
+/// `TraceEntry` with a tag below `kind.level()`, `decode` returns a record with `schema_version` set to
+/// `kind.level()`. The refusals, in the order `decode` makes
 /// them: `Truncated` for bytes that end inside the tag, and `Malformed` for a tag varint longer than a `u64`;
-/// `ZeroTag` for a tag of 0; for a tag above `SchemaVersion::INITIAL`, `NotCanonical` where the tag carries a
+/// `ZeroTag` for a tag of 0; for a tag above `kind.level()`, `NotCanonical` where the tag carries a
 /// needless byte and `NewerThanReader` otherwise; `TooLarge` for more than `MAX_BODY_LEN` bytes; `Truncated` for
 /// bytes that end inside a field, `Malformed` for a field whose bytes break the wire format and `InvalidValue`
 /// for a field value its type refuses; `TrailingBytes` for bytes after the body; `TagMismatch` for a whole body
 /// whose own valid `schema_version` differs from its tag; and `NotCanonical` for a body that differs from the
-/// encoding of the record it decodes to.
+/// encoding, under the body's own tag, of the value it reads.
 pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
     let (tag, rest) = postcard::take_from_bytes::<u64>(bytes).map_err(from_postcard)?;
-    let reader = SchemaVersion::INITIAL.get();
+    let reader = kind.level().get();
     if tag == 0 {
         return Err(FormError::ZeroTag);
     }
@@ -266,6 +294,12 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         return Err(FormError::TooLarge);
     }
     let record = match kind {
+        RecordKind::Event if tag < reader => {
+            return level_1::event(tag, rest, bytes).map(Record::Event);
+        }
+        RecordKind::TraceEntry if tag < reader => {
+            return level_1::trace_entry(tag, rest, bytes).map(Record::TraceEntry);
+        }
         RecordKind::Scope => Record::Scope(whole(rest)?),
         RecordKind::Event => Record::Event(whole(rest)?),
         RecordKind::Task => Record::Task(whole(rest)?),
@@ -282,7 +316,7 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
     match encode(&record) {
         Ok(again) if again == bytes => Ok(record),
         Ok(_) => Err(FormError::NotCanonical),
-        // At level 1 the tag equals `SchemaVersion::INITIAL`, so `NotCurrent` means the body's own
+        // On this path the tag equals `kind.level()`, so `NotCurrent` means the body's own
         // `schema_version` differs from the tag.
         Err(FormError::NotCurrent { version, .. }) => Err(FormError::TagMismatch {
             kind,
@@ -294,6 +328,23 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
 }
 
 impl RecordKind {
+    #[must_use]
+    pub const fn level(self) -> SchemaVersion {
+        match self {
+            Self::Event | Self::TraceEntry => LEVEL_2,
+            Self::Scope
+            | Self::Task
+            | Self::Wait
+            | Self::Operation
+            | Self::Subject
+            | Self::Link
+            | Self::Claim
+            | Self::SourceCursor
+            | Self::Note
+            | Self::Spend => SchemaVersion::INITIAL,
+        }
+    }
+
     /// Stores persist this code in the kind column. A code is stored data: it never changes and is never reused,
     /// and a new kind takes the next unused code.
     #[must_use]
@@ -383,5 +434,6 @@ impl DeliveryId {
     }
 }
 
+mod level_1;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

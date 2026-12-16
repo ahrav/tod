@@ -81,11 +81,11 @@ pub enum OpenError {
     /// The `meta` row is missing, names another layout than `user_version`, holds a form level or a clock mark
     /// that is no integer, or holds a form level below 1 or a clock mark below 0.
     Meta,
-    /// The `meta` row's form level is above the level of the records this binary reads.
+    /// The `meta` row's form level is above the form level this binary writes.
     NewerFormLevel {
         /// The form level the `meta` row holds.
         found: i64,
-        /// The form level this binary reads and writes, `SchemaVersion::INITIAL`.
+        /// The form level this binary writes.
         known: i64,
     },
     /// The store stands below the least layout at which a store that holds a record opens, and holds a record.

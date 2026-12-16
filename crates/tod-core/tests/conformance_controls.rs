@@ -296,21 +296,22 @@ mod conformance {
                 self.0.submit(correlation, task).map(|_| Submitted::New)
             }
 
-            fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
-                self.0.poll(run)
+            fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
+                self.0.poll(run, task)
             }
 
             fn answer(
                 &self,
                 run: CorrelationId,
+                task: TaskId,
                 seq: u64,
                 reply: RunReply,
             ) -> Result<(), PortError> {
-                self.0.answer(run, seq, reply)
+                self.0.answer(run, task, seq, reply)
             }
 
-            fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
-                self.0.stop(run)
+            fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
+                self.0.stop(run, task)
             }
         }
 

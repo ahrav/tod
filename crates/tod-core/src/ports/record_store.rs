@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{
-    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
-    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, FormError,
+    Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
+    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
+    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
     GoalVersion, Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
     MAX_BODY_LEN, ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin,
-    PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName,
-    ScopeState, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait,
-    WaitState, WorkerId, encode,
+    Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
+    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind,
+    Trigger, Wait, WaitState, WorkerId, encode,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
@@ -116,7 +117,7 @@ pub trait RecordStore: Send + Sync {
     /// `commit` judges the transaction and applies its puts in one atomic step against every other commit, so each
     /// guard and put expectation still holds when the puts land. An available store returns
     /// [`CommitError::Invalid`] when [`Transaction::is_valid`] returns `false` or when a put's record holds a
-    /// `schema_version` other than the one the record constructors stamp, [`SchemaVersion::INITIAL`], or a
+    /// `schema_version` that differs from its [`RecordKind::level`], or a
     /// stored body longer than [`MAX_BODY_LEN`], both of which [`encode`] refuses, then judges
     /// the guards in list order, then each put's expectation in list order, against the state before the commit,
     /// and returns the first failure. Each put stores the version [`Expect::next`] gives, so a put under `Version(u64::MAX)`
@@ -391,9 +392,8 @@ pub enum CommitError {
     Conflict(Key),
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),
-    /// [`Transaction::is_valid`] returned `false`, or a put's record holds a `schema_version` other than
-    /// the one the record constructors stamp, [`SchemaVersion::INITIAL`], or a stored body longer than
-    /// [`MAX_BODY_LEN`].
+    /// [`Transaction::is_valid`] returned `false`, or a put's record holds a `schema_version` that differs from
+    /// its [`RecordKind::level`], or a stored body longer than [`MAX_BODY_LEN`].
     Invalid,
     /// The store could not take the commit, or lost the answer to a commit that may have applied, so the
     /// outcome can be unknown. A later read shows the current state and names no attempt that wrote it, and a
@@ -1146,6 +1146,9 @@ impl Mint {
                         CorrelationId::mint(ids, self.draw())
                             .expect("an id time inside the id range"),
                     );
+                    let connection =
+                        Self::long("intake-", ConnectionId::MAX_LEN, ConnectionId::new);
+                    event.delivered_by = DeliveredBy::Connection(connection);
                 }
                 Record::Event(event)
             }
@@ -1235,6 +1238,25 @@ impl Mint {
                         locator: Self::long(" Locator \u{c9}\n ", Locator::MAX_LEN, Locator::new),
                         hash: ContentHash::of(b"fetchable"),
                     };
+                    let trace = |mint: &mut Self| {
+                        TraceId::mint(ids, mint.draw()).expect("an id time inside the id range")
+                    };
+                    let (first, cause, joined) = (trace(self), trace(self), trace(self));
+                    let event =
+                        EventId::mint(ids, self.draw()).expect("an id time inside the id range");
+                    entry.trace = Some(first);
+                    entry.cause = Cause::By(Key::TraceEntry(cause));
+                    entry.inputs = vec![Key::TraceEntry(joined), Key::Event(event)];
+                    entry.started_at = Some(Timestamp::from_millis(u64::MAX - 1));
+                    entry.ended_at = Some(Timestamp::from_millis(u64::MAX));
+                    entry.component = Some(Component::new(
+                        Self::long("name-", ComponentName::MAX_LEN, ComponentName::new),
+                        Self::long("version-", ComponentVersion::MAX_LEN, ComponentVersion::new),
+                    ));
+                    entry.outcome = Some(Outcome::failed(
+                        FaultClass::InternalFault,
+                        Self::long("code-", FaultCode::MAX_LEN, FaultCode::new),
+                    ));
                 }
                 Record::TraceEntry(entry)
             }
@@ -1492,6 +1514,20 @@ fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
             origin: Origin::Agent,
             ..link
         })],
+        Record::Event(event) => vec![Record::Event(Event {
+            delivered_by: DeliveredBy::Internal,
+            ..event
+        })],
+        Record::TraceEntry(entry) => vec![
+            Record::TraceEntry(TraceEntry {
+                cause: Cause::Legacy,
+                ..entry.clone()
+            }),
+            Record::TraceEntry(TraceEntry {
+                outcome: Some(Outcome::Completed),
+                ..entry
+            }),
+        ],
         _ => Vec::new(),
     }
 }
@@ -4028,22 +4064,21 @@ fn applies_nothing(store: &dyn RecordStore, records: [&Record; 2]) {
     }
 }
 
-/// The versions refused are the successor of the constant, a version whose low 32 bits equal the constant, and
-/// the largest version.
+/// Each record kind requires a `schema_version` equal to its [`RecordKind::level`].
 fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
     let held = Record::Subject(mint.subject());
     put_new(store, &held);
     let missing = mint.task().id;
-    let later = SchemaVersion::INITIAL
-        .successor()
-        .expect("a later schema version");
-    let wide =
-        SchemaVersion::new(SchemaVersion::INITIAL.get() | 1 << 32).expect("a valid schema version");
     let largest = SchemaVersion::new(u64::MAX).expect("a valid schema version");
-    let versions = [later, wide, largest];
     for kind in RecordKind::ALL {
+        let level = kind.level();
+        let below =
+            (1..level.get()).map(|version| SchemaVersion::new(version).expect("at least 1"));
+        let later = level.successor().expect("a later schema version");
+        let wide = SchemaVersion::new(level.get() | 1 << 32).expect("a valid schema version");
+        let versions: Vec<SchemaVersion> = below.chain([later, wide, largest]).collect();
         let unstamped = mint.record(kind, false);
-        for version in versions {
+        for &version in &versions {
             let stamped = with_schema(&unstamped, version);
             let fresh = Record::Task(mint.task());
             let cases = [
@@ -4063,7 +4098,7 @@ fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
             }
         }
         put_new(store, &unstamped);
-        for version in versions {
+        for &version in &versions {
             let raised = with_schema(&touched(&unstamped), version);
             let rule = format!("a changed put of a held {kind:?} at {version:?} is invalid");
             let transaction = put(&raised, Expect::Version(1));
@@ -4334,7 +4369,8 @@ fn stopped_handle_refuses_commits(
     );
     let first_reading = stopped.now().expect("the stopped handle reads the clock");
     let missing = mint.task().id;
-    let later = SchemaVersion::INITIAL
+    let later = RecordKind::Subject
+        .level()
         .successor()
         .expect("a later schema version");
     let duplicate = put_all([&fresh, &fresh]);
@@ -5935,9 +5971,9 @@ mod tests {
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
-        ClaimState, CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, FormError,
-        IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SchemaVersion, SourceId, TaskId,
-        TaskState, Timestamp, WaitState,
+        Cause, ClaimState, CompartmentId, CorrelationId, DeliveredBy, DeliveryId, EventId,
+        EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin, Outcome,
+        SourceId, TaskId, TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -6681,6 +6717,7 @@ mod tests {
         SettledHeldAsADouble,
         ScanStopsAtAThousand,
         RefusesABodyAtTheBound,
+        RefusesAStored(Third),
         OversizedAppliesTheRest,
         JudgesGuardsBeforeSize,
         SizesOnlyInserts,
@@ -6689,6 +6726,7 @@ mod tests {
         TaskKeepsItsBitBesideItsState,
         TaskWritesItsBitAloneOnce,
         KeepsTheLow63BitsOf(Wide),
+        TradesTheStepTimes,
         KeepsItsStored(Stood),
         Bound {
             states: u64,
@@ -6697,6 +6735,13 @@ mod tests {
         LandsOneUnderItsBound,
         PastTheBoundAppliesTheRest,
         PastTheBoundStoresItsBody,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Third {
+        InternalOrigin,
+        LegacyCause,
+        CompletedOutcome,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7427,6 +7472,19 @@ mod tests {
                         &puts.iter().map(cutting).collect::<Vec<_>>(),
                     ))
                 }
+                Fault::TradesTheStepTimes => {
+                    let trading = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::TraceEntry(entry) = &mut put.record {
+                            std::mem::swap(&mut entry.started_at, &mut entry.ended_at);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(trading).collect::<Vec<_>>(),
+                    ))
+                }
                 Fault::KeepsItsStored(stood) => {
                     let keeping = |put: &Put| {
                         let mut put = put.clone();
@@ -8133,7 +8191,7 @@ mod tests {
             }
             let transaction = if self.fault == Fault::NormalizesSchema {
                 let puts = transaction.puts.iter().map(|put| Put {
-                    record: with_schema(&put.record, SchemaVersion::INITIAL),
+                    record: with_schema(&put.record, put.record.kind().level()),
                     expect: put.expect,
                 });
                 Transaction {
@@ -8151,6 +8209,21 @@ mod tests {
                     .any(|put| length(put) == Ok(MAX_BODY_LEN))
             {
                 return Err(CommitError::Invalid);
+            }
+            if let Fault::RefusesAStored(third) = self.fault {
+                let refused = |put: &Put| match (&put.record, third) {
+                    (Record::Event(event), Third::InternalOrigin) => {
+                        event.delivered_by == DeliveredBy::Internal
+                    }
+                    (Record::TraceEntry(entry), Third::LegacyCause) => entry.cause == Cause::Legacy,
+                    (Record::TraceEntry(entry), Third::CompletedOutcome) => {
+                        entry.outcome == Some(Outcome::Completed)
+                    }
+                    _ => false,
+                };
+                if transaction.puts.iter().any(refused) {
+                    return Err(CommitError::Invalid);
+                }
             }
             let oversized = |put: &Put| super::encode(&put.record) == Err(FormError::TooLarge);
             if self.fault == Fault::SizesOnlyInserts
@@ -8536,6 +8609,24 @@ mod tests {
         run_first_faulty(Fault::SettledHeldAsADouble);
     }
 
+    #[test]
+    #[should_panic(expected = "a Event lands in a state its fixtures leave out")]
+    fn the_first_suite_catches_a_store_that_refuses_an_internal_origin() {
+        run_first_faulty(Fault::RefusesAStored(Third::InternalOrigin));
+    }
+
+    #[test]
+    #[should_panic(expected = "a TraceEntry lands in a state its fixtures leave out")]
+    fn the_first_suite_catches_a_store_that_refuses_a_legacy_cause() {
+        run_first_faulty(Fault::RefusesAStored(Third::LegacyCause));
+    }
+
+    #[test]
+    #[should_panic(expected = "a TraceEntry lands in a state its fixtures leave out")]
+    fn the_first_suite_catches_a_store_that_refuses_a_completed_outcome() {
+        run_first_faulty(Fault::RefusesAStored(Third::CompletedOutcome));
+    }
+
     /// Under `Fault::TaskKeepsItsFirst`, updates to a held task preserve the selected field's first stored value.
     #[test]
     #[should_panic(expected = "a Task keeps the state it was put in")]
@@ -8580,6 +8671,12 @@ mod tests {
     #[should_panic(expected = "pending_alert_at: Some(Timestamp(9223372036854775803))")]
     fn the_first_suite_catches_an_old_work_onset_cut_to_63_bits() {
         run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAlertAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "started_at: Some(Timestamp(18446744073709551615))")]
+    fn the_first_suite_catches_a_store_that_trades_a_step_s_two_times() {
+        run_first_faulty(Fault::TradesTheStepTimes);
     }
 
     /// Under `Fault::KeepsItsStored`, a put on a held key stores the selected field as the held row has it.

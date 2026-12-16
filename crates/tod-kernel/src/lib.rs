@@ -55,6 +55,7 @@ mod worker;
 
 pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
 
+pub use intake::{INTAKE_CONNECTION, intake_connection};
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
 
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
