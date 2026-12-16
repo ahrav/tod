@@ -29,7 +29,7 @@ use tod_store_sqlite::system_clock;
 
 use crate::fixture::completion_key;
 use crate::hold::{self, HoldRule};
-use crate::pace::{self, IDLE_MS, STAY_MS, Tally};
+use crate::pace::{self, IDLE_MS, QUIET_MS, STAY_MS, Tally};
 use crate::sites::{Sited, Sites};
 use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
 use crate::{
@@ -358,9 +358,11 @@ fn step(
 ) -> i32 {
     let mut last = None;
     let mut stored = String::new();
-    // A resting pass is followed by a sleep of `TOD_WHOLE_IDLE_MS` milliseconds, 2 where unset. With
+    // An idle pass is followed by a sleep of `TOD_WHOLE_IDLE_MS` milliseconds, 2 where unset, and a quiet
+    // pass of a held run by `TOD_WHOLE_QUIET_MS` milliseconds, the idle sleep where unset. With
     // `TOD_WHOLE_STAY_MS` the host steps on behind a settled root until that many milliseconds from its start.
     let rest = Duration::from_millis(number(IDLE_MS).unwrap_or(2));
+    let quiet = number(QUIET_MS).map_or(rest, Duration::from_millis);
     let stay = number(STAY_MS).map(Duration::from_millis);
     let mut settled_at = None;
     loop {
@@ -387,7 +389,11 @@ fn step(
             );
             last = Some(pass.did.clone());
         }
-        let resting = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
+        let rest = match pass.did {
+            PassKind::Idle => rest,
+            PassKind::Quiet => quiet,
+            _ => Duration::ZERO,
+        };
         if settled_at.is_none()
             && matches!(pass.did, PassKind::Idle | PassKind::Ended(_))
             && settled(root, records, spool)
@@ -402,7 +408,7 @@ fn step(
             eprintln!("host: unsettled at the limit of {} ms", limit.as_millis());
             return TIMED_OUT;
         }
-        if resting && !rest.is_zero() {
+        if !rest.is_zero() {
             std::thread::sleep(rest);
         }
     }

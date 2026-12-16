@@ -15,6 +15,7 @@ use tod_store_sqlite::{SqliteStore, system_clock};
 use crate::STORES;
 
 pub const IDLE_MS: &str = "TOD_WHOLE_IDLE_MS";
+pub const QUIET_MS: &str = "TOD_WHOLE_QUIET_MS";
 pub const STAY_MS: &str = "TOD_WHOLE_STAY_MS";
 pub const BUSY_MS: &str = "TOD_WHOLE_BUSY_MS";
 pub const BUSY_POLL_US: &str = "TOD_WHOLE_BUSY_POLL_US";
