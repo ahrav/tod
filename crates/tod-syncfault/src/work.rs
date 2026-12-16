@@ -36,7 +36,8 @@ fn variant() -> &'static str {
 /// the log past the engine's bound.
 /// `reader` stops a read of the second handle while the checkpoint runs. `writer` stops the first handle
 /// inside the checkpoint's copy while the second handle commits `ids[7]`. `plain` runs the same puts with
-/// no stop. `opener` opens the second handle ahead of the fill, stops its read, commits once more through
+/// no stop. `process` is `reader` with the second handle in a process of its own. `opener` opens the second
+/// handle ahead of the fill, stops its read, commits once more through
 /// the first handle and then opens a third handle and puts through it, so that a checkpoint which a
 /// handle's first use runs meets a reader's snapshot behind the log's end.
 fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Option<Vec<Op>> {
@@ -73,6 +74,15 @@ fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Op
         }
         (None, None) => {}
     };
+    if kind == "process" {
+        // The second handle belongs to a process of its own, so this process opens none.
+        script.truncate(script.len() - 2);
+        script.push(Op::HoldProcess(ids[0]));
+        grow(&mut script);
+        script.push(Release);
+        script.extend(ids[1..5].iter().copied().map(Put));
+        return Some(script);
+    }
     match kind {
         "reader" => {
             script.push(Hold);
@@ -129,6 +139,10 @@ enum Op {
     PeerPut(&'static str),
     /// Opens a third handle on the store and puts one generated id through it.
     Third,
+    /// Starts a second process that opens the store and reads once, puts this id through the first handle,
+    /// and lets the second process read again, which the library stops ahead of its first read of a store
+    /// file.
+    HoldProcess(&'static str),
     /// Lets the stopped thread go on and waits for its end.
     Release,
 }
@@ -633,6 +647,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
     let mut handle: Option<Arc<S>> = None;
     let mut peer: Option<Arc<S>> = None;
     let mut stopped: Option<JoinHandle<()>> = None;
+    let mut reader: Option<std::process::Child> = None;
     let next = Arc::new(AtomicUsize::new(0));
     for op in S::script(&log.phase) {
         let (name, id) = match op {
@@ -647,6 +662,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::PeerPut(id) => ("peer put", id),
             Op::Release => ("release", ""),
             Op::Third => ("third", ""),
+            Op::HoldProcess(id) => ("hold process", id),
         };
         log.step(&format!("{name} {id}"));
         let answer = match op {
@@ -706,6 +722,59 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 }));
                 Ok(format!("frames {}", frames::<S>(dir)))
             }
+            Op::HoldProcess(id) => {
+                for name in [
+                    "hold.reached",
+                    "hold.release",
+                    "hold.arm",
+                    "hold.ready",
+                    "hold.go",
+                ] {
+                    let _ = gate(name).map(fs::remove_file);
+                }
+                let store = std::env::args().nth(2).unwrap_or_default();
+                let child =
+                    std::process::Command::new(std::env::current_exe().expect("this binary"))
+                        .args(["work", &store, "held"])
+                        .arg(dir)
+                        .arg(&log.acks)
+                        .env("SYNCFAULT_FAIL", "0")
+                        .env("SYNCFAULT_SKIP", "0")
+                        .env("SYNCFAULT_CUT", "0")
+                        .spawn()
+                        .expect("start the second process");
+                let child = reader.insert(child);
+                let mut wait = |name: &str| {
+                    let started = Instant::now();
+                    loop {
+                        if gate(name).is_some_and(|mark| mark.exists()) {
+                            break true;
+                        }
+                        if child
+                            .try_wait()
+                            .expect("the second process's state")
+                            .is_some()
+                        {
+                            break false;
+                        }
+                        assert!(
+                            started.elapsed() < Duration::from_secs(120),
+                            "the second process neither stopped nor ended"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                let ready = wait("hold.ready");
+                let answer = put(handle.as_ref(), log, id);
+                let _ = gate("hold.go").map(|go| fs::write(go, ""));
+                let reached = ready && wait("hold.reached");
+                let state = if reached {
+                    "stopped inside a read"
+                } else {
+                    "ended with no stop"
+                };
+                answer.map(|()| format!("the second process {state}; frames {}", frames::<S>(dir)))
+            }
             Op::Third => match S::open(dir) {
                 Ok((opened, note)) => {
                     let opened = Arc::new(opened);
@@ -729,6 +798,10 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 Ok(String::new())
             }
             Op::Release => {
+                if let Some(mut child) = reader.take() {
+                    let _ = gate("hold.release").map(|release| fs::write(release, ""));
+                    child.wait().expect("the second process's end");
+                }
                 if let Some(thread) = stopped.take() {
                     if !thread.is_finished() {
                         let _ = gate("hold.release").map(|release| fs::write(release, ""));
@@ -740,7 +813,12 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
         };
         match answer {
             Ok(_) if matches!(op, Op::Put(_) | Op::PeerPut(_) | Op::Fill(_) | Op::Puts(_)) => {}
-            Ok(detail) if matches!(op, Op::Hold | Op::Busy(_) | Op::Release | Op::Third) => {
+            Ok(detail)
+                if matches!(
+                    op,
+                    Op::Hold | Op::Busy(_) | Op::Release | Op::Third | Op::HoldProcess(_)
+                ) =>
+            {
                 log.line(name, id, "NOTE", &detail);
             }
             Ok(detail) => log.line(name, id, "OK", &detail),
@@ -781,8 +859,34 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
     }
 }
 
+/// The second process of the `process` schedule: it opens the store, reads once, waits for the first
+/// process's put, and reads again with the gate armed for its own thread. It ends with its handle open, as
+/// a reader that is killed does.
+fn held<S: Store>(dir: &Path) -> ! {
+    let Ok((store, _)) = S::open(dir) else {
+        std::process::exit(3);
+    };
+    store.peek();
+    let _ = gate("hold.ready").map(|ready| fs::write(ready, ""));
+    let started = Instant::now();
+    while !gate("hold.go").is_some_and(|go| go.exists()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the first process gave no go"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if let Some(arm) = gate("hold.arm") {
+        let own = fs::read_link("/proc/thread-self").expect("the thread's own entry");
+        let own = own.file_name().expect("a thread id").to_string_lossy();
+        fs::write(&arm, format!("{own} read")).expect("arm the gate");
+    }
+    store.peek();
+    std::process::exit(0)
+}
+
 fn base(store: &str) -> &str {
-    for kind in ["reader", "writer", "plain", "opener"] {
+    for kind in ["reader", "writer", "plain", "opener", "process"] {
         if let Some(short) = store
             .strip_suffix(kind)
             .and_then(|short| short.strip_suffix('-'))
@@ -808,6 +912,13 @@ pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
         step: std::env::var_os("SYNCFAULT_STEP").map(PathBuf::from),
         phase: phase.to_owned(),
     });
+    if phase == "held" {
+        match base(store) {
+            "records" => held::<Records>(dir),
+            "blobs" => held::<Blobs>(dir),
+            _ => held::<Spool>(dir),
+        }
+    }
     match base(store) {
         "records" => drive::<Records>(dir, &log, mode),
         "blobs" => drive::<Blobs>(dir, &log, mode),
