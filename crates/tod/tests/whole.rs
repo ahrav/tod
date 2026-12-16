@@ -1252,6 +1252,7 @@ fn main() {
             Some("create") => fixture::create(&root),
             Some("feed") => fixture::feed(&root),
             Some("probe") => pace::probe(&root),
+            Some("load") => pace::load(&root),
             Some("report") => fixture::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::pace::{PROBE_STOP, STAY_MS, Stat};
+use crate::pace::{LOAD_STOP, PROBE_STOP, STAY_MS, SYNC_LOAD, Stat};
 use crate::{
     Cut, HostEnd, RACES, STORES, Shape, differences, lines_of, new_run, number, racers, report,
     role, run_host, scratch,
@@ -15,6 +15,40 @@ use crate::{
 const PROBE: &str = "TOD_WHOLE_PROBE";
 const OP_GAP_MS: &str = "TOD_WHOLE_OP_GAP_MS";
 const AT_ONCE: &str = "TOD_WHOLE_ROOTS_AT_ONCE";
+
+/// With `TOD_WHOLE_SYNC_LOAD` the role `load` runs under `run` until the returned guard is dropped, and its
+/// line of sync times is printed once it has timed them.
+struct Load(Option<(Child, std::path::PathBuf)>);
+
+impl Load {
+    fn start(run: &Path) -> Self {
+        if number(SYNC_LOAD).unwrap_or(0) == 0 {
+            return Self(None);
+        }
+        let dir = run.join("load");
+        std::fs::create_dir_all(&dir).expect("the load's directory");
+        let mut child = Command::new(std::env::current_exe().expect("the test binary's path"))
+            .env(crate::ROLE, "load")
+            .env(crate::ROOT, &dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the load starts");
+        let out = child.stdout.take().expect("the load's output is piped");
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line);
+        println!("{}", line.trim_end());
+        Self(Some((child, dir)))
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        if let Some((mut child, dir)) = self.0.take() {
+            File::create(dir.join(LOAD_STOP)).expect("the load's stop file");
+            let _ = child.wait();
+        }
+    }
+}
 
 /// Runs `work` for each root number below `roots`, `TOD_WHOLE_ROOTS_AT_ONCE` of them at a time, 1 where unset.
 fn each_root(roots: usize, work: impl Fn(usize) + Sync) {
@@ -174,6 +208,7 @@ pub fn hosts_load_one_store() {
     let shape = Shape::of_env();
     let roots = number(RACES).unwrap_or(4);
     let total: Mutex<(BTreeMap<String, Stat>, Held, usize)> = Mutex::default();
+    let load = Load::start(&run);
     each_root(roots, |at| {
         let root = scratch(&run, &format!("crowd-{at:03}"), shape);
         let probe = start_probe(&root, shape);
@@ -207,6 +242,7 @@ pub fn hosts_load_one_store() {
         total.1.add(held);
         total.2 += usize::from(!differing.is_empty());
     });
+    drop(load);
     let (total, sampled, differ) = total.into_inner().expect("the totals");
     let commits = print_table(&total);
     println!(
@@ -249,6 +285,7 @@ pub fn operator_commands_beside_hosts() {
         Held,
     );
     let totals: Mutex<Totals> = Mutex::default();
+    let load = Load::start(&run);
     let count = |word: &str, name: &str, root: &Path| -> bool {
         let (code, took, line) = command(root, word);
         let mut totals = totals.lock().expect("the totals");
@@ -298,6 +335,7 @@ pub fn operator_commands_beside_hosts() {
         }
         totals.3.add(held);
     });
+    drop(load);
     let (words, said, total, sampled) = totals.into_inner().expect("the totals");
     print_table(&total);
     println!("operator commands, status 0 as ok, status 1 as unavailable:");
