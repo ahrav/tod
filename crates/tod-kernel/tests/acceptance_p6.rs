@@ -2739,6 +2739,8 @@ mod acceptance {
                 kernel.dispatch(&stale, unsent)
             });
             let lease = kernel.claim(task).unwrap();
+            let holding = world.task_in(rig.scope, home, (true, true));
+            let holding = kernel.claim(holding).unwrap();
             let propose = |lease: &Lease, target: Key, payload: Vec<u8>| {
                 let (reads, gets) = (world.store.gets().len(), locked(&rig.blobs.gets).clone());
                 let tries = world.store.commit_attempts().len();
@@ -2824,6 +2826,8 @@ mod acceptance {
                 let reads = world.store.reads(&target);
                 let call = || propose(&lease, target.clone(), bytes.clone());
                 assert_refused(observer, caller, &rig.destination, OVERSIGHT, call);
+                let call = || propose(&holding, target.clone(), bytes.clone());
+                assert_refused(observer, caller, &rig.destination, OVERSIGHT, call);
                 if target != Key::Task(lease.task) {
                     assert_eq!(world.store.reads(&target), reads, "{target:?} is not read");
                 }
@@ -2835,6 +2839,11 @@ mod acceptance {
                 assert_eq!(blob, Ok(None), "{target:?}: the payload is stored nowhere");
                 blobless(&format!("{target:?}"));
             }
+            assert_eq!(
+                world.facts(holding.task),
+                (true, true),
+                "the second proposer of each target holds both facts"
+            );
             let fill = u8::try_from(world.draw() % 251).unwrap();
             for bytes in [Vec::new(), vec![fill; 70_000]] {
                 let call = || propose(&lease, Key::Scope(rig.scope), bytes.clone());
