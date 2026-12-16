@@ -20,7 +20,8 @@ fn note(root: &Path, line: &str) {
         .append(true)
         .open(root.join(PEER_LOG));
     if let Ok(mut log) = log {
-        let _ = writeln!(log, "{} {line}", std::process::id());
+        let whole = format!("{} {line}\n", std::process::id());
+        let _ = log.write_all(whole.as_bytes());
     }
 }
 

@@ -165,6 +165,13 @@ pub fn report(root: &Path) -> Vec<String> {
     let line_count = text.split_terminator('\n').count();
     let sends = writes.iter().map(|write| write.operation).collect();
     let stored = ordinal(cursor_at, base) as usize;
+    // A producer of a second or a restarted host appends a completion again under its key, and the source's
+    // log lists every append.
+    let appended = ordinal(last, base) as usize;
+    let repeated = pushed.get(goals()).cloned();
+    for _ in pushed.len()..appended {
+        pushed.extend(repeated.clone());
+    }
     let log = SourceLog::new(source(), pushed, stored, ordinal(acked, base) as usize);
     let at = store.now().expect("the store's clock reads");
     let destinations = [DestinationLog::new(destination(), writes, sends)];

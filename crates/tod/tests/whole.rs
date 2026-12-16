@@ -286,6 +286,7 @@ fn standing_peers(root: &Path, within: Duration) -> usize {
         let mut pids: Vec<String> = lines_of(&root.join(PEER_LOG))
             .iter()
             .filter_map(|line| line.split(' ').next().map(str::to_owned))
+            .filter(|pid| pid.parse::<u32>().is_ok())
             .collect();
         pids.sort_unstable();
         pids.dedup();
@@ -294,6 +295,14 @@ fn standing_peers(root: &Path, within: Duration) -> usize {
             .filter(|pid| Path::new("/proc").join(pid).exists())
             .count();
         if standing == 0 || started.elapsed() >= within {
+            for pid in pids.iter().filter(|pid| Path::new("/proc").join(pid).exists()) {
+                let status = fs::read_to_string(Path::new("/proc").join(pid).join("stat"));
+                let noted: Vec<String> = lines_of(&root.join(PEER_LOG))
+                    .into_iter()
+                    .filter(|line| line.starts_with(&format!("{pid} ")))
+                    .collect();
+                println!("standing peer under {root:?}: stat {status:?}, noted {noted:?}");
+            }
             return standing;
         }
         std::thread::sleep(Duration::from_millis(10));
