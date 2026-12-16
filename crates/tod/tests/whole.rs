@@ -416,6 +416,22 @@ fn a_held_run_keeps_its_source_fresh() {
     );
 }
 
+/// The run parks behind one wait whose completion the producer appends as soon as the wait is stored. The
+/// limit of 5,000 ms stands far above the time the two runs take and far below the lease term.
+fn a_parked_task_runs_again_soon_after_its_wait_settles() {
+    let run = new_run();
+    let shape = Shape {
+        waits: true,
+        ..Shape::of_env()
+    };
+    let (_, took) = clean(&run, shape);
+    assert!(
+        took < Duration::from_millis(5_000),
+        "the host settled the root in {} ms",
+        took.as_millis()
+    );
+}
+
 struct Outcome {
     label: String,
     first: HostEnd,
@@ -725,8 +741,13 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 7] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "a_parked_task_runs_again_soon_after_its_wait_settles",
+        true,
+        a_parked_task_runs_again_soon_after_its_wait_settles,
+    ),
     (
         "a_held_run_keeps_its_source_fresh",
         true,
