@@ -145,6 +145,21 @@ mod tests {
             args(&["cancel", "r", &id[1..]]),
             args(&["cancel", "r", &id.to_uppercase()]),
             args(&["cancel", "r", &id, "x"]),
+            args(&[
+                "serve",
+                "--mode",
+                "shadow",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "8443",
+                "--destination",
+                "private",
+                "--region",
+                "r1",
+                "--secret",
+                "name",
+            ]),
         ];
         for line in lines {
             assert_eq!(parse(line.clone()), Err(Usage), "{line:?}");
