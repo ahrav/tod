@@ -3939,14 +3939,47 @@ mod first_use {
     #[test]
     fn under_nosync_the_step_does_not_run() {
         let peer = peer("under_nosync_the_step_does_not_run", 74, Durability::NoSync);
-        let store = adopted(&peer, no_wait);
+        let counts = Arc::new(Counts::default());
+        let store = adopted(&peer, |connection| {
+            no_wait(connection);
+            counting(connection, &counts);
+        });
+        let (checkpoints, timeouts) = counts.read();
+        assert!(
+            checkpoints > 0,
+            "the authorizer counts the checkpoint statement that admission compiles"
+        );
         let before = snapshot(&peer.path);
         assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+        assert_eq!(
+            counts.read(),
+            (checkpoints, timeouts),
+            "the put compiles no checkpoint statement and no read of the timeout"
+        );
         assert!(
             snapshot(&peer.path) == before,
             "the file and the log keep their bytes"
         );
-        drop((store, peer.connection));
+        let linked = adopted(&peer, no_wait);
+        let log = sidecar(&peer.path, "-wal");
+        let aside = peer.dir.made_file(peer.dir.join("aside"));
+        fs::rename(&log, &aside).expect("move the log's name aside");
+        std::os::unix::fs::symlink("/dev/zero", &log)
+            .expect("link the log's name to a device that reads a byte");
+        let put = linked.put(peer.at, B);
+        fs::remove_file(&log).expect("remove the link");
+        fs::rename(&aside, &log).expect("restore the log's name");
+        assert_eq!(
+            put,
+            Ok(ContentHash::of(B)),
+            "beside a log that holds bytes a first use under NoSync syncs no log"
+        );
+        assert_eq!(linked.fault(), None);
+        assert!(
+            snapshot(&peer.path) == before,
+            "the file and the log keep their bytes behind the second handle's first use"
+        );
+        drop((store, linked, peer.connection));
         peer.dir.finish();
     }
 
