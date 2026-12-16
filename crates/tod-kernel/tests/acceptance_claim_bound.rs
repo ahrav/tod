@@ -656,6 +656,9 @@ mod acceptance {
                     calls.commits, conflicts,
                     "{what}: seven conflicts, then the pause"
                 );
+                if task != bound {
+                    assert_eq!(calls.puts, [], "{what}: the spent attempts put no blob");
+                }
                 assert_eq!(fx.row(task).0, before.0, "{what}: nothing granted");
                 assert_eq!(fx.note(id), None, "{what}: no note");
                 assert_eq!(fx.store_row().map(|(row, _)| row), Some(paused));
