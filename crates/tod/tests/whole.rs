@@ -400,7 +400,10 @@ fn run_host_with(
     }
     match cut {
         Cut::Hold(site) => drop(command.env(hold::HOLD_AT, site.to_string())),
-        Cut::HoldCursor(nth) => drop(command.env(hold::HOLD_CURSOR, nth.to_string())),
+        Cut::HoldCursor(nth) => {
+            command.env(hold::HOLD_CURSOR, nth.to_string());
+            command.env(pace::STAY_MS, "8000");
+        }
         _ => {}
     }
     if let Cut::Named(name) = cut {
@@ -939,7 +942,7 @@ fn sweep(shape: Shape, kinds: &str) {
             "stall" => by_site("stall", Cut::Stall),
             "cancel" => by_site("cancel", Cut::Cancel),
             "pause" => by_site("pause", Cut::Pause),
-            "timed" | "limit" | "hold" => {}
+            "timed" | "limit" | "hold" | "hold-cursor" => {}
             other => panic!("no cut is named {other}"),
         }
     }
@@ -959,8 +962,10 @@ fn sweep(shape: Shape, kinds: &str) {
                 cuts.push((format!("hold-{ordinal:03}"), label, Cut::Hold(ordinal)));
             }
         }
-        let label = "hold idle cursor commit 3".to_owned();
-        cuts.push(("hold-cursor".to_owned(), label, Cut::HoldCursor(3)));
+    }
+    if kinds.split(',').any(|kind| kind == "hold-cursor") {
+        let label = "hold idle cursor commit 1".to_owned();
+        cuts.push(("hold-cursor".to_owned(), label, Cut::HoldCursor(1)));
     }
     if kinds.split(',').any(|kind| kind == "timed") {
         for nth in 0..timed {
@@ -1029,10 +1034,12 @@ fn kill_sweep_matches_the_clean_run() {
 }
 
 /// The hold of `TOD_WHOLE_HOLD_MS` milliseconds, 5,500 where unset, falls on each commit of the clean run in
-/// turn and on the third idle cursor commit. With `TOD_WHOLE_ASK_AGAIN=<rounds>` each host's record store
-/// starts a commit again that many times after a busy start.
+/// turn, and on the first idle cursor commit of a host that stays 8,000 ms. With
+/// `TOD_WHOLE_ASK_AGAIN=<rounds>` each host's record store starts a commit again that many times after a
+/// busy start.
 fn hold_sweep_matches_the_clean_run() {
-    sweep(Shape::of_env(), "hold");
+    let kinds = std::env::var(CUTS).unwrap_or_else(|_| "hold,hold-cursor".to_owned());
+    sweep(Shape::of_env(), &kinds);
 }
 
 fn operator_sweep_ends_in_a_judged_state() {
@@ -1311,6 +1318,7 @@ fn main() {
             Some("feed") => fixture::feed(&root),
             Some("probe") => pace::probe(&root),
             Some("load") => pace::load(&root),
+            Some("operator") => std::process::exit(hold::operator_role(&root)),
             Some("report") => fixture::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),

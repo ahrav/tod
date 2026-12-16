@@ -2,26 +2,89 @@
 //! a set time and releases it with `ROLLBACK`, so the store's rows stay as they were. A commit that starts
 //! under a hold finds the lock busy until the release.
 
+use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
+use tod::operator::{self, Exit};
+use tod::{cli, stores};
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::compute::InMemoryCompute;
+use tod_core::ports::destination::InMemoryDestination;
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::InMemoryIntake;
+use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::record_store::CommitError;
+use tod_core::ports::sandbox::InMemorySandbox;
+use tod_core::ports::wiring::Ports;
+use tod_core::records::Timestamp;
+use tod_store_sqlite::SqliteStore;
 
+use crate::STORES;
 use crate::pace::connect;
 
 pub const HOLD_AT: &str = "TOD_WHOLE_HOLD_AT";
 pub const HOLD_CURSOR: &str = "TOD_WHOLE_HOLD_CURSOR";
 pub const HOLD_MS: &str = "TOD_WHOLE_HOLD_MS";
+pub const ASK_AGAIN: &str = "TOD_WHOLE_ASK_AGAIN";
+pub const OP_ARGS: &str = "TOD_WHOLE_OP_ARGS";
 
 /// A hold lasts 5,500 ms where `TOD_WHOLE_HOLD_MS` is unset: 500 ms past the adapter's busy timeout.
 pub const HOLD_DEFAULT_MS: u64 = 5_500;
 
 fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
+}
+
+/// With `TOD_WHOLE_ASK_AGAIN=<rounds>` the handle starts a commit again that many times after a busy start.
+pub fn asking_again(records: SqliteStore) -> SqliteStore {
+    match number(ASK_AGAIN) {
+        Some(rounds) => records.asking_again(u32::try_from(rounds).unwrap_or(u32::MAX)),
+        None => records,
+    }
+}
+
+/// The role `operator` runs the command of `TOD_WHOLE_OP_ARGS` on the root's stores as the binary's `main`
+/// does, over a record store handle under `asking_again`, and returns the command's exit status.
+pub fn operator_role(root: &Path) -> i32 {
+    let words = std::env::var(OP_ARGS).unwrap_or_default();
+    let mut args: Vec<OsString> = words.split(' ').map(OsString::from).collect();
+    args.insert(1, root.join(STORES).into_os_string());
+    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+    let exit = match cli::parse(args) {
+        Err(usage) => {
+            let _ = writeln!(err, "{usage}");
+            Exit::Usage
+        }
+        Ok(command) => match stores::open(command.root()) {
+            Err(_) => {
+                let _ = writeln!(err, "tod {}: the stores did not open", command.word());
+                Exit::Failed
+            }
+            Ok(stores) => {
+                let compute = Arc::new(InMemoryCompute::default());
+                let ports = Ports {
+                    record_store: Arc::new(asking_again(stores.records)),
+                    blob_store: Arc::new(stores.blobs),
+                    clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
+                    entropy: Arc::new(InMemoryEntropy::new(0)),
+                    intake: Arc::new(InMemoryIntake::new()),
+                    destination: Arc::new(InMemoryDestination::new()),
+                    sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+                    compute,
+                    model_access: Arc::new(InMemoryModelAccess::default()),
+                };
+                operator::run(&command, &ports, &mut out, &mut err)
+            }
+        },
+    };
+    exit as i32
 }
 
 #[derive(Debug, Clone, Default)]
