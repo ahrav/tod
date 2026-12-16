@@ -1,6 +1,6 @@
 //! Each host process steps one worker over the five adapters of a single root.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,13 +8,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tod::{descriptors, stores};
 use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::compute::Compute;
+use tod_core::ports::compute::{Compute, InMemoryCompute};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::record_store::{PageLimit, Record, RecordKind, RecordStore, Versioned};
-use tod_core::ports::runner::Runner;
-use tod_core::ports::sandbox::Sandbox;
+use tod_core::ports::runner::{Runner, Submitted};
+use tod_core::ports::sandbox::{InMemorySandbox, Sandbox};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CorrelationId, Cost, DeliveryId, EventKind, EventStatus, InstructionVersion, Key, ModelVersion,
@@ -31,8 +31,9 @@ use crate::fixture::completion_key;
 use crate::sites::{Sited, Sites};
 use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
 use crate::{
-    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, KILL_NAME, LIMIT_MS, NAP_MS, PLAN, REFUSE_SPEND,
-    RETOOL, ROLE, ROOT, SITE_LOG, SPOOL, STORES, SUBMIT_AGAIN, goals, plan, source, waits,
+    ADAPTERS, CLAIM_WOKEN, DESTINATION_FILE, GOALS, JOB_MS, KILL_AT, KILL_NAME, LIMIT_MS, NAP_MS,
+    PLAN, REFUSE_SPEND, RETOOL, ROLE, ROOT, SITE_LOG, SPOOL, STORES, SUBMIT_AGAIN, goals, plan,
+    source, waits,
 };
 
 pub const OPEN_STORES: i32 = 20;
@@ -86,18 +87,41 @@ fn settled(root: &Path, store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
 /// Appends one completion to the spool for each stored wait whose completion's delivery key has no stored
 /// event, through the producer's own spool handle. A wait the producer already served in this process is
 /// skipped, so a restarted host can append a completion a second time under the same delivery key.
-fn produce(root: &Path, records: &Arc<dyn RecordStore>, stop: &AtomicBool) {
+fn produce(
+    root: &Path,
+    records: &Arc<dyn RecordStore>,
+    memory: Option<&InMemorySandbox>,
+    stop: &AtomicBool,
+) {
     let spool = IntakeSpool::open(&root.join(SPOOL)).expect("the producer's spool handle opens");
     let kind = EventKind::new("answer").expect("a label");
     let mut served = BTreeSet::new();
     let jobs = FileSandbox::new(root);
+    let lasts = Duration::from_millis(number(JOB_MS).unwrap_or(0));
+    let mut seen: BTreeMap<CorrelationId, Instant> = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) {
         // Under the tool plan the producer stands for the sandbox: it publishes a completion for each job the
-        // sandbox accepted.
+        // sandbox accepted, once the job has lasted `TOD_WHOLE_JOB_MS` in this host's sight.
         let due: Vec<CorrelationId> = if plan().tools() {
-            let accepted = jobs.accepted();
-            let ids = accepted.iter().filter_map(|(job, _)| job.parse().ok());
-            ids.collect()
+            let accepted: Vec<CorrelationId> = match memory {
+                Some(sandbox) => {
+                    let calls = sandbox.submitted();
+                    let taken = calls
+                        .iter()
+                        .filter(|call| call.answer == Ok(Submitted::New));
+                    taken.map(|call| call.correlation).collect()
+                }
+                None => {
+                    let accepted = jobs.accepted();
+                    let ids = accepted.iter().filter_map(|(job, _)| job.parse().ok());
+                    ids.collect()
+                }
+            };
+            let ended = accepted.into_iter().filter(|job| {
+                let first = *seen.entry(*job).or_insert_with(Instant::now);
+                first.elapsed() >= lasts
+            });
+            ended.collect()
         } else {
             let rows = records.scan(RecordKind::Wait).unwrap_or_default();
             let ids = rows.iter().filter_map(|row| match row.record() {
@@ -184,6 +208,20 @@ pub fn run(root: &Path) -> i32 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let seed = (nanos as u64) ^ u64::from(std::process::id()).rotate_left(32);
+    // `TOD_WHOLE_ADAPTERS=memory` wires the workspace's in-memory compute and sandbox adapters.
+    let memory = std::env::var(ADAPTERS).is_ok_and(|kind| kind == "memory");
+    let in_memory = memory.then(|| {
+        let compute = Arc::new(InMemoryCompute::default());
+        let sandbox = Arc::new(InMemorySandbox::new(Arc::clone(&compute)));
+        (compute, sandbox)
+    });
+    let (compute, sandbox): (Arc<dyn Compute>, Arc<dyn Sandbox>) = match &in_memory {
+        Some((compute, sandbox)) => (compute.clone(), sandbox.clone()),
+        None => (
+            Arc::new(FileCompute::new(root)),
+            Arc::new(FileSandbox::new(root)),
+        ),
+    };
     let ports = Ports {
         record_store: Arc::new(Sited {
             inner: Arc::clone(&records),
@@ -204,11 +242,11 @@ pub fn run(root: &Path) -> i32 {
             sites: Arc::clone(&sites),
         }),
         sandbox: Arc::new(Sited::<dyn Sandbox> {
-            inner: Arc::new(FileSandbox::new(root)),
+            inner: sandbox,
             sites: Arc::clone(&sites),
         }),
         compute: Arc::new(Sited::<dyn Compute> {
-            inner: Arc::new(FileCompute::new(root)),
+            inner: compute,
             sites: Arc::clone(&sites),
         }),
         model_access: Arc::new(Sited::<dyn ModelAccess> {
@@ -248,7 +286,9 @@ pub fn run(root: &Path) -> i32 {
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         if waits() {
-            scope.spawn(|| produce(root, &records, &stop));
+            let memory = in_memory.as_ref().map(|(_, sandbox)| sandbox.as_ref());
+            let (records, stop) = (&records, &stop);
+            scope.spawn(move || produce(root, records, memory, stop));
         }
         let watch = IntakeSpool::open(&root.join(SPOOL)).expect("the watcher's spool handle opens");
         let status = step(&mut worker, root, records.as_ref(), &watch, started, limit);

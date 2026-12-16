@@ -38,6 +38,8 @@ pub const CAP: &str = "TOD_WHOLE_CAP";
 pub const REFUSE_SPEND: &str = "TOD_WHOLE_REFUSE_SPEND";
 pub const RETOOL: &str = "TOD_WHOLE_RETOOL";
 pub const SUBMIT_AGAIN: &str = "TOD_WHOLE_SUBMIT_AGAIN";
+pub const ADAPTERS: &str = "TOD_WHOLE_ADAPTERS";
+pub const JOB_MS: &str = "TOD_WHOLE_JOB_MS";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
@@ -140,6 +142,11 @@ struct Shape {
     refuse_spend: Option<u64>,
     /// The peer runs its tool again where the job of its open call reads gone.
     retool: bool,
+    /// The host wires the workspace's in-memory compute and sandbox adapters in place of the stand-ins on
+    /// files.
+    memory: bool,
+    /// The time from a host's first sight of an accepted job to the job's completion.
+    job_ms: Option<u64>,
 }
 
 impl Shape {
@@ -151,6 +158,8 @@ impl Shape {
             cap: number(CAP).map(|cap| cap as u64),
             refuse_spend: number(REFUSE_SPEND).map(|nth| nth as u64),
             retool: std::env::var_os(RETOOL).is_some(),
+            memory: std::env::var(ADAPTERS).is_ok_and(|kind| kind == "memory"),
+            job_ms: number(JOB_MS).map(|millis| millis as u64),
         }
     }
 
@@ -239,6 +248,11 @@ fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<(u64, bool)>
     } else {
         command.env_remove(RETOOL);
     }
+    command.env(ADAPTERS, if shape.memory { "memory" } else { "file" });
+    match shape.job_ms {
+        Some(millis) => command.env(JOB_MS, millis.to_string()),
+        None => command.env_remove(JOB_MS),
+    };
     if let Some((stale, nap)) = shape.held {
         command.env(STALE_MS, stale.to_string());
         command.env(NAP_MS, nap.to_string());
@@ -744,6 +758,40 @@ fn a_killed_tool_call_reaches_the_sandbox() {
     );
 }
 
+/// A job lasts 3,000 ms. The first host is killed 1,500 ms after its start, with the task parked behind its
+/// open call, and a second host has 60,000 ms. The case runs over the stand-ins on files, where the root
+/// settles, and then over the workspace's in-memory compute and sandbox adapters.
+fn a_restarted_host_serves_a_parked_tool_call() {
+    let run = new_run();
+    let over = |memory: bool, name: &str| {
+        let shape = Shape {
+            plan: Plan::Tool,
+            memory,
+            job_ms: Some(3_000),
+            ..Shape::of_env()
+        };
+        let root = scratch(&run, name, shape);
+        let cut = Cut::After(Duration::from_millis(1_500));
+        let killed = run_host(&root, shape, &cut, "killed", &mut (None, Vec::new()));
+        let none = &mut (None, Vec::new());
+        let second = run_host_with(&root, shape, &Cut::None, "second", none, Some(60_000));
+        println!("{name}: killed {killed:?}, second host {second:?}");
+        for line in report(&root, shape) {
+            println!("  {line}");
+        }
+        for line in lines_of(&root.join(PEER_LOG)) {
+            println!("  peer {line}");
+        }
+        second.code
+    };
+    assert_eq!(over(false, "files"), Some(0), "the root settles over files");
+    assert_eq!(
+        over(true, "memory"),
+        Some(0),
+        "a second host settles the root whose task parked behind a call of the killed host"
+    );
+}
+
 struct Outcome {
     label: String,
     first: HostEnd,
@@ -1080,8 +1128,13 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 12] = [
+const CASES: [Case; 13] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "a_restarted_host_serves_a_parked_tool_call",
+        true,
+        a_restarted_host_serves_a_parked_tool_call,
+    ),
     (
         "a_refused_settle_leaves_no_hold",
         true,
