@@ -1771,6 +1771,7 @@ impl Engine for Run {
             match &mark.verb {
                 Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
                 Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
+                Verb::CommitStep { .. } if on_scope => core.count(witness::STEP_REFUSED),
                 Verb::Dispatch(id) if applied => {
                     let sends = |put: &OperationPut| {
                         put.id == *id && put.state == OperationState::Dispatched
