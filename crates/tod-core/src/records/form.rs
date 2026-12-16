@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::{
-    ClaimId, CorrelationId, DeliveryId, EventId, Key, LinkId, NoteId, OperationId, SchemaVersion,
-    ScopeId, SourceId, SubjectId, TaskId, TraceId,
+    ClaimId, ConnectionId, CorrelationId, DeliveryId, EventId, Key, LinkId, NoteId, OperationId,
+    SchemaVersion, ScopeId, SourceId, SubjectId, TaskId, TraceId,
 };
 use crate::ports::record_store::{Record, RecordKind};
 
@@ -82,8 +82,7 @@ pub enum FormError {
     NotCanonical,
     /// `encode` refuses a record of `kind` whose `schema_version`, `version`, differs from `kind.level()`.
     NotCurrent { kind: RecordKind, version: u64 },
-    /// `Key::from_bytes` refuses bytes that are no key of the kind: an id of the wrong length, or source bytes
-    /// that are not a valid `SourceId`.
+    /// The `RecordKind` identifies the key format `Key::from_bytes` expected.
     NotAKey(RecordKind),
     /// The body is longer than `MAX_BODY_LEN`: `encode` refuses to write it, and `decode` to read it.
     TooLarge,
@@ -256,6 +255,7 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
         Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r, output),
         Record::Note(r) => body(RecordKind::Note, r.schema_version, r, output),
         Record::Spend(r) => body(RecordKind::Spend, r.schema_version, r, output),
+        Record::Connection(r) => body(RecordKind::Connection, r.schema_version, r, output),
     }
 }
 
@@ -312,6 +312,7 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         RecordKind::SourceCursor => Record::SourceCursor(whole(rest)?),
         RecordKind::Note => Record::Note(whole(rest)?),
         RecordKind::Spend => Record::Spend(whole(rest)?),
+        RecordKind::Connection => Record::Connection(whole(rest)?),
     };
     match encode(&record) {
         Ok(again) if again == bytes => Ok(record),
@@ -341,7 +342,8 @@ impl RecordKind {
             | Self::Claim
             | Self::SourceCursor
             | Self::Note
-            | Self::Spend => SchemaVersion::INITIAL,
+            | Self::Spend
+            | Self::Connection => SchemaVersion::INITIAL,
         }
     }
 
@@ -362,13 +364,12 @@ impl RecordKind {
             Self::SourceCursor => 10,
             Self::Note => 11,
             Self::Spend => 12,
+            Self::Connection => 13,
         }
     }
 }
 
 impl Key {
-    /// The bytes both stores order a kind's keys by: a minted id's 16 bytes, most significant first, an
-    /// operation id's 32 bytes, or a source's text. Within one kind, bytewise order equals the order of `Key`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
@@ -384,11 +385,10 @@ impl Key {
             Self::SourceCursor(source) => source.as_str().as_bytes().to_vec(),
             Self::Note(id) => id.to_bytes().to_vec(),
             Self::Spend(id) => id.to_bytes().to_vec(),
+            Self::Connection(id) => id.as_str().as_bytes().to_vec(),
         }
     }
 
-    /// `from_bytes` returns `NotAKey` for a minted id of a length other than 16 bytes, an operation id of a
-    /// length other than 32 bytes, or source bytes that fail UTF-8 decoding or `SourceId::new`.
     pub fn from_bytes(kind: RecordKind, bytes: &[u8]) -> Result<Self, FormError> {
         let refused = FormError::NotAKey(kind);
         let id = || <[u8; 16]>::try_from(bytes).map_err(|_| refused);
@@ -410,6 +410,10 @@ impl Key {
             }
             RecordKind::Note => Self::Note(NoteId::from_bytes(id()?)),
             RecordKind::Spend => Self::Spend(ScopeId::from_bytes(id()?)),
+            RecordKind::Connection => {
+                let text = std::str::from_utf8(bytes).map_err(|_| refused)?;
+                Self::Connection(ConnectionId::new(text).map_err(|_| refused)?)
+            }
         })
     }
 }

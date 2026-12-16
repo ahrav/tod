@@ -1229,7 +1229,8 @@ mod tests {
         }
     }
 
-    fn kinds_the_fixture_leaves_out() -> [Record; 6] {
+    fn kinds_the_fixture_leaves_out() -> [Record; 7] {
+        use crate::records::{Connection, ConnectionId, ConnectorName, ConnectorVersion};
         let minted = "a millisecond inside the id range";
         let (scope, made) = (ScopeId::mint(at(1), 3).expect(minted), at(1));
         let within = CompartmentId::of(scope);
@@ -1243,6 +1244,9 @@ mod tests {
         let claim = ClaimId::mint(made, 1).expect(minted);
         let note = NoteId::mint(made, 1).expect(minted);
         let (body, from) = (ContentHash::of(b"note"), Origin::Extractor);
+        let intake = ConnectionId::new("intake").expect("a valid label");
+        let spool = ConnectorName::new("intake-spool").expect("a valid label");
+        let one = ConnectorVersion::new("1").expect("a valid label");
         [
             Record::Scope(Scope::new(scope, Authority::empty(), budget, within, made)),
             Record::Subject(Subject::new(subject, finding, scope, within, made)),
@@ -1254,6 +1258,9 @@ mod tests {
             )),
             Record::Note(Note::new(note, body, scope, within, made)),
             Record::Spend(Spend::new(scope, within, made)),
+            Record::Connection(Connection::new(
+                intake, spool, one, body, scope, within, made,
+            )),
         ]
     }
 
