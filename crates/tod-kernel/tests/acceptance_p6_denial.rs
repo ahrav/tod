@@ -743,8 +743,13 @@ fn paused_row(row: &Row, stream: &mut Stream) {
         let moves = (0..bumps).flat_map(|_| [(key.clone(), bump()), (key.clone(), still())]);
         let rule =
             format!("under the store's pause, the ancestor moves in the first {bumps} plans");
-        row.assert_read_across(&rule, moves.collect(), lease.task, &asked, answer);
+        let answered = answer.is_ok();
+        let racing = row.assert_read_across(&rule, moves.collect(), lease.task, &asked, answer);
         assert_eq!(row.rig.row(&key).version(), version + bumps, "{at}: {rule}");
+        if answered {
+            let gets = racing.gets();
+            assert!(gets.ends_with(&twice), "{at}: {rule}: {last}: {gets:?}");
+        }
     }
     placement(ScopeId::STORE);
     let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
