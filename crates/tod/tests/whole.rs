@@ -40,6 +40,7 @@ pub const RETOOL: &str = "TOD_WHOLE_RETOOL";
 pub const SUBMIT_AGAIN: &str = "TOD_WHOLE_SUBMIT_AGAIN";
 pub const ADAPTERS: &str = "TOD_WHOLE_ADAPTERS";
 pub const FAULT: &str = "TOD_WHOLE_FAULT";
+pub const LOSE_SUBMIT: &str = "TOD_WHOLE_LOSE_SUBMIT";
 pub const JOB_MS: &str = "TOD_WHOLE_JOB_MS";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
@@ -148,6 +149,8 @@ struct Shape {
     memory: bool,
     /// The time from a host's first sight of an accepted job to the job's completion.
     job_ms: Option<u64>,
+    /// The sandbox stand-in answers each host's first submit `OutcomeUnknown` and accepts nothing.
+    lose_submit: bool,
 }
 
 impl Shape {
@@ -161,6 +164,7 @@ impl Shape {
             retool: std::env::var_os(RETOOL).is_some(),
             memory: std::env::var(ADAPTERS).is_ok_and(|kind| kind == "memory"),
             job_ms: number(JOB_MS).map(|millis| millis as u64),
+            lose_submit: std::env::var_os(LOSE_SUBMIT).is_some(),
         }
     }
 
@@ -254,6 +258,11 @@ fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<(u64, bool)>
         Some(millis) => command.env(JOB_MS, millis.to_string()),
         None => command.env_remove(JOB_MS),
     };
+    if shape.lose_submit {
+        command.env(LOSE_SUBMIT, "1");
+    } else {
+        command.env_remove(LOSE_SUBMIT);
+    }
     if let Some((stale, nap)) = shape.held {
         command.env(STALE_MS, stale.to_string());
         command.env(NAP_MS, nap.to_string());
@@ -793,6 +802,32 @@ fn a_restarted_host_serves_a_parked_tool_call() {
     );
 }
 
+/// The sandbox stand-in answers the host's first submit `OutcomeUnknown` and accepts nothing. The run gets
+/// its call's id and parks, and the host has 45,000 ms. No host is killed.
+fn a_lost_submit_is_made_again() {
+    let run = new_run();
+    let shape = Shape {
+        plan: Plan::Tool,
+        lose_submit: true,
+        ..Shape::of_env()
+    };
+    let root = scratch(&run, "lost", shape);
+    let none = &mut (None, Vec::new());
+    let end = run_host_with(&root, shape, &Cut::None, "only", none, Some(45_000));
+    println!("host {end:?}");
+    for line in report(&root, shape) {
+        println!("  {line}");
+    }
+    for line in lines_of(&root.join(PEER_LOG)) {
+        println!("  peer {line}");
+    }
+    assert_eq!(
+        end.code,
+        Some(0),
+        "the host settles the root whose one submit answered an unknown outcome"
+    );
+}
+
 struct Outcome {
     label: String,
     first: HostEnd,
@@ -1129,8 +1164,13 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "a_lost_submit_is_made_again",
+        true,
+        a_lost_submit_is_made_again,
+    ),
     (
         "a_restarted_host_serves_a_parked_tool_call",
         true,
