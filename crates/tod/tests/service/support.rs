@@ -10,8 +10,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tod::operator;
 use tod::serve::Tls;
@@ -471,13 +472,15 @@ pub fn ran(command: Command, role: &str) -> Ran {
 pub fn ran_with(mut command: Command, role: &str, input: &str) -> Ran {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().expect("the child runs");
-    let pid = child.id();
     let mut stdin = child.stdin.take().expect("the child's input");
     let _ = stdin.write_all(input.as_bytes());
     drop(stdin);
+    let (alive, closed) = std::sync::mpsc::channel::<()>();
     let pipe = |stream: Option<Box<dyn Read + Send>>| {
         let mut stream = stream.expect("the child's pipe");
+        let alive = alive.clone();
         std::thread::spawn(move || {
+            let _alive = alive;
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes).expect("the pipe reads");
             bytes
@@ -495,19 +498,8 @@ pub fn ran_with(mut command: Command, role: &str, input: &str) -> Ran {
             .take()
             .map(|err| Box::new(err) as Box<dyn Read + Send>),
     );
-    let (send, ended) = std::sync::mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let _ = send.send(child.wait().expect("the child is reaped"));
-    });
-    let status = match ended.recv_timeout(DEADLINE) {
-        Ok(status) => status,
-        Err(_) => {
-            signal(pid, SIGKILL);
-            let _ = waiter.join();
-            panic!("the child of the role {role} ran past its deadline");
-        }
-    };
-    waiter.join().expect("the waiter ends");
+    drop(alive);
+    let status = reap(child, &closed, role);
     let stdout = out.join().expect("the child's standard output");
     let stderr = err.join().expect("the child's standard error");
     Ran {
@@ -515,6 +507,15 @@ pub fn ran_with(mut command: Command, role: &str, input: &str) -> Ran {
         stdout,
         stderr,
     }
+}
+
+pub fn reap(mut child: std::process::Child, closed: &Receiver<()>, role: &str) -> ExitStatus {
+    if let Err(RecvTimeoutError::Disconnected) = closed.recv_timeout(DEADLINE) {
+        return child.wait().expect("the child is reaped");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("the child of the role {role} ran past its deadline");
 }
 
 pub const SIGKILL: i32 = 9;
@@ -710,6 +711,12 @@ pub fn exchange(
     let tls = rustls::ClientConnection::new(Arc::clone(config), name).expect("a client");
     let socket = std::net::TcpStream::connect(at).expect("a connection");
     let mut stream = rustls::StreamOwned::new(tls, socket);
+    while stream.conn.is_handshaking() {
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .expect("the handshake completes before the request");
+    }
     let _ = stream.write_all(request).and_then(|()| stream.flush());
     let mut answer = Vec::new();
     let _ = std::io::Read::read_to_end(&mut stream, &mut answer);
@@ -736,30 +743,37 @@ pub fn started(line: &str) -> Option<std::net::SocketAddr> {
 }
 
 pub struct Up {
-    process: std::process::Child,
-    lines: std::sync::mpsc::Receiver<String>,
-    out: std::thread::JoinHandle<Vec<String>>,
-    err: std::thread::JoinHandle<Vec<u8>>,
+    process: Option<std::process::Child>,
+    lines: Receiver<String>,
+    closed: Receiver<()>,
+    out: Option<std::thread::JoinHandle<Vec<String>>>,
+    err: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 impl Up {
     pub fn start(test: &str, dir: &Path, words: &[&str], input: &str) -> Self {
-        let mut process = command(test, "up", words)
+        let process = command(test, "up", words)
             .env(PARENT, std::process::id().to_string())
             .current_dir(dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("the child starts");
-        let stdin = process.stdin.as_mut().expect("the child's input");
-        stdin
-            .write_all(input.as_bytes())
-            .expect("the child's key and chain");
-        stdin.flush().expect("the child's input flushes");
+        let (send, lines) = std::sync::mpsc::channel();
+        let (alive, closed) = std::sync::mpsc::channel::<()>();
+        let mut up = Self {
+            process: Some(process),
+            lines,
+            closed,
+            out: None,
+            err: None,
+        };
+        let process = up.process.as_mut().expect("the child");
         let stdout = process.stdout.take().expect("the child's output");
         let mut stderr = process.stderr.take().expect("the child's errors");
-        let (send, lines) = std::sync::mpsc::channel();
-        let out = std::thread::spawn(move || {
+        let held = alive.clone();
+        up.out = Some(std::thread::spawn(move || {
+            let _alive = held;
             let mut seen = Vec::new();
             for line in std::io::BufReader::new(stdout).lines() {
                 let line = line.expect("a line of the child's output");
@@ -767,23 +781,31 @@ impl Up {
                 seen.push(line);
             }
             seen
-        });
-        let err = std::thread::spawn(move || {
+        }));
+        up.err = Some(std::thread::spawn(move || {
+            let _alive = alive;
             let mut bytes = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stderr, &mut bytes);
+            std::io::Read::read_to_end(&mut stderr, &mut bytes).expect("the child's errors read");
             bytes
-        });
-        Self {
-            process,
-            lines,
-            out,
-            err,
-        }
+        }));
+        let process = up.process.as_mut().expect("the child");
+        let stdin = process.stdin.as_mut().expect("the child's input");
+        stdin
+            .write_all(input.as_bytes())
+            .expect("the child's key and chain");
+        stdin.flush().expect("the child's input flushes");
+        up
+    }
+
+    pub fn id(&self) -> u32 {
+        self.process.as_ref().expect("the child").id()
     }
 
     pub fn address(&self) -> Option<std::net::SocketAddr> {
+        let end = Instant::now() + DEADLINE;
         loop {
-            let line = self.lines.recv_timeout(DEADLINE).ok()?;
+            let left = end.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).ok()?;
             if let Some(address) = started(&line) {
                 return Some(address);
             }
@@ -791,28 +813,27 @@ impl Up {
     }
 
     pub fn running(&mut self) -> bool {
-        self.process
-            .try_wait()
-            .expect("the child's state")
-            .is_none()
+        let process = self.process.as_mut().expect("the child");
+        process.try_wait().expect("the child's state").is_none()
     }
 
     pub fn finish(mut self) -> (std::process::ExitStatus, Vec<String>, Vec<u8>) {
-        drop(self.process.stdin.take());
-        let pid = self.process.id();
-        let mut process = self.process;
-        let (send, ended) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let _ = send.send(process.wait().expect("the child is reaped"));
-        });
-        let Ok(status) = ended.recv_timeout(DEADLINE) else {
-            signal(pid, SIGKILL);
-            let _ = waiter.join();
-            panic!("the child of the role up ran past its deadline");
-        };
-        waiter.join().expect("the waiter ends");
-        let out = self.out.join().expect("the output's reader");
-        let err = self.err.join().expect("the errors' reader");
+        let mut process = self.process.take().expect("the child");
+        drop(process.stdin.take());
+        let status = reap(process, &self.closed, "up");
+        let out = self.out.take().expect("the output's reader");
+        let err = self.err.take().expect("the errors' reader");
+        let out = out.join().expect("the output's reader ends");
+        let err = err.join().expect("the errors' reader ends");
         (status, out, err)
+    }
+}
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
     }
 }

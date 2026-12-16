@@ -47,7 +47,9 @@ pub enum HeadError {
 }
 
 /// Each read asks for at most the room left in a buffer of [`HEAD_BYTES`], and the read that completes the
-/// head is the last. `read_head` returns the head and any trailing bytes from that read.
+/// head is the last. `read_head` returns the head and any trailing bytes from that read. `read_head` invokes the
+/// parser when a read contains a line feed and bytes remain after the leading empty lines. A leading empty line
+/// can supply the line feed.
 ///
 /// # Errors
 ///
@@ -56,7 +58,7 @@ pub enum HeadError {
 /// fails with an error other than `io::ErrorKind::Interrupted`.
 pub fn read_head(reader: &mut impl Read) -> Result<(Head, Vec<u8>), HeadError> {
     let mut buffer = vec![0; HEAD_BYTES];
-    let mut filled = 0;
+    let (mut filled, mut lead) = (0, 0);
     loop {
         if filled == HEAD_BYTES {
             return Err(HeadError::Long);
@@ -72,7 +74,10 @@ pub fn read_head(reader: &mut impl Read) -> Result<(Head, Vec<u8>), HeadError> {
         };
         let line_ended = buffer[filled..filled + read].contains(&b'\n');
         filled += read;
-        if !line_ended {
+        while let [b'\n', ..] | [b'\r', b'\n', ..] = &buffer[lead..filled] {
+            lead += if buffer[lead] == b'\n' { 1 } else { 2 };
+        }
+        if !line_ended || lead == filled {
             continue;
         }
         let mut slots = [httparse::EMPTY_HEADER; HEADERS];

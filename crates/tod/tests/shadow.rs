@@ -5,6 +5,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -94,11 +95,12 @@ fn listening(target: &Path) -> bool {
         return false;
     };
     let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
+    let local = format!("{:08X}:", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
     table.lines().skip(1).any(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let loopback = fields
             .get(1)
-            .is_some_and(|local| local.starts_with("0100007F:"));
+            .is_some_and(|address| address.starts_with(&local));
         loopback && fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
     })
 }
@@ -174,6 +176,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     );
 
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let returned = before.clone();
     let (log, root, kept) = (Arc::clone(&seen), case.root().to_path_buf(), tod.clone());
     let (appended, at) = (case.layout(), clock.clone());
     let wait = Box::new(move |_| {
@@ -194,6 +197,11 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     assert_eq!(
         tod::serve::entry(support::line(), case.root(), host, support::tls()),
         0
+    );
+    assert_eq!(
+        outside(&returned, &tod),
+        Vec::new(),
+        "the entry closed its listener and its random device when it returned"
     );
     support::delivered(&case.layout(), &clock, &["a"]);
 

@@ -221,7 +221,7 @@ mod ls_3_head_bounds_and_framing {
     #[test]
     fn no_read_follows_the_read_that_ends_the_head() {
         let request = b"POST /v1/intake HTTP/1.1\r\nContent-Length: 40\r\n\r\n";
-        let body = [b'b'; 40];
+        let body: Vec<u8> = (0..40).map(|at| b'A' + at).collect();
         let bytes = [&request[..], &body].concat();
         for chunk in [1, 5, 16, request.len(), bytes.len()] {
             let mut reader = Chunked {
@@ -233,8 +233,48 @@ mod ls_3_head_bounds_and_framing {
             let (_, rest) = read_head(&mut reader).expect("the head parses");
             assert_eq!(reader.reads, request.len().div_ceil(chunk), "chunk {chunk}");
             assert_eq!(reader.given, request.len() + rest.len(), "chunk {chunk}");
+            assert_eq!(rest, bytes[request.len()..reader.given], "chunk {chunk}");
             assert!(rest.len() < chunk.max(1), "chunk {chunk}: {}", rest.len());
         }
+    }
+
+    #[test]
+    fn leading_empty_lines_and_bare_line_feeds_parse_at_every_read_size() {
+        let heads = [
+            &b"\r\n\r\nPOST /v1/intake HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"[..],
+            b"\n\nPOST /v1/intake HTTP/1.1\nContent-Length: 3\n\nabc",
+            b"\r\n\nPOST /v1/intake HTTP/1.1\r\nContent-Length: 3\n\r\nabc",
+        ];
+        for bytes in heads {
+            for chunk in 1..=bytes.len() {
+                let mut reader = Chunked {
+                    bytes,
+                    chunk,
+                    given: 0,
+                    reads: 0,
+                };
+                let (head, rest) = read_head(&mut reader).expect("the head parses");
+                let shown = String::from_utf8_lossy(bytes);
+                assert_eq!(
+                    (head.method(), head.target()),
+                    ("POST", "/v1/intake"),
+                    "{shown:?} {chunk}"
+                );
+                assert_eq!(framing(&head), Ok(3), "{shown:?} {chunk}");
+                let end = bytes.len() - 3;
+                assert_eq!(rest, bytes[end..reader.given], "{shown:?} {chunk}");
+            }
+        }
+        for chunk in [1, 7, usize::MAX] {
+            let lines = vec![b'\n'; 2 * HEAD_BYTES];
+            let read = chunked(&lines, chunk);
+            assert_eq!(read, (Err(HeadError::Long), HEAD_BYTES), "chunk {chunk}");
+        }
+        let unended = b"\r\n\rX\r\n\r\n";
+        assert_eq!(
+            read_head(&mut &unended[..]).err(),
+            Some(HeadError::Malformed)
+        );
     }
 
     #[test]

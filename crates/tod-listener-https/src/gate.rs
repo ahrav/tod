@@ -106,7 +106,7 @@ fn digits(value: &[u8]) -> Option<u64> {
 ///
 /// fn admitted(given: Admission) -> Admission {
 ///     let _ = (Action::Health, &given);
-///     Admission { action: Action::Health, length: 0 }
+///     Admission { ..given }
 /// }
 /// ```
 ///
@@ -145,15 +145,20 @@ pub struct Refused {
 
 /// Clones share the gate's refusal counters.
 #[derive(Clone)]
-pub struct Refusals(Arc<[AtomicU64; 2]>);
+pub struct Refusals(Arc<Counts>);
+
+#[derive(Default)]
+struct Counts {
+    direct: AtomicU64,
+    verified: AtomicU64,
+}
 
 impl Refusals {
     #[must_use]
     pub fn read(&self) -> Refused {
-        let [direct, verified] = &*self.0;
         Refused {
-            direct: direct.load(Ordering::SeqCst),
-            verified: verified.load(Ordering::SeqCst),
+            direct: self.0.direct.load(Ordering::SeqCst),
+            verified: self.0.verified.load(Ordering::SeqCst),
         }
     }
 }
@@ -187,11 +192,11 @@ impl Gate {
     pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {
         let judged = self.judge(head);
         if judged.is_err() {
-            let slot = match connection {
-                Connection::Direct => 0,
-                Connection::Verified => 1,
+            let count = match connection {
+                Connection::Direct => &self.refusals.0.direct,
+                Connection::Verified => &self.refusals.0.verified,
             };
-            self.refusals.0[slot].fetch_add(1, Ordering::SeqCst);
+            count.fetch_add(1, Ordering::SeqCst);
         }
         judged
     }

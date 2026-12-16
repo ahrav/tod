@@ -8,7 +8,8 @@ holds eleven crates", on the count alone: the workspace holds twelve crates, `to
 `crates/tod-listener-https` joins the table of "Four crates, each with its layer" with layer `adapter`,
 `publish = false`, and the role "the TLS listener and its gate: eight worker threads that accept on one socket
 bound to loopback or a private address, one bounded request a connection under total deadlines, and a gate that
-admits a request by an exact pair of method and target and refuses every other with one answer". It forbids
+selects an action by an exact pair of method and target and, while it holds no trust anchor, refuses every
+request with one answer". It forbids
 unsafe code and depends on no workspace crate. The workspace's member pattern `crates/*` takes it in, and `tod`
 takes it as an optional dependency behind the new default feature `listener-https`. The lock file gains the
 crate's own entry, the packages of `rustls`, `httparse` and the dev-dependency `rcgen` that

@@ -2450,11 +2450,15 @@ mod sv_27_the_listeners_rows {
     #[test]
     fn a_key_that_the_tls_library_refuses_ends_unhealthy_with_listener_at_status_1() {
         let (keys, other) = (support::keys(), support::keys());
+        let junk =
+            "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
         let refused = [
             (other.key_pem.clone(), keys.chain_pem.clone()),
             ("not a key".to_owned(), keys.chain_pem.clone()),
             (keys.key_pem.clone(), String::new()),
             (keys.key_pem.clone(), "not a chain".to_owned()),
+            (keys.key_pem.clone(), format!("{junk}{}", keys.chain_pem)),
+            (keys.key_pem.clone(), format!("{}{junk}", keys.chain_pem)),
         ];
         for (key_pem, chain_pem) in refused {
             let case = Case::new("serve-row-key");
@@ -2658,7 +2662,8 @@ mod ep_14_no_request_text_and_no_key {
         let _ = write!(plain, "GET /v1/health HTTP/1.1\r\nX-Note: {MARKER}\r\n\r\n");
         let _ = plain.read_to_end(&mut Vec::new());
         let client = support::client(&keys, false);
-        let unparsed = format!("GET /v1/health HTTP/1.1\r\nX {MARKER}: v\r\n\r\n");
+        let unparsed =
+            format!("GET /v1/health HTTP/1.1\r\nX-Note: {MARKER}\r\nX {MARKER}: v\r\n\r\n");
         assert_eq!(
             support::exchange(address, &client, unparsed.as_bytes()),
             b""
@@ -2704,10 +2709,26 @@ mod ep_14_no_request_text_and_no_key {
             files_holding(case.root(), &searched),
             std::slice::from_ref(&control)
         );
-        std::fs::write(&control, keys.key_pem.lines().nth(1).expect("a body line"))
-            .expect("the control");
-        assert_eq!(files_holding(case.root(), &searched), [control]);
+        let line = keys.key_pem.lines().nth(1).expect("a body line");
+        assert!(
+            found(line.as_bytes(), &searched),
+            "the control: the key's base64 is found"
+        );
         refused_key.finish();
         case.finish();
     }
+}
+
+#[test]
+fn a_dropped_up_kills_and_reaps_a_child_that_never_reaches_its_start_line() {
+    let case = Case::new("serve-up-dropped");
+    let up = support::Up::start(CHILD, case.root(), &LINE, "");
+    let pid = up.id();
+    assert!(
+        support::signal(pid, 0),
+        "the child runs, blocked on its input"
+    );
+    drop(up);
+    assert!(!support::signal(pid, 0), "the child is reaped");
+    case.finish();
 }

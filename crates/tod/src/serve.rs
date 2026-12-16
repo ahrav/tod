@@ -78,9 +78,13 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
     if health.write(settled).is_err() {
         return 1;
     }
-    let serving = wired.listener.serve(unavailable());
+    let address = wired.listener.address();
+    let Ok(_serving) = wired.listener.serve(unavailable()) else {
+        let _ = health.write(Status::Unhealthy(Reason::Listener));
+        return 1;
+    };
     let mut out = std::io::stdout();
-    let _ = writeln!(out, "{STARTED} {}", serving.address()).and_then(|()| out.flush());
+    let _ = writeln!(out, "{STARTED} {address}").and_then(|()| out.flush());
     run::run(ports, &faults, worker, host.wait, &host.stops, &mut health)
 }
 

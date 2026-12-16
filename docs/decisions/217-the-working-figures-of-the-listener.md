@@ -16,12 +16,17 @@ later decision file.
   leaves the eight workers idle between tries.
 - The wake of a dropped `Serving`: one connection a worker, each under a connect timeout of 1 s.
 
-Each deadline is total: before each read and each write the listener reads its clock and, where the deadline has
-passed, ends the connection; otherwise it bounds the one call by the time left. No read or write extends a
-deadline. The clock is a parameter of `Listener::connection`, so a case injects it; the workers pass the system's
-monotonic clock.
+Each deadline is total: before each read, each write and each flush the listener reads its clock and, where the
+deadline has passed, ends the connection; otherwise it bounds the one call by the time left. No read or write
+extends a deadline. The kernel rounds the last call's socket timeout up to its timer's granularity, so a silent
+peer holds a worker slightly past the deadline. The clock is a parameter of `Listener::connection`, so a case
+injects it; `Bound::serve` gives the workers the system's monotonic clock, and `Bound::serve_on` a clock of its
+caller. The listener hands the TLS library's queued records to the socket in one vectored write, which raises
+`SIGPIPE` on a peer that has gone; a Rust binary ignores that signal from its start.
 
-The limits that stand, each stated by issue #209:
+The limits that stand. Issue #209 states the first two in D7, its sender's rule states the reset of a refused
+body, and the catalog's LS-6 states the handler's panic; this change records the others from its build and its
+reviews:
 
 - Peers that send nothing hold the eight workers for one head deadline each, 10 s, and while they do a verified
   peer's connection waits.
@@ -30,18 +35,24 @@ The limits that stand, each stated by issue #209:
 - A handler that panics ends its connection with no HTTP byte, and its worker goes on to its next accept; the
   case of that leg needs an admitted request and lands with the wired gate. The default panic hook writes the
   panic's location and message to standard error, so a handler's panic message must hold no request text.
-- The standard library's backlog reads 128 on this toolchain, so at this head a peer at the tail of a backlog of
-  silent peers waits about 16 head deadlines, near 160 s.
+- The standard library asks the system for a backlog of 128 on this toolchain, a reading of the library and no
+  working figure, so at this head a peer at the tail of a backlog of silent peers waits about 16 head deadlines,
+  near 160 s, where the host's queue takes the 128.
 - The handler's own work holds no deadline: the body's reads and the answer's write do. An admitted connection
   holds its worker for up to 40 s and the handler's time, and a handler that returns past 40 s has its answer
   dropped after its effect committed, so its caller reads an unknown outcome.
 - The listener holds the answer's bytes whole, and hands them to the TLS library in parts that its default
-  buffer of 64 KiB takes, each written before the next: the answer and at most one buffer for each worker. The
-  handler alone bounds an answer's size.
-- A refusal closes the connection with the body's bytes unread. Where a peer sent body bytes that the kernel
-  still holds, the close reads as a reset, and such a peer can miss the refusal; the deployment's probes carry
+  buffer of 64 KiB takes, each written before the next: the answer and at most one buffer for each worker.
+  `Answer::bytes` copies the handler's body behind the head, so while an answer is written its body stands
+  twice in memory, the handler's and the copy. The handler alone bounds an answer's size.
+- A refusal closes the connection with no read past the read that completed the head; body bytes that this read
+  carried past the head's end stay unparsed. Where a peer sent body bytes that the kernel still holds, the close
+  reads as a reset, and such a peer can miss the refusal; the deployment's probes carry
   no body. A refused POST with a large body, from the front once the gate is wired, can meet the same reset.
 - A dropped `Serving` joins its workers once every wake connects, so its drop waits for each connection in
   service: up to the head deadline at this head, and up to the answer's deadline and the handler's time once a
   gate admits. Where a wake fails the drop takes up to 8 s, one connect timeout a worker, and joins none; the
   socket then stays open until each worker's next accept ends it.
+- The workers keep no count of a failed accept or of a connection that closes before its head parses; the
+  gate's two counts move only for a parsed request, so a listener whose workers silent peers hold and an idle
+  listener read the same counts.

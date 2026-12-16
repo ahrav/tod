@@ -89,13 +89,13 @@ pub fn wire(
     layout.make().ok()?;
     let mut health = HealthFile::new(&layout, args.region.clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
-    let opened = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
+    let started = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
         let listener = Listener::new(&tls.key_pem, &tls.chain_pem, Gate::unwired())
-            .and_then(|listener| listener.bind(IpAddr::V4(args.bind), args.port))
+            .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind), args.port))
             .map_err(|_| Reason::Listener)?;
         Ok((opened, entropy, listener))
     });
-    match opened {
+    match started {
         Ok((opened, entropy, listener)) => Some(Wired {
             layout,
             health,

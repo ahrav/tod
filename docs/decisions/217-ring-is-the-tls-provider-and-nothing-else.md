@@ -7,7 +7,9 @@ the process-default provider that the features of the whole build select, and ev
 names `rustls` enables its feature `ring` alone, so that provider is `ring`. Where a build enables a second
 provider feature of `rustls`, its `aws_lc_rs` among them, the library finds no process-default provider and
 `Listener::new` panics, which the workspace's listener cases turn red at once; such a dependency is a trigger for
-the change below. The cases' TLS clients name `ring`'s provider in test code.
+the change below. A provider that the process installs as its default before the listener starts takes the place
+of `ring` at that call; no code of the workspace installs one, and a call of `install_default` is a trigger for
+the change below too. The cases' TLS clients name `ring`'s provider in test code.
 
 `rustls` 0.23.49 marks `ServerConfig::builder` as deprecated in favour of `builder_with_provider`, and marks
 `rustls::crypto::ring::default_provider` as deprecated too, for its lack of post-quantum key exchange. The

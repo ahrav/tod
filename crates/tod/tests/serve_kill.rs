@@ -7,8 +7,7 @@ mod support;
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc::Receiver;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::serve::health::{Reason, Status};
@@ -246,28 +245,13 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
     case.finish();
 }
 
-struct Term {
-    pid: u32,
-    ended: Receiver<ExitStatus>,
-    reaped: bool,
-}
-
-impl Term {
-    fn status(&mut self) -> ExitStatus {
-        let status = self
-            .ended
-            .recv_timeout(support::DEADLINE)
-            .expect("the child ends in time");
-        self.reaped = true;
-        status
-    }
-}
+struct Term(Option<std::process::Child>);
 
 impl Drop for Term {
     fn drop(&mut self) {
-        if !self.reaped {
-            support::signal(self.pid, support::SIGKILL);
-            let _ = self.ended.recv_timeout(support::DEADLINE);
+        if let Some(mut process) = self.0.take() {
+            let _ = process.kill();
+            let _ = process.wait();
         }
     }
 }
@@ -276,7 +260,7 @@ impl Drop for Term {
 fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recovers() {
     let case = Case::new("serve-kill-term");
     let exe = std::env::current_exe().expect("the test binary's path");
-    let mut process = Command::new(exe)
+    let process = Command::new(exe)
         .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env("TOD_KILL_ROLE", "term")
         .env("TOD_KILL_DIR", case.root())
@@ -286,22 +270,17 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
         .stdout(Stdio::piped())
         .spawn()
         .expect("start a child");
+    let pid = process.id();
+    let mut term = Term(Some(process));
+    let process = term.0.as_mut().expect("the child");
     let keys = support::keys().text();
     let input = process.stdin.as_mut().expect("the child's input");
     std::io::Write::write_all(input, keys.as_bytes()).expect("the child's key and chain");
     let (stdin, out) = (process.stdin.take(), process.stdout.take());
-    let (send, ended) = std::sync::mpsc::channel();
-    let pid = process.id();
-    std::thread::spawn(move || {
-        let _ = send.send(process.wait().expect("the child is reaped"));
-    });
-    let mut term = Term {
-        pid,
-        ended,
-        reaped: false,
-    };
+    let (alive, closed) = std::sync::mpsc::channel::<()>();
     let (send, lines) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
+        let _alive = alive;
         let mut lines = BufReader::new(out.expect("the child's pipe"))
             .lines()
             .map(|line| line.expect("a line"));
@@ -314,7 +293,7 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
     assert_eq!(line.as_deref(), Some("@tod-kill at appended"));
     assert!(support::signal(pid, support::SIGTERM), "the signal is sent");
     drop(stdin);
-    let status = term.status();
+    let status = support::reap(term.0.take().expect("the child"), &closed, "term");
     reader.join().expect("the pipe's reader ends");
     assert_eq!(status.signal(), Some(support::SIGTERM), "{status}");
     let clock = StoreClock::at(START);

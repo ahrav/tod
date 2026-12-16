@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::NoServerSessionStorage;
+use rustls::server::{NoServerSessionStorage, ParsedCertificate};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use crate::gate::{Admission, Connection, Gate, Refusals, refusal};
@@ -67,6 +67,9 @@ impl Answer {
 /// A handler reads at most the admitted body length.
 pub type Handler = Box<dyn Fn(&Admission, &mut dyn Read) -> Answer + Send + Sync>;
 
+/// Workers use `Clock` to timestamp connection acceptance and check deadlines.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 /// A stream that the listener limits before each read and each write.
 pub trait Transport: Read + Write {
     fn limit(&mut self, within: Duration) -> io::Result<()>;
@@ -86,6 +89,7 @@ pub enum ListenerError {
     Chain,
     Address,
     Bind(io::ErrorKind),
+    Spawn(io::ErrorKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,12 +117,23 @@ impl Listener {
     ///
     /// # Errors
     ///
-    /// [`ListenerError::Chain`] for a chain of zero certificates and [`ListenerError::Key`] for a key that the
-    /// TLS library rejects as invalid or incompatible with the certificate chain.
+    /// [`ListenerError::Chain`] where the PEM parser refuses the chain, the chain holds no certificate, or an
+    /// entry after the leaf fails to parse as a certificate. [`ListenerError::Key`] where the PEM parser or the
+    /// TLS library refuses the key, the leaf fails to parse, or the private key and the leaf's public key belong
+    /// to different key pairs.
+    ///
+    /// # Panics
+    ///
+    /// `new` panics when the process installs no default TLS provider and the TLS library's features enable
+    /// more than one provider.
     pub fn new(key: &str, chain: &str, gate: Gate) -> Result<Self, ListenerError> {
         let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>();
         let chain = chain.ok().filter(|chain| !chain.is_empty());
         let chain = chain.ok_or(ListenerError::Chain)?;
+        let unparsed = |cert| ParsedCertificate::try_from(cert).is_err();
+        if chain.iter().skip(1).any(unparsed) {
+            return Err(ListenerError::Chain);
+        }
         let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).map_err(|_| ListenerError::Key)?;
         #[expect(
             deprecated,
@@ -145,10 +160,13 @@ impl Listener {
             IpAddr::V4(asked) if asked.is_loopback() || asked.is_private() => asked,
             _ => return Err(ListenerError::Address),
         };
-        let bound = self.gate.wired().then_some(asked);
+        let host = if self.gate.wired() {
+            asked
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
         let failed = |error: io::Error| ListenerError::Bind(error.kind());
-        let socket =
-            TcpListener::bind((bound.unwrap_or(Ipv4Addr::LOCALHOST), port)).map_err(failed)?;
+        let socket = TcpListener::bind((host, port)).map_err(failed)?;
         let address = socket.local_addr().map_err(failed)?;
         Ok(Bound {
             listener: self,
@@ -191,8 +209,12 @@ impl Listener {
             Err(cause) => (refusal(cause, connection).to_vec(), Outcome::Refused),
             Ok(admission) => {
                 stream.sock.deadline = accepted + BODY;
-                let body = rest.as_slice().chain(&mut stream).take(admission.length());
-                let answer = handler(&admission, &mut Body(body));
+                let take = rest.as_slice().chain(&mut stream).take(admission.length());
+                let mut body = Body { take, late: false };
+                let answer = handler(&admission, &mut body);
+                if body.late {
+                    return Outcome::Closed(Closed::Deadline);
+                }
                 (answer.bytes(), Outcome::Answered(answer.code))
             }
         };
@@ -228,50 +250,61 @@ impl Bound {
         self.listener.gate.refusals()
     }
 
-    /// `serve` starts [`WORKERS`] threads that each accept on the bound socket.
-    #[must_use]
-    pub fn serve(self, handler: Handler) -> Serving {
+    /// `serve` starts [`WORKERS`] threads that accept on the bound socket. Workers use the system's monotonic
+    /// clock to timestamp acceptance and check deadlines.
+    ///
+    /// # Errors
+    ///
+    /// `serve` propagates errors from [`Bound::serve_on`].
+    pub fn serve(self, handler: Handler) -> Result<Serving, ListenerError> {
+        self.serve_on(handler, Arc::new(Instant::now))
+    }
+
+    /// `serve_on` starts workers as `serve` does. Workers use `clock` to timestamp acceptance and check
+    /// deadlines.
+    ///
+    /// # Errors
+    ///
+    /// If a worker fails to spawn, `serve_on` requests shutdown of the workers already started and returns
+    /// [`ListenerError::Spawn`].
+    pub fn serve_on(self, handler: Handler, clock: Clock) -> Result<Serving, ListenerError> {
         let stop = AtomicBool::new(false);
         let shared = Arc::new(Shared {
             bound: self,
             handler,
             stop,
+            clock,
         });
-        let spawn = |_| {
-            let shared = Arc::clone(&shared);
-            thread::spawn(move || work(&shared))
+        let mut serving = Serving {
+            shared,
+            workers: Vec::with_capacity(WORKERS),
         };
-        let workers = (0..WORKERS).map(spawn).collect();
-        Serving { shared, workers }
+        for _ in 0..WORKERS {
+            let shared = Arc::clone(&serving.shared);
+            let worker = thread::Builder::new().spawn(move || work(&shared));
+            let failed = |error: io::Error| ListenerError::Spawn(error.kind());
+            serving.workers.push(worker.map_err(failed)?);
+        }
+        Ok(serving)
     }
 }
 
-/// Dropping a `Serving` sets the stop flag, attempts `WORKERS` wake connections with a one-second timeout each,
-/// and joins the workers if every attempt succeeds.
+/// Dropping a `Serving` sets the stop flag, attempts one wake connection for each worker with a one-second
+/// timeout each, and joins the workers if every attempt succeeds. If an attempt fails, the socket stays open
+/// until each idle worker's next accept returns.
+#[must_use = "dropping the `Serving` stops its workers"]
 pub struct Serving {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
 }
 
-impl Serving {
-    #[must_use]
-    pub fn address(&self) -> SocketAddr {
-        self.shared.bound.address
-    }
-
-    #[must_use]
-    pub fn refusals(&self) -> Refusals {
-        self.shared.bound.refusals()
-    }
-}
-
 impl Drop for Serving {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        let address = self.address();
+        let address = self.shared.bound.address;
         let wake = |_| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
-        let woken = (0..WORKERS).map(wake).filter(|woke| *woke).count();
-        if woken == WORKERS {
+        let woken = self.workers.iter().map(wake).filter(|woke| *woke).count();
+        if woken == self.workers.len() {
             for worker in self.workers.drain(..) {
                 let _ = worker.join();
             }
@@ -283,10 +316,11 @@ struct Shared {
     bound: Bound,
     handler: Handler,
     stop: AtomicBool,
+    clock: Clock,
 }
 
 fn work(shared: &Shared) {
-    loop {
+    while !shared.stop.load(Ordering::SeqCst) {
         let accepted = shared.bound.socket.accept();
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -295,8 +329,8 @@ fn work(shared: &Shared) {
             thread::sleep(PAUSE);
             continue;
         };
-        let (at, listener) = (Instant::now(), &shared.bound.listener);
-        let serve = || listener.connection(stream, at, &Instant::now, &shared.handler);
+        let (at, listener, now) = ((shared.clock)(), &shared.bound.listener, &*shared.clock);
+        let serve = || listener.connection(stream, at, now, &shared.handler);
         let _ = panic::catch_unwind(AssertUnwindSafe(serve));
     }
 }
@@ -326,11 +360,20 @@ impl<T: Transport> Read for Timed<'_, T> {
 
 impl<T: Transport> Write for Timed<'_, T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[io::IoSlice::new(buf)])
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         self.limit()?;
-        self.transport.write(buf)
+        let written = self.transport.write_vectored(bufs)?;
+        if written == 0 && bufs.iter().any(|buf| !buf.is_empty()) {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.limit()?;
         self.transport.flush()
     }
 }
@@ -353,7 +396,8 @@ fn send<T: Transport>(stream: &mut Stream<'_, T>, bytes: &[u8]) -> io::Result<()
         drain(stream)?;
     }
     stream.conn.send_close_notify();
-    drain(stream)
+    let _ = drain(stream);
+    Ok(())
 }
 
 fn drain<T: Transport>(stream: &mut Stream<'_, T>) -> io::Result<()> {
@@ -363,12 +407,16 @@ fn drain<T: Transport>(stream: &mut Stream<'_, T>) -> io::Result<()> {
     stream.sock.flush()
 }
 
-struct Body<R>(io::Take<R>);
+struct Body<R> {
+    take: io::Take<R>,
+    late: bool,
+}
 
 impl<R: Read> Read for Body<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.0.read(buf)?;
-        if read == 0 && !buf.is_empty() && self.0.limit() > 0 {
+        let read = self.take.read(buf);
+        let read = read.inspect_err(|error| self.late |= late(error.kind()))?;
+        if read == 0 && !buf.is_empty() && self.take.limit() > 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         Ok(read)
