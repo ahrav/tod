@@ -942,7 +942,21 @@ mod acceptance {
             let raised = fx.rig.row(&key).version() + 1;
             let (kernel, probe, hooked) = fx.probed(false);
             let commits = applied(&hooked);
-            hooked.before_commit(peer_put(&fx.rig, Record::Claim(result)));
+            let put = peer_put(&fx.rig, Record::Claim(result));
+            let first = probe.clone();
+            hooked.before_commit(move || {
+                for entry in [
+                    IndexEntry::OperationTask(lease.task),
+                    IndexEntry::ResultOf(finding),
+                ] {
+                    assert_eq!(
+                        first.reads_of(&entry),
+                        1,
+                        "one read of {entry:?} before the conflict"
+                    );
+                }
+                put();
+            });
             let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
             assert_eq!(hooked.ran().before_commit, 1, "the peer's put ran");
             assert_eq!(committed, Ok(()), "the fresh judgment passes the result");
