@@ -10,30 +10,44 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::compute::{Compute, Instance, LiveInstance};
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Batch, Intake};
+use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
     Transaction, Versioned,
 };
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
+use tod_core::ports::sandbox::{JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, EventId, Key, Operation, Position,
-    Receipt, SourceId, TaskId, Timestamp,
+    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EventId, Key, ModelVersion,
+    Operation, Position, Receipt, SourceId, TaskId, Timestamp,
 };
 use tod_core::run::RunReply;
 
 pub struct Sites {
     /// `true` from a commit whose one put is a source cursor to the next commit.
     idle: AtomicBool,
+    named: AtomicBool,
     count: AtomicU64,
     kill_at: Option<u64>,
+    kill_name: Option<String>,
+    /// The ordinal of the commit of a spend row alone that answers `Unavailable` with nothing committed.
+    refuse_spend: Option<u64>,
+    spends: AtomicU64,
     log: Mutex<File>,
 }
 
 impl Sites {
     /// Each `Sites` value starts its ordinals at 1 and appends one line `<ordinal> <name>` to `log` at each pass.
-    pub fn new(log: &Path, kill_at: Option<u64>) -> Arc<Self> {
+    /// With `kill_name`, the first pass of a site of that name is the kill site.
+    pub fn new(
+        log: &Path,
+        kill_at: Option<u64>,
+        kill_name: Option<String>,
+        refuse_spend: Option<u64>,
+    ) -> Arc<Self> {
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -41,8 +55,12 @@ impl Sites {
             .expect("the site log opens");
         Arc::new(Self {
             idle: AtomicBool::new(false),
+            named: AtomicBool::new(false),
             count: AtomicU64::new(0),
             kill_at,
+            kill_name,
+            refuse_spend,
+            spends: AtomicU64::new(0),
             log: Mutex::new(log),
         })
     }
@@ -51,7 +69,9 @@ impl Sites {
         let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         writeln!(log, "{n} {name}").expect("the site log takes a line");
-        if self.kill_at == Some(n) {
+        let named =
+            self.kill_name.as_deref() == Some(name) && !self.named.swap(true, Ordering::SeqCst);
+        if self.kill_at == Some(n) || named {
             println!("AT {n} {name}");
             std::io::stdout().flush().expect("the announcement leaves");
             let mut resume = String::new();
@@ -149,7 +169,22 @@ impl RecordStore for Sited<dyn RecordStore> {
         if idle {
             return self.inner.commit(transaction);
         }
-        self.around("records.commit", |store| store.commit(transaction))
+        if puts.len() == 1 && matches!(puts[0].key(), Key::Spend(_)) {
+            let nth = self.sites.spends.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.sites.refuse_spend == Some(nth) {
+                eprintln!("host: spend commit {nth} is answered Unavailable and left out");
+                return Err(CommitError::Unavailable);
+            }
+        }
+        let kinds: Vec<String> = puts
+            .iter()
+            .map(|put| format!("{:?}", put.key().kind()))
+            .collect();
+        let answer = self.around("records.commit", |store| store.commit(transaction));
+        if let Err(error) = &answer {
+            eprintln!("host: a commit of {kinds:?} answered {error:?}");
+        }
+        answer
     }
 }
 
@@ -215,5 +250,64 @@ impl Runner for Sited<dyn Runner> {
 
     fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         self.inner.stop(run, task)
+    }
+}
+
+impl ModelAccess for Sited<dyn ModelAccess> {
+    fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
+        self.inner.submit(correlation, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        self.inner.quote(model, prompt_len, max_output)
+    }
+
+    fn call(
+        &self,
+        correlation: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        self.around("model.call", |model| model.call(correlation, request))
+    }
+}
+
+impl Compute for Sited<dyn Compute> {
+    fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
+        self.around("compute.provision", |compute| {
+            compute.provision(owner, until)
+        })
+    }
+
+    fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+        self.inner.held(owner)
+    }
+
+    fn release(&self, instance: Instance) -> Result<(), PortError> {
+        self.around("compute.release", |compute| compute.release(instance))
+    }
+}
+
+impl Sandbox for Sited<dyn Sandbox> {
+    fn submit(
+        &self,
+        sandbox: Instance,
+        correlation: CorrelationId,
+        command: &[u8],
+    ) -> Result<Submitted, PortError> {
+        self.around("sandbox.submit", |jobs| {
+            jobs.submit(sandbox, correlation, command)
+        })
+    }
+
+    fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
+        self.inner.log(job, from, max)
+    }
+
+    fn recovery(&self, kind: ResourceKind) -> Recovery {
+        self.inner.recovery(kind)
+    }
+
+    fn probe(&self, handle: ResourceHandle) -> Presence {
+        self.inner.probe(handle)
     }
 }

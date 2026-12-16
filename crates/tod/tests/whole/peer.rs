@@ -5,12 +5,13 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
 
+use tod_core::ports::sandbox::{COMMAND_V1, Presence};
 use tod_core::records::{CancelRule, CorrelationId, OperationState, Timestamp, Trigger, WaitState};
-use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::{Step, StepEnd, WaitRequest};
+use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::verbs::{Step, StepEnd, ToolRequest, WaitRequest};
 use tod_runner_child::wire;
 
-use crate::{NAP_MS, PEER_LOG, effect, waits};
+use crate::{NAP_MS, PEER_LOG, Plan, RETOOL, effect, plan};
 
 fn note(root: &Path, line: &str) {
     let log = OpenOptions::new()
@@ -86,7 +87,82 @@ pub fn play(root: &Path) -> ! {
         note(root, "napped");
     }
     let mut pending = context.pending_events;
-    if waits() && stored.is_none() {
+    if plan() == Plan::Model && stored.is_none() {
+        for turn in 1..=2 {
+            let question = format!("question {turn} of the task").into_bytes();
+            // A turn answered `Busy` sent nothing, so the peer asks again, up to 20 times.
+            let mut busy = 0;
+            loop {
+                match ask(root, &RunRequest::ModelCall(question.clone())) {
+                    RunReply::Model(answer) => {
+                        note(root, &format!("model turn {turn}: {} bytes", answer.len()));
+                        break;
+                    }
+                    RunReply::Refused(RunRefusal::Busy) if busy < 20 => {
+                        busy += 1;
+                        note(root, &format!("model turn {turn}: busy {busy}"));
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    other => refused(root, "model", &other),
+                }
+            }
+        }
+    }
+    if plan() == Plan::Tool && stored.is_none() {
+        let park = |at: &str, handled| {
+            step(root, at, Step::new(handled, vec![], vec![], StepEnd::Park));
+            std::process::exit(0);
+        };
+        let call_tool = || {
+            let command = vec![COMMAND_V1, b'r', b'u', b'n'];
+            match ask(root, &RunRequest::RunTool(ToolRequest::new(command))) {
+                RunReply::Correlation(job) => note(root, &format!("tool job {job}")),
+                other => refused(root, "tool", &other),
+            }
+        };
+        let retool = std::env::var(RETOOL).is_ok_and(|set| !set.is_empty());
+        let settled = context
+            .waits
+            .iter()
+            .find(|call| call.state != WaitState::Open);
+        match settled.or(context.waits.first()) {
+            None => {
+                call_tool();
+                park("park", std::mem::take(&mut pending));
+            }
+            Some(call) if call.state == WaitState::Open => {
+                let job = call.correlation_id;
+                let probe = RunRequest::JobRead {
+                    job,
+                    from: 0,
+                    max: 0,
+                };
+                let presence = match ask(root, &probe) {
+                    RunReply::Presence(presence) => presence,
+                    other => refused(root, "probe", &other),
+                };
+                note(root, &format!("open call, job {presence:?}"));
+                if retool && presence == Presence::Gone && context.waits.len() == 1 {
+                    call_tool();
+                }
+                park("park-again", vec![]);
+            }
+            Some(call) => {
+                let read = RunRequest::JobRead {
+                    job: call.correlation_id,
+                    from: 0,
+                    max: 64,
+                };
+                match ask(root, &read) {
+                    RunReply::JobLog { bytes, next } => {
+                        note(root, &format!("job log {} bytes, next {next}", bytes.len()));
+                    }
+                    other => refused(root, "log", &other),
+                }
+            }
+        }
+    }
+    if plan() == Plan::Wait && stored.is_none() {
         let correlation: CorrelationId = context
             .task
             .id

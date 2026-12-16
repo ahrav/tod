@@ -8,15 +8,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tod::{descriptors, stores};
 use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::compute::InMemoryCompute;
+use tod_core::ports::compute::Compute;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::record_store::{PageLimit, Record, RecordKind, RecordStore, Versioned};
 use tod_core::ports::runner::Runner;
-use tod_core::ports::sandbox::InMemorySandbox;
+use tod_core::ports::sandbox::Sandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, TaskState};
+use tod_core::records::{
+    CorrelationId, Cost, DeliveryId, EventKind, EventStatus, InstructionVersion, Key, ModelVersion,
+    TaskState,
+};
+use tod_core::verbs::ModelPolicy;
 use tod_destination_file::FileDestination;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{PassKind, RunLimits, Worker};
@@ -25,9 +29,11 @@ use tod_store_sqlite::system_clock;
 
 use crate::fixture::completion_key;
 use crate::sites::{Sited, Sites};
+use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
 use crate::{
-    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, LIMIT_MS, NAP_MS, PLAN, ROLE, ROOT, SITE_LOG,
-    SPOOL, STORES, goals, source, waits,
+    CLAIM_WOKEN, DESTINATION_FILE, GOALS, KILL_AT, KILL_NAME, LIMIT_MS, NAP_MS, PLAN, Plan,
+    REFUSE_SPEND, RETOOL, ROLE, ROOT, SITE_LOG, SPOOL, STORES, SUBMIT_AGAIN, goals, plan, source,
+    waits,
 };
 
 pub const OPEN_STORES: i32 = 20;
@@ -76,12 +82,23 @@ fn produce(root: &Path, records: &Arc<dyn RecordStore>, stop: &AtomicBool) {
     let spool = IntakeSpool::open(&root.join(SPOOL)).expect("the producer's spool handle opens");
     let kind = EventKind::new("answer").expect("a label");
     let mut served = BTreeSet::new();
+    let jobs = FileSandbox::new(root);
     while !stop.load(Ordering::Relaxed) {
-        for row in records.scan(RecordKind::Wait).unwrap_or_default() {
-            let Record::Wait(wait) = row.record() else {
-                continue;
-            };
-            let correlation = wait.correlation_id;
+        // Under the tool plan the producer stands for the sandbox: it publishes a completion for each job the
+        // sandbox accepted.
+        let due: Vec<CorrelationId> = if plan() == Plan::Tool {
+            let accepted = jobs.accepted();
+            let ids = accepted.iter().filter_map(|(job, _)| job.parse().ok());
+            ids.collect()
+        } else {
+            let rows = records.scan(RecordKind::Wait).unwrap_or_default();
+            let ids = rows.iter().filter_map(|row| match row.record() {
+                Record::Wait(wait) => Some(wait.correlation_id),
+                _ => None,
+            });
+            ids.collect()
+        };
+        for correlation in due {
             if !served.insert(correlation) {
                 continue;
             }
@@ -105,7 +122,13 @@ fn produce(root: &Path, records: &Arc<dyn RecordStore>, stop: &AtomicBool) {
 pub fn run(root: &Path) -> i32 {
     let limit = Duration::from_millis(number(LIMIT_MS).unwrap_or(150_000));
     let started = Instant::now();
-    let sites = Sites::new(&root.join(SITE_LOG), number(KILL_AT));
+    let kill_name = std::env::var(KILL_NAME).ok();
+    let sites = Sites::new(
+        &root.join(SITE_LOG),
+        number(KILL_AT),
+        kill_name,
+        number(REFUSE_SPEND),
+    );
     let opened = match stores::open(&root.join(STORES)) {
         Ok(opened) => opened,
         Err(error) => {
@@ -138,6 +161,7 @@ pub fn run(root: &Path) -> i32 {
         .env(ROOT, root)
         .env(GOALS, goals().to_string())
         .env(NAP_MS, std::env::var(NAP_MS).unwrap_or_default())
+        .env(RETOOL, std::env::var(RETOOL).unwrap_or_default())
         .env(PLAN, plan);
     let runner = match descriptors::child_runner(launch) {
         Ok(runner) => runner,
@@ -152,7 +176,6 @@ pub fn run(root: &Path) -> i32 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let seed = (nanos as u64) ^ u64::from(std::process::id()).rotate_left(32);
-    let compute = Arc::new(InMemoryCompute::default());
     let ports = Ports {
         record_store: Arc::new(Sited {
             inner: Arc::clone(&records),
@@ -172,17 +195,41 @@ pub fn run(root: &Path) -> i32 {
             inner: Arc::new(file),
             sites: Arc::clone(&sites),
         }),
-        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
-        compute,
-        model_access: Arc::new(InMemoryModelAccess::default()),
+        sandbox: Arc::new(Sited::<dyn Sandbox> {
+            inner: Arc::new(FileSandbox::new(root)),
+            sites: Arc::clone(&sites),
+        }),
+        compute: Arc::new(Sited::<dyn Compute> {
+            inner: Arc::new(FileCompute::new(root)),
+            sites: Arc::clone(&sites),
+        }),
+        model_access: Arc::new(Sited::<dyn ModelAccess> {
+            inner: Arc::new(ModelStandIn::new(root)),
+            sites: Arc::clone(&sites),
+        }),
     };
+    let policy = ModelPolicy::new(
+        ModelVersion::new("stand-in-1").expect("a model's name"),
+        InstructionVersion::new("rules-1").expect("a policy's name"),
+        b"Answer the question in one line.".to_vec(),
+        32,
+    );
     let runner: Arc<dyn Runner> = Arc::new(Sited::<dyn Runner> {
         inner: Arc::new(runner),
         sites,
     });
     let page = PageLimit::new(8).expect("a page of eight rows");
     let limits = RunLimits::new(16, 20_000, page);
-    let mut worker = match Worker::new(ports, runner, vec![source()], limits) {
+    let built = Worker::new(ports, runner, vec![source()], limits)
+        .map(|worker| worker.with_model(policy, Cost::from_billionths(0)));
+    let built = built.map(|worker| {
+        if std::env::var_os(SUBMIT_AGAIN).is_some() {
+            worker.submitting_again()
+        } else {
+            worker
+        }
+    });
+    let mut worker = match built {
         Ok(worker) if std::env::var_os(CLAIM_WOKEN).is_some() => worker.claiming_woken(),
         Ok(worker) => worker,
         Err(error) => {
