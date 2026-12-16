@@ -1,0 +1,12 @@
+[package]
+name = "tod-host-os"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's host clock and host entropy: readings of the system's time that never go back, and draws of 16 bytes of the system's random device."
+
+[package.metadata.tod]
+layer = "adapter"
+
+[dependencies]
+tod-core = { path = "../tod-core" }
