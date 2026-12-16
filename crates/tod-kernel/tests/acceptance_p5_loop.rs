@@ -2446,21 +2446,31 @@ mod acceptance {
         fn seeking_passes_claim_behind_a_full_page_whose_last_task_renews_after_its_refusal() {
             let name =
                 "seeking_passes_claim_behind_a_full_page_whose_last_task_renews_after_its_refusal";
-            claims_behind_a_full_page_whose_last_task_renews(name, false);
+            claims_behind_a_full_page_whose_last_task_moves(name, Planted::RenewalAfterTheRefusal);
         }
 
         #[test]
         fn seeking_passes_claim_behind_a_full_page_whose_last_task_renews_inside_its_claim() {
             let name =
                 "seeking_passes_claim_behind_a_full_page_whose_last_task_renews_inside_its_claim";
-            claims_behind_a_full_page_whose_last_task_renews(name, true);
+            claims_behind_a_full_page_whose_last_task_moves(name, Planted::RenewalInsideTheClaim);
         }
 
-        /// The listing of `seeking_passes_claim_behind_a_full_page_at_the_restart_bound`, with one renewal of
-        /// the page's last task by its holder, under its last token, inside the first pass. Where `inside` is
-        /// set, the renewal commits between the last claim's read of the task and its commit of the note. Else
-        /// it commits behind that note's applied commit, the last call the pass makes of the store.
-        fn claims_behind_a_full_page_whose_last_task_renews(name: &str, inside: bool) {
+        #[test]
+        fn seeking_passes_claim_behind_a_full_page_whose_last_task_is_cancelled_in_the_pass() {
+            let name =
+                "seeking_passes_claim_behind_a_full_page_whose_last_task_is_cancelled_in_the_pass";
+            claims_behind_a_full_page_whose_last_task_moves(name, Planted::CancelAfterTheRefusal);
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Planted {
+            RenewalAfterTheRefusal,
+            RenewalInsideTheClaim,
+            CancelAfterTheRefusal,
+        }
+
+        fn claims_behind_a_full_page_whose_last_task_moves(name: &str, planted: Planted) {
             let mut stream = Stream::new(tod_seed(), name);
             let page = 64;
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
@@ -2499,46 +2509,84 @@ mod acceptance {
             };
             let note = Key::Note(alert.id().unwrap());
 
-            let holder = Kernel::new(fx.rig.worker_ports().0, other);
-            let renewals = Arc::new(Mutex::new(Vec::new()));
-            let answers = renewals.clone();
-            let renew = move || {
-                let lease = Lease::new(last, token, expired);
-                locked(&answers).push(holder.renew(&lease));
+            let second = Kernel::new(fx.rig.worker_ports().0, other);
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let log = answers.clone();
+            let cancels = planted == Planted::CancelAfterTheRefusal;
+            let inside = planted == Planted::RenewalInsideTheClaim;
+            let commit = move || {
+                let answer = if cancels {
+                    second.cancel_task(last).map(|()| None)
+                } else {
+                    let lease = Lease::new(last, token, expired);
+                    second.renew(&lease).map(Some)
+                };
+                locked(&log).push(answer);
             };
             if inside {
-                fx.store.after_get(Key::Task(last), renew);
+                fx.store.after_get(Key::Task(last), commit);
             } else {
-                let (mut renew, refused) = (Some(renew), note.clone());
+                let (mut commit, refused) = (Some(commit), note.clone());
                 fx.store.record_commits(move |applied| {
                     let noted = applied.puts().iter().any(|put| put.key() == refused);
-                    if let Some(renew) = renew.take_if(|_| noted) {
-                        renew();
+                    if let Some(commit) = commit.take_if(|_| noted) {
+                        commit();
                     }
                 });
             }
+            let due = |fx: &Fixture, task| {
+                DueIndex::ClaimableFrom.time_of(&Record::Task(fx.rig.task(task).0))
+            };
+            fx.at(1);
+            assert_eq!(
+                due(&fx, pending),
+                Some(Timestamp::from_millis(fx.now() - 1)),
+                "the store's clock stands one millisecond past the pending task's claimable time"
+            );
+            let read = fx.store.reads(&Key::Task(last));
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
                 "every claim of the first page is refused"
             );
-            let renewed = Timestamp::from_millis(fx.now() + LEASE_TERM_MS);
             assert_eq!(
-                *locked(&renewals),
-                [Ok(Lease::new(last, token, renewed))],
-                "the holder's one renewal under the last token is granted inside the first pass"
+                fx.store.reads(&Key::Task(last)) - read,
+                1 + usize::from(inside),
+                "the first pass reads the last task in its claim alone: once, and once more where the renewal conflicts the note's commit"
+            );
+            let renewed = Timestamp::from_millis(fx.now() + LEASE_TERM_MS);
+            let mut moved = stored;
+            let (granted, later) = if cancels {
+                moved.state = TaskState::Cancelled;
+                moved.fencing_token = token.successor().unwrap();
+                (None, None)
+            } else {
+                moved.lease_expires_at = Some(renewed);
+                let lease = Lease::new(last, token, renewed);
+                (
+                    Some(lease),
+                    Some(Timestamp::from_millis(renewed.as_millis() + 1)),
+                )
+            };
+            assert_eq!(
+                *locked(&answers),
+                [Ok(granted)],
+                "the holder's one renewal under the last token, or the one cancel, is granted inside the first pass"
             );
             assert_eq!(
                 fx.rig.observer().get(&note).unwrap().is_some(),
                 !inside,
-                "the renewal commits behind the last refusal's note, or ahead of it inside the claim"
+                "it commits behind the last refusal's note, or ahead of it inside the claim"
             );
-            let mut moved = stored;
-            moved.lease_expires_at = Some(renewed);
             assert_eq!(
                 fx.rig.task(last).0,
                 moved,
-                "the renewal moves the last task's expiry past the store's clock, and nothing else"
+                "the renewal moves the last task's expiry past the store's clock, the cancel its state and its token, and nothing else"
+            );
+            assert_eq!(
+                due(&fx, last),
+                later,
+                "the renewed task is claimable one millisecond past its expiry, and the cancelled task at no time"
             );
 
             let from = fx.store.gets().len();
