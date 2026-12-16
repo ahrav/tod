@@ -36,9 +36,34 @@ mod eval {
 }
 
 mod wire {
+    use tod_sim::eval::case::{Pinned, Verdict};
+    use tod_sim::eval::version::{Condition, Design, Version};
+
+    struct ByCondition;
+
+    impl Version for ByCondition {
+        fn design(&self) -> Design {
+            Design::default()
+        }
+
+        fn attempt(&self, _: &Pinned, memory: &Condition) -> Option<Verdict> {
+            match memory {
+                Condition::Reset => Some(Verdict::New),
+                Condition::Frozen(Some(_)) => Some(Verdict::Repeat),
+                Condition::Updating(Some(_)) => Some(Verdict::Quiet),
+                Condition::Frozen(None) | Condition::Updating(None) => None,
+            }
+        }
+    }
+
     #[test]
     fn the_scripted_version_writes_its_lines_through_the_same_function() {
         super::run(&super::Scripted::MatchKnown);
+    }
+
+    #[test]
+    fn a_version_that_states_its_condition_writes_through_the_same_function() {
+        super::run(&ByCondition);
     }
 }
 
@@ -153,6 +178,8 @@ mod acceptance {
             const REPLAY: &str = "eval::replay";
             const SIBLING: &str =
                 "wire::the_scripted_version_writes_its_lines_through_the_same_function";
+            const BY_CONDITION: &str =
+                "wire::a_version_that_states_its_condition_writes_through_the_same_function";
 
             fn child(name: &str, threads: u8, vars: Option<(&Path, &str)>) -> Output {
                 let mut command = Command::new(std::env::current_exe().expect("the test binary"));
@@ -241,6 +268,28 @@ mod acceptance {
                         );
                         let vars = Some((dir.as_path(), word));
                         ends_zero((SIBLING, threads), vars, &SCRIPTED, &summary);
+                    }
+                }
+            }
+
+            #[test]
+            fn the_replay_runs_under_the_memory_word_that_the_summary_prints() {
+                let dir = dir();
+                for threads in [1, 2] {
+                    for (word, verdict) in [
+                        ("reset", "new"),
+                        ("frozen", "repeat"),
+                        ("updating", "quiet"),
+                    ] {
+                        let lines = ["dev-d0", "dev-q0", "dev-r0"].map(|id| {
+                            format!(r#"tod-verdict {{"case": "{id}", "verdict": "{verdict}"}}"#)
+                        });
+                        let lines = lines.each_ref().map(String::as_str);
+                        let summary = format!(
+                            "eval::replay: dir={dir:?} memory={word} cases=3 judged=3 unreplayable=0"
+                        );
+                        let vars = Some((dir.as_path(), word));
+                        ends_zero((BY_CONDITION, threads), vars, &lines, &summary);
                     }
                 }
             }
