@@ -2508,7 +2508,7 @@ mod acceptance {
             assert_eq!(
                 rig.operation(dispatched).state,
                 OperationState::Dispatched,
-                "a held Dispatched operation whose write is absent rests through every recovery"
+                "a held Dispatched operation whose write is absent rests through the task's sweep"
             );
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             unmoved("Confirmed", &|| {
