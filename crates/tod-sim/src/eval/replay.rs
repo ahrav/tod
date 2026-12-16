@@ -363,7 +363,7 @@ mod tests {
         let raw: &[u8] = b" \xff\r\n";
         let denied = ErrorKind::PermissionDenied;
         type Seen = (Result<usize, Refusal>, Vec<Condition>, Vec<&'static str>);
-        let rows: [(&[&str], Memory, &[Read], Seen); 9] = [
+        let rows: [(&[&str], Memory, &[Read], Seen); 13] = [
             (
                 &both,
                 Memory::Reset,
@@ -433,6 +433,42 @@ mod tests {
                     Vec::new(),
                     in_id_order,
                 ),
+            ),
+            (
+                &both,
+                Memory::Updating,
+                &[sound, ("memory.json", Ok(b""))],
+                (
+                    Ok(1),
+                    vec![Condition::Updating(Some(Vec::new()))],
+                    both.to_vec(),
+                ),
+            ),
+            (
+                &both,
+                Memory::Frozen,
+                &[sound, ("memory.json", Ok(raw))],
+                (
+                    Ok(1),
+                    vec![Condition::Frozen(Some(raw.to_vec()))],
+                    both.to_vec(),
+                ),
+            ),
+            (
+                &both,
+                Memory::Updating,
+                &[sound, ("memory.json", Err(ErrorKind::NotFound))],
+                (
+                    refused("memory.json", ErrorKind::NotFound),
+                    Vec::new(),
+                    both.to_vec(),
+                ),
+            ),
+            (
+                &both,
+                Memory::Frozen,
+                &[sound, ("memory.json", Err(denied))],
+                (refused("memory.json", denied), Vec::new(), both.to_vec()),
             ),
         ];
         for (number, (listing, memory, files, seen)) in rows.into_iter().enumerate() {
