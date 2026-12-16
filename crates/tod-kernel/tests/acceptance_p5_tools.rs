@@ -2208,9 +2208,10 @@ fn private_case(label: &str) {
 
 const TWO_STORES: &str = "the question calls no port but the two stores (decision 9)";
 
-/// A question on this kernel that calls a side port fails the case under `TWO_STORES`.
-fn two_stores(world: &World) -> Kernel {
-    let mut ports = uncalled::ports(TWO_STORES, world.gets.clone());
+/// A kernel over `records` and `world.blobs` whose intake, destination, sandbox, compute and model ports fail
+/// on use under `TWO_STORES`.
+fn two_stores(world: &World, records: Arc<dyn RecordStore>) -> Kernel {
+    let mut ports = uncalled::ports(TWO_STORES, records);
     let live = world.rig.ports.ports();
     (ports.blob_store, ports.clock, ports.entropy) =
         (world.blobs.clone(), live.clock, live.entropy);
@@ -2230,7 +2231,8 @@ fn question_case(label: &str) {
     let (before, version) = rig.task(lease.task);
     let now = world.now();
     let applied = applied_rows(&world);
-    let id = two_stores(&world).ask_person(&lease, ask(&text)).unwrap();
+    let asker = two_stores(&world, world.gets.clone());
+    let id = asker.ask_person(&lease, ask(&text)).unwrap();
     assert_one_call_commit(&world, &applied, lease.task, CallKind::Question, id);
     let wait = rig.wait(id);
     assert_eq!(
@@ -2298,7 +2300,7 @@ fn question_case(label: &str) {
     );
     changed_event_and_cursor(&world, &before, event);
 
-    let second = two_stores(&world).ask_person(&lease, ask(&other)).unwrap();
+    let second = asker.ask_person(&lease, ask(&other)).unwrap();
     let deadline = rig.wait(second).deadline.as_millis();
     world.observer().set(Timestamp::from_millis(deadline - 1));
     world.refused(KernelError::NotDue, || {
@@ -2330,7 +2332,8 @@ fn question_case(label: &str) {
 
     let equal = World::new(label);
     let lease = equal.leased();
-    let ids = [(); 2].map(|()| two_stores(&equal).ask_person(&lease, ask(&text)).unwrap());
+    let asker = two_stores(&equal, equal.gets.clone());
+    let ids = [(); 2].map(|()| asker.ask_person(&lease, ask(&text)).unwrap());
     assert_ne!(ids[0], ids[1], "equal text gives two ids");
     for id in ids {
         assert_eq!(equal.rig.wait(id).state, WaitState::Open);
@@ -2366,7 +2369,8 @@ fn question_commit_legs(label: &str) {
         .store
         .before_commit(peer_put(&world.rig, Record::Task(task.clone())));
     let puts = world.blobs.puts();
-    let asked = kernel.ask_person(&lease, ask()).unwrap();
+    let asker = two_stores(&world, world.gets.clone());
+    let asked = asker.ask_person(&lease, ask()).unwrap();
     assert_eq!(world.store.ran().before_commit, 1, "the peer's write fired");
     let attempts = world.store.commit_attempts();
     assert!(
@@ -2417,7 +2421,8 @@ fn question_commit_legs(label: &str) {
 
     let world = World::new(label);
     let lease = world.leased();
-    finish_behind_call(&world, &lease, move |peer, lease| {
+    let peer = two_stores(&world, world.rig.worker_ports().0.record_store);
+    finish_behind_call(&world, &lease, move |_, lease| {
         peer.ask_person(lease, ask())
     });
 

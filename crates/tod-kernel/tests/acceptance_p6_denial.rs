@@ -274,8 +274,9 @@ impl Row {
         assert_eq!(state(), before, "{rule}");
     }
 
-    /// A `reader_over` kernel performs one read against a fresh `Hooked` store. Each hook of
-    /// `moves` runs once, after a read of its key returns, so a peer's commit lands inside a pass. The read
+    /// A `reader_over` kernel performs one read against the `Hooked` store. When a `get` of a key in
+    /// `moves` triggers a queued hook, the hook runs after `Hooked` samples the row and before the kernel
+    /// receives the row. The read
     /// answers `want`, commits nothing through its handle, reaches no destination and makes no indexed read:
     /// `GetOnly` panics on the first indexed read.
     /// The reading handle's commit-attempt count stays constant across the read. The store's versioned rows

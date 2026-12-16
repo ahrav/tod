@@ -696,7 +696,7 @@ fn counted_rig<S: RecordStore + 'static>(
 
 const NO_MODEL: &str = "the reply case's rig holds no model port (F1)";
 
-/// Any model call fails the case with the `NO_MODEL` message.
+/// Kernels built from `rig.ports` retain the working model.
 fn rig_without_model<S: RecordStore + 'static>(
     over: impl FnOnce(InMemoryRecordStore) -> Arc<S>,
 ) -> (Rig, Arc<S>) {

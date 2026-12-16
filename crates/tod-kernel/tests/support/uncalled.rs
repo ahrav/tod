@@ -69,6 +69,7 @@ pub fn ports(rule: &'static str, store: Arc<dyn RecordStore>) -> Ports {
 /// that panics with `rule` and `Port::method`.
 macro_rules! fail_on_use {
     ($type:ty, $port:ident { $($written:tt)* } $(fn $method:ident($($arg:ty),*) -> $out:ty;)*) => {
+        #[deny(clippy::missing_trait_methods)]
         impl $port for $type {
             $($written)*
             $(fn $method(&self, $(_: $arg),*) -> $out {

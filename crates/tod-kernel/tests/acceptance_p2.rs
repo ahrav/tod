@@ -332,7 +332,6 @@ mod acceptance {
             intake: Arc<Scripted>,
             clock: Arc<Racing>,
             kernel: Kernel,
-            /// A health read that calls a port beside the record store fails the case under `STORE_ALONE`.
             health_reader: Kernel,
             scope: ScopeId,
             compartment: CompartmentId,
@@ -359,6 +358,7 @@ mod acceptance {
                 });
                 wired.clock = clock.clone();
                 let only = uncalled::ports(STORE_ALONE, wired.record_store.clone());
+                // Draw `1 << 64` distinguishes `health_reader` from `kernel` (draw `1`) and `rival` (draw `3`).
                 let health_reader = Kernel::new(only, WorkerId::mint(at, 1 << 64).unwrap());
                 let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
                 let scope = ScopeId::mint(at, 2).unwrap();
