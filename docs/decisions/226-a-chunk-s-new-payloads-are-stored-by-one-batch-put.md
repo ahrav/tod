@@ -221,9 +221,9 @@ its own case.
 
 A system-call trace of one run of the burst bench, from the binary that `cargo bench -p tod --bench
 burst_intake --no-run` names, built with cargo started at the root of the commit's tree and `LIBSQLITE3_FLAGS`
-unset, at the base `9479c911` and at `4ad75e38`, the last commit of this change whose code lines equal the final
-head's; a trace at `a64d66df`, ahead of the second review round's change of two statements' text, read the same
-counts call for call. The span starts behind the sync of the commit that
+unset, at the base `9479c911` and at `25cbc4f2`, the last commit of this change whose code lines equal the final
+head's; traces at `a64d66df` and `4ad75e38`, ahead of the review rounds' later changes of the write path, read the
+same counts call for call. The span starts behind the sync of the commit that
 stores the cursors and ends ahead of the stores' close, as issue 213 defines it; a commit is a sync of a log
 directly behind a write of frames to that log. Every sync of the bench's process is an `fsync` call at both ends.
 
@@ -275,7 +275,7 @@ this entry takes no distance from them. Close would be 216,436 events/s or more 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of
 issue 213's ladder that shows it. In the Size column, the counts of syncs and commits in B2, B4, B5 and B6 are
-this change's trace at `4ad75e38`; every time, share and frame count, B2's times per sync and those of B3, B4,
+this change's trace at `25cbc4f2`; every time, share and frame count, B2's times per sync and those of B3, B4,
 B5, B7 and B8, is issue 213's reading at `ee1c63a` on the hardware class, taken before the batch, with shares of
 rung 6's span of 3.600 s, and none of them was read behind the batch:
 
