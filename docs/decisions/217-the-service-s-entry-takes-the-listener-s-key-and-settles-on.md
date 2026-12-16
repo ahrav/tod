@@ -1,0 +1,24 @@
+# The service's entry takes the listener's key and settles on the gate while unwired
+Area: Service
+
+This entry ends five sentences of two files of the area, each on the point it names; every other line of those
+files stands.
+
+`216-the-service-s-entry-is-library-code-of-the-package-tod.md` reads "Its entry and its wiring,
+`tod::serve::entry`, `tod::serve::Host` and `tod::serve::wire`, stand behind the feature `host-os` beside them".
+From this change `tod::serve::entry`, `tod::serve::Tls` and `tod::serve::wire` stand behind both `host-os` and
+the new default feature `listener-https`, and `tod::serve::Host` behind `host-os` alone.
+
+The same file reads "The one entry, `tod::serve::entry`, takes the words behind `serve`, the root and the host's
+values" and answers "1 for a start that ends `unhealthy` or a write of the health file that fails; otherwise the
+status of the loop". From this change the entry also takes the listener's key and its certificate chain as PEM
+text, `tod::serve::Tls`, from its caller. A key that the TLS library refuses and a bind that fails end the start
+`unhealthy` with the reason `listener` at status 1. A start whose gate holds no trust anchor settles the file as
+`unhealthy` with the reason `gate`, binds `127.0.0.1`, refuses every request, and stays up with its loop
+stepping, so it answers the status of the loop as a `healthy` start does; every other start that ends `unhealthy`
+answers 1.
+
+`216-the-limits-of-the-service-and-its-loop.md` reads "a failed spool handle after the start leaves the file
+`healthy` until a restart" and "so the file stays `healthy` while nothing commits". At this change's head the
+start settles on `unhealthy` with the reason `gate`, so in both limits the file keeps that settled state; the
+wired gate's change returns the settled state to `healthy`, and the two sentences read as written again from it.

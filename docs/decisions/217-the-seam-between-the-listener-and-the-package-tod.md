@@ -1,0 +1,33 @@
+# The seam between the listener and the package tod
+Area: Listener and gate
+
+The listener's crate knows the four actions and no endpoint's behaviour; the endpoints' code stands in `tod`.
+The seam below is the one the wired gate's and the endpoints' changes build on, and neither changes it:
+
+- `Listener::new(key, chain, gate)` takes the listener's key and its certificate chain as PEM text and a `Gate`,
+  and answers `ListenerError::Key` or `ListenerError::Chain` for a key or a chain that the TLS library refuses.
+- `Listener::bind(address, port)` binds in one call and answers a `Bound`; `Bound::serve(handler)` starts the
+  eight workers in a second and answers a `Serving`, so the entry settles its start between the two. A `Serving`
+  that is dropped ends its workers.
+- The bind site admits `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` alone and answers
+  `ListenerError::Address` for every other address, `0.0.0.0`, every IPv6 address and a public one among them.
+  Where the gate is unwired it binds `127.0.0.1` at the given port whatever the address (R16), and a port of 0
+  binds a port the system picks. It is the one bind call of the workspace's sources.
+- The gate is asked with the parsed head. A handler is called with the gate's `Admission`, which shows the
+  action and the declared length, and with a reader of the body that yields at most that length, under the
+  body's deadline.
+- A handler answers an `Answer`: a `Code` of 200, 202, 400 or 503 and the body's bytes. The listener writes the
+  status line, `Content-Length`, `Content-Type: application/json` exactly where the body holds a byte, and
+  `Connection: close`.
+- The caller reads the gate's two counts through `Serving::refused`, and `Bound::wired` says whether the gate holds
+  a trust anchor.
+- `Listener::connection` serves one request over a `Transport` on a clock that the caller passes, so a case drives
+  a stream of its own under an injected clock, and the workers drive the accepted socket on the system's clock.
+
+At this change's head `tod::serve::entry` takes the key and the chain from its caller as PEM text in
+`tod::serve::Tls`, the form that the three references of the wired gate's change hold, and no trust anchor. The
+wiring builds the listener with an unwired gate after `data` is open and binds it there; the entry settles the
+health file, starts the workers with one handler that answers 503 with 0 bytes, and prints
+`tod serve: started on <address>:<port>`, which a case reads after it passes `--port 0`. No request reaches the
+handler at this head. The wired value holds the bound listener as the field `listener`, which the shadow case
+destructures.
