@@ -55,10 +55,13 @@ enum Image {
 }
 
 /// `ahead` runs with every sync passed before the faulted command `word`, and `next` behind it. A `cancel`
-/// names the task of the root's fixture.
+/// names the task of the root's fixture. `closing` names a command that runs between `ahead` and `word`
+/// with the device failed from the last sync of the record store's log, a sync of its close, to that
+/// command's end: the command answers 0 and leaves its log, whose frames the device holds.
 #[derive(Clone, Copy)]
 struct Scenario {
     ahead: &'static [&'static str],
+    closing: Option<&'static str>,
     word: &'static str,
     next: &'static str,
     span: Span,
@@ -256,12 +259,60 @@ impl Drop for Case {
 
 /// Runs the scenario's commands up to the faulted one, which meets the fault at sync call `call` (0: none).
 /// Answers the case, the faulted command's result and a label of what it left.
-fn faulted(scenario: Scenario, pages: Pages, call: usize) -> (Case, Ran, String) {
+/// Runs the commands of `ahead` on a new root and answers the count of sync calls so far.
+fn ahead(scenario: Scenario) -> (Case, usize) {
     let case = Case::new();
     for word in scenario.ahead {
         let ran = case.tod(word, &case.root(), Some(&[]));
         assert_eq!(ran.code, 0, "tod {word} ahead of the fault: {}", ran.err);
     }
+    let calls = case.sync_calls();
+    (case, calls)
+}
+
+/// Runs the scenario's commands ahead of the faulted one on a new root.
+fn prelude(scenario: Scenario, pages: Pages) -> Case {
+    let (case, from) = ahead(scenario);
+    let Some(word) = scenario.closing else {
+        return case;
+    };
+    let call = if pages == Pages::Synced {
+        0
+    } else {
+        // The close's sync of the record store's log is the last one of a run with every sync passed.
+        let (probe, from) = ahead(scenario);
+        probe.tod(word, &probe.root(), Some(&[]));
+        let syncs = probe.log_syncs(from);
+        let own = syncs.iter().rev().find(|(_, name)| name == "store.db-wal");
+        own.expect("the command syncs the record store's log").0
+    };
+    let data = if pages == Pages::Dirty {
+        "keep"
+    } else {
+        "drop"
+    };
+    let settings = [
+        ("SYNCFAULT_FAIL", call.to_string()),
+        ("SYNCFAULT_DATA", data.to_owned()),
+        ("SYNCFAULT_SHAPE", "rest".to_owned()),
+    ];
+    let ran = case.tod(word, &case.root(), Some(&settings));
+    assert_eq!(ran.code, 0, "tod {word}, whose close fails: {}", ran.err);
+    if call > 0 {
+        let log = case.text("shadow/sync.log");
+        let failed = log.lines().skip(from).find(|line| line.ends_with("\tFAIL"));
+        let close = failed.is_some_and(|line| fields(line)[3] == "store.db-wal");
+        assert!(
+            close,
+            "the first failed call is a sync of the record store's log: {failed:?}"
+        );
+        assert!(!case.logs().is_empty(), "tod {word} leaves its log");
+    }
+    case
+}
+
+fn faulted(scenario: Scenario, pages: Pages, call: usize) -> (Case, Ran, String) {
+    let case = prelude(scenario, pages);
     let data = if pages == Pages::Dirty {
         "keep"
     } else {
@@ -401,10 +452,7 @@ fn readings(scenario: Scenario, pages: Pages) -> Vec<Reading> {
         assert_eq!(ran.code, 0, "with every sync passed: {label}");
         return vec![reading(&case, scenario.next, label, None)];
     }
-    let probe = Case::new();
-    for word in scenario.ahead {
-        probe.tod(word, &probe.root(), Some(&[]));
-    }
+    let probe = prelude(scenario, pages);
     let from = probe.sync_calls();
     probe.tod(scenario.word, &probe.root(), Some(&[]));
     let syncs = probe.log_syncs(from);
@@ -457,12 +505,13 @@ fn keeps(readings: &[Reading]) {
 }
 
 macro_rules! scenario {
-    ($name:ident, $ahead:expr, $word:literal, $next:literal, $span:ident, $image:ident $(, $mark:meta)?) => {
+    ($name:ident, $ahead:expr, $closing:expr, $word:literal, $next:literal, $span:ident, $image:ident $(, $mark:meta)?) => {
         mod $name {
             use super::*;
 
             const SCENARIO: Scenario = Scenario {
                 ahead: &$ahead,
+                closing: $closing,
                 word: $word,
                 next: $next,
                 span: Span::$span,
@@ -493,6 +542,7 @@ macro_rules! scenario {
 scenario!(
     status_behind_one_failed_call,
     [],
+    None,
     "status",
     "status",
     Call,
@@ -501,6 +551,7 @@ scenario!(
 scenario!(
     pause_behind_one_failed_call,
     ["status"],
+    None,
     "pause",
     "status",
     Call,
@@ -509,6 +560,7 @@ scenario!(
 scenario!(
     resume_behind_one_failed_call,
     ["status", "pause"],
+    None,
     "resume",
     "status",
     Call,
@@ -517,6 +569,7 @@ scenario!(
 scenario!(
     cancel_behind_one_failed_call,
     ["status"],
+    None,
     "cancel",
     "status",
     Call,
@@ -525,6 +578,7 @@ scenario!(
 scenario!(
     status_behind_a_device_failed_to_its_end,
     [],
+    None,
     "status",
     "status",
     Rest,
@@ -535,6 +589,7 @@ scenario!(
 scenario!(
     pause_behind_a_device_failed_to_its_end,
     ["status"],
+    None,
     "pause",
     "status",
     Rest,
@@ -543,6 +598,7 @@ scenario!(
 scenario!(
     resume_behind_a_device_failed_to_its_end,
     ["status", "pause"],
+    None,
     "resume",
     "status",
     Rest,
@@ -551,6 +607,7 @@ scenario!(
 scenario!(
     cancel_behind_a_device_failed_to_its_end,
     ["status"],
+    None,
     "cancel",
     "status",
     Rest,
@@ -561,6 +618,7 @@ scenario!(
 scenario!(
     cancel_again_behind_a_device_failed_to_its_end,
     ["status"],
+    None,
     "cancel",
     "cancel",
     Rest,
@@ -571,6 +629,7 @@ scenario!(
 scenario!(
     status_inside_the_next_status,
     [],
+    None,
     "status",
     "status",
     Rest,
@@ -579,6 +638,7 @@ scenario!(
 scenario!(
     pause_inside_the_next_status,
     ["status"],
+    None,
     "pause",
     "status",
     Rest,
@@ -587,10 +647,35 @@ scenario!(
 scenario!(
     cancel_inside_the_next_status,
     ["status"],
+    None,
     "cancel",
     "status",
     Rest,
     Inside,
+    ignore =
+        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+);
+// A command whose close fails answers 0 and leaves a log that the device holds. The faulted command
+// then writes behind those frames, as a later commit of that log.
+scenario!(
+    pause_behind_a_resume_whose_close_failed,
+    ["status", "pause"],
+    Some("resume"),
+    "pause",
+    "status",
+    Rest,
+    Behind,
+    ignore =
+        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+);
+scenario!(
+    resume_behind_a_pause_whose_close_failed,
+    ["status"],
+    Some("pause"),
+    "resume",
+    "status",
+    Rest,
+    Behind,
     ignore =
         "fails on main at f82a2ef6: the next command admits a log that the device never received"
 );
