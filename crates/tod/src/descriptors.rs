@@ -125,6 +125,7 @@ pub fn inherited() -> Result<Vec<u32>, Refusal> {
         let info = || head(&format!("/proc/thread-self/fdinfo/{fd}"));
         let listed = || std::fs::symlink_metadata(format!("/proc/thread-self/fd/{fd}")).map(|_| ());
         if settled(info, listed, mask)? == Some(true) {
+            open.try_reserve(1).map_err(|_| Refusal::Unreadable)?;
             open.push(fd);
         }
     }
@@ -199,6 +200,7 @@ fn listed_fds(
     for name in names {
         let name = name.map_err(|_| Refusal::Unreadable)?;
         let fd = name.to_str().and_then(|name| name.parse::<u32>().ok());
+        fds.try_reserve(1).map_err(|_| Refusal::Unreadable)?;
         fds.push(fd.ok_or(Refusal::Unreadable)?);
     }
     if fds.is_empty() {
