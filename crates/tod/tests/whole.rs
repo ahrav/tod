@@ -14,8 +14,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tod_core::records::{DestinationId, EffectKind, SourceId};
@@ -25,30 +25,31 @@ pub const ROLE: &str = "TOD_WHOLE_ROLE";
 pub const ROOT: &str = "TOD_WHOLE_ROOT";
 pub const KILL_AT: &str = "TOD_WHOLE_KILL_AT";
 pub const LIMIT_MS: &str = "TOD_WHOLE_LIMIT_MS";
+pub const GOALS: &str = "TOD_WHOLE_GOALS";
+pub const PLAN: &str = "TOD_WHOLE_PLAN";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
+const CUTS: &str = "TOD_WHOLE_CUTS";
 pub const STORES: &str = "stores";
 pub const SPOOL: &str = "spool";
 pub const DESTINATION_FILE: &str = "destination.jsonl";
 pub const SITE_LOG: &str = "sites.log";
 pub const PEER_LOG: &str = "peer.log";
-pub const DELIVERY: &str = "goal-1";
+const WAIT: &str = "wait";
 
-const SETTLED: [&str; 9] = [
-    "tasks total=1 done=1",
-    "events total=1 handled=1 bound=1",
-    "operations total=1 confirmed=1 receipts=[\"line-1\"]",
-    "waits total=0 open=0",
-    "cursor ordinal=1 failure=false",
-    "spool acked=1 last=1 unread=Ok(0)",
-    "destination lines=1 unowned=0 whole=true",
-    "blobs event=true operation=true",
-    "oracle state=[] end=[]",
-];
-
-/// The descriptors the driver holds open across exec, read once on the main thread before the driver starts
-/// a thread or a child.
 static HELD: OnceLock<Vec<u32>> = OnceLock::new();
+
+fn number(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|text| text.parse().ok())
+}
+
+pub fn goals() -> usize {
+    number(GOALS).unwrap_or(1)
+}
+
+pub fn waits() -> bool {
+    std::env::var(PLAN).is_ok_and(|plan| plan == WAIT)
+}
 
 pub fn source() -> SourceId {
     SourceId::new("whole-source").expect("a source name")
@@ -60,12 +61,43 @@ pub fn destination() -> DestinationId {
 
 pub fn effect() -> EffectRequest {
     let kind = EffectKind::new("report").expect("a label");
-    EffectRequest::new(kind, destination(), b"report for goal-1".to_vec())
+    EffectRequest::new(kind, destination(), b"the task's report".to_vec())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    goals: usize,
+    waits: bool,
+}
+
+impl Shape {
+    fn of_env() -> Self {
+        Self {
+            goals: goals(),
+            waits: waits(),
+        }
+    }
+
+    fn settled(self) -> Vec<String> {
+        let n = self.goals;
+        let (events, waits) = if self.waits { (2 * n, n) } else { (n, 0) };
+        vec![
+            format!("tasks total={n} done={n} cancelled=0"),
+            format!("events total={events} handled={events} bound={events}"),
+            format!("operations total={n} confirmed={n} receipts={n}"),
+            format!("waits total={waits} open=0"),
+            "cursor failure=false".to_owned(),
+            "spool drained=true unread=Ok(0)".to_owned(),
+            format!("destination lines={n} unowned=0 whole=true"),
+            "blobs event=true operation=true".to_owned(),
+            "oracle state=[] end=[]".to_owned(),
+        ]
+    }
 }
 
 /// The role starts under a shell that closes each descriptor the driver holds open across exec, so the role's
 /// own table lists only what the role opened.
-fn role(root: &Path, role: &str) -> Command {
+fn role(root: &Path, role: &str, shape: Shape) -> Command {
     let exe = std::env::current_exe().expect("the test binary's path");
     let held = HELD.get_or_init(|| {
         tod::descriptors::inherited().expect("the descriptor table reads")
@@ -83,15 +115,19 @@ fn role(root: &Path, role: &str) -> Command {
         .arg(exe)
         .env(ROLE, role)
         .env(ROOT, root)
+        .env(GOALS, shape.goals.to_string())
+        .env(PLAN, if shape.waits { WAIT } else { "effect" })
         .env_remove(KILL_AT)
         .stdin(Stdio::null());
     command
 }
 
-fn scratch(run: &Path, name: &str) -> PathBuf {
+fn scratch(run: &Path, name: &str, shape: Shape) -> PathBuf {
     let root = run.join(name);
     fs::create_dir_all(&root).expect("the root's directory is made");
-    let made = role(&root, "create").status().expect("the create role runs");
+    let made = role(&root, "create", shape)
+        .status()
+        .expect("the create role runs");
     assert!(made.success(), "the create role made {root:?}");
     root
 }
@@ -103,6 +139,10 @@ enum Cut {
     After(Duration),
     /// The host stands still at the site while a second host settles the root, and then runs on.
     Stall(u64),
+    /// The host stands still at the site while `tod cancel` names the root's first task, and then runs on.
+    Cancel(u64),
+    /// The host stands still at the site while `tod pause` runs, and runs on; `tod resume` follows.
+    Pause(u64),
 }
 
 #[derive(Debug)]
@@ -112,15 +152,64 @@ struct HostEnd {
     took: Duration,
 }
 
-/// A `Cut::Stall` host that reaches its site leaves the second host's end in `second`.
-fn run_host(root: &Path, cut: &Cut, tag: &str, second: &mut Option<HostEnd>) -> HostEnd {
+fn report(root: &Path, shape: Shape) -> Vec<String> {
+    let output = role(root, "report", shape)
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("the report role runs");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if !output.status.success() {
+        lines.push(format!("report status={:?}", output.status.code()));
+    }
+    lines
+}
+
+/// Runs the operator's binary on the root's stores and returns its exit status and its two outputs.
+fn operator(root: &Path, word: &str, task: Option<&str>) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg(word).arg(root.join(STORES));
+    if let Some(task) = task {
+        command.arg(task);
+    }
+    let output = command.output().expect("the operator's binary runs");
+    format!(
+        "tod {word}: status {:?} out {:?} err {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+fn first_task(root: &Path, shape: Shape) -> Option<String> {
+    let lines = report(root, shape);
+    let ids = lines.iter().find_map(|line| line.strip_prefix("~ tasks="))?;
+    ids.split(',')
+        .next()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// A host that reaches the site of a `Stall`, `Cancel` or `Pause` cut leaves what ran beside it in `beside`:
+/// the second host's end, or the operator's line.
+fn run_host(
+    root: &Path,
+    shape: Shape,
+    cut: &Cut,
+    tag: &str,
+    beside: &mut (Option<HostEnd>, Vec<String>),
+) -> HostEnd {
     let err = File::create(root.join(format!("host-{tag}.err"))).expect("the host's log");
-    let mut command = role(root, "host");
+    let mut command = role(root, "host", shape);
     command.stdout(Stdio::piped()).stderr(err);
-    if let Cut::Site(site) | Cut::Stall(site) = cut {
+    let site = match cut {
+        Cut::Site(site) | Cut::Stall(site) | Cut::Cancel(site) | Cut::Pause(site) => Some(*site),
+        Cut::None | Cut::After(_) => None,
+    };
+    if let Some(site) = site {
         command.env(KILL_AT, site.to_string());
     }
-    if matches!(cut, Cut::Stall(_)) {
+    if matches!(cut, Cut::Stall(_) | Cut::Cancel(_) | Cut::Pause(_)) {
         command.stdin(Stdio::piped());
     }
     let started = Instant::now();
@@ -137,6 +226,10 @@ fn run_host(root: &Path, cut: &Cut, tag: &str, second: &mut Option<HostEnd>) -> 
         }
         false
     };
+    let resume = |child: &mut std::process::Child| {
+        let mut input = child.stdin.take().expect("the host's input is piped");
+        let _ = input.write_all(b"\n");
+    };
     match cut {
         Cut::None => {}
         Cut::Site(_) => {
@@ -150,9 +243,25 @@ fn run_host(root: &Path, cut: &Cut, tag: &str, second: &mut Option<HostEnd>) -> 
         }
         Cut::Stall(_) => {
             if at_site() {
-                *second = Some(run_host(root, &Cut::None, "second", &mut None));
-                let mut input = child.stdin.take().expect("the host's input is piped");
-                let _ = input.write_all(b"\n");
+                let mut none = (None, Vec::new());
+                beside.0 = Some(run_host(root, shape, &Cut::None, "second", &mut none));
+                resume(&mut child);
+            }
+        }
+        Cut::Cancel(_) => {
+            if at_site() {
+                if let Some(task) = first_task(root, shape) {
+                    beside.1.push(operator(root, "cancel", Some(&task)));
+                }
+                resume(&mut child);
+            }
+        }
+        Cut::Pause(_) => {
+            if at_site() {
+                beside.1.push(operator(root, "pause", None));
+                resume(&mut child);
+                std::thread::sleep(Duration::from_millis(300));
+                beside.1.push(operator(root, "resume", None));
             }
         }
     }
@@ -162,19 +271,6 @@ fn run_host(root: &Path, cut: &Cut, tag: &str, second: &mut Option<HostEnd>) -> 
         signal: status.signal(),
         took: started.elapsed(),
     }
-}
-
-fn report(root: &Path) -> Vec<String> {
-    let output = role(root, "report")
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("the report role runs");
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if !output.status.success() {
-        lines.push(format!("report status={:?}", output.status.code()));
-    }
-    lines
 }
 
 fn lines_of(path: &Path) -> Vec<String> {
@@ -204,22 +300,21 @@ fn standing_peers(root: &Path, within: Duration) -> usize {
     }
 }
 
-fn differences(report: &[String]) -> Vec<String> {
-    let compared: Vec<&str> = report
+fn differences(report: &[String], settled: &[String]) -> Vec<String> {
+    let compared: Vec<&String> = report
         .iter()
-        .map(String::as_str)
         .filter(|line| !line.starts_with('~'))
         .collect();
-    if compared == SETTLED {
+    if compared.iter().copied().eq(settled.iter()) {
         return Vec::new();
     }
     let mut differing: Vec<String> = compared
         .iter()
-        .filter(|line| !SETTLED.contains(line))
-        .map(|line| (*line).to_owned())
+        .filter(|line| !settled.contains(line))
+        .map(|line| (*line).clone())
         .collect();
     if differing.is_empty() {
-        differing.push(format!("{} lines of {}", compared.len(), SETTLED.len()));
+        differing.push(format!("{} lines of {}", compared.len(), settled.len()));
     }
     differing
 }
@@ -236,17 +331,17 @@ fn new_run() -> PathBuf {
 }
 
 /// Returns the clean run's site names in order and the time its host took.
-fn clean(run: &Path) -> (Vec<String>, Duration) {
-    let root = scratch(run, "clean");
-    let end = run_host(&root, &Cut::None, "clean", &mut None);
-    let report = report(&root);
+fn clean(run: &Path, shape: Shape) -> (Vec<String>, Duration) {
+    let root = scratch(run, "clean", shape);
+    let end = run_host(&root, shape, &Cut::None, "clean", &mut (None, Vec::new()));
+    let report = report(&root, shape);
     let sites = lines_of(&root.join(SITE_LOG));
-    println!("clean run: host {end:?}, {} sites", sites.len());
+    println!("clean run of {shape:?}: host {end:?}, {} sites", sites.len());
     for line in &report {
         println!("  {line}");
     }
     assert_eq!(end.code, Some(0), "the clean host settles, root {root:?}");
-    let differing = differences(&report);
+    let differing = differences(&report, &shape.settled());
     assert!(differing.is_empty(), "the clean run differs: {differing:?}");
     assert_eq!(standing_peers(&root, Duration::from_secs(5)), 0);
     (sites, end.took)
@@ -254,7 +349,7 @@ fn clean(run: &Path) -> (Vec<String>, Duration) {
 
 fn clean_run_settles() {
     let run = new_run();
-    let (sites, _) = clean(&run);
+    let (sites, _) = clean(&run, Shape::of_env());
     for site in &sites {
         println!("  site {site}");
     }
@@ -263,65 +358,88 @@ fn clean_run_settles() {
 
 struct Outcome {
     label: String,
-    killed: HostEnd,
+    first: HostEnd,
     orphans: usize,
-    restart: HostEnd,
+    second: Option<HostEnd>,
+    beside: Vec<String>,
     differing: Vec<String>,
 }
 
-fn cut_run(run: &Path, name: &str, label: String, cut: &Cut) -> Outcome {
-    let root = scratch(run, name);
-    let mut second = None;
-    let killed = run_host(&root, cut, "killed", &mut second);
+/// A `Cancel` cut whose operator call ran ends with the task cancelled and the oracle's lines clean. Every
+/// other cut ends in the clean run's lines.
+fn cut_run(run: &Path, shape: Shape, name: &str, label: String, cut: &Cut) -> Outcome {
+    let root = scratch(run, name, shape);
+    let mut beside = (None, Vec::new());
+    let first = run_host(&root, shape, cut, "first", &mut beside);
     let orphans = standing_peers(&root, Duration::from_secs(5));
-    let restart = match second {
-        Some(second) => second,
-        None => run_host(&root, &Cut::None, "restart", &mut None),
+    let killed = matches!(cut, Cut::Site(_) | Cut::After(_));
+    let second = match beside.0 {
+        Some(second) => Some(second),
+        None if killed => Some(run_host(
+            &root,
+            shape,
+            &Cut::None,
+            "restart",
+            &mut (None, Vec::new()),
+        )),
+        None => None,
     };
-    let mut differing = differences(&report(&root));
-    if restart.code != Some(0) {
-        differing.insert(0, format!("restart status={:?}", restart.code));
+    let report = report(&root, shape);
+    let cancelled = report
+        .iter()
+        .any(|line| line.starts_with("tasks ") && !line.ends_with("cancelled=0"));
+    let mut differing = if cancelled {
+        let clean = |line: &&String| line.starts_with("oracle ") && !line.ends_with("end=[]");
+        report.iter().filter(clean).cloned().collect()
+    } else {
+        differences(&report, &shape.settled())
+    };
+    if second.as_ref().is_some_and(|end| end.code != Some(0)) {
+        differing.insert(0, "the second host's status".to_owned());
     }
-    if matches!(cut, Cut::Stall(_)) && killed.code != Some(0) {
-        differing.insert(0, format!("stalled host status={:?}", killed.code));
+    if !killed && first.code != Some(0) {
+        differing.insert(0, "the first host's status".to_owned());
     }
     Outcome {
         label,
-        killed,
+        first,
         orphans,
-        restart,
+        second,
+        beside: beside.1,
         differing,
     }
 }
 
-fn kill_sweep_matches_the_clean_run() {
+fn sweep(shape: Shape, kinds: &str) {
     let run = new_run();
-    let (sites, took) = clean(&run);
-    let timed: u32 = std::env::var(TIMED)
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(48);
-    let mut cuts: Vec<(String, String, Cut)> = sites
-        .iter()
-        .enumerate()
-        .map(|(at, site)| {
+    let (sites, took) = clean(&run, shape);
+    let timed = number(TIMED).unwrap_or(48) as u32;
+    let mut cuts: Vec<(String, String, Cut)> = Vec::new();
+    let mut by_site = |kind: &str, make: fn(u64) -> Cut| {
+        for (at, site) in sites.iter().enumerate() {
             let ordinal = at as u64 + 1;
-            let name = format!("site-{ordinal:03}");
-            (name, format!("site {site}"), Cut::Site(ordinal))
-        })
-        .collect();
-    for nth in 0..timed {
-        let delay = took * 4 * nth / timed.max(1);
-        let name = format!("timed-{nth:03}");
-        let label = format!("timed {} us", delay.as_micros());
-        cuts.push((name, label, Cut::After(delay)));
+            let name = format!("{kind}-{ordinal:03}");
+            cuts.push((name, format!("{kind} {site}"), make(ordinal)));
+        }
+    };
+    for kind in kinds.split(',') {
+        match kind {
+            "kill" => by_site("kill", Cut::Site),
+            "stall" => by_site("stall", Cut::Stall),
+            "cancel" => by_site("cancel", Cut::Cancel),
+            "pause" => by_site("pause", Cut::Pause),
+            "timed" => {}
+            other => panic!("no cut is named {other}"),
+        }
     }
-    for (at, site) in sites.iter().enumerate() {
-        let ordinal = at as u64 + 1;
-        let name = format!("stall-{ordinal:03}");
-        cuts.push((name, format!("stall {site}"), Cut::Stall(ordinal)));
+    if kinds.split(',').any(|kind| kind == "timed") {
+        for nth in 0..timed {
+            let delay = took * 4 * nth / timed.max(1);
+            let label = format!("timed {} us", delay.as_micros());
+            cuts.push((format!("timed-{nth:03}"), label, Cut::After(delay)));
+        }
     }
-    println!("sweep: {} cuts under {run:?}", cuts.len());
+    println!("sweep of {shape:?}: {} cuts under {run:?}", cuts.len());
     let next = AtomicUsize::new(0);
     let outcomes = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
@@ -333,7 +451,7 @@ fn kill_sweep_matches_the_clean_run() {
                     let Some((name, label, cut)) = cuts.get(at) else {
                         return;
                     };
-                    let outcome = cut_run(&run, name, label.clone(), cut);
+                    let outcome = cut_run(&run, shape, name, label.clone(), cut);
                     outcomes
                         .lock()
                         .expect("no worker panicked")
@@ -352,19 +470,31 @@ fn kill_sweep_matches_the_clean_run() {
             failed += 1;
             format!("DIFFERS {:?}", outcome.differing)
         };
+        let second = outcome.second.as_ref().map(|end| (end.code, end.took.as_millis()));
         println!(
-            "{:<34} killed {:?}/{:?} in {:>5} ms, orphans {}, restart {:?} in {:>6} ms: {verdict}",
+            "{:<36} first {:?}/{:?} in {:>5} ms, orphans {}, second {second:?}: {verdict}",
             outcome.label,
-            outcome.killed.code,
-            outcome.killed.signal,
-            outcome.killed.took.as_millis(),
+            outcome.first.code,
+            outcome.first.signal,
+            outcome.first.took.as_millis(),
             outcome.orphans,
-            outcome.restart.code,
-            outcome.restart.took.as_millis(),
         );
+        for line in &outcome.beside {
+            println!("    {line}");
+        }
     }
-    println!("sweep: {} cuts, {failed} differ", outcomes.len());
-    assert_eq!(failed, 0, "every cut ends in the clean run's state");
+    println!("sweep of {shape:?}: {} cuts, {failed} differ", outcomes.len());
+    assert_eq!(failed, 0, "every cut ends in its expected state");
+}
+
+fn kill_sweep_matches_the_clean_run() {
+    let kinds = std::env::var(CUTS).unwrap_or_else(|_| "kill,timed,stall".to_owned());
+    sweep(Shape::of_env(), &kinds);
+}
+
+fn operator_sweep_ends_in_a_judged_state() {
+    let kinds = std::env::var(CUTS).unwrap_or_else(|_| "cancel,pause".to_owned());
+    sweep(Shape::of_env(), &kinds);
 }
 
 const RACERS: usize = 3;
@@ -372,10 +502,8 @@ const RACERS: usize = 3;
 /// Each root takes `RACERS` hosts started together, and every host runs until the root is settled.
 fn hosts_started_together_settle_one_root() {
     let run = new_run();
-    let roots: usize = std::env::var(RACES)
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(32);
+    let shape = Shape::of_env();
+    let roots = number(RACES).unwrap_or(32);
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
@@ -387,13 +515,14 @@ fn hosts_started_together_settle_one_root() {
                     if at >= roots {
                         return;
                     }
-                    let root = scratch(&run, &format!("race-{at:03}"));
+                    let root = scratch(&run, &format!("race-{at:03}"), shape);
                     let ends: Vec<HostEnd> = std::thread::scope(|hosts| {
                         let started: Vec<_> = (0..RACERS)
                             .map(|nth| {
                                 let root = &root;
                                 hosts.spawn(move || {
-                                    run_host(root, &Cut::None, &format!("racer-{nth}"), &mut None)
+                                    let tag = format!("racer-{nth}");
+                                    run_host(root, shape, &Cut::None, &tag, &mut (None, Vec::new()))
                                 })
                             })
                             .collect();
@@ -402,7 +531,7 @@ fn hosts_started_together_settle_one_root() {
                             .map(|host| host.join().expect("a racer's thread"))
                             .collect()
                     });
-                    let mut differing = differences(&report(&root));
+                    let mut differing = differences(&report(&root, shape), &shape.settled());
                     let codes: Vec<_> = ends.iter().map(|end| end.code).collect();
                     if codes.iter().any(|code| *code != Some(0)) {
                         differing.insert(0, format!("host statuses={codes:?}"));
@@ -411,26 +540,26 @@ fn hosts_started_together_settle_one_root() {
                     let took = ends.iter().map(|end| end.took.as_millis()).max();
                     let same = differing.is_empty() && orphans == 0;
                     failed.fetch_add(usize::from(!same), Ordering::SeqCst);
+                    let verdict = if same {
+                        "same".to_owned()
+                    } else {
+                        format!("DIFFERS {differing:?}")
+                    };
                     println!(
-                        "race {at:03}: statuses {codes:?}, longest {took:?} ms, orphans {orphans}: {}",
-                        if same {
-                            "same".to_owned()
-                        } else {
-                            format!("DIFFERS {differing:?}")
-                        }
+                        "race {at:03}: statuses {codes:?}, longest {took:?} ms, orphans {orphans}: {verdict}"
                     );
                 }
             });
         }
     });
     let failed = failed.into_inner();
-    println!("races: {roots} roots of {RACERS} hosts, {failed} differ, under {run:?}");
+    println!("races of {shape:?}: {roots} roots of {RACERS} hosts, {failed} differ, under {run:?}");
     assert_eq!(failed, 0, "every raced root ends in the clean run's state");
 }
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 3] = [
+const CASES: [Case; 4] = [
     ("clean_run_settles", false, clean_run_settles),
     (
         "hosts_started_together_settle_one_root",
@@ -441,6 +570,11 @@ const CASES: [Case; 3] = [
         "kill_sweep_matches_the_clean_run",
         true,
         kill_sweep_matches_the_clean_run,
+    ),
+    (
+        "operator_sweep_ends_in_a_judged_state",
+        true,
+        operator_sweep_ends_in_a_judged_state,
     ),
 ];
 
