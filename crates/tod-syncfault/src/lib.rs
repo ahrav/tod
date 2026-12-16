@@ -46,6 +46,9 @@ struct Config {
     crash: bool,
     kernel: bool,
     rest: bool,
+    /// When set, `around` disables failure injection. Its programs bracket call `fail`, which returns the
+    /// kernel's result when `kernel` is true and 0 otherwise.
+    around: Option<(PathBuf, PathBuf)>,
     page: u64,
 }
 
@@ -71,6 +74,9 @@ fn load() -> Option<Config> {
         crash: text("SYNCFAULT_EXIT") == "crash",
         kernel: text("SYNCFAULT_KERNEL") != "skip",
         rest: text("SYNCFAULT_SHAPE") == "rest",
+        around: std::env::var_os("SYNCFAULT_BEFORE")
+            .zip(std::env::var_os("SYNCFAULT_AFTER"))
+            .map(|(before, after)| (PathBuf::from(before), PathBuf::from(after))),
         page: u64::try_from(page)
             .ok()
             .filter(|&page| page > 0)
@@ -286,13 +292,21 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
     let tracked = track(|config| {
         let (fid, dir) = config.fid_of_fd(fd)?;
         let number = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
-        let failed =
-            number == config.fail || (config.rest && config.fail > 0 && number > config.fail);
+        let around = config.around.as_ref().filter(|_| number == config.fail);
+        let failed = config.around.is_none()
+            && (number == config.fail || (config.rest && config.fail > 0 && number > config.fail));
+        if let Some((before, _)) = around {
+            run(before);
+        }
         let answer = match (failed, config.kernel) {
             (true, _) => -1,
             (false, true) => unsafe { real(fd) },
             (false, false) => 0,
         };
+        let errno = unsafe { *libc::__errno_location() };
+        if let Some((_, after)) = around {
+            run(after);
+        }
         let passed = answer == 0;
         if dir {
             if passed {
@@ -309,7 +323,7 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         let result = match (failed, passed) {
             (true, _) => "FAIL",
             (false, true) => "ok",
-            (false, false) => "error",
+            (false, false) => "FAIL by the kernel",
         };
         let (name, step) = (descriptor_name(fd), config.step());
         let what = if dir { "dir" } else { "file" };
@@ -320,17 +334,29 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         if failed && config.crash {
             unsafe { libc::_exit(0) };
         }
-        Some((answer, failed))
+        Some((answer, if failed { libc::EIO } else { errno }))
     });
     match tracked.flatten() {
-        Some((answer, failed)) => {
-            if failed {
-                unsafe { *libc::__errno_location() = libc::EIO };
+        Some((answer, errno)) => {
+            if answer != 0 {
+                unsafe { *libc::__errno_location() = errno };
             }
             answer
         }
         None => unsafe { real(fd) },
     }
+}
+
+fn run(program: &Path) {
+    let status = std::process::Command::new(program)
+        .env_remove("LD_PRELOAD")
+        .status()
+        .unwrap_or_else(fatal("start a program around the sync"));
+    assert!(
+        status.success(),
+        "syncfault: {} ended with {status}",
+        program.display()
+    );
 }
 
 #[unsafe(no_mangle)]
