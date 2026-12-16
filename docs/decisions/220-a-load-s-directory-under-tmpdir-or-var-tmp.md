@@ -18,8 +18,9 @@ set. A parent chain that fails the rule, a parent of mode 0777 with no sticky bi
 reads `directory`. It then makes `<parent>/tod-<process id>-<nanoseconds since the Unix epoch>` with mode 0700
 by `DirBuilder::create`, which fails where the name exists, so it adopts no directory that another process or an
 earlier run left at the name, and reads the new name with no link followed. A new directory that the run's user
-does not own, or whose mode holds a bit for the group or for others, is refused with `PermissionDenied`; the
-second is removed by name first, so a create at a wider mode reads `directory` and leaves the parent as it was.
+does not own is refused with `PermissionDenied` and stays. A new directory whose mode holds a bit for the group or
+for others is removed by name, and the call then returns `PermissionDenied`, or the removal's own error where the
+removal fails and the entry stays; a load reads `directory` in both cases.
 Where the process's umask took an owner bit of the mode, or the parent's set-group-id bit passed to the new
 directory, it sets mode 0700 by path and reads the name again: it requires a directory that the run's user owns,
 with the same device and inode, at mode 0700 in all twelve mode bits, and refuses any other with
@@ -66,7 +67,8 @@ landed files keep their bytes:
 For a store beneath a load's directory the caller's duty reads: the load's directory and every directory beneath
 it stay in place and writable by their owner alone; each directory above the load's directory is owned by the
 run's user or by user 0 and writable by a group or by others only where its sticky bit is set, which `within`
-reads ahead of the create; and each path stays in place from its create or open until every handle drops. Under a
+reads ahead of the create; and each path stays in place from its create or open until every handle drops and
+the last removal by name has run. Under a
 sticky parent no other account can rename or remove the load's directory, so the paths beneath it stay in place
 as the quoted sentences require. The module rustdoc of `crates/tod/src/stores.rs` and the rustdoc of the adapter
 crates keep their words, and this file states the exception for a load; this change touches no adapter crate.
@@ -76,10 +78,13 @@ The cases of `ld_4_private_directory` in `crates/tod/tests/load.rs` hold the rul
 nanosecond reading between two readings of the case, at mode 0700 with its file; a measured run leaves the
 parent's listing as it found it, and a run that leaves an entry in the directory fails with `directory` and keeps
 the entry and its bytes; a parent of mode 0700 beneath a directory of mode 0777 takes no directory and calls no
-run; `load recovery` under the umask 0777 measures and leaves the parent as it found it; a relative parent takes
+run; `load recovery` under the umask 0777 and under the umask 0022 measures and leaves the parent as it found it,
+and the leg under 0022 keeps the group and other bits of a wider create whatever the test runner's umask; a
+relative parent takes
 the directory beneath it and removes it; a directory under a parent of mode 2700 stays at mode 0700 in all
 twelve bits after a failed run. The cases of `ld_5_concurrent_ends_300_runs` hold that `load::open_on_host` and
-`load::growth` refuse a directory of mode 0777 and a regular file with `workload` and write nothing there. The
+`load::growth` refuse a directory of mode 0777, a directory of mode 0700 beneath it, and a regular file with
+`workload` and write nothing there. The
 built binary's cases of
 `ld_3_one_line_and_status` hold the listing of a parent of mode 1777 and of the working directory unchanged across
 each measured load, an empty parent of mode 0777 after a refused `load recovery`, and one more entry at mode 0700

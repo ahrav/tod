@@ -34,9 +34,10 @@ of one of them judges the reading itself; `load` passes each reading through the
   the last of its 64 idle steps in a row read no store scope row. After each step it reads the oldest pending
   event of `intake`, whose time is the store's time of its take-in, and then the store's clock, and keeps the
   greatest difference: `oldest_pending_age` is that greatest age in seconds, and the summary's own query time
-  stands inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300 events,
-  each `Handled`, and 300 tasks, each `Done`, and 300 steps answered a finished run; otherwise the word is
-  `stalled`. An age of 0 is no value above zero and prints `reading`, and `steps` returns that word ahead of the
+  stands inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300
+  events, each `Handled`, and 300 tasks, each `Done`, and 300 steps answered a finished run, in the order of
+  words that `220-the-command-load-its-words-its-statuses-and-its-line.md` gives. An age of 0 is no value above
+  zero and prints `reading`, and `steps` returns that word ahead of the
   removal of the layout, so the load's directory and its stores stay. Ahead of its first append the load refuses
   with `workload` a root whose store holds an event or a task, or whose spool holds a delivery of `intake` past
   its acknowledgement; a set-up root, paused or not, passes. The check reads the root once, ahead of the append,
@@ -54,9 +55,13 @@ that stands at one reading and then jumps once, by 9 and by 21.25 seconds, while
 stand pending, the figure equals the jump, and a store clock that stands still gives an age of 0, which prints
 `reading`. A third schedule jumps twice, by 9 seconds and then by 12.25 more, while the first events still stand
 pending, and the figure is the greatest sample, 21.25 seconds, so a figure kept from the first sample that is
-above zero reads 9 there. On the binary's path the store's clock is the system's time behind the store's
-high-water mark: a forward step of the system's time during the run adds its size to the age, a backward step
-holds the clock at its mark, and the load refuses neither.
+above zero reads 9 there. On the binary's path the store's clock is the greatest of the system's time and the
+store's high-water mark. A forward step of the system's time during the run raises the age by up to its size,
+and by nothing while the system's time stays below the mark; a backward step holds the clock at its mark, so the
+age reads low by up to the step's size; a hold over every sample gives an age of 0, which prints `reading` with
+the directory left. No check compares the age with the elapsed time of the run. No case holds the count of 64
+or the reset of the idle streak after a step that is not idle; the cases hold the words the bound ends with,
+`stalled` under the pause and `workload` on a store row that stays unread.
 
 Each figure holds for one run of its workload on the host and the disk the command runs on. `concurrent`'s figures
 hold for one worker in one process over a spool that holds the 300 arrivals before the first step; its age counts

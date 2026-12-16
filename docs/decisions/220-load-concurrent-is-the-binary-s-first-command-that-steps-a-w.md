@@ -30,38 +30,45 @@ published sentences turn false with them; each is quoted and ends here, and the 
 
 What holds in their place:
 
-- `load concurrent` steps one worker through the service's step function, `serve::run::Stepper::step`, the one
-  place under `crates/tod/src` that calls the worker's pass or its take-in by the text search of the case below,
-  which counts the method calls `.pass()` and `.take_in()` and the paths `::pass` and `::take_in`; the search
-  sees those spellings alone. The step function reads the store's
+- `load concurrent` steps one worker through the service's step function, `serve::run::Stepper::step`: the loop
+  of `load::steps` calls `Stepper::step` and nothing else of the worker. The case
+  `one_call_site_of_the_pass_and_one_of_the_take_in_stand_under_tod_src` of `crates/tod/tests/serve.rs` is a
+  literal source check: it counts the spellings `.pass(`, `.take_in(`, `::pass` and `::take_in` under
+  `crates/tod/src` and finds one of each name, in `serve/run.rs`; it resolves no alias, macro or indirect call.
+  The step function reads the store's
   scope row ahead of each step of a seeking worker and calls the take-in alone while the store is paused, so a
   pause stops the load's claims; `claim` itself refuses under the store's pause since
-  `215-claim-refuses-under-the-store-s-pause.md`. The case `one_call_site_of_the_pass_and_one_of_the_take_in_stand_under_tod_src`
-  of `crates/tod/tests/serve.rs` stays green, so the load reaches the worker through the step function alone,
-  and that file's cases `under_the_pause_a_seeking_worker_takes_in_alone` and
+  `215-claim-refuses-under-the-store-s-pause.md`. That file's cases
+  `under_the_pause_a_seeking_worker_takes_in_alone` and
   `a_claimable_task_stays_as_it_stands_under_the_pause_until_resume` hold the step function's read of the pause.
   The case `a_paused_store_prints_empty_figures_and_leaves_no_task` of `crates/tod/tests/load.rs` holds what the
   load prints under the pause: no task stands, the arrivals stand `Pending`, and the line reads `stalled`. Under
-  the pause the kernel's `bind` leaves a new event `Pending` with no task and keeps the tasks it bound before, and
-  `claim` answers `Paused`, so that case holds the load's word and its store, and the step function's own read
-  stands on the cases of `crates/tod/tests/serve.rs`.
+  the pause the kernel's `bind` leaves an event that names no task and holds no correlation id, as each of the
+  load's arrivals, `Pending` with no task; it keeps the tasks it bound before, and an event that names a task or
+  a completion that matches a wait binds as it does unpaused. `claim` answers `Paused` for a readable paused
+  store row. So that case holds the load's word and its store, and the step function's own read stands on the
+  cases of `crates/tod/tests/serve.rs`.
 - `load recovery` claims leases through the kernel's `claim` over a store of its own, and `claim` refuses under
   that store's pause; the load sets no pause there. `load burst` and `load growth` claim nothing.
 - The run of `load concurrent` is the host's own fixed peer, a script of the core's in-memory runner under
   `crates/tod/src/serve/peer.rs`: it asks for the wake context and commits one finishing step, and it starts no
-  child process, no model call and no tool call. `load concurrent` draws its ids through `OsEntropy::system`,
-  which panics with `tod_host_os::SHORT_READ` where the random device cannot fill a draw, as the service does;
-  such a load ends with the panic's status and message and no line, and its directory stays. No command of the
+  child process, no model call and no tool call. `load concurrent` draws its ids through `Entropy::next_u128` of
+  an `OsEntropy`, which panics with `tod_host_os::SHORT_READ` where the random device cannot fill a draw, as the
+  service does; such a load ends with the panic's status and message and no line, and its directory stays. A
+  failed open of `OsEntropy::system` reads `workload`. No command of the
   binary calls `descriptors::child_runner` or builds a `ChildRunner`, which holds #72's rule S12 for the
-  binary's commands (R11 of issue #209). The case
-  `no_command_names_an_item_of_the_child_process_runner` of `crates/tod/tests/serve.rs` reads the whole text of
-  every source file of `tod`, those on the path of `load` among them: no file but `src/descriptors.rs` names an
-  item of the child-process runner, and no file but `src/lib.rs` names the module `descriptors`. The case
+  binary's commands (R11 of issue #209); the source names the runner in `src/descriptors.rs` alone. The case
+  `no_command_names_an_item_of_the_child_process_runner` of `crates/tod/tests/serve.rs` is a literal source
+  check over the whole text of every source file of `tod`, those on the path of `load` among them: no file but
+  `src/descriptors.rs` holds the strings `tod_runner_child`, `ChildRunner`, `child_runner`, `runner-child` or
+  `runner_child`, and no file but `src/lib.rs` holds `descriptors::` or `mod descriptors`. The case
   `no_default_build_and_no_kept_table_reaches_the_child_process_runner` of `crates/tod/tests/features.rs`, a
   target with no required feature, reads the manifest: no feature that the default features or the binary's
-  table and the tables of the service's and the loads' cases reach, through the feature table, names
-  `runner-child` or `tod-runner-child` in any form, and a feature line or a `required-features` line that is no
-  one-line list of quoted names fails the case. The two cases replace the case
+  table and the tables of the operator's, the service's and the loads' cases reach, through the feature table,
+  names `runner-child` or `tod-runner-child` in any form; a feature line or a `required-features` line that is
+  no one-line list of quoted names, a feature key that is neither bare nor one quoted name, and a reached
+  feature with no definition fail the case; and the one manifest line outside the feature table that names
+  `tod-runner-child` is its optional entry under `[dependencies]`. The two cases replace the case
   `the_service_names_no_item_of_the_child_process_runner`, as
   `216-the-service-reaches-no-child-process-runner.md` asks of the first command that steps a worker.
 - The package takes `runner-child` out of its default features, by the decision panel's ruling on this

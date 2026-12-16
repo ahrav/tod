@@ -336,12 +336,9 @@ mod workloads {
             }
         }
         let spool = &opened.spool;
-        let (acked, last) = (spool.acked(&source), spool.last(&source));
-        let drained = acked
-            .ok()
-            .zip(last.ok())
-            .is_some_and(|(acked, last)| acked == last);
-        drained.then_some(()).ok_or(Word::Workload)
+        let acked = spool.acked(&source).map_err(|_| Word::Workload)?;
+        let last = spool.last(&source).map_err(|_| Word::Workload)?;
+        (acked == last).then_some(()).ok_or(Word::Workload)
     }
 
     fn steps(opened: &Opened) -> Result<Vec<Figure>, Word> {

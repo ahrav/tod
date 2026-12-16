@@ -32,7 +32,16 @@ fn reached(manifest: &str, kept: &[&str]) -> Result<BTreeSet<String>, String> {
             continue;
         }
         let (name, items) = line.split_once('=').ok_or_else(|| unread(line))?;
-        let name = name.trim().to_owned();
+        let name = name.trim();
+        let bare = |name: &str| {
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            !name.is_empty() && name.chars().all(word)
+        };
+        let name = match unquoted(name) {
+            Some(name) => name,
+            None if bare(name) => name.to_owned(),
+            None => return Err(unread(line)),
+        };
         features.push((name, list(items).ok_or_else(|| unread(line))?));
     }
     let named = |feature: &str| features.iter().find(|(name, _)| name == feature);
@@ -64,14 +73,37 @@ fn reached(manifest: &str, kept: &[&str]) -> Result<BTreeSet<String>, String> {
     let mut reached = BTreeSet::new();
     while let Some(feature) = open.pop() {
         if reached.insert(feature.clone()) {
-            open.extend(
-                named(&feature)
-                    .map(|(_, items)| items.clone())
-                    .unwrap_or_default(),
-            );
+            let plain = !feature.starts_with("dep:") && !feature.contains('/');
+            match named(&feature) {
+                Some((_, items)) => open.extend(items.clone()),
+                None if plain => return Err(format!("an undefined feature: {feature}")),
+                None => {}
+            }
         }
     }
     Ok(reached)
+}
+
+fn runner_entries(manifest: &str) -> Vec<(String, String)> {
+    let mut section = String::new();
+    let mut entries = Vec::new();
+    for line in manifest.lines() {
+        if line.starts_with('[') {
+            line.trim().clone_into(&mut section);
+        } else if section != "[features]" && line.contains("tod-runner-child") {
+            entries.push((section.clone(), line.trim().to_owned()));
+        }
+    }
+    entries
+}
+
+fn optional_alone(manifest: &str) -> bool {
+    matches!(
+        runner_entries(manifest).as_slice(),
+        [(section, line)] if section == "[dependencies]"
+            && line.starts_with("tod-runner-child = {")
+            && line.contains("optional = true")
+    )
 }
 
 fn runner(reached: &BTreeSet<String>) -> Vec<&String> {
@@ -83,8 +115,9 @@ fn runner(reached: &BTreeSet<String>) -> Vec<&String> {
     reached.iter().filter(names_runner).collect()
 }
 
-const KEPT: [&str; 6] = [
+const KEPT: [&str; 7] = [
     "tod",
+    "acceptance_p8",
     "load",
     "serve_parts",
     "serve",
@@ -101,6 +134,27 @@ fn no_default_build_and_no_kept_table_reaches_the_child_process_runner() {
         "{reached:?}"
     );
     assert_eq!(runner(&reached), Vec::<&String>::new(), "{reached:?}");
+    assert!(optional_alone(manifest), "{:?}", runner_entries(manifest));
+}
+
+#[test]
+fn the_dependency_entry_stays_one_optional_line() {
+    let base = "[dependencies]\ntod-core = { path = \"../tod-core\" }\ntod-runner-child = { path = \"../tod-runner-child\", optional = true }\n\n[features]\nrunner-child = [\"dep:tod-runner-child\"]\n";
+    assert!(optional_alone(base));
+    let entry = "tod-runner-child = { path = \"../tod-runner-child\", optional = true }";
+    for planted in [
+        base.replace(entry, "tod-runner-child = { path = \"../tod-runner-child\" }"),
+        base.replace(
+            "\n\n[features]",
+            "\n\n[target.'cfg(unix)'.dependencies]\ntod-runner-child = { path = \"../tod-runner-child\" }\n\n[features]",
+        ),
+        base.replace(
+            "tod-core = { path = \"../tod-core\" }",
+            "runner = { package = \"tod-runner-child\", path = \"../tod-runner-child\" }",
+        ),
+    ] {
+        assert!(!optional_alone(&planted), "{planted}");
+    }
 }
 
 #[test]
@@ -109,24 +163,52 @@ fn the_reader_refuses_a_runner_edge_in_each_form_and_a_line_it_cannot_read() {
     let kept = ["tod", "serve"];
     let clean = reached(base, &kept).expect("the planted manifest reads");
     assert_eq!(runner(&clean), Vec::<&String>::new(), "{clean:?}");
-    for (from, to) in [
+    let unlinked = base.replace(
+        "runner-child = [\"dep:tod-runner-child\"]",
+        "runner-child = []",
+    );
+    for (manifest, from, to, named) in [
         (
+            base,
             "host-os = [\"dep:tod-host-os\"]",
-            "host-os = ['dep:tod-host-os', 'runner-child']",
+            "host-os = ['dep:tod-host-os', 'dep:tod-runner-child']",
+            "dep:tod-runner-child",
         ),
         (
+            base,
             "default = [\"host-os\"]",
             "default = [\"host-os\", \"tod-runner-child/x\"]",
+            "tod-runner-child/x",
         ),
         (
+            base,
+            "default = [\"host-os\"]",
+            "default = [\"host-os\", \"tod-runner-child?/x\"]",
+            "tod-runner-child?/x",
+        ),
+        (
+            unlinked.as_str(),
             "required-features = ['host-os']",
             "required-features = ['host-os', 'runner-child']",
+            "runner-child",
+        ),
+        (
+            unlinked.as_str(),
+            "host-os = [\"dep:tod-host-os\"]",
+            "'host-os' = [\"dep:tod-host-os\", \"runner-child\"]",
+            "runner-child",
+        ),
+        (
+            unlinked.as_str(),
+            "host-os = [\"dep:tod-host-os\"]",
+            "\"host-os\" = ['dep:tod-host-os', 'runner-child']",
+            "runner-child",
         ),
     ] {
-        let planted = base.replace(from, to);
-        assert_ne!(planted, base, "{from}");
+        let planted = manifest.replace(from, to);
+        assert_ne!(planted, manifest, "{from}");
         let found = reached(&planted, &kept).expect("the planted manifest reads");
-        assert!(!runner(&found).is_empty(), "{to}: {found:?}");
+        assert_eq!(runner(&found), [named], "{to}: {found:?}");
     }
     for (from, to) in [
         (
@@ -142,6 +224,14 @@ fn the_reader_refuses_a_runner_edge_in_each_form_and_a_line_it_cannot_read() {
             "required-features = [\n  'runner-child',\n]",
         ),
         ("name = 'serve'", "name = serve"),
+        (
+            "host-os = [\"dep:tod-host-os\"]",
+            "host os = [\"dep:tod-host-os\"]",
+        ),
+        (
+            "default = [\"host-os\"]",
+            "default = [\"host-os\", \"absent\"]",
+        ),
     ] {
         let planted = base.replace(from, to);
         assert_ne!(planted, base, "{from}");

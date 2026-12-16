@@ -253,7 +253,10 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 1] = [("src/main.rs", "std::env::var_os(\"TMPDIR\")")];
+    const READS: [(&str, &str); 1] = [(
+        "src/main.rs",
+        "load::run(name, &load::parent(std::env::var_os(\"TMPDIR\")))",
+    )];
 
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
     /// matches, and the count of each entry's matches in its file.
@@ -263,17 +266,18 @@ mod sv_02_args_refused_line {
             for (at, line) in outside_tests(text).lines().enumerate() {
                 let mut rest = line.to_owned();
                 for (count, (file, read)) in counts.iter_mut().zip(READS) {
-                    if path.ends_with(file) {
+                    if *path == format!("{}/{file}", env!("CARGO_MANIFEST_DIR")) {
                         *count += rest.matches(read).count();
                         rest = rest.replace(read, "");
                     }
                 }
                 let calls = [
                     "env::var",
-                    "env::vars",
                     "use std::env",
                     "env::temp_dir",
                     "env::home_dir",
+                    "env::{",
+                    "env as ",
                 ];
                 if calls.iter().any(|call| rest.contains(call)) {
                     reads.push(format!("{path}:{at}: {line}"));
@@ -298,29 +302,49 @@ mod sv_02_args_refused_line {
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
         assert_eq!(counts, [1], "each read of the list stands once in its file");
-        let read = "std::env::var_os(\"TMPDIR\")";
+        let read = READS[0].1;
+        let at = |file: &str| format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
         let planted = [
             (
-                "src/main.rs",
-                format!("fn main() {{ f({read}); }}\nfn g() {{ f({read}); }}\n"),
+                at("src/main.rs"),
+                format!("fn main() {{ {read}; }}\nfn g() {{ {read}; }}\n"),
             ),
             (
-                "src/serve/args.rs",
-                format!("fn parse() {{ f({read}); }}\n"),
+                at("src/serve/args.rs"),
+                format!("fn parse() {{ {read}; }}\n"),
             ),
             (
-                "src/load.rs",
+                at("src/load.rs"),
                 "fn h() { f(std::env::home_dir()); }\n".to_owned(),
             ),
+            (
+                at("src/serve/src/main.rs"),
+                format!("fn main() {{ {read}; }}\n"),
+            ),
+            (
+                at("src/serve/stop.rs"),
+                "use std::{env as e};\nuse std::env::{var_os as get};\n".to_owned(),
+            ),
+            (
+                at("src/main.rs"),
+                "fn main() { let tmp = std::env::var_os(\"TMPDIR\"); }\n".to_owned(),
+            ),
         ];
-        let planted: Vec<(String, String)> = planted
-            .into_iter()
-            .map(|(path, text)| (path.to_owned(), text))
-            .collect();
+        let planted: Vec<(String, String)> = planted.into_iter().collect();
         let (reads, counts) = judged(&planted);
-        assert_eq!(reads.len(), 2, "{reads:?}");
-        assert!(reads[0].starts_with("src/serve/args.rs"), "{reads:?}");
-        assert!(reads[1].starts_with("src/load.rs"), "{reads:?}");
+        let files: Vec<&str> = reads
+            .iter()
+            .map(|read| read.split(':').next().unwrap_or(read))
+            .collect();
+        let expected = [
+            "src/serve/args.rs",
+            "src/load.rs",
+            "src/serve/src/main.rs",
+            "src/serve/stop.rs",
+            "src/serve/stop.rs",
+            "src/main.rs",
+        ];
+        assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(counts, [2], "a second read in its file counts");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
@@ -1061,7 +1085,7 @@ mod sv_19_the_step_reads_the_pause_first {
             &mut found,
         );
         let named = |text: &str, name: &str| {
-            let method = text.matches(&format!(".{name}()")).count();
+            let method = text.matches(&format!(".{name}(")).count();
             let call = format!("::{name}");
             let path = text.match_indices(&call).filter(|(at, call)| {
                 let next = text[at + call.len()..].chars().next();
@@ -1069,7 +1093,7 @@ mod sv_19_the_step_reads_the_pause_first {
             });
             method + path.count()
         };
-        let planted = "w.pass(); Worker::pass(&mut w); let f = Worker::take_in; x::passed(); x::take_in_all();";
+        let planted = "w.pass(/* c */); Worker::pass(&mut w); let f = Worker::take_in; x::passed(); x::take_in_all();";
         assert_eq!((named(planted, "pass"), named(planted, "take_in")), (2, 1));
         for name in ["pass", "take_in"] {
             let sites: Vec<&str> = found

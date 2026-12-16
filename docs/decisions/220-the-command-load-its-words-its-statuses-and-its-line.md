@@ -10,8 +10,9 @@ nothing on standard output and the usage line of `load` on standard error,
 `usage: tod load burst|concurrent|growth|recovery --json`; a name outside UTF-8 is such a line. Every other refused
 line ends at status 2 with the existing usage line, the deployment's line of `serve` among them.
 
-A load writes one line to standard output and nothing to standard error, except where the write of that line
-fails: `{"v":1,"load":NAME,"figures":{...}}`. `tod::load::line` prints it by hand, as the bench lines are printed, with
+A load writes one line to standard output, `{"v":1,"load":NAME,"figures":{...}}`, and nothing to standard
+error, except where the write of that line fails or `load concurrent` meets a draw that the random device cannot
+fill. `tod::load::line` prints it by hand, as the bench lines are printed, with
 the figures in the order the load names them: `burst_intake` and `oldest_pending_age` for `burst`,
 `oldest_pending_age` and `runs` for `concurrent`, `hot_bytes`, `bytes_per_event` and `events` for `growth`, and
 `recovery_throughput` and `items` for `recovery`. A count prints as its decimal digits; a value prints by Rust's
@@ -31,6 +32,17 @@ than the load's names, prints `"figures":{}` and `"error":"reading"` in its plac
 - `stalled`: `load concurrent` stopped stepping while its store held fewer than 300 events `Handled` and 300
   tasks `Done`, or before 300 of its steps answered a finished run.
 
+`load concurrent` gives its words in this order: a failed read of the store's pending summary or clock during
+the steps reads `workload`; then a last step that answered `Stepped::Unread`, a failed read of the store's scope
+row, reads `workload`, while an absent scope row goes on to a pass; then a failed scan of the events or the tasks
+reads `workload`; then counts other than 300 events `Handled` and 300 tasks `Done`, or fewer than 300 finished
+runs, read `stalled`; and last an age of 0 reads `reading`. So a paused store under a store clock that stands
+still reads `stalled`.
+
 The status is 0 whenever the line was written, whatever its figures, and 1 where the write to standard output
-failed, with the one line `tod load: standard output failed` on standard error. The deployment's stress stage
-reads the figures of the last line, so a failed workload reads as empty figures with its word on a status of 0.
+failed; the command then tries one line, `tod load: standard output failed`, on standard error, and a failed
+write there leaves standard error empty. A draw of `Entropy::next_u128` on the `OsEntropy` of `load concurrent`
+that the random device cannot fill panics with `tod_host_os::SHORT_READ`, as in the service: the load writes no
+line, ends with the panic's status and message, and leaves its directory, while a failed open of
+`OsEntropy::system` reads `workload`. The deployment's stress stage reads the figures of the last line, so a
+failed workload reads as empty figures with its word on a status of 0.

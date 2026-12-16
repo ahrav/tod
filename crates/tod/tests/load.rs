@@ -460,12 +460,11 @@ mod ld_4_private_directory {
         case.finish();
     }
 
-    #[test]
-    fn a_load_under_umask_0777_measures_and_removes_its_directory() {
+    fn under_umask(mask: &str) {
         let case = Case::new("load-umask");
         let (parent, cwd) = (at_mode(&case, "tmp", 0o1777), at_mode(&case, "cwd", 0o700));
         let output = Command::new("sh")
-            .args(["-c", "umask 0777 && exec \"$0\" \"$@\""])
+            .args(["-c", &format!("umask {mask} && exec \"$0\" \"$@\"")])
             .arg(env!("CARGO_BIN_EXE_tod"))
             .args(["load", "recovery", "--json"])
             .env("TMPDIR", &parent)
@@ -476,7 +475,7 @@ mod ld_4_private_directory {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(output.stderr, b"", "{output:?}");
         let (line, value) = one_line(&output.stdout);
-        assert!(value.get("error").is_none(), "{line}");
+        assert!(value.get("error").is_none(), "{mask}: {line}");
         assert_eq!(value["figures"]["items"], 384, "{line}");
         assert_eq!(
             support::listing(&parent),
@@ -484,6 +483,16 @@ mod ld_4_private_directory {
             "the directory is gone: {line}"
         );
         case.finish();
+    }
+
+    #[test]
+    fn a_load_under_umask_0777_measures_and_removes_its_directory() {
+        under_umask("0777");
+    }
+
+    #[test]
+    fn a_load_under_umask_0022_measures_and_removes_its_directory() {
+        under_umask("0022");
     }
 
     #[test]
@@ -531,13 +540,14 @@ mod ld_4_private_directory {
         let cwd = at_mode(&case, "cwd", 0o700);
         let file = case.root().join("file");
         fs::write(&file, b"a file").expect("a file at TMPDIR");
-        let full = fs::OpenOptions::new().write(true).open("/dev/full");
+        let (read, write) = std::io::pipe().expect("a pipe");
+        drop(read);
         let output = Command::new(env!("CARGO_BIN_EXE_tod"))
             .args(["load", "burst", "--json"])
             .env("TMPDIR", &file)
             .current_dir(&cwd)
             .stdin(Stdio::null())
-            .stdout(full.expect("the full device"))
+            .stdout(write)
             .output()
             .expect("the binary runs");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -615,7 +625,8 @@ mod ld_5_concurrent_ends_300_runs {
             .last(&support::source())
             .expect("the spool's last position");
         drop(spool);
-        let figures = load::concurrent(case.root(), &load::host_clock());
+        let ticking = store_clock(|reads| START + 1_000 + reads);
+        let figures = load::concurrent(case.root(), &ticking);
         let line = load::line(Load::Concurrent, &figures);
         let figures = figures.expect("the runs end");
         assert_eq!(figures.len(), 2, "{line}");
@@ -666,27 +677,34 @@ mod ld_5_concurrent_ends_300_runs {
 
     #[test]
     fn a_paused_store_prints_empty_figures_and_leaves_no_task() {
-        let case = Case::new("load-paused");
-        let clock = set_up(&case);
-        support::pause(&case.layout(), &clock);
-        let ticking = store_clock(|reads| START + 1_000 + reads);
-        let figures = load::concurrent(case.root(), &ticking);
-        assert_eq!(figures, Err(Word::Stalled));
-        assert_eq!(
-            load::line(Load::Concurrent, &figures),
-            r#"{"v":1,"load":"concurrent","figures":{},"error":"stalled"}"#
-        );
-        let records = support::open_records(&case.layout(), &clock);
-        assert_eq!(support::tasks(&records), [], "the pause makes no task");
-        let events = support::events(&records);
-        assert_eq!(events.len(), 300, "the paused take-in stores the arrivals");
-        assert!(
-            events
-                .iter()
-                .all(|event| event.status == EventStatus::Pending)
-        );
-        drop(records);
-        case.finish();
+        let ticking: fn(u64) -> u64 = |reads| START + 1_000 + reads;
+        let still: fn(u64) -> u64 = |_| START + 1_000;
+        for read in [ticking, still] {
+            let case = Case::new("load-paused");
+            let clock = set_up(&case);
+            support::pause(&case.layout(), &clock);
+            let figures = load::concurrent(case.root(), &store_clock(read));
+            assert_eq!(
+                figures,
+                Err(Word::Stalled),
+                "stalled stands ahead of reading"
+            );
+            assert_eq!(
+                load::line(Load::Concurrent, &figures),
+                r#"{"v":1,"load":"concurrent","figures":{},"error":"stalled"}"#
+            );
+            let records = support::open_records(&case.layout(), &clock);
+            assert_eq!(support::tasks(&records), [], "the pause makes no task");
+            let events = support::events(&records);
+            assert_eq!(events.len(), 300, "the paused take-in stores the arrivals");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.status == EventStatus::Pending)
+            );
+            drop(records);
+            case.finish();
+        }
     }
 
     #[test]
@@ -745,19 +763,62 @@ mod ld_5_concurrent_ends_300_runs {
         case.finish();
     }
 
+    fn positions(case: &Case) -> (u64, u64) {
+        let spool = IntakeSpool::open(&case.layout().data.join(SPOOL)).expect("the spool opens");
+        let last = spool
+            .last(&support::source())
+            .expect("the spool's last position");
+        let acked = spool
+            .acked(&support::source())
+            .expect("the spool's acknowledgement");
+        (last.get(), acked.get())
+    }
+
     #[test]
     fn a_root_that_holds_work_takes_no_append() {
         let case = Case::new("load-used");
         let clock = set_up(&case);
-        let ran = load::concurrent(case.root(), &load::host_clock());
+        let ticking = store_clock(|reads| START + 1_000 + reads);
+        let ran = load::concurrent(case.root(), &ticking);
         assert!(ran.is_ok(), "{ran:?}");
+        let before = positions(&case);
+        assert_eq!(
+            before.0, before.1,
+            "the spool is drained ahead of the second load"
+        );
         let again = load::concurrent(case.root(), &load::host_clock());
         assert_eq!(
             again,
             Err(Word::Workload),
             "the root holds the first load's work"
         );
+        assert_eq!(positions(&case), before, "no append");
         support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
+        let case = Case::new("load-events");
+        let clock = set_up(&case);
+        support::pause(&case.layout(), &clock);
+        let paused = load::concurrent(case.root(), &store_clock(|reads| START + 1_000 + reads));
+        assert_eq!(paused, Err(Word::Stalled));
+        let before = positions(&case);
+        assert_eq!(
+            before.0, before.1,
+            "the spool is drained ahead of the second load"
+        );
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(
+            support::tasks(&records).len(),
+            0,
+            "the root holds events alone"
+        );
+        drop(records);
+        let again = load::concurrent(case.root(), &load::host_clock());
+        assert_eq!(again, Err(Word::Workload), "the root holds events");
+        assert_eq!(positions(&case), before, "no append");
+        let records = support::open_records(&case.layout(), &clock);
+        assert_eq!(support::events(&records).len(), 300);
+        assert_eq!(support::tasks(&records).len(), 0);
+        drop(records);
         case.finish();
         let case = Case::new("load-queued");
         let clock = set_up(&case);
@@ -793,8 +854,12 @@ mod ld_5_concurrent_ends_300_runs {
             .commit(Transaction::new().put(Record::Scope(row), Expect::Absent))
             .expect("the planted row");
         drop(records);
+        let before = positions(&case);
         let figures = load::concurrent(case.root(), &load::host_clock());
         assert_eq!(figures, Err(Word::Workload));
+        let after = positions(&case);
+        assert_eq!(after.0 - before.0, 300, "the load appended its arrivals");
+        assert_eq!(after.1, before.1, "no step took an arrival in");
         let records = support::open_records(&case.layout(), &clock);
         assert_eq!(
             support::events(&records).len(),
@@ -821,6 +886,21 @@ mod ld_5_concurrent_ends_300_runs {
         fs::write(&file, b"a file").expect("a file as the directory");
         assert_eq!(load::growth(&file, 90), Err(Word::Workload));
         assert!(matches!(load::open_on_host(&file), Err(Word::Workload)));
+        let closed = open.join("closed");
+        fs::create_dir(&closed).expect("a directory beneath the open one");
+        fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("the mode is set");
+        assert!(matches!(load::open_on_host(&closed), Err(Word::Workload)));
+        assert_eq!(
+            support::listing(&closed),
+            [],
+            "an open directory above takes no run"
+        );
+        assert_eq!(load::growth(&closed, 90), Err(Word::Workload));
+        assert_eq!(
+            support::listing(&closed),
+            [],
+            "an open directory above takes no run"
+        );
         case.finish();
     }
 
