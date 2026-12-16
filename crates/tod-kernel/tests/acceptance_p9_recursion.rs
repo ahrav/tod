@@ -1,5 +1,7 @@
 //! Under one cap, a run that reads one slice a call finds more needed items than a run of the first slice.
 //! A single-call run whose prompt exceeds the per-call limit finds zero needed items and spends zero budget.
+//! When stored items differ from the host fixture, the run sends the stored bytes and reports the positions of
+//! marked items.
 //! `Reader`, `Host`, `Flagging` and `Remembering` are this file's scripted doubles over in-memory adapters.
 //! `Host` calls the model port directly.
 //!
@@ -128,6 +130,24 @@ impl Fixture {
 
     fn prompt(&self, items: Range<usize>) -> Vec<u8> {
         [INSTRUCTION, &self.items[items].concat()].concat()
+    }
+
+    /// Swapping `MARKER` and `FILLER` preserves each item's byte length while inverting which positions are
+    /// needed.
+    fn swapped(mut self) -> Self {
+        for item in &mut self.items {
+            let text = String::from_utf8_lossy(item);
+            let needed = text.contains(MARKER);
+            let (from, to) = if needed {
+                (MARKER, FILLER)
+            } else {
+                (FILLER, MARKER)
+            };
+            *item = text.replace(from, to).into_bytes();
+        }
+        let positions = 0..self.items.len();
+        self.needed = positions.filter(|at| !self.needed.contains(at)).collect();
+        self
     }
 
     fn needed_in(&self, slices: &[Range<usize>]) -> BTreeSet<usize> {
@@ -346,7 +366,8 @@ struct World {
 }
 
 impl World {
-    fn new(fixture: &Fixture) -> Self {
+    /// `addresses[i]` identifies the blob for `items[i]`, so each slice selects the corresponding stored items.
+    fn new(fixture: &Fixture, items: &[Vec<u8>]) -> Self {
         let records = InMemoryRecordStore::new();
         let compartment = CompartmentId::of(fixture.scope);
         let budget = Budget::capped_at(fixture.cap);
@@ -355,7 +376,7 @@ impl World {
         assert_eq!(records.commit(put), Ok(()), "the scope row commits");
         let blobs = BlobLog::wrapping(Arc::new(InMemoryBlobStore::new()));
         let put = |item: &Vec<u8>| blobs.put(compartment, item).expect("an item's blob is put");
-        let addresses = fixture.items.iter().map(put).collect();
+        let addresses = items.iter().map(put).collect();
         let memory = Remembering::default();
         let statement = Statement::new("the history holds planted entries").unwrap();
         let (id, subject, scope) = (fixture.claim, fixture.subject, fixture.scope);
@@ -540,8 +561,8 @@ struct Arm {
     after: Stores,
 }
 
-fn arm(fixture: &Fixture, plan: &[Range<usize>]) -> Arm {
-    let world = World::new(fixture);
+fn arm(fixture: &Fixture, items: &[Vec<u8>], plan: &[Range<usize>]) -> Arm {
+    let world = World::new(fixture, items);
     let found = Arc::new(Mutex::new(BTreeSet::new()));
     let (peer_plan, handle) = (plan.to_vec(), found.clone());
     world.runner.on_submit(Box::new(move |_| {
@@ -766,7 +787,7 @@ mod acceptance {
                 "the run exits at a refusal with slices left in its plan"
             );
 
-            let world = World::new(&fixture);
+            let world = World::new(&fixture, &fixture.items);
             world
                 .model
                 .stand_in
@@ -791,25 +812,41 @@ mod acceptance {
             let slices = &fixture.slices;
             let reach = &slices[..fixture.admitted];
             let long = 0..slices[0].end + 1;
-            let one = arm(&fixture, &slices[..1]);
-            let every = arm(&fixture, slices);
-            let past = arm(&fixture, std::slice::from_ref(&long));
+            let one = arm(&fixture, &fixture.items, &slices[..1]);
+            let every = arm(&fixture, &fixture.items, slices);
+            let past = arm(&fixture, &fixture.items, std::slice::from_ref(&long));
+            let other = Fixture::drawn(fixture.seed).swapped();
+            let swapped = arm(&fixture, &other.items, slices);
 
-            let sent = |slices: &[Range<usize>]| -> Vec<(Vec<u8>, Vec<u64>)> {
+            let sent = |text: &Fixture, slices: &[Range<usize>]| -> Vec<(Vec<u8>, Vec<u64>)> {
                 let instruction = vec![INSTRUCTION.len() as u64];
-                let call =
-                    |slice: &Range<usize>| (fixture.prompt(slice.clone()), instruction.clone());
+                let call = |slice: &Range<usize>| (text.prompt(slice.clone()), instruction.clone());
                 slices.iter().map(call).collect()
             };
             assert_eq!(
                 one.sent,
-                sent(&slices[..1]),
+                sent(&fixture, &slices[..1]),
                 "one call reads the first slice behind the instruction text"
             );
             assert_eq!(
                 every.sent,
-                sent(reach),
+                sent(&fixture, reach),
                 "each subcall reads its own slice alone behind the instruction text"
+            );
+            let mut texts = other.items.iter().zip(&fixture.items);
+            assert!(
+                texts.all(|(stored, own)| stored != own && stored.len() == own.len()),
+                "the fourth world's store holds, for each item, other bytes of the same length"
+            );
+            assert_eq!(
+                swapped.sent,
+                sent(&other, reach),
+                "each call sends the bytes its reads returned"
+            );
+            assert_eq!(
+                swapped.found,
+                other.needed_in(reach),
+                "the run finds the marked items of the bytes its reads returned"
             );
             let log = expected_log(&fixture, &slices[..1], None);
             assert_eq!(one.log, log, "the one-call run asks once and exits");
@@ -907,7 +944,7 @@ mod acceptance {
                 "the scope row's budget is the cap"
             );
 
-            for arm in [&one, &every, &past] {
+            for arm in [&one, &every, &past, &swapped] {
                 assert_eq!(
                     arm.after, arm.before,
                     "the stores read after the run as before it"
