@@ -5,12 +5,14 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
 
-use tod_core::records::OperationState;
+use tod_core::records::{
+    CancelRule, CorrelationId, OperationState, Timestamp, Trigger, WaitState,
+};
 use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::{Step, StepEnd};
+use tod_core::verbs::{Step, StepEnd, WaitRequest};
 use tod_runner_child::wire;
 
-use crate::{PEER_LOG, effect};
+use crate::{PEER_LOG, effect, waits};
 
 fn note(root: &Path, line: &str) {
     let log = OpenOptions::new()
@@ -54,9 +56,17 @@ fn refused(root: &Path, at: &str, reply: &RunReply) -> ! {
     std::process::exit(11);
 }
 
-/// Without a stored operation, the peer commits a continuing step that marks the pending events handled and
-/// stores the effect's intent. The peer commits the finishing step only after the wake context or an effect
-/// reply reports `Confirmed`.
+fn step(root: &Path, at: &str, step: Step) {
+    match ask(root, &RunRequest::CommitStep(step)) {
+        RunReply::Stepped => note(root, &format!("stepped {at}")),
+        other => refused(root, at, &other),
+    }
+}
+
+/// Under the wait plan the peer parks behind one wait whose correlation id holds the task id's bits, and it
+/// goes on to the effect once the wake context shows that wait settled. Without a stored operation, the peer
+/// commits a continuing step that marks the pending events handled and stores the effect's intent. The peer
+/// commits the finishing step only after the wake context or an effect reply reports `Confirmed`.
 pub fn play(root: &Path) -> ! {
     note(root, "start");
     let context = match ask(root, &RunRequest::WakeContext) {
@@ -64,21 +74,54 @@ pub fn play(root: &Path) -> ! {
         other => refused(root, "wake", &other),
     };
     let stored = context.operations.first().map(|operation| operation.state);
+    let wait = context.waits.first().map(|wait| wait.state);
     note(
         root,
         &format!(
-            "wake operation={stored:?} pending={}",
+            "wake operation={stored:?} wait={wait:?} pending={}",
             context.pending_events.len()
         ),
     );
     let mut pending = context.pending_events;
+    if waits() && stored.is_none() {
+        let correlation: CorrelationId = context
+            .task
+            .id
+            .to_string()
+            .parse()
+            .expect("an id's text names an id of each type");
+        let far = Timestamp::from_millis(4_000_000_000_000);
+        let request = WaitRequest::new(
+            correlation,
+            Trigger::CompletionEvent,
+            far,
+            CancelRule::WithTask,
+        );
+        match wait {
+            None => {
+                let handled = std::mem::take(&mut pending);
+                step(
+                    root,
+                    "park",
+                    Step::new(handled, vec![request], vec![], StepEnd::Park),
+                );
+                std::process::exit(0);
+            }
+            Some(WaitState::Open) => {
+                step(
+                    root,
+                    "park-again",
+                    Step::new(vec![], vec![], vec![], StepEnd::Park),
+                );
+                std::process::exit(0);
+            }
+            Some(_) => {}
+        }
+    }
     if stored.is_none() {
         let handled = std::mem::take(&mut pending);
-        let step = Step::new(handled, vec![], vec![effect()], StepEnd::Continue);
-        match ask(root, &RunRequest::CommitStep(step)) {
-            RunReply::Stepped => note(root, "stepped continue"),
-            other => refused(root, "continue", &other),
-        }
+        let intent = Step::new(handled, vec![], vec![effect()], StepEnd::Continue);
+        step(root, "continue", intent);
     }
     if stored != Some(OperationState::Confirmed) {
         match ask(root, &RunRequest::RequestEffect(effect())) {
@@ -86,10 +129,11 @@ pub fn play(root: &Path) -> ! {
             other => refused(root, "effect", &other),
         }
     }
-    let step = Step::new(pending, vec![], vec![], StepEnd::Finish);
-    match ask(root, &RunRequest::CommitStep(step)) {
-        RunReply::Stepped => note(root, "end finished"),
-        other => refused(root, "finish", &other),
-    }
+    step(
+        root,
+        "finish",
+        Step::new(pending, vec![], vec![], StepEnd::Finish),
+    );
+    note(root, "end finished");
     std::process::exit(0);
 }
