@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    Expect, InMemoryRecordStore, Record, RecordStore, Transaction, Versioned,
+    Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    Authority, Budget, CancelRule, CompartmentId, Connection, ConnectionId, ConnectionState,
+    Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
     ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
-    Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, Trigger, Wait, WorkerId,
+    Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Outcome,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, Trigger,
+    Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
@@ -265,6 +266,85 @@ impl Rig {
         self.put(Record::Connection(connection));
         Key::Connection(id)
     }
+
+    pub fn trace_entries(&self) -> Vec<TraceEntry> {
+        let rows = self.observer().scan(RecordKind::TraceEntry).unwrap();
+        let entries = rows.into_iter().map(|row| match row.into_record() {
+            Record::TraceEntry(entry) => entry,
+            other => panic!("{other:?} under a trace entry key"),
+        });
+        entries.collect()
+    }
+
+    /// `entry` requires exactly one stored trace entry matching `task`, `kind` and `inputs`.
+    #[track_caller]
+    pub fn entry(&self, task: TaskId, kind: &str, inputs: &[Key]) -> TraceEntry {
+        let mut found = self.trace_entries();
+        found.retain(|entry| {
+            (entry.task, entry.kind.as_str(), &entry.inputs[..]) == (task, kind, inputs)
+        });
+        assert_eq!(
+            found.len(),
+            1,
+            "one {kind} entry of {task:?} over {inputs:?}: {found:?}"
+        );
+        found.remove(0)
+    }
+
+    /// Each trace entry with `operation`'s key among its inputs must belong to the operation's task, hold that
+    /// key as its sole input and cite the task's `bind` entry. `outcome_entries` returns sorted
+    /// `"<kind> <outcome>"` strings.
+    #[track_caller]
+    pub fn outcome_entries(&self, operation: OperationId) -> Vec<String> {
+        let key = Key::Operation(operation);
+        let task = self.operation(operation).task;
+        let first = Cause::By(Key::TraceEntry(self.entry(task, "bind", &[]).id));
+        let mut entries = self.trace_entries();
+        entries.retain(|entry| entry.inputs.contains(&key));
+        let mut found: Vec<String> = entries
+            .into_iter()
+            .map(|entry| {
+                let held = (entry.task, &entry.inputs[..], &entry.cause);
+                let want = (task, std::slice::from_ref(&key), &first);
+                assert_eq!(held, want, "the task, inputs and cause of {entry:?}");
+                let outcome = match &entry.outcome {
+                    Some(Outcome::Completed) => String::from("completed"),
+                    Some(Outcome::Failed { class, code }) => format!("{class:?} {}", code.as_str()),
+                    None => String::from("none"),
+                };
+                format!("{} {outcome}", entry.kind.as_str())
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Each stored trace entry of `task` must be the task's one `bind` entry or hold exactly one input, the key
+    /// of a stored operation of `task`.
+    #[track_caller]
+    pub fn entries_in_form(&self, task: TaskId) {
+        let rule = "each entry beside the bind entry holds one input, an operation of its task";
+        let first = self.entry(task, "bind", &[]).id;
+        let mut entries = self.trace_entries();
+        entries.retain(|entry| entry.task == task && entry.id != first);
+        for entry in entries {
+            let named = match &entry.inputs[..] {
+                [key @ Key::Operation(_)] => self.observer().get(key).unwrap(),
+                _ => None,
+            };
+            match named.map(Versioned::into_record) {
+                Some(Record::Operation(operation)) if operation.task == task => {}
+                named => panic!("{rule}: {entry:?} names {named:?}"),
+            }
+        }
+    }
+}
+
+/// `entry_set` sorts `entries` for comparison with `Rig::outcome_entries`.
+pub fn entry_set(entries: &[&str]) -> Vec<String> {
+    let mut set: Vec<String> = entries.iter().map(|entry| String::from(*entry)).collect();
+    set.sort();
+    set
 }
 
 /// A kernel of a further worker over a `NoScan` store whose destination is `destination`.

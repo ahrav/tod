@@ -53,6 +53,10 @@ mod acceptance {
         const MIXED: &str = "child_pages_rows_of_other_states_in_key_order";
         const PAGING_MIXED_ROLE: &str = "paging-mixed";
         const STRICT: &str = "unarmed_comparison_fails_at_a_lost_peer";
+        /// In `marked-kill-<k>`, `k` counts the replies the peer reads before SIGKILL.
+        const MARKED_KILL_ROLE: &str = "marked-kill-";
+        const REPLY_MARK: &str = "r";
+        const KILL_MARK: &str = "k";
 
         fn roles(role: &str, seed: u64) -> Part {
             match role {
@@ -75,6 +79,10 @@ mod acceptance {
                     ..PagingPeer::default()
                 }),
                 other => {
+                    let marked = other.strip_prefix(MARKED_KILL_ROLE);
+                    if let Some(site) = marked.and_then(|site| site.parse().ok()) {
+                        return marked_kill(site, seed);
+                    }
                     let wide = other.strip_prefix(WIDE_ROLE);
                     if let Some(waits) = wide.and_then(|count| count.parse().ok()) {
                         return Part::script(WidePeer {
@@ -90,6 +98,25 @@ mod acceptance {
 
         fn launch(name: &str, role: &str, seed: u64) -> Launch {
             peer::launch(&format!("{PREFIX}{name}"), role, seed, GRACE)
+        }
+
+        /// The receipt records one `REPLY_MARK` per reply the peer reads, followed by a terminal `KILL_MARK`.
+        fn marked_kill(site: u64, seed: u64) -> Part {
+            let mut mark = peer::Receipt::hook();
+            if site == 0 {
+                return Part::Host(Box::new(move || {
+                    mark(0, KILL_MARK.as_bytes());
+                    peer::kill9_self();
+                }));
+            }
+            let hook: Hook = Box::new(move |replies, _| {
+                mark(replies, REPLY_MARK.as_bytes());
+                if replies == site {
+                    mark(replies, KILL_MARK.as_bytes());
+                    peer::kill9_self();
+                }
+            });
+            Part::Script(Box::new(world::TaskPeer::new(seed)), hook)
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,14 +247,28 @@ mod acceptance {
                             continue;
                         }
                         let mut wired = Wired::new(World::new(seed, &labels), plain.clone());
-                        let arm = Arm {
+                        let mut arm = Arm {
                             run: at,
                             launch: launch(SWEEP, &world::kill_role(site), seed),
                             fresh_host,
                         };
+                        let receipt = kills.then(peer::Receipt::new);
+                        // A site that kills runs the marked role under a receipt; the control keeps the launch above.
+                        if let Some(receipt) = &receipt {
+                            let role = format!("{MARKED_KILL_ROLE}{site}");
+                            arm.launch = receipt.named(launch(SWEEP, &role, seed));
+                        }
                         let played = AssertUnwindSafe(|| play(&mut wired, Some(arm), &plain));
                         let seen = std::panic::catch_unwind(played).unwrap_or_else(|_| {
                             panic!("run {at} site {site} did not finish, fresh host {fresh_host}")
+                        });
+                        let asked = REPLY_MARK.repeat(site as usize) + KILL_MARK;
+                        let marks = receipt.map(|receipt| {
+                            let read = AssertUnwindSafe(|| receipt.read(asked.len()));
+                            let read = std::panic::catch_unwind(read).unwrap_or_else(|_| {
+                                panic!("run {at} site {site}: its receipt did not end, fresh host {fresh_host}")
+                            });
+                            read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                         });
                         starts += wired.starts;
                         most = most.max(wired.starts);
@@ -243,6 +284,7 @@ mod acceptance {
                                     relayed: site,
                                     end: EndCause::PeerGone,
                                 }
+                                && matches!(&marks, Some(Ok(read)) if *read == asked)
                         } else {
                             armed == *unarmed_run
                         };
@@ -260,7 +302,8 @@ mod acceptance {
                             } else {
                                 missed.push(format!(
                                     "run {at} site {site} under a fresh worker and adapter: ended \
-                                     {armed:?}, {later:?} behind it, lease holders {holders:?}"
+                                     {armed:?}, receipt {marks:?}, {later:?} behind it, lease holders \
+                                     {holders:?}"
                                 ));
                             }
                             continue;
@@ -272,7 +315,9 @@ mod acceptance {
                         if fired {
                             reached += 1;
                         } else {
-                            missed.push(format!("run {at} site {site} ended {armed:?}"));
+                            missed.push(format!(
+                                "run {at} site {site} ended {armed:?}, receipt {marks:?}"
+                            ));
                         }
                         if !recovered(&wired.world) {
                             missed.push(format!("run {at} site {site} did not recover"));
@@ -1104,11 +1149,29 @@ mod acceptance {
                 "the peer's arguments, environment and descriptor targets hold no canary"
             );
             let world = &wired.world;
-            let rows = RecordKind::ALL
+            let stored: Vec<Record> = RecordKind::ALL
                 .into_iter()
-                .flat_map(|kind| world.rows(kind));
-            let rows: Vec<Vec<u8>> = rows
-                .map(|row| encode(&row).expect("a stored row encodes"))
+                .flat_map(|kind| world.rows(kind))
+                .collect();
+            let model_path = [
+                TraceLabel::Checkpoint,
+                TraceLabel::Input,
+                TraceLabel::Request,
+                TraceLabel::Fault,
+            ];
+            for label in model_path {
+                let named = stored.iter().any(
+                    |row| matches!(row, Record::TraceEntry(entry) if entry.kind == label.kind()),
+                );
+                assert!(
+                    named,
+                    "the swept rows hold the run's {} entry",
+                    label.as_str()
+                );
+            }
+            let rows: Vec<Vec<u8>> = stored
+                .iter()
+                .map(|row| encode(row).expect("a stored row encodes"))
                 .collect();
             let entries = world.rows(RecordKind::TraceEntry).into_iter();
             let payloads: Vec<Vec<u8>> = entries
