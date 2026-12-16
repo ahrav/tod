@@ -863,6 +863,14 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
 /// process's put, and reads again with the gate armed for its own thread. It ends with its handle open, as
 /// a reader that is killed does.
 fn held<S: Store>(dir: &Path) -> ! {
+    // The process ends with the first process, so a run that ends early leaves no reader behind.
+    let first = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == first {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::process::exit(0)
+    });
     let Ok((store, _)) = S::open(dir) else {
         std::process::exit(3);
     };
