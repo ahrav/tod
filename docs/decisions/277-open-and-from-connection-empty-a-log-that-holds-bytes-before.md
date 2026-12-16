@@ -78,7 +78,8 @@ log's open, the checkpoint, the sync, the close.
 Why the file's sync alone is not enough. A checkpoint with no truncation leaves the log's older valid prefix on
 the disk, and after a power loss the engine reads a page from that prefix ahead of the file's newer page: rows
 gone again, or a file the engine refuses as malformed. A build that accepted a full checkpoint where it copied
-every frame left the image of the unit case of `open` holding record A and not record B. The disk holds the same
+every frame left the power-loss image of the unit case of `open` (the store file as it stands beside the log cut
+to a length saved behind record A, with no index) holding record A and not record B. The disk holds the same
 state while a truncation is not yet durable, which is why the step syncs the emptied log, and an empty entry that
 stood, before the call returns.
 
@@ -90,8 +91,8 @@ The step is busy where the engine cannot take a lock the checkpoint needs, by on
   restart. For both the engine calls the connection's busy handler, so the statement waits as long as the
   connection's busy timeout allows (5 seconds on a connection that `open` made, the caller's on an adopted one)
   and then answers busy 1 with the log's frame counts.
-- A peer's running checkpoint, an automatic one or another call's step, holds the checkpoint lock. For that lock
-  the engine calls no busy handler and answers at once: busy 1 with -1 and -1, the answer in which it read no
+- A peer's running checkpoint, an automatic one or another call's step, or a peer's rebuild of the index, holds
+  the checkpoint lock. For that lock the engine calls no busy handler and answers at once: busy 1 with -1 and -1, the answer in which it read no
   frame count, copied no frame and tried no sync. The engine gives that answer also where it held that lock, gave
   up the write lock after the busy timeout and could not read the index's header beside the writer.
 
@@ -248,23 +249,42 @@ durable first.
    threshold and its connections stay open; beside such a log the step is worse than the landed build, since it
    brings the copy forward to the open. A frame that the page cache dropped behind the failed sync is copied
    unchecked, since the step checks no frame: the engine checks a frame's checksum when it rebuilds the index and
-   not again when it copies the frame.
+   not again when it copies the frame. The damage need not grow the file: a power loss in that window leaves each
+   page that the surviving older frames name at its older version beside the file's newer pages, so rows can be
+   gone again, a partial index can disagree with the record table and answer indexed reads wrongly with no error,
+   or the tree can read as malformed. `open`'s checks compare no index with the table, so they admit such a store,
+   and the next call's step copies those frames over the file and empties the log, which makes the state
+   permanent; with no copy of the store there is nothing to restore it from.
 2. **An index rebuilt while a handle is open**, by a peer killed inside its write of the index's header, can make
    frames visible behind a step that the handle's call has already made.
 3. **A peer's checkpoint.** Where a peer's checkpoint had copied every frame, or had emptied the log between the
    gate and the step, the step copies nothing and the rows rest on that peer's sync of the file, and so on every
-   connection that checkpoints the file running at the store's level.
+   connection that checkpoints the file running at a sync level above OFF, at which the engine syncs the file
+   before it records the copied count.
 4. **Other connections.** A handle of an older build and another program run no step. A connection handed to
    `from_connection` has answered its caller's own reads before the adoption, and a checkpoint that the caller ran
    through it copied at the caller's sync level.
 5. **The evidence.** The cases observe that the step calls its syncs, on which file and at which point. No case
    observes what a sync makes durable, a page that the kernel marked clean or a power loss; a device that fails a
-   sync under the real engine would, and the crate has none.
+   sync under the real engine would, and the crate has none. The engine's syncs inside the checkpoint, of the log
+   ahead of the copy and of the file behind it, run outside the recorded function, and no case observes them: that
+   they run rests on the engine's source at `synchronous=FULL`, which the checks set and read back before the step,
+   and on a system-call trace of this build outside the repository, which read `fdatasync` of the log, of the
+   directory and of the file, then the step's `fsync` of the log and of the directory. The power-loss image copies
+   the store file as the page cache serves it, beside the log cut to a saved length: it shows the copy and that no
+   older frame shadows the file, and nothing of what reached the disk. The kill case covers a process crash behind
+   a commit that was synced, with the image as the stand-in for a failed sync; no case kills a call inside its own
+   step, and the unit cases build the states such a kill leaves through peers: frames copied with the log kept
+   (the busy case) and an emptied entry that stood (the gate case).
 6. **A premise.** The step syncs the log through a descriptor opened read-only. That such a sync makes the
    truncation durable on Linux rests on the system's contract for `fsync`, which flushes the file's data and its
    metadata and asks for no write access (https://man7.org/linux/man-pages/man2/fsync.2.html). This sync is the
    barrier for the truncation alone: the verdict on the copied pages is the engine's sync of the file through the
-   descriptor that wrote them.
+   descriptor that wrote them, which returns before the engine truncates the log. That the size change survives a
+   power loss once the sync returns, and that the file stays durable ahead of the truncation, rest further on the
+   file system's crash contract and on a device that honors its cache flush: the claims are for a local journaling
+   file system that honors file and directory syncs, as the landed entries state; the cases ran on XFS, Linux 6.18,
+   aarch64.
 7. **The open by name.** The step reads the log's entry and then opens the log by its name, in two acts, and an
    entry replaced between them reaches the open. The landed precondition rules that out: processes of this binary
    alone create or replace entries in the store's directory. The blob store's open of its log by name is the same
@@ -272,12 +292,21 @@ durable first.
 8. **A failed sync of the log.** The call answers `Failed` at `sync the store's log` and returns no handle. A later
    call finds an entry of 0 bytes and syncs it again before it returns, or, where the refusal's cleanup removed the
    emptied log, finds none and syncs the store directory; that this sync then tells the truth rests on the file
-   system and on no act of the adapter.
+   system and on no act of the adapter. Where the cleanup removed the log and the later call's directory sync
+   fails, that call returns a quarantined handle that answers reads, as the landed quarantine has it. The unit case
+   of the log's sync reads that the refusal's cleanup removed the emptied log where the refused connection was the
+   store's last.
 
 ## Wrong builds that no case can tell from this one
 
-Three changes of the step turn no case red. The log's descriptor opened behind the checkpoint: the two orders
+Five changes of the step turn no case red. The log's descriptor opened behind the checkpoint: the two orders
 differ only where the entry at the log's name is replaced between the checkpoint and the open, which limit 7 rules
-out. The statement run again on every busy answer, and the busy timeout read once ahead of the loop: each differs
-from this build in how long a busy call takes and in nothing a case can read without a wall-clock bound, which the
-cases hold none of.
+out; a failed open of the log then also answers behind the copy in place of ahead of it, with the same step text.
+The statement run again on every busy answer, and the busy timeout read once ahead of the loop: each differs from
+this build in how long a busy call takes and in nothing a case can read without a wall-clock bound, which the
+cases hold none of. The sync level lowered to OFF for the step and set back behind it: the engine then copies and
+truncates with no sync of the log or of the file, which the recorded function does not see (limit 5); the diff
+shows that the step runs no statement that sets a setting. In `enter`, the gate's second read placed behind the
+store directory's handle and ahead of the first read: no seam reaches that interval without a production change,
+and the diff shows the read behind `synchronous`; in `adopt` the gate case's peer acts at the first
+`synchronous` pragma and tells the two apart.
