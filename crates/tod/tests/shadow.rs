@@ -56,6 +56,10 @@ fn outside(before: &Held, tod: &Path) -> Vec<(PathBuf, bool)> {
         .filter(|(fd, held)| before.get(fd) != Some(held));
     new.map(|(_, held)| held)
         .filter(|(target, _)| !target.starts_with(tod))
+        .map(|(target, read_only)| match listening(&target) {
+            true => (PathBuf::from(LISTENER), read_only),
+            false => (target, read_only),
+        })
         .collect()
 }
 
@@ -82,14 +86,43 @@ fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64)> {
     found
 }
 
+fn listening(target: &Path) -> bool {
+    let inode = target
+        .to_str()
+        .and_then(|target| target.strip_prefix("socket:["));
+    let Some(inode) = inode.and_then(|inode| inode.strip_suffix(']')) else {
+        return false;
+    };
+    let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
+    table.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let loopback = fields
+            .get(1)
+            .is_some_and(|local| local.starts_with("0100007F:"));
+        loopback && fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
+    })
+}
+
+const LISTENER: &str = "a socket that listens on 127.0.0.1";
+
 fn admitted(outside: &[(PathBuf, bool)]) -> bool {
     let device = (PathBuf::from(tod_host_os::RANDOM_DEVICE), true);
-    outside.len() <= 1 && outside.iter().all(|held| *held == device)
+    let devices = outside.iter().filter(|held| **held == device).count();
+    let listener = (PathBuf::from(LISTENER), false);
+    let sockets = outside.iter().filter(|held| **held == listener).count();
+    devices <= 1 && sockets <= 1 && devices + sockets == outside.len()
 }
 
 fn wired(case: &Case, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &support::no_stops());
+    let tls = support::tls();
+    let wired = wire::wire(
+        &args,
+        case.root(),
+        &clock.host(),
+        &support::no_stops(),
+        &tls,
+    );
     wired.expect("the root wires")
 }
 
@@ -123,10 +156,21 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
             },
         clock: host_clock,
         entropy,
+        listener,
     } = wired(&case, &clock);
     assert_eq!(layout.tod, tod);
+    assert_eq!(listener.address().ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert!(!listener.wired(), "the gate holds no trust anchor");
     drop((health, records, blobs, spool, sink));
-    drop((runner, model_access, sandbox, compute, host_clock, entropy));
+    drop((
+        runner,
+        model_access,
+        sandbox,
+        compute,
+        host_clock,
+        entropy,
+        listener,
+    ));
     assert_eq!(
         outside(&before, &tod),
         Vec::new(),
@@ -151,7 +195,10 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         Woke::Done
     });
     let host = support::host(&clock, wait, support::no_stops());
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     support::ended(&support::open_records(&case.layout(), &clock), 1);
 
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -165,7 +212,11 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     );
     for (held, listing) in clean {
         assert!(admitted(held), "{held:?}");
-        assert_eq!(held.len(), 1, "the random device's descriptor: {held:?}");
+        assert_eq!(
+            held.len(),
+            2,
+            "the random device's and the listener's: {held:?}"
+        );
         assert_eq!(*listing, listed, "the root outside var/tod");
     }
     let mut files = Vec::new();

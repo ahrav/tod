@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,15 +12,16 @@ use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_host_os::{OsClock, OsEntropy};
 use tod_kernel::{KernelError, Worker};
+use tod_listener_https::{Bound, Gate, Listener};
 use tod_store_sqlite::HostClock;
 
-use super::Stops;
 use super::args::Args;
 use super::health::{HealthFile, Reason, Status};
 use super::layout::Layout;
 use super::peer;
 use super::run::LIMITS;
 use super::setup::{self, Opened};
+use super::{Stops, Tls};
 
 pub struct Fixed {
     pub runner: Arc<InMemoryRunner>,
@@ -47,6 +49,7 @@ pub struct Wired {
     pub fixed: Fixed,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
+    pub listener: Bound,
 }
 
 #[must_use]
@@ -71,7 +74,13 @@ pub fn service_ports(
 
 /// Answers `None` where the `starting` line cannot be written, or after it writes `unhealthy` with the reason
 /// of the part that failed, so no start that returns `None` leaves `starting`.
-pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) -> Option<Wired> {
+pub fn wire(
+    args: &Args,
+    root: &Path,
+    store_clock: &HostClock,
+    stops: &Stops,
+    tls: &Tls,
+) -> Option<Wired> {
     let layout = Layout::new(root);
     let clock = Arc::new(OsClock::system());
     layout.make().ok()?;
@@ -86,14 +95,23 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
             setup::set_up(&layout, store_clock, &BTreeSet::new(), ids, stops)
         });
     match (opened, entropy) {
-        (Ok(opened), Ok(entropy)) => Some(Wired {
-            layout,
-            health,
-            opened,
-            fixed: Fixed::default(),
-            clock,
-            entropy,
-        }),
+        (Ok(opened), Ok(entropy)) => {
+            let listener = Listener::new(&tls.key_pem, &tls.chain_pem, Gate::unwired())
+                .and_then(|listener| listener.bind(IpAddr::V4(args.bind), args.port));
+            let Ok(listener) = listener else {
+                let _ = health.write(Status::Unhealthy(Reason::Listener));
+                return None;
+            };
+            Some(Wired {
+                layout,
+                health,
+                opened,
+                fixed: Fixed::default(),
+                clock,
+                entropy,
+                listener,
+            })
+        }
         (Err(reason), _) => {
             let _ = health.write(Status::Unhealthy(reason));
             None

@@ -604,7 +604,9 @@ dependencies = [
 name = "tod"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
  "rusqlite",
+ "rustls",
  "serde_json",
  "tod-blob-fs",
  "tod-core",
@@ -612,6 +614,7 @@ dependencies = [
  "tod-host-os",
  "tod-intake-spool",
  "tod-kernel",
+ "tod-listener-https",
  "tod-runner-child",
  "tod-store-sqlite",
 ]
