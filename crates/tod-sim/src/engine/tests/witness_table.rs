@@ -1627,6 +1627,41 @@ fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant() {
     }
 }
 
+/// The search form of `a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant`. The watch reads the
+/// premise, a store clock past the stored expiry behind the claim's applied commit, and the test takes the
+/// first two seeds below `SEARCH_BOUND` that reach it.
+#[test]
+fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant_at_a_searched_seed() {
+    const SEARCH_BOUND: u64 = 4096;
+    let overtaken = |seed: u64, oracle: Oracle| {
+        let (scenario, hooks, seen) = claimed_under_a_clock_move();
+        let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+        let seen = *hold(&seen, "seen");
+        (report, seen)
+    };
+    // A run that fails reaches no premise: this scenario plans no task, and at some seeds its liveness phase
+    // ends at the bound of a taskless run.
+    let lapsed = |seed: u64| {
+        let (report, seen) = overtaken(seed, Oracle::Off);
+        let lapsed = seen.is_some_and(|(lapsed, _)| lapsed);
+        (report.failure.is_none() && lapsed).then_some(())
+    };
+    let premise = "a clock move past the new lease's expiry at the claim's commit";
+    let (first, ()) = crate::search::first_seed(0..SEARCH_BOUND, premise, lapsed);
+    let (second, ()) = crate::search::first_seed(first + 1..SEARCH_BOUND, premise, lapsed);
+    for seed in [first, second] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (report, seen) = overtaken(seed, oracle);
+            passed(&report);
+            assert_eq!(
+                seen,
+                Some((true, true)),
+                "seed {seed}, {oracle:?}: the clock passed the expiry, and the claim is the first grant"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_completed_creation_defines_where_its_event_put_consumes_the_stored_pending_completion() {
     use tod_core::ports::record_store::Versioned;
