@@ -47,7 +47,7 @@ fn number(name: &str) -> Option<u64> {
 
 /// A root with a cancelled task is settled once the cursor stands at the spool's last position, so each
 /// completion the producer appended has been taken in.
-fn settled(store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
+fn settled(root: &Path, store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
     let Ok(tasks) = store.scan(RecordKind::Task) else {
         return false;
     };
@@ -69,7 +69,16 @@ fn settled(store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
             Record::SourceCursor(cursor) => Some(cursor.position),
             _ => None,
         });
-        at.is_some() && at == spool.last(&source()).ok()
+        // The sandbox publishes a completion for each job it accepted, also for a job of a cancelled task.
+        let published = !plan().tools()
+            || FileSandbox::new(root).accepted().iter().all(|(job, _)| {
+                let key = job.parse().ok().map(completion_key);
+                key.is_some_and(|key| {
+                    let delivery = DeliveryId::new(source(), key);
+                    matches!(store.event_by_delivery(&delivery), Ok(Some(_)))
+                })
+            });
+        published && at.is_some() && at == spool.last(&source()).ok()
     };
     ended && (taken || (tasks.iter().any(cancelled) && drained()))
 }
@@ -242,7 +251,7 @@ pub fn run(root: &Path) -> i32 {
             scope.spawn(|| produce(root, &records, &stop));
         }
         let watch = IntakeSpool::open(&root.join(SPOOL)).expect("the watcher's spool handle opens");
-        let status = step(&mut worker, records.as_ref(), &watch, started, limit);
+        let status = step(&mut worker, root, records.as_ref(), &watch, started, limit);
         stop.store(true, Ordering::Relaxed);
         drop(worker);
         eprintln!(
@@ -276,6 +285,7 @@ fn stored_states(records: &dyn RecordStore) -> String {
 
 fn step(
     worker: &mut Worker,
+    root: &Path,
     records: &dyn RecordStore,
     spool: &IntakeSpool,
     started: Instant,
@@ -304,7 +314,8 @@ fn step(
             last = Some(pass.did.clone());
         }
         let resting = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
-        if matches!(pass.did, PassKind::Idle | PassKind::Ended(_)) && settled(records, spool) {
+        if matches!(pass.did, PassKind::Idle | PassKind::Ended(_)) && settled(root, records, spool)
+        {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             return 0;
         }
