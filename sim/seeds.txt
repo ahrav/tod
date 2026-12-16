@@ -22,6 +22,9 @@
 253 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of d380c0c, whose outcome commits read the store's clock; passes at d380c0c (pull request 267)
 602 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of d380c0c, whose outcome commits read the store's clock; passes at d380c0c (pull request 267)
 1351 # failed: sim::i3::waits_settle_once_under_racing_settlers, I6.c and I6.d, with the lease's fence taken out of the kernel's further look in a scratch copy of the merged tree of 5fcbe0a; the reference kernel passes there (pull request 177)
+382 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.mark, with the check of the store's scope taken out of the mark of the kernel's `dispatch` in a scratch copy of 700300c; passes at 700300c
+70 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.mark, with the checks of the chain's scopes taken out of that mark in a scratch copy of 700300c; passes at 700300c
+25 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.bind, with the checks of the rows its walk read taken out of the kernel's `bind` in a scratch copy of 700300c; passes at 700300c
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
