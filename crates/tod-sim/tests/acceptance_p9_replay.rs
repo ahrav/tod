@@ -326,20 +326,22 @@ mod acceptance {
                     judged: 2,
                     unreplayable: 1,
                 };
-                let text = replayed
-                    .as_ref()
-                    .map(|replayed| summary(Path::new("cases"), Memory::Reset, replayed));
                 assert_eq!(replayed, Ok(expected));
                 assert_eq!(counting.calls(), 2, "the expired case reaches no version");
-                assert_eq!(
-                    text.ok().as_deref(),
-                    Some(
-                        r#"eval::replay: dir="cases" memory=reset cases=3 judged=2 unreplayable=1"#
-                    )
-                );
+                let text =
+                    replayed.map(|replayed| summary(Path::new("cases"), Memory::Reset, &replayed));
+                let literal =
+                    r#"eval::replay: dir="cases" memory=reset cases=3 judged=2 unreplayable=1"#;
+                assert_eq!(text, Ok(literal.to_owned()));
                 let recording = Recording::default();
                 let silent = directory(&entries, None, Memory::Reset, &recording);
-                assert_eq!(silent.map(|replayed| replayed.judged), Ok(0));
+                let expected = Replayed {
+                    lines: Vec::new(),
+                    cases: 3,
+                    judged: 0,
+                    unreplayable: 1,
+                };
+                assert_eq!(silent, Ok(expected));
                 let calls = [P1, P3].map(|bytes| (vec![bytes.to_vec()], Condition::Reset));
                 assert_eq!(recording.seen(), calls, "a-0 and then c-2");
             }
