@@ -97,6 +97,33 @@ impl Scratch {
         dir
     }
 
+    pub fn image(&mut self, spool: &Path, log: u64, name: &str) -> PathBuf {
+        use std::io::Read;
+        let dir = self.spool(name);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("make the image's directory");
+        let main = fs::read(spool.join("spool.db")).expect("read the spool file");
+        let mut files = vec![("spool.lock", Vec::new()), ("spool.db", main)];
+        match fs::File::open(spool.join("spool.db-wal")) {
+            Ok(found) => {
+                let mut prefix = Vec::new();
+                let read = found.take(log).read_to_end(&mut prefix);
+                read.expect("read the log's prefix");
+                files.push(("spool.db-wal", prefix));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("open the log: {error}"),
+        }
+        for (file, bytes) in files {
+            fs::write(dir.join(file), bytes).expect("write the image's file");
+            fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o600))
+                .expect("set the file's mode");
+        }
+        dir
+    }
+
     pub fn remove(self) {
         for file in self.files.iter().rev() {
             passed_over(fs::remove_file(self.inside(file)), file);

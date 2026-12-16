@@ -3519,6 +3519,18 @@ fn logged_at(
     (dir, log)
 }
 
+fn laid_log((dir, handle): (PathBuf, IntakeSpool)) -> (PathBuf, PathBuf) {
+    handle
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .set_db_config(super::HOLD, true)
+        .expect("keep the layout's commit in the log at close");
+    drop(handle);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    (dir, log)
+}
+
 /// The log's first `length` bytes.
 fn prefix(log: &Path, length: usize) -> Vec<u8> {
     let mut bytes = vec![0; length];
@@ -3782,7 +3794,7 @@ fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes()
     for parent in [None, Some(std::ffi::OsStr::from_bytes(b"\xff"))] {
         let mut case = case("log-room");
         let (dir, log) = match parent {
-            None => logged(&mut case, 1_024, &[arrival("a")]),
+            None => laid_log(paged(&mut case, 1_024)),
             Some(name) => {
                 // A parent whose name holds a byte that is no UTF-8.
                 let parent = case.dir(case.path().join(name));
@@ -3793,7 +3805,7 @@ fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes()
                 let dir = case.dir(parent.join("spool"));
                 case.file(dir.join(super::LOCK_FILE));
                 case.database(dir.join(FILE_NAME));
-                logged_at(paged_at(unlaid_at(dir), 1_024), &[arrival("a")])
+                laid_log(paged_at(unlaid_at(dir), 1_024))
             }
         };
         log_room(&dir, &log);
@@ -3807,6 +3819,9 @@ fn log_room(dir: &Path, log: &Path) {
     let length = |frames: u64| 32 + frames * frame + frame - 1;
     set_len(log, length(INDEX_FRAMES));
     let handle = IntakeSpool::open(dir).expect("a log at the bound opens");
+    handle
+        .append(&source("producer"), &arrival("a"))
+        .expect("append behind the open");
     // A reader's snapshot holds back the checkpoint that would truncate the log, within a short busy timeout.
     handle
         .lock()
@@ -3919,7 +3934,7 @@ fn log_room(dir: &Path, log: &Path) {
 #[test]
 fn a_full_log_is_truncated_and_the_write_goes_through_beside_an_idle_handle() {
     let mut case = case("log-reclaim");
-    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    let (dir, log) = logged(&mut case, 1_024, &[]);
     let frame = 1_024 + 24;
     let full_length = 32 + super::MAX_FRAMES * frame + frame - 1;
     let handle = IntakeSpool::open(&dir).expect("open");
@@ -3932,6 +3947,9 @@ fn a_full_log_is_truncated_and_the_write_goes_through_beside_an_idle_handle() {
         .expect("shorten the busy timeout");
     let name = source("producer");
     let full = tod_core::port_error::PortError::new(PortErrorKind::Unavailable, super::LOG_FULL);
+    handle
+        .append(&name, &arrival("a"))
+        .expect("append behind the open");
     set_len(&log, full_length);
     let reader = other(&dir, Duration::from_secs(5));
     reader.execute_batch("BEGIN").expect("begin a read");
@@ -8690,4 +8708,479 @@ fn a_full_log_write_whose_rollback_fails_answers_log_full_and_closes_the_handle(
     );
     drop(opened);
     case.remove();
+}
+
+/// `two_commits` closes the spool and returns its directory and the log length after delivery `a`, before the
+/// second commit.
+fn two_commits(case: &mut Scratch, ack: bool) -> (PathBuf, u64) {
+    let (dir, mut handle) = spool(case);
+    handle.threshold = u64::MAX;
+    let name = source("producer");
+    handle.append(&name, &arrival("first")).expect("append");
+    {
+        let kept = handle.lock();
+        let connection = kept.as_ref().expect("a live connection");
+        let busy: i64 = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .expect("fold the first delivery into the file");
+        assert_eq!(busy, 0, "the truncating checkpoint completes");
+        connection
+            .set_db_config(super::HOLD, true)
+            .expect("keep the log at close");
+    }
+    handle.append(&name, &arrival("a")).expect("append");
+    let saved = log_length(&dir);
+    if ack {
+        handle.ack(&name, at(BASE + 1)).expect("acknowledge");
+    } else {
+        handle.append(&name, &arrival("b")).expect("append");
+    }
+    assert!(
+        log_length(&dir) > saved,
+        "the second commit stands past the saved length"
+    );
+    drop(handle);
+    (dir, saved)
+}
+
+fn second_commit(ack: bool) -> (Position, Position, Vec<Arrival>) {
+    if ack {
+        (at(BASE + 2), at(BASE + 1), vec![arrival("a")])
+    } else {
+        let deliveries = vec![arrival("first"), arrival("a"), arrival("b")];
+        (at(BASE + 3), at(BASE), deliveries)
+    }
+}
+
+fn account(handle: &IntakeSpool) -> (Position, Position, Vec<Arrival>) {
+    let name = source("producer");
+    let batch = handle.read(&name, Position::START, 8).expect("read");
+    let (last, acked) = (handle.last(&name), handle.acked(&name));
+    (
+        last.expect("last"),
+        acked.expect("acked"),
+        batch.arrivals().to_vec(),
+    )
+}
+
+fn log_length(dir: &Path) -> u64 {
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    std::fs::symlink_metadata(log)
+        .expect("the log stands")
+        .len()
+}
+
+fn files(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    let main = dir.join(FILE_NAME);
+    let log = super::sidecar(&main, "-wal");
+    let read = |path: &Path| std::fs::read(path).expect("read the file");
+    (read(&main), read(&log))
+}
+
+fn synced(handle: &File, dir: &Path) -> (&'static str, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let found = handle.metadata().expect("read the synced file");
+    let log = std::fs::symlink_metadata(super::sidecar(&dir.join(FILE_NAME), "-wal"));
+    let same = |log: &std::fs::Metadata| (log.dev(), log.ino()) == (found.dev(), found.ino());
+    let name = match &log {
+        _ if found.is_dir() => "directory",
+        Ok(log) if same(log) => "log",
+        _ => "another file",
+    };
+    (name, log.map_or(0, |log| log.len()))
+}
+
+fn watched(
+    at: &Path,
+    deny: bool,
+    hook: impl Fn() + Send + 'static,
+) -> Result<Connection, OpenError> {
+    let mut connection = connect(at)?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .expect("set a zero busy timeout");
+    let judge = move |context: AuthContext<'_>| match context.action {
+        AuthAction::Pragma { pragma_name, .. }
+            if pragma_name.eq_ignore_ascii_case("wal_checkpoint") =>
+        {
+            hook();
+            if deny {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        _ => Authorization::Allow,
+    };
+    connection
+        .authorizer(Some(judge))
+        .expect("install the authorizer");
+    Ok(connection)
+}
+
+fn counting(
+    count: &Arc<AtomicU64>,
+    deny: bool,
+) -> impl Fn(&Path) -> Result<Connection, OpenError> + use<> {
+    let count = Arc::clone(count);
+    move |at: &Path| {
+        let seen = Arc::clone(&count);
+        watched(at, deny, move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+}
+
+fn opened_image(ack: bool, shared: bool) {
+    let mut case = case("open-image");
+    let (dir, saved) = two_commits(&mut case, ack);
+    let holder = File::open(&dir).expect("open the spool directory");
+    if shared {
+        holder
+            .try_lock_shared()
+            .expect("hold the directory's lock shared");
+    }
+    let handle = IntakeSpool::open(&dir).expect("open");
+    let image = case.image(&dir, saved, "image");
+    let imaged = IntakeSpool::open(&image).expect("the image opens");
+    let leg = format!("acknowledged {ack}, shared {shared}");
+    assert_eq!(
+        account(&imaged),
+        second_commit(ack),
+        "{leg}: the image holds the second commit"
+    );
+    drop(imaged);
+    assert_eq!(log_length(&dir), 0, "{leg}: the open emptied the log");
+    assert_eq!(
+        account(&handle),
+        second_commit(ack),
+        "{leg}: the handle reads the same rows"
+    );
+    stands(&handle, 5_000, "the open's step");
+    drop((handle, holder));
+    case.remove();
+}
+
+#[test]
+fn an_open_under_the_exclusive_lock_leaves_the_logs_commits_in_the_image() {
+    for ack in [false, true] {
+        opened_image(ack, false);
+    }
+}
+
+#[test]
+fn an_open_under_the_shared_lock_whose_check_passed_leaves_the_logs_commits_in_the_image() {
+    opened_image(false, true);
+}
+
+#[test]
+fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
+    use std::cell::RefCell;
+    for writer in [false, true] {
+        let mut case = case("busy-step");
+        let (dir, _) = two_commits(&mut case, false);
+        let before = files(&dir);
+        let peer = RefCell::new(None);
+        let started = |at: &Path| {
+            let kept = connect(at)?;
+            kept.busy_timeout(Duration::ZERO)
+                .expect("set a zero busy timeout");
+            let other = other(&dir, Duration::ZERO);
+            if writer {
+                other
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .expect("take the write lock");
+            } else {
+                other.execute_batch("BEGIN").expect("begin a read");
+                other
+                    .query_row("SELECT count(*) FROM delivery", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .expect("read at the log's end");
+            }
+            *peer.borrow_mut() = Some(other);
+            Ok(kept)
+        };
+        let refused =
+            IntakeSpool::enter(&dir, started, |at: &Path| File::open(at), &File::sync_all);
+        let leg = if writer {
+            "beside a writer"
+        } else {
+            "beside a reader"
+        };
+        let busy = OpenError::Failed {
+            step: super::EMPTY,
+            code: 5,
+        };
+        assert_eq!(refused.map(drop), Err(busy), "{leg}: the busy answer");
+        let after = files(&dir);
+        assert_eq!(after.1, before.1, "{leg}: the log keeps its bytes");
+        assert_eq!(
+            after.0 == before.0,
+            writer,
+            "{leg}: the file changes beside the reader alone"
+        );
+        drop(peer.take());
+        let handle = IntakeSpool::open(&dir).expect("the next open");
+        assert_eq!(log_length(&dir), 0, "{leg}: the next open empties the log");
+        assert_eq!(
+            account(&handle),
+            second_commit(false),
+            "{leg}: the deliveries read back"
+        );
+        drop(handle);
+        case.remove();
+    }
+}
+
+#[test]
+fn the_step_prepares_no_checkpoint_beside_an_absent_or_an_empty_log_and_syncs_an_empty_log_that_stood()
+ {
+    use std::cell::RefCell;
+    let mut case = case("step-gate");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    assert!(super::absent(&log), "a clean close removes the log");
+    let count = Arc::new(AtomicU64::new(0));
+    let calls = RefCell::new(Vec::new());
+    let sync = |handle: &File| {
+        calls.borrow_mut().push(synced(handle, &dir));
+        handle.sync_all()
+    };
+    let hold = |at: &Path| File::open(at);
+    let opened = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync)
+        .expect("open beside an absent log");
+    assert_eq!(
+        (count.load(Ordering::Relaxed), calls.take()),
+        (0, vec![("directory", 0)]),
+        "beside an absent log: no checkpoint statement, and the directory's sync alone"
+    );
+    drop(opened);
+    assert!(super::absent(&log), "a clean close removes the log");
+    std::fs::write(&log, []).expect("make an empty log");
+    std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("set 0600");
+    let peer = other(&dir, Duration::ZERO);
+    peer.execute_batch("BEGIN IMMEDIATE")
+        .expect("take the write lock");
+    let opened = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync)
+        .expect("open beside an empty log and a held write lock");
+    assert_eq!(
+        (count.load(Ordering::Relaxed), calls.take()),
+        (0, vec![("directory", 0), ("log", 0)]),
+        "beside an empty log that stood: no checkpoint statement, and one sync of the log"
+    );
+    drop((peer, opened));
+    case.remove();
+}
+
+#[test]
+fn a_joining_open_runs_no_step() {
+    use std::cell::RefCell;
+    for appended in [true, false] {
+        let mut case = case("joining-open");
+        let (dir, created) = spool(&mut case);
+        let live = if appended {
+            let name = source("producer");
+            created.append(&name, &arrival("a")).expect("append");
+            created
+        } else {
+            drop(created);
+            IntakeSpool::open(&dir).expect("a first open beside an absent log")
+        };
+        let before = files(&dir);
+        let leg = if appended {
+            "beside a log with bytes"
+        } else {
+            "beside an empty log"
+        };
+        assert_eq!(
+            before.1.is_empty(),
+            !appended,
+            "{leg}: the live handle's log"
+        );
+        let count = Arc::new(AtomicU64::new(0));
+        let calls = RefCell::new(Vec::new());
+        let sync = |handle: &File| {
+            calls.borrow_mut().push(synced(handle, &dir));
+            handle.sync_all()
+        };
+        let hold = |at: &Path| File::open(at);
+        let joined =
+            IntakeSpool::enter(&dir, counting(&count, false), hold, &sync).expect("a joining open");
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "{leg}: no checkpoint statement"
+        );
+        let length = log_length(&dir);
+        assert_eq!(
+            calls.take(),
+            [("directory", length)],
+            "{leg}: the directory's sync alone"
+        );
+        assert_eq!(
+            files(&dir),
+            before,
+            "{leg}: the file and the log keep their bytes"
+        );
+        drop((joined, live));
+        case.remove();
+    }
+}
+
+#[test]
+fn a_denied_checkpoint_refuses_the_open_at_the_step_and_copies_no_frame() {
+    let mut case = case("denied-step");
+    let (dir, _) = two_commits(&mut case, false);
+    let before = files(&dir);
+    let count = Arc::new(AtomicU64::new(0));
+    let hold = |at: &Path| File::open(at);
+    let refused = IntakeSpool::enter(&dir, counting(&count, true), hold, &File::sync_all);
+    let denied = OpenError::Failed {
+        step: super::EMPTY,
+        code: 23,
+    };
+    assert_eq!(
+        (refused.map(drop), count.load(Ordering::Relaxed)),
+        (Err(denied), 1),
+        "the denied statement refuses the open behind one compilation"
+    );
+    assert_eq!(files(&dir), before, "the file and the log keep their bytes");
+    let handle = IntakeSpool::open(&dir).expect("the next open");
+    assert_eq!(log_length(&dir), 0, "the next open empties the log");
+    assert_eq!(
+        account(&handle),
+        second_commit(false),
+        "the deliveries read back"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_the_emptied_log() {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+    for fails in [false, true] {
+        let mut case = case("step-order");
+        let (dir, _) = two_commits(&mut case, false);
+        let found = log_length(&dir);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (seen, at_dir) = (Arc::clone(&events), dir.clone());
+        let hooked = move |at: &Path| {
+            let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
+            watched(at, false, move || {
+                let probe = File::open(&dir).expect("open the spool directory");
+                let event = match probe.try_lock_shared() {
+                    Ok(()) => "checkpoint beside a shared lock",
+                    Err(_) => "checkpoint under the exclusive lock",
+                };
+                let mut seen = seen.lock().expect("the events' lock");
+                seen.push((event, log_length(&dir)));
+            })
+        };
+        let sync = |handle: &File| {
+            let call = synced(handle, &dir);
+            events.lock().expect("the events' lock").push(call);
+            if fails && call.0 == "log" {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            handle.sync_all()
+        };
+        let opened = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync);
+        let record = std::mem::take(&mut *events.lock().expect("the events' lock"));
+        let order = [
+            ("directory", found),
+            ("checkpoint under the exclusive lock", found),
+            ("log", 0),
+        ];
+        assert_eq!(record, order, "failing {fails}: the step's order");
+        if !fails {
+            drop(opened.expect("open"));
+            case.remove();
+            continue;
+        }
+        let failed = OpenError::Failed {
+            step: super::LOG_SYNC,
+            code: 5,
+        };
+        assert_eq!(
+            opened.map(drop),
+            Err(failed),
+            "a failed sync of the log refuses the open"
+        );
+        let calls = RefCell::new(Vec::new());
+        let sync = |handle: &File| {
+            calls.borrow_mut().push(synced(handle, &dir));
+            handle.sync_all()
+        };
+        let handle = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &sync)
+            .expect("the next open");
+        assert_eq!(
+            calls.take(),
+            [("directory", 0), ("log", 0)],
+            "the next open syncs the emptied log that stood"
+        );
+        assert_eq!(
+            account(&handle),
+            second_commit(false),
+            "the deliveries read back"
+        );
+        drop(handle);
+        case.remove();
+    }
+}
+
+#[test]
+fn the_step_refuses_a_log_with_a_second_name_or_a_link_at_the_logs_name() {
+    use std::cell::Cell;
+    for link in [false, true] {
+        let mut case = case("step-entry");
+        let (dir, _) = two_commits(&mut case, false);
+        let main = dir.join(FILE_NAME);
+        let log = super::sidecar(&main, "-wal");
+        let moved = case.file(
+            case.path()
+                .join(if link { "log-moved" } else { "log-linked" }),
+        );
+        let before = std::fs::read(&main).expect("read the file");
+        let count = Arc::new(AtomicU64::new(0));
+        let planted = Cell::new(false);
+        let sync = |handle: &File| {
+            if !planted.replace(true) {
+                if link {
+                    std::fs::rename(&log, &moved)?;
+                    std::os::unix::fs::symlink(&main, &log)?;
+                } else {
+                    std::fs::hard_link(&log, &moved)?;
+                }
+            }
+            handle.sync_all()
+        };
+        let hold = |at: &Path| File::open(at);
+        let refused = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync);
+        let leg = if link {
+            "a link at the log's name"
+        } else {
+            "a second name"
+        };
+        let entry = OpenError::Failed {
+            step: super::LOG,
+            code: 0,
+        };
+        assert_eq!(
+            (refused.map(drop), count.load(Ordering::Relaxed)),
+            (Err(entry), 0),
+            "{leg}: refused at the log's entry with no checkpoint statement"
+        );
+        assert!(planted.get(), "{leg}: the sync planted the entry");
+        assert_eq!(
+            std::fs::read(&main).expect("read the file"),
+            before,
+            "{leg}: the file keeps its bytes"
+        );
+        case.remove();
+    }
 }
