@@ -23,6 +23,10 @@ struct Fault {
     skip: usize,
     cut: usize,
     ahead: bool,
+    /// The process ends ahead of this write, truncation or sync of a store file; 0 ends at none.
+    event: usize,
+    /// When `numbered` is true, the library numbers and logs every such event of the process.
+    numbered: bool,
 }
 
 struct Tools {
@@ -83,6 +87,15 @@ impl Scratch {
                 "SYNCFAULT_SIDE",
                 if fault.ahead { "ahead" } else { "behind" },
             )
+            .env(
+                "SYNCFAULT_EVENTS",
+                if fault.numbered || fault.event > 0 {
+                    "1"
+                } else {
+                    ""
+                },
+            )
+            .env("SYNCFAULT_CUT_EVENT", fault.event.to_string())
             .status()
             .expect("start the workload");
         if status.success() {
@@ -100,6 +113,16 @@ impl Scratch {
         let image = self.dir.join("image");
         let mut placed = BTreeMap::new();
         place(&self.dir.join("shadow"), "1", &image, &mut placed);
+        image
+    }
+
+    /// The image a power loss leaves where, of the pages no sync covered, those of one kind of file reached
+    /// the device and the others did not: the logs as written beside the main files as synced where `logs`
+    /// is true, and the reverse otherwise.
+    fn mixed(&self, name: &str, logs: bool) -> PathBuf {
+        let image = self.dir.join(name);
+        place(&self.dir.join("shadow"), "1", &image, &mut BTreeMap::new());
+        overlay(&self.dir.join("world"), &image, logs);
         image
     }
 
@@ -166,6 +189,209 @@ fn place(shadow: &Path, fid: &str, into: &Path, placed: &mut BTreeMap<String, Pa
                 .expect("set an image file's mode");
             placed.insert((*entry).to_owned(), at);
         }
+    }
+}
+
+/// Copies the live files of one kind over their durable copies in `image`: the logs where `logs` is true,
+/// and otherwise each file that has a log beside it. A log that the live directory no longer holds leaves
+/// the image too.
+fn overlay(live: &Path, image: &Path, logs: bool) {
+    let log = |name: &str| name.ends_with("-wal");
+    for entry in fs::read_dir(image).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if logs && log(&name) && !live.join(&name).exists() {
+            fs::remove_file(entry.path()).expect("remove a log from an image");
+        }
+    }
+    for entry in fs::read_dir(live).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (from, to) = (entry.path(), image.join(&name));
+        if from.is_dir() {
+            if to.is_dir() {
+                overlay(&from, &to, logs);
+            }
+            continue;
+        }
+        let main = !log(&name) && live.join(format!("{name}-wal")).exists();
+        if (logs && log(&name)) || (!logs && main) {
+            fs::copy(&from, &to).expect("copy a live file into an image");
+        }
+    }
+}
+
+/// One write, truncation or sync of a store file, as `events.log` holds it.
+struct Event {
+    number: usize,
+    text: String,
+    step: String,
+    write: bool,
+}
+
+fn events(log: &str, phase: &str) -> Vec<Event> {
+    let mut found = Vec::new();
+    for line in log.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [_, number, kind, name, at, count, step, _] = fields.as_slice() else {
+            panic!("an event reads {line:?}");
+        };
+        if !step.starts_with(phase) {
+            continue;
+        }
+        found.push(Event {
+            number: number.parse().expect("an event's number"),
+            text: format!("{kind} {name} at {at} len {count}"),
+            step: (*step).to_owned(),
+            write: kind.contains("write"),
+        });
+    }
+    found
+}
+
+/// The events ahead of which a run is cut: every truncation and sync, the writes within two events of one or
+/// of the process's end, and of each longer run of writes about `spread` more at even distances.
+fn pick(all: &[Event], spread: usize) -> Vec<usize> {
+    let near = |at: usize| {
+        let (from, to) = (at.saturating_sub(2), (at + 3).min(all.len()));
+        at < 2 || at + 2 >= all.len() || all[from..to].iter().any(|event| !event.write)
+    };
+    let stride = (all.len() / spread.max(1)).max(1);
+    (0..all.len())
+        .filter(|&at| near(at) || at % stride == 0)
+        .collect()
+}
+
+/// One row of the cut sweep: the first process runs with `first`, the second process ends ahead of the
+/// event at `cut` of `all`, or runs to its end where `cut` is `None`, and four images are read.
+fn cut_row(
+    tools: &Tools,
+    setting: &Setting,
+    first: Fault,
+    all: &[Event],
+    cut: Option<usize>,
+) -> String {
+    let one = Scratch::new(tools);
+    let mut trouble = one.work(tools, setting, "first", first);
+    let second = Fault {
+        event: cut.map_or(0, |at| all[at].number),
+        numbered: true,
+        ..Fault::default()
+    };
+    trouble.push_str(&one.work(tools, setting, "second", second));
+    let log = one.read("shadow/sync.log");
+    let failed = log.lines().find(|line| line.ends_with("\tFAIL"));
+    let failed = failed.map_or_else(
+        || "-".to_owned(),
+        |line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            format!("{} {} {} ({})", fields[0], fields[1], fields[3], fields[4])
+        },
+    );
+    let acks = one.read("acks");
+    let refused = acks.lines().find(|line| line.contains("\tERR\t"));
+    let refused = refused.map_or_else(|| "-".to_owned(), |line| line.replace('\t', " "));
+    let acked = acks
+        .lines()
+        .filter(|line| line.contains("\tput\t") && line.contains("\tOK\t"))
+        .count();
+    let synced = one.image();
+    let logs = one.mixed("image-logs", true);
+    let mains = one.mixed("image-mains", false);
+    let answers =
+        [synced, logs, mains, one.dir.join("world")].map(|image| one.check(tools, setting, &image));
+    let _ = fs::remove_dir_all(&one.dir);
+    let at = cut.map_or_else(
+        || "end\t-\t-".to_owned(),
+        |at| format!("{}\t{}\t{}", all[at].number, all[at].text, all[at].step),
+    );
+    let Setting {
+        store,
+        data,
+        names,
+        exit,
+        ..
+    } = setting;
+    format!(
+        "{store}\t{data}\t{names}\t{exit}\t{failed}\t{refused}\t{at}\t{acked}\t{}\t{trouble}",
+        answers.join("\t")
+    )
+}
+
+/// The cut sweep. For each setting and each failed sync call of the first process, none among them, the
+/// second process ends ahead of each picked write, truncation and sync of a store file.
+fn cuts(tools: &Tools, settings: &[Setting], fails: &[usize], spread: usize) -> ExitCode {
+    println!(
+        "store\tdata\tnames\texit\tfailed call of the first process\tfirst error\tcut ahead of event\tevent\tstep\tacked\tsynced only\tlogs as written\tmain files as written\tall as written\tharness"
+    );
+    let mut cases = Vec::new();
+    for setting in settings {
+        let probe = Scratch::new(tools);
+        probe.work(tools, setting, "first", Fault::default());
+        let calls = probe.read("shadow/sync.log").lines().count();
+        let _ = fs::remove_dir_all(&probe.dir);
+        let chosen: Vec<usize> = if fails.is_empty() {
+            (0..=calls).collect()
+        } else {
+            fails.to_vec()
+        };
+        for fail in chosen {
+            let first = Fault {
+                fail,
+                ..Fault::default()
+            };
+            let probe = Scratch::new(tools);
+            probe.work(tools, setting, "first", first);
+            let numbered = Fault {
+                numbered: true,
+                ..Fault::default()
+            };
+            probe.work(tools, setting, "second", numbered);
+            let all = std::sync::Arc::new(events(&probe.read("shadow/events.log"), "second"));
+            let _ = fs::remove_dir_all(&probe.dir);
+            cases.push((setting.clone(), first, std::sync::Arc::clone(&all), None));
+            for at in pick(&all, spread) {
+                cases.push((
+                    setting.clone(),
+                    first,
+                    std::sync::Arc::clone(&all),
+                    Some(at),
+                ));
+            }
+        }
+    }
+    let (next, lines) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
+    let workers = std::thread::available_parallelism().map_or(4, |count| count.get().min(16));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((setting, first, all, cut)) = cases.get(at) else {
+                        break;
+                    };
+                    let line = cut_row(tools, setting, *first, all, *cut);
+                    lines.lock().expect("the lines' lock").insert(at, line);
+                }
+            });
+        }
+    });
+    let lines = lines.into_inner().expect("the lines' lock");
+    for line in lines.values() {
+        println!("{line}");
+    }
+    let _ = fs::remove_dir_all(&tools.base);
+    let lost = lines.values().filter(|line| line.contains("LOST")).count();
+    let broken = lines
+        .values()
+        .filter(|line| line.contains("HARNESS"))
+        .count();
+    eprintln!(
+        "{} rows, {lost} with an acknowledged write absent in an image, {broken} with a harness error",
+        lines.len()
+    );
+    if broken == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -340,6 +566,13 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             }
         }
+    }
+    if args.contains(&"--events") {
+        // `--fail` then takes a list of the first process's sync calls, 0 for none; by default every call.
+        let fails = option(args, "--fail", &[]);
+        let fails: Vec<usize> = fails.iter().filter_map(|text| text.parse().ok()).collect();
+        let spread = option(args, "--spread", &["40"])[0].parse().unwrap_or(40);
+        return cuts(&tools, &settings, &fails, spread);
     }
     println!(
         "store\tdata\tnames\texit\tshape\tn\tfailed call\tstep\tanswer at the fault\tacked before\tacked after\tlive\tpower1\tpower2\tharness"

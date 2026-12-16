@@ -30,6 +30,11 @@
 //! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. The
 //! stopped thread removes `hold.arm`, writes `hold.reached` and goes on once `hold.release` stands.
 //!
+//! With `SYNCFAULT_EVENTS` set, the library numbers every write, truncation and sync of a tracked file from 1
+//! in each process, ahead of the call, and `events.log` of the shadow directory holds one line for each. The
+//! process ends ahead of the event numbered by `SYNCFAULT_CUT_EVENT`, so the shadow directory and the live
+//! files hold the two ends of what a power loss at that instant leaves.
+//!
 //! The state lives in files, so a later process on the same shadow directory continues from it. The
 //! tracking covers `write`, `pwrite`, `ftruncate`, `fallocate` and `posix_fallocate`. A bookkeeping error
 //! aborts the process with its message.
@@ -67,6 +72,10 @@ struct Config {
     cut: usize,
     /// When `ahead` is true, the process ends before call `cut` runs.
     ahead: bool,
+    /// When `events` is true, every write, truncation and sync of a tracked file is numbered and logged.
+    events: bool,
+    /// The number of the event ahead of which the process ends; 0 ends at none.
+    cut_event: usize,
     /// When set, `around` disables failure injection. Its programs bracket call `fail`, which returns the
     /// kernel's result when `kernel` is true and 0 otherwise.
     around: Option<(PathBuf, PathBuf)>,
@@ -79,6 +88,7 @@ struct Config {
 static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+static EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// While `BUSY` is true, this thread forwards bookkeeping calls to the next symbol definition.
@@ -102,6 +112,8 @@ fn load() -> Option<Config> {
         skip: text("SYNCFAULT_SKIP").parse().unwrap_or(0),
         cut: text("SYNCFAULT_CUT").parse().unwrap_or(0),
         ahead: text("SYNCFAULT_SIDE") == "ahead",
+        events: !text("SYNCFAULT_EVENTS").is_empty(),
+        cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
         around: std::env::var_os("SYNCFAULT_BEFORE")
             .zip(std::env::var_os("SYNCFAULT_AFTER"))
             .map(|(before, after)| (PathBuf::from(before), PathBuf::from(after))),
@@ -316,7 +328,30 @@ fn descriptor_name(fd: c_int) -> String {
     )
 }
 
+/// Numbers one write, truncation or sync of a tracked file ahead of the call and logs it. The process ends
+/// here where the event is the one `SYNCFAULT_CUT_EVENT` numbers.
+fn event(fd: c_int, kind: &str, at: i64, count: u64) {
+    track(|config| {
+        if !config.events || !matches!(config.fid_of_fd(fd), Some((_, false))) {
+            return;
+        }
+        let number = EVENTS.fetch_add(1, Ordering::SeqCst) + 1;
+        let cut = number == config.cut_event;
+        let (name, step) = (descriptor_name(fd), config.step());
+        let mark = if cut { "CUT" } else { "-" };
+        let own = std::process::id();
+        config.append(
+            "events.log",
+            &format!("{own}\t{number}\t{kind}\t{name}\t{at}\t{count}\t{step}\t{mark}\n"),
+        );
+        if cut {
+            unsafe { libc::_exit(0) };
+        }
+    });
+}
+
 fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_int {
+    event(fd, kind, 0, 0);
     let tracked = track(|config| {
         let (fid, dir) = config.fid_of_fd(fd)?;
         let number = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
@@ -502,6 +537,7 @@ type Truncate = unsafe extern "C" fn(c_int, off_t) -> c_int;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: size_t) -> ssize_t {
+    event(fd, "write", -1, count as u64);
     let done = {
         let call = real!("write", WriteFn);
         unsafe { call(fd, buffer, count) }
@@ -527,6 +563,7 @@ pub unsafe extern "C" fn pwrite(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "copy");
+    event(fd, "pwrite", at, count as u64);
     wrote_at(
         {
             let call = real!("pwrite", WriteAt);
@@ -545,6 +582,7 @@ pub unsafe extern "C" fn pwrite64(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "copy");
+    event(fd, "pwrite", at, count as u64);
     wrote_at(
         {
             let call = real!("pwrite64", WriteAt);
@@ -600,6 +638,7 @@ fn bracketed(fd: c_int, call: impl FnOnce() -> c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
+    event(fd, "ftruncate", length, 0);
     truncated(
         bracketed(fd, || {
             let call = real!("ftruncate", Truncate);
@@ -612,6 +651,7 @@ pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
+    event(fd, "ftruncate", length, 0);
     truncated(
         bracketed(fd, || {
             let call = real!("ftruncate64", Truncate);

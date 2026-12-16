@@ -776,6 +776,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                         .env("SYNCFAULT_FAIL", "0")
                         .env("SYNCFAULT_SKIP", "0")
                         .env("SYNCFAULT_CUT", "0")
+                        .env("SYNCFAULT_CUT_EVENT", "0")
                         .spawn()
                         .expect("start the second process");
                 let child = reader.insert(child);
