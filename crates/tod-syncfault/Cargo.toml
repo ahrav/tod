@@ -20,8 +20,17 @@ name = "tod-syncfault"
 path = "src/main.rs"
 test = false
 
+# The binary `tod`, built from the binary crate's own `main.rs`: a test of this package takes the path of
+# a binary of its own package alone, and the cases run the operator's commands under the library.
+[[bin]]
+name = "tod-under-syncfault"
+path = "../tod/src/main.rs"
+test = false
+
 [dependencies]
 libc = { version = "0.2.191", default-features = false }
+rusqlite.workspace = true
+tod = { path = "../tod" }
 tod-blob-fs = { path = "../tod-blob-fs" }
 tod-core = { path = "../tod-core" }
 tod-destination-file = { path = "../tod-destination-file" }

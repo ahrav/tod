@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod race;
+mod root;
 mod sweep;
 mod work;
 
@@ -27,11 +28,19 @@ fn main() -> ExitCode {
             sweep::image_of(&PathBuf::from(dir), kind, &PathBuf::from(into));
             ExitCode::SUCCESS
         }
+        ["root", dir] => {
+            root::make(&PathBuf::from(dir));
+            ExitCode::SUCCESS
+        }
+        ["dump", dir] => {
+            root::dump(&PathBuf::from(dir));
+            ExitCode::SUCCESS
+        }
         ["sweep", rest @ ..] => sweep::run(rest),
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault scratch DIR | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
+                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
             );
             ExitCode::from(2)
         }
