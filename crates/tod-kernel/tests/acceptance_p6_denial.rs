@@ -735,10 +735,17 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     assert!(again >= 2, "{at}: {rule}: {moved}: {gets:?}");
     let still: fn() -> Hook = || Box::new(|| {});
     let bump = || row.peer(vec![unchanged.clone()]);
-    let moves = (0..8).flat_map(|_| [(key.clone(), bump()), (key.clone(), still())]);
-    let rule = "under the store's pause, a chain row that moves in each of the kernel's 8 plans";
-    let contended = Err(KernelError::Contended);
-    row.assert_read_across(rule, moves.collect(), lease.task, &asked, contended);
+    for (bumps, answer) in [
+        (7, Ok(pause_of(ScopeId::STORE))),
+        (8, Err(KernelError::Contended)),
+    ] {
+        let version = row.rig.row(&key).version();
+        let moves = (0..bumps).flat_map(|_| [(key.clone(), bump()), (key.clone(), still())]);
+        let rule =
+            format!("under the store's pause, the ancestor moves in the first {bumps} plans");
+        row.assert_read_across(&rule, moves.collect(), lease.task, &asked, answer);
+        assert_eq!(row.rig.row(&key).version(), version + bumps, "{at}: {rule}");
+    }
     placement(ScopeId::STORE);
     let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
                 then each again";
