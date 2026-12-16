@@ -21,8 +21,51 @@ fn report_lines(stdout: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn replays_alone(case: &str, oracle: Oracle) -> tod_sim::report::Report {
+    assert!(
+        !cases::all()
+            .iter()
+            .any(|registered| registered.name == case)
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+        .args(["--seed", "0", "--case", case])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = String::from_utf8(output.stdout).unwrap();
+    let registered = tod_sim::replay_cases::CASES
+        .iter()
+        .find(|entry| entry.name == case)
+        .unwrap();
+    let expected = (registered.run)(0, oracle);
+    assert_eq!(line, format!("{}\n", expected.line()));
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(
+        line.starts_with(&format!("tod-sim case={case} seed=0 ")),
+        "{line}"
+    );
+    assert!(line.contains(" verdict=pass "), "{line}");
+    expected
+}
+
 #[test]
 fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
+    let words = replays_alone(
+        "acceptance::p10::every_word_at_once_passes_the_whole_oracle",
+        Oracle::On,
+    );
+    assert_eq!(words.failure, None);
+    let edited = replays_alone(
+        "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause",
+        Oracle::Off,
+    );
+    assert_eq!(edited.witnesses.get("edits.rejected"), Some(&17));
     for case in [
         "acceptance::p10::every_word_at_once_passes_the_whole_oracle",
         "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause",
@@ -49,7 +92,7 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
         let expected = (registered.run)(0, Oracle::On);
         assert_eq!(line, format!("{}\n", expected.line()));
         if case.ends_with("each_edited_value_is_rejected_by_exactly_its_clause") {
-            assert_eq!(expected.witnesses.get("edits.rejected"), Some(&15));
+            assert_eq!(expected.witnesses.get("edits.rejected"), Some(&17));
         }
         assert_eq!(line.lines().count(), 1, "{line}");
         assert!(
@@ -61,6 +104,17 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
 }
 
 #[test]
+fn the_binary_replays_the_planted_control_of_invariant_11_where_its_name_is_given() {
+    let planted = replays_alone(
+        "sim::i11::a_writer_that_records_no_cause_is_rejected",
+        Oracle::Off,
+    );
+    assert_eq!(planted.failure, None);
+    let judged = planted.premises.get("fact_paths");
+    assert!(judged.is_some_and(|count| *count > 0), "{judged:?}");
+}
+
+#[test]
 fn the_binary_runs_its_listed_cases_alone_where_no_case_is_named() {
     let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
         .args(["--seed", "0"])
@@ -68,14 +122,24 @@ fn the_binary_runs_its_listed_cases_alone_where_no_case_is_named() {
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
+        "{}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let listed: Vec<String> = cases::all()
         .iter()
         .map(|case| (case.run)(0, Oracle::On).line())
         .collect();
-    assert_eq!(report_lines(&output.stdout), listed);
+    let lines = report_lines(&output.stdout);
+    let first = "tod-sim case=sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task seed=0 ";
+    let planted = "tod-sim case=sim::i11::a_writer_that_records_no_cause_is_rejected ";
+    assert_eq!(
+        lines.iter().filter(|line| line.starts_with(first)).count(),
+        1
+    );
+    assert!(!lines.iter().any(|line| line.starts_with(planted)));
+    assert_eq!(lines, listed);
 }
 
 #[test]

@@ -12,6 +12,10 @@
 //! `ATTEMPTS` counts every plan of one transaction.
 //! A failure the verb cannot store as an outcome ends it with an error.
 //! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
+//! `docs/decisions/205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md` specifies the trace
+//! entries of the causal path. `bind` writes the task's first trace entry in the commit that creates the task.
+//! The commit that stores an operation's outcome writes the receipt or error trace entry. If the outcome commit
+//! settles an open attempt, the same commit also writes the attempt's trace entry.
 //! `intake` returns every chunk it knows was committed.
 //!
 //! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
@@ -39,6 +43,7 @@ use tod_core::records::{
 use tod_core::trace::TraceError;
 
 mod context;
+mod entries;
 mod gate;
 mod intake;
 mod leases;
@@ -226,7 +231,8 @@ impl<S> From<machines::Refused<S>> for KernelError {
     }
 }
 
-/// A failed store read, blob call, intake acknowledgement or destination lookup returns `Unavailable`.
+/// A failed store read, blob call, intake acknowledgement, destination lookup or reading of the store's clock
+/// returns `Unavailable`.
 fn unavailable(_: PortError) -> KernelError {
     KernelError::Unavailable
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::engine::{panic_text, run};
 use crate::faults::Profile;
 use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
+use crate::plan_waits::EFFECTS_ONLY;
 use crate::report::{Case, Failure, FailureId, Oracle, Report};
 use crate::roles::Role;
 use crate::roles::intake::Probe;
@@ -23,6 +24,7 @@ pub const I2_SHAPE: Shape = Shape {
     goal_pair: true,
     cancel: true,
     probe: false,
+    waits: EFFECTS_ONLY,
     profile: Profile {
         episodes: &[1, 3, 4],
         drawn_crashes: true,
@@ -33,7 +35,7 @@ pub const I2_SHAPE: Shape = Shape {
 /// The scenario of `plan`: each slot holds one role, which at each step draws the order of its pump, host and
 /// run steps over one source and two destinations. Where `shape.probe` holds, one more slot behind the plan's
 /// slots probes the source's intake health, as the `burst` scenario's probe slot does.
-fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
+pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     let plan = Arc::new(plan.clone());
     let slot = |slot: Slot| -> Vec<Box<dyn Role>> { vec![Box::new(slot)] };
     let source = FixtureSource {
@@ -47,7 +49,7 @@ fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
             .map(slot)
             .chain(shape.probe.then(probe))
             .collect(),
-        decisions: Vec::new(),
+        decisions: plan.decisions(),
         fixture: Fixture {
             sources: vec![source],
             destinations: (0..DESTINATIONS.len()).map(destination).collect(),

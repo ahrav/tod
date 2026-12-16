@@ -530,6 +530,9 @@ impl ScriptedPeer for PanicsOnReply {
     }
 }
 
+/// The panic test expects the caught payload to equal the `assert!` message from `PanicsOnReply::next`.
+const PLACED_PANIC: &str = "the peer panics on its first reply";
+
 fn limits(turns: u32, deadline_ms: u64, page: u64) -> RunLimits {
     let page = PageLimit::new(usize::try_from(page).unwrap()).unwrap();
     RunLimits::new(turns, deadline_ms, page)
@@ -3562,6 +3565,16 @@ mod acceptance {
                 fx.start();
                 let caught = catch_unwind(AssertUnwindSafe(|| fx.worker.pass()));
                 assert!(caught.is_err(), "the peer's panic crosses the pass");
+                let payload = caught.expect_err("the pass panicked");
+                let text = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+                assert_eq!(
+                    text,
+                    Some(PLACED_PANIC),
+                    "the panic that crosses the pass is the one the peer raises"
+                );
                 let (run, log) = (fx.run(), fx.log());
                 assert_eq!(fx.stops(), 0, "the caught panic stopped nothing");
                 if drops {
