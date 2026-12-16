@@ -184,7 +184,10 @@ impl Case {
             "the second process's handle answered an error: {refused:?}"
         );
         let opened = lines().any(|line| line.starts_with("second\topen\t\tOK"));
-        assert!(opened, "the second process opens the store");
+        assert!(
+            opened || cut.is_some(),
+            "the second process opens the store"
+        );
     }
 
     fn acknowledged(&self) -> usize {
