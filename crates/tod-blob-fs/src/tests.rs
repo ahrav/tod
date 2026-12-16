@@ -744,7 +744,11 @@ fn put_over_a_misindexed_row(
     let fault = store
         .fault()
         .expect("the failed check quarantines the handle");
-    assert_eq!(fault.step, "check the written payload", "{fault}");
+    assert_eq!(
+        (fault.step, fault.class, fault.code),
+        ("check the written payload", crate::ErrorClass::Other, 0),
+        "{fault}"
+    );
     {
         let state = store.lock();
         let connection = &state.open[&at].connection;
@@ -752,6 +756,11 @@ fn put_over_a_misindexed_row(
             (connection.total_changes(), connection.is_autocommit()),
             (before, true),
             "the put changed no row, inside its transaction or behind it, and ended its transaction"
+        );
+        let installed = connection.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH);
+        assert!(
+            length_limit.is_none_or(|limit| installed == Ok(limit)),
+            "the adopted connection keeps its length limit: {installed:?}"
         );
     }
     let row: (Vec<u8>, Vec<u8>) = open_file(&path)
@@ -951,14 +960,21 @@ fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
         let _: i64 = connection
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
             .expect("load the schema while the table's text fits the length limit");
-        for (limit, value) in [
+        let limits = [
             (Limit::SQLITE_LIMIT_EXPR_DEPTH, 6),
             (Limit::SQLITE_LIMIT_FUNCTION_ARG, 1),
             (Limit::SQLITE_LIMIT_SQL_LENGTH, length),
-        ] {
+        ];
+        for (limit, value) in limits {
             connection.set_limit(limit, value).expect("lower a limit");
         }
         store.adopt(at, connection).expect("adopt the connection");
+        let installed = || {
+            let state = store.lock();
+            limits.map(|(limit, _)| state.open[&at].connection.limit(limit))
+        };
+        let lowered = limits.map(|(_, value)| Ok(value));
+        assert_eq!(installed(), lowered, "{length}: adoption keeps the limits");
         assert_eq!(store.put(at, payload), Ok(hash), "{length}: a repeat");
         assert_eq!(store.get(at, &hash), Ok(Some(payload.to_vec())), "{length}");
         if writes_new {
@@ -975,6 +991,7 @@ fn a_put_runs_on_an_adopted_connection_at_the_least_limits() {
                 .expect_err("the upsert's text passes 85 bytes");
             assert_eq!((refused.kind(), refused.detail()), REFUSED_AT_THE_WRITE);
         }
+        assert_eq!(installed(), lowered, "{length}: the leg keeps the limits");
         assert_eq!(store.fault(), None, "{length}");
         drop(store);
         dir.finish();
