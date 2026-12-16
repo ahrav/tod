@@ -713,6 +713,7 @@ fn misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {
 }
 
 const NAMED: &[u8] = b"named payload";
+const TWIN: &[u8] = b"twin payload";
 const MISMATCH: (PortErrorKind, &str) = (
     PortErrorKind::Refused,
     "the stored bytes do not match their hash",
@@ -722,14 +723,35 @@ fn put_over_a_misindexed_row(
     name: &str,
     (key, bytes): (&ContentHash, &[u8]),
     length_limit: Option<i32>,
+    twin: bool,
     expected_get: Result<Option<&[u8]>, (PortErrorKind, &str)>,
 ) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     let at = compartment(66);
     let (dir, root) = stored(name, at, NAMED);
     let path = open(&root).path(at);
-    let id = misindex(&path, NAMED, key, bytes);
+    let named = ContentHash::of(NAMED);
+    if twin {
+        assert_eq!(open(&root).put(at, TWIN), Ok(ContentHash::of(TWIN)));
+    }
+    let mut rows = vec![(misindex(&path, NAMED, key, bytes), key, bytes)];
+    if twin {
+        rows.push((misindex(&path, TWIN, &named, NAMED), &named, NAMED));
+    }
     let store = open(&root);
-    let connection = open_file(&path).expect("open the file");
+    let mut connection = open_file(&path).expect("open the file");
+    let operations = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&operations);
+    connection
+        .progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                false
+            }),
+        )
+        .expect("count the connection's engine operations");
     if let Some(limit) = length_limit {
         connection
             .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)
@@ -749,6 +771,43 @@ fn put_over_a_misindexed_row(
         ("check the written payload", crate::ErrorClass::Other, 0),
         "{fault}"
     );
+    let ran = operations.load(Ordering::SeqCst);
+    let later = store
+        .put(at, NAMED)
+        .expect_err("a quarantined handle puts nothing");
+    assert_eq!(
+        (
+            later.kind(),
+            later.detail(),
+            operations.load(Ordering::SeqCst)
+        ),
+        (
+            PortErrorKind::Unavailable,
+            &*format!("the handle is quarantined by its first fault: {fault}"),
+            ran
+        ),
+        "the later put ends ahead of the engine"
+    );
+    let over_the_limit = (
+        PortErrorKind::Refused,
+        "read the payload failed: other error, code 18",
+    );
+    let adopted_get = length_limit.map_or(expected_get, |_| Err(over_the_limit));
+    for (handle, expected) in [(&store, adopted_get), (&open(&root), expected_get)] {
+        assert_eq!(
+            handle
+                .get(at, &named)
+                .as_ref()
+                .map(Option::as_deref)
+                .map_err(|error| (error.kind(), error.detail())),
+            expected,
+            "a get reads the row the index names and checks its bytes against the key"
+        );
+    }
+    assert!(
+        operations.load(Ordering::SeqCst) > ran,
+        "the quarantined handle's get ran on the counted connection"
+    );
     {
         let state = store.lock();
         let connection = &state.open[&at].connection;
@@ -763,26 +822,19 @@ fn put_over_a_misindexed_row(
             "the adopted connection keeps its length limit: {installed:?}"
         );
     }
-    let row: (Vec<u8>, Vec<u8>) = open_file(&path)
-        .expect("open the file")
-        .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .expect("read the row by its id");
-    assert_eq!(
-        row,
-        (key.as_bytes().to_vec(), bytes.to_vec()),
-        "the row the index names keeps its hash and its bytes"
-    );
-    let answer = open(&root).get(at, &ContentHash::of(NAMED));
-    assert_eq!(
-        answer
-            .as_ref()
-            .map(Option::as_deref)
-            .map_err(|error| (error.kind(), error.detail())),
-        expected_get,
-        "a get reads the row the index names and checks its bytes against the key"
-    );
+    for (id, key, bytes) in rows {
+        let row: (Vec<u8>, Vec<u8>) = open_file(&path)
+            .expect("open the file")
+            .query_row("SELECT hash, data FROM blob WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("read the row by its id");
+        assert_eq!(
+            row,
+            (key.as_bytes().to_vec(), bytes.to_vec()),
+            "row {id} keeps its hash and its bytes"
+        );
+    }
     drop(store);
     dir.finish();
 }
@@ -794,6 +846,19 @@ fn a_put_over_a_hash_index_that_names_another_payloads_row_fails_and_keeps_that_
         "a_put_over_another_payloads_row",
         (&ContentHash::of(other), other),
         None,
+        false,
+        Err(MISMATCH),
+    );
+}
+
+#[test]
+fn a_put_over_a_hash_index_that_names_another_row_fails_beside_a_row_that_stores_its_hash() {
+    let other = b"other payload";
+    put_over_a_misindexed_row(
+        "a_put_beside_a_row_that_stores_its_hash",
+        (&ContentHash::of(other), other),
+        None,
+        true,
         Err(MISMATCH),
     );
 }
@@ -804,6 +869,7 @@ fn a_put_over_a_hash_index_that_names_its_bytes_under_another_hash_fails_and_kee
         "a_put_over_its_bytes_under_another_hash",
         (&ContentHash::of(b"other payload"), NAMED),
         None,
+        false,
         Ok(Some(NAMED)),
     );
 }
@@ -815,6 +881,7 @@ fn a_put_over_a_hash_index_that_names_a_row_past_the_length_limit_fails_and_keep
         "a_put_over_a_row_past_the_length_limit",
         (&ContentHash::of(&large), &large),
         Some(1000),
+        false,
         Err(MISMATCH),
     );
 }
@@ -962,6 +1029,56 @@ fn a_put_over_a_misindexed_row_whose_hash_cell_passes_the_length_limit_is_refuse
         ),
         None,
     );
+}
+
+#[test]
+fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let at = compartment(69);
+    let (dir, root) = stored("a_put_that_loses_a_race", at, b"stored");
+    let store = open(&root);
+    let path = store.path(at);
+    let hash = ContentHash::of(NAMED);
+    let rival = open_file(&path).expect("open the file for the rival");
+    let armed = Arc::new(AtomicBool::new(false));
+    let begins = Arc::clone(&armed);
+    let mut connection = open_file(&path).expect("open the file");
+    connection
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            let begin = TransactionOperation::Begin;
+            if matches!(context.action, AuthAction::Transaction { operation } if operation == begin)
+                && begins.swap(false, Ordering::SeqCst)
+            {
+                rival
+                    .execute(
+                        "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+                        rusqlite::params![&hash.as_bytes()[..], NAMED],
+                    )
+                    .expect("the rival stores the payload behind the put's probe");
+            }
+            Authorization::Allow
+        }))
+        .expect("install the authorizer");
+    store.adopt(at, connection).expect("adopt the connection");
+    let changes = || {
+        let state = store.lock();
+        let connection = &state.open[&at].connection;
+        (connection.total_changes(), connection.is_autocommit())
+    };
+    let before = changes();
+    armed.store(true, Ordering::SeqCst);
+    assert_eq!(store.put(at, NAMED), Ok(hash));
+    assert_eq!(
+        (armed.load(Ordering::SeqCst), changes()),
+        (false, before),
+        "the rival stored the payload between the probe and the write lock, and the upsert changed no row"
+    );
+    assert_eq!(store.get(at, &hash), Ok(Some(NAMED.to_vec())));
+    assert_eq!(store.fault(), None);
+    drop(store);
+    dir.finish();
 }
 
 #[test]
