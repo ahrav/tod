@@ -155,24 +155,21 @@ mod fixture {
 }
 
 mod versions {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     use tod_sim::eval::case::{Pinned, Verdict};
     use tod_sim::eval::version::{Condition, Design, Scripted, Version};
 
     #[derive(Default)]
-    pub struct Counting {
-        calls: Cell<u32>,
-        conditions: RefCell<Vec<Condition>>,
-    }
+    pub struct Counting(RefCell<Vec<Condition>>);
 
     impl Counting {
-        pub fn calls(&self) -> u32 {
-            self.calls.get()
+        pub fn calls(&self) -> usize {
+            self.0.borrow().len()
         }
 
         pub fn conditions(&self) -> Vec<Condition> {
-            self.conditions.borrow().clone()
+            self.0.borrow().clone()
         }
     }
 
@@ -182,8 +179,7 @@ mod versions {
         }
 
         fn attempt(&self, _: &Pinned, memory: &Condition) -> Option<Verdict> {
-            self.calls.set(self.calls.get() + 1);
-            self.conditions.borrow_mut().push(memory.clone());
+            self.0.borrow_mut().push(memory.clone());
             Some(Verdict::New)
         }
     }
@@ -223,28 +219,30 @@ mod versions {
 mod hand {
     use tod_sim::eval::case::{CaseSet, Label, Split, Verdict};
     use tod_sim::eval::interval::RESAMPLES;
-    use tod_sim::eval::report::{ATTEMPTS, Design, Outcomes, Report, SCORER, assemble};
+    use tod_sim::eval::report::{ATTEMPTS, Arm, Design, Outcomes, Report, SCORER, assemble};
     use tod_sim::eval::version::{Scripted, Version};
 
     use crate::fixture::{recorded, word};
-    use crate::t9::DEV_THRESHOLD;
+    use crate::t9::{CURRENT, DEV_THRESHOLD};
 
-    pub fn breached(id: &str, arm: usize, said: Option<Verdict>) -> (CaseSet, Report) {
+    pub fn breached(edits: &[(&str, Arm, Option<Verdict>)]) -> (CaseSet, Report) {
         let set = recorded();
-        let mut found = false;
+        let mut found = 0;
         let mut outcomes: Vec<Option<Outcomes>> = Vec::new();
         for case in set.cases() {
             let right = Some(word(case.label()));
             let wrong = case.split() == Split::Dev && case.label() == Label::Duplicate;
             let candidate = if wrong { Some(Verdict::New) } else { right };
             let mut stated = [right, candidate, None, right, case.verdict()];
-            if case.id().as_str() == id {
-                stated[arm] = said;
-                found = true;
+            for (id, arm, said) in edits {
+                if case.id().as_str() == *id {
+                    stated[*arm as usize] = *said;
+                    found += 1;
+                }
             }
             outcomes.push(Some(stated));
         }
-        assert!(found, "{id} is a case of the fixture");
+        assert_eq!(found, edits.len(), "each edit names a case of the fixture");
         let design = Design {
             cases: set.digest(),
             scorer: SCORER,
@@ -252,7 +250,7 @@ mod hand {
             seed: 0,
             resamples: RESAMPLES,
             thresholds: DEV_THRESHOLD,
-            current: Scripted::MatchKnown.design(),
+            current: CURRENT.design(),
             candidate: Scripted::IgnoreKnown.design(),
         };
         let made = assemble(&set, design, &outcomes);
@@ -268,13 +266,28 @@ mod t9 {
 
     pub const DEV_THRESHOLD: [Option<u32>; 3] = [Some(250_000), None, None];
 
+    pub const CURRENT: Scripted = Scripted::MatchKnown;
+
+    pub const REGRESSED: [&str; 10] = [
+        "regressed case=alder-01 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-02 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-03 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-04 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-05 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-06 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-07 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-08 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-09 expected=repeat current=repeat candidate=new",
+        "regressed case=alder-10 expected=repeat current=repeat candidate=new",
+    ];
+
     pub fn read(
         set: &CaseSet,
         seed: u64,
         thresholds: [Option<u32>; 3],
         candidate: &dyn Version,
     ) -> String {
-        let made = report(set, seed, thresholds, &Scripted::MatchKnown, candidate);
+        let made = report(set, seed, thresholds, &CURRENT, candidate);
         text(&made.expect("a report"))
     }
 
@@ -314,12 +327,6 @@ mod t9 {
         ];
         assert_eq!(lines.len(), 31);
         lines.into_iter().map(|line| format!("{line}\n")).collect()
-    }
-
-    pub fn regressed() -> Vec<String> {
-        let line =
-            |n| format!("regressed case=alder-{n:02} expected=repeat current=repeat candidate=new");
-        (1..=10).map(line).collect()
     }
 
     pub fn starting<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
@@ -396,7 +403,8 @@ mod acceptance {
             use tod_sim::eval::version::{Condition, Scripted};
 
             use crate::fixture::{as_recorded, built, digest, kept, recorded};
-            use crate::t9::{DEV_THRESHOLD, read, regressed, starting, whole};
+            use crate::t9::{CURRENT, DEV_THRESHOLD, REGRESSED, read, starting, whole};
+            use crate::versions::WrongOnAlder11;
 
             fn t9(seed: u64, thresholds: [Option<u32>; 3]) -> String {
                 read(&recorded(), seed, thresholds, &Scripted::IgnoreKnown)
@@ -406,37 +414,6 @@ mod acceptance {
             fn the_whole_report_at_seed_0_reads_31_literal_lines() {
                 let expected = whole(&digest(&built(as_recorded, kept)));
                 assert_eq!(t9(0, DEV_THRESHOLD), expected);
-            }
-
-            #[test]
-            fn the_summary_names_the_one_change_and_the_ten_regressions_of_dev() {
-                let rendered = t9(0, [None; 3]);
-                let summary: Vec<&str> = rendered.lines().take(19).collect();
-                assert_eq!(summary[0], "report valid=yes usable=yes change=controlled");
-                assert_eq!(
-                    summary[4],
-                    "change field=rule from=match-known to=ignore-known"
-                );
-                assert_eq!(summary[6], "paired split=dev wins=0 losses=10 pairs=20");
-                assert_eq!(summary[7..17], regressed());
-                assert_eq!(
-                    summary[17],
-                    "paired split=holdout wins=0 losses=10 pairs=20"
-                );
-                assert!(
-                    summary[18].starts_with("split name=dev "),
-                    "{}",
-                    summary[18]
-                );
-                assert!(starting(&rendered, "recovered ").is_empty());
-                assert_eq!(
-                    starting(&rendered, "split "),
-                    [
-                        "split name=dev cases=20 unreplayable=0 reading=differs",
-                        "split name=holdout cases=20 unreplayable=0 reading=differs"
-                    ]
-                );
-                assert_eq!(starting(&rendered, "row ").len(), 10);
             }
 
             #[test]
@@ -450,7 +427,7 @@ mod acceptance {
                     let case = cases.iter().find(|case| case.id().as_str() == id);
                     replay(
                         case.expect("a case of the fixture"),
-                        &Scripted::MatchKnown,
+                        &CURRENT,
                         &Condition::Reset,
                     )
                 });
@@ -470,18 +447,43 @@ mod acceptance {
                     &Scripted::MatchKnown,
                 );
                 let rendered = text(&reversed.expect("a report"));
-                let line = |n| {
-                    format!(
-                        "recovered case=alder-{n:02} expected=repeat current=new candidate=repeat"
-                    )
-                };
-                let recovered: Vec<String> = (1..=10).map(line).collect();
+                let recovered = [
+                    "recovered case=alder-01 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-02 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-03 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-04 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-05 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-06 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-07 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-08 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-09 expected=repeat current=new candidate=repeat",
+                    "recovered case=alder-10 expected=repeat current=new candidate=repeat",
+                ];
                 assert_eq!(starting(&rendered, "recovered "), recovered);
                 assert!(starting(&rendered, "regressed ").is_empty());
                 assert_eq!(
                     starting(&rendered, "paired split=dev"),
                     ["paired split=dev wins=10 losses=0 pairs=20"]
                 );
+            }
+
+            #[test]
+            fn a_recovery_stands_ahead_of_the_regressions_behind_the_paired_line_of_dev() {
+                let current = WrongOnAlder11;
+                let made = report(&recorded(), 0, [None; 3], &current, &Scripted::IgnoreKnown);
+                let rendered = text(&made.expect("a report"));
+                let lists: Vec<&str> = rendered
+                    .lines()
+                    .skip_while(|line| !line.starts_with("paired split=dev "))
+                    .take(13)
+                    .collect();
+                let head = [
+                    "paired split=dev wins=1 losses=10 pairs=20",
+                    "recovered case=alder-11 expected=new current=repeat candidate=new",
+                ];
+                assert_eq!(lists[..2], head);
+                assert_eq!(lists[2..12], REGRESSED);
+                assert_eq!(lists[12], "paired split=holdout wins=0 losses=10 pairs=20");
             }
 
             #[test]
@@ -520,7 +522,7 @@ mod acceptance {
             use tod_sim::seed::{below, read_seed};
 
             use crate::fixture::{as_recorded, built, digest, expire_at, kept, set};
-            use crate::t9::{DEV_THRESHOLD, read, regressed, starting, whole};
+            use crate::t9::{DEV_THRESHOLD, REGRESSED, read, starting, whole};
             use crate::versions::Counting;
 
             #[test]
@@ -610,7 +612,7 @@ mod acceptance {
                     rendered,
                     read(&set(cases), seed, [None; 3], &Scripted::IgnoreKnown)
                 );
-                assert_eq!(starting(&rendered, "regressed "), regressed());
+                assert_eq!(starting(&rendered, "regressed "), REGRESSED);
                 assert!(starting(&rendered, "recovered ").is_empty());
                 let paired = [
                     "paired split=dev wins=0 losses=10 pairs=20",
@@ -673,7 +675,7 @@ mod acceptance {
             use tod_sim::eval::report::{Arm, Breach, Breached, Report, Validity};
 
             use crate::hand::breached;
-            use crate::t9::starting;
+            use crate::t9::{REGRESSED, starting};
 
             #[track_caller]
             fn withheld(set: &CaseSet, made: &Report, invalid: &str, row: &str) {
@@ -710,7 +712,7 @@ mod acceptance {
                     assert!(!rendered.contains(case.id().as_str()), "{:?}", case.id());
                 }
                 let dev = made.dev.as_ref().expect("the dev split");
-                assert!(dev.recovered.is_empty() && dev.regressed.is_empty());
+                assert_eq!(dev.lists, None);
                 for tally in [
                     &dev.tally,
                     made.holdout.as_ref().expect("the holdout split"),
@@ -723,7 +725,7 @@ mod acceptance {
 
             #[test]
             fn a_do_nothing_pass_on_dev_makes_the_set_invalid_and_withholds_the_versions() {
-                let (set, made) = breached("alder-17", 2, Some(Verdict::Quiet));
+                let (set, made) = breached(&[("alder-17", Arm::DoNothing, Some(Verdict::Quiet))]);
                 let (kind, split) = (Breached::DoNothingPassed, Split::Dev);
                 assert_eq!(
                     made.validity,
@@ -740,7 +742,7 @@ mod acceptance {
 
             #[test]
             fn a_reference_failure_on_holdout_makes_the_set_invalid_and_withholds_the_versions() {
-                let (set, made) = breached("birch-01", 3, Some(Verdict::New));
+                let (set, made) = breached(&[("birch-01", Arm::Reference, Some(Verdict::New))]);
                 let (kind, split) = (Breached::ReferenceFailed, Split::Holdout);
                 assert_eq!(
                     made.validity,
@@ -755,6 +757,35 @@ mod acceptance {
                     "row split=holdout arm=reference passes=19/20 interval=0.763864..1.000000";
                 withheld(&set, &made, invalid, row);
             }
+
+            #[test]
+            fn the_hand_made_outcomes_with_no_breach_read_valid_with_ten_regressions() {
+                let (_, made) = breached(&[]);
+                assert_eq!(made.validity, Validity::Valid { usable: true });
+                let rendered = text(&made);
+                assert!(rendered.starts_with("report valid=yes usable=yes change=controlled\n"));
+                let paired = [
+                    "paired split=dev wins=0 losses=10 pairs=20",
+                    "paired split=holdout wins=0 losses=0 pairs=20",
+                ];
+                assert_eq!(starting(&rendered, "paired "), paired);
+                assert_eq!(starting(&rendered, "regressed "), REGRESSED);
+                assert_eq!(starting(&rendered, "row ").len(), 10);
+            }
+
+            #[test]
+            fn two_breaches_stand_in_the_order_of_the_kinds_and_then_of_the_splits() {
+                let (_, made) = breached(&[
+                    ("alder-01", Arm::Reference, Some(Verdict::New)),
+                    ("alder-29", Arm::DoNothing, Some(Verdict::Quiet)),
+                    ("alder-30", Arm::DoNothing, Some(Verdict::Quiet)),
+                ]);
+                let invalid = [
+                    "invalid kind=do-nothing-passed split=holdout count=2",
+                    "invalid kind=reference-failed split=dev count=1",
+                ];
+                assert_eq!(starting(&text(&made), "invalid "), invalid);
+            }
         }
 
         mod states {
@@ -764,7 +795,7 @@ mod acceptance {
             use crate::fixture::{
                 Spec, as_recorded, as_the_candidate_said, built, expire, kept, right, set,
             };
-            use crate::t9::{read, regressed, starting};
+            use crate::t9::{REGRESSED, read, starting};
             use crate::versions::WrongOnAlder11;
 
             const BOTH: [Option<u32>; 3] = [Some(250_000), Some(250_000), None];
@@ -801,6 +832,11 @@ mod acceptance {
                 );
                 assert_eq!(starting(&rendered, "row ").len(), 10);
                 assert_eq!(rendered.matches(" threshold=met\n").count(), 4);
+                let thresholds = [
+                    "threshold split=dev least=0.250000",
+                    "threshold split=holdout least=0.250000",
+                ];
+                assert_eq!(starting(&rendered, "threshold "), thresholds);
             }
 
             #[test]
@@ -822,7 +858,7 @@ mod acceptance {
                     starting(&rendered, "paired split=dev"),
                     ["paired split=dev wins=0 losses=10 pairs=20"]
                 );
-                assert_eq!(starting(&rendered, "regressed "), regressed());
+                assert_eq!(starting(&rendered, "regressed "), REGRESSED);
                 assert!(!rendered.contains("threshold="));
             }
 
@@ -867,6 +903,35 @@ mod acceptance {
                 assert!(
                     holdout.len() == 5 && holdout.iter().all(|row| !row.contains("threshold=")),
                     "{holdout:?}"
+                );
+            }
+
+            #[test]
+            fn recordings_right_in_dev_alone_mark_dev_alone() {
+                let in_dev = |spec: &Spec| {
+                    if spec.split == Split::Dev {
+                        right(spec)
+                    } else {
+                        as_recorded(spec)
+                    }
+                };
+                let rendered = states(
+                    built(in_dev, kept),
+                    &Scripted::IgnoreKnown,
+                    MARKED,
+                    [NOT_USABLE, DIFFERS],
+                );
+                assert_eq!(
+                    starting(&rendered, "row split=holdout arm=c"),
+                    [
+                        "row split=holdout arm=current passes=20/20 interval=0.838869..1.000000 threshold=met",
+                        "row split=holdout arm=candidate passes=10/20 interval=0.299294..0.700706 threshold=met",
+                    ]
+                );
+                let dev = starting(&rendered, "row split=dev ");
+                assert!(
+                    dev.len() == 5 && dev.iter().all(|row| !row.contains("threshold=")),
+                    "{dev:?}"
                 );
             }
 
@@ -992,7 +1057,7 @@ mod acceptance {
         mod reserved {
             use tod_sim::eval::case::{Split, Verdict, render};
             use tod_sim::eval::render::text;
-            use tod_sim::eval::report::report;
+            use tod_sim::eval::report::{Arm, report};
             use tod_sim::eval::version::Scripted;
 
             use crate::fixture::recorded;
@@ -1010,7 +1075,7 @@ mod acceptance {
                     &Scripted::IgnoreKnown,
                 );
                 let controlled = controlled.expect("a report");
-                let (_, invalid) = breached("birch-01", 3, Some(Verdict::New));
+                let (_, invalid) = breached(&[("birch-01", Arm::Reference, Some(Verdict::New))]);
                 let first = text(&controlled);
                 assert!(first.contains("alder-01"));
                 let forms = [
@@ -1059,33 +1124,40 @@ mod acceptance {
 
             #[test]
             fn the_holdouts_line_counts_projects_held_out_whole_over_four_sets() {
-                let line = |held: u32, cases: u32, in_dev: u32| {
-                    format!(
-                        "holdouts projects-held-out={held} cases-in-held-out-projects={cases} cases-in-dev-projects={in_dev}"
-                    )
-                };
-                assert_eq!(holdouts(built(as_recorded, kept)), line(1, 10, 10));
-                let (id, split, label, project) =
-                    ("birch-11".to_owned(), Split::Dev, Label::Distinct, "birch");
+                let (id, split, label) = ("birch-11".to_owned(), Split::Dev, Label::Distinct);
                 let extra = Spec {
                     id,
                     split,
                     label,
-                    project,
+                    project: "birch",
                 };
                 let mut with_birch_in_dev = built(as_recorded, kept);
                 with_birch_in_dev.push(case(&extra, inputs(&extra, &specs()), None));
-                assert_eq!(holdouts(with_birch_in_dev), line(0, 0, 20));
-                let mut without = built(as_recorded, kept);
-                without.retain(|case| case.project() != "alder" || case.split() != Split::Holdout);
-                assert_eq!(without.len(), 30);
-                assert_eq!(holdouts(without), line(1, 10, 0));
+                let mut without_alder_s_holdout = built(as_recorded, kept);
+                without_alder_s_holdout
+                    .retain(|case| case.project() != "alder" || case.split() != Split::Holdout);
+                assert_eq!(without_alder_s_holdout.len(), 30);
                 let birch_expired = built(as_recorded, |spec, held| {
                     if spec.project == "birch" {
                         expire(spec, held);
                     }
                 });
-                assert_eq!(holdouts(birch_expired), line(1, 10, 10));
+                let rows = [
+                    ("the fixture", built(as_recorded, kept), (1, 10, 10)),
+                    ("a dev case in birch", with_birch_in_dev, (0, 0, 20)),
+                    (
+                        "no holdout case of alder",
+                        without_alder_s_holdout,
+                        (1, 10, 0),
+                    ),
+                    ("every input of birch expired", birch_expired, (1, 10, 10)),
+                ];
+                for (set, cases, (held, in_held, in_dev)) in rows {
+                    let line = format!(
+                        "holdouts projects-held-out={held} cases-in-held-out-projects={in_held} cases-in-dev-projects={in_dev}"
+                    );
+                    assert_eq!(holdouts(cases), line, "{set}");
+                }
             }
         }
     }

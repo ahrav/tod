@@ -19,12 +19,15 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   verdict, so neither a label nor a recording passes through the seam. A case with an expired input is
   counted as unreplayable in its split and reaches no version, and a split's five rows stand over one
   denominator, its replayable cases. Each suite stands in the order of its ids' bytes, since `CaseSet` holds
-  its cases in that order whatever order they were handed over in.
+  its cases in that order whatever order they were handed over in: the order is the set's invariant, and the
+  report's code holds no order of its own.
 - **A changed input is a refusal, and no state of a report.** `report::report` calls `replay::check`, the check
   of every pin that the directory replay calls, before any version runs. A changed input ends the call with
   `report::Refused`, which holds the first changed input's address in id order alone: the changed case may
   stand in a reserved split, so the refusal names no case. No report value exists for such a set, and no
-  version has run. The refusal keeps its derived `Debug` form and has no `Display`.
+  version has run. The refusal keeps its derived `Debug` form and has no `Display`. Since the pin check is a
+  pure function of the case, every replay after that check answers replayable or unreplayable, and the report's
+  function holds a refused answer of a replay as unreachable.
 - **The assembler.** `report::assemble` is one pure function of the set, the design and, for each case in the
   set's order, the verdicts of the five arms (`report::Outcomes`, in the order of `report::ARMS`) or `None` for
   an unreplayable case. It applies the pass rule itself. The report's function runs the five arms on every set
@@ -64,25 +67,30 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   with the same public constants.
 - **The seed (D10).** The seed is a field of the design, set before the report is computed. Every interval of
   the report is the suite interval of its row at that seed as it stands, and each reading holds at that seed
-  alone. A report is computed once at its seed and is not computed again at another seed to change a
+  alone. A caller computes a report once at its seed and does not compute it again at another seed to change a
   reading.
 - **The derived change (D13).** The change is derived from the two versions' `prompt`, `rule` and `model`,
   where an absent field and an empty one are one value: none, one field with both values, or several. The
   comparison destructures both `version::Design` values by field name, as `InMemoryModelAccess::call`
   destructures a request, so a field added to the design fails the build until it is compared. The change
   reads the designs alone and no outcome. Under none or several the report states no difference in any
-  place: every split reads `no-controlled-comparison`, and no `change`, `paired`, `recovered` or `regressed`
+  place: every split of a valid set reads `no-controlled-comparison`, and no `change`, `paired`, `recovered` or
+  `regressed`
   line stands, so an unrecorded change cannot yield a stated result. The rows, the mark and `usable` stand as
   they would under one changed field. The names of several changed fields stand on no line; the two `version`
   lines show both designs whole.
 - **The pairs and the lists (D11).** Under one changed field in a valid set each split holds the paired counts
   of the two versions (`interval::pairs` over their suites in id order): wins, losses and the count of pairs.
   Behind the `paired` line of `dev` alone stand its `recovered` and then its `regressed` lines, each in id
-  order, with the label's word and the word each version stated, empty for no verdict.
+  order, with the label's word and the word each version stated, empty for no verdict. `report::Dev` holds
+  the two lists as `lists`, which is `Some` exactly where its tally's paired counts are, so a report that
+  withholds the pairs holds no empty list in their place.
 - **The parts of `holdout` and `probe` hold counts alone (D14, R11).** Case names exist only in the part of the
   value that belongs to `dev`, `report::Dev`, whose lists name its cases. The parts of `holdout` and `probe`
   are `report::Tally`, which holds the counts, the rows, the reading and the paired counts, so neither the
-  text nor the value's debug form can hold the id of a reserved case. No part holds an input's address, and a
+  text nor the value's debug form can hold the id of a reserved case. `report::Report` is `#[non_exhaustive]`,
+  so every report outside the rig's crate is one that `report::assemble` made. No part holds an input's
+  address, and a
   project's name stands in a report only inside the id of a `dev` case.
 - **The projects (D15).** A project with a `holdout` case and no `dev` case is held out whole, judged over the
   whole set, replayable or not. The `holdouts` line counts the projects held out whole, the `holdout` cases of
@@ -106,9 +114,9 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   `distinct` case has a finding of its own, and a version can tell `alder-11` by its first input alone. The
   scripted versions state no `prompt` and no `model`, so both `version` lines of the T9 report carry empty
   values for both. No version of this ticket calls a model.
-- **Counts.** A tally's counts are `usize`, and a rate meets the interval module's `u64` counts at
-  `interval::inside` alone.
-- **Courses not taken.** The refusal names no case id, as the directory replay's refusal does with its entry,
+- **Counts.** A tally's counts and a row's passes are `usize`; the paired counts are the `u64` counts of
+  `interval::pairs`, and a rate meets the interval module's `u64` counts at `interval::inside`.
+- **Courses not taken.** The refusal names no case id, where the directory replay's refusal names its entry,
   since the changed case may stand in a reserved split and no reader of a report repairs a set. The report
   holds no stop ahead of the two versions on a baseline breach: no version of this increment spends or
   writes, and a stop would leave the breach with no way for a set to reach it. The lists are built for `dev`

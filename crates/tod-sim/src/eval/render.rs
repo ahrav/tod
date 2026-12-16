@@ -34,10 +34,6 @@ fn escape(text: &str) -> String {
     escaped
 }
 
-fn value(field: Option<&String>) -> String {
-    field.map_or_else(String::new, |field| escape(field))
-}
-
 fn bound(parts: u32) -> String {
     format!("{}.{:06}", parts / MILLION, parts % MILLION)
 }
@@ -46,7 +42,7 @@ fn said(verdict: Option<Verdict>) -> &'static str {
     verdict.map_or("", Verdict::word)
 }
 
-const fn arm(arm: Arm) -> &'static str {
+const fn arm_word(arm: Arm) -> &'static str {
     match arm {
         Arm::Current => "current",
         Arm::Candidate => "candidate",
@@ -56,17 +52,13 @@ const fn arm(arm: Arm) -> &'static str {
     }
 }
 
-const fn reading(reading: Reading) -> &'static str {
+const fn reading_word(reading: Reading) -> &'static str {
     match reading {
         Reading::NoControlledComparison => "no-controlled-comparison",
         Reading::NotUsable => "not-usable",
         Reading::Differs => "differs",
         Reading::NotDifferent => "not-different",
     }
-}
-
-const fn yes(flag: bool) -> &'static str {
-    if flag { "yes" } else { "no" }
 }
 
 #[must_use]
@@ -82,8 +74,9 @@ pub fn text(report: &Report) -> String {
     } = report;
     let mut lines = Vec::new();
     let valid = match validity {
-        Validity::Valid { usable } => format!("valid=yes usable={}", yes(*usable)),
-        Validity::Invalid(_) => "valid=no".to_owned(),
+        Validity::Valid { usable: true } => "valid=yes usable=yes",
+        Validity::Valid { usable: false } => "valid=yes usable=no",
+        Validity::Invalid(_) => "valid=no",
     };
     let changed = match change {
         Change::None => "none",
@@ -103,11 +96,12 @@ pub fn text(report: &Report) -> String {
         }
     }
     for (arm, version) in [
-        ("current", &design.current),
-        ("candidate", &design.candidate),
+        (Arm::Current, &design.current),
+        (Arm::Candidate, &design.candidate),
     ] {
-        let prompt = value(version.prompt.as_ref());
-        let (rule, model) = (value(version.rule.as_ref()), value(version.model.as_ref()));
+        let value = |field: &Option<String>| escape(field.as_deref().unwrap_or_default());
+        let (arm, prompt) = (arm_word(arm), value(&version.prompt));
+        let (rule, model) = (value(&version.rule), value(&version.model));
         lines.push(format!(
             "version arm={arm} prompt={prompt} rule={rule} model={model}"
         ));
@@ -143,10 +137,14 @@ pub fn text(report: &Report) -> String {
         lines.push(format!(
             "paired split={name} wins={wins} losses={losses} pairs={pairs}"
         ));
-        let (Split::Dev, Some(dev)) = (split, dev) else {
+        let lists = dev.as_ref().and_then(|dev| dev.lists.as_ref());
+        let (Split::Dev, Some(lists)) = (split, lists) else {
             continue;
         };
-        for (kind, list) in [("recovered", &dev.recovered), ("regressed", &dev.regressed)] {
+        for (kind, list) in [
+            ("recovered", &lists.recovered),
+            ("regressed", &lists.regressed),
+        ] {
             for listed in list {
                 let (case, expected) = (listed.case.as_str(), listed.expected.word());
                 let (current, candidate) = (said(listed.current), said(listed.candidate));
@@ -161,14 +159,14 @@ pub fn text(report: &Report) -> String {
             continue;
         };
         let (name, cases, unreplayable) = (split.word(), tally.cases, tally.unreplayable);
-        let word = tally.reading.map(reading);
+        let word = tally.reading.map(reading_word);
         let reading = word.map_or_else(String::new, |word| format!(" reading={word}"));
         lines.push(format!(
             "split name={name} cases={cases} unreplayable={unreplayable}{reading}"
         ));
         let runs = cases - unreplayable;
         for row in &tally.rows {
-            let (arm, passes) = (arm(row.arm), row.passes);
+            let (arm, passes) = (arm_word(row.arm), row.passes);
             let (lower, upper) = (bound(row.interval.lower()), bound(row.interval.upper()));
             let threshold = match row.threshold {
                 Some(true) => " threshold=met",
@@ -187,7 +185,7 @@ pub fn text(report: &Report) -> String {
 mod tests {
     use tod_core::records::ContentHash;
 
-    use super::{bound, escape, text};
+    use super::{escape, text};
     use crate::eval::case::{Case, CaseId, CaseSet, Label, Split, Verdict, hex};
     use crate::eval::interval::RESAMPLES;
     use crate::eval::report::{ATTEMPTS, Design, SCORER, assemble};
@@ -232,12 +230,23 @@ mod tests {
     fn the_change_is_derived_over_every_pattern_of_the_three_fields() {
         let (p, r, m) = (Some("prompt-1"), Some("rule-1"), Some("model-1"));
         let (p2, r2, m2) = (Some("prompt-2"), Some("rule-2"), Some("model-2"));
-        let one = |field: &str| format!("change field={field} from={field}-1 to={field}-2");
         let rows = [
             (fields(p, r, m), "none", None),
-            (fields(p2, r, m), "controlled", Some(one("prompt"))),
-            (fields(p, r2, m), "controlled", Some(one("rule"))),
-            (fields(p, r, m2), "controlled", Some(one("model"))),
+            (
+                fields(p2, r, m),
+                "controlled",
+                Some("change field=prompt from=prompt-1 to=prompt-2"),
+            ),
+            (
+                fields(p, r2, m),
+                "controlled",
+                Some("change field=rule from=rule-1 to=rule-2"),
+            ),
+            (
+                fields(p, r, m2),
+                "controlled",
+                Some("change field=model from=model-1 to=model-2"),
+            ),
             (fields(p2, r2, m), "uncontrolled", None),
             (fields(p2, r, m2), "uncontrolled", None),
             (fields(p, r2, m2), "uncontrolled", None),
@@ -249,7 +258,7 @@ mod tests {
                 lines[0],
                 format!("report valid=yes usable=yes change={word}")
             );
-            assert_eq!(lines.get(3), change.as_ref(), "{word}");
+            assert_eq!(lines.get(3).map(String::as_str), change, "{word}");
             assert_eq!(lines.len(), 3 + usize::from(change.is_some()));
         }
         let absent = summary(fields(None, r, None), fields(Some(""), r, Some("")));
@@ -281,19 +290,6 @@ mod tests {
         ];
         for (raw, escaped) in rows {
             assert_eq!(escape(raw), escaped, "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn a_bound_renders_six_decimal_places_of_its_parts() {
-        let rows = [
-            (0, "0.000000"),
-            (250_000, "0.250000"),
-            (838_869, "0.838869"),
-            (1_000_000, "1.000000"),
-        ];
-        for (parts, rendered) in rows {
-            assert_eq!(bound(parts), rendered);
         }
     }
 }

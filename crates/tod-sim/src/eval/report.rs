@@ -33,11 +33,11 @@ pub const ARMS: [Arm; 5] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arm {
-    Current,
-    Candidate,
-    DoNothing,
-    Reference,
-    Replay,
+    Current = 0,
+    Candidate = 1,
+    DoNothing = 2,
+    Reference = 3,
+    Replay = 4,
 }
 
 /// The verdicts that the five arms stated on one replayable case, in the order of [`ARMS`], `None` where an
@@ -143,18 +143,24 @@ pub struct Listed {
     pub candidate: Option<Verdict>,
 }
 
-/// The `dev` split, the one part of a report that names cases: its tally and the cases with a win
-/// (`recovered`) and with a loss (`regressed`), each list in id order.
+/// The cases of `dev` with a win (`recovered`) and with a loss (`regressed`), each list in id order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lists {
+    pub recovered: Vec<Listed>,
+    pub regressed: Vec<Listed>,
+}
+
+/// Only the `dev` split names individual cases in the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dev {
     pub tally: Tally,
-    pub recovered: Vec<Listed>,
-    pub regressed: Vec<Listed>,
+    pub lists: Option<Lists>,
 }
 
 /// A split's part is `Some` where the set holds a case of that split. `holdout` and `probe` are tallies alone,
 /// so the report's text and its debug form hold ids of `dev` cases alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Report {
     pub validity: Validity,
     pub design: Design,
@@ -264,7 +270,9 @@ pub fn report(
         for (slot, version) in said.iter_mut().zip(versions) {
             match replay::replay(case, version, &Condition::Reset) {
                 Outcome::Attempted(verdict) => *slot = verdict,
-                Outcome::Refused(address) => return Err(Refused { address }),
+                Outcome::Refused(_) => {
+                    unreachable!("the check of every pin refuses a changed input")
+                }
                 Outcome::Unreplayable(_) => replayable = false,
             }
         }
@@ -331,41 +339,43 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
         if all.is_empty() {
             continue;
         }
-        let replayed: Vec<_> = all
+        let replayed: Vec<(&Case, &Outcomes)> = all
             .iter()
             .filter_map(|(case, said)| said.as_ref().map(|said| (*case, said)))
             .collect();
-        let suites: [Vec<[bool; 1]>; 5] = std::array::from_fn(|arm| {
-            let pass = |(case, said): &(&Case, &Outcomes)| [passes(case.label(), said[arm])];
-            replayed.iter().map(pass).collect()
+        let suites: [Vec<[bool; ATTEMPTS as usize]>; 5] = std::array::from_fn(|arm| {
+            replayed
+                .iter()
+                .map(|(case, said)| [passes(case.label(), said[arm])])
+                .collect()
         });
-        let count = |arm: usize| suites[arm].iter().filter(|[pass]| *pass).count();
+        let count = |arm: Arm| suites[arm as usize].iter().filter(|[pass]| *pass).count();
         let intervals = suites
             .each_ref()
             .map(|suite| interval::suite(suite, design.seed));
         let [current, candidate, ..] = intervals;
-        let (runs, replays) = (replayed.len() as u64, count(Arm::Replay as usize) as u64);
+        let (runs, replays) = (replayed.len() as u64, count(Arm::Replay) as u64);
         let marked = replayed.is_empty()
             || interval::inside(current, replays, runs)
             || interval::inside(candidate, replays, runs);
         usable &= !marked;
-        let threshold = threshold.filter(|_| !marked);
-        let version = |arm: Arm| matches!(arm, Arm::Current | Arm::Candidate);
-        let rows = ARMS
+        let of_version = |arm: Arm| matches!(arm, Arm::Current | Arm::Candidate);
+        let rows: Vec<Row> = ARMS
             .into_iter()
             .zip(intervals)
-            .filter(|(arm, _)| valid || !version(*arm));
-        let rows = rows.filter_map(|(arm, interval)| {
-            let threshold = threshold.filter(|_| version(arm));
-            let threshold = threshold.map(|least| interval::meets(interval, least));
-            let passes = count(arm as usize);
-            interval.map(|interval| Row {
-                arm,
-                passes,
-                interval,
-                threshold,
+            .filter(|(arm, _)| valid || !of_version(*arm))
+            .filter_map(|(arm, interval)| {
+                let read = threshold.filter(|_| !marked && of_version(arm));
+                let threshold = read.map(|least| interval::meets(interval, least));
+                let passes = count(arm);
+                interval.map(|interval| Row {
+                    arm,
+                    passes,
+                    interval,
+                    threshold,
+                })
             })
-        });
+            .collect();
         let reading = valid.then_some(if !controlled {
             Reading::NoControlledComparison
         } else if marked {
@@ -375,32 +385,28 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
         } else {
             Reading::NotDifferent
         });
-        let [current, candidate, ..] = &suites;
-        let pairs = interval::pairs(current, candidate).filter(|_| valid && controlled);
+        let [before, after, ..] = &suites;
+        let pairs = interval::pairs(before, after).filter(|_| valid && controlled);
         let paired = pairs.as_ref().map(|pairs| Paired {
             wins: pairs.wins,
             losses: pairs.losses,
             pairs: pairs.pairs,
         });
+        let unreplayable = all.len() - replayed.len();
         let tally = Tally {
             cases: all.len(),
-            unreplayable: all.len() - replayed.len(),
-            rows: rows.collect(),
+            unreplayable,
+            rows,
             reading,
             paired,
         };
         match split {
             Split::Dev => {
-                let lists = pairs.map(|pairs| {
-                    let recovered = listed(&replayed, &pairs.recovered);
-                    (recovered, listed(&replayed, &pairs.regressed))
+                let lists = pairs.map(|pairs| Lists {
+                    recovered: listed(&replayed, &pairs.recovered),
+                    regressed: listed(&replayed, &pairs.regressed),
                 });
-                let (recovered, regressed) = lists.unwrap_or_default();
-                dev = Some(Dev {
-                    tally,
-                    recovered,
-                    regressed,
-                });
+                dev = Some(Dev { tally, lists });
             }
             Split::Holdout => holdout = Some(tally),
             Split::Probe => probe = Some(tally),
