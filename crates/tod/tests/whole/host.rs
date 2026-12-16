@@ -28,6 +28,7 @@ use tod_runner_child::Launch;
 use tod_store_sqlite::system_clock;
 
 use crate::fixture::completion_key;
+use crate::pace::{self, IDLE_MS, STAY_MS, Tally};
 use crate::sites::{Sited, Sites};
 use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
 use crate::{
@@ -202,7 +203,16 @@ pub fn run(root: &Path) -> i32 {
             return OPEN_RUNNER;
         }
     };
-    let (store, blobs) = (Arc::new(opened.records), Arc::new(opened.blobs));
+    // With a busy rule in the environment the host's record store handle stands on a connection under it.
+    let (records, blobs) = (opened.records, opened.blobs);
+    let records = match pace::records_under_rule(root) {
+        Some(ruled) => {
+            drop(records);
+            ruled
+        }
+        None => records,
+    };
+    let (store, blobs) = (Arc::new(records), Arc::new(blobs));
     let records: Arc<dyn RecordStore> = store.clone();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -262,7 +272,7 @@ pub fn run(root: &Path) -> i32 {
     );
     let runner: Arc<dyn Runner> = Arc::new(Sited::<dyn Runner> {
         inner: Arc::new(runner),
-        sites,
+        sites: Arc::clone(&sites),
     });
     let page = PageLimit::new(8).expect("a page of eight rows");
     let limits = RunLimits::new(16, 20_000, page);
@@ -291,9 +301,19 @@ pub fn run(root: &Path) -> i32 {
             scope.spawn(move || produce(root, records, memory, stop));
         }
         let watch = IntakeSpool::open(&root.join(SPOOL)).expect("the watcher's spool handle opens");
-        let status = step(&mut worker, root, records.as_ref(), &watch, started, limit);
+        let tally = &sites.tally;
+        let status = step(
+            &mut worker,
+            root,
+            records.as_ref(),
+            &watch,
+            started,
+            limit,
+            tally,
+        );
         stop.store(true, Ordering::Relaxed);
         drop(worker);
+        tally.print();
         eprintln!(
             "host: faults at the end: records {:?}, blobs {:?}",
             store.fault(),
@@ -330,11 +350,21 @@ fn step(
     spool: &IntakeSpool,
     started: Instant,
     limit: Duration,
+    tally: &Tally,
 ) -> i32 {
     let mut last = None;
     let mut stored = String::new();
+    // A resting pass is followed by a sleep of `TOD_WHOLE_IDLE_MS` milliseconds, 2 where unset. With
+    // `TOD_WHOLE_STAY_MS` the host steps on behind a settled root until that many milliseconds from its start.
+    let rest = Duration::from_millis(number(IDLE_MS).unwrap_or(2));
+    let stay = number(STAY_MS).map(Duration::from_millis);
+    let mut settled_at = None;
     loop {
+        let began = Instant::now();
         let pass = worker.pass();
+        let kind = format!("{:?}", pass.did);
+        let name = kind.split(['(', ' ', '{']).next().unwrap_or_default();
+        tally.call(&format!("pass:{name}"), began.elapsed(), false);
         if goals() == 1 && pass.did == PassKind::Idle {
             let states = stored_states(records);
             if states != stored {
@@ -354,17 +384,22 @@ fn step(
             last = Some(pass.did.clone());
         }
         let resting = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
-        if matches!(pass.did, PassKind::Idle | PassKind::Ended(_)) && settled(root, records, spool)
+        if settled_at.is_none()
+            && matches!(pass.did, PassKind::Idle | PassKind::Ended(_))
+            && settled(root, records, spool)
         {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
+            settled_at = Some(started.elapsed());
+        }
+        if settled_at.is_some() && stay.is_none_or(|stay| started.elapsed() >= stay) {
             return 0;
         }
         if started.elapsed() > limit {
             eprintln!("host: unsettled at the limit of {} ms", limit.as_millis());
             return TIMED_OUT;
         }
-        if resting {
-            std::thread::sleep(Duration::from_millis(2));
+        if resting && !rest.is_zero() {
+            std::thread::sleep(rest);
         }
     }
 }

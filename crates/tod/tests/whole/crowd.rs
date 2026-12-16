@@ -1,0 +1,320 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::pace::{PROBE_STOP, STAY_MS, Stat};
+use crate::{
+    Cut, HostEnd, RACES, STORES, Shape, differences, lines_of, new_run, number, racers, report,
+    role, run_host, scratch,
+};
+
+const PROBE: &str = "TOD_WHOLE_PROBE";
+const OP_GAP_MS: &str = "TOD_WHOLE_OP_GAP_MS";
+const AT_ONCE: &str = "TOD_WHOLE_ROOTS_AT_ONCE";
+
+/// Runs `work` for each root number below `roots`, `TOD_WHOLE_ROOTS_AT_ONCE` of them at a time, 1 where unset.
+fn each_root(roots: usize, work: impl Fn(usize) + Sync) {
+    let at_once = number(AT_ONCE).unwrap_or(1).max(1);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..at_once.min(roots) {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst);
+                    if at >= roots {
+                        return;
+                    }
+                    work(at);
+                }
+            });
+        }
+    });
+}
+
+/// The probe's counts: `held` of its `samples` asks for the write lock were answered busy.
+#[derive(Debug, Clone, Copy, Default)]
+struct Held {
+    samples: u64,
+    held: u64,
+    other: u64,
+}
+
+impl Held {
+    fn parse(text: &str) -> Self {
+        let mut found = Self::default();
+        let line = text.lines().find(|line| line.starts_with("probe: "));
+        for field in line.unwrap_or_default().split(' ') {
+            match field.split_once('=') {
+                Some(("samples", n)) => found.samples = n.parse().unwrap_or(0),
+                Some(("held", n)) => found.held = n.parse().unwrap_or(0),
+                Some(("other", n)) => found.other = n.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn add(&mut self, other: Self) {
+        self.samples += other.samples;
+        self.held += other.held;
+        self.other += other.other;
+    }
+
+    fn share(self) -> f64 {
+        self.held as f64 / self.samples.max(1) as f64
+    }
+}
+
+fn start_probe(root: &Path, shape: Shape) -> Option<Child> {
+    if std::env::var(PROBE).is_ok_and(|text| text == "0") {
+        return None;
+    }
+    let probe = role(root, "probe", shape)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn();
+    Some(probe.expect("the probe starts"))
+}
+
+fn end_probe(root: &Path, probe: Option<Child>) -> Held {
+    File::create(root.join(PROBE_STOP)).expect("the probe's stop file");
+    let Some(probe) = probe else {
+        return Held::default();
+    };
+    let output = probe.wait_with_output().expect("the probe ends");
+    Held::parse(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Merges the tally lines of every host log under `root` by class, and collects each line that names a
+/// commit answered `Unavailable`.
+fn tallies(root: &Path) -> (BTreeMap<String, Stat>, Vec<String>) {
+    let mut merged: BTreeMap<String, Stat> = BTreeMap::new();
+    let mut unavailable = Vec::new();
+    let entries = std::fs::read_dir(root).expect("the root lists");
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("host-") && name.ends_with(".err")) {
+            continue;
+        }
+        for line in lines_of(&entry.path()) {
+            if let Some((class, stat)) = Stat::parse(&line) {
+                merged.entry(class).or_default().merge(&stat);
+            } else if line.starts_with("host: unavailable ") {
+                unavailable.push(format!("{name}: {line}"));
+            }
+        }
+    }
+    (merged, unavailable)
+}
+
+fn is_commit(class: &str) -> bool {
+    class != "read" && !class.starts_with("pass:")
+}
+
+fn print_stat(name: &str, stat: &Stat) {
+    println!(
+        "    {name}: n={} ok={} conflict={} fenced={} unavailable={} other={} mean_us={} p50_us<={} \
+         p99_us<={} max_us={}",
+        stat.n,
+        stat.ok,
+        stat.conflict,
+        stat.fenced,
+        stat.unavailable,
+        stat.other,
+        stat.sum_us / stat.n.max(1),
+        stat.quantile_us(0.5),
+        stat.quantile_us(0.99),
+        stat.max_us
+    );
+}
+
+/// Prints each class and the sum of the commit classes, with the commits answered `Unavailable` in each
+/// 1,000 commits.
+fn print_table(merged: &BTreeMap<String, Stat>) -> Stat {
+    let mut commits = Stat::default();
+    for (class, stat) in merged {
+        print_stat(class, stat);
+        if is_commit(class) {
+            commits.merge(stat);
+        }
+    }
+    print_stat("all-commits", &commits);
+    println!(
+        "    all-commits unavailable per 1,000: {:.3}",
+        1_000.0 * commits.unavailable as f64 / commits.n.max(1) as f64
+    );
+    commits
+}
+
+fn start_hosts(root: &Path, shape: Shape) -> Vec<HostEnd> {
+    std::thread::scope(|hosts| {
+        let started: Vec<_> = (0..racers())
+            .map(|nth| {
+                hosts.spawn(move || {
+                    let tag = format!("racer-{nth}");
+                    run_host(root, shape, &Cut::None, &tag, &mut (None, Vec::new()))
+                })
+            })
+            .collect();
+        started
+            .into_iter()
+            .map(|host| host.join().expect("a racer's thread"))
+            .collect()
+    })
+}
+
+/// `TOD_WHOLE_RACERS` hosts start together on each of `TOD_WHOLE_RACES` roots, with a probe of the write lock
+/// beside them. The case prints each root's end and the hosts' tallies summed over the roots.
+pub fn hosts_load_one_store() {
+    let run = new_run();
+    let shape = Shape::of_env();
+    let roots = number(RACES).unwrap_or(4);
+    let total: Mutex<(BTreeMap<String, Stat>, Held, usize)> = Mutex::default();
+    each_root(roots, |at| {
+        let root = scratch(&run, &format!("crowd-{at:03}"), shape);
+        let probe = start_probe(&root, shape);
+        let ends = start_hosts(&root, shape);
+        let held = end_probe(&root, probe);
+        let mut differing = differences(&report(&root, shape), &shape.settled());
+        let codes: Vec<_> = ends.iter().map(|end| end.code).collect();
+        if codes.iter().any(|code| *code != Some(0)) {
+            differing.insert(0, format!("host statuses={codes:?}"));
+        }
+        let (merged, unavailable) = tallies(&root);
+        let mut commits = Stat::default();
+        let classes = merged.iter().filter(|(class, _)| is_commit(class));
+        classes.for_each(|(_, stat)| commits.merge(stat));
+        let took = ends.iter().map(|end| end.took.as_millis()).max();
+        let mut lines = vec![format!(
+            "crowd {at:03}: longest {took:?} ms, lock held in {:.1}% of {} samples ({} other), {} commits, \
+             {} unavailable, differs {differing:?}",
+            100.0 * held.share(),
+            held.samples,
+            held.other,
+            commits.n,
+            commits.unavailable
+        )];
+        lines.extend(unavailable.iter().map(|line| format!("    {line}")));
+        println!("{}", lines.join("\n"));
+        let mut total = total.lock().expect("the totals");
+        for (class, stat) in merged {
+            total.0.entry(class).or_default().merge(&stat);
+        }
+        total.1.add(held);
+        total.2 += usize::from(!differing.is_empty());
+    });
+    let (total, sampled, differ) = total.into_inner().expect("the totals");
+    let commits = print_table(&total);
+    println!(
+        "crowd of {shape:?}: {roots} roots of {} hosts, {:?} at once, {differ} differ, lock held in {:.1}% \
+         of {} samples, under {run:?}",
+        racers(),
+        number(AT_ONCE).unwrap_or(1),
+        100.0 * sampled.share(),
+        sampled.samples
+    );
+    assert!(commits.n > 0, "the hosts' tallies were read");
+}
+
+/// Runs one command of the operator's binary on the root's stores and returns its exit status, its time and
+/// its standard error.
+fn command(root: &Path, word: &str) -> (Option<i32>, Duration, String) {
+    let started = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_tod"))
+        .arg(word)
+        .arg(root.join(STORES))
+        .output()
+        .expect("the operator's binary runs");
+    let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    (output.status.code(), started.elapsed(), said)
+}
+
+/// `TOD_WHOLE_RACERS` hosts run on one root while this case gives `tod status`, `tod pause`, `tod status`
+/// and `tod resume` in turn, `TOD_WHOLE_OP_GAP_MS` milliseconds apart, 20 where unset, until every host has
+/// ended. A resume follows the hosts' end until one answers status 0, at most ten. The case prints each
+/// command's count, statuses and times, and each distinct line of a command that answered another status.
+pub fn operator_commands_beside_hosts() {
+    let run = new_run();
+    let shape = Shape::of_env();
+    let roots = number(RACES).unwrap_or(1);
+    let gap = Duration::from_millis(number(OP_GAP_MS).unwrap_or(20) as u64);
+    type Totals = (
+        BTreeMap<String, Stat>,
+        BTreeMap<String, u64>,
+        BTreeMap<String, Stat>,
+        Held,
+    );
+    let totals: Mutex<Totals> = Mutex::default();
+    let count = |word: &str, name: &str, root: &Path| -> bool {
+        let (code, took, line) = command(root, word);
+        let mut totals = totals.lock().expect("the totals");
+        let stat = totals.0.entry(name.to_owned()).or_default();
+        stat.add(took);
+        match code {
+            Some(0) => stat.ok += 1,
+            Some(1) => stat.unavailable += 1,
+            _ => stat.other += 1,
+        }
+        if code != Some(0) {
+            let line = format!("{name} {code:?}: {line}");
+            *totals.1.entry(line).or_default() += 1;
+        }
+        code == Some(0)
+    };
+    each_root(roots, |at| {
+        let root = scratch(&run, &format!("beside-{at:03}"), shape);
+        let probe = start_probe(&root, shape);
+        let ends = std::thread::scope(|scope| {
+            let hosts = scope.spawn(|| start_hosts(&root, shape));
+            let mut turn = 0;
+            while !hosts.is_finished() {
+                let word = ["status", "pause", "status", "resume"][turn % 4];
+                count(word, word, &root);
+                turn += 1;
+                std::thread::sleep(gap);
+            }
+            hosts.join().expect("the hosts' thread")
+        });
+        let held = end_probe(&root, probe);
+        let resumed = (0..10).any(|_| count("resume", "resume-at-end", &root));
+        let differing = differences(&report(&root, shape), &shape.settled());
+        let codes: Vec<_> = ends.iter().map(|end| end.code).collect();
+        let (merged, unavailable) = tallies(&root);
+        let mut lines = vec![format!(
+            "beside {at:03}: host statuses {codes:?}, resumed at the end {resumed}, lock held in {:.1}% of {} \
+             samples, differs {differing:?}",
+            100.0 * held.share(),
+            held.samples
+        )];
+        lines.extend(unavailable.iter().map(|line| format!("    {line}")));
+        println!("{}", lines.join("\n"));
+        let mut totals = totals.lock().expect("the totals");
+        for (class, stat) in merged {
+            totals.2.entry(class).or_default().merge(&stat);
+        }
+        totals.3.add(held);
+    });
+    let (words, said, total, sampled) = totals.into_inner().expect("the totals");
+    print_table(&total);
+    println!("operator commands, status 0 as ok, status 1 as unavailable:");
+    for (word, stat) in &words {
+        print_stat(word, stat);
+    }
+    for (line, times) in &said {
+        println!("    {times} x {line}");
+    }
+    println!(
+        "beside of {shape:?}: {roots} roots of {} hosts, {:?} at once, stay {:?} ms, gap {} ms, lock held in \
+         {:.1}% of {} samples, under {run:?}",
+        racers(),
+        number(AT_ONCE).unwrap_or(1),
+        number(STAY_MS),
+        gap.as_millis(),
+        100.0 * sampled.share(),
+        sampled.samples
+    );
+}
