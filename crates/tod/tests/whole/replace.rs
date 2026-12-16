@@ -43,6 +43,8 @@ pub const FEED_TWICE: &str = "TOD_WHOLE_FEED_TWICE";
 /// the spool handle and appending, leaving the shared producer lock available throughout.
 pub const FEED_UNLOCKED: &str = "TOD_WHOLE_FEED_UNLOCKED";
 pub const NEAR: &str = "TOD_WHOLE_NEAR";
+/// `blind`: the host writes `spool.at` from the list it read at its start.
+pub const POINT: &str = "TOD_WHOLE_POINT";
 /// The driver waits `TOD_WHOLE_GAP_MS` milliseconds between a killed host's end and the next host's start,
 /// 300 where unset.
 const GAP_MS: &str = "TOD_WHOLE_GAP_MS";
@@ -210,6 +212,7 @@ pub struct Steps {
     kernel: usize,
     sites: Arc<Sites>,
     early: bool,
+    blind: bool,
 }
 
 impl Steps {
@@ -239,6 +242,7 @@ impl Steps {
             kernel,
             sites: Arc::clone(sites),
             early: std::env::var(MOVE).is_ok_and(|rule| rule == "early"),
+            blind: std::env::var(POINT).is_ok_and(|rule| rule == "blind"),
         }))
     }
 
@@ -246,7 +250,28 @@ impl Steps {
         IntakeSpool::open(&self.root.join(&self.names[self.kernel]))
     }
 
+    fn refresh(&mut self) {
+        let listed = chain(&self.root);
+        if self.blind || listed.len() <= self.names.len() || !listed.starts_with(&self.names) {
+            return;
+        }
+        for name in &listed[self.names.len()..] {
+            match IntakeSpool::open(&self.root.join(name)) {
+                Ok(handle) => {
+                    self.names.push(name.clone());
+                    self.handles.push(handle);
+                }
+                Err(error) => {
+                    eprintln!("host: the listed spool {name} refused: {error:?}");
+                    return;
+                }
+            }
+        }
+        eprintln!("host: the list reads {:?}", self.names);
+    }
+
     pub fn after_pass(&mut self, seeking: bool) -> bool {
+        self.refresh();
         let newest = self.handles.last().expect("a handle of the newest spool");
         if appended(newest).is_some_and(|count| count >= self.after) {
             self.replace();
@@ -275,6 +300,11 @@ impl Steps {
         let lock = lock_file(&self.root);
         lock.lock().expect("the host holds the producers' lock");
         self.sites.pass("replace.point:locked");
+        if !self.blind && chain(&self.root) != self.names {
+            lock.unlock().expect("the host frees the producers' lock");
+            eprintln!("host: the list changed, and {name} stays unused");
+            return;
+        }
         let mut names = self.names.clone();
         names.push(name.clone());
         write_chain(&self.root, &names);
@@ -434,9 +464,11 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let last = [Cut::None];
     for (nth, cut) in cuts.iter().chain(&last).enumerate() {
         let tag = format!("{nth}");
-        let end = crate::run_host(&root, shape, cut, &tag, &mut (None, Vec::new()));
+        let mut beside = (None, Vec::new());
+        let end = crate::run_host(&root, shape, cut, &tag, &mut beside);
         let killed = end.signal == Some(9);
         hosts.push(end);
+        hosts.extend(beside.0);
         if !killed {
             break;
         }
@@ -448,8 +480,9 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let orphans = crate::standing_peers(&root, Duration::from_secs(5));
     let report = crate::report(&root, shape);
     let mut differing = crate::differences(&report, &shape.settled());
-    if hosts.last().is_none_or(|end| end.code != Some(0)) {
-        differing.insert(0, "the last host's status".to_owned());
+    let unsettled = |end: &HostEnd| end.signal.is_none() && end.code != Some(0);
+    if hosts.last().is_none_or(|end| end.signal.is_some()) || hosts.iter().any(unsettled) {
+        differing.insert(0, "a host's status".to_owned());
     }
     if !fed.success() {
         differing.insert(0, "the feeder's status".to_owned());
@@ -466,6 +499,11 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     }
     let label = match cuts {
         [Cut::After(delay)] => format!("timed {} us", delay.as_micros()),
+        [Cut::Stall(site)] => {
+            let passed = crate::lines_of(&run.join("clean").join(SITE_LOG));
+            let near = passed.get(*site as usize - 1).cloned().unwrap_or_default();
+            format!("{name}, the clean run's site {near}")
+        }
         _ => format!("{name} at {killed_at:?}"),
     };
     Ran {
@@ -513,6 +551,11 @@ pub fn sweep(shape: Shape) {
     if has("kill") {
         for ordinal in 1..=sites.len() as u64 {
             cuts.push((format!("kill-{ordinal:03}"), vec![Cut::Site(ordinal)]));
+        }
+    }
+    if has("stall") {
+        for ordinal in 1..=sites.len() as u64 {
+            cuts.push((format!("stall-{ordinal:03}"), vec![Cut::Stall(ordinal)]));
         }
     }
     if has("timed") {
