@@ -412,19 +412,18 @@ fn breaches(cases: &[(&Case, &Option<Outcomes>)]) -> Vec<Breach> {
 fn listed(
     replayed: &[(&Case, &Outcomes)],
     positions: &[usize],
-    reserved: &BTreeSet<&str>,
+    visible: impl Fn(&CaseId) -> bool,
 ) -> Vec<Listed> {
-    let list = |at: &usize| {
-        let (case, said) = replayed[*at];
-        Listed {
+    let list = |&at: &usize| {
+        let (case, said) = replayed[at];
+        visible(case.id()).then(|| Listed {
             case: case.id().clone(),
             expected: expected(case.label()),
             current: said[Arm::Current as usize],
             candidate: said[Arm::Candidate as usize],
-        }
+        })
     };
-    let named = |listed: &Listed| !reserved.contains(listed.case.as_str());
-    positions.iter().map(list).filter(named).collect()
+    positions.iter().filter_map(list).collect()
 }
 
 /// `outcomes` contains one entry per case in `set` order: `Some` for each replayable case and `None` for each
@@ -433,6 +432,7 @@ fn listed(
 ///
 /// # Panics
 ///
+/// The replay slot of each supplied outcome must match the case's recorded verdict.
 /// `assemble` panics when the number of `outcomes` entries differs from the number of cases in `set`, when the
 /// design's `cases` differs from the set's digest or its `scorer`, `attempts` or `resamples` from [`SCORER`],
 /// [`ATTEMPTS`] and [`RESAMPLES`], when the set holds a changed input, and when an entry is `Some` for an
@@ -465,12 +465,6 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
     let breaches = breaches(&cases);
     let valid = breaches.is_empty();
     let mut usable = true;
-    let reserved: BTreeSet<&str> = set
-        .cases()
-        .iter()
-        .filter(|case| case.split() != Split::Dev)
-        .flat_map(Case::addresses)
-        .collect();
     let (mut dev, mut holdout, mut probe) = (None, None, None);
     for (split, least) in SPLITS.into_iter().zip(design.thresholds) {
         let all: Vec<_> = cases
@@ -546,9 +540,17 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
         };
         match split {
             Split::Dev => {
+                let addresses = std::cell::LazyCell::new(|| {
+                    set.cases()
+                        .iter()
+                        .flat_map(Case::addresses)
+                        .collect::<BTreeSet<_>>()
+                });
+                let visible =
+                    |id: &CaseId| id.as_str().len() != 64 || !addresses.contains(id.as_str());
                 let lists = found.map(|found| Lists {
-                    recovered: listed(&replayed, &found.recovered, &reserved),
-                    regressed: listed(&replayed, &found.regressed, &reserved),
+                    recovered: listed(&replayed, &found.recovered, visible),
+                    regressed: listed(&replayed, &found.regressed, visible),
                 });
                 dev = Some(Dev { tally, lists });
             }
@@ -649,7 +651,7 @@ mod tests {
     fn a_probe_split_with_one_loss_holds_its_counts_and_no_name() {
         let set = quartz(Some(FINDING), Some(FINDING));
         let made = assemble(&set, design(&set), &ONE_LOSS);
-        assert!(matches!(made.validity, Validity::Valid { .. }));
+        assert_eq!(made.validity, Validity::Valid { usable: false });
         let probe = made.probe.as_ref().expect("the probe split");
         let paired = Paired {
             wins: 0,
