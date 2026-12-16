@@ -3,7 +3,7 @@ name = "xtask"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's script crate: `cargo xtask formal` runs the formal lanes."
+description = "Tod's script crate: `cargo xtask formal` runs the formal lanes, and `cargo xtask sensitivity` compares a measure's bench readings across workspaces."
 
 [package.metadata.tod]
 layer = "tool"
