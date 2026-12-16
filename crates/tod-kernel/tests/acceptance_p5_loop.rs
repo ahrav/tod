@@ -4366,6 +4366,7 @@ mod acceptance {
                 let after = calls(fx);
                 (did, std::array::from_fn(|n| after[n] - before[n]))
             }
+            // Each twin provides baseline call counts for a pass with a fixed wait state.
             for (task_read, twin_settled, repeat_gets) in [(1, true, 3), (4, false, 5)] {
                 let (mut twin, _, wait) = claimed_with_a_due_wait(seed, page);
                 if twin_settled {
@@ -4373,7 +4374,11 @@ mod acceptance {
                     assert_eq!(timed_out, Ok(SettleOutcome::Settled));
                 }
                 let (did, [gets, pages, commits, puts]) = counted_pass(&mut twin);
-                assert_eq!(did, PassKind::Started, "the wake with no settlement");
+                assert_eq!(
+                    did,
+                    PassKind::Started,
+                    "the twin's pass, with no settlement inside it"
+                );
 
                 let (mut fx, task, wait) = claimed_with_a_due_wait(seed, page);
                 let key = Key::Task(task);

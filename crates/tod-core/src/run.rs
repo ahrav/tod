@@ -5,6 +5,7 @@
 //! its enum. The host binds the lease, the token, the task and the run from the run it supervises, so a request
 //! carries the call's own values alone.
 
+use postcard::ser_flavors::Flavor;
 use serde::{Deserialize, Serialize};
 
 use crate::ports::model_access::ModelRecovery;
@@ -130,7 +131,29 @@ impl RunReply {
     /// `fits_one_frame` returns `false` if serialization fails.
     #[must_use]
     pub fn fits_one_frame(&self) -> bool {
-        postcard::experimental::serialized_size(self).is_ok_and(|len| len <= MAX_FRAME_BODY_LEN)
+        postcard::serialize_with_flavor(self, FrameRoom(MAX_FRAME_BODY_LEN)).is_ok()
+    }
+}
+
+/// `FrameRoom` tracks the remaining frame-body capacity and rejects an entire write if its length exceeds that
+/// capacity.
+struct FrameRoom(usize);
+
+impl Flavor for FrameRoom {
+    type Output = ();
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        let left = self.0.checked_sub(bytes.len());
+        self.0 = left.ok_or(postcard::Error::SerializeBufferFull)?;
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<()> {
+        Ok(())
     }
 }
 

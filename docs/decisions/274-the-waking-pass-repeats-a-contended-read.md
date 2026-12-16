@@ -18,17 +18,24 @@ settlement ended the wake `NotStarted`, and the task stayed `Running` under its 
 lease expired, up to one term of 30,000 ms. Both calls are repeated because both reach the same one-pass read; a
 repeat of `wake_context` alone leaves the same window open inside `begin_run`. A repeat of `begin_run` is safe:
 a `Contended` answer of its inner read comes ahead of its blob put and its commit, and the first committed
-checkpoint of a run stands. A repeat of the whole waking pass would also repeat the destination lookups of
-`reconcile_task`, two id draws and the sandbox probes of `jobs`.
+checkpoint of a run stands. `begin_run` answers `Contended` at one more place, behind its blob put and its
+commit, where the store refuses the commit on the checkpoint's key and a second read finds no checkpoint; a repeat
+from there puts and commits again under the same id. A repeat of the whole waking pass would also repeat the
+destination lookups of `reconcile_task`, two id draws and the sandbox probes of `jobs`.
 
 What a repeat costs, on a context of one scope and one page for each part: a repeat of `wake_context` makes 3
 point reads (the task, its scope, and the task again at the check that finds it moved) and 3 page reads (the
 operations, the waits and the pending events), and a repeat of `begin_run` makes 5 point reads (its lease read
-and its lookup of the run's checkpoint ahead of those of its `wake_context`) and 3 page reads. Neither commits or
-puts a blob, and the two mints and the probes of `jobs` stand outside the repeated calls. A settlement moves the
-task's row once, since a second settlement finds the bit set, so one settlement costs one repeat; a cancel or a
-put of a scope row costs one each. Past the bound the wake ends `NotStarted`, as every failed step of the waking
-pass does: the task stays `Running` under its lease and is listed one millisecond past its expiry. The relay's
+and its lookup of the run's checkpoint ahead of those of its `wake_context`) and 3 page reads. These counts hold
+where the task's row moved: the check stops at the task. Where the task's row holds and only its scope's row
+moved, the check reads the scope again as well, and each repeat makes one point read more, 4 and 6. A repeat
+reads the whole context again, so on a larger context its page reads grow with the rows of each part, at most 64
+rows a page, and its point reads with the scopes of the chain. A repeat that fails inside the context read
+commits nothing and puts no blob, and the two mints and the probes of `jobs` stand outside the repeated calls. A
+settlement moves the task's row once, since a second settlement finds the bit set, so one settlement costs one
+repeat; a cancel or a put of a scope row costs one each. Past the bound the wake ends `NotStarted`, as every
+failed step of the waking pass does: the worker leaves the task `Running` under its lease, and while no cancel
+and no claim of another handle moves it, the task is listed one millisecond past its expiry. The relay's
 answer to a run's own request of its wake context is unchanged: a `Contended` read is answered busy, and the run
 asks again.
 

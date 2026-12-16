@@ -2285,14 +2285,7 @@ mod acceptance {
             let task = world.task("reply");
             let mut hand = world.plain(64);
             let context = Ask::Fixed(RunRequest::WakeContext);
-            let asks = vec![context.clone(), context];
-            hand.play_with(move |_| {
-                Box::new(Reader {
-                    asks: asks.clone(),
-                    own: None,
-                    at: 0,
-                })
-            });
+            hand.play_with(reader(vec![context.clone(), context]));
             hand.start();
             let (row, _) = world.rig.task(task);
             let mut sum = stored_len(&Record::Task(row.clone()));
@@ -2337,8 +2330,13 @@ mod acceptance {
                 let wake = world.rig.kernel.wake_context(task).unwrap();
                 RunReply::WakeContext(wake).fits_one_frame()
             };
+            let ceiling = MAX_FRAME_BODY_LEN / 16 + 1;
             let mut high = 1;
             while link_and_fit(high) {
+                assert!(
+                    2 * high <= ceiling,
+                    "the search stays within {ceiling} pending events, whose 16-byte ids alone pass one frame"
+                );
                 high *= 2;
             }
             let mut low = high / 2;
