@@ -17,10 +17,10 @@ use tod_core::ports::runner::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, EventStatus,
-    IntakeFailure, Key, Note, NoteId, Operation, OperationId, OperationState, Receipt, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, WaitState,
-    WorkerId,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId,
+    EventStatus, IntakeFailure, Key, Note, NoteId, Operation, OperationId, OperationState, Receipt,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger,
+    Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
@@ -590,6 +590,18 @@ fn bump_row(store: InMemoryRecordStore, key: Key) -> impl FnOnce() + Send + 'sta
         let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
         assert_eq!(store.commit(put), Ok(()));
     }
+}
+
+fn claimed_with_a_due_wait(seed: u64, page: u64) -> (Fixture, TaskId, CorrelationId) {
+    let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+    let task = fx.task("due");
+    fx.play(seed, move |_| reader(Key::Task(task)));
+    assert_eq!(fx.did(), PassKind::Claimed);
+    let (row, id, at) = (fx.rig.task(task).0, fx.rig.correlation(), fx.rig.at());
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let wait = Wait::new(id, task, trigger, at, rule, row.scope, row.compartment, at);
+    fx.rig.put(Record::Wait(wait));
+    (fx, task, id)
 }
 
 mod acceptance {
@@ -4336,6 +4348,97 @@ mod acceptance {
                 "the receipt takes the last version"
             );
             assert_eq!(fx.rig.operation(intent.id).receipt, Some(receipt));
+        }
+
+        #[test]
+        fn settlement_inside_a_waking_read_starts_the_run() {
+            let seed = tod_seed();
+            let name = "settlement_inside_a_waking_read_starts_the_run";
+            let page = Stream::new(seed, name).between(4, 16);
+            for (behind, settled, repeat) in [(1, true, 3), (4, false, 5)] {
+                let (mut twin, _, wait) = claimed_with_a_due_wait(seed, page);
+                if settled {
+                    let timed_out = twin.rig.kernel.settle_wait(wait, Settlement::Timeout);
+                    assert_eq!(timed_out, Ok(SettleOutcome::Settled));
+                }
+                let (gets, pages) = (twin.store.gets().len(), twin.store.page_reads().len());
+                assert_eq!(twin.did(), PassKind::Started, "the wake with no settlement");
+                let gets = twin.store.gets().len() - gets;
+                let pages = twin.store.page_reads().len() - pages;
+
+                let (mut fx, task, wait) = claimed_with_a_due_wait(seed, page);
+                let key = Key::Task(task);
+                for _ in 1..behind {
+                    fx.store.after_get(key.clone(), || {});
+                }
+                let settling = fx.rig.other_worker();
+                fx.store.after_get(key.clone(), move || {
+                    let timed_out = settling.settle_wait(wait, Settlement::Timeout);
+                    assert_eq!(timed_out, Ok(SettleOutcome::Settled));
+                });
+                let (claimed, _) = fx.rig.task(task);
+                let before = (fx.store.gets().len(), fx.store.page_reads().len());
+                assert_eq!(fx.did(), PassKind::Started, "behind read {behind}");
+                let made = (
+                    fx.store.gets().len() - before.0,
+                    fx.store.page_reads().len() - before.1,
+                );
+                assert_eq!(fx.store.ran().after_get, behind, "the hook ran");
+                let (row, _) = fx.rig.task(task);
+                assert_eq!((row.state, row.woken), (TaskState::Running, true));
+                assert_eq!(
+                    (row.fencing_token, row.lease_expires_at),
+                    (claimed.fencing_token, claimed.lease_expires_at),
+                    "the task stays under the claim's token and expiry"
+                );
+                assert_eq!(fx.rig.wait(wait).state, WaitState::TimedOut);
+                assert_eq!(fx.submits().len(), 1, "one run is submitted");
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                assert_eq!(
+                    made,
+                    (gets + repeat, pages + 3),
+                    "the wake's reads and those of one repeat behind read {behind}"
+                );
+            }
+        }
+
+        #[test]
+        fn waking_read_contended_eight_times_ends_the_wake() {
+            let seed = tod_seed();
+            let name = "waking_read_contended_eight_times_ends_the_wake";
+            let page = Stream::new(seed, name).between(4, 16);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("contended");
+            fx.play(seed, move |_| reader(Key::Task(task)));
+            assert_eq!(fx.did(), PassKind::Claimed);
+            let key = Key::Task(task);
+            for _ in 0..8 {
+                let bump = bump_row(fx.rig.worker_store(), key.clone());
+                fx.store.after_get(key.clone(), bump);
+                fx.store.after_get(key.clone(), || {});
+            }
+            let (row, reads) = (fx.rig.row(&key), fx.store.reads(&key));
+            let (attempts, expiry) = (fx.store.commit_attempts().len(), fx.expiry(task));
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted));
+            assert_eq!(
+                (fx.store.ran().after_get, fx.store.reads(&key) - reads),
+                (16, 16),
+                "each of eight calls reads the task's row twice, and a hook runs behind each read"
+            );
+            let after = fx.rig.row(&key);
+            assert_eq!(after.record(), row.record(), "the task's row is equal");
+            assert_eq!(after.version(), row.version() + 8, "eight puts moved it");
+            assert_eq!(
+                fx.store.commit_attempts().len(),
+                attempts,
+                "the worker's store saw no commit attempt"
+            );
+            assert_eq!(fx.submits(), [], "the ended wake submits no run");
+            assert_eq!(*locked(&fx.logged.stops), [], "no stop is called");
+            assert_eq!(fx.expiry(task), expiry, "the end keeps the expiry");
+            fx.listed_past_expiry(task);
+            fx.start();
+            assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
         }
     }
 }

@@ -17,7 +17,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
-use crate::{Kernel, KernelError, unpack};
+use crate::{Kernel, KernelError, Plan, unpack};
 
 mod inbox;
 mod relay;
@@ -354,13 +354,23 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        self.kernel.wake_context(lease.task)?;
+        self.repeated(|| self.kernel.wake_context(lease.task))?;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let jobs = self.kernel.jobs(lease.task)?;
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
-        self.kernel.begin_run(lease, run_id, &pairs)?;
+        self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))
+    }
+
+    fn repeated<T>(
+        &self,
+        mut call: impl FnMut() -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        self.kernel.attempt(|| match call() {
+            Err(KernelError::Contended) => Ok(Plan::Retry),
+            answer => answer.map(Plan::Done),
+        })
     }
 
     fn run(
