@@ -1042,11 +1042,12 @@ fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8])
 
 /// In the oracle-on run of the two-event case, the first judgment over both events reads `I1.c` while the
 /// snapshot's operation set is empty, and the report's count of dispatch starts is zero at the run's end.
+/// The trace's count of recorded decisions stays constant from that judgment through the run's end.
 fn judge_twins(scenario: Scenario, seed: u64, at: &str) -> Report {
     let first = Arc::new(OnceLock::new());
     let seen = Arc::clone(&first);
     let hooks = Hooks {
-        judgment: Some(Box::new(move |_, point, report| {
+        judgment: Some(Box::new(move |run, point, report| {
             if let crate::engine::Point::Change { after, .. } = point
                 && events_of(after, "k0").count() == 2
             {
@@ -1054,6 +1055,7 @@ fn judge_twins(scenario: Scenario, seed: u64, at: &str) -> Report {
                     (
                         report.failure.as_ref().map(|failure| failure.id.clone()),
                         after.operations().next().is_none(),
+                        run.core().report.trace.records().len(),
                     )
                 });
             }
@@ -1061,11 +1063,17 @@ fn judge_twins(scenario: Scenario, seed: u64, at: &str) -> Report {
         ..Hooks::default()
     };
     let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
-    let (failure, no_operation) = first.get().expect("a snapshot containing both events");
+    let (failure, no_operation, decided) = first.get().expect("a snapshot containing both events");
     assert_eq!(failure, &Some(FailureId::Clause("I1.c".into())), "{at}");
     assert!(
         no_operation,
         "{at}: the worker has no operation to dispatch"
+    );
+    assert_eq!(
+        report.trace.records().len(),
+        *decided,
+        "{at}: the trace's records at the run's end and at the judgment that reads I1.c: {}",
+        report.line()
     );
     assert_eq!(
         dispatch_starts(&report),
