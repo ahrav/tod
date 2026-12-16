@@ -2,7 +2,8 @@
 //! the first scope that lacks the grant and the destinations the whole chain allows.
 //!
 //! The case seeds its choice stream with `TOD_SEED` and its label. Each row uses a fresh rig backed by
-//! `Hooked`, and each read uses a kernel that forwards only `RecordStore::get` to that store.
+//! `Hooked`.
+//! Each read uses a kernel that forwards only `RecordStore::get` to that read's `Hooked` store.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -273,10 +274,10 @@ impl Row {
         assert_eq!(state(), before, "{rule}");
     }
 
-    /// The case inspects the read's `get` calls through the returned `Hooked`. Each hook of
+    /// A `reader_over` kernel performs one read against a fresh `Hooked` store. Each hook of
     /// `moves` runs once, after a read of its key returns, so a peer's commit lands inside a pass. The read
     /// answers `want`, commits nothing through its handle, reaches no destination and makes no indexed read:
-    /// the store fails the first one.
+    /// `GetOnly` panics on the first indexed read.
     /// The reading handle's commit-attempt count stays constant across the read. The store's versioned rows
     /// after the read equal the rows before it with the peers' puts applied in commit order. For a task row
     /// that has both `exposed` and `read_private` set as the read starts, the handle's get count of each chain
@@ -727,6 +728,10 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     assert!(gets.len() > twice.len(), "{at}: {rule}: {longer}: {gets:?}");
     let last = "the reading handle's gets end with one clean pass";
     assert!(gets.ends_with(&twice), "{at}: {rule}: {last}: {gets:?}");
+    let (interrupted, key) = (&gets[..gets.len() - twice.len()], Key::Scope(ancestor));
+    let again = interrupted.iter().filter(|&read| *read == key).count();
+    let moved = "ahead of that pass, the read loads the moved row and reads it again";
+    assert!(again >= 2, "{at}: {rule}: {moved}: {gets:?}");
     placement(ScopeId::STORE);
     let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
                 then each again";

@@ -1,10 +1,5 @@
-//! `Uncalled` stands in for the eight ports beside the record store, and `GetOnly` delegates
-//! `RecordStore::get` to `inner`. All other port methods on either helper panic with `rule` and
-//! `Port::method`, so a case whose clause forbids a port call fails at that call.
-#![allow(
-    dead_code,
-    reason = "each test binary that mounts the helper uses a part of it"
-)]
+//! A case whose clause forbids a port call runs its kernel on these ports and fails at that call.
+#![allow(dead_code, reason = "each test binary uses a part of it")]
 
 use std::sync::Arc;
 
@@ -70,18 +65,15 @@ pub fn ports(rule: &'static str, store: Arc<dyn RecordStore>) -> Ports {
     }
 }
 
-fn called(rule: &str, method: &str) -> ! {
-    panic!("{rule}: the kernel called {method}")
-}
-
-/// Braced methods keep their bodies. Each trailing signature generates a method that panics with
-/// `Port::method`.
+/// `$type` holds a `rule` text. Braced methods keep their bodies; each trailing signature generates a method
+/// that panics with `rule` and `Port::method`.
 macro_rules! fail_on_use {
     ($type:ty, $port:ident { $($written:tt)* } $(fn $method:ident($($arg:ty),*) -> $out:ty;)*) => {
         impl $port for $type {
             $($written)*
             $(fn $method(&self, $(_: $arg),*) -> $out {
-                called(self.rule, concat!(stringify!($port), "::", stringify!($method)))
+                let method = concat!(stringify!($port), "::", stringify!($method));
+                panic!("{}: the kernel called {method}", self.rule)
             })*
         }
     };

@@ -333,7 +333,7 @@ mod acceptance {
             clock: Arc<Racing>,
             kernel: Kernel,
             /// A health read that calls a port beside the record store fails the case under `STORE_ALONE`.
-            reader: Kernel,
+            health_reader: Kernel,
             scope: ScopeId,
             compartment: CompartmentId,
         }
@@ -359,7 +359,7 @@ mod acceptance {
                 });
                 wired.clock = clock.clone();
                 let only = uncalled::ports(STORE_ALONE, wired.record_store.clone());
-                let reader = Kernel::new(only, WorkerId::mint(at, 4).unwrap());
+                let health_reader = Kernel::new(only, WorkerId::mint(at, 1 << 64).unwrap());
                 let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
                 let scope = ScopeId::mint(at, 2).unwrap();
                 let compartment = CompartmentId::of(scope);
@@ -370,7 +370,7 @@ mod acceptance {
                     intake,
                     clock,
                     kernel,
-                    reader,
+                    health_reader,
                     scope,
                     compartment,
                 };
@@ -617,7 +617,7 @@ mod acceptance {
             }
 
             fn health(&self, source: &SourceId) -> IntakeHealth {
-                self.reader.intake_health(source).unwrap()
+                self.health_reader.intake_health(source).unwrap()
             }
 
             /// A failed read of `source` with `error`: `intake` answers `SourceUnreadable`. The call asks for two

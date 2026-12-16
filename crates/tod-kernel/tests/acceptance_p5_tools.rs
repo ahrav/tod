@@ -2211,8 +2211,9 @@ const TWO_STORES: &str = "the question calls no port but the two stores (decisio
 /// A question on this kernel that calls a side port fails the case under `TWO_STORES`.
 fn two_stores(world: &World) -> Kernel {
     let mut ports = uncalled::ports(TWO_STORES, world.gets.clone());
-    let rig = world.rig.ports.ports();
-    (ports.blob_store, ports.clock, ports.entropy) = (world.blobs.clone(), rig.clock, rig.entropy);
+    let live = world.rig.ports.ports();
+    (ports.blob_store, ports.clock, ports.entropy) =
+        (world.blobs.clone(), live.clock, live.entropy);
     let id = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
     Kernel::new(ports, id)
 }
@@ -2297,7 +2298,7 @@ fn question_case(label: &str) {
     );
     changed_event_and_cursor(&world, &before, event);
 
-    let second = kernel.ask_person(&lease, ask(&other)).unwrap();
+    let second = two_stores(&world).ask_person(&lease, ask(&other)).unwrap();
     let deadline = rig.wait(second).deadline.as_millis();
     world.observer().set(Timestamp::from_millis(deadline - 1));
     world.refused(KernelError::NotDue, || {
@@ -2329,7 +2330,7 @@ fn question_case(label: &str) {
 
     let equal = World::new(label);
     let lease = equal.leased();
-    let ids = [(); 2].map(|()| equal.kernel.ask_person(&lease, ask(&text)).unwrap());
+    let ids = [(); 2].map(|()| two_stores(&equal).ask_person(&lease, ask(&text)).unwrap());
     assert_ne!(ids[0], ids[1], "equal text gives two ids");
     for id in ids {
         assert_eq!(equal.rig.wait(id).state, WaitState::Open);
