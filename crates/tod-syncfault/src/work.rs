@@ -41,7 +41,8 @@ fn variant() -> &'static str {
 /// the first handle and then opens a third handle and puts through it, so that a checkpoint which a
 /// handle's first use runs meets a reader's snapshot behind the log's end. `popener` is `opener` with the
 /// reader in a process of its own, which opens behind the fill. `pwriter` is `writer` with the committing
-/// handle in a process of its own.
+/// handle in a process of its own. `prewriter` stops a second process inside its first write to a log,
+/// which holds the engine's write lock, while the first handle commits.
 fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Option<Vec<Op>> {
     use Op::{Busy, Create, Fill, Hold, Peer, PeerPut, Put, Puts, Release, Third};
     let kind = variant();
@@ -79,6 +80,11 @@ fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Op
     }
     if kind == "pwriter" {
         script.extend([Op::PeerProcess, Put(ids[0]), Busy(big), Op::PeerGo, Release]);
+        script.extend(ids[1..5].iter().copied().map(Put));
+        return Some(script);
+    }
+    if kind == "prewriter" {
+        script.push(Op::RewriterProcess(ids[0]));
         script.extend(ids[1..5].iter().copied().map(Put));
         return Some(script);
     }
@@ -169,6 +175,10 @@ enum Op {
     PeerProcess,
     /// Lets the second process put a second id of its own, and waits for that process's end.
     PeerGo,
+    /// Starts a second process whose first use of the store stops ahead of its first write to a log, with
+    /// the engine's write lock held. A thread puts this id through the first handle meanwhile, and the
+    /// second process goes on 300 milliseconds later.
+    RewriterProcess(&'static str),
     /// Lets the stopped thread go on and waits for its end.
     Release,
 }
@@ -936,6 +946,34 @@ fn putter<S: Store>(dir: &Path, log: &Log) -> ! {
     std::process::exit(0)
 }
 
+/// The second process of the `prewriter` schedule: it names its own thread to the gate, opens the store,
+/// puts one id and ends with its handle open. The library stops it ahead of its first write to a log.
+fn rewriter<S: Store>(dir: &Path, log: &Log) -> ! {
+    let first = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == first {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::process::exit(0)
+    });
+    if let Some(arm) = gate("hold.arm") {
+        let own = fs::read_link("/proc/thread-self").expect("the thread's own entry");
+        let own = own.file_name().expect("a thread id").to_string_lossy();
+        fs::write(&arm, format!("{own} rewrite")).expect("arm the gate");
+    }
+    match S::open(dir) {
+        Ok((store, _)) => {
+            let id = format!("{}8001", S::FILL);
+            match store.put(&id) {
+                Ok(detail) => log.line("put", &id, "OK", &detail),
+                Err(text) => log.line("put", &id, "ERR", &text),
+            }
+        }
+        Err(text) => log.line("open", "", "ERR", &text),
+    }
+    std::process::exit(0)
+}
+
 /// The live peer of the `restart` schedule, a process that the caller starts beside the workload's own. It
 /// opens the store, puts once and waits for the mark `peer.go` beside the acks file, which the caller
 /// writes once another process has ended inside its restart of the log. It then puts and reads each put
@@ -1021,6 +1059,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::HoldProcess(id) => ("hold process", id),
             Op::PeerProcess => ("peer process", ""),
             Op::PeerGo => ("peer go", ""),
+            Op::RewriterProcess(id) => ("rewriter process", id),
             Op::Peek => ("read", ""),
         };
         log.step(&format!("{name} {id}"));
@@ -1144,6 +1183,31 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 }
                 Ok(format!("frames {}", frames::<S>(dir)))
             }
+            Op::RewriterProcess(id) => {
+                for name in ["hold.reached", "hold.release", "hold.arm"] {
+                    let _ = gate(name).map(fs::remove_file);
+                }
+                let mut child = spawn(dir, log, "rewriter");
+                let reached = wait(&mut child, "hold.reached");
+                let (writer, lines) = (handle.clone(), Arc::clone(log));
+                let thread = std::thread::spawn(move || put(writer.as_ref(), &lines, id));
+                std::thread::sleep(Duration::from_millis(300));
+                let waited = !thread.is_finished();
+                let _ = gate("hold.release").map(|release| fs::write(release, ""));
+                let answer = thread.join().expect("the putting thread");
+                child.wait().expect("the second process's end");
+                answer.map(|()| {
+                    format!(
+                        "the second process {}; the put of {id} {} behind 300 ms",
+                        if reached {
+                            "stopped ahead of a write to a log"
+                        } else {
+                            "ended with no stop"
+                        },
+                        if waited { "waited" } else { "had answered" }
+                    )
+                })
+            }
             Op::Third => match S::open(dir) {
                 Ok((opened, note)) => {
                     let opened = Arc::new(opened);
@@ -1196,6 +1260,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                         | Op::HoldProcess(_)
                         | Op::PeerProcess
                         | Op::PeerGo
+                        | Op::RewriterProcess(_)
                         | Op::Peek
                 ) =>
             {
@@ -1275,8 +1340,24 @@ fn held<S: Store>(dir: &Path) -> ! {
 
 fn base(store: &str) -> &str {
     for kind in [
-        "popener", "pwriter", "reader", "writer", "plain", "opener", "process", "rewrite", "torn",
-        "getter", "restart", "closer", "prefix", "idle", "onward", "whole", "adopted",
+        "popener",
+        "prewriter",
+        "pwriter",
+        "reader",
+        "writer",
+        "plain",
+        "opener",
+        "process",
+        "rewrite",
+        "torn",
+        "getter",
+        "restart",
+        "closer",
+        "prefix",
+        "idle",
+        "onward",
+        "whole",
+        "adopted",
     ] {
         if let Some(short) = store
             .strip_suffix(kind)
@@ -1315,6 +1396,13 @@ pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
             "records" => peer::<Records>(dir, &log),
             "blobs" => peer::<Blobs>(dir, &log),
             _ => peer::<Spool>(dir, &log),
+        }
+    }
+    if phase == "rewriter" {
+        match base(store) {
+            "records" => rewriter::<Records>(dir, &log),
+            "blobs" => rewriter::<Blobs>(dir, &log),
+            _ => rewriter::<Spool>(dir, &log),
         }
     }
     if phase == "putter" {

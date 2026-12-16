@@ -27,8 +27,9 @@
 //!
 //! The gate stops one thread inside one call. `hold.arm` of the shadow directory names a thread id and a
 //! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
-//! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. The
-//! stopped thread removes `hold.arm`, writes `hold.reached` and goes on once `hold.release` stands.
+//! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. With
+//! `rewrite`, it stops ahead of its next `pwrite` to a log. The stopped thread removes `hold.arm`, writes
+//! `hold.reached` and goes on once `hold.release` stands.
 //!
 //! While the workload's step holds the word of `SYNCFAULT_QUIET`, sync calls run and are logged with the
 //! number 0 and take no fault, so a step whose count of sync calls varies from run to run leaves the later
@@ -458,10 +459,16 @@ fn gate(fd: c_int, kind: &str) {
             let name = descriptor_name(fd);
             name.ends_with("-wal") || name.ends_with("-journal") || name.ends_with("-shm")
         };
+        // `read` stops at any tracked file, `rewrite` at a log, and `copy` at a main file.
+        let fits = || match kind {
+            "read" => true,
+            "rewrite" => descriptor_name(fd).ends_with("-wal"),
+            _ => !log(),
+        };
         if thread == Some(own)
             && fields.next() == Some(kind)
             && matches!(config.fid_of_fd(fd), Some((_, false)))
-            && (kind == "read" || !log())
+            && fits()
         {
             let release = config.shadow.join("hold.release");
             let _ = fs::remove_file(&arm);
@@ -585,6 +592,7 @@ pub unsafe extern "C" fn pwrite(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "copy");
+    gate(fd, "rewrite");
     event(fd, "pwrite", at, count as u64);
     wrote_at(
         {
@@ -604,6 +612,7 @@ pub unsafe extern "C" fn pwrite64(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "copy");
+    gate(fd, "rewrite");
     event(fd, "pwrite", at, count as u64);
     wrote_at(
         {
