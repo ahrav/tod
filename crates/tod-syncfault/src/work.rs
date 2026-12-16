@@ -36,12 +36,28 @@ fn variant() -> &'static str {
 /// the log past the engine's bound.
 /// `reader` stops a read of the second handle while the checkpoint runs. `writer` stops the first handle
 /// inside the checkpoint's copy while the second handle commits `ids[7]`. `plain` runs the same puts with
-/// no stop.
+/// no stop. `opener` opens the second handle ahead of the fill, stops its read, commits once more through
+/// the first handle and then opens a third handle and puts through it, so that a checkpoint which a
+/// handle's first use runs meets a reader's snapshot behind the log's end.
 fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Option<Vec<Op>> {
-    use Op::{Busy, Create, Fill, Hold, Peer, PeerPut, Put, Puts, Release};
+    use Op::{Busy, Create, Fill, Hold, Peer, PeerPut, Put, Puts, Release, Third};
     let kind = variant();
     if kind.is_empty() {
         return None;
+    }
+    if kind == "opener" {
+        let mut script = vec![Create];
+        script.extend(fill.is_empty().then_some(Put(ids[5])));
+        script.push(Peer);
+        script.push(fill.first().map_or(Put(ids[6]), |&frames| Fill(frames)));
+        script.extend([Put(ids[0]), Hold, Put(ids[7]), Third, Release]);
+        match (big, fill.get(1)) {
+            (Some(id), _) => script.push(Put(id)),
+            (None, Some(&frames)) => script.push(Fill(frames)),
+            (None, None) => {}
+        }
+        script.extend(ids[1..5].iter().copied().map(Put));
+        return Some(script);
     }
     let mut script = vec![Create];
     match fill.first() {
@@ -111,6 +127,8 @@ enum Op {
     Busy(Option<&'static str>),
     /// Puts through the second handle.
     PeerPut(&'static str),
+    /// Opens a third handle on the store and puts one generated id through it.
+    Third,
     /// Lets the stopped thread go on and waits for its end.
     Release,
 }
@@ -628,6 +646,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::Busy(id) => ("busy", id.unwrap_or("")),
             Op::PeerPut(id) => ("peer put", id),
             Op::Release => ("release", ""),
+            Op::Third => ("third", ""),
         };
         log.step(&format!("{name} {id}"));
         let answer = match op {
@@ -687,6 +706,20 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 }));
                 Ok(format!("frames {}", frames::<S>(dir)))
             }
+            Op::Third => match S::open(dir) {
+                Ok((opened, note)) => {
+                    let opened = Arc::new(opened);
+                    let id = fresh::<S>(&next);
+                    let answer = put(Some(&opened), log, id);
+                    // The third handle stays open to the workload's end, as a peer process would.
+                    std::mem::forget(opened);
+                    match answer {
+                        Ok(()) => Ok(format!("opened {note}; put {id}")),
+                        Err(text) => Ok(format!("opened {note}; put {id} refused: {text}")),
+                    }
+                }
+                Err(text) => Ok(format!("open refused: {text}")),
+            },
             Op::PeerPut(id) => {
                 // A refused put of the second handle beside the stopped first one is a busy answer
                 // of the schedule and no fault.
@@ -707,7 +740,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
         };
         match answer {
             Ok(_) if matches!(op, Op::Put(_) | Op::PeerPut(_) | Op::Fill(_) | Op::Puts(_)) => {}
-            Ok(detail) if matches!(op, Op::Hold | Op::Busy(_) | Op::Release) => {
+            Ok(detail) if matches!(op, Op::Hold | Op::Busy(_) | Op::Release | Op::Third) => {
                 log.line(name, id, "NOTE", &detail);
             }
             Ok(detail) => log.line(name, id, "OK", &detail),
@@ -749,7 +782,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
 }
 
 fn base(store: &str) -> &str {
-    for kind in ["reader", "writer", "plain"] {
+    for kind in ["reader", "writer", "plain", "opener"] {
         if let Some(short) = store
             .strip_suffix(kind)
             .and_then(|short| short.strip_suffix('-'))
