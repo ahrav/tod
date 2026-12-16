@@ -31,7 +31,7 @@ published sentences turn false with them; each is quoted and ends here, and the 
 What holds in their place:
 
 - `load concurrent` steps one worker through the service's step function, `serve::run::Stepper::step`: the loop
-  of `load::steps` calls `Stepper::step` and nothing else of the worker. The case
+  of `load::drive` calls `Stepper::step` and nothing else of the worker. The case
   `one_call_site_of_the_pass_and_one_of_the_take_in_stand_under_tod_src` of `crates/tod/tests/serve.rs` is a
   literal source check: it counts the spellings `.pass(`, `.take_in(`, `::pass` and `::take_in` under
   `crates/tod/src` and finds one of each name, in `serve/run.rs`; it resolves no alias, macro or indirect call.

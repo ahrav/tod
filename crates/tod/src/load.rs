@@ -121,7 +121,7 @@ pub fn parent(tmpdir: Option<OsString>) -> PathBuf {
     feature = "destination-file"
 ))]
 pub use workloads::{
-    ARRIVALS, KIND, STALL, burst_figures, concurrent, growth, growth_figures, host_clock,
+    ARRIVALS, KIND, STALL, burst_figures, concurrent, drive, growth, growth_figures, host_clock,
     open_on_host, recovery_figures, run, set_up, within,
 };
 
@@ -143,6 +143,8 @@ mod workloads {
     use tod_core::ports::entropy::Entropy;
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+    use tod_core::ports::runner::Runner;
+    use tod_core::ports::wiring::Ports;
     use tod_core::records::{
         CompartmentId, DeliveryKey, EventKind, EventStatus, Key, ScopeId, TaskState,
     };
@@ -342,14 +344,26 @@ mod workloads {
     }
 
     fn steps(opened: &Opened) -> Result<Vec<Figure>, Word> {
-        unused(opened)?;
-        append(opened)?;
-        let source = setup::source();
         let fixed = Fixed::default();
         let entropy = OsEntropy::system().map_err(|_| Word::Workload)?;
         let clock = Arc::new(OsClock::system());
         let ports = wire::service_ports(opened, &fixed, clock, Arc::new(entropy));
-        let stepper = Stepper::new(ports, fixed.runner.clone());
+        drive(opened, ports, fixed.runner.clone())
+    }
+
+    /// `drive` appends the arrivals to the spool of `opened` and steps a worker over `ports` and `runner`. The
+    /// caller passes the service's ports of `opened`. `drive` returns figures where 300 steps answered a
+    /// finished run, the store holds 300 events `Handled` and 300 tasks `Done`, and the spool's acknowledged
+    /// position, read after the last step, equals its last position.
+    pub fn drive(
+        opened: &Opened,
+        ports: Ports,
+        runner: Arc<dyn Runner>,
+    ) -> Result<Vec<Figure>, Word> {
+        unused(opened)?;
+        append(opened)?;
+        let source = setup::source();
+        let stepper = Stepper::new(ports, runner);
         let mut stepper = stepper.map_err(|_| Word::Workload)?;
         let records = &*opened.records;
         let (mut finished, mut idle, mut oldest) = (0, 0, 0);
@@ -370,7 +384,7 @@ mod workloads {
             return Err(Word::Workload);
         }
         let runs = ended(records)?;
-        if finished < ARRIVALS {
+        if finished < ARRIVALS || !drained(opened) {
             return Err(Word::Stalled);
         }
         if oldest == 0 {
@@ -378,6 +392,14 @@ mod workloads {
         }
         let age = oldest as f64 / 1_000.0;
         Ok(vec![Figure::Value(age), Figure::Count(runs)])
+    }
+
+    /// `drained` returns true where the spool reads the acknowledged position and the last position of
+    /// `setup::source()` and the two are equal.
+    fn drained(opened: &Opened) -> bool {
+        let (source, spool) = (setup::source(), &opened.spool);
+        let positions = (spool.acked(&source), spool.last(&source));
+        matches!(positions, (Ok(acked), Ok(last)) if acked == last)
     }
 
     /// `ended` returns the count of `Done` tasks where the store holds `ARRIVALS` events, each `Handled`, and

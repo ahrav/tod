@@ -36,9 +36,22 @@ of one of them judges the reading itself; `load` passes each reading through the
   greatest difference: `oldest_pending_age` is that greatest age in seconds, and the summary's own query time
   stands inside it. `runs` is the count of tasks `Done`, and both figures print only where the store holds 300
   events, each `Handled`, and 300 tasks, each `Done`, and 300 steps answered a finished run, in the order of
-  words that `220-the-command-load-its-words-its-statuses-and-its-line.md` gives. An age of 0 is no value above
-  zero and prints `reading`, and `steps` returns that word ahead of the
-  removal of the layout, so the load's directory and its stores stay. Ahead of its first append the load refuses
+  words that `220-the-command-load-its-words-its-statuses-and-its-line.md` gives. The decision panel's ruling
+  on this pull request withdraws the reading that the store's counts alone condition the print, and this
+  sentence replaces it: after its last step, ahead of the figures and of every removal, the load reads the
+  spool's acknowledged position of `intake` and its last position, and where either read fails or the two
+  differ it prints `stalled` with no figure and leaves its directory with its stores, as a load that did not
+  finish. The kernel commits a chunk ahead of its acknowledgement and keeps the chunk where the acknowledgement
+  fails (`171-intake-returns-every-chunk-it-knows-committed.md`), the worker's take-in goes on over that error,
+  and a spool handle that met an engine error other than a busy lock answers `Unavailable` to each later call,
+  so one such error in the last chunk's acknowledgement leaves the counts whole over a spool whose acknowledged
+  position stands behind its last. The check reads the two positions as they stand after the last step: an
+  acknowledgement that failed and that a later take-in repeated with success leaves a drained spool, and such a
+  load prints its figures. The loop is the library function `load::drive`, which takes the opened root, the
+  service's ports of that root and a runner, so a case replaces one port; `load::concurrent` and the command
+  build the ports on the host's clock and entropy with the fixed peer's runner and call it. An age of 0 is no
+  value above zero and prints `reading`, and `drive` returns that word ahead of the removal of the layout, so
+  the load's directory and its stores stay. Ahead of its first append the load refuses
   with `workload` a root whose store holds an event or a task, or whose spool holds a delivery of `intake` past
   its acknowledgement; a set-up root, paused or not, passes. The check reads the root once, ahead of the append,
   so the figures count the load's own work where the caller of `load::concurrent` holds the root for the load

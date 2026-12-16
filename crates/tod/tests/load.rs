@@ -605,8 +605,17 @@ mod ld_4_private_directory {
 mod ld_5_concurrent_ends_300_runs {
     use super::*;
     use std::collections::BTreeMap;
-    use tod::serve::layout::SPOOL;
-    use tod_core::records::{ContentHash, DeliveryId, DeliveryKey, EventStatus};
+    use std::sync::atomic::AtomicUsize;
+    use tod::serve::layout::{Layout, SPOOL};
+    use tod::serve::setup::Opened;
+    use tod::serve::wire::{self, Fixed};
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::wiring::Ports;
+    use tod_core::records::{
+        ContentHash, DeliveryId, DeliveryKey, EventStatus, Position, SourceId,
+    };
+    use tod_host_os::{OsClock, OsEntropy};
     use tod_intake_spool::IntakeSpool;
 
     fn set_up(case: &Case) -> support::StoreClock {
@@ -837,6 +846,124 @@ mod ld_5_concurrent_ends_300_runs {
         let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
         assert_eq!(spool.last(&support::source()), Ok(last), "no append");
         drop(spool);
+        case.finish();
+    }
+
+    fn host_ports(opened: &Opened, fixed: &Fixed) -> Ports {
+        let entropy = OsEntropy::system().expect("the random device opens");
+        wire::service_ports(
+            opened,
+            fixed,
+            Arc::new(OsClock::system()),
+            Arc::new(entropy),
+        )
+    }
+
+    /// `Closing` passes each read to the spool. It answers `Unavailable` to the first `closed` acknowledgements
+    /// through the spool's last position, counts them in `refused`, and passes every other one to the spool.
+    struct Closing {
+        spool: Arc<IntakeSpool>,
+        closed: usize,
+        refused: AtomicUsize,
+    }
+
+    impl Intake for Closing {
+        fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+            self.spool.read(source, after, max)
+        }
+
+        fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+            let last = self.spool.last(source) == Ok(through);
+            if !last || self.refused.load(Ordering::SeqCst) == self.closed {
+                return self.spool.ack(source, through);
+            }
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "the planted acknowledgement failed",
+            ))
+        }
+    }
+
+    /// Runs `load::drive` over the service's ports of `opened` with `Closing` as the intake. Answers the
+    /// figures and the count of refused acknowledgements.
+    fn closing(opened: &Opened, closed: usize) -> (Result<Vec<Figure>, Word>, usize) {
+        let fixed = Fixed::default();
+        let mut ports = host_ports(opened, &fixed);
+        let intake = Arc::new(Closing {
+            spool: opened.spool.clone(),
+            closed,
+            refused: AtomicUsize::new(0),
+        });
+        ports.intake = intake.clone();
+        let figures = load::drive(opened, ports, fixed.runner.clone());
+        (figures, intake.refused.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_last_acknowledgement_that_fails_ends_the_load_as_stalled_and_leaves_its_directory() {
+        let case = Case::new("load-unacked");
+        let parent = at_mode(&case, "tmp", 0o1777);
+        let (mut root, mut driven) = (PathBuf::new(), None);
+        let figures = load::within(&parent, |dir| {
+            let (run, opened) = load::open_on_host(dir)?;
+            root = run.path().to_path_buf();
+            let (figures, refused) = closing(&opened, usize::MAX);
+            driven = Some((figures.clone(), refused));
+            figures
+        });
+        let (driven, refused) = driven.expect("the load ran");
+        assert_eq!(driven, Err(Word::Stalled), "the figures of the load");
+        assert_eq!(figures, Err(Word::Stalled), "the load's directory stays");
+        assert_eq!(
+            load::line(Load::Concurrent, &figures),
+            r#"{"v":1,"load":"concurrent","figures":{},"error":"stalled"}"#,
+            "the line holds no figure of runs"
+        );
+        assert!(refused > 1, "the take-in went on over {refused} refusals");
+        let left = support::listing(&parent);
+        assert_eq!(left.len(), 1, "the load's directory stands: {left:?}");
+        let dir = parent.join(&left[0].0);
+        assert_eq!(mode(&dir), 0o700, "{}", left[0].0);
+        assert!(root.starts_with(&dir), "{root:?} under {dir:?}");
+        let layout = Layout::new(&root);
+        let clock = support::StoreClock::at(START);
+        support::ended(&support::open_records(&layout, &clock), load::ARRIVALS);
+        let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the spool opens");
+        let last = spool.last(&support::source()).expect("the last position");
+        let acked = spool
+            .acked(&support::source())
+            .expect("the acknowledgement");
+        assert!(
+            acked < last,
+            "the spool that stands holds a delivery past {acked:?}, up to {last:?}"
+        );
+        drop(spool);
+        case.finish();
+    }
+
+    #[test]
+    fn a_last_acknowledgement_that_fails_once_and_then_passes_leaves_the_figures() {
+        let case = Case::new("load-acked-later");
+        let clock = support::StoreClock::at(START);
+        let ticking = store_clock(|reads| START + 1_000 + reads);
+        let opened = load::set_up(case.root(), &ticking).expect("the service's set-up");
+        let (figures, refused) = closing(&opened, 1);
+        drop(opened);
+        assert_eq!(refused, 1, "one acknowledgement failed");
+        assert!(
+            matches!(
+                figures.as_deref(),
+                Ok([Figure::Value(_), Figure::Count(300)])
+            ),
+            "{figures:?}"
+        );
+        assert_eq!(
+            positions(&case).0,
+            positions(&case).1,
+            "a later acknowledgement drained the spool"
+        );
+        support::ended(&support::open_records(&case.layout(), &clock), 300);
         case.finish();
     }
 
