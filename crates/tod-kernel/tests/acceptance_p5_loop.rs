@@ -522,6 +522,9 @@ impl RecordStore for Clocked {
 
 struct PanicsOnReply(RunRequest);
 
+/// The test expects the pass to propagate the `assert!` message from `PanicsOnReply::next`.
+const PLACED_PANIC: &str = "the peer panics on its first reply";
+
 impl ScriptedPeer for PanicsOnReply {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
         assert!(reply.is_none(), "the peer panics on its first reply");
@@ -3076,6 +3079,16 @@ mod acceptance {
                 fx.start();
                 let caught = catch_unwind(AssertUnwindSafe(|| fx.worker.pass()));
                 assert!(caught.is_err(), "the peer's panic crosses the pass");
+                let payload = caught.expect_err("the pass panicked");
+                let text = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+                assert_eq!(
+                    text,
+                    Some(PLACED_PANIC),
+                    "the panic that crosses the pass is the one the peer raises"
+                );
                 let (run, log) = (fx.run(), fx.log());
                 assert_eq!(fx.stops(), 0, "the caught panic stopped nothing");
                 if drops {
