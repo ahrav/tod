@@ -27,6 +27,7 @@ pub const KILL_AT: &str = "TOD_WHOLE_KILL_AT";
 pub const LIMIT_MS: &str = "TOD_WHOLE_LIMIT_MS";
 pub const GOALS: &str = "TOD_WHOLE_GOALS";
 pub const PLAN: &str = "TOD_WHOLE_PLAN";
+pub const CLAIM_WOKEN: &str = "TOD_WHOLE_CLAIM_WOKEN";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
@@ -99,9 +100,8 @@ impl Shape {
 /// own table lists only what the role opened.
 fn role(root: &Path, role: &str, shape: Shape) -> Command {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let held = HELD.get_or_init(|| {
-        tod::descriptors::inherited().expect("the descriptor table reads")
-    });
+    let held =
+        HELD.get_or_init(|| tod::descriptors::inherited().expect("the descriptor table reads"));
     let shell = if held.iter().all(|fd| *fd <= 9) {
         "/bin/sh"
     } else {
@@ -183,7 +183,9 @@ fn operator(root: &Path, word: &str, task: Option<&str>) -> String {
 
 fn first_task(root: &Path, shape: Shape) -> Option<String> {
     let lines = report(root, shape);
-    let ids = lines.iter().find_map(|line| line.strip_prefix("~ tasks="))?;
+    let ids = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("~ tasks="))?;
     ids.split(',')
         .next()
         .filter(|id| !id.is_empty())
@@ -295,7 +297,10 @@ fn standing_peers(root: &Path, within: Duration) -> usize {
             .filter(|pid| Path::new("/proc").join(pid).exists())
             .count();
         if standing == 0 || started.elapsed() >= within {
-            for pid in pids.iter().filter(|pid| Path::new("/proc").join(pid).exists()) {
+            for pid in pids
+                .iter()
+                .filter(|pid| Path::new("/proc").join(pid).exists())
+            {
                 let status = fs::read_to_string(Path::new("/proc").join(pid).join("stat"));
                 let noted: Vec<String> = lines_of(&root.join(PEER_LOG))
                     .into_iter()
@@ -345,7 +350,10 @@ fn clean(run: &Path, shape: Shape) -> (Vec<String>, Duration) {
     let end = run_host(&root, shape, &Cut::None, "clean", &mut (None, Vec::new()));
     let report = report(&root, shape);
     let sites = lines_of(&root.join(SITE_LOG));
-    println!("clean run of {shape:?}: host {end:?}, {} sites", sites.len());
+    println!(
+        "clean run of {shape:?}: host {end:?}, {} sites",
+        sites.len()
+    );
     for line in &report {
         println!("  {line}");
     }
@@ -479,7 +487,10 @@ fn sweep(shape: Shape, kinds: &str) {
             failed += 1;
             format!("DIFFERS {:?}", outcome.differing)
         };
-        let second = outcome.second.as_ref().map(|end| (end.code, end.took.as_millis()));
+        let second = outcome
+            .second
+            .as_ref()
+            .map(|end| (end.code, end.took.as_millis()));
         println!(
             "{:<36} first {:?}/{:?} in {:>5} ms, orphans {}, second {second:?}: {verdict}",
             outcome.label,
@@ -492,7 +503,10 @@ fn sweep(shape: Shape, kinds: &str) {
             println!("    {line}");
         }
     }
-    println!("sweep of {shape:?}: {} cuts, {failed} differ", outcomes.len());
+    println!(
+        "sweep of {shape:?}: {} cuts, {failed} differ",
+        outcomes.len()
+    );
     assert_eq!(failed, 0, "every cut ends in its expected state");
 }
 

@@ -5,9 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
 
-use tod_core::records::{
-    CancelRule, CorrelationId, OperationState, Timestamp, Trigger, WaitState,
-};
+use tod_core::records::{CancelRule, CorrelationId, OperationState, Timestamp, Trigger, WaitState};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
 use tod_runner_child::wire;
