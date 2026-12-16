@@ -2,7 +2,8 @@
 Area: Service
 
 The service of the first deployment is library code of the package `tod`, in the module `tod::serve`, behind the
-features `intake-spool`, `host-os` and `destination-file`, which are default features. Its one entry,
+features `intake-spool`, `host-os` and `destination-file`, which are default features; the package takes
+`tod-host-os` as an optional dependency behind the new default feature `host-os`. Its one entry,
 `tod::serve::entry`, takes the words behind `serve`, the root and the host's values (`tod::serve::Host`: the
 record store's clock, the loop's wait and the stop points), and answers the process's exit status: 2 with the
 usage line of `serve` on standard error for a refused line or a refused pair of mode and destination, before any
