@@ -3645,6 +3645,7 @@ mod first_use {
     struct Counts {
         checkpoints: AtomicUsize,
         timeouts: AtomicUsize,
+        actions: AtomicUsize,
     }
 
     impl Counts {
@@ -3654,12 +3655,17 @@ mod first_use {
                 self.timeouts.load(Ordering::SeqCst),
             )
         }
+
+        fn actions(&self) -> usize {
+            self.actions.load(Ordering::SeqCst)
+        }
     }
 
     fn counting(connection: &mut Connection, counts: &Arc<Counts>) {
         let counted = Arc::clone(counts);
         connection
             .authorizer(Some(move |context: AuthContext<'_>| {
+                counted.actions.fetch_add(1, Ordering::SeqCst);
                 if let AuthAction::Pragma { pragma_name, .. } = context.action {
                     if pragma_name.eq_ignore_ascii_case("wal_checkpoint") {
                         counted.checkpoints.fetch_add(1, Ordering::SeqCst);
@@ -4679,7 +4685,9 @@ mod first_use {
             );
             let counts = Arc::new(Counts::default());
             let armed = Arc::new(AtomicBool::new(false));
+            let steps = Arc::new(AtomicUsize::new(0));
             let (seen, due, path) = (Arc::clone(&counts), Arc::clone(&armed), peer.path.clone());
+            let stepped = Arc::clone(&steps);
             let store = adopted(&peer, |connection| {
                 no_wait(connection);
                 threshold(connection);
@@ -4689,6 +4697,7 @@ mod first_use {
                     .progress_handler(
                         1,
                         Some(move || {
+                            stepped.fetch_add(1, Ordering::SeqCst);
                             let answered = if leg == "checkpoint" {
                                 log_len(&path) == 0
                             } else {
@@ -4703,6 +4712,16 @@ mod first_use {
                     .expect("install the progress handler");
             });
             let store = Arc::new(store);
+            let beside = compartment(94);
+            peer.dir.made_database(store.path(beside));
+            assert_eq!(open(&peer.root).put(beside, B), Ok(ContentHash::of(B)));
+            let beside_counts = Arc::new(Counts::default());
+            let mut sound =
+                open_file(&store.path(beside)).expect("open the other compartment's connection");
+            counting(&mut sound, &beside_counts);
+            store
+                .adopt(beside, sound)
+                .expect("adopt the other compartment's connection");
             let (checkpoints, timeouts) = counts.read();
             assert_eq!(timeouts, 0, "{leg}: admission reads no timeout");
             armed.store(true, Ordering::SeqCst);
@@ -4771,10 +4790,48 @@ mod first_use {
                 ran,
                 "{leg}: the refused put prepares no statement"
             );
+            let refusal = format!("the handle is quarantined by its first fault: {INTERRUPTED}");
+            let counted = || {
+                (
+                    counts.actions(),
+                    steps.load(Ordering::SeqCst),
+                    beside_counts.actions(),
+                )
+            };
+            for (put, into, bytes) in [
+                ("a second payload", peer.at, super::LATER),
+                ("the named payload into another compartment", beside, B),
+                ("the named payload a second time", peer.at, B),
+            ] {
+                let before = counted();
+                let answer = store.put(into, bytes);
+                assert_eq!(
+                    (
+                        answer
+                            .as_ref()
+                            .map_err(|error| (error.kind(), error.detail())),
+                        counted(),
+                        store.fault()
+                    ),
+                    (
+                        Err((PortErrorKind::Unavailable, &*refusal)),
+                        before,
+                        Some(fault)
+                    ),
+                    "{leg}: the quarantined handle refuses {put}, keeps its fault, and compiles and steps no statement"
+                );
+            }
+            let quiet = counted();
             assert_eq!(
                 settings(&store, peer.at),
                 (77, true),
                 "{leg}: a quarantining step turns the checkpoint on close off"
+            );
+            assert_eq!(pragma(&store, beside, "busy_timeout"), 5000);
+            let live = counted();
+            assert!(
+                live.0 > quiet.0 && live.1 > quiet.1 && live.2 > quiet.2,
+                "{leg}: each count rises with a statement of its connection: {quiet:?}, then {live:?}"
             );
             drop((store, peer.connection));
             peer.dir.finish();
