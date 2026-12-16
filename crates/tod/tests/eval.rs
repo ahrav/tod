@@ -44,12 +44,22 @@ mod wire {
 
 mod acceptance {
     mod p9 {
+        use std::path::{Path, PathBuf};
+
+        fn dir() -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/eval_cases")
+        }
+
         mod fixtures {
-            use std::path::{Path, PathBuf};
+            use std::cell::RefCell;
 
             use tod_sim::eval::case::{Pinned, Verdict};
             use tod_sim::eval::replay::{Memory, Replayed, read_directory};
             use tod_sim::eval::version::{Condition, Design, DoNothing, Scripted, Version};
+
+            use super::dir;
+
+            const MEMORY: &[u8] = b"[\"nightly run of cedar: test export_csv fails\"]\n";
 
             struct QuietIsNew;
 
@@ -64,8 +74,18 @@ mod acceptance {
                 }
             }
 
-            fn dir() -> PathBuf {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/eval_cases")
+            #[derive(Default)]
+            struct Conditions(RefCell<Vec<Condition>>);
+
+            impl Version for Conditions {
+                fn design(&self) -> Design {
+                    Design::default()
+                }
+
+                fn attempt(&self, _: &Pinned, memory: &Condition) -> Option<Verdict> {
+                    self.0.borrow_mut().push(memory.clone());
+                    None
+                }
             }
 
             #[track_caller]
@@ -102,19 +122,35 @@ mod acceptance {
                 let line = r#"tod-verdict {"case": "dev-q0", "verdict": "new"}"#;
                 replayed(&QuietIsNew, &[line]);
             }
+
+            #[test]
+            fn each_fixture_receives_the_memory_file_as_its_word_reads_it() {
+                let rows = [
+                    (Memory::Reset, Condition::Reset),
+                    (Memory::Frozen, Condition::Frozen(Some(MEMORY.to_vec()))),
+                    (Memory::Updating, Condition::Updating(Some(MEMORY.to_vec()))),
+                ];
+                for (memory, condition) in rows {
+                    let seen = Conditions::default();
+                    let replayed = read_directory(&dir(), memory, &seen);
+                    assert_eq!(replayed.map(|replayed| replayed.cases), Ok(3));
+                    assert_eq!(
+                        seen.0.take(),
+                        [condition.clone(), condition.clone(), condition]
+                    );
+                }
+            }
         }
 
         mod child_runs {
-            use std::path::{Path, PathBuf};
+            use std::path::Path;
             use std::process::{Command, Output};
+
+            use super::dir;
 
             const REPLAY: &str = "eval::replay";
             const SIBLING: &str =
                 "wire::the_scripted_version_writes_its_lines_through_the_same_function";
-
-            fn dir() -> PathBuf {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/eval_cases")
-            }
 
             fn child(name: &str, threads: u8, vars: Option<(&Path, &str)>) -> Output {
                 let mut command = Command::new(std::env::current_exe().expect("the test binary"));
@@ -130,32 +166,57 @@ mod acceptance {
             struct Streams {
                 cases: Vec<String>,
                 result: String,
-                verdicts: [Vec<String>; 2],
+                out_verdicts: Vec<String>,
+                err_verdicts: Vec<String>,
                 errors: Vec<String>,
             }
 
             fn streams(child: &Output) -> Streams {
-                let out = String::from_utf8_lossy(&child.stdout).into_owned();
-                let err = String::from_utf8_lossy(&child.stderr).into_owned();
-                let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
-                let (out, errors) = (lines(&out), lines(&err));
+                let lines = |bytes: &[u8]| {
+                    let text = String::from_utf8_lossy(bytes);
+                    text.lines().map(str::to_owned).collect::<Vec<_>>()
+                };
+                let (out, errors) = (lines(&child.stdout), lines(&child.stderr));
                 let verdicts = |lines: &[String]| {
                     let lines = lines.iter().filter(|line| line.starts_with("tod-verdict "));
                     lines.cloned().collect::<Vec<_>>()
                 };
                 let result = out.iter().find(|line| line.starts_with("test result: "));
+                let cases = out
+                    .iter()
+                    .filter(|line| line.starts_with("test ") && !line.starts_with("test result: "));
                 Streams {
-                    cases: out
-                        .iter()
-                        .filter(|line| {
-                            line.starts_with("test ") && !line.starts_with("test result: ")
-                        })
-                        .cloned()
-                        .collect(),
+                    cases: cases.cloned().collect(),
                     result: result.cloned().unwrap_or_default(),
-                    verdicts: [verdicts(&out), verdicts(&errors)],
+                    out_verdicts: verdicts(&out),
+                    err_verdicts: verdicts(&errors),
                     errors,
                 }
+            }
+
+            #[track_caller]
+            fn ends_zero(
+                (name, threads): (&str, u8),
+                vars: Option<(&Path, &str)>,
+                verdicts: &[&str],
+                summary: &str,
+            ) {
+                let child = child(name, threads, vars);
+                let seen = streams(&child);
+                let run = format!("{name} at {threads} threads with {vars:?}");
+                let errors = seen.errors.join("\n");
+                assert_eq!(child.status.code(), Some(0), "{run}: {errors}");
+                assert_eq!(seen.cases, [format!("test {name} ... ok")], "{run}");
+                let passed = seen
+                    .result
+                    .starts_with("test result: ok. 1 passed; 0 failed;");
+                assert!(passed, "{run}: {}", seen.result);
+                assert_eq!(seen.out_verdicts, Vec::<String>::new(), "{run}");
+                assert_eq!(seen.err_verdicts, verdicts, "{run}");
+                assert!(
+                    seen.errors.iter().any(|line| line == summary),
+                    "{run}: {errors}"
+                );
             }
 
             #[test]
@@ -165,67 +226,38 @@ mod acceptance {
                     r#"tod-verdict {"case": "dev-q0", "verdict": "quiet"}"#,
                     r#"tod-verdict {"case": "dev-r0", "verdict": "repeat"}"#,
                 ];
+                let dir = dir();
                 for threads in [1, 2] {
                     for word in ["reset", "frozen", "updating"] {
-                        let child = child(SIBLING, threads, Some((&dir(), word)));
-                        let seen = streams(&child);
-                        assert_eq!(
-                            child.status.code(),
-                            Some(0),
-                            "{threads} {word}: {}",
-                            seen.errors.join("\n")
-                        );
-                        assert_eq!(seen.cases, [format!("test {SIBLING} ... ok")]);
-                        assert!(
-                            seen.result
-                                .starts_with("test result: ok. 1 passed; 0 failed;")
-                        );
-                        assert_eq!(
-                            seen.verdicts,
-                            [Vec::new(), lines.map(str::to_owned).to_vec()]
-                        );
-                        let dir = dir();
                         let summary = format!(
                             "eval::replay: dir={dir:?} memory={word} cases=3 judged=3 unreplayable=0"
                         );
-                        assert!(seen.errors.contains(&summary), "{:?}", seen.errors);
+                        let vars = Some((dir.as_path(), word));
+                        ends_zero((SIBLING, threads), vars, &lines, &summary);
                     }
                 }
             }
 
             #[test]
             fn eval_replay_ends_zero_with_its_summary_and_no_verdict_line() {
+                let dir = dir();
                 let runs = [
                     (1, Some("reset")),
                     (1, Some("frozen")),
                     (1, Some("updating")),
+                    (2, None),
+                    (2, Some("frozen")),
+                    (2, Some("updating")),
                 ];
-                let runs =
-                    runs.into_iter()
-                        .chain([(2, None), (2, Some("frozen")), (2, Some("updating"))]);
                 for (threads, word) in runs {
-                    let dir = dir();
-                    let child = child(REPLAY, threads, word.map(|word| (dir.as_path(), word)));
-                    let seen = streams(&child);
-                    assert_eq!(
-                        child.status.code(),
-                        Some(0),
-                        "{threads} {word:?}: {}",
-                        seen.errors.join("\n")
-                    );
-                    assert_eq!(seen.cases, [format!("test {REPLAY} ... ok")]);
-                    assert!(
-                        seen.result
-                            .starts_with("test result: ok. 1 passed; 0 failed;")
-                    );
-                    assert_eq!(seen.verdicts, [Vec::<String>::new(), Vec::new()]);
                     let summary = match word {
                         Some(word) => format!(
                             "eval::replay: dir={dir:?} memory={word} cases=3 judged=0 unreplayable=0"
                         ),
                         None => r#"eval::replay: dir="tests/eval_cases" memory=reset cases=3 judged=0 unreplayable=0"#.to_owned(),
                     };
-                    assert!(seen.errors.contains(&summary), "{:?}", seen.errors);
+                    let vars = word.map(|word| (dir.as_path(), word));
+                    ends_zero((REPLAY, threads), vars, &[], &summary);
                 }
             }
 
@@ -238,13 +270,11 @@ mod acceptance {
                     let seen = streams(&child);
                     assert_eq!(child.status.code(), Some(101));
                     assert_eq!(seen.cases, [format!("test {REPLAY} ... FAILED")]);
-                    assert_eq!(seen.verdicts, [Vec::<String>::new(), Vec::new()]);
+                    let verdicts = [seen.out_verdicts, seen.err_verdicts];
+                    assert_eq!(verdicts, [Vec::<String>::new(), Vec::new()]);
                     let path = format!("{absent:?}");
-                    assert!(
-                        seen.errors.iter().any(|line| line.contains(&path)),
-                        "{:?}",
-                        seen.errors
-                    );
+                    let named = seen.errors.iter().any(|line| line.contains(&path));
+                    assert!(named, "{:?}", seen.errors);
                 }
             }
         }

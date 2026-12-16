@@ -15,7 +15,8 @@ mod versions {
     pub const H1: &str = "16f40bb4a20aad5ff7f803a69c7a53eb97e5f6b3dea89562db2e7d49d189f61c";
     pub const H2: &str = "aea17f7eb5ecf5d920b56499902fcec6b5ef2e92c00a93cd3f1a1e38d87a5383";
     pub const H3: &str = "830769eee6342a032a27ee66d06dfed7df956b07874e764340fc3f9bb5f4c73e";
-    pub const P1: &[u8] = b"build 41 of atlas failed: test login_times_out";
+    pub const T1: &str = "build 41 of atlas failed: test login_times_out";
+    pub const P1: &[u8] = T1.as_bytes();
     pub const P2: &[u8] = &[0xff, 0x00, 0x62, 0x75, 0x69, 0x6c, 0x64];
     pub const P3: &[u8] = b"nightly run of cedar: test export_csv fails";
 
@@ -78,6 +79,10 @@ mod versions {
             None,
         );
         built.expect("a case")
+    }
+
+    pub fn sound(id: &str) -> String {
+        file(id, &[(H1, Some(T1))])
     }
 
     pub fn file(id: &str, inputs: &[(&str, Option<&str>)]) -> String {
@@ -183,12 +188,7 @@ mod acceptance {
             use tod_sim::eval::case::{CaseId, Refusal as CaseRefusal};
             use tod_sim::eval::replay::{Memory, Refusal, Replayed, directory, read_directory};
 
-            use crate::versions::{Counting, H1, P1, file};
-
-            fn sound(id: &str) -> String {
-                let text = std::str::from_utf8(P1).expect("ASCII");
-                file(id, &[(H1, Some(text))])
-            }
+            use crate::versions::{Counting, H1, file, sound};
 
             #[track_caller]
             fn refused(entries: &[(&str, &str)]) -> Refusal {
@@ -230,6 +230,7 @@ mod acceptance {
                 let entries: Vec<_> = entries.iter().map(|(n, t)| (*n, t.as_str())).collect();
                 let expected = Refusal::Case("b-1.json".to_owned(), CaseRefusal::Json);
                 assert_eq!(refused(&entries), expected);
+                assert_eq!(expected.to_string(), r#""b-1.json" is no case: Json"#);
             }
 
             #[test]
@@ -237,7 +238,12 @@ mod acceptance {
                 let entries = [("a-0.json", sound("a-0")), ("copy.json", sound("dev-d0"))];
                 let entries: Vec<_> = entries.iter().map(|(n, t)| (*n, t.as_str())).collect();
                 let id = CaseId::new("dev-d0").expect("a valid id");
-                assert_eq!(refused(&entries), Refusal::Name("copy.json".to_owned(), id));
+                let expected = Refusal::Name("copy.json".to_owned(), id);
+                assert_eq!(refused(&entries), expected);
+                assert_eq!(
+                    expected.to_string(),
+                    r#""copy.json" holds the case "dev-d0""#
+                );
             }
 
             #[test]
@@ -259,17 +265,16 @@ mod acceptance {
             use tod_sim::eval::replay::{Memory, Replayed, directory};
             use tod_sim::eval::version::Condition;
 
-            use crate::versions::{Counting, H1, H3, P1, Recording, file};
-
-            fn sound(id: &str) -> String {
-                let text = std::str::from_utf8(P1).expect("ASCII");
-                file(id, &[(H1, Some(text))])
-            }
+            use crate::versions::{Counting, H1, H3, P1, Recording, T1, file, sound};
 
             #[test]
             fn an_expired_case_is_counted_apart_and_reaches_no_version() {
-                let text = std::str::from_utf8(P1).expect("ASCII");
-                let expired = file("b-1", &[(H1, Some(text)), (H3, None)]);
+                let expired = file("b-1", &[(H1, Some(T1)), (H3, None)]);
+                let expired = expired.replace(r#""did": {}"#, r#""did": {"verdict": "new"}"#);
+                assert!(
+                    expired.contains(r#""verdict": "new""#),
+                    "the expired case holds a recording"
+                );
                 let (first, last) = (sound("a-0"), sound("c-2"));
                 let entries = [
                     ("c-2.json", last.as_str()),
@@ -316,7 +321,11 @@ mod acceptance {
                     let recording = Recording::default();
                     let entries = [("a-0.json", case.as_str())];
                     let replayed = directory(&entries, bytes, memory, &recording);
-                    assert_eq!(replayed.map(|replayed| replayed.judged), Ok(0));
+                    let expected = Replayed {
+                        cases: 1,
+                        ..Replayed::default()
+                    };
+                    assert_eq!(replayed, Ok(expected), "{memory:?}");
                     assert_eq!(recording.seen(), [(vec![P1.to_vec()], condition)]);
                 }
             }

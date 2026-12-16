@@ -14,5 +14,5 @@
       "text": "nightly run of cedar: test export_csv fails"
     }
   ],
-  "did": {"verdict": "new"}
+  "did": {"verdict": "quiet"}
 }

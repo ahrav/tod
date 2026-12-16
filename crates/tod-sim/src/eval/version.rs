@@ -87,9 +87,10 @@ mod tests {
     use tod_core::records::ContentHash;
 
     use super::{Condition, DoNothing, Scripted, Version};
-    use crate::eval::case::{Case, CaseId, Label, Pin, Pinned, Split, Verdict, hex, pin};
+    use crate::eval::case::{Case, CaseId, Label, Split, Verdict, hex};
+    use crate::eval::replay::{Outcome, replay};
 
-    fn pinned(inputs: &[&[u8]]) -> Pinned {
+    fn case(inputs: &[&[u8]]) -> Case {
         let address = |bytes: &[u8]| hex(ContentHash::of(bytes).as_bytes());
         let inputs = inputs
             .iter()
@@ -103,14 +104,11 @@ mod tests {
             inputs.collect(),
             None,
         );
-        let Pin::Replayable(pinned) = pin(&case.expect("a case")) else {
-            panic!("a case whose bytes hash to their addresses is replayable");
-        };
-        pinned
+        case.expect("a case")
     }
 
     fn conditions() -> [Condition; 3] {
-        let memory = Some(b"[]".to_vec());
+        let memory = Some(b"build 41 of atlas failed".to_vec());
         [
             Condition::Reset,
             Condition::Frozen(memory.clone()),
@@ -130,10 +128,10 @@ mod tests {
         ];
         for (version, inputs, word) in rows {
             for memory in conditions() {
-                let stated = version.attempt(&pinned(inputs), &memory);
+                let stated = replay(&case(inputs), &version, &memory);
                 assert_eq!(
                     stated,
-                    Some(word),
+                    Outcome::Judged(Some(word)),
                     "{version:?} over {inputs:?} under {memory:?}"
                 );
             }

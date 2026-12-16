@@ -179,7 +179,7 @@ pub fn read_directory(
         Memory::Frozen | Memory::Updating => match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(failed(&path)(error)),
+            Err(error) => return Err(Refusal::Path(path, error.kind())),
         },
     };
     let entries: Vec<_> = texts
