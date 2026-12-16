@@ -108,7 +108,8 @@ const fn places(sorted: &[u64; RESAMPLES]) -> (u64, u64) {
 
 /// `suite` returns the least interval that holds the bootstrap interval of `cases` at `seed` and the Wilson
 /// interval at the suite's rate with its count of cases as the sample size. `suite` propagates `None` from
-/// `shape`. The bootstrap takes the cases in the order given.
+/// `shape`. The bootstrap takes the cases in the order given. For at most `MOST_RUNS` cases, `suite` calls
+/// `as_ref` once on each case and computes the shape check, the pass count and every draw from that view.
 ///
 /// `suite` returns `None` if `cases` is empty, any case is empty, run counts differ between cases, or the total
 /// run count exceeds `MOST_RUNS`.
