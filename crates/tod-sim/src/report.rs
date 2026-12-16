@@ -165,6 +165,8 @@ pub struct Report {
     pub case: &'static str,
     pub seed: u64,
     pub trace: Trace,
+    /// Fault words selected by the plan, including those whose faults never land.
+    pub enabled_words: BTreeSet<Word>,
     pub words: BTreeSet<Word>,
     pub failure: Option<Failure>,
     pub witnesses: Counts,
@@ -368,9 +370,9 @@ fn observed(case: &Case, seed: u64, oracle: Oracle, found: &mut Vec<String>) -> 
 
 pub const SWEEP_SEEDS: std::ops::Range<u64> = 0..64;
 
-/// Witness occurrence counts the runs of `SWEEP_SEEDS` alone. Where `oracle_seed` lies in `SWEEP_SEEDS`, the
-/// oracle-off side of the comparison is that seed's run. The caller picks an `oracle_seed` whose run reaches a
-/// fault path.
+/// Witness occurrence counts the runs of `SWEEP_SEEDS` alone. When `oracle_seed` lies in `SWEEP_SEEDS`, `sweep`
+/// reuses that seed's `Oracle::Off` report for comparison. A caller compares oracle behavior on a fault path at
+/// an `oracle_seed` whose run reaches that path.
 #[must_use]
 pub fn sweep(
     cases: &[Case],

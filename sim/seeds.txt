@@ -12,6 +12,12 @@
 6 # failed: engine::tests::caps::a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied, the outer commit applied behind a nested step that ended at the run's cap, at c724bbc, fixed in 78936fd (pull request 129)
 7 # failed: engine::tests::caps::a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied, the outer commit applied behind a nested step that ended at the run's cap, at c724bbc, fixed in 78936fd (pull request 129)
 1497 # failed: engine::tests::work::episode_2_counts_row_13_for_request_effect_and_for_dispatch_under_its_own_name, unclassified-error, at 438e271, fixed in a3308ce (pull request 130)
+31 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), on the first draft of the tasks scenario's effect rows, where the liveness phase stopped at a store time equal to a stored lease expiry, fixed in e6e5606 (pull request 141)
+45 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), on that draft and by that defect, fixed in e6e5606 (pull request 141)
+10 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of 4967d87, whose slots draw their role order; passes at 4967d87 (pull request 141)
+15 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of 4967d87, whose slots draw their role order; passes at 4967d87 (pull request 141)
+199 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of 6e586c5, whose kernel verbs make the merged kernel's port calls; passes at 6e586c5 (pull request 141)
+1351 # failed: sim::i3::waits_settle_once_under_racing_settlers, I6.c and I6.d, with the lease's fence taken out of the kernel's further look in a scratch copy of the merged tree of 5fcbe0a; the reference kernel passes there (pull request 177)
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
