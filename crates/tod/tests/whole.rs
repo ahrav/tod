@@ -114,9 +114,10 @@ fn role(root: &Path, role: &str, shape: Shape) -> Command {
     role_within(root, role, shape, None)
 }
 
-/// With `limit`, the role starts under `prlimit --fsize=<limit>`, so the write that would take one of its
-/// files past `limit` bytes is cut at the limit and the role then ends by `SIGXFSZ`.
-fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<u64>) -> Command {
+/// With a limit of `(bytes, false)`, the role starts under `prlimit --fsize=<bytes>`, so the write that would
+/// take one of its files past `bytes` is cut there and the role then ends by `SIGXFSZ`. With `(bytes, true)`
+/// the limit is the soft one alone and the role ignores `SIGXFSZ`, so that write fails and the role runs on.
+fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<(u64, bool)>) -> Command {
     let exe = std::env::current_exe().expect("the test binary's path");
     let held =
         HELD.get_or_init(|| tod::descriptors::inherited().expect("the descriptor table reads"));
@@ -128,18 +129,24 @@ fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<u64>) -> Com
     let closes: String = held.iter().map(|fd| format!(" {fd}<&-")).collect();
     let mut command = match limit {
         None => Command::new(shell),
-        Some(bytes) => {
+        Some((bytes, soft)) => {
+            let size = if soft {
+                format!("--fsize={bytes}:unlimited")
+            } else {
+                format!("--fsize={bytes}")
+            };
             let mut limited = Command::new("prlimit");
-            limited
-                .arg(format!("--fsize={bytes}"))
-                .arg("--core=0")
-                .arg(shell);
+            limited.arg(size).arg("--core=0").arg(shell);
             limited
         }
     };
+    let ignores = match limit {
+        Some((_, true)) => "trap '' XFSZ; ",
+        _ => "",
+    };
     command
         .arg("-c")
-        .arg(format!("exec \"$0\"{closes}"))
+        .arg(format!("{ignores}exec \"$0\"{closes}"))
         .arg(exe)
         .env(ROLE, role)
         .env(ROOT, root)
@@ -177,6 +184,8 @@ enum Cut {
     Pause(u64),
     /// The host runs under a file size limit of this many bytes.
     Limit(u64),
+    /// The host's writes past this many bytes fail until the driver lifts the limit after the delay.
+    Starved(u64, Duration),
 }
 
 #[derive(Debug)]
@@ -235,16 +244,32 @@ fn run_host(
     tag: &str,
     beside: &mut (Option<HostEnd>, Vec<String>),
 ) -> HostEnd {
+    run_host_with(root, shape, cut, tag, beside, None)
+}
+
+/// `limit_ms` sets the time the host gives itself to settle the root.
+fn run_host_with(
+    root: &Path,
+    shape: Shape,
+    cut: &Cut,
+    tag: &str,
+    beside: &mut (Option<HostEnd>, Vec<String>),
+    limit_ms: Option<u64>,
+) -> HostEnd {
     let err = File::create(root.join(format!("host-{tag}.err"))).expect("the host's log");
     let limit = match cut {
-        Cut::Limit(bytes) => Some(*bytes),
+        Cut::Limit(bytes) => Some((*bytes, false)),
+        Cut::Starved(bytes, _) => Some((*bytes, true)),
         _ => None,
     };
     let mut command = role_within(root, "host", shape, limit);
     command.stdout(Stdio::piped()).stderr(err);
+    if let Some(limit_ms) = limit_ms {
+        command.env(LIMIT_MS, limit_ms.to_string());
+    }
     let site = match cut {
         Cut::Site(site) | Cut::Stall(site) | Cut::Cancel(site) | Cut::Pause(site) => Some(*site),
-        Cut::None | Cut::After(_) | Cut::Limit(_) => None,
+        Cut::None | Cut::After(_) | Cut::Limit(_) | Cut::Starved(..) => None,
     };
     if let Some(site) = site {
         command.env(KILL_AT, site.to_string());
@@ -272,6 +297,17 @@ fn run_host(
     };
     match cut {
         Cut::None | Cut::Limit(_) => {}
+        Cut::Starved(_, delay) => {
+            std::thread::sleep(*delay);
+            let lifted = Command::new("prlimit")
+                .arg(format!("--pid={}", child.id()))
+                .arg("--fsize=unlimited:unlimited")
+                .status();
+            assert!(
+                lifted.is_ok_and(|status| status.success()),
+                "the limit is lifted"
+            );
+        }
         Cut::Site(_) => {
             if at_site() {
                 child.kill().expect("the kill is sent");
@@ -479,6 +515,36 @@ fn a_killed_host_leaves_no_peer_running() {
     }
     assert_eq!(killed.signal, Some(9), "the host was killed at its site");
     assert_eq!(standing, 0, "no peer of the killed host runs on");
+}
+
+/// The host's writes past 100,000 bytes of a file fail for its first 2,000 ms and succeed from then on. The
+/// host has 45,000 ms to settle the root, which holds one goal. A second host then runs the root to its end.
+fn a_host_settles_its_root_after_a_failed_write() {
+    let run = new_run();
+    let shape = Shape::of_env();
+    let root = scratch(&run, "starved", shape);
+    let cut = Cut::Starved(100_000, Duration::from_millis(2_000));
+    let none = &mut (None, Vec::new());
+    let first = run_host_with(&root, shape, &cut, "starved", none, Some(45_000));
+    println!("first host {first:?}");
+    for line in lines_of(&root.join("host-starved.err")) {
+        if !line.contains("Quiet") {
+            println!("  {line}");
+        }
+    }
+    let second = run_host(&root, shape, &Cut::None, "second", &mut (None, Vec::new()));
+    let differing = differences(&report(&root, shape), &shape.settled());
+    println!("second host {second:?}, differing {differing:?}");
+    assert_eq!(second.code, Some(0), "a second host settles the root");
+    assert!(
+        differing.is_empty(),
+        "the root ends in the clean run's state"
+    );
+    assert_eq!(
+        first.code,
+        Some(0),
+        "the first host settles the root once its writes succeed again"
+    );
 }
 
 struct Outcome {
@@ -798,8 +864,13 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 8] = [
+const CASES: [Case; 9] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "a_host_settles_its_root_after_a_failed_write",
+        true,
+        a_host_settles_its_root_after_a_failed_write,
+    ),
     (
         "a_killed_host_leaves_no_peer_running",
         true,
