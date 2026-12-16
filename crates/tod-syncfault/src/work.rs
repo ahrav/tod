@@ -315,6 +315,31 @@ impl Store for Records {
             let early = [Create, Put("r1"), Put("r2"), Put("m3"), Close, Open];
             return early.into_iter().chain([Put("m7"), Put("r4")]).collect();
         }
+        if variant() == "closer" {
+            // The second process closes its handle, and the engine's checkpoint at that close copies the
+            // six pages of m7's commit from the log into the store file.
+            let early = [Create, Put("r1"), Put("r2"), Put("m3"), Close, Open];
+            return if phase == "first" {
+                early.into_iter().chain([Put("m7"), Put("r4")]).collect()
+            } else {
+                vec![Open, Put("r101"), Close]
+            };
+        }
+        if matches!(variant(), "prefix" | "idle" | "onward") {
+            // A commit of one page stands in the log ahead of m7's commit. In `prefix` the second process
+            // puts once and closes. In `idle` it fills the log to the engine's checkpoint bound and ends
+            // with its handle open. `onward` adds one put behind that checkpoint.
+            let early = [Create, Put("r1"), Put("r2"), Put("m3"), Close, Open];
+            return match (phase, variant()) {
+                ("first", _) => {
+                    let late = [Put("r4"), Put("m7"), Put("r5")];
+                    early.into_iter().chain(late).collect()
+                }
+                (_, "idle") => vec![Open, Op::Fill(1000)],
+                (_, "onward") => vec![Open, Op::Fill(1000), Put("r102")],
+                _ => vec![Open, Put("r101"), Close],
+            };
+        }
         let ids = ["r5001", "r5002", "r5003", "r5004", "r5005", "", "", "r5009"];
         if let Some(script) = paired(&[950, 1000], None, ids).filter(|_| phase == "first") {
             return script;
@@ -406,7 +431,12 @@ impl Store for Blobs {
             // The second process reads and closes, so its handle never reaches a first put.
             return vec![Open, Op::Peek, Close];
         }
-        let getter = variant() == "getter";
+        if variant() == "closer" && phase != "first" {
+            // The second process puts once and closes, and the engine's checkpoint at that close copies
+            // the compartment's log.
+            return vec![Open, Put("c1:p101"), Close];
+        }
+        let getter = matches!(variant(), "getter" | "closer");
         if let Some(script) =
             paired(&[], Some("c1:big5000"), ids).filter(|_| phase == "first" && !getter)
         {
@@ -542,6 +572,18 @@ impl Store for Spool {
             // log in place.
             let late = [Op::Peer, Put("b7"), Put("a4")];
             return early.into_iter().chain(late).collect();
+        }
+        if matches!(variant(), "closer" | "idle") {
+            // One handle a process. The append a4 stands in the log ahead of b7's append of 77 pages.
+            return if phase == "first" {
+                let early = [Create, Put("a1"), Put("a2"), Put("b3"), Put("k2")];
+                let late = [Close, Open, Put("a4"), Put("b7"), Put("a5")];
+                early.into_iter().chain(late).collect()
+            } else if variant() == "idle" {
+                vec![Open, Op::Fill(1000)]
+            } else {
+                vec![Open, Put("a101"), Close]
+            };
         }
         let ids = ["a5001", "a5002", "a5003", "a5004", "a5005", "", "", "a5009"];
         if let Some(script) = paired(&[950, 1000, 4], None, ids).filter(|_| phase == "first") {
@@ -1186,7 +1228,7 @@ fn held<S: Store>(dir: &Path) -> ! {
 fn base(store: &str) -> &str {
     for kind in [
         "popener", "pwriter", "reader", "writer", "plain", "opener", "process", "rewrite", "torn",
-        "getter", "restart",
+        "getter", "restart", "closer", "prefix", "idle", "onward",
     ] {
         if let Some(short) = store
             .strip_suffix(kind)

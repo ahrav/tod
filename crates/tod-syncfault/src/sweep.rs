@@ -56,18 +56,7 @@ impl Scratch {
         let dir = tools
             .base
             .join(format!("case-{}-{number}", std::process::id()));
-        for part in [
-            "world",
-            "shadow/ids",
-            "shadow/dirty",
-            "shadow/data",
-            "shadow/names",
-        ] {
-            fs::create_dir_all(dir.join(part)).expect("make a scratch directory");
-        }
-        let world = fs::metadata(dir.join("world")).expect("read the world's metadata");
-        let id = dir.join(format!("shadow/ids/{}-{}", world.dev(), world.ino()));
-        fs::write(id, "1").expect("enroll the world");
+        scratch(&dir);
         Self { dir }
     }
 
@@ -120,8 +109,7 @@ impl Scratch {
 
     fn image(&self) -> PathBuf {
         let image = self.dir.join("image");
-        let mut placed = BTreeMap::new();
-        place(&self.dir.join("shadow"), "1", &image, &mut placed);
+        image_of(&self.dir, "synced", &image);
         image
     }
 
@@ -130,8 +118,7 @@ impl Scratch {
     /// is true, and the reverse otherwise.
     fn mixed(&self, name: &str, logs: bool) -> PathBuf {
         let image = self.dir.join(name);
-        place(&self.dir.join("shadow"), "1", &image, &mut BTreeMap::new());
-        overlay(&self.dir.join("world"), &image, logs);
+        image_of(&self.dir, if logs { "logs" } else { "mains" }, &image);
         image
     }
 
@@ -172,6 +159,36 @@ impl Scratch {
             Some(["OPEN", "OK", ..]) => format!("LOST {}", absent.join(",")),
             _ => format!("HARNESS: the check printed {text:?}"),
         }
+    }
+}
+
+/// Makes the directories of one case under `dir` and enrolls its `world` directory, where the workload
+/// runs, as the root the library tracks.
+pub fn scratch(dir: &Path) {
+    for part in [
+        "world",
+        "shadow/ids",
+        "shadow/dirty",
+        "shadow/data",
+        "shadow/names",
+    ] {
+        fs::create_dir_all(dir.join(part)).expect("make a scratch directory");
+    }
+    let world = fs::metadata(dir.join("world")).expect("read the world's metadata");
+    let id = dir.join(format!("shadow/ids/{}-{}", world.dev(), world.ino()));
+    fs::write(id, "1").expect("enroll the world");
+}
+
+/// Builds under `into` an image that a power loss leaves of the case under `dir`. `synced` holds what the
+/// passed syncs made durable. `logs` holds the logs as written beside the main files as synced, and `mains`
+/// the main files as written beside the logs as synced.
+pub fn image_of(dir: &Path, kind: &str, into: &Path) {
+    place(&dir.join("shadow"), "1", into, &mut BTreeMap::new());
+    match kind {
+        "synced" => {}
+        "logs" => overlay(&dir.join("world"), into, true),
+        "mains" => overlay(&dir.join("world"), into, false),
+        _ => panic!("an image named synced, logs or mains"),
     }
 }
 

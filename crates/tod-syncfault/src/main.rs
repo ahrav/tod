@@ -19,11 +19,19 @@ fn main() -> ExitCode {
             work::check(store, &PathBuf::from(dir), &PathBuf::from(acks));
             ExitCode::SUCCESS
         }
+        ["scratch", dir] => {
+            sweep::scratch(&PathBuf::from(dir));
+            ExitCode::SUCCESS
+        }
+        ["image", kind, dir, into] => {
+            sweep::image_of(&PathBuf::from(dir), kind, &PathBuf::from(into));
+            ExitCode::SUCCESS
+        }
         ["sweep", rest @ ..] => sweep::run(rest),
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
+                "usage: tod-syncfault scratch DIR | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
             );
             ExitCode::from(2)
         }
