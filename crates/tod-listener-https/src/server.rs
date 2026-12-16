@@ -1,4 +1,3 @@
-use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
@@ -35,17 +34,6 @@ pub enum Code {
     Unavailable,
 }
 
-impl Code {
-    const fn line(self) -> &'static str {
-        match self {
-            Self::Ok => "200 OK",
-            Self::Accepted => "202 Accepted",
-            Self::BadRequest => "400 Bad Request",
-            Self::Unavailable => "503 Service Unavailable",
-        }
-    }
-}
-
 pub struct Answer {
     pub code: Code,
     pub body: Vec<u8>,
@@ -54,15 +42,19 @@ pub struct Answer {
 impl Answer {
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        let kind = if self.body.is_empty() {
-            ""
-        } else {
-            "Content-Type: application/json\r\n"
+        let line = match self.code {
+            Code::Ok => "200 OK",
+            Code::Accepted => "202 Accepted",
+            Code::BadRequest => "400 Bad Request",
+            Code::Unavailable => "503 Service Unavailable",
         };
+        let json = "Content-Type: application/json\r\n";
+        let (kind, length) = (
+            if self.body.is_empty() { "" } else { json },
+            self.body.len(),
+        );
         let head = format!(
-            "HTTP/1.1 {}\r\nContent-Length: {}\r\n{kind}Connection: close\r\n\r\n",
-            self.code.line(),
-            self.body.len()
+            "HTTP/1.1 {line}\r\nContent-Length: {length}\r\n{kind}Connection: close\r\n\r\n"
         );
         [head.as_bytes(), &self.body].concat()
     }
@@ -92,21 +84,6 @@ pub enum ListenerError {
     Bind(io::ErrorKind),
 }
 
-impl fmt::Display for ListenerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Key => f.write_str("the TLS library refuses the listener's key"),
-            Self::Chain => f.write_str("the certificate chain holds zero certificates"),
-            Self::Address => {
-                f.write_str("the address lies outside loopback and the private ranges")
-            }
-            Self::Bind(kind) => write!(f, "the bind fails: {kind}"),
-        }
-    }
-}
-
-impl std::error::Error for ListenerError {}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
     Handshake,
@@ -135,38 +112,21 @@ impl Listener {
     /// [`ListenerError::Chain`] for a chain of zero certificates and [`ListenerError::Key`] for a key that the
     /// TLS library rejects as invalid or incompatible with the certificate chain.
     pub fn new(key: &str, chain: &str, gate: Gate) -> Result<Self, ListenerError> {
-        let chain = CertificateDer::pem_slice_iter(chain.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ListenerError::Chain)?;
-        if chain.is_empty() {
-            return Err(ListenerError::Chain);
-        }
+        let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>();
+        let chain = chain.ok().filter(|chain| !chain.is_empty());
+        let chain = chain.ok_or(ListenerError::Chain)?;
         let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).map_err(|_| ListenerError::Key)?;
         #[expect(
             deprecated,
             reason = "the process-default provider is `ring`, the one provider that the crate's features enable"
         )]
         let builder = ServerConfig::builder();
-        let mut tls = builder
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .map_err(|_| ListenerError::Key)?;
+        let single = builder.with_no_client_auth().with_single_cert(chain, key);
+        let mut tls = single.map_err(|_| ListenerError::Key)?;
         tls.session_storage = Arc::new(NoServerSessionStorage {});
         tls.send_tls13_tickets = 0;
-        Ok(Self {
-            tls: Arc::new(tls),
-            gate,
-        })
-    }
-
-    #[must_use]
-    pub fn wired(&self) -> bool {
-        self.gate.wired()
-    }
-
-    #[must_use]
-    pub fn refused(&self) -> Refused {
-        self.gate.refused()
+        let tls = Arc::new(tls);
+        Ok(Self { tls, gate })
     }
 
     /// `bind` binds `127.0.0.1` for an unwired gate and `address` for a wired one, at `port`, where 0 binds a
@@ -177,22 +137,15 @@ impl Listener {
     /// [`ListenerError::Address`] for an address outside `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12` and
     /// `192.168.0.0/16`, and [`ListenerError::Bind`] for a bind that fails.
     pub fn bind(self, address: IpAddr, port: u16) -> Result<Bound, ListenerError> {
-        let IpAddr::V4(asked) = address else {
-            return Err(ListenerError::Address);
+        let asked = match address {
+            IpAddr::V4(asked) if asked.is_loopback() || asked.is_private() => asked,
+            _ => return Err(ListenerError::Address),
         };
-        if !(asked.is_loopback() || asked.is_private()) {
-            return Err(ListenerError::Address);
-        }
-        let bound = if self.gate.wired() {
-            asked
-        } else {
-            Ipv4Addr::LOCALHOST
-        };
+        let bound = self.gate.wired().then_some(asked);
+        let failed = |error: io::Error| ListenerError::Bind(error.kind());
         let socket =
-            TcpListener::bind((bound, port)).map_err(|error| ListenerError::Bind(error.kind()))?;
-        let address = socket
-            .local_addr()
-            .map_err(|error| ListenerError::Bind(error.kind()))?;
+            TcpListener::bind((bound.unwrap_or(Ipv4Addr::LOCALHOST), port)).map_err(failed)?;
+        let address = socket.local_addr().map_err(failed)?;
         Ok(Bound {
             listener: self,
             socket,
@@ -209,25 +162,21 @@ impl Listener {
         now: &dyn Fn() -> Instant,
         handler: &Handler,
     ) -> Outcome {
-        let mut io = Timed {
-            transport,
-            now,
-            deadline: accepted + HEAD,
-        };
-        let Ok(mut tls) = ServerConnection::new(Arc::clone(&self.tls)) else {
+        let Ok(tls) = ServerConnection::new(Arc::clone(&self.tls)) else {
             return Outcome::Closed(Closed::Handshake);
         };
-        while tls.is_handshaking() {
-            if let Err(error) = tls.complete_io(&mut io) {
-                return Outcome::Closed(closed(&error, Closed::Handshake));
-            }
+        let deadline = accepted + HEAD;
+        let io = Timed {
+            transport,
+            now,
+            deadline,
+        };
+        let mut conn = Conn { tls, io };
+        if let Err(error) = conn.handshake() {
+            return Outcome::Closed(closed(&error, Closed::Handshake));
         }
         let connection = Connection::Direct;
-        let read = http::read_head(&mut Plain {
-            tls: &mut tls,
-            io: &mut io,
-        });
-        let (head, rest) = match read {
+        let (head, rest) = match http::read_head(&mut conn) {
             Ok(read) => read,
             Err(HeadError::Stream(kind)) if late(kind) => return Outcome::Closed(Closed::Deadline),
             Err(error) => return Outcome::Closed(Closed::Head(error)),
@@ -235,24 +184,25 @@ impl Listener {
         let (bytes, outcome) = match self.gate.admit(connection, &head) {
             Err(cause) => (refusal(cause, connection).to_vec(), Outcome::Refused),
             Ok(admission) => {
-                io.deadline = accepted + BODY;
-                let mut body = Body {
-                    rest: &rest,
-                    left: admission.length(),
-                    plain: Plain {
-                        tls: &mut tls,
-                        io: &mut io,
+                conn.io.deadline = accepted + BODY;
+                let (left, conn) = (admission.length(), &mut conn);
+                let answer = handler(
+                    &admission,
+                    &mut Body {
+                        rest: &rest,
+                        left,
+                        conn,
                     },
-                };
-                let answer = handler(&admission, &mut body);
+                );
                 (answer.bytes(), Outcome::Answered(answer.code))
             }
         };
-        io.deadline = accepted + ANSWER;
-        match send(&mut tls, &mut io, &bytes) {
-            Ok(()) => outcome,
-            Err(error) => Outcome::Closed(closed(&error, Closed::Stream)),
-        }
+        conn.io.deadline = accepted + ANSWER;
+        let sent = conn.send(&bytes);
+        sent.map_or_else(
+            |error| Outcome::Closed(closed(&error, Closed::Stream)),
+            |()| outcome,
+        )
     }
 }
 
@@ -270,29 +220,24 @@ impl Bound {
 
     #[must_use]
     pub fn wired(&self) -> bool {
-        self.listener.wired()
+        self.listener.gate.wired()
     }
 
     /// `serve` starts [`WORKERS`] threads that each accept on the bound socket.
     #[must_use]
     pub fn serve(self, handler: Handler) -> Serving {
+        let stop = AtomicBool::new(false);
         let shared = Arc::new(Shared {
-            listener: self.listener,
-            socket: self.socket,
+            bound: self,
             handler,
-            stop: AtomicBool::new(false),
+            stop,
         });
-        let workers = (0..WORKERS)
-            .map(|_| {
-                let shared = Arc::clone(&shared);
-                thread::spawn(move || work(&shared))
-            })
-            .collect();
-        Serving {
-            shared,
-            workers,
-            address: self.address,
-        }
+        let spawn = |_| {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || work(&shared))
+        };
+        let workers = (0..WORKERS).map(spawn).collect();
+        Serving { shared, workers }
     }
 }
 
@@ -300,30 +245,27 @@ impl Bound {
 pub struct Serving {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
-    address: SocketAddr,
 }
 
 impl Serving {
     #[must_use]
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.shared.bound.address
     }
 
     #[must_use]
     pub fn refused(&self) -> Refused {
-        self.shared.listener.refused()
+        self.shared.bound.listener.gate.refused()
     }
 }
 
 impl Drop for Serving {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        let woken = self
-            .workers
-            .iter()
-            .all(|_| TcpStream::connect_timeout(&self.address, Duration::from_secs(1)).is_ok());
-        for worker in self.workers.drain(..) {
-            if woken {
+        let address = self.address();
+        let wake = |_: &_| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
+        if self.workers.iter().all(wake) {
+            for worker in self.workers.drain(..) {
                 let _ = worker.join();
             }
         }
@@ -331,27 +273,22 @@ impl Drop for Serving {
 }
 
 struct Shared {
-    listener: Listener,
-    socket: TcpListener,
+    bound: Bound,
     handler: Handler,
     stop: AtomicBool,
 }
 
 fn work(shared: &Shared) {
     loop {
-        let accepted = shared.socket.accept();
+        let accepted = shared.bound.socket.accept();
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
-        let Ok((stream, _)) = accepted else {
-            continue;
-        };
-        let at = Instant::now();
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-            shared
-                .listener
-                .connection(stream, at, &Instant::now, &shared.handler)
-        }));
+        if let Ok((stream, _)) = accepted {
+            let (at, listener) = (Instant::now(), &shared.bound.listener);
+            let serve = || listener.connection(stream, at, &Instant::now, &shared.handler);
+            let _ = panic::catch_unwind(AssertUnwindSafe(serve));
+        }
     }
 }
 
@@ -389,79 +326,65 @@ impl<T: Transport> Write for Timed<'_, T> {
     }
 }
 
-struct Plain<'a, 'b, T> {
-    tls: &'a mut ServerConnection,
-    io: &'a mut Timed<'b, T>,
+struct Conn<'a, T> {
+    tls: ServerConnection,
+    io: Timed<'a, T>,
 }
 
-impl<T: Transport> Read for Plain<'_, '_, T> {
+impl<T: Transport> Conn<'_, T> {
+    fn handshake(&mut self) -> io::Result<()> {
+        while self.tls.is_handshaking() {
+            self.tls.complete_io(&mut self.io)?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.tls.set_buffer_limit(None);
+        self.tls.writer().write_all(bytes)?;
+        self.tls.send_close_notify();
+        while self.tls.wants_write() {
+            self.tls.write_tls(&mut self.io)?;
+        }
+        self.io.flush()
+    }
+}
+
+impl<T: Transport> Read for Conn<'_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.tls.reader().read(buf) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 read => return read,
             }
-            self.tls.read_tls(self.io)?;
-            self.tls
-                .process_new_packets()
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            self.tls.read_tls(&mut self.io)?;
+            let processed = self.tls.process_new_packets();
+            processed.map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         }
     }
 }
 
-struct Body<'a, 'b, 'c, T> {
+struct Body<'a, 'b, T> {
     rest: &'a [u8],
     left: u64,
-    plain: Plain<'b, 'c, T>,
+    conn: &'a mut Conn<'b, T>,
 }
 
-impl<T: Transport> Read for Body<'_, '_, '_, T> {
+impl<T: Transport> Read for Body<'_, '_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let room = buf
             .len()
             .min(usize::try_from(self.left).unwrap_or(usize::MAX));
-        if room == 0 {
-            return Ok(0);
-        }
-        let read = if self.rest.is_empty() {
-            self.plain.read(&mut buf[..room])?
-        } else {
-            let taken = room.min(self.rest.len());
-            buf[..taken].copy_from_slice(&self.rest[..taken]);
-            self.rest = &self.rest[taken..];
-            taken
+        let read = match self.rest.is_empty() {
+            true => self.conn.read(&mut buf[..room])?,
+            false => self.rest.read(&mut buf[..room])?,
         };
-        if read == 0 {
+        if read == 0 && room > 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.left -= read as u64;
         Ok(read)
     }
-}
-
-fn send<T: Transport>(
-    tls: &mut ServerConnection,
-    io: &mut Timed<'_, T>,
-    bytes: &[u8],
-) -> io::Result<()> {
-    let mut left = bytes;
-    while !left.is_empty() {
-        let taken = tls.writer().write(left)?;
-        if taken == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        left = &left[taken..];
-        flush(tls, io)?;
-    }
-    tls.send_close_notify();
-    flush(tls, io)
-}
-
-fn flush<T: Transport>(tls: &mut ServerConnection, io: &mut Timed<'_, T>) -> io::Result<()> {
-    while tls.wants_write() {
-        tls.write_tls(io)?;
-    }
-    io.flush()
 }
 
 fn late(kind: io::ErrorKind) -> bool {

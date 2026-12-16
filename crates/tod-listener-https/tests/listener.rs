@@ -236,10 +236,10 @@ mod ls_1_bind_loopback_or_private {
         ] {
             let listener =
                 Listener::new(&keys.key, &keys.chain, Gate::unwired()).expect("the listener");
-            assert!(!listener.wired());
             let bound = listener
                 .bind(asked.parse().expect("an address"), 0)
                 .expect("a bind");
+            assert!(!bound.wired());
             assert_eq!(
                 bound.address().ip(),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -711,7 +711,7 @@ mod ep_14_no_request_text_and_no_key {
             let error = Listener::new(key, chain, Gate::unwired())
                 .err()
                 .expect("a refusal");
-            texts.push((format!("{error}"), format!("{error:?}")));
+            texts.push((format!("{error:?}"), format!("{error:#?}")));
         }
         let unparsed = format!("GET /v1/health HTTP/1.1\r\nX {MARKER}: v\r\n\r\n");
         let error = tod_listener_https::read_head(&mut unparsed.as_bytes())
