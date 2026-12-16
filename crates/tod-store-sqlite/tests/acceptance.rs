@@ -1,3 +1,5 @@
+#[path = "acceptance/engine_mutex.rs"]
+mod engine_mutex;
 #[path = "acceptance/harness.rs"]
 mod harness;
 mod level_1;
