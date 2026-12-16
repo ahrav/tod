@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    CompartmentId, ContentHash, DeliveryKey, EventKind, Position, ScopeId, SourceId, Subject,
-    SubjectId, SubjectKind, Timestamp,
+    CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind, Operation,
+    OperationId, Position, ScopeId, Serves, SourceId, Subject, SubjectId, SubjectKind, TaskId,
+    Timestamp,
 };
+use tod_destination_file::FileDestination;
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
 
@@ -407,6 +410,91 @@ impl Store for Spool {
     }
 }
 
+/// The file destination, on a file that the workload makes as the destination's contract asks of the file's
+/// maker: the file synced, then its directory and the directory above.
+struct Lines(FileDestination);
+
+fn operation(id: &str) -> (Operation, Vec<u8>) {
+    let at = Timestamp::from_millis(AT);
+    let mint = "an id time inside the id range";
+    let scope = ScopeId::mint(at, 1).expect(mint);
+    let compartment = CompartmentId::of(scope);
+    let task = TaskId::mint(at, number(id)).expect(mint);
+    let kind = EffectKind::new("note").expect("a valid label");
+    let file = DestinationId::new("file").expect("a valid destination");
+    let key = OperationId::derive(compartment, task, Serves::Goal, &kind, &file);
+    let bytes = vec![number(id) as u8; 40];
+    let hash = ContentHash::of(&bytes);
+    (
+        Operation::new(key, task, hash, file, scope, compartment, at),
+        bytes,
+    )
+}
+
+impl Lines {
+    fn path(dir: &Path) -> PathBuf {
+        dir.join("lines").join("writes.jsonl")
+    }
+
+    fn opened(dir: &Path) -> Result<(Self, String), String> {
+        let opened = FileDestination::open(&Self::path(dir));
+        opened
+            .map(|file| (Self(file), String::new()))
+            .map_err(|error| format!("{error:?}"))
+    }
+}
+
+impl Store for Lines {
+    const PROBE: &'static str = "d900";
+    const FILL: &'static str = "d";
+    const PAGE: u64 = 4096;
+
+    fn peek(&self) {}
+
+    fn create(dir: &Path) -> Result<(Self, String), String> {
+        let made = || {
+            let home = dir.join("lines");
+            fs::create_dir(&home)?;
+            fs::File::create_new(Self::path(dir))?.sync_all()?;
+            fs::File::open(&home)?.sync_all()?;
+            fs::File::open(dir)?.sync_all()
+        };
+        made().map_err(|error| format!("make the destination's file: {error:?}"))?;
+        Self::opened(dir)
+    }
+
+    fn open(dir: &Path) -> Result<(Self, String), String> {
+        Self::opened(dir)
+    }
+
+    fn put(&self, id: &str) -> Result<String, String> {
+        let (operation, bytes) = operation(id);
+        let receipt = self.0.deliver(&operation, &bytes);
+        receipt
+            .map(|receipt| receipt.as_str().to_owned())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn present(&self, id: &str, detail: &str) -> bool {
+        let found = self.0.lookup(&operation(id).0);
+        matches!(found, Ok(Some(receipt)) if receipt.as_str() == detail)
+    }
+
+    fn script(phase: &str) -> Vec<Op> {
+        use Op::{Close, Create, Open, Put};
+        if phase == "first" {
+            let early = [Create, Put("d1"), Put("d2"), Put("d1"), Close, Open];
+            early
+                .into_iter()
+                .chain([Put("d3"), Put("d2"), Put("d4")])
+                .collect()
+        } else {
+            // Repeats alone: a deliver that finds its key's line syncs the file and appends nothing.
+            vec![Open, Put("d1"), Put("d2"), Put("d4")]
+        }
+    }
+}
+
 struct Log {
     acks: PathBuf,
     step: Option<PathBuf>,
@@ -691,7 +779,8 @@ pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
         "records" => drive::<Records>(dir, &log, mode),
         "blobs" => drive::<Blobs>(dir, &log, mode),
         "spool" => drive::<Spool>(dir, &log, mode),
-        _ => panic!("a store named records, blobs or spool"),
+        "destination" => drive::<Lines>(dir, &log, mode),
+        _ => panic!("a store named records, blobs, spool or destination"),
     }
 }
 
@@ -725,6 +814,7 @@ pub fn check(store: &str, dir: &Path, acks: &Path) {
         "records" => report::<Records>(dir, &acks),
         "blobs" => report::<Blobs>(dir, &acks),
         "spool" => report::<Spool>(dir, &acks),
-        _ => panic!("a store named records, blobs or spool"),
+        "destination" => report::<Lines>(dir, &acks),
+        _ => panic!("a store named records, blobs, spool or destination"),
     }
 }
