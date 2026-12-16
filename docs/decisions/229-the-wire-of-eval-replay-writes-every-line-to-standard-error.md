@@ -33,9 +33,12 @@ entries whose names end in `.json`, `memory.json` aside, in the order of the ids
 the names it lists, and `directory` calls it on the entries it is handed. A directory with no case gives the
 counts 0, 0, 0 before any set is built. The first phase reads each case with `case::read`, refuses an entry
 whose case's id differs from its name without `.json`, builds the `CaseSet` and calls `check`; it returns one
-refusal and nothing else, and no version has run. The order in which the first phase meets several faults is
-the id order of the entries, and within one text F1's order. The second phase calls `replay` once for each
-case in id order. A case with an expired input gives no line and counts as unreplayable, and its version is
+refusal and nothing else, and no version has run. Where several faults stand, the first phase names the one
+its passes meet first: the shell's reads of the cases in id order and then of the memory file, then each
+entry's form and name rule in id order, then the set, then the pins in the set's order. So a fault of a
+later entry's read, form or name is named ahead of an earlier entry's changed input. Within one text F1's
+order holds and within one case D4's, and F2 leaves the order across faults open. The second phase calls
+`replay` once for each case in id order. A case with an expired input gives no line and counts as unreplayable, and its version is
 never called. The result, `Replayed`, holds the verdict lines in id order and the counts `cases`, `judged` (the
 count of lines) and `unreplayable`.
 
@@ -91,8 +94,10 @@ set is replayed from its source directory, so a set is replayed once from that d
 `run` with the version that the function `version` builds, which `eval::replay` alone calls and which returns
 `DoNothing`; no variable selects the version. So `eval::replay` prints no verdict line, and the grader's `eval`
 and `memory` verbs read it as fail (Q13). The triage agent's cycle changes the body of `version` and replaces
-the wire tests that pin the do-nothing version's silence: the rows of `acceptance::p9::child_runs` and
-`acceptance::p9::fixtures` of that file. The sibling test
+the wire test that pins the silence of `eval::replay` itself,
+`acceptance::p9::child_runs::eval_replay_ends_zero_with_its_summary_and_no_verdict_line`, whose rows expect 0
+judged and no verdict line. The rows of `acceptance::p9::fixtures`, the sibling's child runs and the run over
+an absent path each name their own version or their refusal, and they stay. The sibling test
 `wire::the_scripted_version_writes_its_lines_through_the_same_function` calls `run` with
 `Scripted::MatchKnown`, so the child runs observe the write of `eval::replay` itself; its name holds no
 `eval::replay`, so the grader's filter never runs it.
