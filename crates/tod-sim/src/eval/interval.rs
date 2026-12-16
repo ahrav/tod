@@ -1,4 +1,4 @@
-//! `wilson` computes pass-rate bounds using exact integer arithmetic.
+//! The module computes pass-rate intervals with exact integer arithmetic and provides paired counts.
 //!
 //! Bounds are parts per million, with the lower end rounded down and the upper end rounded up. `wilson` gives one
 //! case over its runs the uncorrected Wilson score interval at z = 49/25.
@@ -109,6 +109,9 @@ const fn places(sorted: &[u64; RESAMPLES]) -> (u64, u64) {
 /// `suite` returns the least interval that holds the bootstrap interval of `cases` at `seed` and the Wilson
 /// interval at the suite's rate with its count of cases as the sample size. `suite` propagates `None` from
 /// `shape`. The bootstrap takes the cases in the order given.
+///
+/// `suite` returns `None` if `cases` is empty, any case is empty, run counts differ between cases, or the total
+/// run count exceeds `MOST_RUNS`.
 #[must_use]
 pub fn suite<R: AsRef<[bool]>>(cases: &[R], seed: u64) -> Option<Interval> {
     let (count, runs) = shape(cases)?;
@@ -166,6 +169,8 @@ pub struct Pairs {
 
 /// `pairs` pairs each run of `current` with the run of the same case and index of `candidate`. It returns
 /// `None` when the two suites hold unequal counts of cases, or of one case's runs.
+///
+/// The caller must supply `current` and `candidate` in the same case order.
 #[must_use]
 pub fn pairs<R: AsRef<[bool]>>(current: &[R], candidate: &[R]) -> Option<Pairs> {
     if current.len() != candidate.len() {

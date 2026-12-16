@@ -47,8 +47,9 @@ and its form F3 for that module, as one list.
 - **The pairs (D11).** A pair is one case and one run index under both versions; a win is a fail under the
   current version and a pass under the candidate, a loss the reverse, and the sample size is the count of
   pairs. The pairs carry the ascending indexes of the recovered cases (those with a win) and of the regressed
-  cases (those with a loss), each index at most once in each list. Unequal counts of cases, or of one case's
-  runs, give no pairs.
+  cases (those with a loss), each index at most once in each list. `pairs` matches cases by position, so the
+  caller hands both versions' suites in one case order, and an index of either list is a case's zero-based
+  position in that order. Unequal counts of cases, or of one case's runs, give no pairs.
 - **The pinned values rest on two parts as they stand.** Every pinned bootstrap value of the module's unit
   tables rests on the core's generator (`InMemoryEntropy`, SplitMix64 with two steps for each 128-bit value)
   and on the draw below a bound (`seed::below`, the remainder of that value), as both stand at this ticket's
