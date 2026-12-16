@@ -35,6 +35,8 @@ use tod_kernel::{DenialKind, Kernel, KernelError};
 #[path = "support/script.rs"]
 mod script;
 mod support;
+#[path = "support/uncalled.rs"]
+mod uncalled;
 
 use support::*;
 
@@ -2204,6 +2206,17 @@ fn private_case(label: &str) {
     );
 }
 
+const TWO_STORES: &str = "the question calls no port but the two stores (decision 9)";
+
+/// A question on this kernel that calls a side port fails the case under `TWO_STORES`.
+fn two_stores(world: &World) -> Kernel {
+    let mut ports = uncalled::ports(TWO_STORES, world.gets.clone());
+    let rig = world.rig.ports.ports();
+    (ports.blob_store, ports.clock, ports.entropy) = (world.blobs.clone(), rig.clock, rig.entropy);
+    let id = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    Kernel::new(ports, id)
+}
+
 fn question_case(label: &str) {
     let world = World::new(label);
     let (rig, kernel) = (&world.rig, &world.kernel);
@@ -2216,7 +2229,7 @@ fn question_case(label: &str) {
     let (before, version) = rig.task(lease.task);
     let now = world.now();
     let applied = applied_rows(&world);
-    let id = kernel.ask_person(&lease, ask(&text)).unwrap();
+    let id = two_stores(&world).ask_person(&lease, ask(&text)).unwrap();
     assert_one_call_commit(&world, &applied, lease.task, CallKind::Question, id);
     let wait = rig.wait(id);
     assert_eq!(

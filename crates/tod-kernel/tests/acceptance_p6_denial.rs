@@ -2,7 +2,7 @@
 //! the first scope that lacks the grant and the destinations the whole chain allows.
 //!
 //! The case seeds its choice stream with `TOD_SEED` and its label. Each row uses a fresh rig backed by
-//! `Hooked`.
+//! `Hooked`, and each read uses a kernel that forwards only `RecordStore::get` to that store.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -11,17 +11,20 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, EffectKind, Key, OperationId,
-    OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp,
+    OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp, WorkerId,
 };
 use tod_core::verbs::{Denial, EffectRequest, Lease};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
+#[path = "support/uncalled.rs"]
+mod uncalled;
 
 use support::*;
 
 const PUBLISH: KernelError = KernelError::Denied(DenialKind::Publish);
 const LABEL: &str = "denial_names_the_rule_and_what_is_allowed";
+const GETS_ALONE: &str = "the denial read calls no port but the record store's get (N2)";
 const MOVES: usize = 64;
 /// Row 5's chain holds 16 to 18 scopes, twice `NOTE_CHAIN_DEPTH` and more: a well-formed chain resolves at
 /// that depth.
@@ -31,13 +34,20 @@ fn destination(name: &str) -> DestinationId {
     DestinationId::new(name).unwrap()
 }
 
+/// A kernel on which a denial read fails its row under `GETS_ALONE` at any call but `store`'s `get`.
+fn reader_over(rig: &Rig, store: Arc<Hooked>) -> Kernel {
+    let ports = uncalled::ports(GETS_ALONE, uncalled::GetOnly::over(GETS_ALONE, store));
+    Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())
+}
+
 /// `chain` lists scope ids from the task's own scope at index 0 to the root. `puts` lists peer-committed
-/// records in commit order.
+/// records in commit order. `reader` runs each stable read over `store`.
 struct Row {
     name: &'static str,
     seed: u64,
     rig: Rig,
     store: Arc<Hooked>,
+    reader: Kernel,
     chain: Vec<ScopeId>,
     puts: Arc<Mutex<Vec<Record>>>,
 }
@@ -55,11 +65,13 @@ impl Row {
             .map(|_| ScopeId::mint(rig.at(), rig.draw()).unwrap())
             .collect();
         stream.shuffle(&mut chain);
+        let reader = reader_over(&rig, store.clone());
         let row = Self {
             name,
             seed,
             rig,
             store,
+            reader,
             chain,
             puts: Arc::default(),
         };
@@ -251,7 +263,7 @@ impl Row {
             (caller.commits(), attempts, log, snapshot(observer))
         };
         let (before, gets) = (state(), self.held_gets(&self.store, task));
-        let got = self.rig.kernel.publish_denial(task, to);
+        let got = self.reader.publish_denial(task, to);
         assert_eq!(
             got, want,
             "{at}: {rule}: the read for {to:?} answered {got:?}"
@@ -261,7 +273,7 @@ impl Row {
         assert_eq!(state(), before, "{rule}");
     }
 
-    /// One read by a kernel over a hooked store of its own, whose destination is the rig's. Each hook of
+    /// The case inspects the read's `get` calls through the returned `Hooked`. Each hook of
     /// `moves` runs once, after a read of its key returns, so a peer's commit lands inside a pass. The read
     /// answers `want`, commits nothing through its handle, reaches no destination and makes no indexed read:
     /// the store fails the first one.
@@ -276,9 +288,9 @@ impl Row {
         task: TaskId,
         to: &DestinationId,
         want: Answer,
-    ) {
+    ) -> Arc<Hooked> {
         let store = Hooked::over(self.rig.worker_store());
-        let kernel: Kernel = kernel_of(&self.rig, store.clone(), self.rig.destination.clone());
+        let kernel = reader_over(&self.rig, store.clone());
         for (key, hook) in moves {
             store.after_get(key, hook);
         }
@@ -314,6 +326,7 @@ impl Row {
             "{at}: {rule}: the read for {to:?} commits nothing, attempts no commit and sends nothing"
         );
         assert_eq!(state(), before, "{rule}");
+        store
     }
 
     fn assert_denied(&self, lease: &Lease, id: OperationId) {
@@ -704,6 +717,16 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     let rule = "the store's first stored version, paused, names its scope for every destination";
     row.assert_read(rule, lease.task, &asked, pause_of(ScopeId::STORE));
     row.assert_read(rule, lease.task, &never, pause_of(ScopeId::STORE));
+    let unchanged = row.rig.row(&Key::Scope(ancestor)).into_record();
+    let moves = vec![(Key::Scope(ancestor), row.peer(vec![unchanged]))];
+    let rule = "the store's pause stands on chain rows its answering pass loaded and confirmed";
+    let want = Ok(pause_of(ScopeId::STORE));
+    let racing = row.assert_read_across(rule, moves, lease.task, &asked, want);
+    let (gets, at) = (racing.gets(), row.at());
+    let longer = "the reading handle's gets run past one clean pass";
+    assert!(gets.len() > twice.len(), "{at}: {rule}: {longer}: {gets:?}");
+    let last = "the reading handle's gets end with one clean pass";
+    assert!(gets.ends_with(&twice), "{at}: {rule}: {last}: {gets:?}");
     placement(ScopeId::STORE);
     let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
                 then each again";
