@@ -25,6 +25,7 @@ use crate::world::World;
 pub const ROW_1_STORED: &str = "row1.stored";
 pub const ROW_1_ACKED: &str = "row1.acked";
 pub const ROW_2: &str = "row2";
+pub const PUSH_DURING_REGISTRATION: &str = "wait.push_during_registration";
 pub const ROW_7: &str = "row7";
 pub const ROW_9: &str = "row9";
 pub const ROW_10: &str = "row10";
@@ -34,6 +35,9 @@ pub const ROW_13_REQUEST_EFFECT: &str = "row13.request_effect";
 pub const ROW_13_DISPATCH: &str = "row13.dispatch";
 pub const ROW_14: &str = "row14";
 pub const EPISODE_3: &str = "episode3";
+/// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
+/// destination.
+pub const EPISODE_4: &str = "episode4";
 pub const NESTED_COMMIT: &str = "fault.nested_commit";
 pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
 pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
