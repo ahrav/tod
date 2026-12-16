@@ -218,8 +218,8 @@ mod record_form {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS, RECORD_REPLY_ENVELOPE_LEN,
-        RunRefusal, RunReply, RunRequest, kind_of, render_tool_result,
+        Flavor, FrameRoom, MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS,
+        RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply, RunRequest, kind_of, render_tool_result,
     };
     use crate::ports::model_access::ModelRecovery;
     use crate::ports::record_store::{Record, RecordKind};
@@ -872,5 +872,10 @@ mod tests {
             !refused.fits_one_frame(),
             "a reply that fails to encode fits no frame"
         );
+        let mut room = FrameRoom(3);
+        assert_eq!(room.try_extend(&[0; 2]), Ok(()));
+        assert!(room.try_extend(&[0; 2]).is_err(), "a write past the room");
+        assert_eq!(room.try_push(0), Ok(()));
+        assert!(room.try_push(0).is_err(), "a byte past the room");
     }
 }
