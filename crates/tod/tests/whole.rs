@@ -8,6 +8,8 @@ mod host;
 mod peer;
 #[path = "whole/sites.rs"]
 mod sites;
+#[path = "whole/standins.rs"]
+mod standins;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -31,6 +33,11 @@ pub const CLAIM_WOKEN: &str = "TOD_WHOLE_CLAIM_WOKEN";
 pub const FEED: &str = "TOD_WHOLE_FEED";
 pub const STALE_MS: &str = "TOD_WHOLE_STALE_MS";
 pub const NAP_MS: &str = "TOD_WHOLE_NAP_MS";
+pub const KILL_NAME: &str = "TOD_WHOLE_KILL_NAME";
+pub const CAP: &str = "TOD_WHOLE_CAP";
+pub const REFUSE_SPEND: &str = "TOD_WHOLE_REFUSE_SPEND";
+pub const RETOOL: &str = "TOD_WHOLE_RETOOL";
+pub const SUBMIT_AGAIN: &str = "TOD_WHOLE_SUBMIT_AGAIN";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
@@ -40,7 +47,39 @@ pub const SPOOL: &str = "spool";
 pub const DESTINATION_FILE: &str = "destination.jsonl";
 pub const SITE_LOG: &str = "sites.log";
 pub const PEER_LOG: &str = "peer.log";
-const WAIT: &str = "wait";
+pub const MODEL_LOG: &str = "model.log";
+pub const INSTANCES: &str = "instances";
+pub const JOBS: &str = "jobs";
+
+/// `Model`: each run makes two model turns ahead of its effect. `Tool`: each task runs one tool, parks behind
+/// the call's wait and takes its effect once the job's completion has settled that wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    Effect,
+    Wait,
+    Model,
+    Tool,
+}
+
+impl Plan {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Effect => "effect",
+            Self::Wait => "wait",
+            Self::Model => "model",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+pub fn plan() -> Plan {
+    match std::env::var(PLAN).as_deref() {
+        Ok("wait") => Plan::Wait,
+        Ok("model") => Plan::Model,
+        Ok("tool") => Plan::Tool,
+        _ => Plan::Effect,
+    }
+}
 
 static HELD: OnceLock<Vec<u32>> = OnceLock::new();
 
@@ -57,8 +96,9 @@ pub fn fed() -> usize {
     number(FEED).unwrap_or(0).min(goals())
 }
 
+/// True for a plan whose task parks behind one wait that a completion from the spool settles.
 pub fn waits() -> bool {
-    std::env::var(PLAN).is_ok_and(|plan| plan == WAIT)
+    matches!(plan(), Plan::Wait | Plan::Tool)
 }
 
 pub fn source() -> SourceId {
@@ -77,24 +117,34 @@ pub fn effect() -> EffectRequest {
 #[derive(Debug, Clone, Copy)]
 struct Shape {
     goals: usize,
-    waits: bool,
+    plan: Plan,
     /// The cursor's `stale_after_ms`, and the time the peer sleeps behind its wake context.
     held: Option<(u64, u64)>,
+    /// The scope's budget cap in billionths.
+    cap: Option<u64>,
+    /// The host's store answers `Unavailable`, with nothing committed, to its nth commit of a spend row alone.
+    refuse_spend: Option<u64>,
+    /// The peer runs its tool again where the job of its open call reads gone.
+    retool: bool,
 }
 
 impl Shape {
     fn of_env() -> Self {
         Self {
             goals: goals(),
-            waits: waits(),
+            plan: plan(),
             held: None,
+            cap: number(CAP).map(|cap| cap as u64),
+            refuse_spend: number(REFUSE_SPEND).map(|nth| nth as u64),
+            retool: std::env::var_os(RETOOL).is_some(),
         }
     }
 
     fn settled(self) -> Vec<String> {
         let n = self.goals;
-        let (events, waits) = if self.waits { (2 * n, n) } else { (n, 0) };
-        vec![
+        let parks = matches!(self.plan, Plan::Wait | Plan::Tool);
+        let (events, waits) = if parks { (2 * n, n) } else { (n, 0) };
+        let mut lines = vec![
             format!("tasks total={n} done={n} cancelled=0"),
             format!("events total={events} handled={events} bound={events}"),
             format!("operations total={n} confirmed={n} receipts={n}"),
@@ -104,7 +154,13 @@ impl Shape {
             format!("destination lines={n} unowned=0 whole=true"),
             "blobs event=true operation=true".to_owned(),
             "oracle state=[] end=[]".to_owned(),
-        ]
+        ];
+        match self.plan {
+            Plan::Model => lines.push("money rule=[]".to_owned()),
+            Plan::Tool => lines.push("tool rule=[]".to_owned()),
+            Plan::Effect | Plan::Wait => {}
+        }
+        lines
     }
 }
 
@@ -151,9 +207,23 @@ fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<(u64, bool)>
         .env(ROLE, role)
         .env(ROOT, root)
         .env(GOALS, shape.goals.to_string())
-        .env(PLAN, if shape.waits { WAIT } else { "effect" })
+        .env(PLAN, shape.plan.name())
         .env_remove(KILL_AT)
+        .env_remove(KILL_NAME)
         .stdin(Stdio::null());
+    match shape.cap {
+        Some(cap) => command.env(CAP, cap.to_string()),
+        None => command.env_remove(CAP),
+    };
+    match shape.refuse_spend {
+        Some(nth) => command.env(REFUSE_SPEND, nth.to_string()),
+        None => command.env_remove(REFUSE_SPEND),
+    };
+    if shape.retool {
+        command.env(RETOOL, "1");
+    } else {
+        command.env_remove(RETOOL);
+    }
     if let Some((stale, nap)) = shape.held {
         command.env(STALE_MS, stale.to_string());
         command.env(NAP_MS, nap.to_string());
@@ -175,6 +245,8 @@ fn scratch(run: &Path, name: &str, shape: Shape) -> PathBuf {
 enum Cut {
     None,
     Site(u64),
+    /// The host is killed at its first pass of a site of this name.
+    Named(&'static str),
     After(Duration),
     /// The host stands still at the site while a second host settles the root, and then runs on.
     Stall(u64),
@@ -269,10 +341,13 @@ fn run_host_with(
     }
     let site = match cut {
         Cut::Site(site) | Cut::Stall(site) | Cut::Cancel(site) | Cut::Pause(site) => Some(*site),
-        Cut::None | Cut::After(_) | Cut::Limit(_) | Cut::Starved(..) => None,
+        Cut::None | Cut::Named(_) | Cut::After(_) | Cut::Limit(_) | Cut::Starved(..) => None,
     };
     if let Some(site) = site {
         command.env(KILL_AT, site.to_string());
+    }
+    if let Cut::Named(name) = cut {
+        command.env(KILL_NAME, name);
     }
     if matches!(cut, Cut::Stall(_) | Cut::Cancel(_) | Cut::Pause(_)) {
         command.stdin(Stdio::piped());
@@ -308,7 +383,7 @@ fn run_host_with(
                 "the limit is lifted"
             );
         }
-        Cut::Site(_) => {
+        Cut::Site(_) | Cut::Named(_) => {
             if at_site() {
                 child.kill().expect("the kill is sent");
             }
@@ -337,7 +412,15 @@ fn run_host_with(
                 beside.1.push(operator(root, "pause", None));
                 resume(&mut child);
                 std::thread::sleep(Duration::from_millis(300));
-                beside.1.push(operator(root, "resume", None));
+                // A resume whose commit the store left unanswered is asked again, as its line tells.
+                for _ in 0..5 {
+                    let line = operator(root, "resume", None);
+                    let resumed = line.contains("status Some(0)");
+                    beside.1.push(line);
+                    if resumed {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -480,7 +563,7 @@ fn a_held_run_keeps_its_source_fresh() {
 fn a_parked_task_runs_again_soon_after_its_wait_settles() {
     let run = new_run();
     let shape = Shape {
-        waits: true,
+        plan: Plan::Wait,
         ..Shape::of_env()
     };
     let (_, took) = clean(&run, shape);
@@ -547,6 +630,105 @@ fn a_host_settles_its_root_after_a_failed_write() {
     );
 }
 
+/// The scope's cap of 800,000 billionths holds three quotes of the plan's first turn, 229,000 each. Three
+/// hosts in a row are killed at their first site ahead of the model's call, so the model answers no call. A
+/// fourth host then runs with no cut for 75,000 ms.
+fn a_scope_keeps_its_cap_after_killed_turns() {
+    let run = new_run();
+    let shape = Shape {
+        plan: Plan::Model,
+        cap: Some(800_000),
+        ..Shape::of_env()
+    };
+    let root = scratch(&run, "holds", shape);
+    let money = |root: &Path| {
+        let lines = report(root, shape);
+        let line = lines.iter().find(|line| line.starts_with("~ money"));
+        line.cloned().unwrap_or_default()
+    };
+    for nth in 1..=3 {
+        let cut = Cut::Named("model.call:before");
+        let tag = format!("killed-{nth}");
+        let killed = run_host(&root, shape, &cut, &tag, &mut (None, Vec::new()));
+        println!("host {nth} {killed:?}");
+        println!("  {}", money(&root));
+        assert_eq!(killed.signal, Some(9), "host {nth} was killed at its site");
+    }
+    let none = &mut (None, Vec::new());
+    let last = run_host_with(&root, shape, &Cut::None, "last", none, Some(75_000));
+    println!("last host {last:?}");
+    for line in report(&root, shape) {
+        println!("  {line}");
+    }
+    for line in lines_of(&root.join(PEER_LOG)) {
+        println!("  peer {line}");
+    }
+    assert_eq!(
+        last.code,
+        Some(0),
+        "a host settles the root behind three killed turns that the model never answered"
+    );
+}
+
+/// The host's store answers `Unavailable`, with nothing committed, to the settle of the first model turn. The
+/// model answers both turns, and the host settles the root with no cut.
+fn a_refused_settle_leaves_no_hold() {
+    let run = new_run();
+    let shape = Shape {
+        plan: Plan::Model,
+        refuse_spend: Some(2),
+        ..Shape::of_env()
+    };
+    let root = scratch(&run, "settle", shape);
+    let end = run_host(&root, shape, &Cut::None, "only", &mut (None, Vec::new()));
+    let lines = report(&root, shape);
+    println!("host {end:?}");
+    for line in &lines {
+        println!("  {line}");
+    }
+    for line in lines_of(&root.join("host-only.err")) {
+        if line.contains("a commit of") || line.contains("ModelCall") {
+            println!("  {line}");
+        }
+    }
+    assert_eq!(end.code, Some(0), "the host settles the root");
+    let money = lines.iter().find(|line| line.starts_with("~ money"));
+    assert!(
+        money.is_some_and(|line| line.contains(" holds=0 ")),
+        "the spend row holds no reservation once every turn was answered and the root is settled"
+    );
+}
+
+/// The host is killed between the commit of a tool call's wait and the submit of its job. A second host then
+/// has 100,000 ms, or `TOD_WHOLE_LIMIT_MS`: the killed host's lease takes up to 30,000 ms of them, and the
+/// lease that a park keeps takes up to 30,000 ms more.
+fn a_killed_tool_call_reaches_the_sandbox() {
+    let run = new_run();
+    let shape = Shape {
+        plan: Plan::Tool,
+        ..Shape::of_env()
+    };
+    let root = scratch(&run, "call", shape);
+    let cut = Cut::Named("sandbox.submit:before");
+    let killed = run_host(&root, shape, &cut, "killed", &mut (None, Vec::new()));
+    assert_eq!(killed.signal, Some(9), "the host was killed at its site");
+    let none = &mut (None, Vec::new());
+    let limit = number(LIMIT_MS).map_or(100_000, |millis| millis as u64);
+    let second = run_host_with(&root, shape, &Cut::None, "second", none, Some(limit));
+    println!("second host {second:?}");
+    for line in report(&root, shape) {
+        println!("  {line}");
+    }
+    for line in lines_of(&root.join(PEER_LOG)) {
+        println!("  peer {line}");
+    }
+    assert_eq!(
+        second.code,
+        Some(0),
+        "a second host settles the root whose tool call was stored and never submitted"
+    );
+}
+
 struct Outcome {
     label: String,
     first: HostEnd,
@@ -563,7 +745,10 @@ fn cut_run(run: &Path, shape: Shape, name: &str, label: String, cut: &Cut) -> Ou
     let mut beside = (None, Vec::new());
     let first = run_host(&root, shape, cut, "first", &mut beside);
     let orphans = standing_peers(&root, Duration::from_secs(5));
-    let killed = matches!(cut, Cut::Site(_) | Cut::After(_) | Cut::Limit(_));
+    let killed = matches!(
+        cut,
+        Cut::Site(_) | Cut::Named(_) | Cut::After(_) | Cut::Limit(_)
+    );
     let second = match beside.0 {
         Some(second) => Some(second),
         None if killed => Some(run_host(
@@ -591,6 +776,8 @@ fn cut_run(run: &Path, shape: Shape, name: &str, label: String, cut: &Cut) -> Ou
     if !killed && first.code != Some(0) {
         differing.insert(0, "the first host's status".to_owned());
     }
+    let paths = |line: &&String| line.starts_with("~ money") || line.starts_with("~ tool");
+    beside.1.extend(report.iter().filter(paths).cloned());
     Outcome {
         label,
         first,
@@ -702,9 +889,12 @@ fn operator_sweep_ends_in_a_judged_state() {
     sweep(Shape::of_env(), &kinds);
 }
 
-const RACERS: usize = 3;
+/// The count of hosts started together on one root, `TOD_WHOLE_RACERS`, 3 when unset.
+fn racers() -> usize {
+    number("TOD_WHOLE_RACERS").unwrap_or(3)
+}
 
-/// Each root takes `RACERS` hosts started together, and every host runs until the root is settled.
+/// Each root takes `racers()` hosts started together, and every host runs until the root is settled.
 fn hosts_started_together_settle_one_root() {
     let run = new_run();
     let shape = Shape::of_env();
@@ -730,7 +920,7 @@ fn hosts_started_together_settle_one_root() {
                                 assert!(fed.is_ok_and(|status| status.success()), "the feeder ends");
                             });
                         }
-                        let started: Vec<_> = (0..RACERS)
+                        let started: Vec<_> = (0..racers())
                             .map(|nth| {
                                 let root = &root;
                                 hosts.spawn(move || {
@@ -761,12 +951,19 @@ fn hosts_started_together_settle_one_root() {
                     println!(
                         "race {at:03}: statuses {codes:?}, longest {took:?} ms, orphans {orphans}: {verdict}"
                     );
+                    let paths = |line: &&String| line.starts_with("~ money") || line.starts_with("~ tool");
+                    for line in report(&root, shape).iter().filter(paths) {
+                        println!("    {line}");
+                    }
                 }
             });
         }
     });
     let failed = failed.into_inner();
-    println!("races of {shape:?}: {roots} roots of {RACERS} hosts, {failed} differ, under {run:?}");
+    println!(
+        "races of {shape:?}: {roots} roots of {} hosts, {failed} differ, under {run:?}",
+        racers()
+    );
     assert_eq!(failed, 0, "every raced root ends in the clean run's state");
 }
 
@@ -779,7 +976,7 @@ fn draw(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Each root takes `RACERS` slots. A slot's first host is killed after a drawn delay of up to 3,000 ms, its
+/// Each root takes `racers()` slots. A slot's first host is killed after a drawn delay of up to 3,000 ms, its
 /// second after a drawn delay of up to 8,000 ms, and its third runs until the root is settled. `TOD_SEED`
 /// seeds the delays, 0 when unset.
 fn hosts_killed_at_drawn_times_settle_one_root() {
@@ -808,7 +1005,7 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
                                 assert!(fed.is_ok_and(|status| status.success()), "the feeder ends");
                             });
                         }
-                        let slots: Vec<_> = (0..RACERS)
+                        let slots: Vec<_> = (0..racers())
                             .map(|slot| {
                                 let root = &root;
                                 hosts.spawn(move || {
@@ -851,6 +1048,10 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
                     println!(
                         "drawn {at:03}: {kills} kills, last hosts up to {took:?} ms, orphans {orphans}: {verdict}"
                     );
+                    let paths = |line: &&String| line.starts_with("~ money") || line.starts_with("~ tool");
+                    for line in report(&root, shape).iter().filter(paths) {
+                        println!("    {line}");
+                    }
                 }
             });
         }
@@ -864,8 +1065,23 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 9] = [
+const CASES: [Case; 12] = [
     ("clean_run_settles", false, clean_run_settles),
+    (
+        "a_refused_settle_leaves_no_hold",
+        true,
+        a_refused_settle_leaves_no_hold,
+    ),
+    (
+        "a_killed_tool_call_reaches_the_sandbox",
+        true,
+        a_killed_tool_call_reaches_the_sandbox,
+    ),
+    (
+        "a_scope_keeps_its_cap_after_killed_turns",
+        true,
+        a_scope_keeps_its_cap_after_killed_turns,
+    ),
     (
         "a_host_settles_its_root_after_a_failed_write",
         true,

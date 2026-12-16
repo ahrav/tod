@@ -17,7 +17,8 @@ use tod_core::records::{
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::system_clock;
 
-use crate::{DESTINATION_FILE, SPOOL, STORES, destination, fed, goals, source, waits};
+use crate::standins::{FileCompute, FileSandbox, billed};
+use crate::{DESTINATION_FILE, Plan, SPOOL, STORES, destination, fed, goals, plan, source};
 
 fn goal_key(goal: usize) -> DeliveryKey {
     DeliveryKey::new(&format!("goal-{goal}")).expect("a delivery key")
@@ -62,7 +63,8 @@ pub fn create(root: &Path) {
     let authority = Authority::empty()
         .with_read(compartment)
         .with_publish(destination());
-    let budget = Budget::capped_at(Cost::from_billionths(1));
+    let cap = crate::number(crate::CAP).map_or(1_000_000_000, |cap| cap as u64);
+    let budget = Budget::capped_at(Cost::from_billionths(cap));
     let scope_row = Scope::new(scope, authority, budget, compartment, now);
     let stale_after = crate::number(crate::STALE_MS).map_or(3_600_000, |millis| millis as u64);
     let cursor = SourceCursor::new(source(), stale_after, scope, compartment, now);
@@ -126,6 +128,10 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut event_blob, mut operation_blob) = (true, true);
     let (mut held, mut ids, mut pushed, mut owners) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut spends, mut holds, mut settled, mut reserved) = (0, 0, 0_u64, 0_u64);
+    let (mut labels, mut traced) = (std::collections::BTreeMap::new(), 0_u64);
+    let (mut wait_ids, mut wait_lines) = (Vec::new(), Vec::new());
+    let now = store.now().map_or(0, |now| now.as_millis());
     for goal in 1..=goals() {
         pushed.push(goal_key(goal));
     }
@@ -159,14 +165,47 @@ pub fn report(root: &Path) -> Vec<String> {
             Record::Wait(wait) => {
                 waits_total += 1;
                 open += usize::from(wait.state == WaitState::Open);
-                pushed.push(completion_key(wait.correlation_id));
+                if plan() != Plan::Tool {
+                    pushed.push(completion_key(wait.correlation_id));
+                }
+                wait_ids.push((wait.correlation_id, wait.task));
+                wait_lines.push(format!(
+                    "{:?} deadline in {} ms",
+                    wait.state,
+                    wait.deadline.as_millis().saturating_sub(now)
+                ));
+            }
+            Record::Spend(spend) => {
+                spends += 1;
+                holds += spend.holds.len();
+                settled += spend.settled.billionths();
+                reserved += spend
+                    .holds
+                    .iter()
+                    .map(|hold| hold.amount.billionths())
+                    .sum::<u64>();
             }
             Record::SourceCursor(cursor) => {
                 cursor_at = cursor.position;
                 failure = cursor.last_failure.is_some();
             }
-            Record::TraceEntry(_) => traces += 1,
+            Record::TraceEntry(entry) => {
+                traces += 1;
+                let label = entry.kind.as_str().to_owned();
+                if label == "output" || label == "late-output" || label == "fault" {
+                    traced += entry.cost.billionths();
+                }
+                *labels.entry(label).or_insert(0_usize) += 1;
+            }
             _ => {}
+        }
+    }
+    // Under the tool plan the completions pushed are those of the jobs the sandbox accepted.
+    if plan() == Plan::Tool {
+        for (job, _) in FileSandbox::new(root).accepted() {
+            if let Ok(correlation) = job.parse::<CorrelationId>() {
+                pushed.push(completion_key(correlation));
+            }
         }
     }
     let unfed = SourceId::new("whole-unfed").expect("a source name");
@@ -207,8 +246,14 @@ pub fn report(root: &Path) -> Vec<String> {
         let waited = owner
             .and_then(|(_, task)| task.as_ref())
             .and_then(|task| task.to_string().parse::<CorrelationId>().ok());
-        let kind = match waited {
-            Some(correlation) if waits() => RowKind::Wait(correlation),
+        let called = owner
+            .and_then(|(_, task)| task.as_ref())
+            .and_then(|task| wait_ids.iter().find(|(_, of)| of == task))
+            .map(|(correlation, _)| *correlation);
+        let kind = match (plan(), waited, called) {
+            (Plan::Tool, _, Some(correlation)) | (Plan::Wait, Some(correlation), _) => {
+                RowKind::Wait(correlation)
+            }
             _ => RowKind::Effect(destination()),
         };
         let row = Row::new(DeliveryId::new(source(), key), kind);
@@ -216,7 +261,7 @@ pub fn report(root: &Path) -> Vec<String> {
     });
     let expected = ExpectedWork::new(planned.collect());
     let drained = cursor_at == last && acked == last;
-    vec![
+    let mut lines = vec![
         format!("tasks total={tasks} done={done} cancelled={cancelled}"),
         format!("events total={events} handled={handled} bound={bound}"),
         format!("operations total={operations} confirmed={confirmed} receipts={receipts}"),
@@ -235,5 +280,57 @@ pub fn report(root: &Path) -> Vec<String> {
             ordinal(last, base)
         ),
         format!("~ tasks={}", ids.join(",")),
-    ]
+    ];
+    if plan() == Plan::Model {
+        let (calls, bill) = billed(root);
+        let mut broken = Vec::new();
+        // The spend row covers what the model answered and settles no more than that.
+        if settled + reserved < bill {
+            broken.push("the row covers less than the bill");
+        }
+        if settled > bill {
+            broken.push("settled above the bill");
+        }
+        if traced > bill {
+            broken.push("stored outcomes above the bill");
+        }
+        if spends > 1 {
+            broken.push("more than one spend row");
+        }
+        lines.insert(9, format!("money rule={broken:?}"));
+        lines.push(format!(
+            "~ money calls={calls} bill={bill} traced={traced} settled={settled} holds={holds} \
+             reserved={reserved} entries={labels:?}"
+        ));
+    }
+    if plan() == Plan::Tool {
+        let started = FileCompute::new(root).started();
+        let accepted = FileSandbox::new(root).accepted();
+        let mut broken = Vec::new();
+        let waited = |job: &str| wait_ids.iter().any(|(wait, _)| wait.to_string() == job);
+        if accepted.iter().any(|(job, _)| !waited(job)) {
+            broken.push("a job with no wait row");
+        }
+        let ran = |wait: &CorrelationId| accepted.iter().any(|(job, _)| *job == wait.to_string());
+        if wait_ids.iter().any(|(wait, _)| !ran(wait)) {
+            broken.push("a wait with no job");
+        }
+        if started
+            .iter()
+            .any(|instance| !ids.contains(&instance.owner))
+        {
+            broken.push("an instance of no task");
+        }
+        if started.len() > ids.len() {
+            broken.push("more instances than tasks");
+        }
+        lines.insert(9, format!("tool rule={broken:?}"));
+        let live = started.iter().filter(|instance| instance.live).count();
+        lines.push(format!(
+            "~ tool instances={} live={live} jobs={} waits={wait_lines:?}",
+            started.len(),
+            accepted.len()
+        ));
+    }
+    lines
 }
