@@ -14,6 +14,8 @@
 //! `TOD_SEED=<seed> cargo test -p tod-kernel --test acceptance_p2 -- acceptance::p2::<case name> --exact`.
 
 mod support;
+#[path = "support/uncalled.rs"]
+mod uncalled;
 
 mod acceptance {
     mod p2 {
@@ -43,6 +45,10 @@ mod acceptance {
         use tod_kernel::{Kernel, KernelError};
 
         use crate::support::{Hooked, NoScan, Stream, locked as lock, tod_seed};
+        use crate::uncalled;
+
+        const STORE_ALONE: &str =
+            "intake_health commits nothing and calls the record store alone (EX-HEALTH)";
 
         impl Stream {
             fn count(&mut self, low: usize, high: usize) -> usize {
@@ -326,6 +332,7 @@ mod acceptance {
             intake: Arc<Scripted>,
             clock: Arc<Racing>,
             kernel: Kernel,
+            health_reader: Kernel,
             scope: ScopeId,
             compartment: CompartmentId,
         }
@@ -350,6 +357,9 @@ mod acceptance {
                     raced: Mutex::default(),
                 });
                 wired.clock = clock.clone();
+                let only = uncalled::ports(STORE_ALONE, wired.record_store.clone());
+                // Draw `1 << 64` distinguishes `health_reader` from `kernel` (draw `1`) and `rival` (draw `3`).
+                let health_reader = Kernel::new(only, WorkerId::mint(at, 1 << 64).unwrap());
                 let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
                 let scope = ScopeId::mint(at, 2).unwrap();
                 let compartment = CompartmentId::of(scope);
@@ -360,6 +370,7 @@ mod acceptance {
                     intake,
                     clock,
                     kernel,
+                    health_reader,
                     scope,
                     compartment,
                 };
@@ -606,7 +617,7 @@ mod acceptance {
             }
 
             fn health(&self, source: &SourceId) -> IntakeHealth {
-                self.kernel.intake_health(source).unwrap()
+                self.health_reader.intake_health(source).unwrap()
             }
 
             /// A failed read of `source` with `error`: `intake` answers `SourceUnreadable`. The call asks for two
