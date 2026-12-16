@@ -17,6 +17,10 @@
 10 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of 4967d87, whose slots draw their role order; passes at 4967d87 (pull request 141)
 15 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of 4967d87, whose slots draw their role order; passes at 4967d87 (pull request 141)
 199 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of 6e586c5, whose kernel verbs make the merged kernel's port calls; passes at 6e586c5 (pull request 141)
+75 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of d380c0c, whose outcome commits read the store's clock; passes at d380c0c (pull request 267)
+93 # failed: sim::i2::one_action_one_write_across_workers, end_operations(I2.m), with that defect planted in a scratch copy of d380c0c, whose outcome commits read the store's clock; passes at d380c0c (pull request 267)
+253 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of d380c0c, whose outcome commits read the store's clock; passes at d380c0c (pull request 267)
+602 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), with that defect planted in a scratch copy of d380c0c, whose outcome commits read the store's clock; passes at d380c0c (pull request 267)
 1351 # failed: sim::i3::waits_settle_once_under_racing_settlers, I6.c and I6.d, with the lease's fence taken out of the kernel's further look in a scratch copy of the merged tree of 5fcbe0a; the reference kernel passes there (pull request 177)
 454 # failed: sim::i6::stale_holder_is_fenced_inside_a_verb, unclassified-error, with the token comparison taken out of the kernel's `leased` in a scratch copy of 7ef1614, where a stale holder's step is answered `IllegalTransition`; passes at 7ef1614
 766 # failed: sim::i6::stale_holder_is_fenced_inside_a_verb, unclassified-error, with that defect planted in a scratch copy of 7ef1614; passes at 7ef1614

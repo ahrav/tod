@@ -6,27 +6,30 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::Clock;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
+use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Authority, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
-    Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus,
-    FencingToken, Key, Link, LinkId, LinkKind, Note, NoteId, Operation, OperationId,
-    OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
-    TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    Authority, CancelRule, Cause, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
+    CorrelationId, Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind,
+    EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, Key, Link, LinkId, LinkKind,
+    Note, NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position,
+    Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend, Statement, Subject,
+    SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind,
+    Trigger, Wait, WaitState, WorkerId,
 };
-use tod_core::trace::TraceError;
+use tod_core::trace::{Manifest, TraceContext, TraceError};
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
     Step, StepEnd, WakeContext,
 };
-use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError, RunLimits, Worker};
 
 mod support;
 
@@ -923,6 +926,151 @@ fn a_refusal_stores_failed_only_where_no_other_admitted_send_can_land() {
             "refused first: {refused_first}"
         );
     }
+}
+
+#[test]
+fn a_late_answer_over_an_unknown_row_stores_nothing_and_reads_no_clock() {
+    for late in [PortErrorKind::Refused, PortErrorKind::OutcomeUnknown] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        let store = Hooked::over(rig.worker_store());
+        let paused = Scripted::over(&rig, vec![late]);
+        let holder = kernel_of(&rig, store.clone(), paused.clone());
+        let successor = kernel_with(&rig, Scripted::over(&rig, vec![]));
+        let (clock, observer) = (rig.ports.record_store().worker(), rig.worker_store());
+        let (task, expiry) = (lease.task, lease.expires_at);
+        let (seen, counted) = (Arc::new(Mutex::new(None)), store.clone());
+        let held = seen.clone();
+        paused.on_deliver(move || {
+            clock.set(Timestamp::from_millis(expiry.as_millis() + 1));
+            let taken = successor.claim(task).unwrap();
+            let lost = successor.dispatch(&taken, operation);
+            assert_eq!(
+                lost,
+                Ok(OperationState::Unknown),
+                "the successor's answer is lost"
+            );
+            let counts = (counted.clock_reads(), counted.commit_attempts().len());
+            *locked(&held) = Some((snapshot(&observer), counts));
+        });
+        rig.ports.destination().lose_next_response();
+        let case = format!("the holder's answer: {late:?}");
+        let answered = holder.dispatch(&lease, operation);
+        assert_eq!(answered, Ok(OperationState::Unknown), "{case}");
+        let ran = (paused.hooks_ran(), paused.faults_ran());
+        assert_eq!(
+            ran,
+            (1, 1),
+            "{case}: the takeover and the holder's answer ran"
+        );
+        let writes = rig.ports.destination().writes(&tracker());
+        assert_eq!(writes.len(), 1, "{case}: the successor's write is held");
+        let (before, counts) = locked(&seen).take().expect("the takeover ran");
+        let rule = "a late answer over an Unknown row reads no clock and commits nothing";
+        assert_eq!(snapshot(rig.observer()), before, "{case}: {rule}");
+        let after = (store.clock_reads(), store.commit_attempts().len());
+        assert_eq!(after, counts, "{case}: {rule}");
+        let want = entry_set(&[
+            "send UnknownOutcome destination-no-valid-answer",
+            "send UnknownOutcome mark-without-outcome",
+        ]);
+        assert_eq!(rig.outcome_entries(operation), want, "{case}");
+        rig.entries_in_form(lease.task);
+    }
+}
+
+#[test]
+fn a_failed_clock_reading_in_an_outcome_s_pass_answers_unavailable_and_stores_no_outcome() {
+    for refused in [false, true] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        let store = Hooked::over(rig.worker_store());
+        let answers = if refused {
+            vec![PortErrorKind::Refused, PortErrorKind::Refused]
+        } else {
+            vec![]
+        };
+        let to = Scripted::over(&rig, answers);
+        let worker = kernel_of(&rig, store.clone(), to.clone());
+        let armed = store.clone();
+        to.on_deliver(move || armed.fail_next_clock(PortErrorKind::Unavailable));
+        let case = format!("the destination refuses: {refused}");
+        let failed = worker.dispatch(&lease, operation);
+        assert_eq!(failed, Err(KernelError::Unavailable), "{case}");
+        let ran = (to.hooks_ran(), store.ran().clock_faults);
+        let rule = "the clock reading behind the destination's answer failed";
+        assert_eq!(ran, (1, 1), "{case}: {rule}");
+        let stored = rig.operation(operation);
+        let marked = (OperationState::Dispatched, None);
+        let rule = "the mark stands with no outcome and no entry";
+        assert_eq!((stored.state, stored.receipt), marked, "{case}: {rule}");
+        let none = entry_set(&[]);
+        assert_eq!(rig.outcome_entries(operation), none, "{case}: {rule}");
+        rig.entries_in_form(lease.task);
+        let writes = rig.ports.destination().writes(&tracker()).len();
+        assert_eq!(writes, usize::from(!refused), "{case}");
+        let left_open = "send UnknownOutcome mark-without-outcome";
+        let (state, own) = if refused {
+            let not_final = "send UnknownOutcome destination-refused-not-final";
+            (OperationState::Unknown, not_final)
+        } else {
+            (OperationState::Confirmed, "receipt completed")
+        };
+        assert_eq!(worker.dispatch(&lease, operation), Ok(state), "{case}");
+        assert_eq!(to.faults_ran(), 2 * usize::from(refused), "{case}");
+        let rule = "the call that settles the operation writes the entry of the attempt left open";
+        let want = entry_set(&[own, left_open]);
+        assert_eq!(rig.outcome_entries(operation), want, "{case}: {rule}");
+        rig.entries_in_form(lease.task);
+        assert_eq!(store.ran().clock_faults, 1, "{case}");
+    }
+}
+
+#[test]
+fn a_refusal_whose_commit_meets_a_moved_row_plans_again_and_stores_unknown() {
+    let rig = Rig::new();
+    let (lease, operation) = intended_comment(&rig);
+    let store = Hooked::over(rig.worker_store());
+    let paused = Scripted::over(&rig, vec![PortErrorKind::Refused]);
+    let holder = kernel_of(&rig, store.clone(), paused.clone());
+    let unreached = Scripted::over(&rig, vec![PortErrorKind::Unavailable]);
+    let successor = kernel_with(&rig, unreached.clone());
+    let clock = rig.ports.record_store().worker();
+    let (task, expiry, armed) = (lease.task, lease.expires_at, store.clone());
+    paused.on_deliver(move || {
+        armed.before_commit(move || {
+            clock.set(Timestamp::from_millis(expiry.as_millis() + 1));
+            let taken = successor.claim(task).unwrap();
+            let marked = successor.dispatch(&taken, operation);
+            assert_eq!(marked, Err(KernelError::Unavailable));
+        });
+    });
+    let answered = holder.dispatch(&lease, operation);
+    assert_eq!(answered, Ok(OperationState::Unknown));
+    let ran = (
+        paused.hooks_ran(),
+        store.ran().before_commit,
+        paused.faults_ran(),
+        unreached.faults_ran(),
+    );
+    let rule =
+        "the refusal, the successor's mark ahead of the outcome's commit and its failure ran";
+    assert_eq!(ran, (1, 1, 1, 1), "{rule}");
+    let conflict = Err(CommitError::Conflict(Key::Operation(operation)));
+    let rule = "the mark, the outcome's conflict on the moved row and its second pass";
+    assert_eq!(
+        store.commit_attempts(),
+        [Ok(()), conflict, Ok(())],
+        "{rule}"
+    );
+    assert_eq!(rig.operation(operation).state, OperationState::Unknown);
+    let want = entry_set(&[
+        "send UnknownOutcome destination-refused-not-final",
+        "send UnknownOutcome mark-without-outcome",
+    ]);
+    let rule = "the second pass judges the call's own mark against the row it read again";
+    assert_eq!(rig.outcome_entries(operation), want, "{rule}");
+    rig.entries_in_form(lease.task);
 }
 
 #[test]
@@ -2690,15 +2838,28 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
         .receipt()
         .clone();
     assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Cancelled);
+    let no_answer = "send UnknownOutcome destination-no-valid-answer";
+    let rule = "the lost answer's entry stands alone behind the cancel";
+    let unknown = entry_set(&[no_answer]);
+    assert_eq!(rig.outcome_entries(operation), unknown, "{rule}");
+    rig.entries_in_form(lease.task);
     let recorded = rig.kernel.record_receipt(operation, receipt.clone());
     assert_eq!(recorded, Ok(OperationState::Confirmed));
     let confirmed = rig.row(&Key::Operation(operation));
     assert_eq!(rig.operation(operation).receipt, Some(receipt.clone()));
+    let rule = "a receipt over an Unknown row of a cancelled task adds the receipt's entry alone";
+    let want = entry_set(&[no_answer, "receipt completed"]);
+    assert_eq!(rig.outcome_entries(operation), want, "{rule}");
+    rig.entries_in_form(lease.task);
+    let stored = rig.trace_entries();
     assert_eq!(
         rig.kernel.record_receipt(operation, receipt),
         Ok(OperationState::Confirmed)
     );
     assert_eq!(rig.row(&Key::Operation(operation)), confirmed);
+    let rule = "a repeated receipt keeps every stored trace entry";
+    assert_eq!(rig.trace_entries(), stored, "{rule}");
 }
 
 /// An operation of a leased task settled at `state`, which is `Unknown`, `Confirmed` or `Failed`.
@@ -5246,12 +5407,7 @@ fn near_the_top(
 /// An `Intended` comment of a task leased by the rig's kernel.
 fn intended_comment(rig: &Rig) -> (Lease, OperationId) {
     let lease = rig.leased_task("start");
-    let effect = EffectRequest::new(
-        EffectKind::new("comment").unwrap(),
-        tracker(),
-        b"x".to_vec(),
-    );
-    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let operation = rig.kernel.request_effect(&lease, comment(b"x")).unwrap();
     (lease, operation)
 }
 
@@ -5319,7 +5475,342 @@ fn a_send_mark_takes_three_store_versions_so_an_unknown_outcome_still_settles() 
             vec![operation],
             "{case}"
         );
+        let no_answer = "send UnknownOutcome destination-no-valid-answer";
+        let receipt = "receipt completed";
+        let want = if again {
+            entry_set(&[
+                no_answer,
+                "send UnknownOutcome mark-without-outcome",
+                receipt,
+            ])
+        } else {
+            entry_set(&[no_answer, receipt])
+        };
+        assert_eq!(rig.outcome_entries(operation), want, "{case}");
+        rig.entries_in_form(lease.task);
     }
+}
+
+#[test]
+fn a_task_the_worker_s_take_in_makes_holds_its_first_entry() {
+    let rig = Rig::new();
+    let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
+    let runner = Arc::new(InMemoryRunner::default());
+    let sources = vec![rig.source.clone()];
+    let ports = rig.worker_ports().0;
+    let mut worker = Worker::new(ports, runner, sources, limits).unwrap();
+    rig.ports.intake().push(&rig.source, arrival("taken"));
+    let took = worker.take_in();
+    assert_eq!(
+        (took.stored, took.bound),
+        (1, 1),
+        "the take-in stores and binds"
+    );
+    let events = rig.observer().scan(RecordKind::Event).unwrap();
+    let [row] = &events[..] else {
+        panic!("one stored event: {events:?}");
+    };
+    let Record::Event(event) = row.record() else {
+        panic!("{row:?} under an event key");
+    };
+    let task = event
+        .task
+        .expect("the take-in bound the event to a new task");
+    let first = rig.entry(task, "bind", &[]);
+    let cause = Cause::By(Key::Event(event.id));
+    assert_eq!(first.cause, cause, "the first entry cites the event");
+}
+
+#[test]
+fn a_first_entry_and_a_failed_entry_hold_the_store_time_and_one_host_run() {
+    let rig = Rig::new();
+    let (store, clock) = (rig.observer(), rig.ports.clock());
+    let bound_at = Timestamp::from_millis(START + 100);
+    let failed_at = Timestamp::from_millis(START + 300);
+    let event = rig.take_in(arrival("whole"));
+    let other = rig.take_in(arrival("other"));
+    let taken_at = rig.event(event).created_at;
+    assert_ne!(
+        taken_at, bound_at,
+        "the event's time differs from the bind's"
+    );
+    store.set(bound_at);
+    clock.set(Timestamp::from_millis(START + 7_000));
+    let task = rig.kernel.bind(event).unwrap().expect("a new task");
+    let other = rig.kernel.bind(other).unwrap().expect("a second task");
+    let lease = rig.kernel.claim(task).unwrap();
+    let effect = comment(b"the request's bytes");
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    store.set(failed_at);
+    let moved = Timestamp::from_millis(START + 9_000);
+    clock.set(moved);
+    assert_eq!(
+        clock.now(),
+        moved,
+        "the worker's clock moved past the task's mint"
+    );
+    rig.destination.fail_next(PortErrorKind::Refused);
+    let refused = rig.kernel.dispatch(&lease, operation);
+    assert_eq!(refused, Ok(OperationState::Failed));
+    assert_eq!(rig.destination.faults_ran(), 1, "the refusal ran");
+    let none = ContentHash::of(b"");
+    assert_ne!(rig.operation(operation).payload_hash, none);
+    let first = rig.entry(task, "bind", &[]);
+    let failed = rig.entry(task, "send", &[Key::Operation(operation)]);
+    let whole = |entry: &TraceEntry, kind: &str, created_at, cause, inputs, outcome| TraceEntry {
+        id: entry.id,
+        task,
+        run: entry.run,
+        kind: TraceKind::new(kind).unwrap(),
+        model_version: None,
+        instruction_version: None,
+        payload_ref: PayloadRef::Stored(none),
+        cost: Cost::from_billionths(0),
+        scope: rig.scope,
+        compartment: CompartmentId::of(rig.scope),
+        created_at,
+        schema_version: RecordKind::TraceEntry.level(),
+        trace: None,
+        cause,
+        inputs,
+        started_at: None,
+        ended_at: None,
+        component: None,
+        outcome: Some(outcome),
+    };
+    let cause = Cause::By(Key::Event(event));
+    let want = whole(&first, "bind", bound_at, cause, vec![], Outcome::Completed);
+    assert_eq!(first, want, "the task's first entry");
+    let code = FaultCode::new("destination-refused").unwrap();
+    let outcome = Outcome::failed(FaultClass::InvalidInput, code);
+    let (cause, inputs) = (
+        Cause::By(Key::TraceEntry(first.id)),
+        vec![Key::Operation(operation)],
+    );
+    let want = whole(&failed, "send", failed_at, cause.clone(), inputs, outcome);
+    assert_eq!(failed, want, "the failed entry");
+    let settled_at = Timestamp::from_millis(START + 500);
+    let label = EffectKind::new("label").unwrap();
+    let effect = EffectRequest::new(label, tracker(), b"a second request".to_vec());
+    let again = rig.kernel.request_effect(&lease, effect).unwrap();
+    rig.destination.fail_next(PortErrorKind::Unavailable);
+    let unreached = rig.kernel.dispatch(&lease, again);
+    assert_eq!(unreached, Err(KernelError::Unavailable));
+    assert_eq!(rig.destination.faults_ran(), 2, "the unreached send ran");
+    store.set(settled_at);
+    let sent = rig.kernel.dispatch(&lease, again);
+    assert_eq!(sent, Ok(OperationState::Confirmed));
+    assert_ne!(rig.operation(again).created_at, settled_at);
+    let inputs = vec![Key::Operation(again)];
+    let receipt = rig.entry(task, "receipt", &inputs);
+    let left_open = rig.entry(task, "send", &inputs);
+    let completed = Outcome::Completed;
+    let want = whole(
+        &receipt,
+        "receipt",
+        settled_at,
+        cause.clone(),
+        inputs.clone(),
+        completed,
+    );
+    assert_eq!(receipt, want, "the receipt's entry");
+    let code = FaultCode::new("mark-without-outcome").unwrap();
+    let outcome = Outcome::failed(FaultClass::UnknownOutcome, code);
+    let want = whole(
+        &left_open,
+        "send",
+        settled_at,
+        cause.clone(),
+        inputs,
+        outcome,
+    );
+    assert_eq!(left_open, want, "the entry of the attempt left open");
+    let lost_at = Timestamp::from_millis(START + 700);
+    let close = EffectKind::new("close").unwrap();
+    let effect = EffectRequest::new(close, tracker(), b"a third request".to_vec());
+    let lost = rig.kernel.request_effect(&lease, effect).unwrap();
+    store.set(lost_at);
+    rig.ports.destination().lose_next_response();
+    let unknown = rig.kernel.dispatch(&lease, lost);
+    assert_eq!(unknown, Ok(OperationState::Unknown));
+    let held = rig.ports.destination().writes(&tracker());
+    let held: Vec<OperationId> = held.iter().map(|write| write.operation_id()).collect();
+    let rule = "the destination holds the write whose answer was lost";
+    assert_eq!(held, [again, lost], "{rule}");
+    let inputs = vec![Key::Operation(lost)];
+    let no_answer = rig.entry(task, "send", &inputs);
+    let code = FaultCode::new("destination-no-valid-answer").unwrap();
+    let outcome = Outcome::failed(FaultClass::UnknownOutcome, code);
+    let want = whole(&no_answer, "send", lost_at, cause, inputs, outcome);
+    assert_eq!(no_answer, want, "the entry of the lost answer");
+    let entries = [&first, &failed, &receipt, &left_open, &no_answer];
+    for (at, entry) in entries.iter().enumerate() {
+        let time = &entry.id.to_bytes()[..6];
+        assert_eq!(
+            time,
+            &task.to_bytes()[..6],
+            "the time part of {:?}",
+            entry.id
+        );
+        assert_eq!(entry.run, first.run, "the task's entries share one run");
+        for later in &entries[at + 1..] {
+            assert_ne!(entry.id, later.id, "each entry has an id of its own");
+        }
+    }
+    let run = rig.entry(other, "bind", &[]).run;
+    assert_ne!(
+        run, first.run,
+        "a second task's first entry holds its own run"
+    );
+}
+
+#[test]
+fn an_outcome_s_entries_hold_the_scope_and_the_compartment_of_the_operation_s_row() {
+    let rig = Rig::new();
+    let (lease, child) = rig.leased_apart();
+    let (home, own) = (CompartmentId::of(rig.scope), CompartmentId::of(child));
+    assert_ne!(home, own, "the task's compartment and its scope's own");
+    let refused = rig.kernel.request_effect(&lease, comment(b"a request"));
+    let refused = refused.unwrap();
+    let label = EffectKind::new("label").unwrap();
+    let effect = EffectRequest::new(label, tracker(), b"a second request".to_vec());
+    let settled = rig.kernel.request_effect(&lease, effect).unwrap();
+    for operation in [refused, settled] {
+        let row = rig.operation(operation);
+        assert_eq!((row.scope, row.compartment), (child, home), "{row:?}");
+    }
+    rig.destination.fail_next(PortErrorKind::Refused);
+    let failed = rig.kernel.dispatch(&lease, refused);
+    assert_eq!(failed, Ok(OperationState::Failed));
+    rig.destination.fail_next(PortErrorKind::Unavailable);
+    let unreached = rig.kernel.dispatch(&lease, settled);
+    assert_eq!(unreached, Err(KernelError::Unavailable));
+    assert_eq!(rig.destination.faults_ran(), 2, "both faults ran");
+    let sent = rig.kernel.dispatch(&lease, settled);
+    assert_eq!(sent, Ok(OperationState::Confirmed));
+    let entries = [
+        ("send", refused, "destination-refused"),
+        ("send", settled, "mark-without-outcome"),
+        ("receipt", settled, "completed"),
+    ];
+    for (kind, operation, outcome) in entries {
+        let entry = rig.entry(lease.task, kind, &[Key::Operation(operation)]);
+        let held = match &entry.outcome {
+            Some(Outcome::Failed { code, .. }) => code.as_str(),
+            Some(Outcome::Completed) => "completed",
+            None => "none",
+        };
+        assert_eq!(held, outcome, "the outcome of {entry:?}");
+        let place = (entry.scope, entry.compartment);
+        assert_eq!(place, (child, home), "the {outcome} entry");
+    }
+    let stored = rig.trace_entries().len();
+    assert_eq!(stored, 3, "the store holds the three entries alone");
+}
+
+#[test]
+fn a_first_entry_holds_the_scope_and_the_compartment_of_its_event() {
+    let rig = Rig::new();
+    let child = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let delegated = rig.scope_record(child, Some(rig.scope), &[rig.scope]);
+    rig.put(Record::Scope(delegated));
+    let (home, own) = (CompartmentId::of(rig.scope), CompartmentId::of(child));
+    assert_ne!(home, own, "the event's compartment and its scope's own");
+    let branch = SourceId::new("branch").unwrap();
+    let cursor = SourceCursor::new(branch.clone(), STALE_AFTER_MS, child, home, rig.at());
+    rig.put(Record::SourceCursor(cursor));
+    rig.ports.intake().push(&branch, arrival("apart"));
+    let outcome = rig.kernel.intake(&branch, 8).unwrap();
+    let [event] = outcome.stored[..] else {
+        panic!("intake stored {:?} for one arrival", outcome.stored);
+    };
+    let stored = rig.event(event);
+    assert_eq!((stored.scope, stored.compartment), (child, home));
+    let task = rig.kernel.bind(event).unwrap().expect("a new task");
+    let (made, _) = rig.task(task);
+    assert_eq!((made.scope, made.compartment), (child, home), "the task");
+    let first = rig.entry(task, "bind", &[]);
+    let place = (first.scope, first.compartment);
+    assert_eq!(place, (child, home), "the task's first entry");
+    assert_eq!(first.cause, Cause::By(Key::Event(event)));
+}
+
+/// With the same seed and arrival, `control` reproduces the task id and the first trace-entry key that
+/// `rig.kernel.bind(event)` tries first. Planting only the trace entry isolates the conflict to that key.
+#[test]
+fn a_creating_bind_over_a_filled_first_entry_key_conflicts_once_and_commits_under_a_new_task_id() {
+    let control = Rig::new();
+    let event = control.take_in(arrival("filled"));
+    let candidate = control.kernel.bind(event).unwrap().expect("a new task");
+    let filled = control.entry(candidate, "bind", &[]);
+    let key = Key::TraceEntry(filled.id);
+
+    let (rig, store) = Rig::over(NoScan::over);
+    let taken = rig.take_in(arrival("filled"));
+    assert_eq!(taken, event, "both rigs mint one event id");
+    rig.put(Record::TraceEntry(filled.clone()));
+    let planted = rig.row(&key);
+    let absent = rig.observer().get(&Key::Task(candidate));
+    assert_eq!(absent, Ok(None), "the candidate task is not stored");
+    let before = store.commit_attempts().len();
+    let bound = rig.kernel.bind(event);
+    let attempts = store.commit_attempts().split_off(before);
+    let rule = "one conflict on the filled key, then one applied commit";
+    let conflict = Err(CommitError::Conflict(key.clone()));
+    assert_eq!(attempts, [conflict, Ok(())], "{rule}");
+    let task = bound.unwrap().expect("a new task");
+    assert_ne!(task, candidate, "the second pass mints another task id");
+    let absent = rig.observer().get(&Key::Task(candidate));
+    assert_eq!(absent, Ok(None), "the conflicting pass stores no task");
+    assert_eq!(rig.row(&key), planted, "the filled key keeps its row");
+    assert_eq!(rig.event(event).task, Some(task), "the event's binding");
+    let first = rig.entry(task, "bind", &[]);
+    assert_ne!(first.id, filled.id, "the new task's first entry key");
+    let cause = Cause::By(Key::Event(event));
+    assert_eq!(first.cause, cause, "the first entry cites the event");
+    let stored = rig.trace_entries().len();
+    assert_eq!(
+        stored, 2,
+        "the planted entry and the new task's first entry"
+    );
+}
+
+#[test]
+fn a_model_request_over_a_verb_s_entries_needs_the_blob_of_no_bytes() {
+    let rig = Rig::new();
+    let (lease, operation) = intended_comment(&rig);
+    let sent = rig.kernel.dispatch(&lease, operation);
+    assert_eq!(sent, Ok(OperationState::Confirmed));
+    let first = rig.entry(lease.task, "bind", &[]);
+    let receipt = rig.entry(lease.task, "receipt", &[Key::Operation(operation)]);
+    let home = CompartmentId::of(rig.scope);
+    let none = ContentHash::of(b"");
+    assert_eq!(
+        rig.blobs.get(home, &none),
+        Ok(None),
+        "no payload of no bytes"
+    );
+    let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+    let context = TraceContext::new(lease.task, run, Cost::from_billionths(0), rig.scope, home);
+    let parts = vec![EvidenceRef::Trace(first.id), EvidenceRef::Trace(receipt.id)];
+    let manifest = Manifest::new(parts, vec![], 0, none).unwrap();
+    let missing = Err(KernelError::Trace(TraceError::MissingPart(0)));
+    let alone = vec![EvidenceRef::Trace(receipt.id)];
+    let alone = Manifest::new(alone, vec![], 0, none).unwrap();
+    let refused = rig.kernel.record_model_request(&context, &alone);
+    assert_eq!(
+        refused, missing,
+        "a receipt's entry alone needs the blob of no bytes"
+    );
+    let absent = rig.kernel.record_model_request(&context, &manifest);
+    assert_eq!(absent, missing, "the blob of no bytes is absent");
+    assert_eq!(rig.blobs.put(home, b""), Ok(none));
+    let request = rig
+        .kernel
+        .record_model_request(&context, &manifest)
+        .unwrap();
+    let prompt = rig.kernel.rebuild_prompt(request).unwrap();
+    assert_eq!(prompt.bytes(), b"", "the prompt rebuilds with no bytes");
 }
 
 #[test]
@@ -5863,6 +6354,12 @@ fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
                 rig.operation(operation).receipt.as_ref(),
                 Some(writes[0].receipt())
             );
+            let want = entry_set(&[
+                "receipt completed",
+                "send UnknownOutcome mark-without-outcome",
+            ]);
+            assert_eq!(rig.outcome_entries(operation), want, "{left} left");
+            rig.entries_in_form(lease.task);
         }
     }
 }
@@ -6031,6 +6528,12 @@ fn a_held_write_s_confirmation_judges_its_version_room_by_the_bound_the_store_st
             let writes = rig.ports.destination().writes(&tracker());
             let receipt = Some(writes[0].receipt().clone());
             assert_eq!(rig.operation(operation).receipt, receipt, "{case}");
+            let want = entry_set(&[
+                "receipt completed",
+                "send UnknownOutcome mark-without-outcome",
+            ]);
+            assert_eq!(rig.outcome_entries(operation), want, "{case}");
+            rig.entries_in_form(lease.task);
         }
     }
 }
