@@ -144,7 +144,7 @@ pub struct Listed {
 }
 
 /// The cases of `dev` with a win (`recovered`) and with a loss (`regressed`), each list in id order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lists {
     pub recovered: Vec<Listed>,
     pub regressed: Vec<Listed>,
@@ -343,10 +343,10 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
             .iter()
             .filter_map(|(case, said)| said.as_ref().map(|said| (*case, said)))
             .collect();
-        let suites: [Vec<[bool; ATTEMPTS as usize]>; 5] = std::array::from_fn(|arm| {
+        let suites: [Vec<[bool; ATTEMPTS as usize]>; 5] = std::array::from_fn(|slot| {
             replayed
                 .iter()
-                .map(|(case, said)| [passes(case.label(), said[arm])])
+                .map(|(case, said)| [passes(case.label(), said[slot])])
                 .collect()
         });
         let count = |arm: Arm| suites[arm as usize].iter().filter(|[pass]| *pass).count();

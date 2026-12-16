@@ -74,11 +74,10 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   comparison destructures both `version::Design` values by field name, as `InMemoryModelAccess::call`
   destructures a request, so a field added to the design fails the build until it is compared. The change
   reads the designs alone and no outcome. Under none or several the report states no difference in any
-  place: every split of a valid set reads `no-controlled-comparison`, and no `change`, `paired`, `recovered` or
-  `regressed`
-  line stands, so an unrecorded change cannot yield a stated result. The rows, the mark and `usable` stand as
-  they would under one changed field. The names of several changed fields stand on no line; the two `version`
-  lines show both designs whole.
+  place: every split of a valid set reads `no-controlled-comparison`, no `change`, `paired`, `recovered` or
+  `regressed` line stands, and the value holds no paired counts and no lists, so an unrecorded change cannot
+  yield a stated result. The rows, the mark and `usable` stand as they would under one changed field. The
+  names of several changed fields stand on no line; the two `version` lines show both designs whole.
 - **The pairs and the lists (D11).** Under one changed field in a valid set each split holds the paired counts
   of the two versions (`interval::pairs` over their suites in id order): wins, losses and the count of pairs.
   Behind the `paired` line of `dev` alone stand its `recovered` and then its `regressed` lines, each in id
@@ -88,10 +87,10 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
 - **The parts of `holdout` and `probe` hold counts alone (D14, R11).** Case names exist only in the part of the
   value that belongs to `dev`, `report::Dev`, whose lists name its cases. The parts of `holdout` and `probe`
   are `report::Tally`, which holds the counts, the rows, the reading and the paired counts, so neither the
-  text nor the value's debug form can hold the id of a reserved case. `report::Report` is `#[non_exhaustive]`,
-  so every report outside the rig's crate is one that `report::assemble` made. No part holds an input's
-  address, and a
-  project's name stands in a report only inside the id of a `dev` case.
+  text nor the value's debug form of a report that `report::assemble` made can hold the id of a reserved case.
+  `report::Report` is `#[non_exhaustive]`, so code outside the rig's crate obtains a report only from the
+  report's function or the assembler; its fields stay public for reading. No part holds an input's address,
+  and a project's name stands in a report only inside the id of a `dev` case.
 - **The projects (D15).** A project with a `holdout` case and no `dev` case is held out whole, judged over the
   whole set, replayable or not. The `holdouts` line counts the projects held out whole, the `holdout` cases of
   such projects and the `holdout` cases of projects that hold a `dev` case. `probe` cases stand outside the

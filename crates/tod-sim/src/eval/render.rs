@@ -95,11 +95,11 @@ pub fn text(report: &Report) -> String {
             lines.push(format!("threshold split={split} least={least}"));
         }
     }
+    let value = |field: &Option<String>| escape(field.as_deref().unwrap_or_default());
     for (arm, version) in [
         (Arm::Current, &design.current),
         (Arm::Candidate, &design.candidate),
     ] {
-        let value = |field: &Option<String>| escape(field.as_deref().unwrap_or_default());
         let (arm, prompt) = (arm_word(arm), value(&version.prompt));
         let (rule, model) = (value(&version.rule), value(&version.model));
         lines.push(format!(
@@ -129,6 +129,7 @@ pub fn text(report: &Report) -> String {
         (Split::Holdout, holdout.as_ref()),
         (Split::Probe, probe.as_ref()),
     ];
+    let lists = dev.as_ref().and_then(|dev| dev.lists.as_ref());
     for (split, tally) in splits {
         let Some(paired) = tally.and_then(|tally| tally.paired) else {
             continue;
@@ -137,7 +138,6 @@ pub fn text(report: &Report) -> String {
         lines.push(format!(
             "paired split={name} wins={wins} losses={losses} pairs={pairs}"
         ));
-        let lists = dev.as_ref().and_then(|dev| dev.lists.as_ref());
         let (Split::Dev, Some(lists)) = (split, lists) else {
             continue;
         };

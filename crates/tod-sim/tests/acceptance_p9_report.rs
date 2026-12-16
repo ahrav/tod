@@ -777,10 +777,12 @@ mod acceptance {
             fn two_breaches_stand_in_the_order_of_the_kinds_and_then_of_the_splits() {
                 let (_, made) = breached(&[
                     ("alder-01", Arm::Reference, Some(Verdict::New)),
+                    ("alder-17", Arm::DoNothing, Some(Verdict::Quiet)),
                     ("alder-29", Arm::DoNothing, Some(Verdict::Quiet)),
                     ("alder-30", Arm::DoNothing, Some(Verdict::Quiet)),
                 ]);
                 let invalid = [
+                    "invalid kind=do-nothing-passed split=dev count=1",
                     "invalid kind=do-nothing-passed split=holdout count=2",
                     "invalid kind=reference-failed split=dev count=1",
                 ];
@@ -969,10 +971,13 @@ mod acceptance {
         }
 
         mod change {
+            use tod_sim::eval::case::CaseSet;
+            use tod_sim::eval::render::text;
+            use tod_sim::eval::report::report;
             use tod_sim::eval::version::{Design, Scripted, Version};
 
             use crate::fixture::{built, kept, recorded, right, set};
-            use crate::t9::{DEV_THRESHOLD, read, starting};
+            use crate::t9::{CURRENT, DEV_THRESHOLD, read, starting};
             use crate::versions::Designed;
 
             fn two_fields() -> Designed {
@@ -985,30 +990,38 @@ mod acceptance {
             }
 
             #[track_caller]
-            fn no_difference(rendered: &str, first: &str, candidate: &str) {
+            fn no_difference(
+                set: &CaseSet,
+                version: &dyn Version,
+                first: &str,
+                candidate: &str,
+            ) -> String {
+                let made = report(set, 0, DEV_THRESHOLD, &CURRENT, version).expect("a report");
+                let dev = made.dev.as_ref().expect("the dev split");
+                assert_eq!(dev.lists, None);
+                let holdout = made.holdout.as_ref().expect("the holdout split");
+                assert_eq!((dev.tally.paired, holdout.paired), (None, None));
+                let rendered = text(&made);
                 assert_eq!(rendered.lines().next(), Some(first));
-                assert_eq!(starting(rendered, "version arm=candidate"), [candidate]);
+                assert_eq!(starting(&rendered, "version arm=candidate"), [candidate]);
                 for prefix in ["change ", "paired", "recovered", "regressed"] {
-                    assert!(starting(rendered, prefix).is_empty(), "{prefix}");
+                    assert!(starting(&rendered, prefix).is_empty(), "{prefix}");
                 }
-                let splits = starting(rendered, "split ");
+                let splits = starting(&rendered, "split ");
                 let reading = " reading=no-controlled-comparison";
                 assert!(
                     splits.len() == 2 && splits.iter().all(|split| split.ends_with(reading)),
                     "{splits:?}"
                 );
+                rendered
             }
 
             #[test]
             fn two_changed_fields_state_no_difference_and_keep_every_row() {
                 let set = recorded();
-                let rendered = read(&set, 0, DEV_THRESHOLD, &two_fields());
                 let candidate = "version arm=candidate prompt= rule=ignore-known model=model-2";
-                no_difference(
-                    &rendered,
-                    "report valid=yes usable=yes change=uncontrolled",
-                    candidate,
-                );
+                let first = "report valid=yes usable=yes change=uncontrolled";
+                let rendered = no_difference(&set, &two_fields(), first, candidate);
                 let controlled = read(&set, 0, DEV_THRESHOLD, &Scripted::IgnoreKnown);
                 assert_eq!(starting(&rendered, "row "), starting(&controlled, "row "));
                 assert_eq!(starting(&rendered, "row ").len(), 10);
@@ -1017,18 +1030,10 @@ mod acceptance {
             #[test]
             fn equal_designs_with_unequal_outcomes_state_no_difference() {
                 let set = recorded();
-                let rendered = read(
-                    &set,
-                    0,
-                    DEV_THRESHOLD,
-                    &Designed(Scripted::MatchKnown.design()),
-                );
+                let equal = Designed(CURRENT.design());
                 let candidate = "version arm=candidate prompt= rule=match-known model=";
-                no_difference(
-                    &rendered,
-                    "report valid=yes usable=yes change=none",
-                    candidate,
-                );
+                let first = "report valid=yes usable=yes change=none";
+                let rendered = no_difference(&set, &equal, first, candidate);
                 let controlled = read(&set, 0, DEV_THRESHOLD, &Scripted::IgnoreKnown);
                 assert_eq!(starting(&rendered, "row "), starting(&controlled, "row "));
                 assert_eq!(
@@ -1039,13 +1044,10 @@ mod acceptance {
 
             #[test]
             fn two_changed_fields_over_right_recordings_read_no_threshold() {
-                let rendered = read(&set(built(right, kept)), 0, DEV_THRESHOLD, &two_fields());
                 let candidate = "version arm=candidate prompt= rule=ignore-known model=model-2";
-                no_difference(
-                    &rendered,
-                    "report valid=yes usable=no change=uncontrolled",
-                    candidate,
-                );
+                let first = "report valid=yes usable=no change=uncontrolled";
+                let rendered =
+                    no_difference(&set(built(right, kept)), &two_fields(), first, candidate);
                 let rows = starting(&rendered, "row ");
                 assert!(
                     rows.len() == 10 && rows.iter().all(|row| !row.contains("threshold=")),
