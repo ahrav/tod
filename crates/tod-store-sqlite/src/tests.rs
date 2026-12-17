@@ -4999,7 +4999,7 @@ mod directory_sync {
             connection
                 .progress_handler(1, Some(once))
                 .expect("install the progress handler");
-            let syncs = Syncs::new(&dir, None);
+            let (syncs, full) = (Syncs::new(&dir, None), len(&dir));
             let answer = body(&dir, Some(connection), &syncs).map(drop);
             assert_eq!(
                 answer,
@@ -5008,8 +5008,8 @@ mod directory_sync {
             );
             assert_eq!(
                 syncs.calls(),
-                [("log", Some(0)), ("log", Some(0))],
-                "the emptied log is synced before the refusal, and before the cleanup removes it"
+                [("log", full), ("log", Some(0)), ("log", Some(0))],
+                "the log at its full length ahead of the pass, then the emptied log before the refusal, and before the cleanup removes it"
             );
             let store =
                 SqliteStore::from_connection(connect(&dir), clock()).expect("the call again");
