@@ -247,6 +247,9 @@ impl Kernel {
         let Some(bytes) = stored.map_err(unavailable)? else {
             return Ok(true);
         };
+        if ContentHash::of(&bytes) != report.command {
+            return Err(KernelError::Unavailable);
+        }
         if live.until <= self.now()? {
             return Ok(true);
         }

@@ -103,6 +103,7 @@ impl World {
             fail_get: AtomicBool::new(false),
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
+            other_get: Mutex::new(None),
         });
         ports.blob_store = puts.clone();
         let runner = Arc::new(InMemoryRunner::default());
@@ -180,6 +181,7 @@ impl World {
             fail_get: AtomicBool::new(false),
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
+            other_get: Mutex::new(None),
         });
         ports.blob_store = puts.clone();
         let id = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
@@ -329,6 +331,8 @@ struct PutLog {
     miss_get: AtomicBool,
     /// The armed hook runs once, at the start of the next `get`.
     before_get: Mutex<Option<Hook>>,
+    /// The armed bytes answer the next `get` that reaches them, whatever its hash.
+    other_get: Mutex<Option<Vec<u8>>>,
 }
 
 impl BlobStore for PutLog {
@@ -352,6 +356,9 @@ impl BlobStore for PutLog {
         }
         if self.miss_get.swap(false, Ordering::SeqCst) {
             return Ok(None);
+        }
+        if let Some(other) = locked(&self.other_get).take() {
+            return Ok(Some(other));
         }
         self.inner.get(compartment, hash)
     }
@@ -4882,6 +4889,32 @@ mod acceptance {
                 [format!("job {job} Gone")],
                 "the wake starts and its checkpoint lists the job gone"
             );
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
+            let job = stored.job;
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            let mut other = input.input.clone();
+            other.push(0xff);
+            let puts = fresh.puts.clone();
+            probed.arm(job, move || *locked(&puts.other_get) = Some(other));
+            assert_eq!(fresh.did(), PassKind::Claimed);
+            assert_eq!(
+                fresh.did(),
+                PassKind::Ended(EndCause::NotStarted),
+                "a command read whose bytes do not hash to the note's command ends the wake"
+            );
+            assert!(
+                locked(&fresh.puts.other_get).is_none(),
+                "the read answered other bytes"
+            );
+            assert!(probed.sent().is_empty(), "other bytes get no job");
+            assert_eq!(world.submitted().len(), 1, "no submit");
+            assert_eq!(world.rig.wait(job).state, WaitState::Open, "no cancel");
+            assert!(fresh.runner.runs().is_empty(), "no run");
         }
 
         #[test]

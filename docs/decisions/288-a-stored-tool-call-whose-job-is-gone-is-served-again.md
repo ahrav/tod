@@ -31,10 +31,14 @@ was provisioned behind the call.
 | the task holds no instance whose limit is the wait's deadline, and the search finds no pending completion of the wait | the wait is cancelled; nothing is submitted |
 | the task holds no such instance, and the search finds a pending completion of the wait | nothing: the take-in settles the wait with that completion |
 | a read of the instances, of the command, of the clock or of the stored completions fails | the error is returned; nothing is submitted and nothing is cancelled |
+| the command's read answers bytes whose `ContentHash::of` differs from the call note's hash | `Unavailable` is returned; nothing is submitted and nothing is cancelled |
 
 - Behind `New` the job runs and its result settles the wait. Behind `Duplicate` a submit of an earlier holder was
   accepted first. Behind `Refused`, `Unavailable`, an unknown outcome or a kind the kernel does not know, a later
   pass serves the call again where its job still reads `Gone`.
+- The repeat hashes the bytes it read before it submits them: the in-memory blob store hashes at a put alone, and
+  `run_tool`'s first submit sends the request's own bytes with no read, so the repeat is the one submit that rests
+  on a read.
 - The repeat keeps the stored id and the stored command, and names the task's instance of the wait's limit. The
   sandbox accepts an id once across instances, so a repeat starts no second job, and a job that an earlier submit
   started answers `Duplicate`. That holds where every worker submits and probes through one sandbox authority with
