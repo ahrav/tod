@@ -11,6 +11,7 @@
 #[cfg(feature = "mutants")]
 pub mod broken;
 pub mod compare;
+pub mod concurrent;
 pub mod scratch;
 pub mod sequence;
 

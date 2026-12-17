@@ -1,10 +1,12 @@
 //! Wrong variants of the directory adapter. Each variant runs the adapter's steps with one rule of the port
 //! broken. A rule is a sentence of the port's documents: the rustdoc of `BlobStore` in
 //! `crates/tod-core/src/ports/blob_store.rs`, and the decisions "A blob is keyed by its compartment and its
-//! hash" and "One port error, in its own module" under `docs/decisions/`.
+//! hash" and "One port error, in its own module" under `docs/decisions/`. A variant classified as
+//! `Rule::Unstated` exercises adapter-defined behavior.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -14,7 +16,7 @@ use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
 use crate::{DirBlobStore, Durability, blob_name, compartment_name};
 
-/// The rules of the port that its documents state.
+/// `Rule` classifies variants by documented port requirement; `Unstated` marks adapter-defined behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rule {
     PutReturnsTheHash,
@@ -25,10 +27,11 @@ pub enum Rule {
     EmptyBytesAreABlob,
     SecondBlobLeavesFirst,
     ErrorKinds,
+    Unstated,
 }
 
 impl Rule {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::PutReturnsTheHash,
         Self::StoredBytesReadBack,
         Self::RepeatKeepsOneBlob,
@@ -37,6 +40,7 @@ impl Rule {
         Self::EmptyBytesAreABlob,
         Self::SecondBlobLeavesFirst,
         Self::ErrorKinds,
+        Self::Unstated,
     ];
 
     /// The rule in the words of the document that states it.
@@ -57,6 +61,7 @@ impl Rule {
             Self::ErrorKinds => {
                 "Each kind is defined by what the adapter knows of the call's effect"
             }
+            Self::Unstated => "adapter-defined behavior",
         }
     }
 }
@@ -126,6 +131,10 @@ mutants! {
     EmptyFileIsAbsent, EmptyBytesAreABlob, "get answers none for a blob of no bytes";
     OneBlobACompartment, SecondBlobLeavesFirst, "put removes the compartment's other blobs";
     FaultAnswersRefused, ErrorKinds, "every failed step of a put or a get is answered `Refused`";
+    GetSkipsHashCheck, Unstated, "get returns the stored bytes and compares no hash";
+    PutWritesInPlace, Unstated, "put writes the bytes into the blob's file in place, in two parts";
+    HandleKeepsItsOwnBlobs, Unstated, "a handle keeps its blobs in memory and writes no file";
+    PutRefusesOver64KiB, Unstated, "put refuses a blob of more than 65,536 bytes";
 }
 
 /// What a variant remembers between the calls of one handle.
@@ -135,6 +144,7 @@ struct State {
     missed: BTreeSet<(String, String)>,
     puts: BTreeMap<(String, String), u32>,
     order: BTreeMap<String, Vec<String>>,
+    own: BTreeMap<(String, String), Vec<u8>>,
 }
 
 /// The directory adapter with the rule of `mutant` broken.
@@ -315,6 +325,31 @@ impl BlobStore for Broken {
                 inner.put(compartment, bytes)
             }
             M::FaultAnswersRefused => inner.put(compartment, bytes).map_err(refused),
+            M::PutWritesInPlace => {
+                let (first, second) = bytes.split_at(bytes.len() / 2);
+                let dir = inner.root().join(dir);
+                fs::create_dir_all(&dir)
+                    .and_then(|()| fs::File::create(dir.join(name)))
+                    .and_then(|mut file| {
+                        file.write_all(first).and_then(|()| file.write_all(second))
+                    })
+                    .map_err(|error| {
+                        PortError::new(PortErrorKind::Unavailable, &error.to_string())
+                    })?;
+                Ok(hash)
+            }
+            M::HandleKeepsItsOwnBlobs => {
+                let mut state = self.state();
+                state
+                    .own
+                    .entry((dir, name))
+                    .or_insert_with(|| bytes.to_vec());
+                Ok(hash)
+            }
+            M::PutRefusesOver64KiB if bytes.len() > 65_536 => Err(PortError::new(
+                PortErrorKind::Refused,
+                "the blob is longer than 65,536 bytes",
+            )),
             _ => inner.put(compartment, bytes),
         }
     }
@@ -384,6 +419,8 @@ impl BlobStore for Broken {
                 .get(compartment, hash)?
                 .filter(|bytes| !bytes.is_empty())),
             M::FaultAnswersRefused => inner.get(compartment, hash).map_err(refused),
+            M::GetSkipsHashCheck => inner.read(&dir, &name),
+            M::HandleKeepsItsOwnBlobs => Ok(self.state().own.get(&(dir, name)).cloned()),
             _ => inner.get(compartment, hash),
         }
     }
