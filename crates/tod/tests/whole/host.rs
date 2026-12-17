@@ -401,8 +401,8 @@ fn step(
     let rest = Duration::from_millis(number(IDLE_MS).unwrap_or(2));
     let quiet = number(QUIET_MS).map_or(rest, Duration::from_millis);
     let stay = number(STAY_MS).map(Duration::from_millis);
-    let tidies =
-        std::env::var(crate::replace::TIDY).is_ok_and(|rule| rule == "always" || rule == "carry");
+    let tidies = std::env::var(crate::replace::TIDY)
+        .is_ok_and(|rule| rule == "always" || rule == "carry" || rule == "refuse");
     let mut settled_at = None;
     loop {
         let began = Instant::now();

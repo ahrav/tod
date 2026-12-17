@@ -212,6 +212,16 @@ fn carry(
             }
         }
         sites.pass("carry.check:after");
+        if !without.is_empty() && std::env::var(TIDY).is_ok_and(|rule| rule == "refuse") {
+            eprintln!(
+                "host: {name} of {}: {} of {} deliveries checked have no event, and the spool keeps its \
+                 acknowledged position",
+                source.as_str(),
+                without.len(),
+                batch.arrivals().len()
+            );
+            continue;
+        }
         let mut producer = Producer::new(root);
         let mut carried = 0;
         for arrival in without {
@@ -433,7 +443,7 @@ impl Steps {
         let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
         let handles = opened.collect::<Result<Vec<_>, _>>()?;
         let newest = names.len() - 1;
-        let carries = std::env::var(TIDY).is_ok_and(|rule| rule == "carry");
+        let carries = std::env::var(TIDY).is_ok_and(|rule| rule == "carry" || rule == "refuse");
         for at in 0..newest {
             let mut rounds = 0;
             while carries
