@@ -1190,7 +1190,11 @@ fn hosts_started_together_settle_one_root() {
                     println!(
                         "race {at:03}: statuses {codes:?}, longest {took:?} ms, orphans {orphans}: {verdict}"
                     );
-                    let paths = |line: &&String| line.starts_with("~ money") || line.starts_with("~ tool");
+                    let paths = |line: &&String| {
+                        line.starts_with("~ money")
+                            || line.starts_with("~ tool")
+                            || (replace::after().is_some() && line.starts_with("~ spools"))
+                    };
                     for line in report(&root, shape).iter().filter(paths) {
                         println!("    {line}");
                     }
