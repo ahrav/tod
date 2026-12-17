@@ -4606,10 +4606,14 @@ mod directory_sync {
                     Err(refused),
                     "the interrupt refuses the call; {leg}"
                 );
+                let mut calls = vec![("log", Some(0))];
+                if !fails {
+                    calls.push(("log", Some(0)));
+                }
                 assert_eq!(
                     syncs.calls(),
-                    [("log", Some(0))],
-                    "the emptied log is synced before the refusal; {leg}"
+                    calls,
+                    "the emptied log is synced before the refusal, and before the cleanup removes it; {leg}"
                 );
                 let kept = fails.then_some(0);
                 assert_eq!(len(&dir), kept, "what the refusal's cleanup leaves; {leg}");
