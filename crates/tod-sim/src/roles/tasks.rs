@@ -517,6 +517,8 @@ pub struct Run {
     /// asks for them.
     bulk: bool,
     bulk_park: bool,
+    /// The wait rows, by plan ordinal and row, whose park beside a pending completion this slot tried.
+    parked_beside: BTreeSet<(usize, usize)>,
 }
 
 /// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
@@ -541,6 +543,7 @@ impl Run {
             sending,
             bulk: true,
             bulk_park: true,
+            parked_beside: BTreeSet::new(),
         }
     }
 
@@ -599,7 +602,16 @@ impl Run {
         }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
-            RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
+            RowPlan::Wait(wait) => {
+                if self.plan.park_early
+                    && !self.parked_beside.contains(&(held.at, row))
+                    && let Some(did) = waits::park_beside(ctx, &held, row, wait, event.id)?
+                {
+                    self.parked_beside.insert((held.at, row));
+                    return Ok(did);
+                }
+                return waits::step_row(ctx, &held, row, wait, event.id);
+            }
         };
         let stored = operation_at(&held.view, held.lease.task, to).is_some();
         let ahead = ("request", self.plan.ahead);
@@ -879,6 +891,7 @@ mod tests {
             findings: 0,
             ahead: false,
             bulk: false,
+            park_early: false,
         })
     }
 
@@ -1713,6 +1726,7 @@ mod tests {
                 findings: 0,
                 ahead: false,
                 bulk: false,
+                park_early: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -1766,6 +1780,7 @@ mod tests {
                 expected: expected.clone(),
                 ahead: true,
                 bulk: false,
+                park_early: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
@@ -1805,6 +1820,7 @@ mod tests {
         let plan = Arc::new(TaskPlan {
             ahead: true,
             bulk: false,
+            park_early: false,
             ..(*plan(expected.clone(), None)).clone()
         });
         let mut run = Run::new(plan, Sending::default());

@@ -74,6 +74,7 @@ pub struct TaskPlan {
     /// Each slot's run step tries in the fault phase, once each, a step and a park over the transaction
     /// bound, which name `BULK` intents.
     pub bulk: bool,
+    pub park_early: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -190,6 +191,7 @@ impl TaskPlan {
             closing,
             ahead: shape.waits.ahead,
             bulk: false,
+            park_early: false,
         }
     }
 
