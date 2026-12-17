@@ -4348,6 +4348,22 @@ mod directory_sync {
                 );
                 drop(store);
                 remove(&dir);
+                let dir = closed_store("gate-absent-fails");
+                let syncs = Syncs::new(&dir, Some("log"));
+                let answer = body(&dir, adopted.then(|| connect(&dir)), &syncs).map(drop);
+                let failed = OpenError::Failed {
+                    step: SYNC,
+                    class: ErrorClass::Io,
+                    code: 5,
+                };
+                let leg = format!("the entry's sync fails; adopted: {adopted}");
+                assert_eq!(answer, Err(failed), "no handle; {leg}");
+                assert_eq!(
+                    syncs.calls(),
+                    [("log", Some(0))],
+                    "no directory sync; {leg}"
+                );
+                remove(&dir);
             }
             for truncates in [false, true] {
                 for adopted in [false, true] {
