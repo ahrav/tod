@@ -674,9 +674,19 @@ fn child() {
     std::process::exit(i32::from(status));
 }
 
-#[test]
-fn the_stop_signal_ends_the_service_and_the_health_file_keeps_its_line() {
-    let case = Case::new("walk-term");
+const SIGINT: i32 = 2;
+
+const SIGKILL: i32 = 9;
+
+fn ignored(signal: i32) -> bool {
+    let status = fs::read_to_string("/proc/self/status").expect("the process's status reads");
+    let line = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+    let mask = u64::from_str_radix(line.expect("the ignored set").trim(), 16);
+    mask.expect("a mask") & (1 << (signal - 1)) != 0
+}
+
+fn ended_by(signal: i32, name: &str) {
+    let case = Case::new(name);
     let layout = case.layout();
     let data = layout.data().to_path_buf();
     note("the entry starts in a process of its own");
@@ -690,22 +700,54 @@ fn the_stop_signal_ends_the_service_and_the_health_file_keeps_its_line() {
     assert_eq!(settled(&layout), line);
     assert_eq!(say(&data, &["status", DATA]).status, 0);
 
-    note("the stop signal, SIGTERM, goes to the service's process");
-    assert!(support::signal(pid, support::SIGTERM), "the signal is sent");
-    let ran = up.finish();
-    println!("child: {}", ran.status);
-    assert_eq!(ran.status.signal(), Some(support::SIGTERM));
+    note(&format!("signal {signal} goes to the service's process"));
+    assert!(support::signal(pid, signal), "the signal is sent");
+    if ignored(signal) {
+        note("this process ignores the signal, and its child inherits that");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(up.running(), "the service runs on");
+        assert_eq!(settled(&layout), line);
+        let ran = up.finish();
+        println!("child: {}", ran.status);
+        assert_eq!(ran.status.code(), Some(0));
+    } else {
+        let ran = up.finish();
+        println!("child: {}", ran.status);
+        assert_eq!(ran.status.signal(), Some(signal));
+    }
     assert!(!support::signal(pid, 0), "no process stands at the id");
-    note("the health file names the process that the signal ended");
+    note("the health file names the process that ended");
     assert_eq!(settled(&layout), line);
     let after = say(&data, &["status", DATA]);
     assert_eq!((after.status, after.lines().len()), (0, 2));
 
-    note("the next start opens the root in place");
+    note(
+        "one arrival is appended while no service runs, and the next start opens the root in place",
+    );
+    support::append(&layout, &["down-1"]);
     let service = Service::start(case.root());
     assert_eq!(settled(&layout).2, u64::from(std::process::id()));
+    let (events, tasks) = rows(&data);
+    assert_eq!((events.len(), tasks.len()), (1, 1));
+    assert_eq!(events[0].status, EventStatus::Handled);
+    assert_eq!(tasks[0].state, TaskState::Done);
     assert_eq!(service.stop(), 0);
     case.finish();
+}
+
+#[test]
+fn the_stop_signal_ends_the_service_and_the_health_file_keeps_its_line() {
+    ended_by(support::SIGTERM, "walk-term");
+}
+
+#[test]
+fn the_interrupt_signal_ends_the_service_and_the_health_file_keeps_its_line() {
+    ended_by(SIGINT, "walk-int");
+}
+
+#[test]
+fn the_kill_signal_ends_the_service_and_the_health_file_keeps_its_line() {
+    ended_by(SIGKILL, "walk-kill");
 }
 
 #[test]
