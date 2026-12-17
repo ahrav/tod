@@ -6356,10 +6356,15 @@ mod directory_sync {
         use super::super::{clock, fresh, remove};
         use super::open_empties_the_log::{holds, logged_store};
         use super::{closed_store, log};
-        use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore, owner_only, preflight};
+        use crate::{
+            ErrorClass, FILE_NAME, OpenError, SqliteStore, one_name_and_owner, owner_only,
+            preflight,
+        };
 
         const OPEN_FILE: &str = "open the store file";
         const LOG_LENGTH: &str = "check the log's length";
+        const OWNER: &str = "check a store file's owner";
+        const JOURNAL: &str = "refuse a rollback journal beside the store file";
 
         fn refused(step: &'static str) -> OpenError {
             OpenError::Failed {
@@ -6414,7 +6419,7 @@ mod directory_sync {
             let mut all: Vec<_> = fs::read_dir(dir)
                 .expect("read the directory")
                 .map(|found| found.expect("read an entry"))
-                .filter(|found| found.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|found| found.file_type().expect("read an entry's type").is_file())
                 .filter(|found| found.file_name() != skipped)
                 .map(|found| (found.file_name(), read(&found.path())))
                 .collect();
@@ -6424,12 +6429,30 @@ mod directory_sync {
 
         #[test]
         fn an_empty_masked_log_stands_at_0600_ahead_of_the_directory_handle_and_the_record_reads() {
-            for masked in [0o000, 0o400, 0o200] {
+            for (masked, main) in [
+                (0o000, 0o600),
+                (0o400, 0o600),
+                (0o200, 0o600),
+                (0o400, 0o700),
+            ] {
                 let dir = closed_store("masked-empty-log");
+                set_mode(&dir.join(FILE_NAME), main);
                 let path = log(&dir);
                 File::create_new(&path).expect("make an empty log");
                 set_mode(&path, masked);
                 let made = fs::symlink_metadata(&path).expect("read the log").ino();
+                let journal = dir.join(format!("{FILE_NAME}-journal"));
+                File::create_new(&journal).expect("make a journal");
+                set_mode(&journal, 0o600);
+                let before = entries(&dir);
+                let (answer, opens) = counted(&dir);
+                assert_eq!(
+                    (answer.map(drop), opens),
+                    (Err(refused(JOURNAL)), 0),
+                    "{masked:o}: a journal beside the empty masked log answers ahead of the repair"
+                );
+                assert_eq!(entries(&dir), before, "{masked:o}: the log keeps its mode");
+                fs::remove_file(&journal).expect("remove the journal");
                 let index = dir.join(format!("{FILE_NAME}-shm"));
                 let seen = Cell::new(None);
                 let open = |at: &Path| {
@@ -6446,7 +6469,11 @@ mod directory_sync {
                     "{masked:o}: when the directory's handle opens, the same empty log stands at 0600 and no \
                      index stands"
                 );
-                assert_eq!(mode(&path), 0o600, "{masked:o}: the log behind the open");
+                assert_eq!(
+                    mode(&path),
+                    main,
+                    "{masked:o}: behind the open the engine gives the empty log the store file's mode"
+                );
                 assert!(holds(&store, 1), "{masked:o}: the record reads");
                 assert_eq!(store.fault(), None, "{masked:o}: the handle has no fault");
                 drop(store);
@@ -6493,6 +6520,20 @@ mod directory_sync {
             set_mode(&outside, 0o700);
             let (main, second) = (dir.join(FILE_NAME), outside.join(FILE_NAME));
             fs::hard_link(&main, &second).expect("a second name");
+            let found = fs::symlink_metadata(&main).expect("read the store file");
+            fs::remove_file(&second).expect("remove the second name");
+            let single = fs::symlink_metadata(&main).expect("read the store file");
+            let (own, other) = (single.uid(), single.uid() ^ 1);
+            assert_eq!(
+                [
+                    one_name_and_owner(&single, own),
+                    one_name_and_owner(&single, other),
+                    one_name_and_owner(&found, other)
+                ],
+                [Ok(()), Err(refused(OWNER)), Err(OpenError::NotRegularFile)],
+                "one name of this user's, one name of another's, and two names of another's"
+            );
+            fs::hard_link(&main, &second).expect("a second name");
             let bytes = read(&main);
             let before = [&dir, &outside].map(|at| entries(at));
             let (answer, opens) = counted(&dir);
@@ -6515,6 +6556,7 @@ mod directory_sync {
             set_mode(&path, 0o400);
             fs::hard_link(&path, outside.join(format!("{FILE_NAME}-wal"))).expect("a second name");
             let before = [&dir, &outside].map(|at| entries(at));
+            let bytes = (read(&main), read(&path));
             let (answer, opens) = counted(&dir);
             assert_eq!(
                 (answer.map(drop), opens),
@@ -6522,6 +6564,10 @@ mod directory_sync {
                 "an empty masked log with a second name keeps its landed answer"
             );
             assert_eq!([&dir, &outside].map(|at| entries(at)), before);
+            assert!(
+                (read(&main), read(&path)) == bytes,
+                "both files keep their bytes"
+            );
             remove(&outside);
             remove(&dir);
         }
@@ -6545,7 +6591,8 @@ mod directory_sync {
                 "the name stays absent"
             );
 
-            let found = made(&path, 0o600);
+            let found = made(&path, 0o400);
+            set_mode(&path, 0o600);
             fs::write(&path, b"a frame").expect("the same file gains bytes");
             set_mode(&path, 0o400);
             let before = (entries(&dir), read(&path));
@@ -6564,30 +6611,55 @@ mod directory_sync {
             assert_eq!((mode(&path), read(&path)), (0o600, b"a frame".to_vec()));
             fs::remove_file(&path).expect("remove the log");
 
-            let found = made(&path, 0o400);
             let other = dir.join(format!("{FILE_NAME}-shm"));
-            made(&other, 0o400);
-            fs::rename(&other, &path).expect("another file takes the name");
-            assert_eq!(
-                owner_only(&path, &found),
-                Err(refused(OPEN_FILE)),
-                "another file"
-            );
-            assert_eq!(mode(&path), 0o400, "another file keeps its mode");
-            fs::remove_file(&path).expect("remove the other file");
+            for planted in [0o400, 0o600] {
+                let found = made(&path, 0o400);
+                made(&other, planted);
+                fs::rename(&other, &path).expect("another file takes the name");
+                let before = entries(&dir);
+                assert_eq!(
+                    owner_only(&path, &found),
+                    Err(refused(OPEN_FILE)),
+                    "another file at {planted:o}"
+                );
+                assert_eq!(
+                    entries(&dir),
+                    before,
+                    "another file at {planted:o} as found"
+                );
+                fs::remove_file(&path).expect("remove the other file");
+            }
+
+            let second = dir.join(FILE_NAME);
+            for planted in [0o400, 0o600] {
+                let found = made(&path, 0o400);
+                set_mode(&path, planted);
+                fs::hard_link(&path, &second).expect("a second name");
+                let before = entries(&dir);
+                assert_eq!(
+                    owner_only(&path, &found),
+                    Err(refused(OPEN_FILE)),
+                    "a second name at {planted:o}"
+                );
+                assert_eq!(
+                    entries(&dir),
+                    before,
+                    "a second name at {planted:o} as found"
+                );
+                fs::remove_file(&second).expect("remove the second name");
+                fs::remove_file(&path).expect("remove the log");
+            }
 
             let found = made(&path, 0o400);
-            fs::hard_link(&path, dir.join(FILE_NAME)).expect("a second name");
+            fs::rename(&path, &second).expect("the log's file moves to another name");
+            std::os::unix::fs::symlink(&second, &path).expect("a link at the log's name");
+            let before = entries(&dir);
             assert_eq!(
                 owner_only(&path, &found),
-                Err(refused(OPEN_FILE)),
-                "a second name"
+                Err(OpenError::NotRegularFile),
+                "a link to the same file"
             );
-            assert_eq!(
-                mode(&path),
-                0o400,
-                "the file with a second name keeps its mode"
-            );
+            assert_eq!(entries(&dir), before, "the link and its target as found");
             remove(&dir);
         }
 
@@ -6622,13 +6694,21 @@ mod directory_sync {
                 "every file but the log keeps its bytes"
             );
             set_mode(&path, 0o640);
+            let before = entries(&dir);
             let (answer, opens) = counted(&dir);
             assert_eq!(
                 (answer.map(drop), opens),
                 (Err(refused(LOG_LENGTH)), 0),
                 "the length answers ahead of a group bit"
             );
+            assert_eq!(entries(&dir), before, "the listing at 0640 as found");
+            assert!(
+                contents(&dir, &skipped) == files,
+                "every file but the log keeps its bytes at 0640"
+            );
             set_mode(&path, 0o600);
+            sized(AT_THE_BOUND + 535);
+            assert_eq!(preflight(&main), Ok(()), "a part of the next frame passes");
             sized(AT_THE_BOUND);
             assert_eq!(preflight(&main), Ok(()), "the bound's own length passes");
             sized(u64::try_from(frames.len()).expect("a length"));

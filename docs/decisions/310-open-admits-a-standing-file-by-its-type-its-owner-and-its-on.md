@@ -23,8 +23,11 @@ an answer for a difference that no caller acts on. The variant's text now names 
 beside the engine files.
 
 **A file of another owner.** The first deployment rests on the condition that every process that opens a store runs
-as the owner of its main file, and no program kept it: a `store.db` or a log that another user owns reached the engine
-where the modes let it through. `open` refuses a `store.db` or a log, and `from_connection` a `store.db`, whose owner,
+as the owner of its main file. The service's start refuses a `records/store.db` of another owner or with a second name
+ahead of any adapter's open (`216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`); the adapter's own
+`open` and `from_connection` judged no owner for any caller, and no program judged the log's owner, so a `store.db` of
+another user outside the service's start, and such a log on every route, reached the engine where the modes let it
+through. `open` refuses a `store.db` or a log, and `from_connection` a `store.db`, whose owner,
 by its metadata with no link followed, is another user than this process's, with `Failed` at "check a store file's
 owner", class `Other` and code 0. The file is refused and not handed over: a rule that lets a process change a file's
 owner needs a proof that no live connection uses the file, which no ticket supplies. The owner is judged ahead of the
@@ -60,12 +63,16 @@ fails answers at the landed step of a metadata read; a failed change of mode ans
 with the system's class and code. The landed refusals answer first: a log with a second hard link (`NotRegularFile`)
 and one with a group or other bit (`ModeBits`), each with the log's mode as found. `from_connection` runs no repair and
 no check of the log's owner or mode: its caller opened the connection, and the engine may hold the log by then. Of the
-log it judges the length alone.
+log it judges the length alone ahead of the connection's first read; the landed checks of the log's type, count of
+names and device and inode in `gate` and `empty_log` stand behind that read.
 
-The repair is the one change that `open` makes ahead of the engine. Behind it the store stands as one beside an empty
-log at 0600, so where the engine then refuses the store, by a damaged file or another application's id, the landed
-cleanup behind a refused handle removes the empty log under the engine's exclusive lock, as it does for an empty log at
-0600; the main file keeps its bytes.
+The repair is the one change that `open` makes ahead of the engine. The engine's open then gives an empty log the low
+nine mode bits of the main file, so behind the open the log stands at 0600 beside a main file at 0600, the mode that
+`create` gives it, and at the main file's mode beside any other. Behind the repair the store stands as one beside an
+empty log at 0600, so where the engine then refuses the store, by a damaged file or another application's id, the
+landed cleanup behind a refused handle treats the log as it treats an empty log at 0600: it removes the log where its
+connection holds the main file's lock in the engine's exclusive mode, finds the log empty and syncs it, and otherwise
+the log stays at 0600. The change of mode stands either way, and the main file keeps its bytes.
 
 The repair needs no lock. The record store holds nothing ahead of its engine open that a peer honors: `open` takes no
 lock file, its first lock is the engine's, the engine's locks need a connection, and a descriptor opened on the main
@@ -109,7 +116,7 @@ weighed, and it says that the engine judged the file, and so was "open the store
 | Sentence | How this entry reads it |
 |---|---|
 | `183-open-refuses-a-log-an-index-or-a-journal-with-a-second-hard.md`: "A copy of the directory by hard links also shares the main file with the store, and no way out above makes it a second store" and "The copy is not opened, and every name of it is removed, the main file's included." | `open` and `from_connection` now refuse a store whose main file has a second name, so an open of such a copy, and of the store beside it, answers `NotRegularFile` until every name of the copy is removed. The way out stands as that entry gives it. |
-| `38-two-named-limits-of-the-owner-only-modes.md`: "a log or index that a process killed in the masked moment left without its owner's write bit is `Unsupported` until its mode is repaired, and the engine never opens it; one that kept the write bit and lost the read bit passes those checks, and the engine's open of it fails" and, of both limits, "they stand for the record store." | For the record store's log the first limit ends: an empty log that the masked moment left is set to 0600 and the store opens, and a log that holds bytes without its owner's read bit is refused ahead of the engine. The first limit stands for the record store's index, and the second limit, a default access list, stands as written. |
+| `38-two-named-limits-of-the-owner-only-modes.md`: "a log or index that a process killed in the masked moment left without its owner's write bit is `Unsupported` until its mode is repaired, and the engine never opens it; one that kept the write bit and lost the read bit passes those checks, and the engine's open of it fails" and, of both limits, "they stand for the record store." | For the record store's log the first limit ends: an empty log that the masked moment left is set to 0600 where every check by name and mode passes, and the store opens, and a log that holds bytes without its owner's read bit is refused ahead of the engine. The first limit stands for the record store's index, and the second limit, a default access list, stands as written. |
 | `36-create-apart-from-open-the-check-order-one-reason-for-a-dama.md`: "and an engine file without the owner's write bit" | For the log the refusal covers a log that holds bytes without its owner's read bit or write bit; an empty log at a masked mode with no group or other bit is set to 0600 and not refused. The index and the journal keep that sentence. |
 | `36-four-rules-from-the-second-delta-round-on-the-store-file.md`: "`open` reads the owner's write bit of each engine file and the main file's access" | Of the log `open` also reads the owner's read bit, the owner and the length. |
 | `36-the-store-files-modes-stay-the-caller-s-for-the-span-of-open.md`: "`open` reads each mode once, by name, before the engine's open" | That stands, but for an empty masked log, whose metadata the repair reads a second time and whose mode it sets. |
@@ -119,10 +126,15 @@ The key `other-owner` belongs to the case `refuses_another_owner` of the record 
 runs its own test binary again through `unshare --user --map-root-user --mount`, and the child binds `/etc/passwd`, a
 regular file of the host's root with group and other read bits, over the name of `store.db`, of an adopted
 connection's file and of the log, where the case's own files read as owner 0 and the bound file as the kernel's
-overflow user. Where a probe run of `unshare` with those flags fails, or `/etc/passwd` is no regular file of another
-owner than the case's directory, the case fails with `TOD_P1_WAIVED_ARMS does not list the key other-owner: <arm>`
+overflow user. Where a probe run of `unshare` with those flags cannot bind `/etc/passwd` over the sound store's file in
+a namespace of its own, or `/etc/passwd` is no regular file of one name, another owner than the case's directory and a
+group or other bit, the case fails with `TOD_P1_WAIVED_ARMS does not list the key other-owner: <arm>`
 unless the variable lists the key; with the key it writes `passed over: <arm>` to standard error, runs its controls and
-passes. A run as the host's root takes that path.
+passes. A run as the host's root takes that path. On every host the case first launches its child outside a namespace
+with handoffs that the child refuses ahead of its first open and its first mount, and the stores stand as found behind
+them: the parent's own mount namespace, the scratch root as the case directory, and, where the parent stands in the
+initial user namespace, a parent's namespace that differs from the child's own. The child admits a handoff only in a
+user namespace whose map of users differs from the initial namespace's identity map.
 
 **The way out of each refusal.** Each runs while no handle is open. For a second name of the main file, the last
 paragraph of the entry of #183 holds: every name of a copy by hard links is removed, the main file's included, and an
@@ -134,12 +146,15 @@ store made that log.
 
 **What stays.**
 
-1. An index (`-shm`) that another user owns keeps the answer it has, and no call changes a file's owner. Both come back
-   when a deployment names a process that opens a store as another user than the main file's owner.
+1. An index (`-shm`) that another user owns keeps the answer it has, and the adapter makes no change of a file's
+   owner. The engine, run with an effective user id of 0, can set the owner and group of a log, a journal or an index
+   that it opens, on either route, to the main file's; this entry neither adds that act nor rests on it. Both limits
+   come back when a deployment names a process that opens a store as another user than the main file's owner.
 2. The checks read names. A name that changes between a check and the engine's open reaches the engine unchecked, as
    `open`'s doc states for every check by name; the caller keeps the directory and its entries as they are for the span
    of the call.
-3. `from_connection` judges the main file and the log's length alone. It judges no log's owner or mode and repairs
+3. `from_connection` judges the main file and the log's length alone ahead of the connection's first read. It judges no
+   log's owner or mode and repairs
    nothing, since its caller's connection may hold the log; a connection that read the file ahead of the call has run
    the engine's recovery already.
 4. A second name is counted, not found. The refusal names no path of the other name; the operator finds it by the
@@ -161,5 +176,5 @@ store made that log.
    descriptor on the log or on the main file. No writer of this store makes a log of that length.
 
 The repair of an empty masked index, the spool's and the blob store's checks of the same states, a check of the store
-directory's owner and the engine index's admission stand outside this entry, as does the service's own check of its
-root at set-up, which stays and on which these checks do not rest.
+directory's owner and the engine index's admission stand outside this entry, as does the service's own check at set-up
+of its root, of `records/store.db` and of the spool's main file, which stays and on which these checks do not rest.

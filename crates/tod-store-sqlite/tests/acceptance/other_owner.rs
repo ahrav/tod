@@ -7,8 +7,7 @@ use std::process::{Command, Stdio};
 use rusqlite::Connection;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, OpenError, SqliteStore};
 
-use crate::harness::{fixed, owner_file};
-use crate::scratch::Scratch;
+use crate::harness::{self, fixed, owner_file};
 
 const TEST: &str =
     "acceptance::p1::open_admits_a_standing_file_by_its_owner::refuses_another_owner";
@@ -54,20 +53,31 @@ fn mount_namespace() -> Option<OsString> {
         .map(PathBuf::into_os_string)
 }
 
-fn host_runs_the_arm(case: &Path) -> bool {
+fn host_runs_the_arm(case: &Path, target: &Path) -> bool {
     let probe = Command::new("unshare")
         .args(NAMESPACE)
-        .arg("true")
+        .args(["mount", "--bind", OTHER])
+        .arg(target)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
     let other = fs::symlink_metadata(OTHER).ok();
     let own = fs::symlink_metadata(case).ok();
-    let another = other
-        .zip(own)
-        .is_some_and(|(other, own)| other.is_file() && other.uid() != own.uid());
+    let another = other.zip(own).is_some_and(|(other, own)| {
+        other.is_file()
+            && other.nlink() == 1
+            && other.uid() != own.uid()
+            && other.permissions().mode() & 0o077 != 0
+    });
     probe && another
+}
+
+/// The initial user namespace uses the identity UID map `0 0 4294967295`.
+fn mapped() -> bool {
+    let map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+    let fields: Vec<&str> = map.split_whitespace().collect();
+    !fields.is_empty() && fields != ["0", "0", "4294967295"]
 }
 
 fn handed(named: &std::ffi::OsStr) -> PathBuf {
@@ -76,7 +86,7 @@ fn handed(named: &std::ffi::OsStr) -> PathBuf {
     let beneath = resolved.filter(|case| *case != root && case.starts_with(&root));
     let (own, parent) = (mount_namespace(), std::env::var_os(PARENT));
     match beneath {
-        Some(case) if own.is_some() && parent.is_some() && own != parent => case,
+        Some(case) if own.is_some() && parent.is_some() && own != parent && mapped() => case,
         _ => panic!(
             "refused handoff: the case directory {named:?} beneath {root:?}, in the mount namespace \
              {own:?} beside the parent's {parent:?}"
@@ -132,11 +142,12 @@ fn child(case: &Path) {
 }
 
 pub fn case() {
+    let seed = harness::seed();
     if let Some(named) = std::env::var_os(CHILD) {
         child(&handed(&named));
         return;
     }
-    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "other-owner");
+    let mut case = harness::case_dir("other-owner", seed);
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let stores = STORES.map(|name| {
         let dir = case.store(name);
@@ -144,31 +155,52 @@ pub fn case() {
         dir
     });
     owner_file(&stores[2].join(format!("{FILE_NAME}-wal")), &[]);
-    let refused_stores = &stores[..3];
-    let before: Vec<_> = refused_stores.iter().map(|dir| listing(dir)).collect();
-    if host_runs_the_arm(case.path()) {
-        let binary = std::env::current_exe().expect("the test binary's path");
-        let mut command = Command::new("unshare");
+    let listings = || stores.each_ref().map(|dir| listing(dir));
+    let before = listings();
+    let binary = std::env::current_exe().expect("the test binary's path");
+    let launch = |mut command: Command, named: &Path, parent: Option<OsString>| {
         command
-            .args(NAMESPACE)
-            .arg(binary)
             .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD, case.path())
+            .env(CHILD, named)
             .env_remove(PARENT)
             .stdin(Stdio::null());
-        if let Some(parent) = mount_namespace() {
+        if let Some(parent) = parent {
             command.env(PARENT, parent);
         }
-        let run = command.output().expect("run the child in a namespace");
+        command.output().expect("run the child")
+    };
+    let mut handoffs = vec![
+        (case.path(), mount_namespace()),
+        (Path::new(env!("CARGO_TARGET_TMPDIR")), None),
+    ];
+    if !mapped() {
+        handoffs.push((case.path(), Some("mnt:[0]".into())));
+    }
+    for (named, parent) in handoffs {
+        let run = launch(Command::new(&binary), named, parent.clone());
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && stderr.contains("refused handoff"),
+            "{named:?} beside {parent:?}: {stderr}"
+        );
+    }
+    assert!(
+        listings() == before,
+        "every store as found behind the refused handoffs"
+    );
+    if host_runs_the_arm(case.path(), &stores[3].join(FILE_NAME)) {
+        let mut command = Command::new("unshare");
+        command.args(NAMESPACE).arg(&binary);
+        let run = launch(command, case.path(), mount_namespace());
         let out = String::from_utf8_lossy(&run.stdout);
         assert!(
             run.status.success() && out.contains("test result: ok. 1 passed"),
             "the case in the namespace: {out}\n{}",
             String::from_utf8_lossy(&run.stderr)
         );
-        let after: Vec<_> = refused_stores.iter().map(|dir| listing(dir)).collect();
+        let after = listings();
         assert!(
-            after == before,
+            after[..3] == before[..3],
             "each refused store as found around the child"
         );
     } else {

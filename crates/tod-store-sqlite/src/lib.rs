@@ -77,6 +77,8 @@ const LOG_LENGTH: &str = "check the log's length";
 const LOG_MODE: &str = "set the log's mode";
 /// The engine counts a log's frames in 32 bits and its index's mapped 32 KiB regions in the 16-bit `nRegion`
 /// field. `MAX_FRAMES` ends at the last frame of region 65,527.
+/// The first region fits 4,062 frames beside the 136-byte index header; each later region fits 4,096.
+/// `MAX_FRAMES` in `crates/tod-intake-spool/src/lib.rs` uses the same bound.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
@@ -371,7 +373,7 @@ impl SqliteStore {
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
         };
-        owned(&file, user)?;
+        one_name_and_owner(&file, user)?;
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         let mut masked = None;
@@ -379,7 +381,7 @@ impl SqliteStore {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 let log = suffix == "-wal";
                 if log {
-                    owned(&found, user)?;
+                    one_name_and_owner(&found, user)?;
                     bounded(&found)?;
                 } else if has_second_link(&found) {
                     return Err(OpenError::NotRegularFile);
@@ -488,8 +490,9 @@ impl SqliteStore {
     /// `InTransaction` for a connection inside a transaction or with an active statement.
     /// `preflight` requires the entry at the main file's name to be a regular file with a single hard link; it
     /// returns `OpenError::NotRegularFile` for any other entry type or a second hard link.
-    /// `OpenError::setting(OWNER)` where the main file's owner differs from `run_user`, and
-    /// `OpenError::setting(LOG_LENGTH)` where a regular file at the log's name holds more than `MAX_FRAMES` frames.
+    /// `preflight` returns `OpenError::Failed` (class `Other`, code 0) with step `OWNER` when the main file's owner
+    /// differs from `run_user`, and with step `LOG_LENGTH` when a regular file at the log's name holds more than
+    /// `MAX_FRAMES` whole frames of 536 bytes behind its first 32 bytes.
     /// `gate` and `empty_log` require each existing `-wal` entry to be a regular file with one hard link and a device and inode pair distinct from those of the store file and the index.
     /// Each function returns `NotRegularFile` if the entry violates any requirement.
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes.
@@ -1056,7 +1059,8 @@ fn clean_empty_log(main: &Path, sync: SyncDir<'_>) {
     }
 }
 
-/// `preflight` reads metadata alone: closing a descriptor on the main file would drop the process's locks.
+/// `preflight` reads store-file metadata by path because closing a descriptor on the main file would drop the
+/// process's locks.
 /// The engine deletes a log beside a main file of no page, and replays a rollback journal at its first read,
 /// so a main file whose metadata reads with an error, its name moved away or unreadable, is refused at a named
 /// step, and an entry at the name that is no regular file is refused as `NotRegularFile`; `admit` then refuses a
@@ -1073,20 +1077,21 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
     if !found.is_file() {
         return Err(OpenError::NotRegularFile);
     }
-    owned(&found, user)?;
+    one_name_and_owner(&found, user)?;
     // `gate` checks the `-wal` entry's type. `log_len` treats `NotFound` as length zero and propagates other
     // metadata errors.
-    if let Ok(log) = fs::symlink_metadata(sidecar(main, "-wal"))
-        && log.is_file()
-    {
-        bounded(&log)?;
+    let mut unread = Ok(());
+    match fs::symlink_metadata(sidecar(main, "-wal")) {
+        Ok(log) if log.is_file() => bounded(&log)?,
+        Err(error) if !absent(&error) => unread = Err(OpenError::io(LOG_LENGTH)(error)),
+        _ => {}
     }
     if found.len() <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
     }
     match fs::symlink_metadata(sidecar(main, "-journal")) {
         Ok(_) => Err(OpenError::setting(ROLLBACK_JOURNAL)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => unread,
         Err(error) => Err(OpenError::io(ROLLBACK_JOURNAL)(error)),
     }
 }
@@ -1185,7 +1190,7 @@ fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
 }
 
-fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
+fn one_name_and_owner(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
     if has_second_link(found) {
         return Err(OpenError::NotRegularFile);
     }
