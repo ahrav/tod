@@ -191,6 +191,22 @@ error of the store file can fail one pass of each open handle, and each such han
 7. **No order among handles.** Peers' transactions that span each commit can hold every pass back until the
    bound, which then refuses commits until a pass is whole. No case measures how often a pass is held back under
    load. `threshold` and `bound` are fixed figures; a setting for either is later work.
+8. **A truncation that failed on a realtime inode.** An entry whose length reads 0 while blocks stay allocated
+   behind a truncation that failed, as on a realtime inode of XFS at a full device, reads as an empty log to the
+   step's read of one byte, which no case of this host can make. The first deployment's data directory stands on
+   no realtime device of XFS.
+
+## An empty entry that did not stand
+
+The step syncs an empty entry only where one stood ahead of the connection's first read, as the `277` entry has
+it. An entry that was absent at the gate's first reading and empty at its second, beside a peer that filled the
+log and truncated it with no sync between, is not synced, and no acknowledged row rests on it, in SQLite 3.54.1.
+The engine empties a log by `sqlite3OsTruncate(pWal->pWalFd, 0)` (`sqlite3.c` 69338) only behind a truncating
+checkpoint that copied every frame and synced the store file before it stored the mark (69282 to 69291), so a
+log that a power loss puts back holds frames that the file already holds behind a sync. A newer page reaches the
+file only from a newer log, and a newer log starts with a header that the engine syncs ahead of its first frame
+(`if( pWal->syncHeader )`, 71079), which carries the truncation. A read of the new handle answers from the file
+or from the newer log behind that sync. The probe step owns the row that tests this reading.
 
 ## The landed sentences this entry narrows
 
