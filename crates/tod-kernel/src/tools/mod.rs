@@ -212,7 +212,7 @@ impl Kernel {
         let Some(report) = self.job_report(wait)? else {
             return Ok(());
         };
-        self.serve_call(&owner, &report, || self.cancel_parked(report.job))
+        self.serve_call(&owner, &report, || self.cancel_parked(report.job, owner.id))
             .map(drop)
     }
 
@@ -250,14 +250,15 @@ impl Kernel {
     }
 
     /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
-    fn cancel_parked(&self, correlation: CorrelationId) -> Result<(), KernelError> {
+    fn cancel_parked(&self, correlation: CorrelationId, owner: TaskId) -> Result<(), KernelError> {
         self.attempt(|| {
             let open = self.load::<Wait>(&Key::Wait(correlation))?;
-            let Some((mut wait, version)) = open.filter(|(wait, _)| wait.state == WaitState::Open)
-            else {
+            let owned =
+                |(wait, _): &(Wait, u64)| (wait.state, wait.task) == (WaitState::Open, owner);
+            let Some((mut wait, version)) = open.filter(owned) else {
                 return Ok(Plan::Done(()));
             };
-            let parked = self.load::<Task>(&Key::Task(wait.task))?;
+            let parked = self.load::<Task>(&Key::Task(owner))?;
             let waiting = |(task, _): &(Task, u64)| task.state == TaskState::Waiting;
             let Some((mut task, task_version)) = parked.filter(waiting) else {
                 return Ok(Plan::Done(()));

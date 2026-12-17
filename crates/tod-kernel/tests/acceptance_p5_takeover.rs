@@ -5367,6 +5367,77 @@ mod acceptance {
                 "the parked task's row stands"
             );
             assert!(putting(&commits, &Key::Wait(job)).is_empty());
+
+            let mut world = World::new();
+            let (task, job, _) = parked_call(&world, "moved at the cancel", &input, false);
+            let other = world.task("other");
+            let (holder, _, _) = world.second();
+            let lease = holder.claim(other).unwrap();
+            let awaited = world.rig.correlation();
+            holder
+                .register_wait(&lease, wait_on(awaited, START + LONG))
+                .unwrap();
+            park(&holder, &lease);
+            let mut moved = world.rig.wait(job);
+            moved.task = other;
+            let mv = peer_put(&world.rig, Record::Wait(moved));
+            let (probed, _, _) = restart(&mut world);
+            let (mut walker, gets) = paged_hand(&world, 64);
+            let commits = applied(&walker);
+            let rows = |world: &World| {
+                let row = |task: TaskId| world.rig.row(&Key::Task(task));
+                (row(task), row(other))
+            };
+            let before = rows(&world);
+            let again = gets.clone();
+            let at_cancel = move || again.arm(Key::Wait(job), mv);
+            probed.arm(job, move || gets.arm(Key::Wait(job), at_cancel));
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            let wait = world.rig.wait(job);
+            assert_eq!(
+                (wait.task, wait.state),
+                (other, WaitState::Open),
+                "a wait moved to another task inside the cancel's plan is not cancelled"
+            );
+            assert_eq!(rows(&world), before, "neither task's row changes");
+            assert!(putting(&commits, &Key::Wait(job)).is_empty());
+
+            let mut world = World::new();
+            let (task, job, kept) = parked_call(&world, "parked again", &input, false);
+            world.at(kept.expires_at.as_millis() + 1);
+            let (probed, _, _) = restart(&mut world);
+            let mut walker = world.plain(64);
+            let (peer, _, _) = world.second();
+            let granted = Arc::new(Mutex::new(None));
+            let grant = granted.clone();
+            let reparked = move || {
+                let lease = peer.claim(task).unwrap();
+                park(&peer, &lease);
+                *locked(&grant) = Some(lease);
+            };
+            let store = walker.store.clone();
+            probed.arm(job, move || store.before_commit(reparked));
+            walker.worker.take_in();
+            let lease = locked(&granted)
+                .take()
+                .expect("a claim and a park ran at the walk's commit");
+            let attempts = walker.store.commit_attempts();
+            let conflicts = attempts.iter().filter(|attempt| attempt.is_err()).count();
+            assert!(
+                conflicts == 1 && matches!(attempts.last(), Some(Ok(()))),
+                "the walk's cancel met the park at its commit, planned again and committed: {attempts:?}"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Cancelled);
+            let row = world.rig.task(task).0;
+            assert_eq!(
+                (row.state, row.fencing_token, row.lease_expires_at),
+                (TaskState::Pending, lease.token, Some(lease.expires_at)),
+                "the cancel keeps the lease of the second park"
+            );
         }
 
         #[test]
