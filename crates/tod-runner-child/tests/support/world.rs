@@ -447,6 +447,8 @@ impl World {
             Ok(()),
             "the fixture rows"
         );
+        let none = ports.ports().blob_store.put(compartment, b"");
+        assert_eq!(none, Ok(ContentHash::of(b"")), "the blob of no bytes");
         let setup = ports.worker();
         setup.clock().set(at);
         let worker = WorkerId::mint(at, 2).expect("a time inside the id range");

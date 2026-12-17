@@ -56,8 +56,10 @@ directory with `fs::read_dir`, which lists one level, reads the text of each ent
 that exact name gives `None`. Under `reset` the memory file is not read. A failed listing or read is
 `Refusal::Path` with the path and the error's kind: an absent path, the empty path, a file that is no UTF-8,
 an entry such as a directory named `nested.json` and a listed `memory.json` whose read fails, a dangling link
-among them, each fail their read and name their path. The reads go through one private function over the
-listing and a reader, `replay::listed`, whose unit table hands it read results as values.
+among them, each fail their read and name their path. A case filename outside UTF-8 is refused with its native
+path before the files are read. The listing's entries and the reads go through one
+private function, `replay::listed`, over the entries as the listing gives them and a reader; its unit table
+hands it a failed entry and read results as values.
 
 **The shell's limits.** The listing and the reads are separate calls by path, so a directory that changes
 during a replay gives the replay of what each path holds at its read. Every case text that is read is still
@@ -113,8 +115,11 @@ set is replayed from its source directory, so a set is replayed once from that d
 and `memory` verbs read it as fail (Q13). The triage agent's cycle changes the body of `version` and replaces
 the wire test that pins the silence of `eval::replay` itself,
 `acceptance::p9::child_runs::eval_replay_ends_zero_with_its_summary_and_no_verdict_line`, whose rows expect 0
-judged and no verdict line. The rows of `acceptance::p9::fixtures`, the sibling's child runs and the run over
+judged and no verdict line. The rows of `acceptance::p9::fixtures`, the siblings' child runs and the run over
 an absent path each name their own version or their refusal, and they stay. The sibling test
 `wire::the_scripted_version_writes_its_lines_through_the_same_function` calls `run` with
 `Scripted::MatchKnown`, so the child runs observe the write of `eval::replay` itself; its name holds no
-`eval::replay`, so the grader's filter never runs it.
+`eval::replay`, so the grader's filter never runs it. A second sibling,
+`wire::a_version_that_states_its_condition_writes_through_the_same_function`, calls `run` with a test-side
+version that states `new` under `Reset`, `repeat` under `Frozen` with bytes and `quiet` under `Updating` with
+bytes, so its child runs observe that `run` hands the directory read the memory word that its summary prints.

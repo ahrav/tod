@@ -29,6 +29,26 @@ const PLACES: (usize, usize) = (24, 974);
 /// use tod_sim::eval::interval::Interval;
 /// let _ = Interval { lower: 700_000, upper: 300_000 };
 /// ```
+///
+/// External callers have read-only access to the bounds through `lower()` and `upper()`.
+///
+/// ```
+/// use tod_sim::eval::interval::Interval;
+/// let interval = Interval::new(300_000, 700_000).expect("ordered bounds in parts per million");
+/// assert_eq!((interval.lower(), interval.upper()), (300_000, 700_000));
+/// ```
+///
+/// ```compile_fail,E0616
+/// use tod_sim::eval::interval::Interval;
+/// let interval = Interval::new(300_000, 700_000).expect("ordered bounds in parts per million");
+/// let _ = interval.lower;
+/// ```
+///
+/// ```compile_fail,E0616
+/// use tod_sim::eval::interval::Interval;
+/// let interval = Interval::new(300_000, 700_000).expect("ordered bounds in parts per million");
+/// let _ = interval.upper;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
     lower: u32,
@@ -383,6 +403,15 @@ mod tests {
     }
 
     #[test]
+    fn the_bootstrap_s_ends_read_the_last_and_the_first_resample_s_own_tallies() {
+        let last = "the 998th resample tallies 9 and the 999th tallies 25";
+        assert_eq!(bootstrap(&flat(15, 40), 3), at(225000, 550000), "{last}");
+        let first =
+            "the first resample tallies 40, and 37 with its case draws ahead of its run draws";
+        assert_eq!(bootstrap(&flat(36, 40), 70), at(775000, 1000000), "{first}");
+    }
+
+    #[test]
     fn the_bootstrap_of_an_all_pass_or_all_fail_suite_has_no_width() {
         for cases in 1..=12 {
             for runs in 1..=4 {
@@ -523,6 +552,7 @@ mod tests {
         assert!(meets(interval, 545696));
         assert!(!meets(interval, 545697));
         assert!(!meets(interval, 700000));
+        assert!(meets(at(0, 0), 0));
     }
 
     #[test]
@@ -545,6 +575,7 @@ mod tests {
         }
         assert!(inside(at(912375, 1000000), 40, 40));
         assert!(inside(at(0, 87625), 0, 40));
+        assert!(!inside(at(0, 0), 1, 1));
         let interval = suite(&flat(6, 12), 0);
         assert_eq!(interval, at(250000, 750000));
         let rows = [
@@ -593,6 +624,7 @@ mod tests {
         assert!(differ(at(500000, 800000), at(200000, 499999)));
         assert!(!differ(flat_20, at(250000, 750000)));
         assert!(!differ(at(250000, 750000), flat_20));
+        assert!(differ(at(0, 0), at(1000000, 1000000)));
     }
 
     #[test]
@@ -633,6 +665,9 @@ mod tests {
         let none: [[bool; 1]; 0] = [];
         let empty = pairs(&none, &none).map(counts);
         assert_eq!(empty, Some((0, 0, 0, vec![], vec![])));
+        let hollow = [vec![T, F], vec![], vec![F]];
+        let beside = pairs(&hollow, &[vec![F, F], vec![], vec![T]]).map(counts);
+        assert_eq!(beside, Some((1, 1, 3, vec![2], vec![0])));
     }
 
     #[test]
