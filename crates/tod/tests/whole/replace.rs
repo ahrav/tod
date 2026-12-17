@@ -70,6 +70,7 @@ const LOOP_MS: &str = "TOD_WHOLE_LOOP_MS";
 const SAMPLES: &str = "samples.log";
 const CARRY_LOOKS: &str = "TOD_WHOLE_CARRY_LOOKS";
 const CARRY_READS_ON: &str = "TOD_WHOLE_CARRY_READS_ON";
+const TIDY_OWN: &str = "TOD_WHOLE_TIDY_OWN";
 pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
 const FEEDER: &str = "TOD_WHOLE_FEEDER";
@@ -662,7 +663,8 @@ impl Steps {
 
     pub fn tidy(&mut self, records: &dyn RecordStore) -> bool {
         let passed = &self.handles[..self.kernel];
-        if self.by_cursor && Instant::now() >= self.tidy_at {
+        let due = Instant::now() >= self.tidy_at;
+        if self.by_cursor && due {
             for (name, spool) in self.names.iter().zip(passed) {
                 if self.carries {
                     carry(&self.root, name, spool, records, false, &self.sites);
@@ -670,6 +672,14 @@ impl Steps {
                     acknowledge_whole(name, spool);
                 }
             }
+            self.tidy_at = Instant::now() + TIDY_EVERY;
+        } else if due
+            && self.carries
+            && self.kernel + 1 < self.names.len()
+            && std::env::var_os(TIDY_OWN).is_some()
+        {
+            let (name, spool) = (&self.names[self.kernel], &self.handles[self.kernel]);
+            carry(&self.root, name, spool, records, true, &self.sites);
             self.tidy_at = Instant::now() + TIDY_EVERY;
         }
         passed.iter().all(drained)
