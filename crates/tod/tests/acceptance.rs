@@ -1466,10 +1466,6 @@ mod acceptance {
                                 body.ends_with(&NEW_ENTRY_TAIL),
                                 "the entry ends in the fields of a new entry"
                             );
-                            let stored = TraceEntry {
-                                cause: Cause::Legacy,
-                                ..entry
-                            };
                             let filled = TraceEntry {
                                 trace: None,
                                 cause: Cause::Legacy,
@@ -1478,7 +1474,11 @@ mod acceptance {
                                 ended_at: None,
                                 component: None,
                                 outcome: None,
-                                ..stored.clone()
+                                ..entry.clone()
+                            };
+                            let stored = TraceEntry {
+                                cause: Cause::Legacy,
+                                ..entry
                             };
                             (
                                 Record::TraceEntry(stored),
