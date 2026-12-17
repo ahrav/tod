@@ -573,45 +573,104 @@ fn idle_switch() -> Switch {
     Arc::new(|| {})
 }
 
-#[test]
-fn eight_starts_that_end_behind_their_claim_leave_the_task_at_the_bound() {
-    let (case, clock) = set_up("serve-bound-starts", &ARRIVALS[..1]);
-    for start in 1..=RESTART_BOUND {
-        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let stops = support::stops(|stop| {
-                if matches!(stop, Stop::Stepped(Stepped::Passed(pass)) if pass.did == PassKind::Claimed)
-                {
-                    std::panic::resume_unwind(Box::new("the start ends behind its claim"));
-                }
-            });
-            let host = Host {
-                store_clock: clock.host(),
-                wait: support::done_at_first_wait(),
-                stops,
-            };
-            tod::serve::entry(support::line(), case.root(), host)
-        }));
-        assert!(ended.is_err(), "start {start}: {ended:?}");
-        let held = Held::read(&case.layout(), &clock);
-        assert_eq!(held.tasks[0].grants_since_step, start, "start {start}");
-        clock.advance(TERM);
+/// The unwind simulates a service crash immediately after a claim.
+fn ended_behind_claim(case: &Case, clock: &StoreClock) -> bool {
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let stops = support::stops(|stop| {
+            if matches!(stop, Stop::Stepped(Stepped::Passed(pass)) if pass.did == PassKind::Claimed)
+            {
+                std::panic::resume_unwind(Box::new("the start ends behind its claim"));
+            }
+        });
+        let host = Host {
+            store_clock: clock.host(),
+            wait: support::done_at_first_wait(),
+            stops,
+        };
+        tod::serve::entry(support::line(), case.root(), host)
+    }));
+    match ended {
+        Err(_) => true,
+        Ok(status) => {
+            assert_eq!(status, 0, "a start with no claim");
+            false
+        }
     }
-    let (wait, stops, steps) = hooks(&clock, 0, idle_switch(), idle_switch());
+}
+
+fn run_to_the_end(case: &Case, clock: &StoreClock) -> Passes {
+    let (wait, stops, steps) = hooks(clock, 0, idle_switch(), idle_switch());
     let host = Host {
         store_clock: clock.host(),
         wait,
         stops,
     };
     assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
-    let count = passes(&taken(&steps));
-    let held = Held::read(&case.layout(), &clock);
-    let lines = status(&case, &clock);
-    row("starts that end behind the claim", 8, count, &held, &lines);
-    assert_eq!((count.claimed, count.started), (0, 0), "the ninth start");
-    assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
-    assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
-    assert_eq!(support::status(&case.layout()).0, "healthy");
-    case.finish();
+    passes(&taken(&steps))
+}
+
+#[test]
+fn starts_a_lease_term_apart_that_end_behind_their_claim_take_one_grant_each() {
+    let bound = RESTART_BOUND as usize;
+    for starts in [2, 7, bound] {
+        let (case, clock) = set_up("serve-bound-starts", &ARRIVALS[..1]);
+        for start in 1..=starts {
+            assert!(ended_behind_claim(&case, &clock), "start {start}");
+            let held = Held::read(&case.layout(), &clock);
+            let grants = held.tasks[0].grants_since_step as usize;
+            assert_eq!(grants, start, "start {start}");
+            clock.advance(TERM);
+        }
+        let count = run_to_the_end(&case, &clock);
+        let held = Held::read(&case.layout(), &clock);
+        let lines = status(&case, &clock);
+        row(
+            "starts that end behind the claim",
+            starts,
+            count,
+            &held,
+            &lines,
+        );
+        if starts < bound {
+            assert_eq!((count.claimed, count.finished), (1, 1), "the last start");
+            assert_eq!((held.at_bound(), held.done()), (0, 1));
+            assert_eq!(alerts(&lines, "restarts"), 0, "{lines:?}");
+        } else {
+            assert_eq!((count.claimed, count.started), (0, 0), "the ninth start");
+            assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
+            assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+        }
+        assert_eq!(support::status(&case.layout()).0, "healthy");
+        case.finish();
+    }
+}
+
+#[test]
+fn starts_inside_one_lease_term_take_one_grant_of_each_due_task_and_no_second() {
+    for tasks in [1, 3] {
+        let (case, clock) = set_up("serve-bound-at-once", &ARRIVALS[..tasks]);
+        let mut claimed = 0;
+        for _ in 0..RESTART_BOUND {
+            claimed += usize::from(ended_behind_claim(&case, &clock));
+            clock.advance(1);
+        }
+        let held = Held::read(&case.layout(), &clock);
+        let grants: Vec<u32> = held.tasks.iter().map(|t| t.grants_since_step).collect();
+        eprintln!(
+            "bound: eight starts inside one lease term, tasks {tasks}: {claimed} starts claimed, the \
+             tasks' grants {grants:?}"
+        );
+        assert_eq!(claimed, tasks, "one start claims each due task");
+        assert_eq!(grants, vec![1; tasks]);
+        clock.advance(TERM);
+        let count = run_to_the_end(&case, &clock);
+        let held = Held::read(&case.layout(), &clock);
+        assert_eq!(
+            (count.claimed, held.done(), held.at_bound()),
+            (tasks, tasks, 0)
+        );
+        case.finish();
+    }
 }
 
 #[test]
