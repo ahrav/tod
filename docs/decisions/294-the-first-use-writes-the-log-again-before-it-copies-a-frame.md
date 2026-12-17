@@ -166,7 +166,18 @@ log closing with the file's and the log's bytes as they were, behind which a han
 no log left. The pre-PR review added four: a peer's truncating checkpoint at the first use's `BEGIN`, behind which
 the put passes with no fault; a log of more than 1 MiB, every payload of which a later handle reads from the file; a
 handle admitted under `NoSync` beside a log that holds bytes, whose close removes the log; and an ignored `BEGIN
-IMMEDIATE`, which quarantines with no byte written.
+IMMEDIATE`, which quarantines with no byte written. By the lead's ruling on the landed cases that the second write
+moves, two more cases hold what three edited legs held on the base and no longer reach: the pass's wait at a peer's
+checkpoint lock, which ends at a busy timeout of 0 at once, ends at a timeout of 3 ms with a busy answer and no
+fault, and under the engine's largest timeout waits until that peer ends and then empties the log; and a
+checkpoint statement that an authorizer denies at the first use, which quarantines with no frame copied. The leg of
+an interrupt at the pass's read of the busy timeout keeps its own fixture, a peer's reader and no peer checkpoint.
+
+This entry corrects two sentences of "A handle runs every checkpoint itself, and each copies every frame or none",
+which keeps its bytes. Its limit 8 says that no case of that entry runs under `NoSync`; the case
+`tests::first_use::passes::under_nosync_the_lazy_open_runs_no_automatic_checkpoint_and_the_passes_run` does. Its
+paragraph on the cases counts eighteen unit cases of the module `tests::first_use::passes`; at this entry's base
+the module holds twenty unit cases and three cases of the image's replay.
 
 Nine limits stay.
 
