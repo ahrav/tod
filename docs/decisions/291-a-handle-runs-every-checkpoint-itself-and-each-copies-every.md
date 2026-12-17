@@ -248,8 +248,7 @@ error of the store file can fail one pass of each open handle, and each such han
 
 The gate syncs an empty entry only where one stood ahead of the connection's first read, as the `277` entry has
 it; the reading behind the checks syncs every regular entry it finds through its descriptor, one that a peer
-emptied behind the gate's reading among them. An entry that was absent at the gate's first reading and empty at
-its second gets no sync from the call. An entry that was absent at the gate's first reading and empty at its second, beside a peer that filled the
+emptied behind the gate's reading among them. An entry that was absent at the gate's first reading and empty at its second, beside a peer that filled the
 log and truncated it with no sync between, is not synced. Where every sync of the log passed, no acknowledged row
 rests on it, in SQLite 3.54.1.
 The engine empties a log by `sqlite3OsTruncate(pWal->pWalFd, 0)` (`sqlite3.c` 69338) only behind a truncating
