@@ -278,6 +278,10 @@ payload commit, one record commit, then one acknowledgement. Each of the eight s
 record commit and no acknowledgement sync. The span starts behind the sync of the commit that
 stores the cursors and ends ahead of the stores' close, as issue 213 defines it; a commit is a sync of a log
 directly behind a write of frames to that log. Every sync of the bench's process is an `fsync` call at both ends.
+At `c7306da8`, behind the merge of ticket 292's branch, a trace by the same method reads the table's counts row for
+row, 2,184 sync calls in the span without the batch at `34e14f4d` and 340 with it, as `fdatasync` calls but for 12
+`fsync` calls in the span and 24 in the whole trace on each side, since that build has the compiled-in engine call
+`fdatasync`.
 
 | In the span, each an `fsync` call | Base | Head |
 |---|---|---|
