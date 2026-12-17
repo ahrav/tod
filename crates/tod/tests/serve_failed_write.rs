@@ -5,9 +5,8 @@ mod support;
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use tod::serve::health::Status;
@@ -21,11 +20,11 @@ use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN};
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
 
-use support::{Case, LINE, START, StoreClock};
+use support::{Case, LINE, Ran, START, StoreClock};
 
 const BLOCK: u64 = 512;
 const MARGIN: u64 = 64 * 1024;
-const INDEX: u64 = 32_768;
+const INDEX_FILE_LEN: u64 = 32_768;
 const READS: &str = "@reads ";
 const DISK: &str = "disk";
 const DISK_SIZE: &str = "size=4096k,mode=0700";
@@ -38,7 +37,7 @@ struct Reads {
 }
 
 impl Reads {
-    fn named(&self) -> bool {
+    fn any_failed(&self) -> bool {
         self.records.fault().is_some() || self.blobs.fault().is_some() || self.spool.is_dead()
     }
 
@@ -102,23 +101,22 @@ fn child() {
     };
     let dir = std::env::current_dir().expect("the child's working directory");
     let clock = StoreClock::at(START);
-    match role.as_str() {
-        "first host" => {
-            let (status, reads) = first_host(&dir, &clock, support::done_at_first_wait(), |_| {});
-            println!("{}", reads.line());
-            drop(reads);
-            std::process::exit(i32::from(status));
-        }
-        "full disk records" => full_disk(&dir.join(DISK), &clock, &[empty("a"), empty("b")]),
-        "full disk blobs" => {
-            let arrivals = [support::arrival("a"), support::arrival("b")];
-            full_disk(&dir.join(DISK), &clock, &arrivals);
-        }
-        other => panic!("{other} is no role of this test binary"),
+    if role == "first host" {
+        let (status, reads) = first_host(&dir, &clock, support::done_at_first_wait(), |_| {});
+        println!("{}", reads.line());
+        drop(reads);
+        std::process::exit(i32::from(status));
     }
+    let adapter = role.strip_prefix("full disk ");
+    let adapter = adapter.unwrap_or_else(|| panic!("{role} is no role of this test binary"));
+    let arrivals = match adapter {
+        "records" => [sized("a", &[]), sized("b", &[])],
+        _ => [support::arrival("a"), support::arrival("b")],
+    };
+    full_disk(&dir.join(DISK), &clock, adapter, &arrivals);
 }
 
-fn full_disk(root: &Path, clock: &StoreClock, arrivals: &[Arrival]) {
+fn full_disk(root: &Path, clock: &StoreClock, adapter: &str, arrivals: &[Arrival]) {
     set_up(root, clock);
     let layout = Layout::new(root).expect("the root resolves");
     let filler = root.join("filler");
@@ -135,30 +133,25 @@ fn full_disk(root: &Path, clock: &StoreClock, arrivals: &[Arrival]) {
     });
     let removed = filler.clone();
     let (status, reads) = first_host(root, clock, wait, move |reads| {
-        if reads.named() && removed.exists() {
+        if reads.any_failed() && removed.exists() {
             fs::remove_file(&removed).expect("the filler is removed");
         }
     });
-    let (word, reason) = support::status(&layout);
-    println!(
-        "{} status={status} health={word} reason={reason}",
-        reads.line()
-    );
+    let line = reads.line();
+    println!("{line}");
     drop(reads);
+    ended(
+        Some(i32::from(status)),
+        &layout,
+        &line,
+        (adapter, "Full/13"),
+    );
     assert!(!filler.exists(), "the stop point removed the filler");
-    assert_eq!(followed(root, clock), 0, "the host that follows");
-    assert_eq!(support::status(&layout).0, "healthy");
-    support::delivered_arrivals(&layout, clock, arrivals);
-    println!("@settled");
+    settled_after(root, arrivals);
 }
 
 fn filled(path: &Path) -> u64 {
-    let mut filler = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .expect("the filler opens");
+    let mut filler = fs::File::create_new(path).expect("the filler opens");
     let chunk = vec![0_u8; 64 * 1024];
     let mut written = 0;
     loop {
@@ -168,10 +161,6 @@ fn filled(path: &Path) -> u64 {
             Err(error) => panic!("the filler's write: {error}"),
         }
     }
-}
-
-fn empty(id: &str) -> Arrival {
-    sized(id, &[])
 }
 
 fn sized(id: &str, payload: &[u8]) -> Arrival {
@@ -213,12 +202,10 @@ fn followed(root: &Path, clock: &StoreClock) -> u8 {
 }
 
 fn shelled(ahead: &[&str], script: &str, command: &Command) -> Command {
-    let mut shell = Command::new(ahead.first().copied().unwrap_or("sh"));
-    if let Some((_, rest)) = ahead.split_first() {
-        shell.args(rest).arg("sh");
-    }
+    let words = [ahead, &["sh", "-c"]].concat();
+    let mut shell = Command::new(words[0]);
     shell
-        .arg("-c")
+        .args(&words[1..])
         .arg(format!("{script} && exec \"$0\" \"$@\""))
         .arg(command.get_program())
         .args(command.get_args());
@@ -239,26 +226,33 @@ fn shelled(ahead: &[&str], script: &str, command: &Command) -> Command {
 fn limited(bytes: u64) -> String {
     let blocks = bytes / BLOCK + 1;
     assert!(
-        blocks * BLOCK >= INDEX,
+        blocks * BLOCK >= INDEX_FILE_LEN,
         "a limit of {blocks} blocks stands under an index file"
     );
     let script = format!("trap '' XFSZ; ulimit -f {blocks}");
     let proof = Command::new("sh")
         .arg("-c")
-        .arg(&script)
+        .arg(format!(
+            "{script} && grep 'Max file size' /proc/self/limits"
+        ))
         .stdin(Stdio::null())
         .output();
-    assert!(
-        proof.as_ref().is_ok_and(|ran| ran.status.success()),
-        "sh sets no file size limit by `{script}`: {proof:?}"
+    let limit = proof.as_ref().ok().filter(|ran| ran.status.success());
+    let limit = limit.and_then(|ran| {
+        let out = String::from_utf8_lossy(&ran.stdout);
+        out.split_whitespace().nth(3).map(str::to_owned)
+    });
+    assert_eq!(
+        limit,
+        Some((blocks * BLOCK).to_string()),
+        "sh sets no file size limit of {blocks} blocks by `{script}`: {proof:?}"
     );
     script
 }
 
-fn first_under(case: &Case, script: &str) -> Output {
+fn first_under(case: &Case, script: &str) -> Ran {
     let command = support::rerun("child", "first host", case.root(), &LINE);
-    let ran = shelled(&[], script, &command).output();
-    ran.expect("the shell starts")
+    support::ran(shelled(&[], script, &command), "first host")
 }
 
 fn files(layout: &Layout) -> Vec<(String, u64)> {
@@ -286,7 +280,7 @@ fn sizes(layout: &Layout) -> String {
     shown.collect::<Vec<_>>().join(" ")
 }
 
-fn reads_of(ran: &Output) -> String {
+fn reads_of(ran: &Ran) -> String {
     let out = String::from_utf8_lossy(&ran.stdout);
     let mut found = out
         .lines()
@@ -297,34 +291,37 @@ fn reads_of(ran: &Output) -> String {
     line
 }
 
-fn failed(line: &str) -> Vec<&str> {
+fn failed(line: &str) -> Vec<(&str, &str)> {
     let fields = line.trim_start_matches(READS).split(' ');
     let reads = fields.filter_map(|field| field.split_once('='));
-    let adapters = reads.filter(|(name, _)| ["records", "blobs", "spool"].contains(name));
-    adapters
-        .filter(|(_, read)| *read != "-")
-        .map(|(name, _)| name)
-        .collect()
+    reads.filter(|(_, read)| *read != "-").collect()
 }
 
-fn ended_first(case: &Case, ran: &Output, adapter: &str) {
-    let line = reads_of(ran);
-    eprintln!("{line}");
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let (status, reason) = support::status(&case.layout());
+fn ended(code: Option<i32>, layout: &Layout, line: &str, read: (&str, &str)) {
+    assert_eq!(code, Some(1), "{line}");
+    let (status, reason) = support::status(layout);
     assert_eq!(
         (status.as_str(), reason.as_str()),
         ("unhealthy", Some("stores")),
-        "{ran:?}"
+        "{line}"
     );
-    assert_eq!(failed(&line), [adapter], "{line}");
+    assert_eq!(failed(line), [read], "{line}");
 }
 
-fn settled_after(case: &Case, arrivals: &[Arrival]) {
-    let clock = StoreClock::at(START);
-    assert_eq!(followed(case.root(), &clock), 0, "the host that follows");
-    assert_eq!(support::status(&case.layout()).0, "healthy");
-    support::delivered_arrivals(&case.layout(), &clock, arrivals);
+fn ended_first(case: &Case, ran: &Ran, read: (&str, &str)) {
+    let line = reads_of(ran);
+    eprintln!("{line}");
+    ended(ran.status.code(), &case.layout(), &line, read);
+}
+
+fn settled_after(root: &Path, arrivals: &[Arrival]) {
+    let (layout, clock) = (
+        Layout::new(root).expect("the root resolves"),
+        StoreClock::at(START),
+    );
+    assert_eq!(followed(root, &clock), 0, "the host that follows");
+    assert_eq!(support::status(&layout).0, "healthy");
+    support::delivered_arrivals(&layout, &clock, arrivals);
 }
 
 #[test]
@@ -338,8 +335,8 @@ fn a_record_store_write_past_a_file_size_limit_ends_the_host_and_the_next_host_s
     let script = limited(floor);
     let ran = first_under(&case, &script);
     eprintln!("@sizes floor={floor} `{script}` {}", sizes(&layout));
-    ended_first(&case, &ran, "records");
-    settled_after(&case, &arrivals);
+    ended_first(&case, &ran, ("records", "Io/778"));
+    settled_after(case.root(), &arrivals);
     case.finish();
 }
 
@@ -362,8 +359,8 @@ fn a_blob_store_write_past_a_file_size_limit_ends_the_host_and_the_next_host_set
     let script = limited(floor);
     let ran = first_under(&case, &script);
     eprintln!("@sizes floor={floor} `{script}` {}", sizes(&layout));
-    ended_first(&case, &ran, "blobs");
-    settled_after(&case, &arrivals);
+    ended_first(&case, &ran, ("blobs", "Io/778"));
+    settled_after(case.root(), &arrivals);
     case.finish();
 }
 
@@ -389,26 +386,24 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
         "@sizes floor={floor} log={log} `{script}` {}",
         sizes(&layout)
     );
-    ended_first(&case, &ran, "spool");
+    ended_first(&case, &ran, ("spool", "dead"));
     let records = support::open_records(&layout, &clock);
-    assert_eq!(
-        support::events(&records).len(),
-        3,
-        "the chunk's commit stands"
-    );
+    let events = support::events(&records).len();
+    assert_eq!(events, 3, "the chunk's commit stands");
     drop(records);
-    let spool = producer(&layout);
-    let (acked, last) = (
-        spool.acked(&support::source()),
-        spool.last(&support::source()),
-    );
-    let (acked, last) = (acked.expect("acked"), last.expect("last"));
+    let positions = || {
+        let spool = producer(&layout);
+        let acked = spool.acked(&support::source()).expect("acked");
+        (acked, spool.last(&support::source()).expect("last"))
+    };
+    let (acked, last) = positions();
     assert!(
         acked < last,
-        "the acknowledgement does not stand: {acked:?} {last:?}"
+        "the acknowledgement stands: {acked:?} {last:?}"
     );
-    drop(spool);
-    settled_after(&case, &arrivals);
+    settled_after(case.root(), &arrivals);
+    let (acked, last) = positions();
+    assert_eq!(acked, last, "the host that follows acknowledges the chunk");
     case.finish();
 }
 
@@ -417,58 +412,40 @@ const RECORDS_ON_DISK: &str =
 const BLOBS_ON_DISK: &str =
     "a_blob_store_write_on_a_full_file_system_ends_the_host_and_the_next_host_settles_the_rest";
 
-fn on_a_full_disk(name: &str, test: &str, role: &str, adapter: &str) {
-    let case = Case::new(name);
-    let disk = case.root().join(DISK);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&disk)
-        .expect("the mount's directory");
-    let mount = ["mount", "-t", "tmpfs", "-o", DISK_SIZE, "tmpfs"];
+fn on_a_full_disk(test: &str, adapter: &str) {
+    let case = Case::new(&format!("serve-disk-{adapter}"));
+    fs::create_dir(case.root().join(DISK)).expect("the mount's directory");
     let unshare = ["unshare", "--user", "--map-root-user", "--mount"];
+    let mount = format!("mount -t tmpfs -o {DISK_SIZE} tmpfs {DISK}");
     let mounted = Command::new(unshare[0])
         .args(&unshare[1..])
-        .args(mount)
-        .arg(&disk)
+        .args(["sh", "-c", &mount])
+        .current_dir(case.root())
         .stdin(Stdio::null())
         .output();
     if !mounted.as_ref().is_ok_and(|ran| ran.status.success()) {
         eprintln!("the mount alone: {mounted:?}");
+        case.finish();
         let arm = format!("{test}: no private memory file system mounts for this user");
         support::waived("full-disk", &arm);
-        case.finish();
         return;
     }
-    let command = support::rerun("child", role, case.root(), &LINE);
-    let script = format!("{} {DISK}", mount.join(" "));
-    let ran = shelled(&unshare, &script, &command).output();
-    let ran = ran.expect("the child starts");
-    let line = reads_of(&ran);
-    eprintln!("{line}");
+    let role = format!("full disk {adapter}");
+    let command = support::rerun("child", &role, case.root(), &LINE);
+    let ran = support::ran(shelled(&unshare, &mount, &command), &role);
+    eprintln!("{}", reads_of(&ran));
     assert!(ran.status.success(), "{ran:?}");
-    assert_eq!(failed(&line), [adapter], "{line}");
-    let ended = "status=1 health=unhealthy reason=\"stores\"";
-    assert!(line.ends_with(ended), "{line}");
-    let out = String::from_utf8_lossy(&ran.stdout);
-    let settled = out.lines().any(|line| line.ends_with("@settled"));
-    assert!(settled, "{ran:?}");
     case.finish();
 }
 
 #[test]
 fn a_record_store_write_on_a_full_file_system_ends_the_host_and_the_next_host_settles_the_rest() {
-    let name = "serve-disk-records";
-    on_a_full_disk(name, RECORDS_ON_DISK, "full disk records", "records");
+    on_a_full_disk(RECORDS_ON_DISK, "records");
 }
 
 #[test]
 fn a_blob_store_write_on_a_full_file_system_ends_the_host_and_the_next_host_settles_the_rest() {
-    on_a_full_disk(
-        "serve-disk-blobs",
-        BLOBS_ON_DISK,
-        "full disk blobs",
-        "blobs",
-    );
+    on_a_full_disk(BLOBS_ON_DISK, "blobs");
 }
 
 #[test]
@@ -491,7 +468,7 @@ fn a_full_disk_leg_with_no_mount_program_fails_unless_the_variable_lists_its_key
         if let Some(keys) = keys {
             command.env("TOD_SERVE_WAIVED_ARMS", keys);
         }
-        command.output().expect("the test binary runs")
+        support::ran(command, "waiver")
     };
     let arm = format!("{RECORDS_ON_DISK}: no private memory file system mounts for this user");
     let refused = rerun(None);

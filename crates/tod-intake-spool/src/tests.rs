@@ -10119,16 +10119,26 @@ fn the_kept_connection_lists_the_size_check_as_deterministic() {
     case.remove();
 }
 
-/// If the transaction has ended after a busy, full-log or full-file answer, the handle remains usable for the
-/// next call.
 #[test]
-fn a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
+fn a_refusal_or_a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
     let mut case = case("alive-behind-busy-and-full");
     let (dir, created) = spool(&mut case);
     drop(created);
     let mut handle = short(&dir);
     let name = source("producer");
+    let ended = |handle: &IntakeSpool| {
+        let kept = handle.lock();
+        kept.as_ref().is_some_and(|kept| kept.is_autocommit())
+    };
     assert_eq!(handle.append(&name, &arrival("a")), Ok(at(BASE + 1)));
+    let key = DeliveryKey::new("long").expect("a key");
+    let kind = EventKind::new("failure-bundle").expect("a kind");
+    let long = Arrival::new(key, kind, Vec::new(), vec![0; MAX_BODY_LEN + 1]);
+    let refused = handle
+        .append(&name, &long)
+        .expect_err("a payload past the bound");
+    assert_eq!(refused.kind(), PortErrorKind::Refused, "a refusal");
+    assert!(!handle.is_dead(), "a refusal leaves the handle alive");
     let lock = other(&dir, Duration::from_secs(5));
     lock.execute_batch("BEGIN IMMEDIATE")
         .expect("hold the write lock");
@@ -10160,13 +10170,7 @@ fn a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
         Err(full),
         "a full-log answer"
     );
-    assert!(
-        handle
-            .lock()
-            .as_ref()
-            .is_some_and(|kept| kept.is_autocommit()),
-        "the full-log answer's transaction ended"
-    );
+    assert!(ended(&handle), "the full-log answer's transaction ended");
     assert!(
         !handle.is_dead(),
         "a full-log answer leaves the handle alive"
@@ -10184,13 +10188,7 @@ fn a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
         file_full(),
         "a full-file answer"
     );
-    assert!(
-        handle
-            .lock()
-            .as_ref()
-            .is_some_and(|kept| kept.is_autocommit()),
-        "the full-file answer's transaction ended"
-    );
+    assert!(ended(&handle), "the full-file answer's transaction ended");
     assert!(
         !handle.is_dead(),
         "a full-file answer leaves the handle alive"
@@ -10222,6 +10220,10 @@ fn a_failed_commit_leaves_the_handle_dead_behind_a_further_call() {
         .append(&name, &arrival("refused"))
         .expect_err("the hook refuses the commit");
     assert_eq!(answer.kind(), PortErrorKind::OutcomeUnknown, "{answer}");
+    assert!(
+        !refuse.load(Ordering::Relaxed),
+        "the hook refused one commit"
+    );
     assert!(handle.is_dead(), "a failed commit leaves the handle dead");
     assert!(
         unavailable(handle.last(&name)),

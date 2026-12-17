@@ -57,7 +57,10 @@ past the lease term. On this change's head, on aarch64 Linux 6.18, each leg pass
   bytes). The first host read the record store's fault with the class `Io` and the code 778 and nothing of the
   blob store and the spool.
 - The blob store under a file size limit: one arrival of 126,976 bytes and one small arrival, under the same
-  limit. The first host read the blob store's fault, `Io` with the code 778, alone.
+  limit. The first host read the blob store's fault, `Io` with the code 778, alone. The producer's handle closes
+  ahead of the first host, and its checkpoint leaves `spool/spool.db` at 147,456 bytes, past the limit, so the
+  leg rests on the take-in's order: the blob store's put comes ahead of every write of the spool and of the
+  record store, and the case's assertion that one adapter alone names a failure holds that order.
 - The spool under a file size limit: three arrivals of one 126,976-byte payload through a producer's handle that
   the case keeps open, so that the spool's log stood at 432,632 bytes and the limit at 845 blocks (432,640
   bytes). The first host read the spool dead and nothing of the two stores; the chunk's three events stood and
@@ -73,17 +76,22 @@ every arrival as one event `Handled` under one task `Done`, with no delivery key
 full file system mount the memory file system in a user namespace and a mount namespace of the child's own with
 the system's `unshare` and `mount`; where the mount alone fails, a leg calls the service's waiver
 `TOD_SERVE_WAIVED_ARMS` with the key `full-disk`. The legs under a file size limit need `sh` with `trap` and
-`ulimit -f`, carry no key, and on a host whose shell sets no limit fail by their own message.
+`ulimit -f`, carry no key, and on a host whose shell sets no limit of the asked length fail by their own message.
+Each leg asserts the class and the code it names. The cases make and remove their directories through
+`support::Case` as the cases of `216-the-service-s-cases-remove-their-case-directory-whole.md` do, and run each
+child of the test binary under `support::Child`. The legs on a full file system mount at `disk` of the case's
+directory inside the child's own mount namespace, which ends with the child, so `Case::finish` meets the empty
+mount point alone.
 
 ## Timing and the deployment
 
 The loop takes no further step behind a failed write of its own: it reads the three handles behind that step,
-behind one raising of the alerts and the stop point. A handle that fails on another thread is found behind the
-loop's wait, at most one idle period of 5,000 ms later. A command or a request of another process inside that
-window reads the stores' committed state through handles of its own, and the health file reads `healthy` until
-the loop's read. The first host's exit is the deployment's retry (H3 of #209): each exit costs one restart of
-the unit, and the host that follows opens the root and settles the outstanding work, as a kill's successor does
-under R6.
+behind at most one raising of the alerts and the stop point. A handle that fails on another thread is found
+behind the loop's wait, at most one idle period of 5,000 ms later. A command or a request of another process
+inside that window reads the stores' committed state through handles of its own, and the health file reads
+`healthy` until the loop's read. The first host's exit is the deployment's retry (H3 of #209): each exit costs
+one restart of the unit, and for a write that the file system refuses at the write itself, as each leg's is, the
+host that follows opens the root and settles the outstanding work, as a kill's successor does under R6.
 
 ## What stays a limit
 
@@ -95,3 +103,12 @@ under R6.
   health file of a host that ended at status 1 can read `healthy`, #216's limit, unchanged. A reader of the
   health file needs the unit's state beside it, which is the deploying ticket's, #223.
 - A failed write of the sink, which the first deployment's runs never make.
+- A write that fails inside an engine checkpoint names no fault: the automatic checkpoint of the record store
+  and of the blob store reports no result, and the spool's threshold checkpoint answers an engine error as a
+  checkpoint that did not complete. The commits go on into the log, and the loop steps on with the file
+  `healthy`.
+- A failed sync ends the host where the adapter quarantines the handle on it, and no leg refuses a sync: a
+  memory file system's sync does not fail, and a file size limit refuses a write alone. After a failed sync of
+  the blob store's root or of a compartment's log, the blob store's documentation leaves its caller a duty that
+  a new open does not carry out, so the host that follows is no proof of recovery there; a failed sync under a
+  checkpoint and a remount are runs on the deployment's volumes.
