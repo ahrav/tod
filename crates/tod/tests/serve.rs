@@ -4183,12 +4183,24 @@ mod cq_17_a_root_has_one_owning_process {
             events.iter().rposition(close)
         };
         let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
-        let stores = events
-            .iter()
-            .rposition(|(path, mask, _)| parts.contains(path) && mask & closes != 0);
+        let named = |dir: PathBuf, file: &str| {
+            let close =
+                |(path, mask, name): &Event| *path == dir && name == file && mask & closes != 0;
+            events.iter().rposition(close)
+        };
+        let handles = [
+            named(data.to_path_buf(), "sink.jsonl"),
+            named(data.join("records"), tod_store_sqlite::FILE_NAME),
+            named(data.join("spool"), tod_intake_spool::FILE_NAME),
+            events
+                .iter()
+                .rposition(|(path, mask, _)| parts.contains(path) && mask & closes != 0),
+        ];
+        let handles: Option<Vec<usize>> = handles.into_iter().collect();
+        let last = handles.and_then(|handles| handles.into_iter().max());
         assert!(
-            matches!((stores, own(data), own(tod)), (Some(stores), Some(lease), Some(lock)) if stores < lease && lease < lock),
-            "the stores close, then the lease, then the service's lock: {events:?}"
+            matches!((last, own(data), own(tod)), (Some(last), Some(lease), Some(lock)) if last < lease && lease < lock),
+            "the sink and the stores close, then the lease, then the service's lock: {events:?}"
         );
         case.finish();
     }
