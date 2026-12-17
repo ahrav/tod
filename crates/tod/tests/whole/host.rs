@@ -401,7 +401,8 @@ fn step(
     let rest = Duration::from_millis(number(IDLE_MS).unwrap_or(2));
     let quiet = number(QUIET_MS).map_or(rest, Duration::from_millis);
     let stay = number(STAY_MS).map(Duration::from_millis);
-    let tidies = std::env::var(crate::replace::TIDY).is_ok_and(|rule| rule == "always");
+    let tidies =
+        std::env::var(crate::replace::TIDY).is_ok_and(|rule| rule == "always" || rule == "carry");
     let mut settled_at = None;
     loop {
         let began = Instant::now();
@@ -457,7 +458,7 @@ fn step(
             && seeking
             && let Some(steps) = steps.as_deref_mut()
         {
-            steps.tidy();
+            steps.tidy(records);
         }
         if settled_at.is_none() && seeking && rested && settled(root, records, spool) {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
@@ -465,7 +466,7 @@ fn step(
         }
         if settled_at.is_some()
             && stay.is_none_or(|stay| started.elapsed() >= stay)
-            && steps.as_deref_mut().is_none_or(|steps| steps.tidy())
+            && steps.as_deref_mut().is_none_or(|steps| steps.tidy(records))
         {
             return 0;
         }

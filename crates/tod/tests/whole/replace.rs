@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{Record, RecordStore};
-use tod_core::records::{Key, Position, SourceId};
+use tod_core::records::{DeliveryId, Key, Position, SourceId};
 use tod_intake_spool::{IntakeSpool, OpenError};
 use tod_store_sqlite::system_clock;
 
@@ -151,6 +151,79 @@ fn acknowledge_whole(name: &str, spool: &IntakeSpool) {
             );
         }
     }
+}
+
+fn log_carried(root: &Path, source: &SourceId, newest: &str, at: Position, arrival: &Arrival) {
+    let feeder = sources().iter().position(|listed| listed == source);
+    let goal = arrival.key().as_str().strip_prefix("goal-");
+    let goal = goal.and_then(|number| number.parse::<usize>().ok());
+    if let (Some(feeder), Some(goal)) = (feeder, goal) {
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join(FEED_LOGS[feeder]))
+            .expect("the source's append log opens");
+        writeln!(log, "{newest} {} {goal}", at.get()).expect("the append log takes a line");
+    }
+}
+
+/// `carry` returns true if `spool.ack` succeeds for any named source.
+fn carry(
+    root: &Path,
+    name: &str,
+    spool: &IntakeSpool,
+    records: &dyn RecordStore,
+    past: bool,
+) -> bool {
+    let mut advanced = false;
+    for source in named() {
+        let (Ok(acked), Ok(last)) = (spool.acked(&source), spool.last(&source)) else {
+            continue;
+        };
+        let behind = cursor_at(records, &source).is_some_and(|cursor| {
+            cursor.get() > last.get() || (!past && cursor.get() == last.get())
+        });
+        if acked == last || !behind {
+            continue;
+        }
+        let Ok(batch) = spool.read(&source, acked, 64) else {
+            continue;
+        };
+        let mut producer = Producer::new(root);
+        let mut carried = 0;
+        let mut checked = true;
+        for arrival in batch.arrivals() {
+            let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
+            match records.event_by_delivery(&delivery) {
+                Ok(Some(_)) => {}
+                Ok(None) => match producer.append(&source, arrival) {
+                    Ok((newest, at)) => {
+                        carried += 1;
+                        log_carried(root, &source, &newest, at, arrival);
+                    }
+                    Err(_) => checked = false,
+                },
+                Err(_) => checked = false,
+            }
+        }
+        if !checked {
+            continue;
+        }
+        match spool.ack(&source, batch.position()) {
+            Ok(()) => advanced = true,
+            Err(error) => eprintln!(
+                "host: the spool {name} keeps its deliveries of {}: {}",
+                source.as_str(),
+                error.detail()
+            ),
+        }
+        eprintln!(
+            "host: {name} of {}: {} deliveries checked, {carried} had no event and went to the newest spool",
+            source.as_str(),
+            batch.arrivals().len()
+        );
+    }
+    advanced
 }
 
 fn appended(spool: &IntakeSpool) -> Option<u64> {
@@ -307,6 +380,7 @@ pub struct Steps {
     early: bool,
     blind: bool,
     by_cursor: bool,
+    carries: bool,
     made: Option<(String, IntakeSpool)>,
     tidy_at: Instant,
 }
@@ -324,6 +398,14 @@ impl Steps {
         let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
         let handles = opened.collect::<Result<Vec<_>, _>>()?;
         let newest = names.len() - 1;
+        let carries = std::env::var(TIDY).is_ok_and(|rule| rule == "carry");
+        for at in 0..newest {
+            let mut rounds = 0;
+            while carries && rounds < 1_000 && carry(root, &names[at], &handles[at], records, true)
+            {
+                rounds += 1;
+            }
+        }
         let by_cursor = std::env::var(MOVE).is_ok_and(|rule| rule == "cursor");
         let kernel = if std::env::var(RESTART).is_ok_and(|rule| rule == "newest") {
             newest
@@ -348,6 +430,7 @@ impl Steps {
             early: std::env::var(MOVE).is_ok_and(|rule| rule == "early"),
             blind: std::env::var(POINT).is_ok_and(|rule| rule == "blind"),
             by_cursor,
+            carries,
             made: None,
             tidy_at: Instant::now(),
         }))
@@ -455,11 +538,15 @@ impl Steps {
         eprintln!("host: the kernel moves to {}", self.names[self.kernel]);
     }
 
-    pub fn tidy(&mut self) -> bool {
+    pub fn tidy(&mut self, records: &dyn RecordStore) -> bool {
         let passed = &self.handles[..self.kernel];
         if self.by_cursor && Instant::now() >= self.tidy_at {
             for (name, spool) in self.names.iter().zip(passed) {
-                acknowledge_whole(name, spool);
+                if self.carries {
+                    carry(&self.root, name, spool, records, false);
+                } else {
+                    acknowledge_whole(name, spool);
+                }
             }
             self.tidy_at = Instant::now() + TIDY_EVERY;
         }
