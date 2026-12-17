@@ -19,10 +19,12 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::destination::Destination;
+use tod_core::records::OperationId;
 use tod_core::records::{Operation, Receipt};
 
 /// Handles opened on the same file share one destination store, and the file holds at most one line for each
@@ -331,6 +333,116 @@ impl Destination for FileDestination {
             Found::TornUnderKey => Err(partial_line()),
             Found::Absent { .. } | Found::Torn => Ok(None),
         }
+    }
+}
+
+/// [`HookedDestination`] records these events in the order they occur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// `deliver` records the operation id on entry.
+    Deliver(OperationId),
+    /// `lookup` records the operation id on entry.
+    Lookup(OperationId),
+    /// `deliver` records the operation id once its line's append and data sync return success, under the file's
+    /// exclusive lock.
+    Synced(OperationId),
+}
+
+/// After each accepted write, [`HookedDestination`] passes this closure the operation, the receipt and a snapshot
+/// of its record.
+pub type Accepted = Box<dyn Fn(&Operation, &Receipt, &[Call]) + Send + Sync>;
+
+/// [`HookedDestination`] records the `deliver` and `lookup` calls on a [`FileDestination`] and runs `accepted`
+/// after each accepted write.
+///
+/// `deliver` runs `accepted` only when it appends its key's line: it records `Synced` after the line's sync
+/// returns, releases the file's exclusive lock and the handle's mutex, and then runs `accepted` once. After
+/// [`HookedDestination::arm`], the next `deliver` that appends answers `OutcomeUnknown` once `accepted` returns,
+/// and its synced line stays in the file.
+pub struct HookedDestination {
+    plain: FileDestination,
+    calls: Mutex<Vec<Call>>,
+    armed: AtomicBool,
+    accepted: Accepted,
+}
+
+impl fmt::Debug for HookedDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookedDestination")
+            .field("plain", &self.plain)
+            .field("calls", &self.calls)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HookedDestination {
+    /// The record starts empty whatever lines the file already holds, and `accepted` runs after each accepted
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`FileDestination::open`].
+    pub fn open(path: &Path, accepted: Accepted) -> Result<Self, OpenError> {
+        Ok(Self {
+            plain: FileDestination::open(path)?,
+            calls: Mutex::new(Vec::new()),
+            armed: AtomicBool::new(false),
+            accepted,
+        })
+    }
+
+    /// `calls` returns a snapshot of the record in recording order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<Call> {
+        self.record().clone()
+    }
+
+    /// The next `deliver` that appends its line answers `OutcomeUnknown` once its closure returns.
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn record(&self) -> MutexGuard<'_, Vec<Call>> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `delivered` records `Synced` after the data sync succeeds and before it releases the file's lock.
+    fn delivered(&self, operation: &Operation, payload: &[u8]) -> Result<Delivery, PortError> {
+        let key = key_prefix(operation);
+        let mut handle = self.plain.handle();
+        let file = handle.as_ref().ok_or_else(retired)?;
+        file.lock()
+            .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
+        let delivered = append_once(file, operation, &key, payload);
+        if let Ok(Delivery::Appended(_)) = delivered {
+            self.record().push(Call::Synced(operation.id));
+        }
+        let released = file.unlock();
+        let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
+        settle(&mut handle, released, delivered, appended)
+    }
+}
+
+impl Destination for HookedDestination {
+    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        self.record().push(Call::Deliver(operation.id));
+        let receipt = match self.delivered(operation, payload)? {
+            Delivery::Held(receipt) => return Ok(receipt),
+            Delivery::Appended(receipt) => receipt,
+        };
+        let calls = self.calls();
+        (self.accepted)(operation, &receipt, &calls);
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let detail = "the hooked destination lost the answer of an accepted write";
+            return Err(PortError::new(PortErrorKind::OutcomeUnknown, detail));
+        }
+        Ok(receipt)
+    }
+
+    fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.record().push(Call::Lookup(operation.id));
+        self.plain.lookup(operation)
     }
 }
 

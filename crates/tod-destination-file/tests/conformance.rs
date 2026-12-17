@@ -741,3 +741,206 @@ mod conformance {
         }
     }
 }
+
+/// DR-9: the hooked form under the port's two suites, its closure's count, its record's order, the lock it
+/// leaves free for its closure, and an armed write.
+mod hooked {
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::destination::{Destination, conformance, conformance_shared};
+    use tod_core::records::{
+        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
+        OperationState, Receipt, ScopeId, Serves, TaskId, Timestamp,
+    };
+    use tod_destination_file::{Accepted, Call, FileDestination, HookedDestination};
+
+    use crate::{Scratch, held, lines};
+
+    const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
+
+    fn file() -> DestinationId {
+        DestinationId::new("file").expect("a valid destination")
+    }
+
+    fn operation(kind: &str) -> Operation {
+        let at = Timestamp::from_millis(0);
+        let mint = "time 0 lies inside the id range";
+        let scope = ScopeId::mint(at, 1).expect(mint);
+        let compartment = CompartmentId::of(scope);
+        let task = TaskId::mint(at, 2).expect(mint);
+        let kind = EffectKind::new(kind).expect("a valid label");
+        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file());
+        let hash = ContentHash::of(PAYLOADS[0]);
+        let mut operation = Operation::new(id, task, hash, file(), scope, compartment, at);
+        operation.state = OperationState::Dispatched;
+        operation
+    }
+
+    /// A hooked handle on the case's file whose closure counts its runs.
+    fn counted(path: &Path) -> (HookedDestination, Arc<AtomicUsize>) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        let accepted: Accepted = Box::new(move |_, _, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let hooked = HookedDestination::open(path, accepted).expect("open the hooked form");
+        (hooked, runs)
+    }
+
+    fn synced(calls: &[Call]) -> usize {
+        let synced = calls.iter().filter(|call| matches!(call, Call::Synced(_)));
+        synced.count()
+    }
+
+    #[test]
+    fn the_hooked_form_passes_both_suites_and_runs_its_closure_once_for_each_new_key() {
+        let scratch = Scratch::new("hooked-suites");
+        let observe = |id: OperationId| held(&scratch.file, id);
+        let ((one, ones), (two, twos)) = (counted(&scratch.file), counted(&scratch.file));
+        conformance(&one, &file(), PAYLOADS, &observe, 11);
+        conformance_shared(&one, &two, &file(), PAYLOADS, &observe, 12);
+        let held_lines = lines(&scratch.file).len();
+        let runs = [ones.load(Ordering::SeqCst), twos.load(Ordering::SeqCst)];
+        assert_eq!(runs[0] + runs[1], held_lines, "one run for each new key");
+        assert_eq!([synced(&one.calls()), synced(&two.calls())], runs);
+        for hooked in [&one, &two] {
+            let calls = hooked.calls();
+            let delivers = calls.iter().filter(|call| matches!(call, Call::Deliver(_)));
+            assert!(delivers.count() > synced(&calls), "the suites repeat keys");
+        }
+        scratch.finish();
+    }
+
+    #[test]
+    fn the_closure_runs_once_for_a_new_key_and_never_for_a_repeat() {
+        let scratch = Scratch::new("hooked-count");
+        let ((one, ones), (two, twos)) = (counted(&scratch.file), counted(&scratch.file));
+        let (first, second) = (operation("first"), operation("second"));
+        assert_eq!(one.lookup(&first), Ok(None));
+        let line_1 = one.deliver(&first, PAYLOADS[0]).expect("deliver answers");
+        assert_eq!(ones.load(Ordering::SeqCst), 1, "a new key runs the closure");
+        assert_eq!(one.deliver(&first, PAYLOADS[1]), Ok(line_1.clone()));
+        assert_eq!(two.deliver(&first, PAYLOADS[0]), Ok(line_1));
+        let counts = [ones.load(Ordering::SeqCst), twos.load(Ordering::SeqCst)];
+        assert_eq!(counts, [1, 0], "a repeat runs no closure on either handle");
+        let line_2 = two.deliver(&second, PAYLOADS[0]).expect("deliver answers");
+        assert_eq!(twos.load(Ordering::SeqCst), 1);
+        let (id, other) = (first.id, second.id);
+        assert_eq!(
+            one.calls(),
+            [
+                Call::Lookup(id),
+                Call::Deliver(id),
+                Call::Synced(id),
+                Call::Deliver(id)
+            ],
+        );
+        let two_calls = [Call::Deliver(id), Call::Deliver(other), Call::Synced(other)];
+        assert_eq!(two.calls(), two_calls);
+        assert_eq!(one.lookup(&second), Ok(Some(line_2)));
+        assert_eq!(lines(&scratch.file).len(), 2);
+        scratch.finish();
+    }
+
+    /// What the closure saw: the record up to its run, a try of the shared lock on an open of its own, and a
+    /// lookup through a second handle.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Seen {
+        calls: Vec<Call>,
+        shared: bool,
+        looked: Option<Receipt>,
+        receipt: Receipt,
+    }
+
+    /// The try does not block, so a closure that ran under the exclusive lock fails it where a plain lookup
+    /// would wait on the lock.
+    fn observer(path: PathBuf, seen: Arc<Mutex<Vec<Seen>>>) -> Accepted {
+        let second = FileDestination::open(&path).expect("a second handle");
+        Box::new(move |operation, receipt, calls| {
+            let probe = File::open(&path).expect("an open of the closure's own");
+            let shared = probe.try_lock_shared().is_ok() && probe.unlock().is_ok();
+            let looked = match shared {
+                true => second.lookup(operation).expect("the lookup answers"),
+                false => None,
+            };
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.push(Seen {
+                calls: calls.to_vec(),
+                shared,
+                looked,
+                receipt: receipt.clone(),
+            });
+        })
+    }
+
+    #[test]
+    fn the_closure_runs_after_the_sync_with_the_file_lock_free_and_the_line_found() {
+        let scratch = Scratch::new("hooked-order");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let accepted = observer(scratch.file.clone(), seen.clone());
+        let hooked = HookedDestination::open(&scratch.file, accepted).expect("the hooked form");
+        let (first, second) = (operation("first"), operation("second"));
+        let line_1 = hooked
+            .deliver(&first, PAYLOADS[0])
+            .expect("deliver answers");
+        let line_2 = hooked
+            .deliver(&second, PAYLOADS[0])
+            .expect("deliver answers");
+        assert_eq!(hooked.deliver(&first, PAYLOADS[0]), Ok(line_1.clone()));
+        let (one, two) = (first.id, second.id);
+        let seen = std::mem::take(&mut *seen.lock().unwrap_or_else(PoisonError::into_inner));
+        let expected = [
+            Seen {
+                calls: vec![Call::Deliver(one), Call::Synced(one)],
+                shared: true,
+                looked: Some(line_1.clone()),
+                receipt: line_1,
+            },
+            Seen {
+                calls: vec![
+                    Call::Deliver(one),
+                    Call::Synced(one),
+                    Call::Deliver(two),
+                    Call::Synced(two),
+                ],
+                shared: true,
+                looked: Some(line_2.clone()),
+                receipt: line_2,
+            },
+        ];
+        assert_eq!(seen, expected);
+        scratch.finish();
+    }
+
+    #[test]
+    fn an_armed_write_answers_outcome_unknown_and_its_line_stands() {
+        let scratch = Scratch::new("hooked-armed");
+        let (hooked, runs) = counted(&scratch.file);
+        let (first, second, third) = (operation("first"), operation("second"), operation("third"));
+        let line_1 = hooked
+            .deliver(&first, PAYLOADS[0])
+            .expect("deliver answers");
+        hooked.arm();
+        assert_eq!(hooked.deliver(&first, PAYLOADS[0]), Ok(line_1), "a repeat");
+        let lost = hooked
+            .deliver(&second, PAYLOADS[0])
+            .map_err(|error| error.kind());
+        assert_eq!(lost, Err(PortErrorKind::OutcomeUnknown), "the armed write");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the armed write ran the closure"
+        );
+        let line_2 = Receipt::new("line-2").expect("a receipt");
+        assert_eq!(hooked.lookup(&second), Ok(Some(line_2.clone())));
+        assert_eq!(hooked.deliver(&second, PAYLOADS[0]), Ok(line_2));
+        let line_3 = Receipt::new("line-3").expect("a receipt");
+        assert_eq!(hooked.deliver(&third, PAYLOADS[0]), Ok(line_3), "one write");
+        assert_eq!(held(&scratch.file, second.id), [PAYLOADS[0]]);
+        scratch.finish();
+    }
+}
