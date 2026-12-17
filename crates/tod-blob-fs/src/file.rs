@@ -239,9 +239,10 @@ impl FsBlobStore {
         }
         checked?;
         let close = saved.unwrap_or(false);
-        let log = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"));
-        let held = self.durability == Durability::Full && log.is_ok_and(|log| log.len() > 0);
-        if !held {
+        let deferred = self.durability == Durability::Full
+            && fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
+                .is_ok_and(|log| log.len() > 0);
+        if !deferred {
             connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, close)
                 .map_err(OpenError::engine(GUARD))?;
@@ -251,7 +252,7 @@ impl FsBlobStore {
             Compartment {
                 connection,
                 synced: false,
-                close: held.then_some(close),
+                close: deferred.then_some(close),
             },
         );
         Ok(())

@@ -92,18 +92,15 @@ impl FsBlobStore {
                     Ok(())
                 };
                 let step = step.and_then(|()| log.sync_all().map_err(failed));
-                let connection = &entry.connection;
-                let restore = |close| connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
-                let step = step.and_then(|()| {
-                    let restored = entry.close.map_or(Ok(false), restore);
-                    restored
-                        .map(drop)
-                        .map_err(|error| write_failure(EMPTY, &error, false))
-                });
                 if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
                     drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
                 }
                 step?;
+                if let Some(close) = entry.close {
+                    let connection = &entry.connection;
+                    let restored = connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
+                    restored.map_err(|error| write_failure(EMPTY, &error, false))?;
+                }
             }
             entry.synced = true;
         }
@@ -282,25 +279,32 @@ fn rewrite(
         }
         write_failure(EMPTY, &error, true)
     };
-    let (0, frames, _) = answer(connection, NOOP).map_err(engine)? else {
+    let (0, frames @ 0.., _) = answer(connection, NOOP).map_err(engine)? else {
         return Err(busy(EMPTY).usable());
     };
-    let page: i64 = connection
+    let page: u32 = connection
         .query_one("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(engine)?;
-    let (Ok(frames), Ok(page)) = (u64::try_from(frames), u64::try_from(page)) else {
-        return Err(busy(EMPTY).usable());
-    };
-    let end = frames.saturating_mul(page + 24).saturating_add(32);
+    let frame = u64::from(page) + 24;
+    let end = frames
+        .unsigned_abs()
+        .saturating_mul(frame)
+        .saturating_add(32);
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(engine)?;
-    let mut buffer = vec![0; usize::try_from(end).map_or(PIECE, |end| end.min(PIECE))];
-    let written = (0..end).step_by(PIECE).try_for_each(|at| {
-        let left = usize::try_from(end - at).map_or(PIECE, |left| left.min(PIECE));
-        let piece = &mut buffer[..left];
-        log.read_exact_at(piece, at)?;
-        log.write_all_at(piece, at)
+    if connection.is_autocommit() {
+        return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
+    }
+    let mut buffer = vec![0; PIECE];
+    let written = log.metadata().and_then(|found| {
+        let end = end.min(found.len());
+        (0..end).step_by(PIECE).try_for_each(|at| {
+            let left = usize::try_from(end - at).map_or(PIECE, |left| left.min(PIECE));
+            let piece = &mut buffer[..left];
+            log.read_exact_at(piece, at)?;
+            log.write_all_at(piece, at)
+        })
     });
     let written = written.and_then(|()| log.sync_all()).map_err(failed);
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
