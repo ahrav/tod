@@ -1,6 +1,7 @@
 //! Each host process steps one worker over the five adapters of a single root.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,9 @@ pub const OPEN_SPOOL: i32 = 21;
 pub const OPEN_DESTINATION: i32 = 22;
 pub const OPEN_RUNNER: i32 = 23;
 pub const TIMED_OUT: i32 = 3;
+const PRODUCE_ONCE: &str = "TOD_WHOLE_PRODUCE_ONCE";
+const PRODUCED: &str = "produced.log";
+const TIDY_ANY: &str = "TOD_WHOLE_TIDY_ANY";
 
 fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|text| text.parse().ok())
@@ -99,6 +103,14 @@ fn produce(
     let mut pointed = crate::replace::after().map(|_| crate::replace::Producer::new(root));
     let kind = EventKind::new("answer").expect("a label");
     let mut served = BTreeSet::new();
+    let once = std::env::var_os(PRODUCE_ONCE).is_some();
+    if once {
+        let text = std::fs::read_to_string(root.join(PRODUCED)).unwrap_or_default();
+        served.extend(
+            text.lines()
+                .filter_map(|line| line.parse::<CorrelationId>().ok()),
+        );
+    }
     let jobs = FileSandbox::new(root);
     let lasts = Duration::from_millis(number(JOB_MS).unwrap_or(0));
     let mut seen: BTreeMap<CorrelationId, Instant> = BTreeMap::new();
@@ -150,6 +162,13 @@ fn produce(
             };
             if appended.is_err() {
                 served.remove(&correlation);
+            } else if once {
+                let mut options = std::fs::OpenOptions::new();
+                options.create(true).append(true);
+                let mut log = options
+                    .open(root.join(PRODUCED))
+                    .expect("the producer's log opens");
+                writeln!(log, "{correlation}").expect("the producer's log takes a line");
             }
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -403,6 +422,7 @@ fn step(
     let stay = number(STAY_MS).map(Duration::from_millis);
     let tidies = std::env::var(crate::replace::TIDY)
         .is_ok_and(|rule| rule == "always" || rule == "carry" || rule == "refuse");
+    let tidies_any = std::env::var_os(TIDY_ANY).is_some();
     let mut settled_at = None;
     loop {
         let began = Instant::now();
@@ -454,7 +474,7 @@ fn step(
             steps.sites().pass("replace.move:after");
         }
         if tidies
-            && seeking
+            && (seeking || tidies_any)
             && let Some(steps) = steps.as_deref_mut()
         {
             steps.tidy(records);

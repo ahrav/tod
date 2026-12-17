@@ -8,7 +8,7 @@
 //! newer one. The kernel's spool is the oldest listed spool whose `acked` differs from its `last`, and the
 //! newest where each older spool is drained.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{Record, RecordStore};
-use tod_core::records::{DeliveryId, Key, Position, SourceId};
+use tod_core::records::{DeliveryId, DeliveryKey, Key, Position, SourceId};
 use tod_intake_spool::{IntakeSpool, OpenError};
 use tod_store_sqlite::system_clock;
 
@@ -62,6 +62,12 @@ const STALL_FREE: &str = "TOD_WHOLE_STALL_FREE";
 /// `TOD_WHOLE_WIDTH` overrides the replace sweep's worker count, with a minimum of 1.
 const WIDTH: &str = "TOD_WHOLE_WIDTH";
 const FIRST_LIMIT_MS: &str = "TOD_WHOLE_FIRST_LIMIT_MS";
+const SAMPLE_MS: &str = "TOD_WHOLE_SAMPLE_MS";
+const COPIES_TIMES: &str = "TOD_WHOLE_COPIES_TIMES";
+const LOOP: &str = "TOD_WHOLE_LOOP";
+const LOOP_MS: &str = "TOD_WHOLE_LOOP_MS";
+const SAMPLES: &str = "samples.log";
+const CARRY_LOOKS: &str = "TOD_WHOLE_CARRY_LOOKS";
 pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
 const FEEDER: &str = "TOD_WHOLE_FEEDER";
@@ -177,6 +183,29 @@ fn log_carried(root: &Path, source: &SourceId, newest: &str, at: Position, arriv
     }
 }
 
+/// `unread` collects the delivery keys of `source` that the listed spools hold at positions greater than both the
+/// stored cursor and the spool's acknowledged position.
+fn unread(root: &Path, source: &SourceId, records: &dyn RecordStore) -> BTreeSet<DeliveryKey> {
+    let mut keys = BTreeSet::new();
+    let Some(cursor) = cursor_at(records, source) else {
+        return keys;
+    };
+    for name in chain(root) {
+        let Ok(spool) = IntakeSpool::open(&root.join(&name)) else {
+            continue;
+        };
+        let mut after = cursor;
+        while let Ok(batch) = spool.read(source, after, 64) {
+            if batch.arrivals().is_empty() {
+                break;
+            }
+            keys.extend(batch.arrivals().iter().map(|arrival| arrival.key().clone()));
+            after = batch.position();
+        }
+    }
+    keys
+}
+
 /// `carry` returns true if `spool.ack` succeeds for any named source.
 fn carry(
     root: &Path,
@@ -223,11 +252,22 @@ fn carry(
             continue;
         }
         let mut producer = Producer::new(root);
-        let mut carried = 0;
+        let looks = std::env::var_os(CARRY_LOOKS).is_some() && !without.is_empty();
+        let ahead = if looks {
+            unread(root, &source, records)
+        } else {
+            BTreeSet::new()
+        };
+        let (mut carried, mut stood, mut answers) = (0, 0, 0);
         for arrival in without {
+            if ahead.contains(arrival.key()) {
+                stood += 1;
+                continue;
+            }
             match producer.append(&source, arrival) {
                 Ok((newest, at)) => {
                     carried += 1;
+                    answers += usize::from(arrival.correlation_id().is_some());
                     log_carried(root, &source, &newest, at, arrival);
                     sites.pass("carry.append:after");
                 }
@@ -248,7 +288,8 @@ fn carry(
         }
         sites.pass("carry.ack:after");
         eprintln!(
-            "host: {name} of {}: {} deliveries checked, {carried} had no event and went to the newest spool",
+            "host: {name} of {}: {} deliveries checked, {carried} had no event and went to the newest spool, \
+             {answers} of them completions, {stood} had no event and stood unread ahead of the cursor",
             source.as_str(),
             batch.arrivals().len()
         );
@@ -775,22 +816,89 @@ fn log_gaps(root: &Path) -> Vec<usize> {
     gaps
 }
 
-fn spools_now(root: &Path) -> String {
+fn spools_of(root: &Path, of: &[SourceId]) -> String {
     let unfed = SourceId::new("whole-unfed").expect("a source name");
     let mut told = Vec::new();
     for name in chain(root) {
         let line = match IntakeSpool::open(&root.join(&name)) {
             Ok(spool) => {
                 let base = spool.acked(&unfed).map_or(0, Position::get);
-                let acked = spool.acked(&source()).map(|at| at.get() - base);
-                let last = spool.last(&source()).map(|at| at.get() - base);
-                format!("{name}:{acked:?}/{last:?}")
+                let each = of.iter().map(|source| {
+                    let acked = spool.acked(source).map(|at| at.get() - base);
+                    let last = spool.last(source).map(|at| at.get() - base);
+                    format!("{acked:?}/{last:?}")
+                });
+                format!("{name}:{}", each.collect::<Vec<_>>().join("+"))
             }
             Err(error) => format!("{name}:{error:?}"),
         };
         told.push(line);
     }
     told.join(" ")
+}
+
+fn sample(root: &Path, every: Duration, done: &std::sync::atomic::AtomicBool) {
+    let started = Instant::now();
+    let mut log = File::create(root.join(SAMPLES)).expect("the samples' file");
+    while !done.load(Ordering::Relaxed) {
+        let line = spools_of(root, &sources());
+        writeln!(log, "{} {line}", started.elapsed().as_millis())
+            .expect("the samples' file takes a line");
+        std::thread::sleep(every);
+    }
+}
+
+fn carries(root: &Path) -> Vec<String> {
+    let mut told = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("host-") || !name.ends_with(".err") {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+        let copies = text.lines().filter_map(|line| {
+            let rest = line.split(" deliveries checked, ").nth(1)?;
+            rest.split(' ').next()?.parse::<usize>().ok()
+        });
+        let copies: Vec<usize> = copies.collect();
+        let full = |line: &&str| line.contains(tod_intake_spool::LOG_FULL);
+        let refused = text.lines().filter(full).count();
+        if !copies.is_empty() || refused > 0 {
+            let sum: usize = copies.iter().sum();
+            told.push(format!(
+                "{name} rounds={} copies={sum} {copies:?} refused={refused}",
+                copies.len()
+            ));
+        }
+    }
+    told.sort();
+    told
+}
+
+fn halt_spool<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    root: &'env Path,
+    shape: Shape,
+    halt: Duration,
+) -> (usize, std::thread::ScopedJoinHandle<'scope, String>) {
+    let name = std::env::var(crate::halt::HALT_SPOOL).unwrap_or_else(|_| SPOOL.to_owned());
+    let primer = crate::halt::prime(&root.join(&name));
+    let pin = crate::halt::hold(root, shape, &name);
+    drop(primer);
+    crate::halt::lengthen(root, &name);
+    let tries = pin.tries;
+    let reader = scope.spawn(move || {
+        std::thread::sleep(halt / 2);
+        let told = format!(
+            "at half time: spools acked/last {}; {}",
+            spools_of(root, &sources()),
+            crate::operator(root, "status", None)
+        );
+        std::thread::sleep(halt / 2);
+        pin.release();
+        told
+    });
+    (tries, reader)
 }
 
 fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
@@ -800,9 +908,11 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let later = (halt.is_some() && std::env::var_os(crate::halt::HALT_LATER).is_some())
         || std::env::var_os(NAMED_LATER).is_some();
     let first = [Cut::Named("replace.point:after")];
+    let first_alone =
+        std::env::var_os(NAMED_FIRST).is_some() || std::env::var_os(EARLY_FIRST).is_some();
     let planned: Vec<&Cut> = match halt {
-        Some(_) => first.iter().chain(cuts).collect(),
-        None => cuts.iter().collect(),
+        Some(_) if !first_alone => first.iter().chain(cuts).collect(),
+        _ => cuts.iter().collect(),
     };
     let err = File::create(root.join("feed.err")).expect("the feeder's log");
     let mut feeder = crate::role(&root, "feed", shape)
@@ -819,9 +929,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let gap = Duration::from_millis(crate::number(GAP_MS).unwrap_or(300) as u64);
     let pair = std::env::var_os(PAIR).is_some();
     let (mut hosts, mut killed_at) = (Vec::<HostEnd>::new(), Vec::new());
-    let first_alone =
-        std::env::var_os(NAMED_FIRST).is_some() || std::env::var_os(EARLY_FIRST).is_some();
-    let mut behind_first = None;
+    let (mut behind_first, mut left) = (None, None);
     if first_alone {
         let mut none = (None, Vec::new());
         let limit = crate::number(FIRST_LIMIT_MS).map(|millis| millis as u64);
@@ -835,6 +943,10 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         ));
         let before = crate::report(&root, shape);
         let differing = crate::differences(&before, &shape.settled());
+        left = before.iter().find_map(|line| {
+            let count = line.split("unread=Ok(").nth(1)?;
+            count.split(')').next()?.parse::<usize>().ok()
+        });
         let status = crate::operator(&root, "status", None);
         let mut told = format!("~ behind the first host: differs {differing:?}; {status}");
         if std::env::var_os(LATE_FEED).is_some() {
@@ -854,8 +966,14 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     }
     let last = [Cut::None];
     let (mut stops, mut halted) = (None, None);
+    let sampled = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let root = &root;
+        if let Some(every) = crate::number(SAMPLE_MS) {
+            let every = Duration::from_millis(every as u64);
+            let sampled = &sampled;
+            scope.spawn(move || sample(root, every, sampled));
+        }
         let peer = pair.then(|| {
             scope.spawn(move || {
                 let mut none = (None, Vec::new());
@@ -863,6 +981,11 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             })
         });
         let mut reader = None;
+        if let (true, Some(halt)) = (first_alone, halt) {
+            let (tries, held) = halt_spool(scope, root, shape, halt);
+            stops = Some(tries);
+            reader = Some(held);
+        }
         for (nth, cut) in planned.iter().copied().chain(&last).enumerate() {
             let tag = format!("{nth}");
             let mut beside = (None, Vec::new());
@@ -876,23 +999,10 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             }
             let passed = crate::lines_of(&root.join(SITE_LOG));
             killed_at.push(announced.unwrap_or_else(|| passed.last().cloned().unwrap_or_default()));
-            if let (0, Some(halt)) = (nth, halt) {
-                let primer = crate::halt::prime(&root.join(SPOOL));
-                let pin = crate::halt::hold(root, shape, SPOOL);
-                drop(primer);
-                crate::halt::lengthen(root, SPOOL);
-                stops = Some(pin.tries);
-                reader = Some(scope.spawn(move || {
-                    std::thread::sleep(halt / 2);
-                    let told = format!(
-                        "at half time: spools acked/last {}; {}",
-                        spools_now(root),
-                        crate::operator(root, "status", None)
-                    );
-                    std::thread::sleep(halt / 2);
-                    pin.release();
-                    told
-                }));
+            if let (0, false, Some(halt)) = (nth, first_alone, halt) {
+                let (tries, held) = halt_spool(scope, root, shape, halt);
+                stops = Some(tries);
+                reader = Some(held);
             }
             std::thread::sleep(gap);
         }
@@ -900,6 +1010,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             hosts.push(peer.join().expect("the peer host's thread ends"));
         }
         halted = reader.map(|reader| reader.join().expect("the reader's thread ends"));
+        sampled.store(true, Ordering::Relaxed);
     });
     let fed = feeder.wait().expect("the feeder is collected");
     let fed = match second {
@@ -948,9 +1059,32 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     if orphans > 0 {
         differing.insert(0, format!("{orphans} peers stand"));
     }
-    let noted = |line: &&String| line.starts_with("~ spools") || line.starts_with("~ late");
+    let stored: usize = sources()
+        .iter()
+        .filter_map(|source| facts(&root, source, Position::START).ok())
+        .map(|facts| facts.appended)
+        .sum();
+    let copies = stored.saturating_sub(crate::goals());
+    if !crate::waits()
+        && let (Some(times), Some(left)) = (crate::number(COPIES_TIMES), left)
+        && copies > times * left
+    {
+        let told = format!("{copies} appends above the goals for {left} stranded deliveries");
+        differing.insert(0, told);
+    }
+    let noted = |line: &&String| {
+        let waited = crate::waits() && line.starts_with("~ waits");
+        waited || line.starts_with("~ spools") || line.starts_with("~ late")
+    };
     let mut notes: Vec<String> = report.iter().filter(noted).cloned().collect();
     notes.extend(behind_first);
+    let carried = carries(&root);
+    if !carried.is_empty() {
+        notes.push(format!(
+            "~ carries: {stored} appends stored for {} goals; {carried:?}",
+            crate::goals()
+        ));
+    }
     if let (Some(stops), Some(told)) = (stops, halted) {
         let (by_hosts, by_feeder) = crate::halt::refused(&root);
         notes.push(format!(
@@ -1068,6 +1202,12 @@ pub fn sweep(shape: Shape) {
                     cuts.push((name, vec![Cut::Named(earlier), Cut::Named(later)]));
                 }
             }
+        }
+    }
+    if has("loop") {
+        let after = Duration::from_millis(crate::number(LOOP_MS).unwrap_or(4_000) as u64);
+        for kills in 1..=crate::number(LOOP).unwrap_or(4) {
+            cuts.push((format!("loop-{kills}"), vec![Cut::After(after); kills]));
         }
     }
     if has("timed") {

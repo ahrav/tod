@@ -45,6 +45,7 @@ pub const CLAIM_WOKEN: &str = "TOD_WHOLE_CLAIM_WOKEN";
 pub const FEED: &str = "TOD_WHOLE_FEED";
 pub const STALE_MS: &str = "TOD_WHOLE_STALE_MS";
 pub const NAP_MS: &str = "TOD_WHOLE_NAP_MS";
+const NAP_HOST_MS: &str = "TOD_WHOLE_NAP_HOST_MS";
 pub const KILL_NAME: &str = "TOD_WHOLE_KILL_NAME";
 pub const CAP: &str = "TOD_WHOLE_CAP";
 pub const REFUSE_SPEND: &str = "TOD_WHOLE_REFUSE_SPEND";
@@ -435,6 +436,11 @@ fn run_host_with(
     }
     if tag == "first" && std::env::var_os(replace::EARLY_FIRST).is_some() {
         command.env(replace::MOVE, "early");
+    }
+    if tag == "0"
+        && let Some(nap) = number(NAP_HOST_MS)
+    {
+        command.env(NAP_MS, nap.to_string());
     }
     if let Some(limit_ms) = limit_ms {
         command.env(LIMIT_MS, limit_ms.to_string());

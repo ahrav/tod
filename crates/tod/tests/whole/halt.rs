@@ -17,6 +17,7 @@ use crate::{SPOOL, Shape, source};
 pub const PIN_SPOOL: &str = "TOD_WHOLE_PIN_SPOOL";
 pub const HALT_MS: &str = "TOD_WHOLE_HALT_MS";
 pub const HALT_LATER: &str = "TOD_WHOLE_HALT_LATER";
+pub const HALT_SPOOL: &str = "TOD_WHOLE_HALT_SPOOL";
 const STOP_FILE: &str = "pin.stop";
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const UNDER: u64 = 100;

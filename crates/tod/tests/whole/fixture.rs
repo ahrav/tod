@@ -145,6 +145,7 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut spends, mut holds, mut settled, mut reserved) = (0, 0, 0_u64, 0_u64);
     let (mut labels, mut traced, mut faulted) = (std::collections::BTreeMap::new(), 0_u64, 0_u64);
     let (mut wait_ids, mut wait_lines) = (Vec::new(), Vec::new());
+    let (mut wait_states, mut completions) = ([0_usize; 4], Vec::new());
     let now = store.now().map_or(0, |now| now.as_millis());
     let all = sources();
     let mut logs: Vec<Vec<DeliveryKey>> = vec![Vec::new(); all.len()];
@@ -179,6 +180,9 @@ pub fn report(root: &Path) -> Vec<String> {
                 let blob = opened.blobs.get(event.compartment, &event.payload_hash);
                 event_blob &= matches!(blob, Ok(Some(_)));
                 owners.push((event.delivery_id.key().clone(), event.task));
+                if let Some(correlation) = event.correlation_id {
+                    completions.push((correlation, event.task));
+                }
             }
             Record::Operation(operation) => {
                 operations += 1;
@@ -197,6 +201,13 @@ pub fn report(root: &Path) -> Vec<String> {
                     pushed.push(completion_key(wait.correlation_id));
                 }
                 wait_ids.push((wait.correlation_id, wait.task));
+                let state = match wait.state {
+                    WaitState::Open => 0,
+                    WaitState::Completed => 1,
+                    WaitState::TimedOut => 2,
+                    WaitState::Cancelled => 3,
+                };
+                wait_states[state] += 1;
                 wait_lines.push(format!(
                     "{:?} deadline in {} ms",
                     wait.state,
@@ -332,6 +343,22 @@ pub fn report(root: &Path) -> Vec<String> {
             violations(&check_end(&snapshot, &expected))
         ),
         format!("~ tokens={tokens:?} traces={traces} appended={appended}"),
+        format!(
+            "~ waits open={} completed={} timed_out={} cancelled={}; completions {} of {} bound to their \
+             wait's task",
+            wait_states[0],
+            wait_states[1],
+            wait_states[2],
+            wait_states[3],
+            completions
+                .iter()
+                .filter(|(correlation, task)| {
+                    let held = wait_ids.iter().find(|(wait, _)| wait == correlation);
+                    held.is_some_and(|(_, of)| Some(*of) == *task)
+                })
+                .count(),
+            completions.len()
+        ),
         format!("~ tasks={}", ids.join(",")),
     ];
     lines.extend(notes);
