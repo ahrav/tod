@@ -2883,6 +2883,18 @@ fn the_name_of_a_compartments_file_is_taken_and_an_engine_files_name_beside_it_i
             assert!(!crate::is_compartment_file(&engine), "{engine:?}");
         }
     }
+    let digits = "0123456789abcdef".repeat(2);
+    let refused = [
+        format!("{}.db", &digits[1..]),
+        format!("{digits}0.db"),
+        format!("A{}.db", &digits[1..]),
+        format!("g{}.db", &digits[1..]),
+        ".new-1-0.db".to_owned(),
+        ".db".to_owned(),
+    ];
+    for name in refused {
+        assert!(!crate::is_compartment_file(name.as_ref()), "{name}");
+    }
     drop(store);
     dir.finish();
 }

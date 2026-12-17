@@ -58,8 +58,9 @@ struct Case {
 
 impl Case {
     fn new(name: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        let scratch = Scratch::new(root, &format!("parts-{name}")).expect("a new case directory");
+        let root =
+            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch base resolves");
+        let scratch = Scratch::new(&root, &format!("parts-{name}")).expect("a new case directory");
         Self { scratch }
     }
 
@@ -161,18 +162,7 @@ fn seeded(seed: u64) -> (u128, u128) {
 }
 
 fn set_up_seeded(case: &Case, seed: u64, stops: &Stops) -> Result<Opened, Reason> {
-    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
-    let entropy = InMemoryEntropy::new(seed);
-    let publish = BTreeSet::new();
-    let store = store_clock(START);
-    setup::set_up(
-        &case.layout(),
-        &store,
-        &publish,
-        (&clock, &entropy),
-        stops,
-        fns(),
-    )
+    set_up_from(case, START, seed, fns(), stops)
 }
 
 fn set_up(case: &Case, stops: &Stops) -> Result<Opened, Reason> {
@@ -180,8 +170,18 @@ fn set_up(case: &Case, stops: &Stops) -> Result<Opened, Reason> {
 }
 
 fn set_up_with(case: &Case, store: u64, fns: HostFns, stops: &Stops) -> Result<Opened, Reason> {
+    set_up_from(case, store, SEED, fns, stops)
+}
+
+fn set_up_from(
+    case: &Case,
+    store: u64,
+    seed: u64,
+    fns: HostFns,
+    stops: &Stops,
+) -> Result<Opened, Reason> {
     let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
-    let entropy = case.entropy();
+    let entropy = InMemoryEntropy::new(seed);
     let publish = BTreeSet::new();
     setup::set_up(
         &case.layout(),
@@ -1111,7 +1111,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         a_second_name_of_a_main_file_is_refused("setup-spool-name", SPOOL_MAIN, RECORDS_MAIN);
     }
 
-    fn spool_index(case: &Case) -> PathBuf {
+    pub(super) fn spool_index(case: &Case) -> PathBuf {
         let name = format!("{}-shm", tod_intake_spool::FILE_NAME);
         case.data().join("spool").join(name)
     }
@@ -2529,8 +2529,9 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
 }
 
 mod the_host_reads {
+    #[cfg(target_os = "linux")]
     use super::*;
-    use tod::serve::host::{self, mask, mount_type};
+    use tod::serve::host::{mask, mount_type};
 
     fn dev(major: u64, minor: u64) -> u64 {
         ((major & 0xffff_f000) << 32)
@@ -2581,15 +2582,27 @@ mod the_host_reads {
             (String::new(), None, "an empty table"),
         ];
         for (table, kind, row) in &rows {
-            assert_eq!(mount_type(table, dev(259, 1)), *kind, "{row}");
+            let answer = mount_type(table.as_bytes(), dev(259, 1));
+            assert_eq!(answer.as_deref(), *kind, "{row}");
         }
+        let mut raw = b"30 1 8:1 /media/\xff\xfe /media rw - vfat /dev/sdb1 rw\n".to_vec();
+        raw.extend_from_slice(xfs.as_bytes());
+        let answer = mount_type(&raw, dev(259, 1));
+        assert_eq!(answer.as_deref(), Some("xfs"), "no UTF-8 on another line");
+        let damaged = b"29 1 259:1 / /srv/tod rw - x\xfffs /dev/x rw";
+        let answer = mount_type(damaged, dev(259, 1));
+        assert_ne!(answer.as_deref(), Some("xfs"), "a type of no UTF-8");
         let wide = line("4100:70000", " - xfs /dev/wide rw");
         assert_eq!(
-            mount_type(&wide, dev(4100, 70_000)),
+            mount_type(wide.as_bytes(), dev(4100, 70_000)).as_deref(),
             Some("xfs"),
             "wide numbers"
         );
-        assert_eq!(mount_type(&wide, dev(4, 112)), None, "the low bits alone");
+        assert_eq!(
+            mount_type(wide.as_bytes(), dev(4, 112)),
+            None,
+            "the low bits alone"
+        );
     }
 
     #[test]
@@ -2603,16 +2616,19 @@ mod the_host_reads {
             ("0100", 0o100),
         ];
         for (value, answer) in read {
-            assert_eq!(mask(&status(value)), Some(answer), "{value}");
+            assert_eq!(mask(status(value).as_bytes()), Some(answer), "{value}");
         }
-        for value in ["", "0x22", "0089", "22 7", "-022"] {
-            assert_eq!(mask(&status(value)), None, "{value:?}");
+        for value in ["", "0x22", "0089", "22 7", "-022", "+022"] {
+            assert_eq!(mask(status(value).as_bytes()), None, "{value:?}");
         }
         assert_eq!(
-            mask("Name:\ttod\nState:\tR (running)\n"),
+            mask(b"Name:\ttod\nState:\tR (running)\n"),
             None,
             "no Umask line"
         );
+        let named = b"Name:\t\xff\xfe\nUmask:\t0022\nState:\tR (running)\n";
+        assert_eq!(mask(named), Some(0o022), "a name of no UTF-8");
+        assert_eq!(mask(b"Umask:\t0\xff22\n"), None, "a value of no UTF-8");
     }
 
     #[cfg(target_os = "linux")]
@@ -2626,8 +2642,43 @@ mod the_host_reads {
         assert!(mask.is_some(), "the mask reads");
         let proc = Path::new("/proc");
         assert_eq!((system.file_system)(proc).as_deref(), Some("proc"));
-        assert_eq!(host::file_system(proc).as_deref(), Some("proc"));
+        let link = case.dir().join("link");
+        symlink(proc, &link).expect("a link to a directory");
+        assert_eq!((system.file_system)(&link), None, "a link to a directory");
+        fs::remove_file(&link).expect("the link is removed");
+        let dir = fs::File::open(case.dir()).expect("the scratch directory opens");
+        (system.sync)(&dir).expect("a directory syncs");
+        let (read, _write) = std::io::pipe().expect("a pipe");
+        let pipe = fs::File::from(std::os::fd::OwnedFd::from(read));
+        assert!((system.sync)(&pipe).is_err(), "a pipe refuses a sync");
         case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    const MASKED: &str = "serve-parts-host-mask-child";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hosts_own_mask_read_answers_the_mask_that_a_shell_sets() {
+        const CASE: &str =
+            "the_host_reads::the_hosts_own_mask_read_answers_the_mask_that_a_shell_sets";
+        if std::env::args().any(|arg| arg == MASKED) {
+            println!("{MASKED} {:?}", (HostFns::system().umask)());
+            return;
+        }
+        for mask in [0o022, 0o277] {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "umask \"$1\" && shift && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .arg(format!("{mask:04o}"))
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", MASKED])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{mask:o}: {out}");
+            let line = format!("{MASKED} Some({mask})\n");
+            assert!(out.contains(&line), "{mask:o}: {out}");
+        }
     }
 }
 
@@ -2778,7 +2829,12 @@ mod the_file_system_at_the_set_up {
             assert_eq!(refused, Some(reason), "{}", dir.display());
             assert_eq!(asks, unheld(&dirs[..=at]), "{}", dir.display());
             let (opened, asks) = set_up_asked(&case);
-            drop(opened.expect("the control opens"));
+            let opened = opened.expect("the control opens");
+            assert!(
+                sv_05_setup_acts_by_what_it_finds::under(&case.tod()) > 0,
+                "the opened parts hold descriptors"
+            );
+            drop(opened);
             assert_eq!(asks, unheld(&dirs), "a later start asks four times");
         }
         let (refused, _) = answering(&case, &case.data(), None);
@@ -2791,9 +2847,8 @@ mod the_compartment_files_at_the_reopen {
     use super::*;
 
     fn file_of(case: &Case, scope: ScopeId) -> PathBuf {
-        let bytes = CompartmentId::of(scope).scope().to_bytes();
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        case.data().join("blobs").join(hex + ".db")
+        let name = format!("{scope}.db");
+        case.data().join("blobs").join(name)
     }
 
     fn refused_ahead_of_every_open(case: &Case, row: &str) {
@@ -2816,8 +2871,7 @@ mod the_compartment_files_at_the_reopen {
         fs::rename(&registered, &away).expect("the file moves");
         symlink(&away, &registered).expect("a link at the compartment's name");
         refused_ahead_of_every_open(&case, "a link to a regular file");
-        let index = format!("{}-shm", tod_intake_spool::FILE_NAME);
-        let index = case.data().join("spool").join(index);
+        let index = sv_05_setup_acts_by_what_it_finds::spool_index(&case);
         DirBuilder::new()
             .mode(0o700)
             .create(&index)
@@ -2846,6 +2900,17 @@ mod the_compartment_files_at_the_reopen {
         refused_ahead_of_every_open(&case, "a directory");
         fs::remove_dir(&second).expect("the directory is removed");
         drop(set_up(&case, &no_stops()).expect("the untouched root opens"));
+        let private = case.data().join("blobs").join(".new-1-0.db");
+        fs::hard_link(&registered, &private).expect("a builder's private name");
+        let named = (identity(&registered), identity(&private));
+        assert_eq!(named.0, named.1, "one file under two names");
+        drop(set_up(&case, &no_stops()).expect("a second name is not read"));
+        assert_eq!(
+            (identity(&registered), identity(&private)),
+            named,
+            "both names stay"
+        );
+        fs::remove_file(&private).expect("the private name is removed");
         case.finish(&[], &[]);
     }
 }
@@ -2858,6 +2923,7 @@ mod the_set_ups_syncs {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Seen {
         Synced((u64, u64), usize),
+        Asked(PathBuf),
         Stop(&'static str),
     }
 
@@ -2872,6 +2938,11 @@ mod the_set_ups_syncs {
         let seen = Seen::Synced((found.dev(), found.ino()), held);
         SEEN.with_borrow_mut(|log| log.push(seen));
         file.sync_all()
+    }
+
+    fn asked(dir: &Path) -> Option<String> {
+        SEEN.with_borrow_mut(|log| log.push(Seen::Asked(dir.to_path_buf())));
+        Some(XFS.to_owned())
     }
 
     const fn named(stop: Stop<'_>) -> &'static str {
@@ -2895,6 +2966,7 @@ mod the_set_ups_syncs {
             Arc::new(|stop| SEEN.with_borrow_mut(|log| log.push(Seen::Stop(named(stop)))));
         let fns = HostFns {
             sync: logged,
+            file_system: asked,
             ..fns()
         };
         let opened = set_up_with(case, START, fns, &stops).expect("the set-up builds or opens");
@@ -2908,7 +2980,15 @@ mod the_set_ups_syncs {
         let (opened, seen) = logged_set_up(&case);
         let data = case.data();
         let stop = Seen::Stop;
-        let expected = vec![
+        let asks = [
+            data.clone(),
+            data.join("records"),
+            data.join("blobs"),
+            data.join("spool"),
+        ]
+        .map(Seen::Asked);
+        let expected = [
+            Seen::Asked(case.tod()),
             stop("staging"),
             Seen::Synced(identity(&data.join("sink.jsonl")), 0),
             Seen::Synced(identity(&data), 0),
@@ -2921,18 +3001,15 @@ mod the_set_ups_syncs {
             stop("renamed"),
             Seen::Synced(identity(&case.tod()), 0),
         ];
-        assert_eq!(seen, expected);
+        assert_eq!(seen, [&expected[..], &asks[..]].concat());
         assert!(
             sv_05_setup_acts_by_what_it_finds::under(&data) > 0,
             "the control: the opened parts hold descriptors under data"
         );
         drop(opened);
         let (opened, seen) = logged_set_up(&case);
-        assert_eq!(
-            seen,
-            [Seen::Synced(identity(&case.tod()), 0)],
-            "a later start"
-        );
+        let synced = [Seen::Synced(identity(&case.tod()), 0)];
+        assert_eq!(seen, [&synced[..], &asks[..]].concat(), "a later start");
         drop(opened);
         case.finish(&[], &[]);
     }

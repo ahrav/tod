@@ -3717,13 +3717,19 @@ mod the_set_ups_syncs_at_the_entry {
             .collect()
     }
 
-    fn tree(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
-        let mut found = Vec::new();
-        support::files_under(dir, &mut found);
-        let mut tree: Vec<_> = found
-            .into_iter()
-            .map(|path| (path.clone(), support::inode(&path)))
-            .collect();
+    fn tree(dir: &Path) -> Vec<(std::path::PathBuf, Identity)> {
+        let mut tree = vec![(dir.to_path_buf(), identity(dir))];
+        let mut at = 0;
+        while let Some((path, _)) = tree.get(at).cloned() {
+            at += 1;
+            if std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir()) {
+                for entry in std::fs::read_dir(&path).expect("a listing") {
+                    let path = entry.expect("an entry").path();
+                    let named = identity(&path);
+                    tree.push((path, named));
+                }
+            }
+        }
         tree.sort();
         tree
     }

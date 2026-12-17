@@ -155,21 +155,20 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     Ok(std::path::absolute(path)?.components().collect())
 }
 
-pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
+pub(crate) fn make_private_root(root: &Path) -> io::Result<Metadata> {
     let uid = run_user()?;
     match DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => _ = restore_private(root, uid, |dir, mode| fs::set_permissions(dir, mode))?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    check_private_root(root).map(drop)
+    check_private_root(root)
 }
 
 #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
 pub(crate) fn make_owned_dir(dir: &Path, uid: u32) -> io::Result<()> {
     let dir = resolve(dir)?;
-    make_private_root(&dir)?;
-    let found = fs::symlink_metadata(&dir)?;
+    let found = make_private_root(&dir)?;
     if found.uid() != uid || found.mode() & 0o077 != 0 {
         return Err(ErrorKind::PermissionDenied.into());
     }
@@ -446,12 +445,18 @@ mod tests {
     #[test]
     fn a_standing_directory_with_a_bit_for_a_group_or_others_is_refused_and_kept() {
         let rows = [
-            (0o750, false),
-            (0o705, false),
-            (0o755, false),
-            (0o055, false),
+            (0o750, Some(ErrorKind::PermissionDenied), 0o750),
+            (0o705, Some(ErrorKind::PermissionDenied), 0o705),
+            (0o755, Some(ErrorKind::PermissionDenied), 0o755),
+            (0o740, Some(ErrorKind::PermissionDenied), 0o740),
+            (0o710, Some(ErrorKind::PermissionDenied), 0o710),
+            (0o704, Some(ErrorKind::PermissionDenied), 0o704),
+            (0o701, Some(ErrorKind::PermissionDenied), 0o701),
+            (0o055, Some(ErrorKind::PermissionDenied), 0o055),
+            (0o700, None, 0o700),
+            (0o500, None, 0o700),
         ];
-        for (standing, kept) in rows.into_iter().chain([(0o700, true), (0o500, true)]) {
+        for (standing, refused, left) in rows {
             let case = scratch("opened");
             let dir = case.path().join("var");
             DirBuilder::new()
@@ -461,13 +466,8 @@ mod tests {
             fs::set_permissions(&dir, Permissions::from_mode(standing)).expect("a mode");
             let uid = super::run_user().expect("the run's user");
             let answer = super::make_owned_dir(&dir, uid).map_err(|error| error.kind());
-            let refused = (!kept).then_some(ErrorKind::PermissionDenied);
             assert_eq!(answer.err(), refused, "{standing:o}");
-            assert_eq!(
-                mode(&dir),
-                if kept { 0o700 } else { standing },
-                "{standing:o}"
-            );
+            assert_eq!(mode(&dir), left, "{standing:o}");
             fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
             case.remove(&[], &[dir, case.path().to_path_buf()])
                 .expect("the case's names are removed");

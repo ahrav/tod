@@ -139,9 +139,10 @@ fn private(path: &Path, dir: bool, uid: u32) -> bool {
 
 fn compartments(blobs: &Path, uid: u32) -> bool {
     let judged = |entry: fs::DirEntry| {
-        let found = fs::symlink_metadata(entry.path());
         !tod_blob_fs::is_compartment_file(&entry.file_name())
-            || found.is_ok_and(|found| found.is_file() && found.uid() == uid)
+            || entry
+                .metadata()
+                .is_ok_and(|found| found.is_file() && found.uid() == uid)
     };
     fs::read_dir(blobs).is_ok_and(|mut listing| listing.all(|entry| entry.is_ok_and(judged)))
 }
@@ -287,6 +288,13 @@ mod tests {
             fs::write(name, "x").expect("a file");
         }
         let uid = stores::run_user().expect("the run's user");
+        let other = blobs.join(".new-1-0.db");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&other)
+            .expect("a directory");
+        assert!(compartments(&blobs, uid), "a directory at another name");
+        fs::remove_dir(&other).expect("the directory is removed");
         assert!(compartments(&blobs, uid));
         assert!(!compartments(&blobs, uid + 1), "another owner");
         fs::remove_file(&file).expect("the compartment's file is removed");
