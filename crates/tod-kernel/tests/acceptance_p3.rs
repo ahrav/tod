@@ -645,8 +645,8 @@ impl Parker {
         row
     }
 
-    /// `parks_pending` checks that `park` sets `state` to `Pending`, clears `woken`, and preserves every other
-    /// task field.
+    /// `parks_pending` checks that `park` sets `state` to `Pending`, clears `woken`, stores `grants_since_step` as
+    /// 0, as every committed step does, and preserves every other task field.
     #[track_caller]
     fn parks_pending(&self, kernel: &Kernel, lease: &Lease, park: Step, run: &str) {
         let before = self.task();
@@ -655,6 +655,7 @@ impl Parker {
         let woke = Task {
             state: TaskState::Pending,
             woken: false,
+            grants_since_step: 0,
             ..before
         };
         assert_eq!(self.task(), woke, "{run}: the parked task");
@@ -1714,8 +1715,14 @@ mod acceptance {
             back.task.lease_expires_at = second.task.lease_expires_at;
             back.task.fencing_token = second.task.fencing_token;
             assert_eq!(
+                back.task.grants_since_step,
+                second.task.grants_since_step + 1,
+                "{run}: the takeover's grant raises the count by one"
+            );
+            back.task.grants_since_step = second.task.grants_since_step;
+            assert_eq!(
                 back, second,
-                "{run}: only the state and lease fields differ"
+                "{run}: only the state, lease fields and the count differ"
             );
 
             let mut chain = [(child, Some(rig.scope)), (rig.scope, None)];
@@ -2249,10 +2256,10 @@ mod acceptance {
         /// R13 and WT-2: the other wait of the running parker settles by a timeout or a completion, in one
         /// commit that puts the event, where there is one, the wait and the task as loaded with its bit set,
         /// one version up. The unnamed park behind it is one commit with one put of the task, which stores the
-        /// row as read but `Pending` with the bit clear. Behind the timeout's park, `next_work` lists nothing at
-        /// the stored expiry and the task one millisecond past it. Behind the completion's park, the kernel that
-        /// made the first claim claims the task again before the expiry, and the unnamed park under that claim
-        /// meets a clear bit and stores `Waiting`.
+        /// row as read but `Pending` with the bit clear and the count of grants at 0. Behind the timeout's park,
+        /// `next_work` lists nothing at the stored expiry and the task one millisecond past it. Behind the
+        /// completion's park, the kernel that made the first claim claims the task again before the expiry, and
+        /// the unnamed park under that claim meets a clear bit and stores `Waiting`.
         #[test]
         fn a_park_behind_a_settlement_stores_pending() {
             let seed = tod_seed();
@@ -2281,6 +2288,7 @@ mod acceptance {
                 let woke = Task {
                     state: TaskState::Pending,
                     woken: false,
+                    grants_since_step: 0,
                     ..before
                 };
                 assert_eq!(fx.task(), woke, "{run}: the parked task");
@@ -2336,7 +2344,7 @@ mod acceptance {
         /// R14 and WT-3: a peer settles the other wait inside a hook before the park's first commit attempt,
         /// with the bit clear at the park's read. The settlement puts the task row with the bit set, so the
         /// park's attempt conflicts on the task's key, the only key that moved; its next plan reads the bit
-        /// and stores the settlement's row `Pending` with the bit clear.
+        /// and stores the settlement's row `Pending` with the bit clear and the count of grants at 0.
         #[test]
         fn a_settlement_inside_a_park_commit_plans_the_park_again() {
             let seed = tod_seed();
@@ -2380,6 +2388,7 @@ mod acceptance {
                 let woke = Task {
                     state: TaskState::Pending,
                     woken: false,
+                    grants_since_step: 0,
                     ..settled
                 };
                 assert_eq!(fx.task(), woke, "{run}: the parked task");
@@ -2444,7 +2453,8 @@ mod acceptance {
 
         /// R13 and WT-2 for a park that names the wait it registers alone: a wait of the running parker settles
         /// by a timeout or a completion, and then the step registers a new wait and parks naming it. The park
-        /// stores the row as read but `Pending` with the bit clear, and the new wait is `Open`.
+        /// stores the row as read but `Pending` with the bit clear and the count of grants at 0, and the new wait
+        /// is `Open`.
         #[test]
         fn a_park_naming_only_its_new_wait_behind_a_settlement_stores_pending() {
             let seed = tod_seed();
@@ -2467,6 +2477,7 @@ mod acceptance {
                 let woke = Task {
                     state: TaskState::Pending,
                     woken: false,
+                    grants_since_step: 0,
                     ..before
                 };
                 assert_eq!(fx.task(), woke, "{run}: the parked task");
@@ -2739,16 +2750,19 @@ mod acceptance {
             let first_park = Task {
                 state: TaskState::Pending,
                 woken: false,
+                grants_since_step: 0,
                 ..set.0
             };
             let running = Task {
                 state: TaskState::Running,
                 fencing_token: again.token,
                 lease_expires_at: Some(again.expires_at),
+                grants_since_step: 1,
                 ..first_park.clone()
             };
             let second_park = Task {
                 state: TaskState::Waiting,
+                grants_since_step: 0,
                 ..running.clone()
             };
             let stored_as = |row: &Versioned, want: &Task, step: u64, what: &str| {
@@ -2816,6 +2830,7 @@ mod acceptance {
                         Task {
                             fencing_token: lease.token,
                             lease_expires_at: Some(lease.expires_at),
+                            grants_since_step: set.grants_since_step + 1,
                             ..set
                         }
                     }
@@ -2964,6 +2979,7 @@ mod acceptance {
             assert_eq!(rig.wait(alone).state, WaitState::Completed, "{run}");
             let set = Task {
                 woken: true,
+                grants_since_step: 0,
                 ..before
             };
             let what = "row C16, the step's one task put sets the bit";
@@ -2979,6 +2995,7 @@ mod acceptance {
             assert_eq!(rig.wait(alone).state, WaitState::Completed, "{run}");
             let done = Task {
                 state: TaskState::Done,
+                grants_since_step: 0,
                 ..before
             };
             let what = "a finish that stores a wait Completed unlisted sets no bit";
@@ -2997,6 +3014,7 @@ mod acceptance {
             assert_eq!(finished, Ok(()), "{run}: the finish beside a set bit");
             let done = Task {
                 state: TaskState::Done,
+                grants_since_step: 0,
                 ..set
             };
             let what = "a finish carries the bit";
@@ -3045,10 +3063,10 @@ mod acceptance {
             );
             let set = Task {
                 woken: true,
+                grants_since_step: 0,
                 ..before
             };
-            let what =
-                "R13, the step's commit puts the task row as read and its look's sets the bit";
+            let what = "R13, the step's commit puts the task row as read with the count at 0, and its look's sets the bit";
             assert_eq!(
                 rig.task(lease.task),
                 (set.clone(), version + 2),

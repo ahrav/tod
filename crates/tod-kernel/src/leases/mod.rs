@@ -1,15 +1,26 @@
 use tod_core::machines;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
-use tod_core::records::{Key, Task, TaskId, TaskState, Timestamp};
-use tod_core::verbs::{LEASE_TERM_MS, Lease};
+use tod_core::records::{Alert, Key, Note, ScopeId, Task, TaskId, TaskState, Timestamp};
+use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND};
 
-use crate::{Kernel, KernelError, Plan, commit_error};
+use crate::gate::expect_of;
+use crate::{Kernel, KernelError, Plan, commit_error, unavailable};
 
 /// A task version mismatch causes the lease's commit to conflict.
 pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
     Transaction::new()
         .check(Key::Task(lease.task), Expect::Version(version))
         .fence(lease.task, lease.token)
+}
+
+/// The restart alert of `task` at the token it holds: the one alert that `claim` writes and `status` lists for a
+/// stand at the bound.
+pub(crate) fn restart_alert(task: &Task) -> Alert {
+    Alert::RestartBound {
+        task: task.id,
+        onset: task.created_at,
+        token: task.fencing_token,
+    }
 }
 
 /// `lease_expiry` requires `now + LEASE_TERM_MS < u64::MAX`, so the store's clock can pass the expiry, and
@@ -23,12 +34,40 @@ fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
 }
 
 impl Kernel {
-    /// A lease is live while the store's clock stands at or before its expiry; another worker's claim is
-    /// granted once the clock passes it. Each grant raises the fencing token. If the raised token would reach
-    /// `u64::MAX`, `claim` returns `OutOfRange`.
-    /// `claim` returns `NotLeased` when exactly one of `lease_holder` and `lease_expires_at` is set.
+    /// `claim` returns `LeaseHeld` while another worker's lease is live by the store's clock, up to and at its
+    /// expiry. Each grant raises the fencing token. If the raised token would reach `u64::MAX`, `claim` returns
+    /// `OutOfRange`. `claim` returns `NotLeased` when exactly one of `lease_holder` and `lease_expires_at` is set.
+    ///
+    /// `claim` answers the first of these that holds: a failed read of the store's scope row, or a row out of the
+    /// store's shape, `Unavailable`; a pause time on that row, `Paused`; an absent task, `NotFound`; a done or
+    /// cancelled task, `IllegalTransition`; half a lease, `NotLeased`; a failed clock read, `Unavailable`; another
+    /// worker's live lease, `LeaseHeld`; a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`; then
+    /// the two `OutOfRange` checks of the token and the expiry. A grant stores the count plus one. Past a lease's
+    /// expiry each of these answers still applies, so the expiry ends `LeaseHeld` alone.
+    ///
+    /// A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`. A note's commit that answers
+    /// `Unavailable` can have applied, and a later refusal of the stand then finds the note. A refusal that finds
+    /// the stand's note answers from its reads and commits nothing, so a step, a renewal or a pause that commits
+    /// between its read of the task and its read of the note leaves that answer `RestartBound`, and the next claim
+    /// answers by the row that commit wrote.
+    ///
+    /// Each commit of `claim`, a grant's and a note's, checks the store's row at the version read, or as absent,
+    /// so a pause that commits inside the call fails the commit and the next attempt answers `Paused`; a call
+    /// whose last attempt fails so answers `Contended`. A row that changed and holds no pause commits on the next
+    /// attempt. `renew` and `commit_step` read no pause.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
+            let store = self.load_store_scope()?;
+            if store
+                .as_ref()
+                .is_some_and(|(scope, _)| scope.paused_at.is_some())
+            {
+                return Err(KernelError::Paused);
+            }
+            let unpaused = Transaction::new().check(
+                Key::Scope(ScopeId::STORE),
+                expect_of(store.map(|row| row.1)),
+            );
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
             let state = machines::task(held.state, TaskState::Running, false)?;
             if !held.is_well_formed() {
@@ -43,6 +82,9 @@ impl Kernel {
             {
                 return Err(KernelError::LeaseHeld);
             }
+            if held.grants_since_step >= RESTART_BOUND {
+                return self.refuse_at_restart_bound(unpaused, &held, version, now);
+            }
             let token = held
                 .fencing_token
                 .successor()
@@ -53,9 +95,42 @@ impl Kernel {
             held.lease_holder = Some(self.worker);
             held.lease_expires_at = Some(expires_at);
             held.fencing_token = token;
-            let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
-            Ok(Plan::Commit(put, Lease::new(task, token, expires_at)))
-        })
+            held.grants_since_step += 1;
+            let put = unpaused.put(Record::Task(held), Expect::Version(version));
+            Ok(Plan::Commit(put, Ok(Lease::new(task, token, expires_at))))
+        })?
+    }
+
+    /// The refusal of `held` at the bound, whose commit starts from `unpaused`, the check of the store's row.
+    /// For a stand (one task at one fencing token), a refusal that finds the note absent puts the restart alert's
+    /// text into the task's compartment and commits the alert's note, expected absent, under a check of the
+    /// task's version, so a step that commits inside the call conflicts the note's commit and the next attempt
+    /// reads the count the step set. Finding an existing note ends the refusal before commit. A failed blob put
+    /// or note lookup is
+    /// `Unavailable`, and an id past the id range `OutOfRange`.
+    fn refuse_at_restart_bound(
+        &self,
+        unpaused: Transaction,
+        held: &Task,
+        version: u64,
+        now: Timestamp,
+    ) -> Result<Plan<Result<Lease, KernelError>>, KernelError> {
+        let alert = restart_alert(held);
+        let note = alert
+            .note(held.scope, held.compartment, now)
+            .ok_or(KernelError::OutOfRange)?;
+        if self.load::<Note>(&Key::Note(note.id))?.is_some() {
+            return Err(KernelError::RestartBound);
+        }
+        let text = alert.text().as_bytes();
+        self.ports
+            .blob_store
+            .put(held.compartment, text)
+            .map_err(unavailable)?;
+        let put = unpaused
+            .check(Key::Task(held.id), Expect::Version(version))
+            .put(Record::Note(note), Expect::Absent);
+        Ok(Plan::Commit(put, Err(KernelError::RestartBound)))
     }
 
     /// A renewal keeps the token and the holder field. A current token can renew an expired lease. After
