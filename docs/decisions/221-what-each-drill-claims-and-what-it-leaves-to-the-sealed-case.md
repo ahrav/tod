@@ -11,16 +11,18 @@ of a kernel verb or a health reading.
 of 1 to 60,000 ms of store time, and a burst of 1 to 8 arrivals. A quiet check moves the store's clock by its
 interval, reads `intake_health`, which must answer `Quiet`, and calls `intake` over the empty spool, which stores
 the cursor's good check. Then the intake stops: the burst is appended to the spool, the clock moves to the last
-good check plus `STALE_AFTER_MS`, 60,000 ms, where the reading must answer `Quiet`, and to one millisecond past
-it, where the reading must answer `Stale`. `raise_alerts` must answer one note and `status` must list one
-standing stale alert of `intake`. The recovery is one `intake` call, which must store the whole burst; a second
-`raise_alerts` must answer no note, and a last reading follows. Each reading goes to `i5_e`, which the state check
-does not call, so `i5_e`'s premise count equals the count of readings, the quiet checks and three more;
+good check plus `STALE_AFTER_MS`, 60,000 ms, where the reading must answer `Quiet` and `raise_alerts` must answer
+no note, and to one millisecond past it, where the reading must answer `Stale`, `raise_alerts` must answer one note
+and `status` must list one standing stale alert of `intake`. One millisecond later, still stopped, `raise_alerts`
+must answer no note again. The recovery is one `intake` call, which must store the whole burst; a further
+`raise_alerts` must answer no note, and a last reading must answer `Busy`, since the burst stands pending. Each
+reading goes to `i5_e`, which the state check does not call, so `i5_e`'s premise count equals the count of
+readings, the quiet checks and three more;
 `end_intake`'s equals the burst's size, and the store ends with one note. At each raise the oldest pending event
 is younger than the old-work threshold of 60,000 ms, so the old-work alert is never raised. What it claims: over
 the record store, the blob store and the spool on disk, the kernel reads a stopped intake as stale one
-millisecond past its bound and quiet at the bound, records the stale alert once and lists it, and the recovery
-takes in what was appended while the intake was stopped.
+millisecond past its bound and quiet at the bound, in its reading and in its alerts, records the stale alert once
+while the stop lasts and lists it, and the recovery takes in what was appended while the intake was stopped.
 
 `cancel-wait` (invariant 3, fault `reorder`). One arrival is taken in and bound, which makes one task, and the
 drill claims that task. Its schedule draws whether a completion that carries the wait's correlation id is taken in

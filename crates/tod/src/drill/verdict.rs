@@ -86,26 +86,29 @@ pub struct Judge {
     tally: Tally,
 }
 
-impl Judge {
-    fn join(&mut self, tally: Tally) {
-        self.tally = std::mem::take(&mut self.tally).join(tally);
-    }
+fn join(tally: &mut Tally, more: Tally) {
+    *tally = std::mem::take(tally).join(more);
+}
 
+impl Judge {
     pub fn step(&mut self, after: Snapshot) {
-        let step = self.last.as_ref().map(|before| check_step(before, &after));
-        self.join(check_state(&after));
-        step.into_iter().for_each(|step| self.join(step));
+        join(&mut self.tally, check_state(&after));
+        if let Some(before) = &self.last {
+            join(&mut self.tally, check_step(before, &after));
+        }
         self.last = Some(after);
     }
 
     pub fn health(&mut self, source: &SourceId, answer: &IntakeHealth) {
-        let reading = self.last.as_ref().map(|last| i5_e(last, source, answer));
-        reading.into_iter().for_each(|reading| self.join(reading));
+        if let Some(last) = &self.last {
+            join(&mut self.tally, i5_e(last, source, answer));
+        }
     }
 
     pub fn end(&mut self, end: fn(&Snapshot) -> Tally) {
-        let ended = self.last.as_ref().map(end);
-        ended.into_iter().for_each(|ended| self.join(ended));
+        if let Some(last) = &self.last {
+            join(&mut self.tally, end(last));
+        }
     }
 
     pub const fn last(&self) -> Option<&Snapshot> {

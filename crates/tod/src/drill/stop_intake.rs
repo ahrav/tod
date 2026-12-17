@@ -1,6 +1,5 @@
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::Record;
-use tod_core::predicates::end_intake;
 use tod_core::records::{Alert, Timestamp};
 use tod_core::verbs::HealthState;
 
@@ -26,22 +25,7 @@ impl Schedule {
     }
 }
 
-pub fn play(
-    world: &mut World,
-    judge: &mut Judge,
-    schedule: &Schedule,
-    recovery: Recovery,
-) -> Facts {
-    let mut facts = Facts {
-        unseen: true,
-        ..Facts::default()
-    };
-    facts.missed |= script(world, judge, schedule, recovery, &mut facts).is_err();
-    judge.end(end_intake);
-    facts
-}
-
-fn script(
+pub(super) fn script(
     world: &mut World,
     judge: &mut Judge,
     schedule: &Schedule,
@@ -64,6 +48,8 @@ fn script(
     let bound = cursor.checked_at.unwrap_or(cursor.created_at).as_millis() + STALE_AFTER_MS;
     world.clock.set(Timestamp::from_millis(bound));
     facts.missed |= reading(world, judge)? != HealthState::Quiet;
+    facts.missed |= !world.kernel.raise_alerts(&source)?.is_empty();
+    world.observe(judge)?;
     world.clock.set(Timestamp::from_millis(bound + 1));
     let stale = reading(world, judge)? == HealthState::Stale;
     let raised = world.kernel.raise_alerts(&source)?;
@@ -74,6 +60,9 @@ fn script(
     let listed = alerts.iter().filter(|held| ours(&held.alert)).count();
     world.observe(judge)?;
     facts.unseen = !(stale && raised.len() == 1 && listed == 1);
+    world.clock.set(Timestamp::from_millis(bound + 2));
+    facts.missed |= !world.kernel.raise_alerts(&source)?.is_empty();
+    world.observe(judge)?;
     if recovery == Recovery::Played {
         let took = world.kernel.intake(&source, TAKE)?;
         facts.missed |= took.stored.len() != schedule.burst;
@@ -82,7 +71,12 @@ fn script(
     let again = world.kernel.raise_alerts(&source)?;
     facts.missed |= !again.is_empty();
     world.observe(judge)?;
-    reading(world, judge)?;
+    let after = if recovery == Recovery::Played {
+        HealthState::Busy
+    } else {
+        HealthState::Stale
+    };
+    facts.missed |= reading(world, judge)? != after;
     let rows = judge.last().ok_or(Missed)?.records().values();
     let notes = rows
         .filter(|row| matches!(row.record(), Record::Note(_)))

@@ -19,7 +19,7 @@ pub mod stop_intake;
 ))]
 pub mod world;
 
-pub use verdict::{Facts, Judged, Verdict, line, verdict};
+use tod_core::predicates::{Snapshot, Tally, end_intake, end_waits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drill {
@@ -59,6 +59,13 @@ impl Drill {
         match self {
             Self::StopIntake => ["i5_e", "end_intake"],
             Self::CancelWait => ["i3_c", "end_waits"],
+        }
+    }
+
+    pub fn end(self) -> fn(&Snapshot) -> Tally {
+        match self {
+            Self::StopIntake => end_intake,
+            Self::CancelWait => end_waits,
         }
     }
 }

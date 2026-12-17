@@ -14,7 +14,10 @@ that was not seen, reads `invalid` ahead of the premise counts and the expected 
 play its fault shows nothing for or against its invariant. A pass needs a premise count above zero of each named
 predicate because a predicate that counted no premise judged nothing: a script that never reached the state the
 invariant speaks of would read `pass` with no check behind it. The named predicates are `i5_e` and `end_intake`
-for `stop-intake`, and `i3_c` and `end_waits` for `cancel-wait`.
+for `stop-intake`, and `i3_c` and `end_waits` for `cancel-wait`. `i5_e` counts one premise for each reading it is
+handed, so its count above zero shows that the judge read the source's health; `end_intake`, `i3_c` and `end_waits`
+count a premise for each pushed delivery, each wait settled before a step, and each stored wait, so theirs show that
+the stores held the rows the invariant speaks of.
 
 The facts as `drill::verdict::Judge` and the two scripts read them:
 
@@ -26,8 +29,10 @@ The facts as `drill::verdict::Judge` and the two scripts read them:
   answer exactly one note, or `status` did not list exactly one standing stale alert of `intake`; for
   `cancel-wait`, the completion and the timeout behind the cancel did not both answer `AlreadySettled`.
 - *unpremised*: the premise count of one of the two named predicates is 0. The case
-  `a_judge_that_counted_no_premise_of_a_named_predicate_reads_fail` holds it for a judge that read one snapshot.
-- *missed*: a step answered an error, or an expected answer of the script did not come.
+  `a_judge_that_counted_no_premise_of_a_named_predicate_reads_fail` holds it for a judge that read one snapshot,
+  for one that counted `i5_e` alone and for one that counted `end_intake` alone.
+- *missed*: a step answered an error, or an expected answer of the script did not come. `unseen` stands from the
+  script's first step until the script observes its fault, so a step that errs before that reads `invalid`.
 
 Each drill function takes one switch, `drill::Recovery`, and `Recovery::Left` is the drill's control; the command
 line holds no word for it, and `main` passes `Recovery::Played`. The control of `stop-intake` leaves out the

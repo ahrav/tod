@@ -8,7 +8,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{RecordKind, RecordStore};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     CompartmentId, DeliveryKey, DestinationId, EventKind, Key, Position, Receipt, SourceCursor,
@@ -29,8 +29,8 @@ use crate::stores::Scratch;
 
 pub const DESTINATION: &str = "test";
 pub const START: Timestamp = Timestamp::from_millis(1_767_225_600_000);
-pub const KIND: &str = "drill";
-pub const TAKE: usize = 64;
+pub(super) const KIND: &str = "drill";
+pub(super) const TAKE: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Missed;
@@ -50,20 +50,20 @@ impl From<PortError> for Missed {
 pub struct World {
     run: Scratch,
     layout: Layout,
-    pub clock: Arc<InMemoryClock>,
+    pub(super) clock: Arc<InMemoryClock>,
     opened: Opened,
-    pub kernel: Kernel,
+    pub(super) kernel: Kernel,
     appended: Vec<(Position, DeliveryKey)>,
     compartment: CompartmentId,
 }
 
 impl World {
-    pub fn build(dir: &Path, drill: Drill, ids: u64) -> Option<Self> {
+    pub fn build(dir: &Path, drill: Drill, id_seed: u64) -> Option<Self> {
         let run = Scratch::new(dir, drill.name()).ok()?;
         let clock = Arc::new(InMemoryClock::new(START));
         let read = clock.clone();
         let store_clock: HostClock = Arc::new(move || read.now());
-        let entropy = Arc::new(InMemoryEntropy::new(ids));
+        let entropy = Arc::new(InMemoryEntropy::new(id_seed));
         let publish = BTreeSet::from([DestinationId::new(DESTINATION).ok()?]);
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let layout = Layout::new(run.path()).ok()?;
@@ -71,7 +71,7 @@ impl World {
         let opened = setup::set_up(&layout, &store_clock, &publish, ids, &stops).ok()?;
         let worker = WorkerId::mint(START, entropy.next_u128())?;
         let ports = wire::service_ports(&opened, &Fixed::default(), clock.clone(), entropy);
-        let compartment = cursor(&*opened.records).ok()?.compartment;
+        let compartment = load::cursor(&*opened.records).ok()?.compartment;
         Some(Self {
             run,
             layout,
@@ -83,11 +83,11 @@ impl World {
         })
     }
 
-    pub fn cursor(&self) -> Result<SourceCursor, Missed> {
-        cursor(&*self.opened.records)
+    pub(super) fn cursor(&self) -> Result<SourceCursor, Missed> {
+        load::cursor(&*self.opened.records).map_err(|_| Missed)
     }
 
-    pub fn append(&mut self, arrival: &Arrival) -> Result<(), Missed> {
+    pub(super) fn append(&mut self, arrival: &Arrival) -> Result<(), Missed> {
         let at = self.opened.spool.append(&setup::source(), arrival)?;
         self.appended.push((at, arrival.key().clone()));
         Ok(())
@@ -123,14 +123,6 @@ impl World {
     }
 }
 
-fn cursor(records: &dyn RecordStore) -> Result<SourceCursor, Missed> {
-    let row = records.get(&Key::SourceCursor(setup::source()))?;
-    match row.map(Versioned::into_record) {
-        Some(Record::SourceCursor(cursor)) => Ok(cursor),
-        _ => Err(Missed),
-    }
-}
-
 fn held_writes(sink: &Path) -> Result<Vec<HeldWrite>, Missed> {
     let text = fs::read_to_string(sink).map_err(|_| Missed)?;
     let lines = text
@@ -140,8 +132,9 @@ fn held_writes(sink: &Path) -> Result<Vec<HeldWrite>, Missed> {
 }
 
 fn held_write(line: &str) -> Option<HeldWrite> {
-    let key = line.strip_prefix(r#"{"key":""#)?.get(..64)?;
-    if !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let (key, rest) = line.strip_prefix(r#"{"key":""#)?.split_at_checked(64)?;
+    let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if !rest.starts_with('"') || !key.bytes().all(hex) {
         return None;
     }
     let byte = |at: usize| u8::from_str_radix(&key[2 * at..2 * at + 2], 16).ok();
@@ -149,23 +142,18 @@ fn held_write(line: &str) -> Option<HeldWrite> {
     let Ok(Key::Operation(operation)) = Key::from_bytes(RecordKind::Operation, &bytes) else {
         return None;
     };
-    let tail = line.strip_suffix("\"}\n")?;
-    let (_, receipt) = tail.rsplit_once(r#""receipt":""#)?;
+    let (_, receipt) = line.strip_suffix("\"}\n")?.rsplit_once(r#""receipt":""#)?;
     Some(HeldWrite::new(operation, Receipt::new(receipt).ok()?))
 }
 
-pub fn arrival(key: &str) -> Result<Arrival, Missed> {
+pub(super) fn arrival(key: &str) -> Result<Arrival, Missed> {
     let delivery = DeliveryKey::new(key).map_err(|_| Missed)?;
     let kind = EventKind::new(KIND).map_err(|_| Missed)?;
-    Ok(Arrival::new(
-        delivery,
-        kind,
-        Vec::new(),
-        key.as_bytes().to_vec(),
-    ))
+    let payload = key.as_bytes().to_vec();
+    Ok(Arrival::new(delivery, kind, Vec::new(), payload))
 }
 
-pub fn draw(draws: &dyn Entropy, below: u64) -> u64 {
+pub(super) fn draw(draws: &dyn Entropy, below: u64) -> u64 {
     (draws.next_u128() % u128::from(below)) as u64
 }
 
@@ -178,16 +166,22 @@ pub struct Played {
 pub fn play(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Option<Played> {
     let mut world = World::build(dir, drill, !seed)?;
     let (mut judge, draws) = (Judge::default(), InMemoryEntropy::new(seed));
-    let facts = match drill {
+    let mut facts = Facts {
+        unseen: true,
+        ..Facts::default()
+    };
+    let played = match drill {
         Drill::StopIntake => {
             let schedule = stop_intake::Schedule::draw(&draws);
-            stop_intake::play(&mut world, &mut judge, &schedule, recovery)
+            stop_intake::script(&mut world, &mut judge, &schedule, recovery, &mut facts)
         }
         Drill::CancelWait => {
             let schedule = cancel_wait::Schedule::draw(&draws);
-            cancel_wait::play(&mut world, &mut judge, &schedule, recovery)
+            cancel_wait::script(&mut world, &mut judge, &schedule, recovery, &mut facts)
         }
     };
+    facts.missed |= played.is_err();
+    judge.end(drill.end());
     Some(Played {
         world,
         judge,
@@ -199,15 +193,11 @@ pub fn judge(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Judged 
     let Some(played) = play(drill, seed, dir, recovery) else {
         return Judged::unbuilt();
     };
-    let judged = played.judge.judged(drill, played.facts);
-    if judged.verdict() != Verdict::Pass || played.world.remove() {
-        return judged;
+    let mut judged = played.judge.judged(drill, played.facts);
+    if judged.verdict() == Verdict::Pass {
+        judged.facts.unbuilt = !played.world.remove();
     }
-    let facts = Facts {
-        unbuilt: true,
-        ..judged.facts
-    };
-    Judged { facts, ..judged }
+    judged
 }
 
 pub fn run(
@@ -223,12 +213,11 @@ pub fn run(
     let mut written = None;
     let _ = load::within(parent, |dir| {
         let judged = judge(drill, seed, dir, recovery);
-        let done = print(out, &judged);
-        let pass = judged.verdict() == Verdict::Pass && done.is_ok();
-        written = Some(done);
-        match pass {
-            true => Ok(()),
-            false => Err(io::Error::from(io::ErrorKind::Other)),
+        let done = written.insert(print(out, &judged));
+        if judged.verdict() == Verdict::Pass && done.is_ok() {
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::Other))
         }
     });
     written.unwrap_or_else(|| print(out, &Judged::unbuilt()))

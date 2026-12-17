@@ -1,6 +1,5 @@
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
-use tod_core::predicates::end_waits;
 use tod_core::records::CancelRule::WithTask;
 use tod_core::records::Trigger::CompletionEvent;
 use tod_core::records::{CorrelationId, EventId, Timestamp, WaitState};
@@ -30,22 +29,7 @@ impl Schedule {
     }
 }
 
-pub fn play(
-    world: &mut World,
-    judge: &mut Judge,
-    schedule: &Schedule,
-    recovery: Recovery,
-) -> Facts {
-    let mut facts = Facts {
-        unseen: true,
-        ..Facts::default()
-    };
-    facts.missed |= script(world, judge, schedule, recovery, &mut facts).is_err();
-    judge.end(end_waits);
-    facts
-}
-
-fn script(
+pub(super) fn script(
     world: &mut World,
     judge: &mut Judge,
     schedule: &Schedule,
@@ -66,10 +50,10 @@ fn script(
     world.observe(judge)?;
     let lease = world.kernel.claim(task)?;
     world.observe(judge)?;
-    let mut completion = None;
-    if early {
-        completion = Some(taken(world, judge, "completion", Some(correlation))?);
-    }
+    let completion = match early {
+        true => Some(taken(world, judge, "completion", Some(correlation))?),
+        false => None,
+    };
     let deadline =
         Timestamp::from_millis(Clock::now(&*world.clock).as_millis() + schedule.deadline_ms);
     let request = WaitRequest::new(correlation, CompletionEvent, deadline, WithTask);
@@ -90,8 +74,8 @@ fn script(
                     Settlement::Timeout
                 }
             };
-            let outcome = world.kernel.settle_wait(correlation, settlement);
-            settled += usize::from(matches!(outcome, Ok(SettleOutcome::AlreadySettled(_))));
+            let outcome = world.kernel.settle_wait(correlation, settlement)?;
+            settled += usize::from(matches!(outcome, SettleOutcome::AlreadySettled(_)));
             world.observe(judge)?;
         }
     }
@@ -107,13 +91,13 @@ fn taken(
     key: &str,
     correlation: Option<CorrelationId>,
 ) -> Result<EventId, Missed> {
-    let arrival = arrival(key)?;
-    world.append(&correlation.map_or(arrival.clone(), |id| arrival.with_correlation_id(id)))?;
+    let arrival = match correlation {
+        Some(id) => arrival(key)?.with_correlation_id(id),
+        None => arrival(key)?,
+    };
+    world.append(&arrival)?;
     world.observe(judge)?;
-    let took = world
-        .kernel
-        .intake(&setup::source(), TAKE)
-        .map_err(|_| Missed)?;
+    let took = world.kernel.intake(&setup::source(), TAKE)?;
     world.observe(judge)?;
     took.stored.first().copied().ok_or(Missed)
 }

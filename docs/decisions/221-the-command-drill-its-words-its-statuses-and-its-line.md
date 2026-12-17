@@ -32,9 +32,12 @@ seed as an argument, so a repository test replays a printed seed and reads the s
 
 The status is 0 whenever the line was written, whatever its result, and 1 where the write to standard output
 failed; the command then tries one line, `tod drill: standard output failed`, on standard error. A step's error
-becomes a verdict: an error of a kernel verb, a store or the spool on a step of the script reads as a missed
-expected answer, and a directory, a set-up or a registration that fails reads as a world that was not built. No
-step's error panics.
+becomes a verdict and never a panic: an error of a kernel verb, a store or the spool on a step of the script ends
+the script and reads as a missed expected answer, and a directory, a set-up or a registration that fails reads as
+a world that was not built. By the verdict's order of
+`221-the-verdict-s-order-and-why-a-pass-needs-a-premise.md`, a step that errs before the drill observed its fault
+leaves that fault unseen and prints `invalid`, and one that errs after prints `fail`, unless a predicate reported a
+violation, which prints `fail` in both cases.
 
 `main` reads `TMPDIR` in one function of its own, `parent`, which both `load` and `drill` call. The closed list of
 the case `the_sources_read_the_environment_by_the_closed_list_alone`, in `crates/tod/tests/serve.rs` and in

@@ -120,15 +120,9 @@ pub fn parent(tmpdir: Option<OsString>) -> PathBuf {
     feature = "host-os",
     feature = "destination-file"
 ))]
-pub(crate) use workloads::removed;
-#[cfg(all(
-    feature = "intake-spool",
-    feature = "host-os",
-    feature = "destination-file"
-))]
 pub use workloads::{
-    ARRIVALS, KIND, STALL, burst_figures, concurrent, drive, growth, growth_figures, host_clock,
-    open_on_host, recovery_figures, run, set_up, within,
+    ARRIVALS, KIND, STALL, burst_figures, concurrent, cursor, drive, growth, growth_figures,
+    host_clock, open_on_host, recovery_figures, removed, run, set_up, within,
 };
 
 #[cfg(all(
@@ -359,7 +353,7 @@ mod workloads {
     }
 
     /// `cursor` returns the stored cursor of `setup::source()`, and `Workload` for a failed read or another row.
-    fn cursor(records: &dyn RecordStore) -> Result<SourceCursor, Word> {
+    pub fn cursor(records: &dyn RecordStore) -> Result<SourceCursor, Word> {
         let row = records.get(&Key::SourceCursor(setup::source()));
         match row.map(|row| row.map(Versioned::into_record)) {
             Ok(Some(Record::SourceCursor(cursor))) => Ok(cursor),
@@ -499,7 +493,7 @@ mod workloads {
             .ok_or(Word::Stalled)
     }
 
-    pub(crate) fn removed(run: &Scratch, compartment: CompartmentId) -> Result<(), Unremoved> {
+    pub fn removed(run: &Scratch, compartment: CompartmentId) -> Result<(), Unremoved> {
         let layout =
             Layout::new(run.path()).map_err(|error| Unremoved(Place::Run, error.kind()))?;
         let spool = layout.data().join(SPOOL);

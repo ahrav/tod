@@ -189,6 +189,13 @@ mod tests {
                 "--json",
             ]),
             args(&["drill", "burst", "--destination", "test", "--json"]),
+            vec![
+                OsString::from("drill"),
+                std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]),
+                OsString::from("--destination"),
+                OsString::from("test"),
+                OsString::from("--json"),
+            ],
         ] {
             assert_eq!(line(words.clone()), Err(DRILL_USAGE), "{words:?}");
         }
