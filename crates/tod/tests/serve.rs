@@ -445,8 +445,10 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 1] =
-        [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
+    const READS: [(&str, &str); 1] = [(
+        "src/main.rs",
+        "load::run(name, &load::parent(std::env::var_os(\"TMPDIR\")))",
+    )];
 
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
     /// matches, and the count of each entry's matches in its file.
