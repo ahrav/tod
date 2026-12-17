@@ -164,6 +164,7 @@ struct Peer {
     handled: Vec<EventId>,
     replied: bool,
     stepping: bool,
+    parks: u64,
 }
 
 impl Peer {
@@ -190,8 +191,10 @@ impl Peer {
             Then::Finish => self.step(Vec::new(), StepEnd::Finish),
             Then::Park => {
                 let at = Timestamp::from_millis(START);
-                let id = CorrelationId::mint(at, 7).expect("a wait's id");
-                let deadline = Timestamp::from_millis(START + PARK_TERMS * TERM);
+                let salt = 7 + self.parks;
+                let id = CorrelationId::mint(at, u128::from(salt)).expect("a wait's id");
+                let terms = (self.parks + 1) * PARK_TERMS;
+                let deadline = Timestamp::from_millis(START + terms * TERM);
                 let rule = CancelRule::WithTask;
                 let wait = WaitRequest::new(id, Trigger::CompletionEvent, deadline, rule);
                 self.step(vec![wait], StepEnd::Park)
@@ -309,6 +312,7 @@ fn looped_over(
     let log: Log = Arc::default();
     let runner = Arc::new(InMemoryRunner::default());
     let (said, then, answered) = (Arc::clone(&log), plan.then, plan.answered.clone());
+    let runs = AtomicUsize::new(0);
     runner.on_submit(Box::new(move |_| {
         Box::new(Peer {
             log: Arc::clone(&said),
@@ -317,6 +321,7 @@ fn looped_over(
             handled: Vec::new(),
             replied: false,
             stepping: false,
+            parks: runs.fetch_add(1, Ordering::SeqCst) as u64,
         })
     }));
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
@@ -1190,4 +1195,143 @@ fn a_partial_line_in_the_sink_brings_its_task_to_the_restart_bound_with_the_oper
     let by_hand = reconciled_by_hand(&case, &clock, torn.id);
     assert_eq!(by_hand, OperationState::Confirmed);
     case.finish();
+}
+
+fn wired_root(name: &str) -> (Case, StoreClock) {
+    let (case, clock) = (Case::new(name), StoreClock::at(START));
+    let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    support::append(&case.layout(), &["a"]);
+    (case, clock)
+}
+
+fn stored(case: &Case, clock: &StoreClock, kind: RecordKind) -> usize {
+    let records = support::open_records(&case.layout(), clock);
+    support::rows(&records, kind).len()
+}
+
+fn claim_waits(steps: &[Stepped]) -> Vec<usize> {
+    let (mut waits, mut found) = (0, Vec::new());
+    for step in steps {
+        if matches!(step, Stepped::Passed(pass) if pass.did == PassKind::Claimed) {
+            found.push(waits);
+        }
+        waits += usize::from(step.idle());
+    }
+    found
+}
+
+struct Denied {
+    count: Passes,
+    claims: Vec<usize>,
+    said: Vec<Said>,
+    held: Held,
+    lines: Vec<String>,
+    waits: usize,
+    entries: usize,
+}
+
+fn denied_as_wired(name: &str, then: Then, rounds: usize) -> Denied {
+    let (case, clock) = wired_root(name);
+    let wired = support::wired(&case, &clock);
+    let plan = Plan::of(Bend::Straight, then);
+    let (steps, said) = looped_over(&case.layout(), &clock, wired.opened, &plan, rounds);
+    let found = Denied {
+        count: passes(&steps),
+        claims: claim_waits(&steps),
+        said,
+        held: Held::read(&case, &clock),
+        lines: status(&case, &clock),
+        waits: stored(&case, &clock, RecordKind::Wait),
+        entries: stored(&case, &clock, RecordKind::TraceEntry),
+    };
+    let task = &found.held.tasks[0];
+    let refusals = |word: &str| {
+        let refused = Said::Refused(word.to_owned());
+        found.said.iter().filter(|said| **said == refused).count()
+    };
+    eprintln!(
+        "held: denied, the run program {then:?}: behind {rounds} lease terms: claims behind waits {:?}, started \
+         {}, parked {}, ended with no step {}, not started {}; runs answered Denied {}, Invalid {}, Stepped \
+         {}; the task {:?} with the count {}, events handled {}, operation rows {} ({:?}), the sink {} \
+         bytes, wait rows {}, trace entries {}; status alerts: restarts {}, pending {}; {:?}",
+        found.claims,
+        found.count.started,
+        found.count.parked,
+        found.count.gone,
+        found.count.not_started,
+        refusals("Denied"),
+        refusals("Invalid"),
+        found
+            .said
+            .iter()
+            .filter(|said| **said == Said::Stepped)
+            .count(),
+        task.state,
+        task.grants_since_step,
+        found.held.handled(),
+        found.held.operations.len(),
+        found
+            .held
+            .operations
+            .iter()
+            .map(|row| row.state)
+            .collect::<Vec<_>>(),
+        found.held.sink.len(),
+        found.waits,
+        found.entries,
+        alerts(&found.lines, "restarts"),
+        alerts(&found.lines, "pending"),
+        found.lines,
+    );
+    case.finish();
+    found
+}
+
+#[test]
+fn a_run_that_parks_behind_its_denied_effect_wakes_at_each_deadline() {
+    let parks = 3;
+    let rounds = parks * usize::try_from(PARK_TERMS).expect("a count of rounds") + 4;
+    let found = denied_as_wired("serve-held-denied-parks", Then::Park, rounds);
+    assert_eq!(found.claims, vec![0, 20, 40, 60], "one wake a park");
+    let ended = (found.count.started, found.count.parked, found.count.gone);
+    assert_eq!(ended, (parks + 1, parks + 1, 0), "{:?}", found.said);
+    let task = &found.held.tasks[0];
+    assert_eq!(
+        (task.state, task.grants_since_step),
+        (TaskState::Waiting, 0)
+    );
+    assert_eq!(found.held.operations.len(), 1);
+    assert_eq!(found.held.operations[0].state, OperationState::Intended);
+    assert!(found.held.sink.is_empty(), "the sink holds bytes");
+    assert_eq!((found.waits, found.held.handled()), (parks + 1, 1));
+    let alert = |line: &&String| line.starts_with("alert ");
+    assert_eq!(
+        found.lines.iter().filter(alert).count(),
+        0,
+        "{:?}",
+        found.lines
+    );
+}
+
+#[test]
+fn a_run_that_handles_its_event_and_leaves_its_denied_effect_ends_at_the_bound() {
+    let rounds = RESTART_BOUND as usize + 5;
+    let found = denied_as_wired("serve-held-denied-steps", Then::Stepped, rounds);
+    let bound = RESTART_BOUND as usize;
+    assert_eq!(found.claims, (0..=bound).collect::<Vec<usize>>());
+    let ended = (found.count.started, found.count.gone);
+    assert_eq!(ended, (bound + 1, bound + 1), "{:?}", found.said);
+    let task = &found.held.tasks[0];
+    let stood = (task.state, task.grants_since_step);
+    assert_eq!(stood, (TaskState::Running, RESTART_BOUND));
+    assert_eq!(found.held.operations.len(), 1);
+    assert_eq!(found.held.operations[0].state, OperationState::Intended);
+    assert!(found.held.sink.is_empty(), "the sink holds bytes");
+    assert_eq!((found.waits, found.held.handled()), (0, 1));
+    let alerts = (
+        alerts(&found.lines, "restarts"),
+        alerts(&found.lines, "pending"),
+    );
+    assert_eq!(alerts, (1, 0), "{:?}", found.lines);
 }
