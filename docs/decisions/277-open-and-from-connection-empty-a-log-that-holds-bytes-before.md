@@ -133,8 +133,11 @@ nothing.
 A busy step can have written the file. It leaves one of three states: nothing copied, where the checkpoint lock
 was busy or a reader of the file alone held the read lock that the copy needs; every frame copied and the file synced, with the log kept, beside an idle writer or a reader at the
 log's end; or a prefix copied with the file not synced, behind a reader's mark or a writer's commit during the
-pass, which the next complete checkpoint syncs with the rest of the file before it stores its count (cycle 38
-gives the record store a checkpoint of its own for this pass).
+pass. No later checkpoint makes that prefix good: the engine marks the frames of the prefix as copied, and a later
+checkpoint skips frames that are marked copied, so a later sync of the file does not write again a page whose
+writeback failed. That state is a limit of this ticket (limit 3). Issue 291 closes it with a function that copies
+every frame of the log or none; its body records the measure on a build with this ticket alone, 576 of 700
+acknowledged commits absent in 2 of 32 fault runs of an opener.
 In both legs of the unit case of the busy step, beside a writer and beside a reader, the log keeps its bytes and
 the file's bytes change: the engine copied the frame before it answered. The first limit below says what such a
 state means under a power loss.
@@ -328,7 +331,12 @@ same way.
 3. **A peer's checkpoint.** Where a peer's checkpoint had copied every frame, or had emptied the log between the
    gate and the step, the step copies nothing and the rows rest on that peer's sync of the file, and so on every
    connection that checkpoints the file running at a sync level above OFF, at which the engine syncs the file
-   before it records the copied count.
+   before it records the copied count. A busy pass of the step, or a peer's checkpoint that ends short behind a
+   reader's mark or a writer's commit, can leave a prefix copied with the file not synced. The engine marks those
+   frames as copied and no later checkpoint copies them again, so a page whose writeback failed stays lost behind a
+   later sync of the file, and the step's truncation then drops the log's copy of it. Issue 291 closes that state
+   with a function that copies every frame of the log or none; its body records 576 of 700 acknowledged commits
+   absent in 2 of 32 fault runs of an opener on a build with this ticket alone.
 4. **Other connections.** A handle of an older build and another program run no step. A connection handed to
    `from_connection` has answered its caller's own reads before the adoption, and a checkpoint that the caller ran
    through it copied at the caller's sync level.
