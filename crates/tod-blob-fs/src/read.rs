@@ -45,13 +45,13 @@ impl FsBlobStore {
         compartment: CompartmentId,
         sql: &str,
         params: impl Params,
-        row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+        map_row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, PortError> {
         let mut state = self.lock();
         let read = match self.opened(&mut state, compartment) {
             Ok(Some(entry)) => entry
                 .connection
-                .query_row(sql, params, row)
+                .query_row(sql, params, map_row)
                 .optional()
                 .map_err(|error| read_failure("read the payload", &error)),
             Ok(None) => Ok(None),

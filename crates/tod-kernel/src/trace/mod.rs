@@ -69,7 +69,8 @@ impl Kernel {
         let mut actual: u128 = 0;
         for (index, part) in manifest.parts().iter().enumerate() {
             let bound = left(manifest, actual);
-            actual += u128::from(self.read_part(context.compartment, index, part, bound)?.1);
+            let (_, len) = self.read_part(context.compartment, index, part, bound)?;
+            actual += u128::from(len);
         }
         manifest.check_len(actual)?;
         Ok(bytes)

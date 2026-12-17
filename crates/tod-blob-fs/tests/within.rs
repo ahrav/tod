@@ -90,6 +90,11 @@ mod within {
         let payload = vec![0x3c_u8; 2000];
         let hash = ContentHash::of(&payload);
         let (dir, root) = stored("a_read_within_less_loads_no_payload", at, &[payload]);
+        assert_eq!(
+            page_size(&fs::read(file_of(&root, at)).expect("read the compartment's file")),
+            1024,
+            "the payload of 2,000 bytes continues on overflow pages"
+        );
         let store = limited(&root, at, 1000);
         let refused = (OVER_THE_LIMIT.0, OVER_THE_LIMIT.1.to_owned());
         assert_eq!(
@@ -202,7 +207,11 @@ mod within {
             .collect();
         assert_eq!(large.len(), 64 * 1024);
         let hash = ContentHash::of(&large);
-        let (dir, root) = stored("a_damaged_payload_read_within", at, &[large.clone()]);
+        let (dir, root) = stored(
+            "a_damaged_payload_read_within",
+            at,
+            std::slice::from_ref(&large),
+        );
         let path = file_of(&root, at);
         let mut file = fs::read(&path).expect("read the closed compartment file");
         let mut offset = large.len() / 2;

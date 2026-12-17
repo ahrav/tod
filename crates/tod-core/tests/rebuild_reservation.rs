@@ -433,6 +433,10 @@ fn a_read_within_less_than_the_blobs_length_copies_no_blob() {
     let hash = store
         .put(compartment, &blob)
         .expect("the store takes the blob");
+    assert!(
+        armed(|| Vec::<u8>::new().try_reserve_exact(blob.len())).is_err(),
+        "the armed thread refuses a block of the blob's length"
+    );
     assert_eq!(
         armed(|| store.get_within(compartment, &hash, len - 1)),
         Ok(BoundedBlob::Longer(len)),
