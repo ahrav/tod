@@ -29,7 +29,10 @@ The runs used the sync-fault harness of the branch `tod/tod-1/outside/explore-st
   checkpoint that only overwrites blocks written earlier lost nothing, 2 of 2 runs; the losing workload lost
   nothing under `nodelalloc`, under `nodioread_nolock` and under `data=journal`, 1 run each. The cause is read
   from those runs and the kernel's message; the kernel's source was not read.
-- What is unmeasured: another kernel; a mount option beyond those three; a power cut.
+- What is unmeasured: another kernel; a mount option beyond those three; a power cut. The runs do not show that
+  the same data writes failed on both file systems: the error target covered one sync call on each, and which
+  writes of newly allocated blocks it failed is recorded for neither. XFS is the deployment's choice by these
+  counts, and no run shows it immune to a failed write-back of new blocks.
 
 ## The second write of a log is no repair on ext4's default mount
 
@@ -40,12 +43,17 @@ no repair. A sync that passes behind a failed write-back of newly allocated bloc
 so the bytes written again read as zeros after a power loss. The outside seat's recording on the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-6` at commit `8fec4542` (its finding 14) read 136 of 414
 power-loss images inside the first-use step as a record store that does not open, in the ruled form of the second
-write and in the comparing form alike, and 0 of 189 on XFS. Under the mount option `nodelalloc` the outside rows
-read no loss in any image that mounts (382,885 images, two of which ext4 does not mount; the seat's finding 19).
+write and in the comparing form alike, and 0 of 189 on XFS. Each image is replayed from a recorded log of the
+test device's writes, cut at a chosen point, and then mounted and opened; no power was cut, and the replay
+models no torn sector and no device that drops a flush it acknowledged. Under the mount option `nodelalloc` the
+outside rows read no loss in any image that mounts (382,885 images, two of which ext4 does not mount; the seat's
+finding 19).
 The first deployment stands on XFS alone, by the service's start check at every start, which a ticket under the
 service's specification builds and which admits no ext4 mount, `nodelalloc` among them. A repair on ext4 needs
 the bytes in blocks that no failed write-back touched, or a mount without delayed allocation, which that check
-does not admit. No code of the stores reads a mount option.
+does not admit. The mount rows of the measurement above are one run each, and `nodioread_nolock`, which keeps
+delayed allocation, lost nothing in its run, so these rows show no mount option to be a repair. No code of the
+stores reads a mount option.
 
 ## The sentences this narrows
 

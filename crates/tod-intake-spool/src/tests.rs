@@ -6090,9 +6090,12 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
     case.remove();
 }
 
+type AfterMetadata = Option<(PathBuf, Box<dyn FnOnce()>)>;
+
 thread_local! {
     static FAIL_METADATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static PASS_METADATA: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static AFTER_METADATA: std::cell::RefCell<AfterMetadata> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
@@ -6104,7 +6107,12 @@ pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata
     if FAIL_METADATA.with_borrow_mut(|fail| fail.take_if(|at| at == path).is_some()) {
         return Err(std::io::Error::from_raw_os_error(5));
     }
-    std::fs::symlink_metadata(path)
+    let found = std::fs::symlink_metadata(path);
+    let after = AFTER_METADATA.with_borrow_mut(|after| after.take_if(|(at, _)| at == path));
+    if let Some((_, after)) = after {
+        after();
+    }
+    found
 }
 
 #[test]
@@ -8809,8 +8817,18 @@ fn watched(
     at: &Path,
     mut judge: impl FnMut(&str) -> Authorization + Send + 'static,
 ) -> Result<Connection, OpenError> {
+    pragmas(at, move |pragma, _| judge(pragma))
+}
+
+fn pragmas(
+    at: &Path,
+    mut judge: impl FnMut(&str, Option<&str>) -> Authorization + Send + 'static,
+) -> Result<Connection, OpenError> {
     watching(at, move |action| match action {
-        AuthAction::Pragma { pragma_name, .. } => judge(pragma_name),
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => judge(pragma_name, pragma_value),
         _ => Authorization::Allow,
     })
 }
@@ -8834,6 +8852,10 @@ fn checkpoint_pragma(pragma: &str) -> bool {
     pragma.eq_ignore_ascii_case("wal_checkpoint")
 }
 
+fn checkpoint_mode(pragma: &str, value: Option<&str>, mode: &str) -> bool {
+    checkpoint_pragma(pragma) && value.is_some_and(|value| value.eq_ignore_ascii_case(mode))
+}
+
 fn counting(
     count: &Arc<AtomicU64>,
     deny: bool,
@@ -8841,20 +8863,12 @@ fn counting(
     let count = Arc::clone(count);
     move |at: &Path| {
         let seen = Arc::clone(&count);
-        watching(at, move |action| {
-            let AuthAction::Pragma {
-                pragma_name,
-                pragma_value,
-            } = action
-            else {
-                return Authorization::Allow;
-            };
-            if !checkpoint_pragma(pragma_name) {
+        pragmas(at, move |pragma, value| {
+            if !checkpoint_pragma(pragma) {
                 return Authorization::Allow;
             }
             seen.fetch_add(1, Ordering::Relaxed);
-            let truncating = pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("truncate"));
-            if deny && truncating {
+            if deny && checkpoint_mode(pragma, value, "truncate") {
                 Authorization::Deny
             } else {
                 Authorization::Allow
@@ -9120,6 +9134,14 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         let hold = |at: &Path| File::open(at);
         let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
         let sync = recording(&calls, &dir);
+        let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        let time = || std::fs::metadata(&log).and_then(|found| found.modified());
+        File::options()
+            .write(true)
+            .open(&log)
+            .and_then(|log| log.set_modified(past))
+            .expect("set the log's modification time");
         let refused = IntakeSpool::enter(&dir, started, hold, &sync);
         let busy = OpenError::Failed {
             step: "empty the spool's log",
@@ -9139,6 +9161,11 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         );
         let after = files(&dir);
         assert_eq!(after.1, before.1, "{leg}: the log keeps its bytes");
+        assert_eq!(
+            time().expect("read the log's time") == past,
+            writer,
+            "{leg}: the refused open writes the log where it took the write lock alone"
+        );
         assert_eq!(
             after.0 == before.0,
             writer,
@@ -9358,18 +9385,12 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         let (seen, at_dir) = (Arc::clone(&events), dir.clone());
         let hooked = move |at: &Path| {
             let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
-            watching(at, move |action| {
-                let AuthAction::Pragma {
-                    pragma_name,
-                    pragma_value,
-                } = action
-                else {
-                    return Authorization::Allow;
-                };
-                let name = if checkpoint_pragma(pragma_name) {
-                    let noop = pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("noop"));
-                    if noop { "reading" } else { "checkpoint" }
-                } else if pragma_name.eq_ignore_ascii_case("synchronous") {
+            pragmas(at, move |pragma, value| {
+                let name = if checkpoint_mode(pragma, value, "noop") {
+                    "reading"
+                } else if checkpoint_pragma(pragma) {
+                    "checkpoint"
+                } else if pragma.eq_ignore_ascii_case("synchronous") {
                     "sync level"
                 } else {
                     return Authorization::Allow;
@@ -9432,7 +9453,6 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             "a failed sync of the emptied log refuses the open"
         );
         settled(&dir);
-        refuse.set(Some(0));
         let again = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
         let retried = [
             ("sync level", HELD, 0),
@@ -9483,12 +9503,25 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     held.expect("a live connection")
         .expect("keep the log at the peer's close");
     drop(peer);
+    let frames = log_length(&dir);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    let padded = File::options()
+        .write(true)
+        .open(&log)
+        .expect("open the log");
+    padded
+        .set_len(frames + 4096)
+        .expect("add zeros past the log's last frame");
+    drop(padded);
     let found = log_length(&dir);
-    let planted =
-        std::fs::read(super::sidecar(&dir.join(FILE_NAME), "-wal")).expect("read the log");
-    assert!(found > 1 << 20, "the log holds more than one piece");
+    let planted = std::fs::read(&log).expect("read the log");
+    assert!(
+        frames > 1 << 20,
+        "the log's frames span more than one piece"
+    );
     let written = || {
-        let io = std::fs::read_to_string("/proc/thread-self/io").expect("read the thread's counts");
+        let io = std::fs::read_to_string("/proc/thread-self/io")
+            .expect("read the thread's counts, which a kernel with task I/O accounting gives");
         let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
         count
             .and_then(|count| count.parse::<u64>().ok())
@@ -9508,16 +9541,19 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
                 },
                 AuthAction::Pragma {
                     pragma_name,
-                    pragma_value: Some(mode),
-                } if checkpoint_pragma(pragma_name) => match mode.to_ascii_uppercase().as_str() {
-                    "NOOP" => "reading",
-                    "TRUNCATE" => "truncating statement",
-                    _ => "another checkpoint",
-                },
+                    pragma_value,
+                } if checkpoint_pragma(pragma_name) => {
+                    match pragma_value.map(str::to_ascii_uppercase).as_deref() {
+                        Some("NOOP") => "reading",
+                        Some("TRUNCATE") => "truncating statement",
+                        _ => "another checkpoint",
+                    }
+                }
                 _ => return Authorization::Allow,
             };
-            if name == "reading" {
-                marked.lock().expect("the marks' lock").push(written());
+            let mut marked = marked.lock().expect("the marks' lock");
+            if name == "reading" || (name == "BEGIN" && marked.len() == 1) {
+                marked.push(written());
             }
             let event = (name, log_length(&dir));
             seen.lock().expect("the events' lock").push(event);
@@ -9530,8 +9566,7 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
             "log" if length == found => {
                 marks.lock().expect("the marks' lock").push(written());
                 let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
-                let log = std::fs::read(super::sidecar(&dir.join(FILE_NAME), "-wal"));
-                match (probe, log.expect("read the log") == planted) {
+                match (probe, std::fs::read(&log).expect("read the log") == planted) {
                     (_, false) => "log with other bytes",
                     (Err(error), true) if super::busy(&error) => "log under the write lock",
                     (Ok(()), true) => "log beside a free write lock",
@@ -9572,11 +9607,251 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
             .windows(2)
             .map(|pair| pair[1] - pair[0])
             .collect::<Vec<_>>(),
-        [found],
-        "between the reading and the log's sync the step writes the log's length"
+        [0, frames],
+        "the step writes nothing ahead of BEGIN, then the header and the counted frames ahead of the log's sync"
     );
     drop(handle);
     case.remove();
+}
+
+#[test]
+fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpoint() {
+    use std::sync::Mutex;
+    let denied = OpenError::Failed {
+        step: super::EMPTY,
+        code: 23,
+    };
+    let failed = OpenError::Failed {
+        step: super::LOG_SYNC,
+        code: 5,
+    };
+    let all = ["reading", "page size", "BEGIN", "log", "ROLLBACK"];
+    for (fault, answer, seen) in [
+        ("reading", &denied, &all[..1]),
+        ("page size", &denied, &all[..2]),
+        ("BEGIN", &denied, &all[..3]),
+        ("ROLLBACK", &denied, &all[..]),
+        ("log", &failed, &all[..]),
+    ] {
+        let mut case = case("write-refused");
+        let (dir, _) = two_commits(&mut case, false);
+        let before = files(&dir);
+        let found = u64::try_from(before.1.len()).expect("a length");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&events);
+        let hooked = move |at: &Path| {
+            let (noted, mut armed) = (Arc::clone(&noted), false);
+            watching(at, move |action| {
+                let name = match action {
+                    AuthAction::Pragma {
+                        pragma_name,
+                        pragma_value,
+                    } if checkpoint_mode(pragma_name, pragma_value, "noop") => "reading",
+                    AuthAction::Pragma { pragma_name, .. } if checkpoint_pragma(pragma_name) => {
+                        "checkpoint"
+                    }
+                    AuthAction::Pragma { pragma_name, .. }
+                        if pragma_name.eq_ignore_ascii_case("page_size") =>
+                    {
+                        "page size"
+                    }
+                    AuthAction::Transaction { operation } => match operation {
+                        TransactionOperation::Begin => "BEGIN",
+                        TransactionOperation::Rollback => "ROLLBACK",
+                        _ => "another transaction statement",
+                    },
+                    _ => return Authorization::Allow,
+                };
+                armed |= name == "reading";
+                if !armed {
+                    return Authorization::Allow;
+                }
+                noted.lock().expect("the events' lock").push(name);
+                if name == fault {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            })
+        };
+        let sync = |handle: &File| {
+            if synced(handle, &dir).0 == "log" {
+                events.lock().expect("the events' lock").push("log");
+                if fault == "log" {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+            }
+            handle.sync_all()
+        };
+        settled(&dir);
+        let refused = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync);
+        assert_eq!(
+            (
+                refused.map(drop),
+                events.lock().expect("the events' lock").clone()
+            ),
+            (Err(answer.clone()), seen.to_vec()),
+            "{fault}: the answer, and the write's statements and syncs from the reading on"
+        );
+        assert_eq!(
+            files(&dir),
+            before,
+            "{fault}: the file and the log keep their bytes"
+        );
+        reopens(
+            &dir,
+            2,
+            &[("directory", found), ("log", found), ("log", 0)],
+            fault,
+        );
+        case.remove();
+    }
+}
+
+#[test]
+fn a_writer_that_takes_the_lock_behind_the_write_holds_the_checkpoint_back() {
+    use std::sync::Mutex;
+    let mut case = case("busy-checkpoint");
+    let (dir, _) = two_commits(&mut case, false);
+    let before = files(&dir);
+    let found = u64::try_from(before.1.len()).expect("a length");
+    let peer = Arc::new(Mutex::new(None));
+    let (held, at_dir) = (Arc::clone(&peer), dir.clone());
+    let started = move |at: &Path| {
+        let (held, dir) = (Arc::clone(&held), at_dir.clone());
+        pragmas(at, move |pragma, value| {
+            if checkpoint_mode(pragma, value, "truncate") {
+                let writer = other(&dir, Duration::ZERO);
+                writer
+                    .set_db_config(super::HOLD, true)
+                    .expect("keep the log at the peer's close");
+                writer
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .expect("take the write lock ahead of the checkpoint");
+                *held.lock().expect("the peer's lock") = Some(writer);
+            }
+            Authorization::Allow
+        })
+    };
+    let calls = Calls::default();
+    let sync = recording(&calls, &dir);
+    settled(&dir);
+    let refused = IntakeSpool::enter(&dir, started, |at: &Path| File::open(at), &sync);
+    let busy = OpenError::Failed {
+        step: super::EMPTY,
+        code: 5,
+    };
+    assert_eq!(
+        refused.map(drop),
+        Err(busy),
+        "the busy answer at the checkpoint"
+    );
+    let writer = peer.lock().expect("the peer's lock").take();
+    assert!(
+        writer.is_some(),
+        "the peer took the write lock at the truncating statement"
+    );
+    assert_eq!(
+        calls.take(),
+        [("directory", found), ("log", found)],
+        "the refused open syncs the directory and the log at its length"
+    );
+    assert_eq!(files(&dir), before, "the file and the log keep their bytes");
+    drop(writer);
+    reopens(
+        &dir,
+        2,
+        &[("directory", found), ("log", found), ("log", 0)],
+        "behind the writer",
+    );
+    case.remove();
+}
+
+#[test]
+fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
+    for (link, leg) in [
+        (true, "a link to another file"),
+        (false, "a second name of another file"),
+    ] {
+        let mut case = case("step-swapped");
+        let (dir, _) = two_commits(&mut case, false);
+        let found = log_length(&dir);
+        let main = dir.canonicalize().expect("the spool path").join(FILE_NAME);
+        let log = super::sidecar(&main, "-wal");
+        let moved = case.file(case.path().join("log-moved"));
+        let target = case.file(case.path().join("target"));
+        std::fs::write(&target, vec![9; 4096]).expect("write the other file");
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        let time = |path: &Path| std::fs::metadata(path).and_then(|found| found.modified());
+        File::options()
+            .write(true)
+            .open(&target)
+            .and_then(|file| file.set_modified(past))
+            .expect("set the other file's time");
+        let before = std::fs::read(&main).expect("read the file");
+        let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
+        let armed = std::cell::Cell::new(false);
+        let sync = |handle: &File| {
+            calls.borrow_mut().push(synced(handle, &dir));
+            if !armed.replace(true) {
+                let (at, moved, target) = (log.clone(), moved.clone(), target.clone());
+                let swap = move || {
+                    std::fs::rename(&at, &moved).expect("move the log away");
+                    let planted = if link {
+                        std::os::unix::fs::symlink(&target, &at)
+                    } else {
+                        std::fs::hard_link(&target, &at)
+                    };
+                    planted.expect("put another file at the log's name");
+                };
+                AFTER_METADATA.set(Some((log.clone(), Box::new(swap))));
+            }
+            handle.sync_all()
+        };
+        settled(&dir);
+        let hold = |at: &Path| File::open(at);
+        let refused = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync);
+        let entry = OpenError::Failed {
+            step: super::LOG,
+            code: 0,
+        };
+        assert_eq!(
+            (refused.map(drop), count.load(Ordering::Relaxed)),
+            (Err(entry), 0),
+            "{leg}: refused at the log's entry with no checkpoint statement"
+        );
+        assert!(
+            AFTER_METADATA.with_borrow(Option::is_none),
+            "{leg}: the entry changed behind the step's check"
+        );
+        assert_eq!(
+            calls.take(),
+            [("directory", found)],
+            "{leg}: the directory's sync alone"
+        );
+        assert_eq!(
+            (
+                std::fs::read(&target).expect("read the other file"),
+                time(&target).expect("read the other file's time") == past,
+            ),
+            (vec![9; 4096], true),
+            "{leg}: the other file keeps its bytes and its time"
+        );
+        assert_eq!(
+            std::fs::read(&main).expect("read the file"),
+            before,
+            "{leg}: the file keeps its bytes"
+        );
+        std::fs::remove_file(&log).expect("remove the planted name");
+        std::fs::rename(&moved, &log).expect("put the log back");
+        reopens(
+            &dir,
+            2,
+            &[("directory", found), ("log", found), ("log", 0)],
+            leg,
+        );
+        case.remove();
+    }
 }
 
 #[test]
@@ -9768,18 +10043,9 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
         let before = files(&dir);
         let denying = |file: &Path| {
             let mut truncated = false;
-            watching(file, move |action| {
-                let AuthAction::Pragma {
-                    pragma_name,
-                    pragma_value,
-                } = action
-                else {
-                    return Authorization::Allow;
-                };
-                let truncating =
-                    pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("truncate"));
-                truncated |= checkpoint_pragma(pragma_name) && truncating;
-                if pragma_name.eq_ignore_ascii_case("busy_timeout") && (truncated || !late) {
+            pragmas(file, move |pragma, value| {
+                truncated |= checkpoint_mode(pragma, value, "truncate");
+                if pragma.eq_ignore_ascii_case("busy_timeout") && (truncated || !late) {
                     Authorization::Deny
                 } else {
                     Authorization::Allow
@@ -9897,17 +10163,10 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
     let replacing = move |file: &Path| {
         let (log, moved) = (at_log.clone(), at_moved.clone());
         let mut truncated = false;
-        watching(file, move |action| {
-            let AuthAction::Pragma {
-                pragma_name,
-                pragma_value,
-            } = action
-            else {
-                return Authorization::Allow;
-            };
-            if checkpoint_pragma(pragma_name) {
-                truncated = pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("truncate"));
-            } else if truncated && pragma_name.eq_ignore_ascii_case("busy_timeout") {
+        pragmas(file, move |pragma, value| {
+            if checkpoint_pragma(pragma) {
+                truncated = checkpoint_mode(pragma, value, "truncate");
+            } else if truncated && pragma.eq_ignore_ascii_case("busy_timeout") {
                 truncated = false;
                 std::fs::rename(&log, &moved).expect("move the emptied log away");
                 File::create_new(&log).expect("put another file at the log's name");
@@ -10043,10 +10302,10 @@ fn a_first_open_empties_a_log_that_gains_bytes_behind_its_read_of_an_absent_entr
 
 #[test]
 fn an_open_empties_a_log_that_holds_its_header_alone() {
-    for shared in [false, true] {
+    for (shared, length) in [(false, 32), (true, 32), (false, 31)] {
         let mut case = case("header-only");
         let (dir, _) = two_commits(&mut case, false);
-        set_len(&super::sidecar(&dir.join(FILE_NAME), "-wal"), 32);
+        set_len(&super::sidecar(&dir.join(FILE_NAME), "-wal"), length);
         let holder = File::open(&dir).expect("open the spool directory");
         if shared {
             holder
@@ -10059,21 +10318,18 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
         let sync = recording(&calls, &dir);
         let hold = |at: &Path| File::open(at);
         let handle = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync)
-            .expect("open beside a log of 32 bytes");
+            .expect("open beside a log of its header or less");
+        let leg = format!("shared {shared}, a log of {length} bytes");
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take()),
-            (2, vec![("directory", 32), ("log", 32), ("log", 0)]),
-            "shared {shared}: the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
+            (2, vec![("directory", length), ("log", length), ("log", 0)]),
+            "{leg}: the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
         );
-        assert_eq!(
-            log_length(&dir),
-            0,
-            "shared {shared}: the open emptied the log"
-        );
+        assert_eq!(log_length(&dir), 0, "{leg}: the open emptied the log");
         assert_eq!(
             account(&handle),
             (at(BASE + 1), at(BASE), vec![arrival("first")]),
-            "shared {shared}: the delivery that the file holds reads back"
+            "{leg}: the delivery that the file holds reads back"
         );
         drop((handle, holder));
         case.remove();
