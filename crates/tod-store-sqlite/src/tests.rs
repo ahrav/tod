@@ -6101,9 +6101,11 @@ mod directory_sync {
             remove(&dir);
         }
 
-        fn interrupting(store: &SqliteStore, mode: &'static str) {
+        fn interrupting(store: &SqliteStore, mode: &'static str) -> [Arc<AtomicUsize>; 2] {
             let armed = Arc::new(AtomicBool::new(false));
             let arm = Arc::clone(&armed);
+            let prepared = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&prepared);
             let hook = move |context: AuthContext<'_>| {
                 if let AuthAction::Pragma {
                     pragma_name: "wal_checkpoint",
@@ -6111,6 +6113,7 @@ mod directory_sync {
                 } = context.action
                     && value == mode
                 {
+                    counted.fetch_add(1, Ordering::SeqCst);
                     arm.store(true, Ordering::SeqCst);
                 }
                 Authorization::Allow
@@ -6120,10 +6123,17 @@ mod directory_sync {
             connection
                 .authorizer(Some(hook))
                 .expect("install the authorizer");
-            let fire = move || armed.swap(false, Ordering::SeqCst);
+            let fired = Arc::new(AtomicUsize::new(0));
+            let raised = Arc::clone(&fired);
+            let fire = move || {
+                let interrupt = armed.swap(false, Ordering::SeqCst);
+                raised.fetch_add(usize::from(interrupt), Ordering::SeqCst);
+                interrupt
+            };
             connection
                 .progress_handler(1, Some(fire))
                 .expect("install the progress handler");
+            [prepared, fired]
         }
 
         #[test]
@@ -6143,13 +6153,16 @@ mod directory_sync {
                     len(&dir) >= Some(536_000),
                     "the log reaches the length; {leg}"
                 );
-                if leg == "busy_timeout" {
+                let (_, logged, mark) = reading(live(&store.raw()));
+                assert_eq!(mark, 0, "no pass ran behind the first commit; {leg}");
+                let counts = if leg == "busy_timeout" {
                     let mut inner = store.raw();
                     let connection = inner.connection.as_mut().expect("a live connection");
                     refusing(connection, "busy_timeout");
+                    None
                 } else {
-                    interrupting(&store, leg);
-                }
+                    Some(interrupting(&store, leg))
+                };
                 let answer = store.commit(put(2));
                 let expected = fault.map_or(Ok(()), |_| Err(CommitError::Unavailable));
                 assert_eq!(answer, expected, "the commit; {leg}");
@@ -6158,6 +6171,29 @@ mod directory_sync {
                     .map(|fault| (fault.phase(), fault.class(), fault.code()));
                 assert_eq!(found, fault, "the fault; {leg}");
                 assert!(holds(&store, 2), "the commit's record reads; {leg}");
+                if let Some([prepared, fired]) = counts {
+                    let counts = (
+                        prepared.load(Ordering::SeqCst),
+                        fired.load(Ordering::SeqCst),
+                    );
+                    assert_eq!(
+                        counts,
+                        (1, 1),
+                        "the statement was prepared once and its interrupt fired once; {leg}"
+                    );
+                }
+                if leg == "FULL" {
+                    let (held, frames, copied) = reading(live(&store.raw()));
+                    assert_eq!(
+                        (held, copied),
+                        (0, 0),
+                        "the interrupted pass was held and moved no mark; {leg}"
+                    );
+                    assert!(
+                        frames > logged,
+                        "the log keeps its frames and gains the commit's: {frames}; {leg}"
+                    );
+                }
                 drop(store);
                 remove(&dir);
             }
