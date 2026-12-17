@@ -8,6 +8,8 @@
 //! `from_connection`. A last clock reading above `i64::MAX` makes every later valid commit on the handle return
 //! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
+//!
+//! When `log_length` returns at least `bound` bytes before the write, `commit` requires a complete `TRUNCATE` checkpoint; on `Pass::Held` it returns `CommitError::Unavailable` before `apply` starts the write, and the handle stays usable.
 
 use std::time::{Duration, Instant};
 
