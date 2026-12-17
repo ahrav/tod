@@ -1,10 +1,14 @@
 use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, ffi, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::error::{Failure, Fault, settle, write_failure};
+use crate::error::{ErrorClass, Failure, Fault, settle, write_failure};
 use crate::file::sidecar;
 use crate::{Durability, FsBlobStore, State};
 
@@ -18,6 +22,10 @@ const BEGIN: &str = "begin the write";
 const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
 const RETIRE: &str = "close a connection left inside its transaction";
+const EMPTY: &str = "empty the compartment's log";
+const PAUSE: Duration = Duration::from_millis(1);
+const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
+const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -59,12 +67,22 @@ impl FsBlobStore {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
             if self.durability == Durability::Full {
-                File::open(sidecar(&self.path(compartment), "-wal"))
-                    .and_then(|log| log.sync_all())
-                    .map_err(|error| {
-                        Fault::io("sync the compartment's log", &error)
-                            .quarantine(PortErrorKind::Unavailable)
-                    })?;
+                let failed = |error: std::io::Error| {
+                    Fault::io("sync the compartment's log", &error)
+                        .quarantine(PortErrorKind::Unavailable)
+                };
+                let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
+                let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
+                let step = if held {
+                    empty(&entry.connection)
+                } else {
+                    Ok(())
+                };
+                let step = step.and_then(|()| log.sync_all().map_err(failed));
+                if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
+                    drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+                }
+                step?;
             }
             entry.synced = true;
         }
@@ -104,6 +122,49 @@ impl FsBlobStore {
         }
         drop(guard);
         Ok(())
+    }
+}
+
+/// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
+fn empty(connection: &Connection) -> Result<(), Failure> {
+    let busy = Fault {
+        step: EMPTY,
+        class: ErrorClass::Busy,
+        code: ffi::SQLITE_BUSY,
+    };
+    let failed = |error: rusqlite::Error| {
+        let fault = Fault::engine(EMPTY, &error);
+        if fault.class == ErrorClass::Busy {
+            fault.usable()
+        } else {
+            fault.quarantine(PortErrorKind::Unavailable)
+        }
+    };
+    let began = Instant::now();
+    loop {
+        let answer: (i64, i64, i64) = connection
+            .query_one("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(failed)?;
+        match answer {
+            (0, 0, 0) => {
+                return connection.release_memory().map_err(|error| {
+                    Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable)
+                });
+            }
+            UNCOUNTED => {}
+            (1, _, _) => return Err(busy.usable()),
+            _ => return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
+        }
+        let timeout: u32 = connection
+            .query_one("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(failed)?;
+        let timeout = Duration::from_millis(timeout.into());
+        thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));
+        if began.elapsed() >= timeout {
+            return Err(busy.usable());
+        }
     }
 }
 
