@@ -5253,7 +5253,7 @@ mod acceptance {
             let seed = tod_seed();
             let name = "walk_leaves_running_tasks_other_waits_and_live_jobs";
             let input = tool_input(&mut Stream::new(seed, name));
-            for state in ["running", "registered", "live", "unknown"] {
+            for state in ["running", "registered", "live", "unknown", "half a lease"] {
                 let mut world = World::new();
                 let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
                 world.sandbox = Some(probed.clone());
@@ -5272,6 +5272,13 @@ mod acceptance {
                             .unwrap();
                         park(&holder, &lease);
                         (task, awaited)
+                    }
+                    "half a lease" => {
+                        let (task, job, _) = parked_call(&world, state, &input, true);
+                        let mut half = world.rig.task(task).0;
+                        half.lease_expires_at = None;
+                        world.rig.put(Record::Task(half));
+                        (task, job)
                     }
                     _ => {
                         let (task, job, _) = parked_call(&world, state, &input, false);
@@ -5527,6 +5534,33 @@ mod acceptance {
                 );
                 assert!(putting(&commits, &Key::Wait(job)).is_empty(), "{change}");
             }
+
+            let mut world = World::new();
+            let (task, job, _) = parked_call(&world, "half at the cancel", &input, false);
+            let mut half = world.rig.task(task).0;
+            half.lease_expires_at = None;
+            let plant = peer_put(&world.rig, Record::Task(half.clone()));
+            let (probed, _, _) = restart(&mut world);
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            let store = walker.store.clone();
+            probed.arm(job, move || store.before_get(Key::Task(task), plant));
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "a task whose lease reads half written at the cancel's read gets no cancel"
+            );
+            assert_eq!(
+                world.rig.task(task).0,
+                half,
+                "the walk leaves that row as it stands"
+            );
+            assert!(putting(&commits, &Key::Wait(job)).is_empty());
 
             let mut world = World::new();
             let (task, job, kept) = parked_call(&world, "parked again", &input, false);

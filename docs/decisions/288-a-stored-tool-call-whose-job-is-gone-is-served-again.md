@@ -85,7 +85,8 @@ worker starts its first walk in its first take-in. A page shorter than the page 
 starts once one period has passed since that page's clock reading.
 
 - For each wait of a page, in order, the crate-private `Kernel::serve_parked` reads the wait's task row and goes on
-  only where it reads `Waiting`; it derives the tool-call note's id and goes on only where that note stands in the
+  only where it reads `Waiting` and is well formed, both lease fields stored or neither (`Task::is_well_formed`, the
+  guard of the take-in's retire); it derives the tool-call note's id and goes on only where that note stands in the
   wait's compartment; it probes the job; where the probe reads `Gone` it reads the wait again and goes on only where
   it reads `Open` and stands as the rule asks; and it then applies the rule with the note's command hash. A wait of a
   task in another state, a wait with no tool-call note, a job that reads `Live` or `Unknown` and a wait that left
@@ -102,7 +103,8 @@ starts once one period has passed since that page's clock reading.
 - The walk holds no lease. Its cancel is the crate-private `Kernel::cancel_parked` beside `run_tool`'s: one commit
   with no fence that puts the wait `Cancelled` under the version read and the task `Pending` under the version
   read, as a completion and a timeout put a parked task. It is made only where, in each of its plans, the wait still
-  reads `Open` under the parked task whose row the walk read and that task's row still reads `Waiting`; a task that
+  reads `Open` under the parked task whose row the walk read and that task's row still reads `Waiting` and well
+  formed; a task that
   woke meanwhile and a wait moved to another task end it with no commit, and a row that moved makes it plan again.
 - A call whose serve fails (a read of its rows, of the instances, of the command, of the clock or of the stored
   completions, or the cancel's commit) is passed: the error is dropped, the cursor moves behind its row, and the

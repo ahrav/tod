@@ -19,6 +19,10 @@ use crate::{DenialKind, Kernel, KernelError, Plan, unavailable, unpack};
 
 type Rows = Vec<(Key, Option<u64>)>;
 
+fn is_parked(task: &Task) -> bool {
+    task.state == TaskState::Waiting && task.is_well_formed()
+}
+
 fn call_deadline(now: Timestamp, term: u64) -> Result<Timestamp, KernelError> {
     NoteId::mint(now, 0).ok_or(KernelError::OutOfRange)?;
     now.as_millis()
@@ -206,7 +210,7 @@ impl Kernel {
 
     pub(crate) fn serve_parked(&self, wait: &Wait) -> Result<(), KernelError> {
         let parked = self.load::<Task>(&Key::Task(wait.task))?;
-        let Some((owner, _)) = parked.filter(|(task, _)| task.state == TaskState::Waiting) else {
+        let Some((owner, _)) = parked.filter(|(task, _)| is_parked(task)) else {
             return Ok(());
         };
         let Some(report) = self.job_report(wait)? else {
@@ -263,8 +267,7 @@ impl Kernel {
                 return Ok(Plan::Done(()));
             };
             let parked = self.load::<Task>(&Key::Task(owner))?;
-            let waiting = |(task, _): &(Task, u64)| task.state == TaskState::Waiting;
-            let Some((mut task, task_version)) = parked.filter(waiting) else {
+            let Some((mut task, task_version)) = parked.filter(|(task, _)| is_parked(task)) else {
                 return Ok(Plan::Done(()));
             };
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
