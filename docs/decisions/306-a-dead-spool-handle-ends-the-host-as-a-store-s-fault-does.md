@@ -25,8 +25,8 @@ Each quoted text keeps its bytes where it stands.
   shows a failed handle through no public function, so a failed producer handle leaves the intake at 503 and the
   file `healthy` until a restart, and a failed reader handle leaves the intake at 202 while nothing is taken in".
   It ends for the reader handle, which the loop is given: a dead reader handle ends the host. The producer handle
-  that the intake's endpoint appends through comes with #219, which this change's base does not hold. Until a
-  ticket that lands behind #219 gives that handle to the loop's read, a dead producer handle leaves the intake at
+  that the intake's endpoint appends through comes with #219, which this change's base does not hold. Until
+  ticket 219 gives that handle to the loop's read, a dead producer handle leaves the intake at
   503 and the file keeping the state that the start wrote, `healthy` once the gate is wired, until a restart.
 - Issue #209's "the spool gains no accessor": the accessor enters here, by the lead's ruling for the first
   deployment.
