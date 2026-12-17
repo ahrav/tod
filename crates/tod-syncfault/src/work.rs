@@ -42,7 +42,8 @@ fn variant() -> &'static str {
 /// handle's first use runs meets a reader's snapshot behind the log's end. `popener` is `opener` with the
 /// reader in a process of its own, which opens behind the fill. `pwriter` is `writer` with the committing
 /// handle in a process of its own. `prewriter` stops a second process inside its first write to a log,
-/// which holds the engine's write lock, while the first handle commits.
+/// which holds the engine's write lock, while the first handle commits. In `warm`, the second handle puts
+/// once ahead of the `writer` schedule's stop, so its commit beside the copy follows its first use.
 fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Option<Vec<Op>> {
     use Op::{Busy, Create, Fill, Hold, Peer, PeerPut, Put, Puts, Release, Third};
     let kind = variant();
@@ -88,7 +89,11 @@ fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Op
         script.extend(ids[1..5].iter().copied().map(Put));
         return Some(script);
     }
-    script.extend([Peer, Put(ids[0])]);
+    script.push(Peer);
+    if kind == "warm" {
+        script.push(PeerPut(Box::leak(format!("{}8", ids[7]).into_boxed_str())));
+    }
+    script.push(Put(ids[0]));
     let grow = |script: &mut Vec<Op>| match (big, fill.get(1)) {
         (Some(id), _) => script.push(Put(id)),
         (None, Some(&frames)) => {
@@ -112,7 +117,7 @@ fn paired(fill: &[u32], big: Option<&'static str>, ids: [&'static str; 8]) -> Op
             grow(&mut script);
             script.push(Release);
         }
-        "writer" => script.extend([Busy(big), PeerPut(ids[7]), Release]),
+        "writer" | "warm" => script.extend([Busy(big), PeerPut(ids[7]), Release]),
         _ => grow(&mut script),
     }
     script.extend(ids[1..5].iter().copied().map(Put));
@@ -922,7 +927,9 @@ fn put<S: Store>(held: Option<&Arc<S>>, log: &Log, id: &str) -> Result<(), Strin
     match answer {
         Ok(detail) => {
             log.line("put", id, "OK", &detail);
-            let program = std::env::var_os("SYNCFAULT_ACKED").filter(|_| log.label() != "first");
+            let quiet =
+                log.label() == "first" && std::env::var_os("SYNCFAULT_ACKED_FIRST").is_none();
+            let program = std::env::var_os("SYNCFAULT_ACKED").filter(|_| !quiet);
             if let Some(program) = program {
                 let ran = std::process::Command::new(program).arg(id).status();
                 assert!(
@@ -1535,6 +1542,7 @@ fn base(store: &str) -> &str {
         "pwriter",
         "reader",
         "writer",
+        "warm",
         "plain",
         "opener",
         "process",
