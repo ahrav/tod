@@ -29,6 +29,7 @@ const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: u64 = 1_000;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
+/// Multiplying the frame-count threshold by `SMALLEST_FRAME` gives the byte threshold.
 const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
@@ -185,6 +186,7 @@ enum Pass {
     Held,
 }
 
+/// A non-busy `statement` error takes precedence over an error restoring or reading back the busy timeout.
 fn pass(connection: &mut Connection, statement: &str, patient: bool) -> rusqlite::Result<Pass> {
     let wait = timeout(connection)?;
     let began = Instant::now();
