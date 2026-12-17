@@ -10159,6 +10159,55 @@ fn reopened(dir: &Path, row: &str) -> ((u64, u64), u32) {
 }
 
 #[test]
+fn a_first_open_beside_no_log_sets_0600_on_an_empty_index_and_appends() {
+    use std::os::unix::fs::PermissionsExt;
+    let rerun = std::env::var_os(UNPRIVILEGED).is_some();
+    if rerun {
+        println!("{STARTED}");
+    }
+    if modes_bypassed() {
+        assert!(!rerun, "the rerun opens a file at mode 0000");
+        let test = "tests::a_first_open_beside_no_log_sets_0600_on_an_empty_index_and_appends";
+        assert!(
+            held_without_bypass(test),
+            "a run that the modes bind passes"
+        );
+        return;
+    }
+    for bits in [0o400, 0o200, 0o000] {
+        let mut case = case("masked-index-no-log");
+        let (dir, created) = spool(&mut case);
+        drop(created);
+        let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+        let stood = (log.exists(), index_of(&dir).exists());
+        assert_eq!(
+            stood,
+            (false, false),
+            "{bits:03o}: no log and no index stand"
+        );
+        File::create_new(index_of(&dir)).expect("make an empty index");
+        set_index_mode(&dir, bits);
+        settled(&dir);
+        let handle = IntakeSpool::open(&dir).unwrap_or_else(|error| panic!("{bits:03o}: {error}"));
+        let found = std::fs::symlink_metadata(index_of(&dir)).expect("read the index");
+        let mode = found.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{bits:03o}: the index at 0600");
+        let name = source("producer");
+        let appended = handle.append(&name, &arrival("a"));
+        assert_eq!(
+            appended,
+            Ok(at(BASE + 1)),
+            "{bits:03o}: an append through the handle"
+        );
+        drop(handle);
+        case.remove();
+    }
+    if rerun {
+        println!("{MODES_HELD}");
+    }
+}
+
+#[test]
 fn a_first_open_sets_0600_on_an_empty_index_and_keeps_an_index_with_bytes() {
     use std::os::unix::fs::MetadataExt;
     let rerun = std::env::var_os(UNPRIVILEGED).is_some();
