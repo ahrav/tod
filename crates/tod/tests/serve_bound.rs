@@ -1,10 +1,14 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../tod-intake-spool/tests/support/kill.rs"]
+mod kill;
 #[path = "service/support.rs"]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,16 +24,20 @@ use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Wired};
 use tod_blob_fs::FsBlobStore;
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record, RecordKind,
+    RecordStore, Transaction, Versioned,
+};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, Event, EventStatus, PayloadRef, Task, TaskId,
-    TaskState, Timestamp,
+    CompartmentId, ContentHash, CorrelationId, DeliveryId, Event, EventId, EventStatus, Key,
+    PayloadRef, SourceId, Task, TaskId, TaskState, Timestamp,
 };
 use tod_core::run::RunReply;
 use tod_core::trace::TraceLabel;
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
 use tod_kernel::{EndCause, PassKind};
+use tod_store_sqlite::SqliteStore;
 
 use support::{Case, START, StoreClock};
 
@@ -42,7 +50,15 @@ type Switch = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
     BlobLock,
+    RecordLock,
+    Grant(Loss),
     Submit(Answer),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    Refused,
+    Unanswered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,9 +147,41 @@ fn taken(steps: &Steps) -> Vec<Stepped> {
 
 const SPIN: usize = 512;
 
+type Each = Box<dyn FnMut(usize) + Send>;
+
+struct Course {
+    shape: Shape,
+    from: Option<usize>,
+    rounds: usize,
+    calm: usize,
+    each: Each,
+}
+
+impl Course {
+    fn of(shape: Shape, rounds: usize) -> Self {
+        Self {
+            shape,
+            from: None,
+            rounds,
+            calm: CALM,
+            each: Box::new(|_| {}),
+        }
+    }
+
+    fn quiet(waits: usize, each: Each) -> Self {
+        Self {
+            shape: Shape::BlobLock,
+            from: None,
+            rounds: 0,
+            calm: waits,
+            each,
+        }
+    }
+}
+
 fn hooks(
     clock: &StoreClock,
-    rounds: usize,
+    (from, rounds, calm): (Option<usize>, usize, usize),
     begin: Switch,
     end: Switch,
 ) -> (Wait, tod::serve::Stops, Steps) {
@@ -141,6 +189,7 @@ fn hooks(
     let (seen, begun) = (Arc::clone(&steps), AtomicBool::new(false));
     let since = Arc::new(AtomicUsize::new(0));
     let spun = Arc::clone(&since);
+    let at_claim = Arc::clone(&begin);
     let stops = support::stops(move |stop| {
         let Stop::Stepped(stepped) = stop else {
             return;
@@ -150,22 +199,26 @@ fn hooks(
             "the loop took {SPIN} steps with no wait"
         );
         let claimed = matches!(stepped, Stepped::Passed(pass) if pass.did == PassKind::Claimed);
-        if claimed && rounds > 0 && !begun.swap(true, Ordering::SeqCst) {
-            begin();
+        if claimed && from.is_none() && rounds > 0 && !begun.swap(true, Ordering::SeqCst) {
+            at_claim();
         }
         seen.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(stepped.clone());
     });
     let (clock, mut waits) = (clock.clone(), 0);
+    let last = from.unwrap_or(0) + rounds;
     let wait: Wait = Box::new(move |_| {
         since.store(0, Ordering::SeqCst);
         waits += 1;
-        if waits == rounds {
+        if from == Some(waits) {
+            begin();
+        }
+        if waits == last && rounds > 0 {
             end();
         }
         clock.advance(TERM);
-        if waits >= rounds + CALM {
+        if waits >= last + calm {
             Woke::Done
         } else {
             Woke::Again
@@ -185,6 +238,31 @@ fn looped_with(
     rounds: usize,
     late: Option<(usize, &'static str)>,
 ) -> Vec<Stepped> {
+    let layout = case.layout();
+    let mut course = Course::of(shape, rounds);
+    course.each = Box::new(move |waited| {
+        if let Some((_, id)) = late.filter(|(at, _)| *at == waited) {
+            support::append(&layout, &[id]);
+        }
+    });
+    let (status, steps) = coursed(case, clock, course);
+    assert_eq!(status, 0, "the loop's status");
+    steps
+}
+
+fn record_file(layout: &Layout) -> PathBuf {
+    let records = layout.data().join(tod::stores::RECORDS);
+    records.join(tod_store_sqlite::FILE_NAME)
+}
+
+fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>) {
+    let Course {
+        shape,
+        from,
+        rounds,
+        calm,
+        mut each,
+    } = course;
     let Wired {
         layout,
         mut health,
@@ -195,7 +273,16 @@ fn looped_with(
     } = support::wired(case, clock);
     health.write(Status::Healthy).expect("the healthy line");
     let mut runner: Arc<dyn Runner> = fixed.runner.clone();
+    let mut lossy = None;
     let (begin, end) = match shape {
+        Shape::Grant(loss) => {
+            let down = Arc::new(AtomicBool::new(false));
+            let up = Arc::clone(&down);
+            lossy = Some((loss, Arc::clone(&down)));
+            let begin: Switch = Arc::new(move || down.store(true, Ordering::SeqCst));
+            let end: Switch = Arc::new(move || up.store(false, Ordering::SeqCst));
+            (begin, end)
+        }
         Shape::BlobLock => {
             let at = CompartmentId::of(support::registered(&*opened.records));
             let file = blob_file(&layout, at);
@@ -204,6 +291,14 @@ fn looped_with(
             let blobs = FsBlobStore::open(&layout.data().join("blobs")).expect("a second handle");
             blobs.adopt(at, own).expect("the adopted connection");
             opened.blobs = Arc::new(blobs);
+            lock(&file)
+        }
+        Shape::RecordLock => {
+            let file = record_file(&layout);
+            let own = Connection::open(&file).expect("a connection for the store's handle");
+            own.busy_timeout(Duration::ZERO).expect("a busy timeout");
+            let records = SqliteStore::from_connection(own, clock.host());
+            opened.records = Arc::new(records.expect("the adopted connection"));
             lock(&file)
         }
         Shape::Submit(answer) => {
@@ -219,27 +314,31 @@ fn looped_with(
             (begin, end)
         }
     };
-    let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+    let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+    if let Some((loss, down)) = lossy {
+        let inner = Arc::clone(&ports.record_store);
+        ports.record_store = Arc::new(Grants { inner, down, loss });
+    }
+    if from == Some(0) {
+        begin();
+    }
     let faults = Faults::of(&opened);
     let stepper = Stepper::new(ports, runner).expect("a worker");
-    let (mut wait, stops, steps) = hooks(clock, rounds, begin, end);
+    let (mut wait, stops, steps) = hooks(clock, (from, rounds, calm), begin, end);
     let mut waited = 0;
     let wait: Wait = Box::new(move |period| {
         waited += 1;
-        if let Some((_, id)) = late.filter(|(at, _)| *at == waited) {
-            support::append(&layout, &[id]);
-        }
+        each(waited);
         wait(period)
     });
     let status = run::run(stepper, &faults, wait, &stops, &mut health);
-    assert_eq!(status, 0, "the loop's status");
-    taken(&steps)
+    (status, taken(&steps))
 }
 
 fn entered(case: &Case, clock: &StoreClock, rounds: usize) -> Vec<Stepped> {
     let layout = case.layout();
     let (begin, end) = lock(&blob_file(&layout, compartment(&layout, clock)));
-    let (wait, stops, steps) = hooks(clock, rounds, begin, end);
+    let (wait, stops, steps) = hooks(clock, (None, rounds, CALM), begin, end);
     let host = Host {
         store_clock: clock.host(),
         wait,
@@ -265,6 +364,8 @@ struct Passes {
     started: usize,
     finished: usize,
     idle: usize,
+    paused: usize,
+    unread: usize,
     other: usize,
 }
 
@@ -272,7 +373,8 @@ fn passes(steps: &[Stepped]) -> Passes {
     let mut count = Passes::default();
     for step in steps {
         let Stepped::Passed(pass) = step else {
-            count.other += 1;
+            count.paused += usize::from(matches!(step, Stepped::Paused(_)));
+            count.unread += usize::from(matches!(step, Stepped::Unread));
             continue;
         };
         match pass.did {
@@ -291,6 +393,7 @@ struct Held {
     tasks: Vec<Task>,
     events: Vec<Event>,
     checkpoints: BTreeMap<TaskId, Vec<ContentHash>>,
+    notes: usize,
 }
 
 impl Held {
@@ -310,6 +413,7 @@ impl Held {
             tasks: support::tasks(&records),
             events: support::events(&records),
             checkpoints,
+            notes: support::rows(&records, RecordKind::Note).len(),
         }
     }
 
@@ -486,8 +590,12 @@ fn a_submit_refused_through_eight_grants_leaves_eight_entries_of_one_hash() {
 }
 
 fn cancel(case: &Case, clock: &StoreClock, task: TaskId) -> String {
-    let ports = support::operator_ports(&case.layout(), clock);
-    let root = case.root().to_path_buf();
+    cancel_in(case.root(), &case.layout(), clock, task)
+}
+
+fn cancel_in(root: &std::path::Path, layout: &Layout, clock: &StoreClock, task: TaskId) -> String {
+    let ports = support::operator_ports(layout, clock);
+    let root = root.to_path_buf();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let exit = operator::run(&Command::Cancel { root, task }, &ports, &mut out, &mut err);
     assert_eq!(exit, Exit::Ran, "{}", String::from_utf8_lossy(&err));
@@ -599,7 +707,7 @@ fn ended_behind_claim(case: &Case, clock: &StoreClock) -> bool {
 }
 
 fn run_to_the_end(case: &Case, clock: &StoreClock) -> Passes {
-    let (wait, stops, steps) = hooks(clock, 0, idle_switch(), idle_switch());
+    let (wait, stops, steps) = hooks(clock, (None, 0, CALM), idle_switch(), idle_switch());
     let host = Host {
         store_clock: clock.host(),
         wait,
@@ -908,5 +1016,494 @@ fn starts_that_end_unhealthy_behind_a_refused_blob_commit_take_one_grant_each() 
         );
         assert_eq!(grants, vec![1; tasks]);
         case.finish();
+    }
+}
+
+const TEN_TERMS: u64 = 10 * LEASE_TERM_MS;
+
+fn waits_until(clock: &StoreClock, at: u64) -> usize {
+    let ahead = at.saturating_sub(clock.now());
+    usize::try_from(ahead.div_ceil(TERM)).expect("a count of waits")
+}
+
+fn waits_before(steps: &[Stepped], kind: PassKind) -> Vec<usize> {
+    let (mut waits, mut found) = (0, Vec::new());
+    for step in steps {
+        if matches!(step, Stepped::Passed(pass) if pass.did == kind) {
+            found.push(waits);
+        }
+        waits += usize::from(step.idle());
+    }
+    found
+}
+
+/// One task at the restart bound behind a blob lock of eight rounds, and the store time `rest` past the expiry
+/// of its eighth lease. The clock stands one round behind the lock's end.
+fn stood(name: &str, rest: u64) -> (Case, StoreClock, u64) {
+    let (case, clock) = set_up(name, &ARRIVALS[..1]);
+    let mut course = Course::of(Shape::BlobLock, RESTART_BOUND as usize);
+    course.calm = 1;
+    assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
+    let held = Held::read(&case.layout(), &clock);
+    assert_eq!(held.at_bound(), 1, "{:?}", held.tasks);
+    let expiry = held.tasks[0].lease_expires_at.expect("the eighth lease");
+    (case, clock, expiry.as_millis() + rest)
+}
+
+struct Row {
+    ended: u8,
+    steps: Vec<Stepped>,
+    held: Held,
+    lines: Vec<String>,
+    health: String,
+}
+
+impl Row {
+    fn claims(&self) -> Vec<usize> {
+        waits_before(&self.steps, PassKind::Claimed)
+    }
+
+    fn cancelled(&self) -> usize {
+        let cancelled = |task: &&Task| task.state == TaskState::Cancelled;
+        self.held.tasks.iter().filter(cancelled).count()
+    }
+}
+
+fn measured(case: &Case, clock: &StoreClock, course: Course) -> Row {
+    let (ended, steps) = coursed(case, clock, course);
+    Row {
+        ended,
+        steps,
+        held: Held::read(&case.layout(), clock),
+        lines: status(case, clock),
+        health: support::status(&case.layout()).0,
+    }
+}
+
+fn told(label: &str, row: &Row) {
+    let count = passes(&row.steps);
+    let grants: Vec<u32> = row.held.tasks.iter().map(|t| t.grants_since_step).collect();
+    let tokens: Vec<u64> = row
+        .held
+        .tasks
+        .iter()
+        .map(|t| t.fencing_token.get())
+        .collect();
+    eprintln!(
+        "stand: {label}: the loop ended {}, health {}; claims behind waits {:?}, not started {}, started \
+         {}, finished {}, idle {}, paused steps {}, unread steps {}; at the bound {}, done {}, cancelled {}, \
+         events handled {}, checkpoint entries {}, notes {}; counts {grants:?}, tokens {tokens:?}; status \
+         alerts: restarts {}, pending {}",
+        row.ended,
+        row.health,
+        row.claims(),
+        count.not_started,
+        count.started,
+        count.finished,
+        count.idle,
+        count.paused,
+        count.unread,
+        row.held.at_bound(),
+        row.held.done(),
+        row.cancelled(),
+        row.held.handled(),
+        row.held.entries(),
+        row.held.notes,
+        alerts(&row.lines, "restarts"),
+        alerts(&row.lines, "pending"),
+    );
+}
+
+fn record_lock_inside_a_stand(name: &str, rest: u64) -> (usize, Row) {
+    let (case, clock, rested) = stood(name, rest);
+    let due = waits_until(&clock, rested);
+    let mut course = Course::of(Shape::RecordLock, 5);
+    course.from = Some(due - 2);
+    let row = measured(&case, &clock, course);
+    let label = format!(
+        "a record lock from wait {} to wait {}, {rest} ms past the eighth lease behind wait {due}",
+        due - 2,
+        due + 3
+    );
+    told(&label, &row);
+    case.finish();
+    (due + 3, row)
+}
+
+fn paused_inside_a_stand(name: &str, rest: u64, lift: isize) -> (usize, usize, Row) {
+    let (case, clock, rested) = stood(name, rest);
+    let due = waits_until(&clock, rested);
+    let lift = due
+        .checked_add_signed(lift)
+        .expect("the wait of the resume");
+    let (layout, at) = (case.layout(), clock.clone());
+    let each: Each = Box::new(move |wait| {
+        if wait == 1 {
+            support::pause(&layout, &at);
+        }
+        if wait == lift {
+            support::resume(&layout, &at);
+        }
+    });
+    let row = measured(&case, &clock, Course::quiet(due.max(lift) + CALM, each));
+    let label = format!(
+        "a pause at wait 1 and a resume at wait {lift}, {rest} ms past the eighth lease behind wait {due}"
+    );
+    told(&label, &row);
+    case.finish();
+    (due, lift, row)
+}
+
+fn cancelled_inside_a_stand(name: &str, rest: u64) -> (usize, Row) {
+    let (case, clock, rested) = stood(name, rest);
+    let due = waits_until(&clock, rested);
+    let task = Held::read(&case.layout(), &clock).tasks[0].id;
+    let (root, at) = (case.root().to_path_buf(), clock.clone());
+    let each: Each = Box::new(move |wait| {
+        if wait == 2 {
+            let layout = Layout::new(&root).expect("the case root resolves");
+            let printed = cancel_in(&root, &layout, &at, task);
+            assert_eq!(printed, format!("task id={task} state=cancelled\n"));
+        }
+    });
+    let row = measured(&case, &clock, Course::quiet(due + CALM, each));
+    let label = format!("a cancel at wait 2, {rest} ms past the eighth lease behind wait {due}");
+    told(&label, &row);
+    case.finish();
+    (due, row)
+}
+
+fn stands(row: &Row) {
+    assert_eq!((row.ended, row.health.as_str()), (0, "healthy"));
+    assert_eq!(row.claims(), Vec::<usize>::new());
+    assert_eq!((row.held.at_bound(), row.held.done()), (1, 0));
+    assert_eq!(alerts(&row.lines, "restarts"), 1, "{:?}", row.lines);
+}
+
+#[test]
+fn a_record_lock_inside_a_stand_takes_no_claim() {
+    let (_, row) = record_lock_inside_a_stand("serve-stand-records", TEN_TERMS);
+    stands(&row);
+}
+
+#[test]
+fn a_pause_inside_a_stand_takes_no_claim() {
+    for lift in [-2, 3] {
+        let (_, lift, row) = paused_inside_a_stand("serve-stand-paused", TEN_TERMS, lift);
+        stands(&row);
+        assert_eq!(passes(&row.steps).paused, lift - 1);
+    }
+}
+
+#[test]
+fn a_cancel_inside_a_stand_ends_the_stand() {
+    let (_, row) = cancelled_inside_a_stand("serve-stand-cancelled", TEN_TERMS);
+    assert_eq!((row.ended, row.health.as_str()), (0, "healthy"));
+    assert_eq!(row.claims(), Vec::<usize>::new());
+    let ended = (row.cancelled(), row.held.handled(), row.held.entries());
+    assert_eq!(ended, (1, 1, 0), "the event had no run");
+    assert_eq!(alerts(&row.lines, "restarts"), 0, "{:?}", row.lines);
+}
+
+const TEST: &str = "child";
+const TOKEN: &str = "@tod-kill ";
+const CLAIMED: &str = "at claimed";
+
+/// The role `claimed <millis>` starts the service on the case's root with the store's clock at `<millis>`. It
+/// reports `at claimed` and blocks at its first claim, and reports `ended <status>` where the entry returns.
+#[test]
+fn child() {
+    let Some(role) = kill::role() else {
+        return;
+    };
+    let at = role.strip_prefix("claimed ").expect("a claim role");
+    let clock = StoreClock::at(at.parse().expect("the store clock's time"));
+    let stops = support::stops(|stop| {
+        if matches!(stop, Stop::Stepped(Stepped::Passed(pass)) if pass.did == PassKind::Claimed) {
+            kill::report(CLAIMED);
+            kill::block();
+        }
+    });
+    let host = Host {
+        store_clock: clock.host(),
+        wait: support::done_at_first_wait(),
+        stops,
+    };
+    let status = tod::serve::entry(support::line(), &kill::dir(), host);
+    kill::report(&format!("ended {status}"));
+}
+
+/// One start of the service in a child process at the clock's time. A child that reports its claim is ended by
+/// SIGKILL and the answer is `true`; a child whose entry returns 0 with no claim answers `false`.
+fn killed_behind_claim(case: &Case, clock: &StoreClock) -> bool {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let role = format!("claimed {}", clock.now());
+    let mut command = Process::new(exe);
+    command
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", &role)
+        .env("TOD_KILL_DIR", case.root())
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = support::Child::start(command, &role);
+    let line = child.line(support::OUT, TOKEN);
+    if line == format!("{TOKEN}{CLAIMED}") {
+        let ran = child.kill();
+        assert_eq!(ran.status.signal(), Some(9), "SIGKILL ended the child");
+        return true;
+    }
+    assert_eq!(line, format!("{TOKEN}ended 0"), "a start with no claim");
+    assert!(child.ended().status.success(), "the child's status");
+    false
+}
+
+/// Eight starts a lease term apart, each killed behind its claim, then `terms` further starts a lease term
+/// apart. The answer lists, for each further start, whether it claimed and was killed.
+fn killed_at_eight_starts(name: &str, terms: usize) -> (Case, StoreClock, Vec<bool>) {
+    let (case, clock) = set_up(name, &ARRIVALS[..1]);
+    for start in 1..=RESTART_BOUND {
+        assert!(killed_behind_claim(&case, &clock), "start {start}");
+        let held = Held::read(&case.layout(), &clock);
+        assert_eq!(held.tasks[0].grants_since_step, start, "start {start}");
+        clock.advance(TERM);
+    }
+    let mut later = Vec::new();
+    for _ in 0..terms {
+        later.push(killed_behind_claim(&case, &clock));
+        clock.advance(TERM);
+    }
+    (case, clock, later)
+}
+
+#[test]
+fn a_kill_behind_the_claim_of_each_of_eight_starts_leaves_the_task_at_the_bound() {
+    let (case, clock, later) = killed_at_eight_starts("serve-stand-killed", 12);
+    let held = Held::read(&case.layout(), &clock);
+    let lines = status(&case, &clock);
+    let task = &held.tasks[0];
+    eprintln!(
+        "stand: eight starts killed behind their claim, then 12 starts a lease term apart: claims of \
+         the 12 {:?}; the count {}, token {}, checkpoint entries {}, notes {}; status alerts: restarts {}",
+        later,
+        task.grants_since_step,
+        task.fencing_token.get(),
+        held.entries(),
+        held.notes,
+        alerts(&lines, "restarts"),
+    );
+    assert_eq!(later, vec![false; 12]);
+    assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
+    assert_eq!(task.fencing_token.get(), u64::from(RESTART_BOUND));
+    assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+    case.finish();
+}
+
+const DAY: usize = 2_880;
+
+fn a_day_under(name: &str, shape: Shape) -> Row {
+    let (case, clock) = set_up(name, &ARRIVALS[..1]);
+    let mut course = Course::of(shape, DAY);
+    course.calm = 0;
+    let begun = Instant::now();
+    let row = measured(&case, &clock, course);
+    let label = format!(
+        "{shape:?} through {DAY} lease terms ({} ms on the made clock, {} ms to run), the blob file \
+         at {} rows",
+        DAY as u64 * TERM,
+        begun.elapsed().as_millis(),
+        blob_rows(&case, &clock)
+    );
+    told(&label, &row);
+    case.finish();
+    row
+}
+
+#[test]
+fn a_fault_that_stands_a_day_takes_eight_claims() {
+    let bound = RESTART_BOUND as usize;
+    for (shape, entries) in [
+        (Shape::BlobLock, 0),
+        (Shape::Submit(Answer::Unavailable), bound),
+    ] {
+        let row = a_day_under("serve-stand-day", shape);
+        assert_eq!((row.ended, row.health.as_str()), (0, "healthy"));
+        assert_eq!(
+            row.claims(),
+            (0..bound).collect::<Vec<usize>>(),
+            "{shape:?}"
+        );
+        let count = passes(&row.steps);
+        assert_eq!((count.not_started, count.started), (bound, 0), "{shape:?}");
+        let ended = (row.held.at_bound(), row.held.done(), row.held.entries());
+        assert_eq!(ended, (1, 0, entries), "{shape:?}");
+        assert_eq!(alerts(&row.lines, "restarts"), 1, "{:?}", row.lines);
+    }
+}
+
+struct Grants {
+    inner: Arc<dyn RecordStore>,
+    down: Arc<AtomicBool>,
+    loss: Loss,
+}
+
+/// A grant is the one commit of the worker's handle that puts a leased `Running` task under no fence.
+fn grants(transaction: &Transaction) -> bool {
+    let fence = |guard: &Guard| matches!(guard, Guard::Fence(..));
+    let leased = |put: &Put| {
+        matches!(put.record(), Record::Task(task)
+            if task.lease_holder.is_some() && task.state == TaskState::Running)
+    };
+    !transaction.guards().iter().any(fence) && transaction.puts().iter().any(leased)
+}
+
+impl RecordStore for Grants {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.inner.scan(kind)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        if !self.down.load(Ordering::SeqCst) || !grants(&transaction) {
+            return self.inner.commit(transaction);
+        }
+        if self.loss == Loss::Unanswered {
+            self.inner.commit(transaction)?;
+        }
+        Err(CommitError::Unavailable)
+    }
+}
+
+fn grants_lost_from_the_start(name: &str, loss: Loss, rounds: usize, calm: usize) -> Row {
+    let (case, clock) = set_up(name, &ARRIVALS[..1]);
+    let mut course = Course::of(Shape::Grant(loss), rounds);
+    course.from = Some(0);
+    course.calm = calm;
+    let row = measured(&case, &clock, course);
+    told(&format!("each grant {loss:?} through wait {rounds}"), &row);
+    case.finish();
+    row
+}
+
+fn grants_lost_inside_a_stand(name: &str, loss: Loss, rest: u64) -> (usize, Row) {
+    let (case, clock, rested) = stood(name, rest);
+    let due = waits_until(&clock, rested);
+    let mut course = Course::of(Shape::Grant(loss), 3);
+    course.from = Some(due - 1);
+    course.calm = usize::try_from(rest / LEASE_TERM_MS).expect("lease terms") + CALM;
+    let row = measured(&case, &clock, course);
+    let label = format!(
+        "each grant {loss:?} from wait {} to wait {}, {rest} ms past the eighth lease behind wait {due}",
+        due - 1,
+        due + 2
+    );
+    told(&label, &row);
+    case.finish();
+    (due, row)
+}
+
+#[test]
+fn a_grant_the_record_store_refuses_spends_no_grant() {
+    let rounds = RESTART_BOUND as usize + 4;
+    let row = grants_lost_from_the_start("serve-stand-refused", Loss::Refused, rounds, CALM);
+    assert_eq!((row.ended, row.health.as_str()), (0, "healthy"));
+    assert_eq!(row.claims(), vec![rounds]);
+    assert_eq!((row.held.at_bound(), row.held.done()), (0, 1));
+    assert_eq!(row.held.tasks[0].fencing_token.get(), 1);
+}
+
+#[test]
+fn a_grant_whose_answer_is_lost_spends_a_grant_and_eight_leave_the_task_at_the_bound() {
+    let bound = RESTART_BOUND as usize;
+    let row =
+        grants_lost_from_the_start("serve-stand-unanswered", Loss::Unanswered, bound - 1, CALM);
+    assert_eq!(row.claims(), vec![bound - 1]);
+    assert_eq!((row.held.at_bound(), row.held.done()), (0, 1));
+    assert_eq!(
+        row.held.tasks[0].fencing_token.get(),
+        u64::from(RESTART_BOUND)
+    );
+
+    let row = grants_lost_from_the_start("serve-stand-unanswered", Loss::Unanswered, bound, CALM);
+    assert_eq!((row.ended, row.health.as_str()), (0, "healthy"));
+    assert_eq!(row.claims(), Vec::<usize>::new(), "the worker saw no claim");
+    let count = passes(&row.steps);
+    assert_eq!((count.not_started, count.started), (0, 0));
+    let ended = (row.held.at_bound(), row.held.done(), row.held.entries());
+    assert_eq!(ended, (1, 0, 0));
+    assert_eq!(
+        row.held.tasks[0].fencing_token.get(),
+        u64::from(RESTART_BOUND)
+    );
+    assert_eq!(alerts(&row.lines, "restarts"), 1, "{:?}", row.lines);
+}
+
+#[test]
+fn a_lost_grant_inside_a_stand_changes_nothing() {
+    for loss in [Loss::Refused, Loss::Unanswered] {
+        let (_, row) = grants_lost_inside_a_stand("serve-stand-lost", loss, TEN_TERMS);
+        stands(&row);
+        assert_eq!(
+            row.held.tasks[0].fencing_token.get(),
+            u64::from(RESTART_BOUND)
+        );
     }
 }
