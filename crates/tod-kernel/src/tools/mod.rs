@@ -320,6 +320,9 @@ impl Kernel {
         let entry = IndexEntry::OpenWaitTask(task);
         let mut reports = self.select_indexed(&entry, |row| {
             let (wait, _) = unpack::<Wait>(row)?;
+            if (wait.task, wait.state) != (task, WaitState::Open) {
+                return Ok(None);
+            }
             self.job_report(&wait)
         })?;
         reports.sort_by_key(|report| (report.presence, report.job));

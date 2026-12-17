@@ -17,7 +17,8 @@ No port gains a method, no record's stored form changes, no verb's signature cha
 as it reads it again behind the probe, and only where that wait is `Open`, belongs to the task the pass serves (the
 lease's task in the waking pass, the parked task whose row the walk read) and stands in that task's compartment.
 The probe itself is made only for a call whose note stands in its wait's compartment, as the checkpoint's reader
-`probed_wait_stands` requires. The rule reads `Compute::held` of the wait's task and looks for the instance whose
+`probed_wait_stands` requires, and `jobs` probes a row of its page only where it is an `Open` wait of the task it
+reads. The rule reads `Compute::held` of the wait's task and looks for the instance whose
 limit equals the wait's deadline, which is the limit of the call's own instance, since `run_tool` stores that limit
 as the deadline. Among several instances of that limit it takes the greatest handle, as `run_tool`'s own choice of
 an instance does, so the repeat names the call's instance wherever no instance of that limit with a greater handle

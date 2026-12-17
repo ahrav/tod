@@ -364,6 +364,8 @@ struct BeforeGet {
     armed: Mutex<Option<(Key, Hook)>>,
     pages: Mutex<Vec<(IndexEntry, usize, usize)>>,
     gets: Mutex<Vec<Key>>,
+    /// `foreign` adds its row, in key order, to each page of its entry that the hooked store answers.
+    foreign: Mutex<Option<(IndexEntry, Versioned)>>,
 }
 
 impl BeforeGet {
@@ -373,6 +375,7 @@ impl BeforeGet {
             armed: Mutex::new(None),
             pages: Mutex::new(Vec::new()),
             gets: Mutex::new(Vec::new()),
+            foreign: Mutex::new(None),
         })
     }
 
@@ -446,7 +449,13 @@ impl RecordStore for BeforeGet {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let page = self.inner.records_with(entry, after, limit)?;
+        let mut page = self.inner.records_with(entry, after, limit)?;
+        if let Some((named, row)) = locked(&self.foreign).clone()
+            && named == *entry
+        {
+            page.push(row);
+            page.sort_by_key(|row| row.record().key());
+        }
         locked(&self.pages).push((entry.clone(), limit.get(), page.len()));
         Ok(page)
     }
@@ -4967,6 +4976,34 @@ mod acceptance {
                     "{change}: no cancel"
                 );
             }
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
+            let (task, job) = (stored.task, stored.job);
+            let other = world.task("foreign");
+            let (holder, _, _) = world.second();
+            let lease = holder.claim(other).unwrap();
+            let sandbox = world.rig.ports.sandbox();
+            sandbox.fail_next_submit(PortErrorKind::OutcomeUnknown);
+            let foreign = holder.run_tool(&lease, input.clone()).unwrap();
+            let row = world.rig.row(&Key::Wait(foreign));
+            let (mut fresh, pages) = paged_hand(&world, 64);
+            *locked(&pages.foreign) = Some((IndexEntry::OpenWaitTask(task), row));
+            fresh.play_with(reader(vec![]));
+            fresh.start();
+            assert_eq!(
+                probed.probes(),
+                [
+                    (ResourceHandle::Job(job), Presence::Gone),
+                    (ResourceHandle::Job(job), Presence::Live)
+                ],
+                "another task's open wait in the task's page is neither probed nor served"
+            );
+            let sent: Vec<_> = probed.sent().iter().map(|(_, id, _)| *id).collect();
+            assert_eq!(sent, [job], "the task's own call alone is submitted again");
+            assert_eq!(world.rig.wait(foreign).state, WaitState::Open);
         }
 
         #[test]
@@ -5405,6 +5442,51 @@ mod acceptance {
             );
             assert_eq!(rows(&world), before, "neither task's row changes");
             assert!(putting(&commits, &Key::Wait(job)).is_empty());
+
+            let elsewhere = CompartmentId::of(ScopeId::STORE);
+            for change in ["a note elsewhere", "a wait elsewhere"] {
+                let mut world = World::new();
+                let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(probed.clone());
+                let (task, job, _) = parked_call(&world, change, &input, true);
+                let mut wait = world.rig.wait(job);
+                assert_ne!(wait.compartment, elsewhere, "{change}");
+                if change == "a note elsewhere" {
+                    let id = call_note_id(CallKind::Tool, job, wait.created_at).unwrap();
+                    let row = world.rig.row(&Key::Note(id)).into_record();
+                    let Record::Note(mut note) = row else {
+                        panic!("a note under the call's note key: {row:?}");
+                    };
+                    note.compartment = elsewhere;
+                    world.rig.put(Record::Note(note));
+                } else {
+                    let blobs = world.rig.ports.ports().blob_store;
+                    let _ = blobs.put(elsewhere, &input.input).unwrap();
+                    wait.compartment = elsewhere;
+                    probed.arm(job, peer_put(&world.rig, Record::Wait(wait)));
+                }
+                let (submits, row) = (world.submitted(), world.rig.row(&Key::Task(task)));
+                let mut walker = world.plain(64);
+                let commits = applied(&walker);
+                walker.worker.take_in();
+                let probes = match change {
+                    "a note elsewhere" => vec![],
+                    _ => vec![(ResourceHandle::Job(job), Presence::Gone)],
+                };
+                assert_eq!(probed.probes(), probes, "{change}");
+                assert_eq!(
+                    world.submitted(),
+                    submits,
+                    "{change}: the walk submits nothing"
+                );
+                assert_eq!(world.rig.wait(job).state, WaitState::Open, "{change}");
+                assert_eq!(
+                    world.rig.row(&Key::Task(task)),
+                    row,
+                    "{change}: the task's row stands"
+                );
+                assert!(putting(&commits, &Key::Wait(job)).is_empty(), "{change}");
+            }
 
             let mut world = World::new();
             let (task, job, kept) = parked_call(&world, "parked again", &input, false);
