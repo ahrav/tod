@@ -315,6 +315,15 @@ impl Store for Records {
                 vec![Open, Put("r7001"), Put("r7002")]
             };
         }
+        if matches!(variant(), "serve" | "servelong") && phase == "first" {
+            let early = [Create, Put("r1"), Put("r2"), Put("m3"), Close, Open];
+            let late = if variant() == "serve" {
+                vec![Put("r4"), Put("m7"), Put("r5"), Put("m8"), Put("r6")]
+            } else {
+                vec![Put("r4"), Put("m7"), Put("r5"), Op::Fill(1000)]
+            };
+            return early.into_iter().chain(late).collect();
+        }
         if variant() == "rewrite" && phase == "first" {
             // One handle. The first automatic checkpoint grows the store file and syncs it; the second
             // one, behind the rewrites, copies pages of records the first one wrote.
@@ -398,6 +407,8 @@ fn payload(id: &str) -> Vec<u8> {
     let name = id.split(':').nth(1).unwrap_or(id);
     let len = if name.starts_with("big") {
         1_300_000
+    } else if name.starts_with("mid") {
+        500_000
     } else {
         3_000
     };
@@ -465,6 +476,26 @@ impl Store for Blobs {
             } else {
                 vec![Open, Put("c1:p7001"), Put("c1:p7002")]
             };
+        }
+        if matches!(variant(), "serve" | "serveturn") && phase == "first" {
+            let early = [
+                Create,
+                Put("c1:p1"),
+                Put("c1:p2"),
+                Put("c2:p3"),
+                Close,
+                Open,
+            ];
+            // c1:big5 carries the log past 1,000 frames, the engine's automatic checkpoint bound, so the
+            // commit of c1:p6 in `serveturn` starts the log anew.
+            let grow = if variant() == "serve" {
+                "c1:mid5"
+            } else {
+                "c1:big5"
+            };
+            let failed = [Put("c1:p4"), Put("c1:p1"), Put(grow), Put("c1:p6")];
+            let late = [Put("c1:p8"), Put("c2:p9"), Put("c1:p10")];
+            return early.into_iter().chain(failed).chain(late).collect();
         }
         if variant() == "getter" && phase != "first" {
             // The second process reads and closes, so its handle never reaches a first put.
@@ -616,6 +647,19 @@ impl Store for Spool {
                 vec![Open, Put("a7001"), Put("a7002"), Put("k7001")]
             };
         }
+        if variant() == "serve" && phase == "first" {
+            let early = [
+                Create,
+                Put("a1"),
+                Put("a2"),
+                Put("b3"),
+                Put("k2"),
+                Close,
+                Open,
+            ];
+            let late = [Put("a4"), Put("b7"), Put("a5"), Put("a6"), Put("k5")];
+            return early.into_iter().chain(late).collect();
+        }
         if variant() == "torn" && phase == "first" {
             let early = [
                 Create,
@@ -759,12 +803,23 @@ struct Log {
     acks: PathBuf,
     step: Option<PathBuf>,
     phase: String,
+    /// In the `reopen` and `keep` modes, `again` becomes true before the step that announces the open
+    /// after an error.
+    again: AtomicBool,
 }
 
 impl Log {
+    fn label(&self) -> &str {
+        if self.again.load(Ordering::SeqCst) {
+            "second"
+        } else {
+            &self.phase
+        }
+    }
+
     fn step(&self, label: &str) {
         if let Some(path) = &self.step {
-            fs::write(path, format!("{}: {label}", self.phase)).expect("write the step");
+            fs::write(path, format!("{}: {label}", self.label())).expect("write the step");
         }
     }
 
@@ -775,7 +830,7 @@ impl Log {
             .open(&self.acks)
             .expect("open the acks");
         let detail = detail.replace(['\t', '\n'], " ");
-        writeln!(file, "{}\t{op}\t{id}\t{result}\t{detail}", self.phase).expect("write an ack");
+        writeln!(file, "{}\t{op}\t{id}\t{result}\t{detail}", self.label()).expect("write an ack");
     }
 }
 
@@ -809,7 +864,8 @@ fn put<S: Store>(held: Option<&Arc<S>>, log: &Log, id: &str) -> Result<(), Strin
     match answer {
         Ok(detail) => {
             log.line("put", id, "OK", &detail);
-            if let Some(program) = std::env::var_os("SYNCFAULT_ACKED") {
+            let program = std::env::var_os("SYNCFAULT_ACKED").filter(|_| log.label() != "first");
+            if let Some(program) = program {
                 let ran = std::process::Command::new(program).arg(id).status();
                 assert!(
                     ran.is_ok_and(|status| status.success()),
@@ -823,6 +879,13 @@ fn put<S: Store>(held: Option<&Arc<S>>, log: &Log, id: &str) -> Result<(), Strin
             Ok(())
         }
         Err(text) => Err(text),
+    }
+}
+
+fn hook(name: &str) {
+    if let Some(program) = std::env::var_os(name) {
+        let ran = std::process::Command::new(program).status();
+        assert!(ran.is_ok_and(|status| status.success()), "{name} ran");
     }
 }
 
@@ -1047,7 +1110,11 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
     let mut stopped: Option<JoinHandle<()>> = None;
     let mut reader: Option<std::process::Child> = None;
     // A later process generates ids apart from the first one's.
-    let start = if log.phase == "first" { 0 } else { 100_000 };
+    let start = if log.phase == "first" && variant() != "servelong" {
+        0
+    } else {
+        100_000
+    };
     let next = Arc::new(AtomicUsize::new(start));
     for op in S::script(&log.phase) {
         let (name, id) = match op {
@@ -1299,6 +1366,38 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                             }
                         }
                     }
+                    "reopen" | "keep" => {
+                        hook("SYNCFAULT_FAULTED");
+                        if let Some(held) = &handle {
+                            log.step("put on the faulted handle");
+                            match held.put(S::PROBE) {
+                                Ok(detail) => log.line("put", S::PROBE, "OK", &detail),
+                                Err(text) => log.line("probe", S::PROBE, "REFUSED", &text),
+                            }
+                        }
+                        log.step("leave the faulted handle");
+                        if mode == "reopen" {
+                            drop(handle.take());
+                        } else {
+                            std::mem::forget(handle.take());
+                        }
+                        if let Some(healed) = gate("healed") {
+                            fs::write(healed, "").expect("write the healed marker");
+                        }
+                        hook("SYNCFAULT_LEFT");
+                        log.again.store(true, Ordering::SeqCst);
+                        log.step("open after the error");
+                        match S::open(dir) {
+                            Ok((opened, note)) => {
+                                handle = Some(Arc::new(opened));
+                                log.line("open", "", "OK", &note);
+                            }
+                            Err(text) => {
+                                log.line("open", "", "ERR", &text);
+                                std::process::exit(0);
+                            }
+                        }
+                    }
                     _ => std::process::exit(0),
                 }
             }
@@ -1365,6 +1464,9 @@ fn base(store: &str) -> &str {
         "onward",
         "whole",
         "adopted",
+        "servelong",
+        "serveturn",
+        "serve",
     ] {
         if let Some(short) = store
             .strip_suffix(kind)
@@ -1390,6 +1492,7 @@ pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
         acks: acks.to_owned(),
         step: std::env::var_os("SYNCFAULT_STEP").map(PathBuf::from),
         phase: phase.to_owned(),
+        again: AtomicBool::new(false),
     });
     if phase == "held" {
         match base(store) {

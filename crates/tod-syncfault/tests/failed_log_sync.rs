@@ -39,6 +39,33 @@ enum Span {
     Call,
     Rest,
     RestThenClose,
+    /// When fault injection triggers, one sync call fails. The first process drops the faulted handle,
+    /// reopens the store, and issues puts.
+    CallThenReopen,
+    /// When fault injection triggers, one sync call fails. The first process keeps the faulted handle open,
+    /// reopens the store, and issues puts.
+    CallThenKeep,
+    /// When fault injection triggers, successive sync calls fail. The first process drops the faulted
+    /// handle, reopens the store, and issues puts.
+    RestThenReopen,
+}
+
+impl Span {
+    fn rest(self) -> bool {
+        matches!(
+            self,
+            Self::Rest | Self::RestThenClose | Self::RestThenReopen
+        )
+    }
+
+    fn exit(self) -> &'static str {
+        match self {
+            Self::RestThenClose => "clean",
+            Self::CallThenReopen | Self::RestThenReopen => "reopen",
+            Self::CallThenKeep => "keep",
+            Self::Call | Self::Rest => "kill",
+        }
+    }
 }
 
 /// `put` identifies the commit whose log sync the harness targets in the `store` workload.
@@ -137,28 +164,28 @@ impl Case {
     }
 
     fn first(&self, scenario: Scenario, pages: Pages, call: usize) {
+        self.first_with(scenario, pages, call, &[]);
+    }
+
+    fn first_with(&self, scenario: Scenario, pages: Pages, call: usize, more: &[(&str, String)]) {
         let fail = if pages == Pages::Synced { 0 } else { call };
         let data = if pages == Pages::Dirty {
             "keep"
         } else {
             "drop"
         };
-        let shape = if scenario.span != Span::Call && fail > 0 {
+        let shape = if scenario.span.rest() && fail > 0 {
             "rest"
         } else {
             "once"
         };
-        let exit = if scenario.span == Span::RestThenClose {
-            "clean"
-        } else {
-            "kill"
-        };
-        let settings = [
+        let mut settings = vec![
             ("SYNCFAULT_FAIL", fail.to_string()),
             ("SYNCFAULT_DATA", data.to_owned()),
             ("SYNCFAULT_SHAPE", shape.to_owned()),
-            ("SYNCFAULT_EXIT", exit.to_owned()),
+            ("SYNCFAULT_EXIT", scenario.span.exit().to_owned()),
         ];
+        settings.extend(more.iter().cloned());
         self.process("first", &settings);
         let acks = self.text("acks");
         let refused: Vec<&str> = acks
@@ -317,6 +344,69 @@ fn inside_the_copy(scenario: Scenario, pages: Pages) -> Vec<Reading> {
     .collect()
 }
 
+/// One process runs the whole workload. The image holds what the passed syncs made durable.
+fn behind_the_reopen(scenario: Scenario, pages: Pages) -> Vec<Reading> {
+    let case = Case::new(scenario.store);
+    case.first(scenario, pages, log_sync(scenario));
+    let acks = case.text("acks");
+    let later = |line: &&str| matches!(fields(line).as_slice(), ["second", "put", _, "OK", _]);
+    let puts = acks.lines().filter(later).count();
+    assert!(
+        puts > 0 || pages == Pages::Synced,
+        "the handle of the second open acknowledges a put"
+    );
+    let label = format!("behind the second open of one process, which acknowledged {puts} puts");
+    vec![case.read("synced", label)]
+}
+
+/// One process runs the whole workload, and the harness ends it before selected main-file writes that
+/// follow the failed put. The image holds the main files as written beside the logs as synced.
+fn inside_the_copy_behind_the_reopen(scenario: Scenario, pages: Pages) -> Vec<Reading> {
+    let call = log_sync(scenario);
+    let logged = [("SYNCFAULT_EVENTS", "1".to_owned())];
+    let probe = Case::new(scenario.store);
+    probe.first_with(scenario, pages, call, &logged);
+    if pages == Pages::Synced {
+        let label = "behind the process, in which every sync passed".to_owned();
+        return vec![probe.read("synced", label)];
+    }
+    let events = probe.text("shadow/events.log");
+    let copy: Vec<usize> = events
+        .lines()
+        .filter_map(|line| match fields(line).as_slice() {
+            [_, number, "pwrite", name, _, _, step, _]
+                if (step.starts_with("second: ") || step.ends_with("the faulted handle"))
+                    && !name.ends_with("-wal")
+                    && !name.ends_with("-shm") =>
+            {
+                number.parse().ok()
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        copy.len() >= 2,
+        "the process copies two pages or more behind the failed put: {copy:?}"
+    );
+    let stride = (copy.len() / 12).max(1);
+    let cuts = (1..copy.len()).step_by(stride);
+    cuts.map(|at| {
+        let case = Case::new(scenario.store);
+        let cut = [
+            logged[0].clone(),
+            ("SYNCFAULT_CUT_EVENT", copy[at].to_string()),
+        ];
+        case.first_with(scenario, pages, call, &cut);
+        let label = format!(
+            "ahead of write {} of {} of the copy behind the failed put",
+            at + 1,
+            copy.len()
+        );
+        case.read("mains", label)
+    })
+    .collect()
+}
+
 /// The stores' promise at a power loss: the image opens, and every put that answered `Ok` is present.
 fn keeps(readings: &[Reading]) {
     let broken = |reading: &Reading| match &reading.opened {
@@ -343,6 +433,16 @@ fn keeps(readings: &[Reading]) {
 
 macro_rules! scenario {
     ($name:ident, $images:ident, $store:literal, $put:literal, $span:ident) => {
+        scenario!(
+            $name,
+            $images,
+            $store,
+            $put,
+            $span,
+            #[ignore = "fails on main at 7ef16143: open admits a log that the device never received"]
+        );
+    };
+    ($name:ident, $images:ident, $store:literal, $put:literal, $span:ident, $(#[$clean:meta])*) => {
         mod $name {
             use super::*;
 
@@ -363,7 +463,7 @@ macro_rules! scenario {
             }
 
             #[test]
-            #[ignore = "fails on main at 7ef16143: open admits a log that the device never received"]
+            $(#[$clean])*
             fn where_the_failed_sync_leaves_its_pages_clean() {
                 keeps(&$images(SCENARIO, Pages::Clean));
             }
@@ -390,7 +490,7 @@ scenario!(
     behind_the_second_process,
     "blobs",
     "c1:p4",
-    Call
+    Call,
 );
 scenario!(
     spool_keeps_the_next_handles_puts,
@@ -432,7 +532,7 @@ scenario!(
     behind_the_second_process,
     "blobs-prefix",
     "c1:p7",
-    Call
+    Call,
 );
 scenario!(
     record_store_opens_inside_the_next_handles_copy,
@@ -454,4 +554,77 @@ scenario!(
     "blobs-closer",
     "c1:p6",
     Call
+);
+scenario!(
+    record_store_keeps_the_puts_behind_a_reopen_in_one_process,
+    behind_the_reopen,
+    "records-serve",
+    "m7",
+    RestThenReopen,
+    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
+);
+scenario!(
+    record_store_opens_behind_a_reopen_and_an_automatic_checkpoint,
+    behind_the_reopen,
+    "records-servelong",
+    "m7",
+    RestThenReopen,
+    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
+);
+scenario!(
+    record_store_keeps_the_puts_behind_a_reopen_whose_close_passed,
+    behind_the_reopen,
+    "records-serve",
+    "m7",
+    CallThenReopen,
+);
+scenario!(
+    record_store_keeps_the_puts_beside_a_kept_faulted_handle,
+    behind_the_reopen,
+    "records-serve",
+    "m7",
+    CallThenKeep,
+);
+scenario!(
+    spool_keeps_the_puts_behind_a_reopen_in_one_process,
+    behind_the_reopen,
+    "spool-serve",
+    "b7",
+    RestThenReopen,
+    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
+);
+scenario!(
+    spool_keeps_the_puts_beside_a_kept_faulted_handle,
+    behind_the_reopen,
+    "spool-serve",
+    "b7",
+    CallThenKeep,
+);
+scenario!(
+    blob_store_keeps_the_puts_behind_a_reopen_in_one_process,
+    behind_the_reopen,
+    "blobs-serve",
+    "c1:p6",
+    RestThenReopen,
+);
+scenario!(
+    blob_store_keeps_the_puts_beside_a_kept_faulted_handle,
+    behind_the_reopen,
+    "blobs-serve",
+    "c1:p6",
+    CallThenKeep,
+);
+scenario!(
+    blob_store_keeps_its_puts_inside_the_copy_behind_a_reopen,
+    inside_the_copy_behind_the_reopen,
+    "blobs-serve",
+    "c1:p6",
+    RestThenReopen,
+);
+scenario!(
+    blob_store_keeps_the_puts_behind_a_reopen_on_a_log_started_anew,
+    behind_the_reopen,
+    "blobs-serveturn",
+    "c1:p6",
+    RestThenReopen,
 );

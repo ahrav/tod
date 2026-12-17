@@ -5,6 +5,9 @@
 //! process. The call numbered by `SYNCFAULT_FAIL` sets `errno` to `EIO` and returns -1 before invoking the
 //! underlying sync. `sync.log` of the shadow directory holds one line for each call.
 //!
+//! When `config.around` is `None`, `SYNCFAULT_SHAPE` is `rest` and `SYNCFAULT_FAIL` is positive, each sync
+//! call numbered above `SYNCFAULT_FAIL` fails if the `healed` marker is absent from the shadow directory.
+//!
 //! The shadow directory named by `SYNCFAULT_SHADOW` holds the image a power loss leaves. The driver enrolls
 //! the root, and the library tracks each file created inside a tracked directory.
 //!
@@ -405,7 +408,11 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         let around = config.around.as_ref();
         let around = around.filter(|_| hit(config.fail) && !config.truncation);
         let failed = config.around.is_none()
-            && (hit(config.fail) || (config.rest && config.fail > 0 && number > config.fail));
+            && (hit(config.fail)
+                || (config.rest
+                    && config.fail > 0
+                    && number > config.fail
+                    && !config.shadow.join("healed").exists()));
         let skipped = !failed && hit(config.skip);
         if let Some((before, _)) = around {
             run(before);
