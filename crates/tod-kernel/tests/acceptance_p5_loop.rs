@@ -832,13 +832,25 @@ mod acceptance {
             }
             steps.push(Step::Handle(StepEnd::Park));
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
-            let applied = fx.counted();
+            let (applied, wrote) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (counted, writes) = (applied.clone(), wrote.clone());
+            fx.store.record_commits(move |transaction| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if transaction
+                    .puts()
+                    .iter()
+                    .any(|put| matches!(put.record(), Record::Task(_) | Record::Wait(_)))
+                {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
+            });
             let role = Role::once(steps.clone());
             fx.play(seed, move |_| role.clone());
             let task = fx.task("one-at-a-time");
             fx.start();
             for (k, step) in (1..).zip(&steps) {
                 let before = applied.load(Ordering::SeqCst);
+                let written = wrote.load(Ordering::SeqCst);
                 let did = fx.did();
                 let commits = applied.load(Ordering::SeqCst) - before;
                 assert_eq!(
@@ -862,6 +874,11 @@ mod acceptance {
                         assert_eq!(turn(did, kind).refused, None);
                         assert_eq!(fx.reply(k as u64), reply);
                         assert_eq!(commits, 1, "a wait or a step is one applied transaction");
+                        assert_eq!(
+                            wrote.load(Ordering::SeqCst) - written,
+                            1,
+                            "a wait or a step is one applied transaction"
+                        );
                         if !*in_step {
                             let id = script::wait_at(seed, k as u64 - 1, far).correlation_id;
                             assert_eq!(
