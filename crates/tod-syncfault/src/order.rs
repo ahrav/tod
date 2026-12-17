@@ -418,7 +418,7 @@ fn host(dir: &Path, acks: &Path, plan: Plan, append: bool) -> Ports {
         let acked = acked.unwrap_or_else(|error| shared.fatal("reading", &error));
         let cursor = cursor(&shared, &ports, index);
         let base = (AT + 2 * kernel_at as u64) << 20;
-        if cursor.get() > base && cursor < acked {
+        if acked.get() > base && cursor < acked {
             let (cursor, acked) = (cursor.get(), acked.get());
             shared.line(&format!(
                 "H\tbehind\t{kernel_at}\t{index}\t{cursor}\t{acked}"
