@@ -2669,7 +2669,7 @@ fn lost_claim_scenario() -> (Scenario, Arc<Mutex<LostClaim>>) {
 #[test]
 fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry() {
     use crate::faults::{ANSWERED, KIND_MOVE};
-    let seed = 826;
+    let seed = 2242;
     assert_eq!(crate::seed::cohort(seed), 2, "duplicate and delay");
     let (scenario, seen) = lost_claim_scenario();
     let report = run(scenario, CASE, seed, Oracle::On);

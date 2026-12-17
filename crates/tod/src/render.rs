@@ -67,6 +67,7 @@ pub fn alert(standing: &StandingAlert) -> String {
         Alert::Pause { .. } => ("pause", "store".to_owned()),
         Alert::Budget { scope, .. } if *scope == ScopeId::STORE => ("budget", "store".to_owned()),
         Alert::Budget { scope, .. } => ("budget", scope.to_string()),
+        Alert::RestartBound { task, .. } => ("restarts", task.to_string()),
     };
     let recorded = if standing.recorded { "yes" } else { "no" };
     format!(
@@ -103,7 +104,8 @@ pub fn fleet(status: &FleetStatus) -> Vec<String> {
 mod tests {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::records::{
-        Alert, IntakeFailure, Position, ScopeId, SourceId, TaskId, TaskState, Timestamp,
+        Alert, FencingToken, IntakeFailure, Position, ScopeId, SourceId, TaskId, TaskState,
+        Timestamp,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_kernel::{SourceState, SourceStatus, StandingAlert};
@@ -236,6 +238,15 @@ mod tests {
         assert_eq!(
             alert(&StandingAlert::new(old, false)),
             "alert kind=pending subject=s onset_ms=8 recorded=no"
+        );
+        let restarts = Alert::RestartBound {
+            task: id,
+            onset: at(9),
+            token: FencingToken::new(8).unwrap(),
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(restarts, false)),
+            "alert kind=restarts subject=00000000000100000000000000000002 onset_ms=9 recorded=no"
         );
     }
 }

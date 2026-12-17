@@ -794,12 +794,12 @@ fn nested_dispatch(seed: u64, refuse: bool) -> Nested {
     }
 }
 
-/// At seed 35 a failed read ends slot 1's dispatch of the marked operation inside slot 0's dispatch. At seed 6
+/// At seed 35 a failed read ends slot 1's dispatch of the marked operation inside slot 0's dispatch. At seed 17
 /// slot 1's dispatch reaches its own mark of that operation inside slot 0's dispatch, and the mark's commit
 /// fails before it applies.
 #[test]
 fn a_dispatch_that_commits_nothing_inside_the_marking_dispatch_leaves_no_attempt_open() {
-    for (seed, refuse) in [(35, false), (6, true)] {
+    for (seed, refuse) in [(35, false), (17, true)] {
         let run = nested_dispatch(seed, refuse);
         let line = run.report.line();
         assert!(run.inside, "seed {seed}: slot 1 nested: {line}");
@@ -901,16 +901,57 @@ fn a_completion_pushed_inside_a_registration_counts_a_racing_push_while_its_wait
     }
 }
 
+/// `registration_grants` returns the report from running `I3_SHAPE` at `seed` with `Oracle::On`, and the grant
+/// of each applied commit that creates the wait of a `register_wait` whose rule counts its premise, in run order.
+fn registration_grants(seed: u64) -> (Report, Vec<Grant>) {
+    use crate::scenarios::waits::{I3, I3_SHAPE};
+    let commits = Arc::new(Mutex::new(BTreeMap::new()));
+    let grants = Arc::new(Mutex::new(Vec::new()));
+    let (last, seen) = (Arc::clone(&commits), Arc::clone(&grants));
+    let hooks = Hooks {
+        grant: Some(Box::new(move |slot, call: &Call, grant| {
+            if call.method == Method::Commit {
+                hold(&commits, "commits").insert(slot, grant);
+            }
+        })),
+        handed: Some(Box::new(move |mark, start, after| {
+            let rule = crate::slot::registration(mark, start, after);
+            if matches!(mark.verb, Verb::RegisterWait(_)) && rule.premise_count("registration") == 1
+            {
+                let grant = hold(&last, "commits").get(&mark.slot).copied();
+                hold(&seen, "grants").push(grant.expect("the registration's commit was granted"));
+            }
+        })),
+        ..Hooks::default()
+    };
+    let plan = crate::plan_tasks::TaskPlan::new(&I3_SHAPE, I3, seed);
+    let scenario = crate::scenarios::tasks::scenario(&plan, &I3_SHAPE);
+    let (report, _) = execute(scenario, I3, seed, Oracle::On, hooks);
+    let grants = hold(&grants, "grants").clone();
+    (report, grants)
+}
+
 #[test]
 fn a_lost_registration_reply_still_counts_the_durable_wait() {
     use crate::roles::waits::witness::ROW_5_REGISTER;
     use crate::scenarios::waits::{I3, I3_SHAPE};
-    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 362, oracle);
+    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 278, oracle);
     let (on, off) = (run(Oracle::On), run(Oracle::Off));
     passed(&on);
     passed(&off);
     assert_eq!(premises(&on, "registration"), 2);
     assert_eq!(count(&on, ROW_5_REGISTER), 2);
+    let (watched, grants) = registration_grants(278);
+    assert_eq!(
+        (watched.digest(), &watched.witnesses),
+        (on.digest(), &on.witnesses),
+        "the watched run is the run of seed 278"
+    );
+    assert_eq!(
+        grants,
+        [Grant::Proceed, Grant::ApplyAndFail],
+        "of the two registrations that count the premise, the second's commit applies and loses its reply"
+    );
     assert_eq!((on.digest(), on.witnesses), (off.digest(), off.witnesses));
 }
 
