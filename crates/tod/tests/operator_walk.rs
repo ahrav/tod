@@ -1,5 +1,5 @@
 #![cfg(all(
-    unix,
+    target_os = "linux",
     feature = "intake-spool",
     feature = "host-os",
     feature = "destination-file",
