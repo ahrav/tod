@@ -44,8 +44,10 @@ of the port. In order:
   can remove or change an earlier row of the batch through a trigger that a peer creates after the handle's schema
   check; the probe behind the last upsert then finds that row unwritten, and the batch fails at the step "check the
   written payload", answers `Unavailable`, quarantines the handle and rolls back (finding C42 of the review round on
-  the change as merged with ticket 292's branch). A put, a list of one row, takes no added probe. The probes read
-  the batch's own rows, so a trigger's change to a row outside the batch stays unseen. No statement sets a sync
+  the change as merged with ticket 292's branch). A put, a list of one row, takes no added probe. The added probes
+  read the rows that the batch wrote and no other, so a trigger's change to any other row stays unseen: a row
+  outside the batch, and the row of a payload of the batch that the first probe found stored, which stays advice.
+  No statement sets a sync
   level. Two equal payloads in one batch are one row and two equal hashes.
 - Each failure takes `put`'s class, quarantine and fault: a payload over the length limit answers `Refused` and
   leaves the handle usable, at the probe's bind or at the row's write; a busy probe or `BEGIN` answers
@@ -269,7 +271,7 @@ behind a refused arrival, where the kernel's case reads the batch calls of a sou
 on a sound handle that opens no compartment and leaves the root's names as they stand, such as a sync of the root;
 that a wiring hands the kernel a store whose batch
 reaches the override, which the trace's 88 payload commits show for the bench's wiring alone; a hash index that
-misses a stored hash, or holds two entries for one hash; a trigger's change to a row outside the batch. A second
+misses a stored hash, or holds two entries for one hash; a trigger's change to a row that the batch did not write. A second
 probe that finds the payload unwritten is
 observed over a hash index that names a row of another stored hash, the probe behind the last upsert that finds an
 earlier row removed or rewritten by its own case, whose trigger a peer creates after the handle's schema check, and
