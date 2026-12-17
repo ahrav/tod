@@ -139,9 +139,11 @@ mechanism; no row has read the state on this rule's head. A producer in
 another process is such a holder, so the first deployment can reach the state. This rule keeps it as a stated
 limit, limit 3 of entry 278. A barrier would stand on a producer's open, which is on the append path: either the
 open whose sync failed leaves the next open a way to tell the state from an idle log, or a shared join syncs an
-empty entry it finds. The cost of that barrier on the bench host's `burst_intake` and a row of the sync-fault
-harness that makes the state and shows what a power loss leaves behind the shared join are not read by this
-entry's builder; a later entry states the answer with them, and until then the limit stands.
+empty entry it finds. The row of the sync-fault harness that makes the state and shows what the next open and a
+power loss leave behind the shared join, and the barrier's cost on the bench host's `burst_intake` and
+`oldest_pending_age`, are read by the lane's later steps; the barrier taken into this rule where it reads the same
+on both measures, or the limit kept with that reading as its ground, is the answer they settle, and until then the
+limit stands.
 
 ## The sentences this narrows
 
