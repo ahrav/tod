@@ -13,6 +13,7 @@ const TEST: &str =
     "acceptance::p1::open_admits_a_standing_file_by_its_owner::refuses_another_owner";
 const CHILD: &str = "TOD_OTHER_OWNER_CHILD";
 const PARENT: &str = "TOD_OTHER_OWNER_PARENT";
+const LAUNCHER: &str = "TOD_OTHER_OWNER_LAUNCHER";
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
 const OTHER: &str = "/etc/passwd";
 const STORES: [&str; 4] = ["main", "adopted", "log", "sound"];
@@ -64,13 +65,17 @@ fn host_runs_the_arm(case: &Path, target: &Path) -> bool {
         .is_ok_and(|status| status.success());
     let other = fs::symlink_metadata(OTHER).ok();
     let own = fs::symlink_metadata(case).ok();
-    let another = other.zip(own).is_some_and(|(other, own)| {
-        other.is_file()
-            && other.nlink() == 1
-            && other.uid() != own.uid()
-            && other.permissions().mode() & 0o077 != 0
-    });
-    probe && another
+    let another = other
+        .zip(own)
+        .is_some_and(|(other, own)| foreign(&other, own.uid()));
+    probe && another && mount_namespace().is_some()
+}
+
+fn foreign(found: &fs::Metadata, own: u32) -> bool {
+    found.is_file()
+        && found.nlink() == 1
+        && found.uid() != own
+        && found.permissions().mode() & 0o077 != 0
 }
 
 /// The initial user namespace uses the identity UID map `0 0 4294967295`.
@@ -85,11 +90,17 @@ fn handed(named: &std::ffi::OsStr) -> PathBuf {
     let resolved = fs::canonicalize(named).ok();
     let beneath = resolved.filter(|case| *case != root && case.starts_with(&root));
     let (own, parent) = (mount_namespace(), std::env::var_os(PARENT));
+    let launcher = std::env::var(LAUNCHER).ok();
+    let launched = launcher == Some(std::os::unix::process::parent_id().to_string());
     match beneath {
-        Some(case) if own.is_some() && parent.is_some() && own != parent && mapped() => case,
+        Some(case)
+            if own.is_some() && parent.is_some() && own != parent && mapped() && launched =>
+        {
+            case
+        }
         _ => panic!(
             "refused handoff: the case directory {named:?} beneath {root:?}, in the mount namespace \
-             {own:?} beside the parent's {parent:?}"
+             {own:?} beside the parent's {parent:?}, launched by {launcher:?}"
         ),
     }
 }
@@ -119,14 +130,13 @@ fn child(case: &Path) {
         bind(target);
         let found = fs::symlink_metadata(target).expect("read the bound file");
         assert!(
-            found.is_file()
-                && found.nlink() == 1
-                && found.uid() != own
-                && found.permissions().mode() & 0o077 != 0,
+            foreign(&found, own),
             "{}: a regular file of one name and another owner, with a group or other bit",
             target.display()
         );
     }
+    let mounted = || [&main, &adopted, &log].map(|dir| listing(dir));
+    let bound = mounted();
     let answers = [
         SqliteStore::open(&main, fixed(1)).map(drop),
         SqliteStore::from_connection(caller, fixed(1)).map(drop),
@@ -137,6 +147,10 @@ fn child(case: &Path) {
         [(); 3].map(|()| Err(refused())),
         "another owner's file at the name of store.db through open and from_connection, and at the \
          log's name through open"
+    );
+    assert!(
+        mounted() == bound,
+        "each refused store as found inside the namespace"
     );
     drop(SqliteStore::open(&sound, fixed(1)).expect("a sound store opens inside the namespace"));
 }
@@ -158,16 +172,24 @@ pub fn case() {
     let listings = || stores.each_ref().map(|dir| listing(dir));
     let before = listings();
     let binary = std::env::current_exe().expect("the test binary's path");
-    let launch = |mut command: Command, named: &Path, parent: Option<OsString>| {
+    let launch = |mut command: Command, named: &Path, parent: Option<OsString>, launcher: u32| {
         command
             .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, named)
+            .env(LAUNCHER, launcher.to_string())
             .env_remove(PARENT)
             .stdin(Stdio::null());
         if let Some(parent) = parent {
             command.env(PARENT, parent);
         }
         command.output().expect("run the child")
+    };
+    let refused_handoff = |run: std::process::Output, named: &Path| {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && stderr.contains("refused handoff"),
+            "{named:?}: {stderr}"
+        );
     };
     let mut handoffs = vec![
         (case.path(), mount_namespace()),
@@ -177,11 +199,9 @@ pub fn case() {
         handoffs.push((case.path(), Some("mnt:[0]".into())));
     }
     for (named, parent) in handoffs {
-        let run = launch(Command::new(&binary), named, parent.clone());
-        let stderr = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            !run.status.success() && stderr.contains("refused handoff"),
-            "{named:?} beside {parent:?}: {stderr}"
+        refused_handoff(
+            launch(Command::new(&binary), named, parent, std::process::id()),
+            named,
         );
     }
     assert!(
@@ -189,9 +209,25 @@ pub fn case() {
         "every store as found behind the refused handoffs"
     );
     if host_runs_the_arm(case.path(), &stores[3].join(FILE_NAME)) {
-        let mut command = Command::new("unshare");
-        command.args(NAMESPACE).arg(&binary);
-        let run = launch(command, case.path(), mount_namespace());
+        let unshared = || {
+            let mut command = Command::new("unshare");
+            command.args(NAMESPACE).arg(&binary);
+            command
+        };
+        refused_handoff(
+            launch(unshared(), case.path(), mount_namespace(), 0),
+            case.path(),
+        );
+        assert!(
+            listings() == before,
+            "every store as found behind the handoff of another launcher"
+        );
+        let run = launch(
+            unshared(),
+            case.path(),
+            mount_namespace(),
+            std::process::id(),
+        );
         let out = String::from_utf8_lossy(&run.stdout);
         assert!(
             run.status.success() && out.contains("test result: ok. 1 passed"),

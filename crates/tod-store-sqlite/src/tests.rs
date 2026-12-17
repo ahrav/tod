@@ -6382,6 +6382,14 @@ mod directory_sync {
             fs::symlink_metadata(path).expect("read the mode").mode() & 0o777
         }
 
+        fn standing(path: &Path) -> bool {
+            match fs::symlink_metadata(path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("read an entry's metadata: {error}"),
+            }
+        }
+
         type Listed = (OsString, u64, u64, u32, u64);
 
         fn entries(dir: &Path) -> Vec<Listed> {
@@ -6436,46 +6444,55 @@ mod directory_sync {
                 (0o400, 0o700),
             ] {
                 let dir = closed_store("masked-empty-log");
+                let row = format!("{masked:o} beside {main:o}");
                 set_mode(&dir.join(FILE_NAME), main);
                 let path = log(&dir);
                 File::create_new(&path).expect("make an empty log");
                 set_mode(&path, masked);
                 let made = fs::symlink_metadata(&path).expect("read the log").ino();
-                let journal = dir.join(format!("{FILE_NAME}-journal"));
-                File::create_new(&journal).expect("make a journal");
-                set_mode(&journal, 0o600);
-                let before = entries(&dir);
-                let (answer, opens) = counted(&dir);
-                assert_eq!(
-                    (answer.map(drop), opens),
-                    (Err(refused(JOURNAL)), 0),
-                    "{masked:o}: a journal beside the empty masked log answers ahead of the repair"
-                );
-                assert_eq!(entries(&dir), before, "{masked:o}: the log keeps its mode");
-                fs::remove_file(&journal).expect("remove the journal");
                 let index = dir.join(format!("{FILE_NAME}-shm"));
+                let journal = dir.join(format!("{FILE_NAME}-journal"));
+                let skipped = format!("{FILE_NAME}-wal");
+                for (blocker, planted, step) in
+                    [(&journal, 0o600, JOURNAL), (&index, 0o400, OPEN_FILE)]
+                {
+                    File::create_new(blocker).expect("make a blocking file");
+                    set_mode(blocker, planted);
+                    let before = (entries(&dir), contents(&dir, &skipped));
+                    let (answer, opens) = counted(&dir);
+                    assert_eq!(
+                        (answer.map(drop), opens),
+                        (Err(refused(step)), 0),
+                        "{row}: {step} beside the empty masked log answers ahead of the repair"
+                    );
+                    assert!(
+                        (entries(&dir), contents(&dir, &skipped)) == before,
+                        "{row}: the log keeps its mode and every file its bytes"
+                    );
+                    fs::remove_file(blocker).expect("remove the blocking file");
+                }
                 let seen = Cell::new(None);
                 let open = |at: &Path| {
                     let found = fs::symlink_metadata(&path).expect("the log stands");
                     let state = (found.ino(), found.len(), found.mode() & 0o777);
-                    seen.set(Some((state, index.exists())));
+                    seen.set(Some((state, standing(&index))));
                     File::open(at)
                 };
                 let store = SqliteStore::enter(&dir, clock(), &open, &File::sync_all)
-                    .unwrap_or_else(|error| panic!("{masked:o}: the store opens: {error}"));
+                    .unwrap_or_else(|error| panic!("{row}: the store opens: {error}"));
                 assert_eq!(
                     seen.get(),
                     Some(((made, 0, 0o600), false)),
-                    "{masked:o}: when the directory's handle opens, the same empty log stands at 0600 and no \
+                    "{row}: when the directory's handle opens, the same empty log stands at 0600 and no \
                      index stands"
                 );
                 assert_eq!(
                     mode(&path),
                     main,
-                    "{masked:o}: behind the open the engine gives the empty log the store file's mode"
+                    "{row}: behind the open the engine gives the empty log the store file's mode"
                 );
-                assert!(holds(&store, 1), "{masked:o}: the record reads");
-                assert_eq!(store.fault(), None, "{masked:o}: the handle has no fault");
+                assert!(holds(&store, 1), "{row}: the record reads");
+                assert_eq!(store.fault(), None, "{row}: the handle has no fault");
                 drop(store);
                 remove(&dir);
             }
@@ -6519,10 +6536,9 @@ mod directory_sync {
             fs::create_dir(&outside).expect("make the second name's directory");
             set_mode(&outside, 0o700);
             let (main, second) = (dir.join(FILE_NAME), outside.join(FILE_NAME));
+            let single = fs::symlink_metadata(&main).expect("read the store file");
             fs::hard_link(&main, &second).expect("a second name");
             let found = fs::symlink_metadata(&main).expect("read the store file");
-            fs::remove_file(&second).expect("remove the second name");
-            let single = fs::symlink_metadata(&main).expect("read the store file");
             let (own, other) = (single.uid(), single.uid() ^ 1);
             assert_eq!(
                 [
@@ -6533,7 +6549,6 @@ mod directory_sync {
                 [Ok(()), Err(refused(OWNER)), Err(OpenError::NotRegularFile)],
                 "one name of this user's, one name of another's, and two names of another's"
             );
-            fs::hard_link(&main, &second).expect("a second name");
             let bytes = read(&main);
             let before = [&dir, &outside].map(|at| entries(at));
             let (answer, opens) = counted(&dir);
@@ -6586,10 +6601,7 @@ mod directory_sync {
             let found = made(&path, 0o400);
             fs::remove_file(&path).expect("the name vanishes");
             assert_eq!(owner_only(&path, &found), Ok(()), "a vanished name");
-            assert!(
-                fs::symlink_metadata(&path).is_err(),
-                "the name stays absent"
-            );
+            assert!(!standing(&path), "the name stays absent");
 
             let found = made(&path, 0o400);
             set_mode(&path, 0o600);
@@ -6706,9 +6718,28 @@ mod directory_sync {
                 contents(&dir, &skipped) == files,
                 "every file but the log keeps its bytes at 0640"
             );
-            set_mode(&path, 0o600);
             sized(AT_THE_BOUND + 535);
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::ModeBits), 0),
+                "the last byte before the next whole frame passes the length on the direct route"
+            );
+            set_mode(&path, 0o600);
             assert_eq!(preflight(&main), Ok(()), "a part of the next frame passes");
+            sized(AT_THE_BOUND + 536);
+            let moved = dir.join("moved-log");
+            fs::rename(&path, &moved).expect("move the log");
+            std::os::unix::fs::symlink(&moved, &path).expect("a link at the log's name");
+            assert_eq!(preflight(&main), Ok(()), "the preflight follows no link");
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::NotRegularFile), 0),
+                "a link at the log's name on the direct route"
+            );
+            fs::remove_file(&path).expect("remove the link");
+            fs::rename(&moved, &path).expect("move the log back");
             sized(AT_THE_BOUND);
             assert_eq!(preflight(&main), Ok(()), "the bound's own length passes");
             sized(u64::try_from(frames.len()).expect("a length"));

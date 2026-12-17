@@ -77,6 +77,8 @@ const LOG_LENGTH: &str = "check the log's length";
 const LOG_MODE: &str = "set the log's mode";
 /// The engine counts a log's frames in 32 bits and its index's mapped 32 KiB regions in the 16-bit `nRegion`
 /// field. `MAX_FRAMES` ends at the last frame of region 65,527.
+/// `unixShmMap` rounds the requested region count up to a multiple of `max(1, system page size / 32 KiB)`; with 256
+/// KiB system pages, 65,527 is the last zero-based region whose rounded region count fits `nRegion`.
 /// The first region fits 4,062 frames beside the 136-byte index header; each later region fits 4,096.
 /// `MAX_FRAMES` in `crates/tod-intake-spool/src/lib.rs` uses the same bound.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
@@ -1080,8 +1082,6 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
         return Err(OpenError::NotRegularFile);
     }
     one_name_and_owner(&found, user)?;
-    // `gate` checks the `-wal` entry's type. `log_len` treats `NotFound` as length zero and propagates other
-    // metadata errors.
     let mut unread = Ok(());
     match fs::symlink_metadata(sidecar(main, "-wal")) {
         Ok(log) if log.is_file() => bounded(&log)?,
