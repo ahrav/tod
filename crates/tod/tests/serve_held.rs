@@ -146,6 +146,7 @@ enum Then {
     Park,
     ParkOrFinish,
     StepOrFinish,
+    AskOnce,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +207,7 @@ impl Peer {
         match self.chosen() {
             Then::Exit | Then::Stepped | Then::StepOrFinish => PeerMove::Exit,
             Then::Again => PeerMove::Ask(RunRequest::RequestEffect(effect())),
-            Then::Finish => self.step(Vec::new(), StepEnd::Finish),
+            Then::Finish | Then::AskOnce => self.step(Vec::new(), StepEnd::Finish),
             Then::Park | Then::ParkOrFinish => {
                 let at = Timestamp::from_millis(START);
                 let salt = 7 + self.parks;
@@ -242,7 +243,8 @@ impl ScriptedPeer for Peer {
                     context.operations.iter().map(|row| row.state).collect();
                 self.say(Said::Listed(states.clone()));
                 let confirmed = |state: &OperationState| *state == OperationState::Confirmed;
-                if !states.is_empty() && states.iter().all(confirmed) {
+                let asked = self.then == Then::AskOnce && !states.is_empty();
+                if asked || (!states.is_empty() && states.iter().all(confirmed)) {
                     self.replied = true;
                     self.step(Vec::new(), StepEnd::Finish)
                 } else if matches!(self.then, Then::Stepped | Then::StepOrFinish)
@@ -1653,6 +1655,17 @@ fn a_grant_taken_back_behind_the_send_leaves_the_operation_confirmed() {
     let confirmed = Said::Effect(OperationState::Confirmed);
     assert_eq!(found.answered(&confirmed), 2, "{:?}", found.said);
     sent_once_and_done(&found, 2);
+}
+
+#[test]
+fn a_grant_sends_nothing_for_a_run_that_asks_its_effect_once() {
+    let bound = RESTART_BOUND as usize;
+    let name = "serve-held-grant-once";
+    let found = granted_as_wired(name, Then::AskOnce, bound + 4, &[(1, true)]);
+    assert_eq!(found.claims, (0..bound).collect::<Vec<usize>>());
+    let denied = Said::Refused("Denied".to_owned());
+    assert_eq!(found.answered(&denied), 1, "{:?}", found.said);
+    held_at_the_bound(&found);
 }
 
 #[test]
