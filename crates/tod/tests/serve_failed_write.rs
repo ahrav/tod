@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::OpenFlags;
-use tod::serve::health::Status;
+use tod::serve::health::{Reason, Status};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{self, Faults, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
@@ -79,9 +79,15 @@ fn first_host(
         fixed,
         clock: host_clock,
         entropy,
+        listener,
         ..
     } = support::wired_at(root, clock);
-    health.write(Status::Healthy).expect("the healthy line");
+    let settled = if listener.wired() {
+        Status::Healthy
+    } else {
+        Status::Unhealthy(Reason::Gate)
+    };
+    health.write(settled).expect("the start's line");
     let reads = Reads {
         records: Arc::clone(&opened.records),
         blobs: Arc::clone(&opened.blobs),
@@ -235,7 +241,7 @@ fn done_behind_the_start_line() -> Woke {
 fn set_up(root: &Path, clock: &StoreClock) {
     let wait: Wait = Box::new(|_| done_behind_the_start_line());
     let host = support::host(clock, wait, support::no_stops());
-    let status = tod::serve::entry(support::line(), root, host);
+    let status = tod::serve::entry(support::line(), root, host, support::tls());
     assert_eq!(status, 0, "the set-up start");
 }
 
@@ -252,7 +258,7 @@ fn followed(root: &Path, clock: &StoreClock, owed: usize) -> u8 {
     });
     let (layout, at) = (Layout::new(root).expect("the root resolves"), clock.clone());
     let stops = support::stops(move |stop| {
-        if let Stop::Written(Status::Healthy) = stop {
+        if let Stop::Written(Status::Healthy | Status::Unhealthy(Reason::Gate)) = stop {
             let records = support::open_records(&layout, &at);
             let tasks = support::tasks(&records);
             let done = tasks.iter().filter(|task| task.state == TaskState::Done);
@@ -264,7 +270,7 @@ fn followed(root: &Path, clock: &StoreClock, owed: usize) -> u8 {
         }
     });
     let host = support::host(clock, wait, stops);
-    tod::serve::entry(support::line(), root, host)
+    tod::serve::entry(support::line(), root, host, support::tls())
 }
 
 fn shelled(ahead: &[&str], script: &str, command: &Command) -> Command {
@@ -420,7 +426,11 @@ fn settled_after(root: &Path, arrivals: &[Arrival]) {
         0,
         "the host that follows"
     );
-    assert_eq!(support::status(&layout).0, "healthy");
+    assert_eq!(
+        support::status(&layout),
+        support::gate(),
+        "the line of a start whose parts open"
+    );
     for kind in [RecordKind::Event, RecordKind::Task] {
         let count = bounded(&layout, kind, arrivals.len() + 1);
         assert_eq!(

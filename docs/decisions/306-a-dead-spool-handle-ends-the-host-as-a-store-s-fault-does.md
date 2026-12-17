@@ -81,6 +81,8 @@ change's head, on aarch64 Linux 6.18, each leg passed 20 runs of 20:
   store's fault, `Full` with the code 13, alone.
 
 Each first host's loop answered 1 with the health file `unhealthy` and `stores`, and each host that follows ended
+at status 0 with the line of a start whose parts open, `unhealthy` with the reason `gate` on a base that holds
+#217's listener and no trust anchor, and ended
 every arrival as one event `Handled` under one task `Done`, with no delivery key under two events. The legs on a
 full file system mount the memory file system in a user namespace and a mount namespace of the child's own with
 the system's `unshare` and `mount`; where the mount alone fails, a leg calls the service's waiver
@@ -102,19 +104,22 @@ The loop takes no further step behind a failed write of its own: it reads the th
 behind at most one raising of the alerts and the stop point. A handle that fails on another thread is found
 behind the loop's wait, at most one idle period of 5,000 ms later where the host's wait keeps the period it is
 asked for. A command or a request of another process
-inside that window reads the stores' committed state through handles of its own, and the health file reads
-`healthy` until the loop's read. The first host's exit is the deployment's retry (H3 of #209): each exit costs
+inside that window reads the stores' committed state through handles of its own, and the health file keeps the
+state that the start wrote, `healthy` once the gate is wired, until the loop's read. The first host's exit is the
+deployment's retry (H3 of #209): each exit costs
 one restart of the unit. In each leg the refusal had ended when the host that follows started, and that host
 opened the root and settled the outstanding work, as a kill's successor does under R6.
 
 ## What stays a limit
 
 - A failed read of the record store that names no fault, #216's limit, unchanged.
-- A spool that answers busy or full for a long time: the file stays `healthy`.
+- A spool that answers busy or full for a long time: the file keeps the state that the start wrote, `healthy`
+  once the gate is wired.
 - A write that fails inside the blob store's lazy open or inside the building of a compartment's file leaves the
-  handle usable by the adapter's rule, so the loop steps on with the file `healthy`.
+  handle usable by the adapter's rule, so the loop steps on with the file keeping the state that the start wrote.
 - A file system that stays full: the write of `unhealthy` finds no room, the host ends at status 1, and the
-  health file of a host that ended at status 1 can read `healthy`, #216's limit, unchanged. A reader of the
+  health file of a host that ended at status 1 can keep the state that the start wrote, `healthy` once the gate
+  is wired, #216's limit, unchanged. A reader of the
   health file needs the unit's state beside it, which is the deploying ticket's, #223.
 - A failed write of the sink, which the first deployment's runs never make.
 - A cause of a dead spool handle that a new handle meets again, such as a stored delivery with no source row:
@@ -124,14 +129,16 @@ opened the root and settled the outstanding work, as a kill's successor does und
   the earlier lease has passed, each such grant raises the task's `grants_since_step`, and a task at
   `RESTART_BOUND`, 8, stays refused by `claim` after the cause is repaired, since only a committed step sets the
   count back to 0.
-- A short write of the record store's close checkpoint at the first host's exit, or of its automatic checkpoint,
-  under a file size limit or on a full device, can cut a last page of `store.db`: `check_length` then answers
+- A short write of the record store's close checkpoint at the first host's exit, under a file size limit or on a
+  full device, can cut a last page of `store.db`: `check_length` then answers
   `Damaged` for every later `open`, as limit 10 of `277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`
   states, and no start that follows opens the root.
-- A write that fails inside the engine's automatic checkpoint of the record store or of the blob store, or
-  inside the spool's threshold checkpoint, names no fault: the automatic checkpoint reports no result, and the
-  spool's threshold checkpoint answers an engine error as a checkpoint that did not complete. The commits go on
-  into the log, and the loop steps on with the file `healthy`.
+- A write that fails inside the spool's threshold checkpoint, or inside the engine's checkpoint at a connection's
+  last close, names no fault: the spool answers an engine error of its threshold checkpoint as a checkpoint that
+  did not complete, and the engine reports no result of the close checkpoint. Behind the first the commits go on
+  into the log, and the loop steps on with the file keeping the state that the start wrote. On this change's
+  base the record store and the blob store run every other checkpoint themselves, and a failed one quarantines
+  the handle, apart from a pass that a reader or a busy lock holds back.
 - A failed sync ends the host where the adapter quarantines the handle on it, and no leg refuses a sync: a
   memory file system's sync does not fail, and a file size limit refuses a write alone. After a failed sync of
   the blob store's root or of its parent, the blob store's documentation leaves its caller a duty that a new
