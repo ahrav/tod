@@ -38,3 +38,11 @@ and the pinned test asserts would become a condition of the twin's premise, it l
 `210-the-oracle-names-a-second-event-of-one-delivery-under-i1-c.md` say that the edited-value case holds sixteen
 edits and that sixteen are rejected; it holds seventeen, the seventeenth passing the `confirmed` snapshot to
 `fact_paths`, and `crates/tod-sim/tests/replay.rs` asserts 17.
+
+**Ticket 215's count of moved cases.** `215-claim-refuses-under-the-store-s-pause.md` says that five cases of the
+simulation rig's engine rest on the claim's earlier calls; seven moved with the claim's read of the store's row, and
+the one that entry leaves unnamed is `a_lost_registration_reply_still_counts_the_durable_wait`, which holds seed 278
+where it held 362. On the tree that holds ticket 215, six of the ten searched tests found the seed they found before
+it and four found another: the seed-list test 2935 where it found 1351, and the twins of the lost claim reply (2242),
+of the overtaken claim (146 and 186) and of the lost registration reply (278) the seeds that ticket 215 gave their
+pinned cases.
