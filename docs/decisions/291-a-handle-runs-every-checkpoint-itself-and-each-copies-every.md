@@ -59,7 +59,10 @@ tests the interrupt ahead of each frame of the copy loop, so that pass writes no
 held at slot 0 enters no copy loop. A pass that meets no busy lock holds the write lock, reaches the log's end,
 syncs the file, and only then stores the mark. A truncating pass that a reader at the log's end holds at the log's
 restart has copied and synced every frame by then. So the mark moves only behind a sync of the file that covers
-every frame up to it. The copy loop's interrupt test stands behind the log's sync and the engine's size hint for the
+every frame up to it. That holds for a pass that the handler's own interrupt or a peer's lock ends. An interrupt
+that a caller raises on an adopted connection while the copy runs reads as held back as well: the mark stands and
+the log keeps its frames, and pages copied ahead of that interrupt can stand in `store.db` with no sync of the
+file. The copy loop's interrupt test stands behind the log's sync and the engine's size hint for the
 file (69231 to 69250): on an adopted connection with `mmap_size` above 0 and no chunk size, that hint can lengthen
 `store.db` before the interrupt is seen; no page is written there and no mark moves. The connections of `open` and
 `create` keep this build's `mmap_size` of 0.
@@ -69,7 +72,9 @@ landed answers for a quarantined handle and for an invalid transaction and ahead
 connection with no path, an absent entry, or one whose metadata cannot be read counts as 0. Behind a commit that
 passed, where that length was at least `LONG`, 536,000 bytes, which 1,000 frames of the engine's smallest page
 fill, the handle reads the frame count and the mark with `PRAGMA main.wal_checkpoint(NOOP)`, which copies nothing
-and takes no checkpoint lock. Where that reading is one row with first column 0, at least `threshold` frames
+and takes no checkpoint lock of its own; where the index's header needs recovery, the engine takes the write lock
+and the checkpoint lock to rebuild the index, and the reading can then meet a writer or a checkpointer, whose busy
+error runs no pass. Where that reading is one row with first column 0, at least `threshold` frames
 (1,000) and more frames than the mark, the handle runs the function with the full statement, not patient. A
 reading whose first column is not 0 runs no pass, and neither does a busy error of the reading. Whole or held
 back, the commit answers `Ok`; a held-back pass runs again behind the next commit whose reading shows the same. A
@@ -104,7 +109,7 @@ the handle stays usable, as behind a busy `BEGIN IMMEDIATE`; the next commit tri
 log's end the held-back pass has copied no frame; beside a reader at the log's end it has copied every frame and
 synced the file before the log's restart held it back. The pass holds the write lock and the checkpoint lock
 through its wait, so other handles' commits wait behind it under their own busy timeout. An engine error: the
-quarantine above, with none of the commit's records written. So a commit starts its write only beside a log shorter than the bound, and the log's
+quarantine above, with none of the commit's records written. So a commit starts its write only where the length it read ahead of its write, before its write lock, was shorter than the bound; the bound is a threshold on that read and reserves no room, and the log's
 file holds at most the bound and one transaction's frames for each handle that writes, since each reads the
 length ahead of its own write. The figure is four times the largest transaction the port admits, 64 puts of
 1 MiB, so one transaction always fits behind a whole pass; bytes of the file are what the disk holds, and they
@@ -120,7 +125,8 @@ around it are replaced by one call of `store::checkpoint` with the truncating st
 Whole with the counts 0 and 0: the step goes on, with the sync of the emptied log. Whole with other counts: the
 step's answer for an answer that is not busy and does not read 0, 0 and 0. Held back: the step's busy answer,
 `Failed` at `empty the store's log` with the class `Busy` and the code 5, the store usable and the step still
-owed. An error: the step's answer for an engine error of the statement. Where the step decides by the log's
+owed. An error: the step's answer for an engine error of the statement. A failed sync of the log outranks the
+pass's answer, so that refusal keeps the emptied entry for the next call's sync. Where the step decides by the log's
 emptiness, at the gate's second reading and at its reading behind the checks, it reads one byte at offset zero
 through a descriptor on the log (`first_byte`), opened read-only by name behind the check of the entry's kind and
 links, in place of the entry's length: no byte is an empty log. An empty entry that stood is synced through that
@@ -146,13 +152,19 @@ turns red only on a build that moves the mark); the interrupt stays set until th
 connection has no other active statement (`sqlite3.c` 94109 to 94111; read from the source, since no case observes a
 pending interrupt, and the handle's statements are each finalized by `query_row`, as `from_connection`'s duties ask
 of an adopted connection);
-and a busy handler may interrupt its own connection, as the spool's entry reads the engine's page.
+and a busy handler may interrupt its own connection, as the spool's entry reads the engine's page. The handler's
+interrupt reaches the engine only on a connection that owns its SQLite handle: the binding's interrupt handle of a
+connection that `Connection::from_handle` wraps does nothing, and there a handler that gives up lets the pass go on
+as a passive one, which copies a prefix and stores its mark with no sync of the file.
 
 ## The costs
 
 Where the log's length cannot be read, the handle runs no pass and no bound. Once the log's file has reached
 536,000 bytes, every commit runs one reading. Beside a reader whose snapshot ends above the mark, each commit past
-the threshold runs a pass that syncs the log before the interrupt is seen, and copies nothing. A whole pass holds
+the threshold runs a pass that syncs the log before the interrupt is seen, and copies nothing. Such a pass builds
+the engine's iterator over every frame above the mark ahead of that sync, so its work grows with the log up to the
+bound; a pass held at read slot 0 builds the iterator and syncs nothing, and a pass beside a reader at the mark
+does neither. A whole pass holds
 the checkpoint lock and the write lock while it copies, so other handles' commits wait for it under their busy
 timeout. A commit beside a log of 256 MiB waits up to the connection's busy timeout for a reader of the log to
 leave and for a writer to end, with the handle's lock held, so its reads and `now` wait behind it. One writeback
@@ -172,7 +184,8 @@ error of the store file can fail one pass of each open handle, and each such han
 - Beside a peer that reads behind the log's end, no frame reaches the file until that reader leaves; before this
   entry the frames up to the reader's mark did.
 - An `open` or `from_connection` whose step is busy beside a reader behind the log's end, or beside a writer, has
-  copied no frame, and an interrupt of the step's checkpoint statement answers busy.
+  copied no frame, and an interrupt of the step's checkpoint statement answers busy; an interrupt of the caller's
+  own during the copy can leave copied pages in `store.db` unsynced, with the mark and the log as they stood.
 - A connection handed to `from_connection` keeps its checkpoint setting and its busy timeout. A busy handler of the
   caller's own on it is removed at the handle's first pass, the step's inside `from_connection` among them, and from
   then on a commit beside a peer's write answers `Unavailable` at once: `PRAGMA busy_timeout` reads 0 for such a
@@ -193,14 +206,20 @@ error of the store file can fail one pass of each open handle, and each such han
 4. **The file system.** On ext4's default mount a second write of the same cached pages behind a failed sync can
    leave them off the disk although its sync passes; the spool's ticket of this cycle states that measurement. The
    quarantine stops this handle's commits and reports the failure, and repairs nothing there: the next open's step
-   runs a checkpoint from the same cache through a new descriptor.
+   runs a checkpoint from the same cache through a new descriptor. The handle's passes copy each frame as the
+   engine's automatic checkpoint and the step did: the engine checks a frame's checksum when it rebuilds the index
+   and not again when it copies the frame, so a frame that the page cache dropped behind a failed sync is copied
+   unchecked.
 5. **The evidence.** No case fails the engine's sync of the store file: the connection stands on the engine's
    `unix` file layer, which leaves the tests no seam for it. The unit case of a failed pass plants the engine error
    that the crate's tests can reach, a denied statement, and the function answers every engine error that is
    neither busy nor an interrupt in one arm. The power-loss images of the cases are models: they observe no sync,
    no page the kernel marked clean and no power loss. The probe stage's sync-fault harness (`tod-syncfault` of the
    branch `tod/tod-1/outside/explore-store-sync-faults/bet-2` at commit `eaddead1`) fails the real call.
-6. **Costs on the serving path,** as stated above, are not tuned here.
+6. **Costs on the serving path,** as stated above, are not tuned here, and none is measured: the six measures
+   and the sync trace of a whole pass ran with no peer transaction open across commits, so no figure reads a
+   commit beside a reader above the mark, beside a second handle that commits while a pass holds the write lock,
+   or at the bound.
 7. **No order among handles.** Peers' transactions that span each commit can hold every pass back until the
    bound, which then refuses commits until a pass is whole. No case measures how often a pass is held back under
    load. `threshold` and `bound` are fixed figures; a setting for either is later work.
@@ -213,7 +232,8 @@ error of the store file can fail one pass of each open handle, and each such han
 
 The step syncs an empty entry only where one stood ahead of the connection's first read, as the `277` entry has
 it. An entry that was absent at the gate's first reading and empty at its second, beside a peer that filled the
-log and truncated it with no sync between, is not synced, and no acknowledged row rests on it, in SQLite 3.54.1.
+log and truncated it with no sync between, is not synced. Where every sync of the log passed, no acknowledged row
+rests on it, in SQLite 3.54.1.
 The engine empties a log by `sqlite3OsTruncate(pWal->pWalFd, 0)` (`sqlite3.c` 69338) only behind a truncating
 checkpoint that copied every frame and synced the store file before it stored the mark (69282 to 69291), and by
 `walLimitSize(pWal, 0)` (69508) only at a last close whose checkpoint copied and synced every frame under the
@@ -221,7 +241,12 @@ file's exclusive lock (69482 to 69496); so a
 log that a power loss puts back holds frames that the file already holds behind a sync. A newer page reaches the
 file only from a newer log, and a newer log starts with a header that the engine syncs ahead of its first frame
 (`if( pWal->syncHeader )`, 71079), which carries the truncation. A read of the new handle answers from the file
-or from the newer log behind that sync. The probe step owns the row that tests this reading.
+or from the newer log behind that sync. Behind an earlier failed sync of the log, the log that a power loss puts
+back can hold an older prefix of frames beside newer pages of the file, which is the first limit of the `277`
+entry; for an entry that did not stand, that exposure outlasts the call, until a later call finds the entry
+standing and syncs it or a commit syncs a new log's header. Neither the read of no byte, nor the directory's
+sync, nor a header sync that has yet to run makes the peer's truncation durable. The probe step owns the row that
+tests this reading.
 
 ## The landed sentences this entry narrows
 
@@ -231,16 +256,22 @@ The landed entries keep their bytes. Each row quotes a landed sentence and says 
 |---|---|
 | `190-the-store-s-form-level-is-raised-at-open.md`: "The handle keeps the engine's automatic checkpoint, so where the log already holds frames at the engine's threshold, the raise's `COMMIT` can also copy earlier pages into `store.db` and sync it before `open` returns; on the base the same checkpoint runs at the handle's first commit that writes frames." | A handle of `open` or `create` runs no automatic checkpoint, so the raise's `COMMIT` copies nothing, and the handle's own pass runs behind a commit beside a log of 1,000 frames. The sentence stands for an adopted connection whose caller left the automatic checkpoint on. |
 | The same entry: "busy policy for `from_connection`, which can retry without limit" | It holds until the handle's first pass, the step's among them. From then on the connection holds the engine's handler at the caller's timeout, or no handler where the caller had installed one of its own. |
-| `37-the-record-store-s-adapter-after-its-first-review.md`: "The commit path sets no checkpoint", "no rule of this crate bounds them" and "A bound on the retained log is later work." | The commit path runs the handle's own pass, on an adopted connection too, and the bound above is that bound: beside a reader that holds the log back, the log's file grows to 256 MiB and one transaction, and then a commit answers `Unavailable` until the reader leaves. The sentence of `36-create-apart-from-open-the-check-order-one-reason-for-a-dama.md` that this one corrected, "which the engine's automatic checkpoint keeps near 1,000 pages while no reader holds it back", reads the same way: the handle's own pass keeps the log near 1,000 frames while no reader holds it back. |
+| `37-the-record-store-s-adapter-after-its-first-review.md`: "The commit path sets no checkpoint", "no rule of this crate bounds them" and "A bound on the retained log is later work." | The commit path runs the handle's own pass, on an adopted connection too, and the bound above is that bound: beside a reader that holds the log back, the log's file grows to 256 MiB and one transaction for each handle that writes, and then a commit answers `Unavailable` until the reader leaves. The sentence of `36-create-apart-from-open-the-check-order-one-reason-for-a-dama.md` that this one corrected, "which the engine's automatic checkpoint keeps near 1,000 pages while no reader holds it back", reads the same way: the handle's own pass keeps the log near 1,000 frames while no reader holds it back. |
 | `160-the-record-store-syncs-its-directory-at-open-and-quarantines.md`: "a clean close as the last connection of a handle that `open` made, or of one over a connection whose close checkpoint is on and whose log is not persistent, folds the log into the main file and removes it" | It holds but for a handle quarantined at `checkpoint`, whose close keeps the log, as the close of a connection that came with its close checkpoint held does ("A connection that came to `from_connection` with its close checkpoint held, or with a persistent log, keeps the log at the quarantined handle's drop"). |
 | `277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`, of the gate: "judges this second reading", and of the reading behind the checks: "Where it holds 0 bytes" | The entry's kind and links are read so; its emptiness is read as one byte through a descriptor on the log, with the sync of an empty entry that stood behind that read. |
 | `37-a-failed-writer-is-quarantined.md`: "The adapter never retries a commit or a sync", and the phases "(`begin`, `meta row`, `guard`, `put`, `clock mark`, `commit`, `rollback` or `read`)" | The phases gain `checkpoint`. "Never retries" stands: a pass that failed is not run again by the handle, and a pass that a peer held back failed nothing and is run again behind a later commit. Inside one patient pass the statement runs again only on the engine's answer that it copied no frame and tried no sync. |
 | The same entry: "A `Conflict`, a `Fenced`, an `Invalid` and a busy start quarantine nothing." | A pass held back at the bound is a fifth such answer: the commit has not started. |
-| The `277` entry, of a busy step: "or a prefix copied with the file not synced, behind a reader's mark or a writer's commit during the pass, which the next complete checkpoint makes good", and "In both legs of the unit case of the busy step, beside a writer and beside a reader, the log keeps its bytes and the file's bytes change" | That state leaves. A busy step has copied nothing, or every frame behind the file's sync. Beside a writer the busy step's case now reads the file's bytes kept; beside a reader at the log's end the frame is in the file. |
-| The `277` entry: "The step sets no setting of the connection.", and of the busy timeout: "It reads that timeout from the connection with `PRAGMA busy_timeout` behind each such answer, keeps it nowhere and sets none" | The function installs a busy handler for the length of its statement, reads the timeout once ahead of it and once behind its restore, and sets it back; it sets no other setting. An adopted connection keeps its own timeout, and a zero timeout gives the answer after one run of the statement. |
+| The `277` entry, of a busy step: "or a prefix copied with the file not synced, behind a reader's mark or a writer's commit during the pass, which the next complete checkpoint makes good", and "In both legs of the unit case of the busy step, beside a writer and beside a reader, the log keeps its bytes and the file's bytes change" | That state leaves for a step that a peer holds back. A busy step has copied nothing, or every frame behind the file's sync; an interrupt of the caller's own on an adopted connection during the copy can leave copied pages unsynced, with the mark and the log as they stood. Beside a writer the busy step's case now reads the file's bytes kept; beside a reader at the log's end the frame is in the file. |
+| The `277` entry: "The step sets no setting of the connection", and of the busy timeout: "It reads that timeout from the connection with `PRAGMA busy_timeout` behind each such answer, keeps it nowhere and sets none" | The function installs a busy handler for the length of its statement, reads the timeout once ahead of it and once behind its restore, and sets it back; it sets no other setting. An adopted connection keeps its own timeout, and a zero timeout gives the answer after one run of the statement. |
 | The `277` entry: "`PRAGMA busy_timeout` answers 0 for a connection that carries a busy handler of the caller's own, so there the wait ends at once." | It holds, and that handler is removed behind the step's pass. |
 | The `277` entry, of the step's other failures: "an engine error of the statement that is not busy (an interrupt, an error of the checkpoint's own writes or syncs, a statement that an authorizer denies)" | An interrupt of the checkpoint statement reads as held back: the call answers the busy answer and the store stays usable. An interrupt of the function's read of the busy timeout, the step's first statement now, or of its read behind the restore, is an engine error and refuses the call, and one of the reading behind a commit quarantines. The other errors refuse as the `277` entry has them. |
 | The `277` entry: "For both the engine calls the connection's busy handler, so the statement waits as long as the connection's busy timeout allows" and "and then answers busy 1 with the log's frame counts." | The engine calls the function's handler, which waits as long as that timeout allows. Behind a reader at the log's end the answer is busy 1 with the log's frame counts, every frame copied; behind a reader behind the log's end or a writer it is the engine's interrupt, or busy 1 where the reader holds slot 0; the function reads both as held back, with no frame copied. |
+| The `277` entry: "a run that begins inside the timeout can wait the engine's timeout once more for a writer or a reader, so the step can take about twice the busy timeout, about 10 seconds in `open`" | The handler and the loop measure from one start, the function's first line, against the busy timeout read there; once it has passed neither waits again, so the step waits about one busy timeout, about 5 seconds in `open`. A run that starts before that point, and the copy and syncs of a pass that meets no busy lock, run to their end, so the figure bounds no call. |
+| The `277` entry: "an engine error of the statement whose class is busy is the same answer with the engine's code" | An engine error of the statement whose primary code is busy is held back, and the step answers the code 5. |
+| The `277` entry: "The engine's automatic checkpoint keeps that length near 1,000 frames, or the largest transaction." | A handle of `open` or `create` runs no automatic checkpoint; its own pass behind a commit keeps the log near 1,000 frames while no reader holds it back, and the bound holds it below 256 MiB and one transaction for each handle that writes. |
+| The `277` entry: "A caller's authorizer sees one checkpoint pragma for each run of the statement and, behind each answer of a peer's checkpoint, one read of `busy_timeout`" | It sees one read of `busy_timeout` ahead of the runs, one checkpoint pragma for each run, and one read of `busy_timeout` behind the restore. |
+| The `277` entry, of a refusal at `empty the store's log`: "where a busy checkpoint copied frames, the main file's bytes moved, synced where the copy reached the log's end and not where it ended short" | A busy step has copied no frame, or, beside a reader at the log's end, every frame behind the file's sync; a copy that ended short leaves, but for an interrupt of the caller's own on an adopted connection. |
+| The `277` entry, of its wrong builds: "the busy timeout read once ahead of the loop" | That read is the function's form now: it reads the timeout once ahead of the loop and measures each wait from one start. |
 
 Three sentences of the specification read with the rule and keep their bytes. "sets no checkpoint pragma"
 (#19:109) holds for `from_connection`; `open` and `create` set `wal_autocheckpoint` on the connection they make,
@@ -257,4 +288,7 @@ the log's end copies nothing; and at the lowered bound a held-back pass refuses 
 written, and a whole one lets it through, and a denied truncating pass at the bound quarantines with the file and
 the log as they were. Case 2 runs twice, with the full pass denied and with the NOOP reading denied. Three cases of the `277` entry's step read the order of the reads of
 `busy_timeout` around the checkpoint statement; they now read the function's order, one read ahead of the runs
-and one behind the restore, and the busy step's case reads the file's bytes kept beside a writer.
+and one behind the restore, and the busy step's case reads the file's bytes kept beside a writer. Three cases
+beside the step's cases hold a failed sync of the log behind an interrupt of the read behind the restore, an
+interrupt of the checkpoint statement alone, and a patient pass that waits out a reader behind the log's end, at
+the step and at the bound.
