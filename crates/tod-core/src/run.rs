@@ -175,6 +175,9 @@ pub enum RunRefusal {
     Quiet,
     /// The wake context's rows would pass `MAX_FRAME_BODY_LEN` bytes. Only a wake context takes this tag. The
     /// run pages the keys of those rows by `RunRequest::RowKeys`.
+    /// The relay's `context` also answers this tag where the wake context's rows fit and
+    /// `RunReply::fits_one_frame` returns `false`: the encoded reply exceeds `MAX_FRAME_BODY_LEN` bytes or
+    /// serialization fails.
     TooLarge,
     /// Every refusal that no other tag names.
     Invalid,
