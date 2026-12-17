@@ -1116,14 +1116,23 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
     let mut peer: Option<Arc<S>> = None;
     let mut stopped: Option<JoinHandle<()>> = None;
     let mut reader: Option<std::process::Child> = None;
-    // A later process generates ids apart from the first one's.
+    let later: Option<usize> = std::env::var("SYNCFAULT_START")
+        .ok()
+        .filter(|_| log.phase != "first")
+        .and_then(|text| text.parse().ok());
     let start = if log.phase == "first" && variant() != "servelong" {
         0
     } else {
-        100_000
+        100_000 * later.unwrap_or(1)
     };
     let next = Arc::new(AtomicUsize::new(start));
     for op in S::script(&log.phase) {
+        let op = match (op, later) {
+            (Op::Put(id), Some(number)) => {
+                Op::Put(Box::leak(format!("{id}{number}").into_boxed_str()))
+            }
+            (op, _) => op,
+        };
         let (name, id) = match op {
             Op::Create => ("create", ""),
             Op::Open => ("open", ""),
@@ -1405,6 +1414,19 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                             }
                         }
                     }
+                    // `abort` raises SIGABRT and `sigkill` sends SIGKILL to this process; both end it
+                    // with the handle open.
+                    "abort" => std::process::abort(),
+                    "sigkill" => {
+                        let own = std::process::id().to_string();
+                        let sent = std::process::Command::new("kill")
+                            .args(["-KILL", &own])
+                            .status();
+                        assert!(sent.is_ok_and(|status| status.success()), "kill ran");
+                        loop {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
                     _ => std::process::exit(0),
                 }
             }
@@ -1491,10 +1513,11 @@ fn base(store: &str) -> &str {
 
 pub fn run(store: &str, phase: &str, dir: &Path, acks: &Path) {
     let mode = std::env::var("SYNCFAULT_EXIT").unwrap_or_else(|_| "kill".to_owned());
+    let next = std::env::var("SYNCFAULT_EXIT_NEXT").unwrap_or_else(|_| "kill".to_owned());
     let mode = if phase == "first" {
         mode.as_str()
     } else {
-        "kill"
+        next.as_str()
     };
     let log = Arc::new(Log {
         acks: acks.to_owned(),

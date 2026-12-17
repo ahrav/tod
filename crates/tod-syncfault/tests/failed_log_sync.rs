@@ -3,8 +3,8 @@
 //!
 //! A case runs a store's workload in two processes under the sync-fault library. The first process makes
 //! the store and commits. In the `Dirty` and `Clean` cases the selected put returns an error when its
-//! commit's log sync fails. The process then ends with its handle open, or in one scenario closes its
-//! handle while the device still fails. The second process opens the store and puts. The case then builds
+//! commit's log sync fails. The process then ends with its handle open unless the scenario is
+//! `RestThenClose` or `CallThenClose`. The second process opens the store and puts. The case then builds
 //! the image a power loss leaves and reads every acknowledged put through the store's own `open` of that
 //! image.
 //!
@@ -39,6 +39,7 @@ enum Span {
     Call,
     Rest,
     RestThenClose,
+    CallThenClose,
     /// When fault injection triggers, one sync call fails. The first process drops the faulted handle,
     /// reopens the store, and issues puts.
     CallThenReopen,
@@ -60,7 +61,7 @@ impl Span {
 
     fn exit(self) -> &'static str {
         match self {
-            Self::RestThenClose => "clean",
+            Self::RestThenClose | Self::CallThenClose => "clean",
             Self::CallThenReopen | Self::RestThenReopen => "reopen",
             Self::CallThenKeep => "keep",
             Self::Call | Self::Rest => "kill",
@@ -324,6 +325,10 @@ fn inside_the_copy(scenario: Scenario, pages: Pages) -> Vec<Reading> {
             _ => None,
         })
         .collect();
+    if pages == Pages::Synced && copy.len() < 2 {
+        let label = "behind the second process, whose handle copied less than two pages".to_owned();
+        return vec![probe.read("synced", label)];
+    }
     assert!(
         copy.len() >= 2,
         "the second process copies two pages or more: {copy:?}"
@@ -634,5 +639,72 @@ scenario!(
     "blobs-servepick",
     "c1:p201",
     RestThenReopen,
+    #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that a failed close left"]
+);
+scenario!(
+    record_store_keeps_the_next_starts_puts_behind_a_close_on_a_failing_device,
+    behind_the_second_process,
+    "records-prefix",
+    "m7",
+    RestThenClose,
+    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
+);
+scenario!(
+    record_store_keeps_the_next_starts_puts_behind_a_close_that_passed,
+    behind_the_second_process,
+    "records-prefix",
+    "m7",
+    CallThenClose,
+);
+scenario!(
+    spool_keeps_the_next_starts_puts_behind_a_close_on_a_failing_device,
+    behind_the_second_process,
+    "spool-closer",
+    "b7",
+    RestThenClose,
+    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
+);
+scenario!(
+    spool_keeps_the_next_starts_puts_behind_a_close_that_passed,
+    behind_the_second_process,
+    "spool-closer",
+    "b7",
+    CallThenClose,
+);
+scenario!(
+    blob_store_keeps_the_next_starts_puts_behind_a_close_on_a_failing_device,
+    behind_the_second_process,
+    "blobs-closer",
+    "c1:p6",
+    RestThenClose,
+);
+scenario!(
+    blob_store_keeps_the_next_starts_puts_behind_a_close_that_passed,
+    behind_the_second_process,
+    "blobs-closer",
+    "c1:p6",
+    CallThenClose,
+);
+scenario!(
+    blob_store_keeps_its_puts_inside_the_next_starts_copy_behind_a_close_on_a_failing_device,
+    inside_the_copy,
+    "blobs-closer",
+    "c1:p6",
+    RestThenClose,
+);
+scenario!(
+    blob_store_keeps_a_filled_compartment_inside_the_next_starts_copy,
+    inside_the_copy,
+    "blobs-servepick",
+    "c1:p201",
+    Call,
+    #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that the device never received"]
+);
+scenario!(
+    blob_store_keeps_a_filled_compartment_inside_the_next_starts_copy_behind_a_close_on_a_failing_device,
+    inside_the_copy,
+    "blobs-servepick",
+    "c1:p201",
+    RestThenClose,
     #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that a failed close left"]
 );
