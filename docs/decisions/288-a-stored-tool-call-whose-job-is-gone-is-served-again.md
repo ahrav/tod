@@ -80,8 +80,10 @@ walk reads (`records_due` of `DueIndex::OpenWaitDeadline` with the later bound).
 walk. A call on an instance that `run_tool` provisions has its deadline one sandbox term past the call's clock
 reading, and a call on a held instance takes that instance's limit, so every open tool wait on such instances that
 stands when a walk starts lies inside its bound. A wait whose deadline lies further out, as on an instance that
-another caller of `Compute::provision` gave a later limit, enters the first walk that starts within one sandbox
-term of its deadline. A call made behind the first page on a new instance has its deadline past the bound and waits
+another caller of `Compute::provision` gave a later limit, is eligible for the first walk that starts within one
+sandbox term of its deadline. Eligibility is no promise of a visit ahead of the deadline: a take-in settles its due
+waits ahead of the walk, and the walk reads one page a take-in, so one worker can time such a call out inside that
+window before its walk reaches the call's page. Such a call then gets the timeout's answer, as before this change. A call made behind the first page on a new instance has its deadline past the bound and waits
 for the next walk. A call made meanwhile on an instance whose limit lies inside the bound joins the walk where its
 deadline sorts behind the cursor, so a walk ends once fewer than a page of such calls arrive between two take-ins.
 The worker keeps the walk's cursor, its bound and the clock reading of the page that ended the last walk; a new
@@ -194,8 +196,10 @@ with no job in the states of limits 1, 2, 4 and 5 below.
    the wait open with no job. The next walk, or the task's next waking pass, submits it again; until then a run
    that wakes beside it reads the job `Gone`. A call that the sandbox refuses every time, as one whose stored
    command it does not accept, is submitted once a walk by each worker until its deadline.
-3. A parked call is found by the next walk, which starts at least one period after the last one ended and reaches
-   the call one page of open waits a take-in. A call whose serve failed in a walk, and a call made behind a walk's
+3. A parked call is found by the next walk whose bound holds its deadline, which starts at least one period after the
+   last one ended and reaches the call one page of open waits a take-in; a call on an instance of a later limit is
+   eligible once a walk starts within one sandbox term of its deadline, and the timeout answers it where the due
+   walk reaches it first. A call whose serve failed in a walk, and a call made behind a walk's
    first page on a new instance, wait for the next walk as well. Its task then runs once its kept lease has expired
    or its parker claims it.
 4. A call whose instance ends while its run is in flight is found by no pass of that run. The walk finds it once
