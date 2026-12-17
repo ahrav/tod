@@ -3953,12 +3953,9 @@ mod directory_sync {
             }
         }
 
-        /// The hook runs `act` once: when `checked` is false, as SQLite compiles `validate`'s first pragma,
-        /// `read_uncommitted`; when `checked` is true, as SQLite compiles the `COMMIT` of the checks' transaction.
-        /// `acting` returns the count of compilations of the checkpoint statement.
         fn acting(
             connection: &mut Connection,
-            checked: bool,
+            at: Option<&'static str>,
             act: impl FnOnce() + Send + 'static,
         ) -> Arc<AtomicUsize> {
             let count = Arc::new(AtomicUsize::new(0));
@@ -3972,13 +3969,10 @@ mod directory_sync {
                         counted.fetch_add(1, Ordering::SeqCst);
                         false
                     }
-                    AuthAction::Pragma {
-                        pragma_name: "read_uncommitted",
-                        ..
-                    } => !checked,
+                    AuthAction::Pragma { pragma_name, .. } => at == Some(pragma_name),
                     AuthAction::Transaction {
                         operation: TransactionOperation::Unknown,
-                    } => checked,
+                    } => at.is_none(),
                     _ => false,
                 };
                 if due && let Some(act) = act.take() {
@@ -4955,7 +4949,8 @@ mod directory_sync {
                 let mut connection = connect(&dir);
                 let acted = Arc::new(Mutex::new(None));
                 let (path, slot) = (dir.clone(), Arc::clone(&acted));
-                let count = acting(&mut connection, gone, move || {
+                let at = (!gone).then_some("read_uncommitted");
+                let count = acting(&mut connection, at, move || {
                     let done = if gone {
                         fs::remove_file(log(&path)).is_ok()
                     } else {
@@ -4992,10 +4987,17 @@ mod directory_sync {
         #[test]
         fn a_log_that_the_step_cannot_read_or_open_refuses_the_call_and_copies_no_frame() {
             let legs = [
-                ("the log", 0o200, 0o600, SYNC),
-                ("the directory", 0o600, 0o700, EMPTY),
+                ("the log", None, 0o200, 0o600, SYNC),
+                ("the directory", None, 0o600, 0o700, EMPTY),
+                (
+                    "the directory, at the gate",
+                    Some("query_only"),
+                    0o600,
+                    0o700,
+                    "read a store file's metadata",
+                ),
             ];
-            for (closed, mode, back, step) in legs {
+            for (closed, at, mode, back, step) in legs {
                 let dir = logged_store("closed-log");
                 let before = bytes(&dir);
                 let entry = if closed == "the log" {
@@ -5005,7 +5007,7 @@ mod directory_sync {
                 };
                 let mut connection = connect(&dir);
                 let shut = entry.clone();
-                let count = acting(&mut connection, true, move || {
+                let count = acting(&mut connection, at, move || {
                     let _ = fs::set_permissions(shut, fs::Permissions::from_mode(mode));
                 });
                 let syncs = Syncs::new(&dir, None);
@@ -5028,6 +5030,32 @@ mod directory_sync {
                 );
                 remove(&dir);
             }
+        }
+
+        #[test]
+        fn a_log_s_entry_that_cannot_be_read_ahead_of_the_first_read_counts_as_one_that_stood() {
+            let dir = closed_store("unread-entry");
+            let connection = connect(&dir);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o600))
+                .expect("close the directory to lookups");
+            let privileged = fs::symlink_metadata(dir.join(FILE_NAME)).is_ok();
+            let syncs = Syncs::new(&dir, None);
+            let open = |path: &Path| {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                File::open(path)
+            };
+            let store = body_with(&dir, Some(connection), &open, &syncs).expect("the call");
+            let mut expected = vec![("directory", Some(0))];
+            if !privileged {
+                expected.insert(0, ("log", Some(0)));
+            }
+            assert_eq!(
+                syncs.calls(),
+                expected,
+                "the entry that the first read made is synced where the read ahead of it failed"
+            );
+            drop(store);
+            remove(&dir);
         }
 
         #[test]
