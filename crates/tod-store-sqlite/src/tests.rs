@@ -5625,7 +5625,11 @@ mod directory_sync {
                 (Err(OpenError::Damaged { code: 11 }), 1),
                 "the checkpoint beside a store file cut to one page"
             );
-            assert_eq!(syncs.calls(), [("log", held)], "the log alone is synced");
+            assert_eq!(
+                syncs.calls(),
+                [("log", held), ("log", held)],
+                "the log alone is synced, ahead of the checkpoint and behind it"
+            );
             assert_eq!(len(&dir), held, "the log keeps its length");
             remove(&dir);
         }
