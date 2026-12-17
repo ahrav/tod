@@ -28,7 +28,8 @@ leftovers and the build; then, in the open that every start runs and behind its 
 system of `data` and of `records/`, `blobs/` and `spool/`, the checks of the seven parts, the spool's checks of
 its main file's write bit and of its index, the compartment files, and the adapters' opens. Through the entry a
 start under a refused mask leaves `var`, `var/tod` and a health file that reads `unhealthy` with `stores`; a
-direct call of the set-up under it leaves no `var`. Issue 304 placed the compartment files ahead of the spool's
+direct call of the set-up under it returns before `Layout::make`: it creates no `var` and leaves an existing
+`var` unchanged. Issue 304 placed the compartment files ahead of the spool's
 two checks. Three landed cases of `crates/tod/tests/serve_parts.rs`, the cases
 `a_spool_index_that_is_a_directory_is_refused_ahead_of_every_open` and the two of a link and of a named pipe
 beside it, hold that a refusal of the spool's index opens no entry of `data`, and the listing of `blobs/` is such
