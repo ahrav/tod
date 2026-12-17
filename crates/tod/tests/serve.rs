@@ -1892,6 +1892,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         BlobsAtDone,
         Intake(Arc<AtomicUsize>),
         Spool,
+        SpoolAtWait,
     }
 
     /// When `spool.last` meets a delivery with no source row, it returns an error and leaves the spool handle dead.
@@ -2015,9 +2016,14 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             matches!(plant, Plant::BlobsAtWait),
             matches!(plant, Plant::BlobsAtDone),
         );
+        let dying =
+            matches!(plant, Plant::SpoolAtWait).then(|| (layout.clone(), opened.spool.clone()));
         let wait = Box::new(move |_| {
             if at_wait || at_done {
                 quarantine(&store, &armed);
+            }
+            if let Some((layout, spool)) = &dying {
+                killed(layout, spool);
             }
             if blobs_at_wait || blobs_at_done {
                 blob_fault.as_ref().expect("the blob plant")();
@@ -2126,6 +2132,18 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn a_dead_spool_handle_ends_the_loop_unhealthy_with_stores_behind_its_first_step() {
         let case = Case::new("serve-fault-spool");
         assert_eq!(looped(&case, Plant::Spool), (1, 0, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_spool_handle_that_dies_inside_the_wait_ends_the_loop_before_another_step() {
+        let case = Case::new("serve-fault-spool-at-wait");
+        assert_eq!(looped(&case, Plant::SpoolAtWait), (1, 1, 1));
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
             (status.as_str(), reason.as_str()),

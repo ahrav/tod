@@ -661,15 +661,19 @@ fn a_full_disk_leg_with_no_mount_program_fails_unless_the_variable_lists_its_key
         support::ran(command, "waiver")
     };
     let arm = format!("{RECORDS_ON_DISK}: no private memory file system mounts for this user");
-    let refused = rerun(None);
-    let err = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success(), "{}", text(&refused));
     let named = format!("TOD_SERVE_WAIVED_ARMS does not list the key full-disk: {arm}");
-    assert!(err.contains(&named), "{err}");
-    let waived = rerun(Some("full-disk"));
-    let err = String::from_utf8_lossy(&waived.stderr);
-    assert!(waived.status.success(), "{}", text(&waived));
+    for keys in [None, Some("full-disks, a-full-disk,full,disk")] {
+        let refused = rerun(keys);
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{keys:?}: {}", text(&refused));
+        assert!(err.contains(&named), "{keys:?}: {err}");
+    }
     let passed = format!("passed over: {arm}");
-    assert!(err.lines().any(|line| line == passed), "{err}");
+    for keys in ["full-disk", "other , full-disk "] {
+        let waived = rerun(Some(keys));
+        let err = String::from_utf8_lossy(&waived.stderr);
+        assert!(waived.status.success(), "{keys:?}: {}", text(&waived));
+        assert!(err.lines().any(|line| line == passed), "{keys:?}: {err}");
+    }
     case.finish();
 }
