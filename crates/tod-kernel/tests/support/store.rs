@@ -45,6 +45,7 @@ pub struct Hooked {
     before_get: Mutex<Vec<(Key, Hook)>>,
     after_get: Mutex<Vec<(Key, Hook)>>,
     get_fault: Mutex<Option<(Key, PortErrorKind)>>,
+    absent: Mutex<Option<Key>>,
     gets: Mutex<Vec<Key>>,
     page_reads: Mutex<Vec<(IndexEntry, usize)>>,
     due_reads: Mutex<Vec<DueIndex>>,
@@ -84,6 +85,7 @@ impl Hooked {
             before_get: Mutex::new(vec![]),
             after_get: Mutex::new(vec![]),
             get_fault: Mutex::new(None),
+            absent: Mutex::new(None),
             gets: Mutex::new(vec![]),
             page_reads: Mutex::new(vec![]),
             due_reads: Mutex::new(vec![]),
@@ -170,6 +172,12 @@ impl Hooked {
         assert!(armed.is_none(), "a get fault is armed while another stands");
     }
 
+    /// `Some(k)` makes `get(&k)` return `Ok(None)` when no `get_fault` applies. `None` clears the absence
+    /// override.
+    pub fn answer_absent(&self, key: Option<Key>) {
+        *locked(&self.absent) = key;
+    }
+
     /// The number of reads of `key` through this handle.
     pub fn reads(&self, key: &Key) -> usize {
         locked(&self.gets)
@@ -196,6 +204,11 @@ impl Hooked {
             .iter()
             .filter(|read| **read == index)
             .count()
+    }
+
+    /// The index of each `records_due` call through this handle, in call order.
+    pub fn due_read_indexes(&self) -> Vec<DueIndex> {
+        locked(&self.due_reads).clone()
     }
 
     /// `event_by_delivery` records each `DeliveryId` before `read_hook` can return an error.
@@ -318,6 +331,7 @@ impl RecordStore for Hooked {
                 locked(&self.ran).read_faults += 1;
                 Err(PortError::new(kind, "a get failure queued for its key"))
             }
+            None if locked(&self.absent).as_ref() == Some(key) => Ok(None),
             None => self.inner.get(key),
         };
         if let Some(hook) = hook_for(&self.after_get, key) {

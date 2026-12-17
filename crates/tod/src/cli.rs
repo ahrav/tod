@@ -3,6 +3,14 @@ use std::path::{Path, PathBuf};
 
 use tod_core::records::TaskId;
 
+use crate::load::Load;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    Operator(Command),
+    Load(Load),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Status { root: PathBuf },
@@ -46,6 +54,27 @@ impl std::fmt::Display for Usage {
 
 impl std::error::Error for Usage {}
 
+pub const LOAD_USAGE: &str = "usage: tod load burst|concurrent|growth|recovery --json";
+
+/// `line` expects the arguments after the program name.
+///
+/// # Errors
+///
+/// `line` returns `LOAD_USAGE` for malformed `load` commands and `USAGE` when `parse` returns `Usage`.
+pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_none_or(|word| word != "load") {
+        return parse(args).map(Line::Operator).map_err(|Usage| USAGE);
+    }
+    match &args[1..] {
+        [name, json] if json == "--json" => {
+            let load = name.to_str().and_then(Load::named);
+            load.map(Line::Load).ok_or(LOAD_USAGE)
+        }
+        _ => Err(LOAD_USAGE),
+    }
+}
+
 /// `parse` takes the arguments after the program's name.
 ///
 /// # Errors
@@ -80,6 +109,44 @@ mod tests {
     use tod_core::records::{TaskId, Timestamp};
 
     use super::{Command, Usage, parse};
+
+    #[test]
+    fn line_routes_load_to_its_own_words_and_every_other_line_to_parse() {
+        use super::{LOAD_USAGE, Line, USAGE, line};
+        use crate::load::Load;
+
+        for (word, load) in [
+            ("burst", Load::Burst),
+            ("concurrent", Load::Concurrent),
+            ("growth", Load::Growth),
+            ("recovery", Load::Recovery),
+        ] {
+            let words = args(&["load", word, "--json"]);
+            assert_eq!(line(words), Ok(Line::Load(load)), "{word}");
+        }
+        let root = PathBuf::from("load");
+        assert_eq!(
+            line(args(&["status", "load"])),
+            Ok(Line::Operator(Command::Status { root }))
+        );
+        for words in [
+            args(&["load"]),
+            args(&["load", "growth"]),
+            args(&["load", "--json", "growth"]),
+            args(&["load", "growth", "--json", "--json"]),
+            args(&["load", "Growth", "--json"]),
+            args(&["load", "drill", "--json"]),
+        ] {
+            assert_eq!(line(words.clone()), Err(LOAD_USAGE), "{words:?}");
+        }
+        for words in [
+            args(&[]),
+            args(&["Load", "burst", "--json"]),
+            args(&["serve"]),
+        ] {
+            assert_eq!(line(words.clone()), Err(USAGE), "{words:?}");
+        }
+    }
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()

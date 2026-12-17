@@ -52,6 +52,8 @@ pub struct Stepper {
 }
 
 impl Stepper {
+    /// Builds a seeking worker and its pause reader over the same record store.
+    ///
     /// # Errors
     ///
     /// The error of `Worker::new`.

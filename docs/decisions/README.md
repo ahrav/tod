@@ -33,6 +33,7 @@ line of this file that opens with `- ` is an area:
 - Worker loop
 - Service
 - Eval rig
+- Drills and loads
 - Listener and gate
 
 An area is added as one line of this list, in the commit that adds its first decision; the test `decisions` of
