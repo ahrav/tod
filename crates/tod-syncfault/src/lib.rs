@@ -53,6 +53,20 @@
 //! The state lives in files, so a later process on the same shadow directory continues from it. The
 //! tracking covers `write`, `pwrite`, `ftruncate`, `fallocate` and `posix_fallocate`. A bookkeeping error
 //! aborts the process with its message.
+//!
+//! The library models a full volume. Each process numbers from 1 the writes and allocations of a tracked
+//! file that end past the file's last 4,096-byte block. The library refuses the call whose number equals
+//! `SYNCFAULT_FULL`: it sets `errno` to `ENOSPC` and returns -1 ahead of the underlying call. With
+//! `SYNCFAULT_FULL_SHAPE` set to `rest`, the library also refuses writes and allocations numbered above a
+//! nonzero `SYNCFAULT_FULL`. With `fit`, the library refuses the same calls as `rest`, and a refused write
+//! first takes the bytes that lie inside the file's last block, so it returns a short count where such
+//! bytes exist.
+//!
+//! Each process also numbers from 1 the creates, `mkdir`s, links and renames inside tracked directories.
+//! The library refuses the name-making call whose number equals `SYNCFAULT_FULL_NAME`. Both `rest` and
+//! `fit` extend the refusal to name-making calls numbered above a nonzero `SYNCFAULT_FULL_NAME`.
+//! `full.log` of the shadow directory holds one line for each numbered call, and the file named by
+//! `SYNCFAULT_NOTE` takes one line for each refused call, with the calling thread's id.
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::Cell;
@@ -103,6 +117,12 @@ struct Config {
     /// When `truncation` is true, the programs of `around` bracket the first truncation of a main file
     /// behind call `fail`, and no sync call.
     truncation: bool,
+    full: usize,
+    full_name: usize,
+    full_rest: bool,
+    full_fit: bool,
+    full_file: Option<String>,
+    note: Option<PathBuf>,
     page: u64,
 }
 
@@ -112,6 +132,9 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 /// The descriptors this process opened with `O_DIRECT` on tracked files, each with its file's identity.
 static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
+static ROOM: AtomicUsize = AtomicUsize::new(0);
+static NAMES: AtomicUsize = AtomicUsize::new(0);
+const BLOCK: u64 = 4096;
 
 thread_local! {
     /// While `BUSY` is true, this thread forwards bookkeeping calls to the next symbol definition.
@@ -137,6 +160,12 @@ fn load() -> Option<Config> {
         ahead: text("SYNCFAULT_SIDE") == "ahead",
         events: !text("SYNCFAULT_EVENTS").is_empty(),
         cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
+        full: text("SYNCFAULT_FULL").parse().unwrap_or(0),
+        full_name: text("SYNCFAULT_FULL_NAME").parse().unwrap_or(0),
+        full_rest: matches!(text("SYNCFAULT_FULL_SHAPE").as_str(), "rest" | "fit"),
+        full_fit: text("SYNCFAULT_FULL_SHAPE") == "fit",
+        full_file: Some(text("SYNCFAULT_FULL_FILE")).filter(|suffix| !suffix.is_empty()),
+        note: std::env::var_os("SYNCFAULT_NOTE").map(PathBuf::from),
         quiet: Some(text("SYNCFAULT_QUIET")).filter(|word| !word.is_empty()),
         cached: text("SYNCFAULT_DIRECT") == "cache",
         log: if text("SYNCFAULT_ROLE") == "child" {
@@ -620,6 +649,126 @@ fn wrote(fd: c_int, at: Option<u64>, count: u64) {
     });
 }
 
+impl Config {
+    fn filled(&self, class: &str, number: usize, call: (&str, &str, u64, u64), mark: &str) {
+        let (kind, name, at, count) = call;
+        let (own, thread, step) = (std::process::id(), unsafe { libc::gettid() }, self.step());
+        self.append(
+            "full.log",
+            &format!(
+                "{own}\t{thread}\t{class}\t{number}\t{kind}\t{name}\t{at}\t{count}\t{step}\t{mark}\n"
+            ),
+        );
+        if let (Some(note), true) = (&self.note, mark != "-") {
+            let line =
+                format!("F\t{class}{number}\t{kind}\t{name}\t{at}\t{count}\t{mark}\t@{thread}\n");
+            Self::noted(note, &line);
+        }
+    }
+
+    fn noted(note: &Path, line: &str) {
+        let file = OpenOptions::new().append(true).create(true).open(note);
+        let mut file = file.unwrap_or_else(fatal("open the note file"));
+        file.write_all(line.as_bytes())
+            .unwrap_or_else(fatal("append to the note file"));
+    }
+}
+
+fn answered(fd: c_int, kind: &str, at: off_t, count: size_t, done: ssize_t) -> ssize_t {
+    let errno = unsafe { *libc::__errno_location() };
+    let short = usize::try_from(done).is_ok_and(|done| done < count);
+    if short || (done < 0 && errno == libc::ENOSPC) {
+        track(|config| {
+            if let Some(note) = &config.note {
+                let mark = if short {
+                    format!("SHORT:{done}")
+                } else {
+                    "FULL".to_owned()
+                };
+                let (name, thread) = (descriptor_name(fd), unsafe { libc::gettid() });
+                let line = format!("F\tK\t{kind}\t{name}\t{at}\t{count}\t{mark}\t@{thread}\n");
+                Config::noted(note, &line);
+            }
+        });
+        unsafe { *libc::__errno_location() = errno };
+    }
+    done
+}
+
+fn room(fd: c_int, kind: &str, at: Option<u64>, count: u64) -> Option<u64> {
+    track(|config| {
+        if config.full == 0 || !matches!(config.fid_of_fd(fd), Some((_, false))) {
+            return None;
+        }
+        let named = |suffix: &String| descriptor_name(fd).ends_with(suffix.as_str());
+        if !config.full_file.as_ref().is_none_or(named) {
+            return None;
+        }
+        let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(fd, found.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let size = u64::try_from(unsafe { found.assume_init() }.st_size).unwrap_or(0);
+        let at = at.unwrap_or_else(|| {
+            let appends = unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND != 0;
+            let here = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+            u64::try_from(here)
+                .ok()
+                .filter(|_| !appends)
+                .unwrap_or(size)
+        });
+        let held = size.div_ceil(BLOCK).saturating_mul(BLOCK);
+        if at.saturating_add(count) <= held {
+            return None;
+        }
+        let number = ROOM.fetch_add(1, Ordering::SeqCst) + 1;
+        let refused = number == config.full || (config.full_rest && number > config.full);
+        let fits = if config.full_fit {
+            held.saturating_sub(at)
+        } else {
+            0
+        };
+        let mark = match (refused, fits) {
+            (false, _) => "-",
+            (true, 0) => "FULL",
+            (true, _) => "FITS",
+        };
+        config.filled("W", number, (kind, &descriptor_name(fd), at, count), mark);
+        refused.then_some(fits)
+    })
+    .flatten()
+}
+
+fn name_room(kind: &str, entry: &Entry) -> bool {
+    let refused = track(|config| {
+        if config.full_name == 0 {
+            return false;
+        }
+        let number = NAMES.fetch_add(1, Ordering::SeqCst) + 1;
+        let refused = number == config.full_name || (config.full_rest && number > config.full_name);
+        let name = entry.name.to_string_lossy();
+        let mark = if refused { "FULL" } else { "-" };
+        config.filled("N", number, (kind, &name, 0, 0), mark);
+        refused
+    });
+    let refused = refused.unwrap_or(false);
+    if refused {
+        unsafe { *libc::__errno_location() = libc::ENOSPC };
+    }
+    refused
+}
+
+fn taken(fd: c_int, kind: &str, at: Option<u64>, count: size_t) -> Result<size_t, ssize_t> {
+    match room(fd, kind, at, count as u64) {
+        None => Ok(count),
+        Some(0) => {
+            unsafe { *libc::__errno_location() = libc::ENOSPC };
+            Err(-1)
+        }
+        Some(fits) => Ok(usize::try_from(fits).unwrap_or(count).min(count)),
+    }
+}
+
 fn cut(fd: c_int, start: u64, end: u64) {
     track(|config| {
         if let Some((fid, false)) = config.fid_of_fd(fd) {
@@ -635,10 +784,15 @@ type Truncate = unsafe extern "C" fn(c_int, off_t) -> c_int;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: size_t) -> ssize_t {
     event(fd, "write", -1, count as u64);
+    let count = match taken(fd, "write", None, count) {
+        Ok(count) => count,
+        Err(answer) => return answer,
+    };
     let done = {
         let call = real!("write", WriteFn);
         unsafe { call(fd, buffer, count) }
     };
+    let done = answered(fd, "write", -1, count, done);
     if let Ok(done @ 1..) = u64::try_from(done) {
         wrote(fd, None, done);
     }
@@ -662,10 +816,16 @@ pub unsafe extern "C" fn pwrite(
     gate(fd, "copy");
     gate(fd, "rewrite");
     event(fd, "pwrite", at, count as u64);
+    let count = match taken(fd, "pwrite", u64::try_from(at).ok(), count) {
+        Ok(count) => count,
+        Err(answer) => return answer,
+    };
     wrote_at(
         {
             let call = real!("pwrite", WriteAt);
-            unsafe { call(fd, buffer, count, at) }
+            answered(fd, "pwrite", at, count, unsafe {
+                call(fd, buffer, count, at)
+            })
         },
         fd,
         at,
@@ -682,10 +842,16 @@ pub unsafe extern "C" fn pwrite64(
     gate(fd, "copy");
     gate(fd, "rewrite");
     event(fd, "pwrite", at, count as u64);
+    let count = match taken(fd, "pwrite", u64::try_from(at).ok(), count) {
+        Ok(count) => count,
+        Err(answer) => return answer,
+    };
     wrote_at(
         {
             let call = real!("pwrite64", WriteAt);
-            unsafe { call(fd, buffer, count, at) }
+            answered(fd, "pwrite", at, count, unsafe {
+                call(fd, buffer, count, at)
+            })
         },
         fd,
         at,
@@ -771,6 +937,11 @@ fn allocated(done: c_int, fd: c_int, at: off_t, length: off_t) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, at: off_t, length: off_t) -> c_int {
     type Real = unsafe extern "C" fn(c_int, c_int, off_t, off_t) -> c_int;
+    let span = (u64::try_from(at).ok(), u64::try_from(length).unwrap_or(0));
+    if room(fd, "fallocate", span.0, span.1).is_some() {
+        unsafe { *libc::__errno_location() = libc::ENOSPC };
+        return -1;
+    }
     allocated(
         {
             let call = real!("fallocate", Real);
@@ -785,6 +956,10 @@ pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, at: off_t, length: of
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn posix_fallocate(fd: c_int, at: off_t, length: off_t) -> c_int {
     type Real = unsafe extern "C" fn(c_int, off_t, off_t) -> c_int;
+    let span = (u64::try_from(at).ok(), u64::try_from(length).unwrap_or(0));
+    if room(fd, "fallocate", span.0, span.1).is_some() {
+        return libc::ENOSPC;
+    }
     allocated(
         {
             let call = real!("posix_fallocate", Real);
@@ -876,6 +1051,13 @@ fn opened(
     } else {
         entry(at, path)
     };
+    let makes = |entry: &Entry| flags & libc::O_CREAT != 0 && !entry.stood;
+    if before
+        .as_ref()
+        .is_some_and(|entry| makes(entry) && name_room("create", entry))
+    {
+        return -1;
+    }
     let fd = call(plain(flags));
     if let (Some(entry), true) = (before, fd >= 0) {
         if !entry.stood {
@@ -958,6 +1140,12 @@ fn dropped(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_in
 
 fn created(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
     let before = entry(at, path);
+    if before
+        .as_ref()
+        .is_some_and(|entry| name_room("mkdir", entry))
+    {
+        return -1;
+    }
     let done = call();
     if let (Some(entry), 0) = (before, done) {
         made(&entry);
@@ -967,6 +1155,12 @@ fn created(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_in
 
 fn linked(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
     let before = entry(at, path);
+    if before
+        .as_ref()
+        .is_some_and(|entry| name_room("link", entry))
+    {
+        return -1;
+    }
     let done = call();
     if let (Some(entry), 0) = (before, done) {
         track(|config| {
@@ -984,6 +1178,9 @@ fn moved(
     call: impl FnOnce() -> c_int,
 ) -> c_int {
     let (old, new) = (entry(from.0, from.1), entry(to.0, to.1));
+    if new.as_ref().is_some_and(|entry| name_room("rename", entry)) {
+        return -1;
+    }
     let done = call();
     if done == 0 {
         if let Some(old) = &old {

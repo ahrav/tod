@@ -29,6 +29,14 @@ const AT: u64 = 1_700_000_000_000;
 const SOURCES: usize = 4;
 const HOUR: u64 = 3_600_000;
 
+thread_local! {
+    /// `THREAD` identifies the calling thread by its kernel TID, or holds `?` if lookup fails.
+    static THREAD: String = fs::read_link("/proc/thread-self").map_or_else(
+        |_| "?".to_owned(),
+        |path| path.file_name().map_or_else(|| "?".to_owned(), |name| name.to_string_lossy().into_owned()),
+    );
+}
+
 struct Plan {
     totals: [u64; SOURCES],
     fill: u64,
@@ -47,6 +55,10 @@ struct Shared {
     window: AtomicBool,
     stop: AtomicBool,
     taken: AtomicU64,
+    trace: bool,
+    /// After writing each `A\t` line, the logger holds the log lock until `mark` exits. It passes the
+    /// updated log length in bytes as the sole argument.
+    mark: Option<PathBuf>,
 }
 
 fn source(index: usize) -> SourceId {
@@ -59,9 +71,21 @@ fn spool_dir(dir: &Path, index: usize) -> PathBuf {
 
 impl Shared {
     fn line(&self, text: &str) {
+        let thread = if self.trace {
+            THREAD.with(|thread| format!("\t@{thread}"))
+        } else {
+            String::new()
+        };
         let mut file = self.log.lock().expect("the log's lock");
-        file.write_all(format!("{text}\n").as_bytes())
+        file.write_all(format!("{text}{thread}\n").as_bytes())
             .expect("write a line of the log");
+        if let (Some(program), true) = (&self.mark, text.starts_with("A\t")) {
+            let length = file.metadata().expect("read the log's length").len();
+            let ran = std::process::Command::new(program)
+                .arg(length.to_string())
+                .status();
+            assert!(ran.is_ok_and(|status| status.success()), "the mark program");
+        }
     }
 
     fn fatal(&self, who: &str, error: &dyn std::fmt::Debug) -> ! {
@@ -73,6 +97,12 @@ impl Shared {
     fn step(&self, word: &str) {
         if let Some(path) = &self.step {
             fs::write(path, word).expect("write the step");
+        }
+    }
+
+    fn opening(&self, word: &str) {
+        if self.trace {
+            self.step(word);
         }
     }
 }
@@ -294,7 +324,7 @@ fn resume(log: &str) -> ([u64; SOURCES], bool) {
         let fields: Vec<&str> = line.split('\t').collect();
         let number = |text: &str| text.parse::<u64>().expect("a number of the log");
         match fields.as_slice() {
-            ["P", index, count] => {
+            ["P", index, count, ..] => {
                 window = true;
                 let index = number(index) as usize;
                 from[index] = from[index].max(number(count));
@@ -344,21 +374,31 @@ fn host(dir: &Path, acks: &Path, plan: Plan, append: bool) -> Ports {
         window: AtomicBool::new(window || plan.fill == 0),
         stop: AtomicBool::new(false),
         taken: AtomicU64::new(0),
+        trace: std::env::var_os("ORDER_TRACE").is_some(),
+        mark: std::env::var_os("ORDER_MARK").map(PathBuf::from),
     });
-    shared.step(if shared.window.load(Ordering::SeqCst) {
+    let base = if shared.window.load(Ordering::SeqCst) {
         "window"
     } else {
         "fill"
-    });
+    };
+    shared.step(base);
+    shared.opening("spool");
     let fresh = !dir.join("stores").exists();
+    let parts = std::env::var_os("ORDER_OPEN").is_some();
+    let fresh_spool = if parts {
+        !spool_dir(dir, 0).exists()
+    } else {
+        fresh
+    };
     let mut spools: Vec<Option<Arc<IntakeSpool>>> = Vec::new();
-    if fresh {
+    if fresh_spool {
         let made = IntakeSpool::create(&spool_dir(dir, 0), Timestamp::from_millis(AT));
         spools.push(Some(Arc::new(
             made.unwrap_or_else(|error| shared.fatal("create", &error)),
         )));
     }
-    while !fresh && spool_dir(dir, spools.len()).exists() {
+    while !fresh_spool && spool_dir(dir, spools.len()).exists() {
         let at = spools.len();
         match IntakeSpool::open(&spool_dir(dir, at)) {
             Ok(spool) => spools.push(Some(Arc::new(spool))),
@@ -375,10 +415,27 @@ fn host(dir: &Path, acks: &Path, plan: Plan, append: bool) -> Ports {
     let mut current = newest(&spools);
     shared.current.store(current, Ordering::SeqCst);
     let first = spools[current].clone().expect("the newest spool");
+    shared.opening("stores");
     let ports = ports(dir, first, fresh).unwrap_or_else(|error| shared.fatal("stores", &error));
-    if fresh {
+    let bare = parts && !fresh && {
+        let found = ports.record_store.get(&Key::SourceCursor(source(0)));
+        found
+            .unwrap_or_else(|error| shared.fatal("cursor", &error))
+            .is_none()
+    };
+    if parts {
+        shared.line(&format!(
+            "H\tparts\tspool={}\tstores={}\tcursors={}",
+            if fresh_spool { "made" } else { "opened" },
+            if fresh { "made" } else { "opened" },
+            if fresh || bare { "made" } else { "found" },
+        ));
+    }
+    if fresh || bare {
+        shared.opening("register");
         register(&ports).unwrap_or_else(|error| shared.fatal("register", &error));
     }
+    shared.opening(base);
     let usable = |spools: &[Option<Arc<IntakeSpool>>], above: usize| {
         (above..spools.len()).find(|&at| spools[at].is_some())
     };
@@ -556,12 +613,12 @@ fn check(dir: &Path, acks: &Path) {
     for line in log.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
-            ["P", _, count] => prefix = count.parse().expect("a count"),
+            ["P", _, count, ..] => prefix = count.parse().expect("a count"),
             ["A", index, n, ..] => {
                 let index: usize = index.parse().expect("a source");
                 acked[index].insert(n.parse().expect("a number"));
             }
-            ["T", index, id] => {
+            ["T", index, id, ..] => {
                 taken.push((index.parse().expect("a source"), id.parse().expect("an id")));
             }
             _ => {}
