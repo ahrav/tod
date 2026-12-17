@@ -396,7 +396,8 @@ impl SqliteStore {
     /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size. After each
     /// `checkpoint`, `busy_timeout` restores the caller's timeout and clears any handler the caller installed with
     /// `busy_handler`.
-    /// Validation disables the close checkpoint. Admission restores the caller's checkpoint setting.
+    /// The adopted connection keeps the `wal_autocheckpoint` setting and the log hook its caller gave it; a caller turns the automatic checkpoint off by setting `wal_autocheckpoint` to 0 before the call.
+    /// Validation disables the close checkpoint. Admission restores the caller's `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` setting.
     /// Before the first file read, validation checks the transaction and statement state, access mode and attachments.
     /// The main file must be a regular file at least two bytes long at its original UTF-8 path.
     /// Validation rejects the file if a rollback journal exists. Exclusive locking and `writable_schema` each cause refusal.
@@ -419,6 +420,7 @@ impl SqliteStore {
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
     /// `open`, with `open`'s answers: the call can return a handle whose `fault()` is set, and the caller leaves
     /// that state as `open` states. Pending layout steps and the raise commit before the sync.
+    /// When `gate` returns `Ok(true)`, `empty_log` also completes before that sync: one `store::TRUNCATE` checkpoint on the caller's connection empties the caller's log, whatever the caller's close-checkpoint setting.
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -437,7 +439,7 @@ impl SqliteStore {
     /// authorizer of its own, as the record store's transaction unit states it: an authorizer that ignores the
     /// schema reset keeps a schema cached in repair mode. The journal-mode check judges the mode the engine
     /// opened the file in: a rollback-mode file beside a non-empty log opens in write-ahead-log mode until a
-    /// close removes the log.
+    /// close removes the log or `empty_log` empties it. A main file whose header then selects rollback mode makes the next `open` or `from_connection` return `JournalMode`.
     ///
     /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no
     /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its
@@ -446,10 +448,15 @@ impl SqliteStore {
     /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract:
     /// such a hook can drop a write that the engine then reports as done.
     ///
+    /// Before its busy handler gives up, `store::checkpoint` interrupts the connection through `get_interrupt_handle`; that interrupt reaches the engine only when the connection owns its SQLite handle.
+    /// On a connection wrapped by `Connection::from_handle`, if the busy handler returns `false` at a reader's mark behind the log's end, the checkpoint can copy a log prefix and record its mark while the copied pages remain unsynced in the store file.
+    ///
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement.
     /// `NotRegularFile` where the entry at the main file's name is no regular file.
+    /// `gate` and `empty_log` require each existing `-wal` entry to be a regular file with one hard link and a device and inode pair distinct from those of the store file and the index.
+    /// Each function returns `NotRegularFile` if the entry violates any requirement.
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes.
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length
     /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its
@@ -461,7 +468,9 @@ impl SqliteStore {
     /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
-    /// `Failed` at `EMPTY_LOG` with `ErrorClass::Busy` and `SQLITE_BUSY` where `truncate` reads `Pass::Held`.
+    /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
+    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
+    /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
