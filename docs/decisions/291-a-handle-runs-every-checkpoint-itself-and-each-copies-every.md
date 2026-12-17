@@ -239,6 +239,10 @@ error of the store file can fail one pass of each open handle, and each such han
    too. The first deployment keeps one process a store, which rules the peer out, and issue #295 writes the entry
    on that window for the three stores; its body records a measurement outside this repository, 540 of 1,111
    acknowledged puts missing in a crash probe of the restart beside a live peer.
+10. **A caller's interrupt behind a whole pass.** An interrupt that a caller raises on a connection it handed to
+   `from_connection`, behind the row of a whole pass, is cleared by the function's read of the busy timeout behind
+   the restore and reaches no statement of the caller. The function keeps the spool's landed form, which reads the
+   answer's one row.
 
 ## An empty entry that did not stand
 
