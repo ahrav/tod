@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod order;
 mod price;
 mod race;
 mod root;
@@ -69,6 +70,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["sweep", rest @ ..] => sweep::run(rest),
+        ["order", rest @ ..] => order::run(rest),
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(

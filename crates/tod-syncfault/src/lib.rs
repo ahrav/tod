@@ -186,6 +186,13 @@ fn fatal<T, E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> T + '_ {
     move |error| panic!("syncfault: {what}: {error}")
 }
 
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(format!(".{}", unsafe { libc::gettid() }));
+    fs::write(&beside, text)?;
+    fs::rename(&beside, path)
+}
+
 fn identity(fd: c_int) -> Option<(u64, u64, bool)> {
     let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(fd, found.as_mut_ptr()) } != 0 {
@@ -225,8 +232,8 @@ impl Config {
             .ok()
             .and_then(|text| text.trim().parse().ok())
             .unwrap_or(2);
-        fs::write(&counter, (next + 1).to_string()).unwrap_or_else(fatal("write the counter"));
-        fs::write(self.id_path(dev, ino), next.to_string()).unwrap_or_else(fatal("write an id"));
+        replace(&counter, &(next + 1).to_string()).unwrap_or_else(fatal("write the counter"));
+        replace(&self.id_path(dev, ino), &next.to_string()).unwrap_or_else(fatal("write an id"));
         next
     }
 
@@ -342,9 +349,9 @@ impl Config {
             if !out.is_empty() {
                 out.push('\n');
             }
-            fs::write(&path, out).unwrap_or_else(fatal("write the durable names"));
+            replace(&path, &out).unwrap_or_else(fatal("write the durable names"));
         }
-        fs::write(&waiting, kept).unwrap_or_else(fatal("write the waiting names"));
+        replace(&waiting, &kept).unwrap_or_else(fatal("write the waiting names"));
     }
 }
 
