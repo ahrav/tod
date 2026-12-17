@@ -4258,10 +4258,12 @@ mod directory_sync {
                 .expect("adopt beside the emptied log");
             let mut expected = unfilled.order();
             expected.retain(|name| name != "page_count");
-            expected.extend(["busy_timeout", "wal_checkpoint", "busy_timeout"].map(str::to_owned));
+            let reading = ["wal_checkpoint = noop", "page_size"];
+            let pass = ["busy_timeout", "wal_checkpoint", "busy_timeout"];
+            expected.extend(reading.into_iter().chain(pass).map(str::to_owned));
             assert_eq!(
                 order, expected,
-                "the pragmas of a call beside an empty log, less the length check's page count, then one checkpoint between the two reads of the busy timeout"
+                "the pragmas of a call beside an empty log, less the length check's page count, then the second write's reading and page size, then one checkpoint between the two reads of the busy timeout"
             );
             drop((second, store, peer));
             remove(&dir);
