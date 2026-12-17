@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
+use tod_core::ports::record_store::RecordStore;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::system_clock;
 
@@ -24,10 +25,15 @@ pub const CLOCK_MS: &str = "TOD_WHOLE_CLOCK_MS";
 /// With `TOD_WHOLE_LIST_LAID=torn`, `lay` leaves `spool.at` ending at the entry's base field.
 pub const LAID: &str = "TOD_WHOLE_LIST_LAID";
 pub const GONE: &str = "TOD_WHOLE_LIST_GONE";
+pub const RETIRE: &str = "TOD_WHOLE_LIST_RETIRE";
 const PHANTOM: &str = "spool-77";
 const FILE: &str = "spool.at";
 const FLOOR: u64 = 1 << 21;
+const RANGE: u64 = 1 << 20;
 const END: &str = "end";
+const GONE_MARK: &str = "gone";
+const HELD_BACK: &str = "a stored cursor stands in or below its range";
+const RETIRED: &str = "is retired";
 const STALE: &str = "is listed from a stale view";
 const NEAR: &str = "stands within the floor of a listed spool";
 const ANEW: &str = "the host takes its place anew";
@@ -68,6 +74,8 @@ pub struct Listed {
     pub torn: usize,
     /// The count of kept entries whose base is less than the base of an entry kept before them.
     pub ahead: usize,
+    /// `read` records each retired name with the base from its first valid `GONE_MARK` line.
+    pub retired: Vec<(String, u64)>,
 }
 
 pub fn read(root: &Path) -> Listed {
@@ -77,18 +85,29 @@ pub fn read(root: &Path) -> Listed {
     for line in text.lines().filter(|line| !line.is_empty()) {
         let fields: Vec<&str> = line.split(' ').collect();
         let entry = match fields[..] {
-            [name, base, END] => base.parse::<u64>().ok().map(|base| (name, base)),
+            [name, base, mark @ (END | GONE_MARK)] => {
+                let base = base.parse::<u64>().ok();
+                base.map(|base| (name, base, mark == GONE_MARK))
+            }
             _ => None,
         };
-        let Some((name, base)) = entry else {
+        let Some((name, base, gone)) = entry else {
             listed.torn += 1;
             continue;
         };
-        if listed.kept.iter().any(|(kept, _)| kept == name) {
+        let retired = listed.retired.iter().any(|(retired, _)| retired == name);
+        if gone {
+            listed.kept.retain(|(kept, _)| kept != name);
+            if !retired {
+                listed.retired.push((name.to_owned(), base));
+            }
+            continue;
+        }
+        if retired || listed.kept.iter().any(|(kept, _)| kept == name) {
             continue;
         }
         let near = |(_, other): &(String, u64)| base.abs_diff(*other) < FLOOR;
-        if listed.kept.iter().any(near) {
+        if listed.kept.iter().chain(&listed.retired).any(near) {
             listed.near.push(name.to_owned());
             continue;
         }
@@ -106,13 +125,17 @@ pub fn names(root: &Path) -> Vec<String> {
 }
 
 pub fn append(root: &Path, name: &str, base: u64) {
+    write(root, name, base, END);
+}
+
+fn write(root: &Path, name: &str, base: u64, mark: &str) {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(root.join(FILE))
         .expect("the list opens");
     // The leading newline ends a line that an earlier writer left without one.
-    let entry = format!("\n{name} {base} {END}\n");
+    let entry = format!("\n{name} {base} {mark}\n");
     let written = file
         .write(entry.as_bytes())
         .expect("the list takes an entry");
@@ -120,6 +143,44 @@ pub fn append(root: &Path, name: &str, base: u64) {
     file.sync_all().expect("the list syncs");
     let dir = File::open(root).expect("the root opens");
     dir.sync_all().expect("the root syncs");
+}
+
+/// `retire` requires `appends()` to return true and the environment variable named by `RETIRE` to be set.
+/// A kept entry qualifies when its directory is missing and the stored cursor of every named source is
+/// greater than the entry's base plus `RANGE`. For each qualifying entry, `retire` appends a `GONE_MARK`
+/// line under the producers' lock only if it acquires the lock before `LOCK_WAIT` elapses. It returns the
+/// count of lines it appended.
+pub fn retire(root: &Path, records: &dyn RecordStore) -> usize {
+    if !appends() || std::env::var_os(RETIRE).is_none() {
+        return 0;
+    }
+    let missing = |(name, _): &(String, u64)| !root.join(name).exists();
+    let gone: Vec<(String, u64)> = read(root).kept.into_iter().filter(missing).collect();
+    let mut retired = 0;
+    for (name, base) in gone {
+        let above = |source: &tod_core::records::SourceId| {
+            let cursor = crate::replace::cursor_at(records, source);
+            cursor.is_some_and(|cursor| cursor.get() > base + RANGE)
+        };
+        if !crate::replace::named().iter().all(above) {
+            eprintln!("host: list: {name} is listed, its directory is gone, and {HELD_BACK}");
+            continue;
+        }
+        let lock = crate::replace::lock_file(root);
+        let waited = std::time::Instant::now();
+        while lock.try_lock().is_err() && waited.elapsed() < crate::replace::LOCK_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if waited.elapsed() >= crate::replace::LOCK_WAIT {
+            eprintln!("host: list: the producers' lock stays held, and {name} stays listed");
+            continue;
+        }
+        write(root, &name, base, GONE_MARK);
+        lock.unlock().expect("the host frees the producers' lock");
+        eprintln!("host: list: {name} {RETIRED}: its directory is gone");
+        retired += 1;
+    }
+    retired
 }
 
 pub fn lay(root: &Path, kind: &str) {
@@ -170,21 +231,28 @@ pub fn told(root: &Path) -> Option<String> {
         }
         let text = fs::read_to_string(entry.path()).unwrap_or_default();
         for line in text.lines().filter(|line| line.starts_with("host: list: ")) {
-            for kind in [STALE, NEAR, ANEW] {
+            for kind in [STALE, NEAR, ANEW, HELD_BACK] {
                 *lines.entry(kind).or_default() += usize::from(line.contains(kind));
             }
         }
     }
     let count = |kind: &str| lines.get(kind).copied().unwrap_or(0);
+    let retired: Vec<&str> = listed
+        .retired
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
     Some(format!(
-        "~ list: kept={} ahead={} near={:?} torn={}; stale={} unused={} anew={}",
+        "~ list: kept={} ahead={} near={:?} torn={}; stale={} unused={} anew={} retired={retired:?} \
+         held={}",
         listed.kept.len(),
         listed.ahead,
         listed.near,
         listed.torn,
         count(STALE),
         count(NEAR),
-        count(ANEW)
+        count(ANEW),
+        count(HELD_BACK)
     ))
 }
 
@@ -201,6 +269,13 @@ pub fn reads_by_its_rules(root: &Path) {
     assert_eq!(names(root), [SPOOL, "spool-2", "spool-5", "spool-4"]);
     assert_eq!(listed.near, ["spool-3", "spool-6"]);
     assert_eq!((listed.torn, listed.ahead), (1, 1));
+    write(root, "spool-5", first + FLOOR, GONE_MARK);
+    append(root, "spool-5", first + 20 * FLOOR);
+    append(root, "spool-7", first + FLOOR + 1);
+    let listed = read(root);
+    assert_eq!(names(root), [SPOOL, "spool-2", "spool-4"]);
+    assert_eq!(listed.near, ["spool-3", "spool-6", "spool-7"]);
+    assert_eq!(listed.retired, [("spool-5".to_owned(), first + FLOOR)]);
 }
 
 pub fn reads_many(root: &Path) {

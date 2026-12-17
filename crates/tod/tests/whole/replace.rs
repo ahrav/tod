@@ -531,6 +531,7 @@ impl Steps {
         if let Some(rule) = &scans {
             crate::scan::mend(root, records, sites, rule, &mut kept);
         }
+        crate::list::retire(root, records);
         let began = Instant::now();
         let names = chain(root);
         let read_in = began.elapsed();
