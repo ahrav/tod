@@ -204,7 +204,7 @@ impl Listener {
             return Outcome::Closed(closed(&error, Closed::Handshake));
         }
         let connection = Connection::Direct;
-        let (head, rest) = match http::read_head(&mut stream) {
+        let head = match http::read_head(&mut stream) {
             Ok(read) => read,
             Err(HeadError::Stream(kind)) if late(kind) => return Outcome::Closed(Closed::Deadline),
             Err(error) => return Outcome::Closed(Closed::Head(error)),
@@ -216,7 +216,7 @@ impl Listener {
             Err(cause) => (refusal(cause, connection).to_vec(), Outcome::Refused),
             Ok(admission) => {
                 stream.sock.deadline = accepted + BODY;
-                let take = rest.as_slice().chain(&mut stream).take(admission.length());
+                let take = (&mut stream).take(admission.length());
                 let mut body = Body { take, late: false };
                 let answer = handler(&admission, &mut body);
                 if body.late {

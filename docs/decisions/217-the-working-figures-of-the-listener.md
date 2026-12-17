@@ -66,8 +66,9 @@ reviews:
   buffer of 64 KiB takes, each written before the next: the answer and at most one buffer for each worker.
   `Answer::bytes` copies the handler's body behind the head, so the body stands twice in memory from that copy
   until the handler's answer drops, before the write starts. The handler alone bounds an answer's size.
-- A refusal closes the connection with no read past the read that completed the head; body bytes that this read
-  carried past the head's end stay unparsed. Where a peer sent body bytes that the kernel still holds, the close
+- A refusal closes the connection without consuming any body bytes from the TLS plaintext stream. TLS decrypts
+  whole records; when a record also holds body bytes, the head reader leaves those bytes in the TLS buffer.
+  Where a peer sent body bytes that the kernel still holds, the close
   reads as a reset, and such a peer can miss the refusal; the deployment's probes carry
   no body. A refused POST with a large body, from the front once the gate is wired, can meet the same reset.
 - A dropped `Serving` joins its eight workers, so its drop waits for each connection in service: up to the

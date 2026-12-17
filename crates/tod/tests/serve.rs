@@ -163,19 +163,21 @@ fn child() {
     let tls = support::read_tls();
     let host = support::host(&clock, wait, stops);
     let status = tod::serve::entry(words, &root, host, tls);
+    if role == "stacks" {
+        println!("@released {}", fitting());
+    }
     drop(std::io::stdout().lock());
     std::process::exit(i32::from(status));
 }
 
 const CHILD: &str = "child";
 
-/// `fitting` spawns threads that wait on one lock until the system refuses a thread or eight wait, and returns
-/// the count that started.
+/// `fitting` counts how many threads fit at once, up to eight workers and one announcer.
 fn fitting() -> usize {
     let hold = Arc::new(Mutex::new(()));
     let held = hold.lock().unwrap_or_else(PoisonError::into_inner);
     let mut probes = Vec::new();
-    while probes.len() < 8 {
+    while probes.len() < 9 {
         let hold = Arc::clone(&hold);
         let Ok(probe) = std::thread::Builder::new().spawn(move || drop(hold.lock())) else {
             break;
@@ -3039,6 +3041,33 @@ mod the_guard_of_a_test_child {
         assert_eq!(ran.status.signal(), Some(9), "{ran:?}");
         assert_eq!((ran.stdout.len(), ran.stderr.len()), (0, 0), "{ran:?}");
     }
+
+    #[test]
+    fn an_unread_stdin_stops_the_write_at_the_childs_deadline() {
+        let (reader, release) = std::io::pipe().expect("a separate control pipe");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read hold <&2"])
+            .stderr(reader)
+            .stdin(Stdio::piped());
+        let mut child = Child::within(command, "ignore stdin", Duration::ZERO);
+        let pid = child.id();
+        let (send, recv) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _ = send.send(child.write_input(&vec![b'x'; 4 * 1024 * 1024]));
+        });
+        let stopped = recv.recv_timeout(support::DEADLINE);
+        drop(release);
+        writer
+            .join()
+            .expect("the writer ends when the control pipe closes");
+        let stopped = stopped
+            .expect("the guard responded")
+            .expect_err("the write must time out");
+        assert!(stopped.why.contains("ran past its deadline"));
+        assert_eq!(stopped.status.signal(), Some(9));
+        assert!(!support::signal(pid, 0), "the guard reaps the child");
+    }
 }
 
 fn line_with<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
@@ -3106,10 +3135,9 @@ mod sv_27_the_listeners_rows {
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
-    fn workers_that_the_system_refuses_end_unhealthy_with_listener_behind_the_settled_write() {
+    fn worker_or_announcer_spawn_failure_ends_unhealthy_with_listener_and_releases_workers() {
         use std::process::{Command, Stdio};
         const STACK: usize = 1 << 30;
-        const STACKS: usize = 5;
         let marks = |out: &str| -> Vec<String> {
             let marks = out.lines().filter_map(|line| line.split_once('@'));
             marks.map(|(_, mark)| mark.to_owned()).collect()
@@ -3121,53 +3149,65 @@ mod sv_27_the_listeners_rows {
         let out = String::from_utf8(output.stdout).expect("UTF-8");
         assert_eq!(
             marks(&out),
-            ["fit 8", "written starting none", "written unhealthy gate"],
+            [
+                "fit 9",
+                "written starting none",
+                "written unhealthy gate",
+                "released 9"
+            ],
             "{out}"
         );
         assert!(out.contains(tod::serve::STARTED), "{out}");
         assert_eq!(support::status(&fits.layout()), support::gate());
         fits.finish();
 
-        let case = Case::new("serve-row-workers");
-        let child = support::rerun("child", "stacks", case.root(), &LINE);
-        let limit = format!("ulimit -v {} && exec \"$0\" \"$@\"", STACKS * STACK / 1024);
-        let mut limited = Command::new("/bin/sh");
-        limited
-            .args(["-c", &limit])
-            .arg(child.get_program())
-            .args(child.get_args())
-            .envs(
-                child
-                    .get_envs()
-                    .filter_map(|(name, value)| Some((name, value?))),
-            )
-            .env("RUST_MIN_STACK", STACK.to_string())
-            .current_dir(case.root())
-            .stdin(Stdio::null());
-        let output = support::ran(limited, "stacks");
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        let out = String::from_utf8(output.stdout).expect("UTF-8");
-        let marks = marks(&out);
-        let fit = marks.first().and_then(|mark| mark.strip_prefix("fit "));
-        let fit: usize = fit
-            .and_then(|fit| fit.parse().ok())
-            .expect("the child's count");
-        assert!(fit < 8, "{fit} stacks fit, so a worker is refused: {out}");
-        assert_eq!(
-            marks[1..],
-            [
-                "written starting none",
-                "written unhealthy gate",
-                "written unhealthy listener"
-            ],
-            "{out}"
-        );
-        assert!(!out.contains(tod::serve::STARTED), "{out}");
-        assert_eq!(
-            support::status(&case.layout()),
-            support::unhealthy("listener")
-        );
-        case.finish();
+        for (name, stacks) in [("serve-row-workers", 5), ("serve-row-announcer", 10)] {
+            let case = Case::new(name);
+            let child = support::rerun("child", "stacks", case.root(), &LINE);
+            let limit = format!("ulimit -v {} && exec \"$0\" \"$@\"", stacks * STACK / 1024);
+            let mut limited = Command::new("/bin/sh");
+            limited
+                .args(["-c", &limit])
+                .arg(child.get_program())
+                .args(child.get_args())
+                .envs(
+                    child
+                        .get_envs()
+                        .filter_map(|(name, value)| Some((name, value?))),
+                )
+                .env("RUST_MIN_STACK", STACK.to_string())
+                .current_dir(case.root())
+                .stdin(Stdio::null());
+            let output = support::ran(limited, "stacks");
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let out = String::from_utf8(output.stdout).expect("UTF-8");
+            let marks = marks(&out);
+            let fit = marks.first().and_then(|mark| mark.strip_prefix("fit "));
+            let fit: usize = fit
+                .and_then(|fit| fit.parse().ok())
+                .expect("the child's count");
+            if name == "serve-row-announcer" {
+                assert_eq!(fit, 8, "all workers fit, but the announcer cannot: {out}");
+            } else {
+                assert!(fit < 8, "{fit} stacks fit, so a worker is refused: {out}");
+            }
+            assert_eq!(marks.last(), Some(&format!("released {fit}")), "{out}");
+            assert_eq!(
+                marks[1..marks.len() - 1],
+                [
+                    "written starting none",
+                    "written unhealthy gate",
+                    "written unhealthy listener"
+                ],
+                "{out}"
+            );
+            assert!(!out.contains(tod::serve::STARTED), "{out}");
+            assert_eq!(
+                support::status(&case.layout()),
+                support::unhealthy("listener")
+            );
+            case.finish();
+        }
     }
 
     #[test]
@@ -3235,8 +3275,7 @@ mod sv_27_the_listeners_rows {
         }
         assert!(up.running(), "the process stays up");
         assert_eq!(support::status(&case.layout()), support::gate());
-        let (status, _, _) = up.finish();
-        assert_eq!(status.code(), Some(0));
+        assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
 }
@@ -3288,8 +3327,7 @@ mod jn_4_the_deployments_reads {
                 "the probe's reader fails {stand_in:?}"
             );
         }
-        let (status, _, _) = up.finish();
-        assert_eq!(status.code(), Some(0));
+        assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
 }
@@ -3332,6 +3370,23 @@ mod ep_14_no_request_text_and_no_key {
 
     /// The scan accepts files up to `SCANNED` bytes and reads one extra byte to detect an oversized file.
     const SCANNED: u64 = 16 * 1024 * 1024;
+
+    fn leaking_stream(output: &support::Ran, searched: &[Vec<u8>]) -> Option<&'static str> {
+        [("stdout", &output.stdout), ("stderr", &output.stderr)]
+            .into_iter()
+            .find_map(|(name, bytes)| found(bytes, searched).then_some(name))
+    }
+
+    #[test]
+    fn the_stdout_scan_finds_a_binary_needle_through_the_child_guard() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", r"printf 'prefix\377\000\r\n'"]);
+        let up = support::Up::guard(command, "binary stdout", "");
+        let ran = up.finish();
+        assert!(ran.status.success());
+        let searched = [b"\xff\0\r\n".to_vec()];
+        assert_eq!(leaking_stream(&ran, &searched), Some("stdout"));
+    }
 
     fn kind(kind: std::fs::FileType) -> &'static str {
         use std::os::unix::fs::FileTypeExt;
@@ -3408,21 +3463,17 @@ mod ep_14_no_request_text_and_no_key {
         let client = support::client(&keys, false);
         let unparsed =
             format!("GET /v1/health HTTP/1.1\r\nX-Note: {MARKER}\r\nX {MARKER}: v\r\n\r\n");
-        assert_eq!(
-            support::exchange(address, &client, unparsed.as_bytes()),
-            b""
-        );
+        assert!(support::exchange(address, &client, unparsed.as_bytes()).is_empty());
         let refused = format!(
             "POST /v1/intake HTTP/1.1\r\nX-Note: {MARKER}\r\nAuthorization: {MARKER}\r\nContent-Length: {}\r\n\r\n{MARKER}",
             MARKER.len()
         );
         let answer = support::exchange(address, &client, refused.as_bytes());
-        assert!(support::refused(&answer), "{answer:?}");
+        assert!(support::refused(&answer), "expected an empty refusal");
         assert!(!found(&answer, &searched), "the refusal holds no marker");
-        let (status, out, err) = up.finish();
-        assert_eq!(status.code(), Some(0));
-        assert!(!found(out.join("\n").as_bytes(), &searched), "{out:?}");
-        assert!(!found(&err, &searched), "{}", String::from_utf8_lossy(&err));
+        let output = up.finish();
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(leaking_stream(&output, &searched), None);
         assert_eq!(
             files_holding(case.root(), &searched),
             Vec::<std::path::PathBuf>::new()
@@ -3433,13 +3484,8 @@ mod ep_14_no_request_text_and_no_key {
         let refused_key = Case::new("serve-marker-key");
         let input = format!("{}\n{}\n", other.key_pem, keys.chain_pem);
         let output = support::spawn_with(CHILD, CHILD, refused_key.root(), &LINE, &input);
-        assert_eq!(output.status.code(), Some(1), "a refused key: {output:?}");
-        let streams = [output.stdout, output.stderr].concat();
-        assert!(
-            !found(&streams, &searched),
-            "{}",
-            String::from_utf8_lossy(&streams)
-        );
+        assert_eq!(output.status.code(), Some(1), "a refused key");
+        assert_eq!(leaking_stream(&output, &searched), None);
         assert_eq!(
             files_holding(refused_key.root(), &searched),
             Vec::<std::path::PathBuf>::new()

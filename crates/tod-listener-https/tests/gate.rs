@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 
 use tod_listener_https::{
     Action, Cause, Connection, Framing, HEAD_BYTES, HEADERS, Head, HeadError, framing, read_head,
@@ -32,9 +32,8 @@ fn causes() -> Vec<Cause> {
 }
 
 fn head(bytes: &[u8]) -> Head {
-    let (head, _) = read_head(&mut &bytes[..])
-        .unwrap_or_else(|error| panic!("{:?} parses: {error:?}", String::from_utf8_lossy(bytes)));
-    head
+    read_head(&mut &bytes[..])
+        .unwrap_or_else(|error| panic!("{:?} parses: {error:?}", String::from_utf8_lossy(bytes)))
 }
 
 struct Chunked<'a> {
@@ -46,11 +45,21 @@ struct Chunked<'a> {
 
 impl Read for Chunked<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reads += 1;
-        let taken = buf.len().min(self.chunk).min(self.bytes.len() - self.given);
-        buf[..taken].copy_from_slice(&self.bytes[self.given..self.given + taken]);
-        self.given += taken;
+        let taken = self.fill_buf()?.read(buf)?;
+        self.consume(taken);
         Ok(taken)
+    }
+}
+
+impl BufRead for Chunked<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.reads += 1;
+        let left = &self.bytes[self.given..];
+        Ok(&left[..self.chunk.min(left.len())])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.given += amount;
     }
 }
 
@@ -201,14 +210,14 @@ mod ls_3_head_bounds_and_framing {
         format!("GET /v1/health HTTP/1.1\r\n{lines}\r\n").into_bytes()
     }
 
-    fn chunked(bytes: &[u8], chunk: usize) -> (Result<usize, HeadError>, usize) {
+    fn chunked(bytes: &[u8], chunk: usize) -> (Result<(), HeadError>, usize) {
         let mut reader = Chunked {
             bytes,
             chunk,
             given: 0,
             reads: 0,
         };
-        let read = read_head(&mut reader).map(|(_, rest)| rest.len());
+        let read = read_head(&mut reader).map(|_| ());
         (read, reader.given)
     }
 
@@ -222,7 +231,7 @@ mod ls_3_head_bounds_and_framing {
         for chunk in [1, 7, 4_096, usize::MAX] {
             let at = sized(HEAD_BYTES);
             assert_eq!(at.len(), HEAD_BYTES);
-            assert_eq!(chunked(&at, chunk), (Ok(0), HEAD_BYTES), "chunk {chunk}");
+            assert_eq!(chunked(&at, chunk), (Ok(()), HEAD_BYTES), "chunk {chunk}");
             let past = sized(HEAD_BYTES + 1);
             let read = chunked(&past, chunk);
             assert_eq!(read, (Err(HeadError::Long), HEAD_BYTES), "chunk {chunk}");
@@ -242,20 +251,13 @@ mod ls_3_head_bounds_and_framing {
 
     #[test]
     fn a_stream_whose_head_never_ends_gives_16_kib_and_no_more() {
-        struct Endless(usize, u8);
-        impl Read for Endless {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let given = buf.len().min(2 * HEAD_BYTES - self.0);
-                buf[..given].fill(self.1);
-                self.0 += given;
-                Ok(given)
-            }
-        }
         for fill in [b'a', 0, b' ', b':'] {
-            let mut endless = Endless(0, fill);
-            let read = read_head(&mut endless).err();
-            assert_eq!(read, Some(HeadError::Long), "fill {fill}");
-            assert_eq!(endless.0, HEAD_BYTES, "fill {fill}");
+            let bytes = vec![fill; 2 * HEAD_BYTES];
+            assert_eq!(
+                chunked(&bytes, usize::MAX),
+                (Err(HeadError::Long), HEAD_BYTES),
+                "fill {fill}"
+            );
         }
     }
 
@@ -298,9 +300,9 @@ mod ls_3_head_bounds_and_framing {
             kind,
         };
         let mut interrupted = failing(io::ErrorKind::Interrupted);
-        let (parsed, rest) = read_head(&mut interrupted).expect("the head parses");
+        let parsed = read_head(&mut BufReader::new(&mut interrupted)).expect("the head parses");
         assert_eq!((parsed.method(), parsed.target()), ("GET", "/v1/health"));
-        assert_eq!((rest.len(), interrupted.given), (0, bytes.len()));
+        assert_eq!(interrupted.given, bytes.len());
         assert_eq!(interrupted.reads, 2 * bytes.len() - 1);
         for kind in [
             io::ErrorKind::ConnectionReset,
@@ -308,17 +310,20 @@ mod ls_3_head_bounds_and_framing {
             io::ErrorKind::WouldBlock,
         ] {
             let mut stream = failing(kind);
-            let read = read_head(&mut stream).err();
+            let read = read_head(&mut BufReader::new(&mut stream)).err();
             assert_eq!(read, Some(HeadError::Stream(kind)), "{kind:?}");
             assert_eq!((stream.reads, stream.given), (2, 1), "{kind:?}");
         }
         let mut cut = failing(io::ErrorKind::UnexpectedEof);
-        assert_eq!(read_head(&mut cut).err(), Some(HeadError::Ended));
+        assert_eq!(
+            read_head(&mut BufReader::new(&mut cut)).err(),
+            Some(HeadError::Ended)
+        );
         assert_eq!((cut.reads, cut.given), (2, 1));
     }
 
     #[test]
-    fn no_read_follows_the_read_that_ends_the_head() {
+    fn the_head_reader_leaves_the_whole_body_in_the_stream() {
         let request = b"POST /v1/intake HTTP/1.1\r\nContent-Length: 40\r\n\r\n";
         let body: Vec<u8> = (0..40).map(|at| b'A' + at).collect();
         let bytes = [&request[..], &body].concat();
@@ -329,11 +334,9 @@ mod ls_3_head_bounds_and_framing {
                 given: 0,
                 reads: 0,
             };
-            let (_, rest) = read_head(&mut reader).expect("the head parses");
+            let _ = read_head(&mut reader).expect("the head parses");
             assert_eq!(reader.reads, request.len().div_ceil(chunk), "chunk {chunk}");
-            assert_eq!(reader.given, request.len() + rest.len(), "chunk {chunk}");
-            assert_eq!(rest, bytes[request.len()..reader.given], "chunk {chunk}");
-            assert!(rest.len() < chunk.max(1), "chunk {chunk}: {}", rest.len());
+            assert_eq!(&bytes[reader.given..], &body, "chunk {chunk}");
         }
     }
 
@@ -352,7 +355,7 @@ mod ls_3_head_bounds_and_framing {
                     given: 0,
                     reads: 0,
                 };
-                let (head, rest) = read_head(&mut reader).expect("the head parses");
+                let head = read_head(&mut reader).expect("the head parses");
                 let shown = String::from_utf8_lossy(bytes);
                 assert_eq!(
                     (head.method(), head.target()),
@@ -360,8 +363,7 @@ mod ls_3_head_bounds_and_framing {
                     "{shown:?} {chunk}"
                 );
                 assert_eq!(framing(&head), Ok(3), "{shown:?} {chunk}");
-                let end = bytes.len() - 3;
-                assert_eq!(rest, bytes[end..reader.given], "{shown:?} {chunk}");
+                assert_eq!(&bytes[reader.given..], b"abc", "{shown:?} {chunk}");
             }
         }
         for chunk in [1, 7, usize::MAX] {
@@ -378,7 +380,7 @@ mod ls_3_head_bounds_and_framing {
 
     #[test]
     fn each_framing_fault_reads_its_fault_and_a_framed_head_its_length() {
-        let table: [(&str, Result<u64, Framing>); 18] = [
+        let table = [
             ("GET /v1/health HTTP/1.1\r\n\r\n", Ok(0)),
             (
                 "POST /v1/intake HTTP/1.1\r\nContent-Length: 12\r\n\r\n",
@@ -437,6 +439,9 @@ mod ls_3_head_bounds_and_framing {
                 Err(Framing::Length),
             ),
             ("OPTIONS * HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /v1/health#x HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /bad%2 HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /bad|path HTTP/1.1\r\n\r\n", Err(Framing::Target)),
             (
                 "GET http://localhost/v1/health HTTP/1.1\r\n\r\n",
                 Err(Framing::Target),

@@ -49,15 +49,16 @@ pub struct Tls {
 pub const STARTED: &str = "tod serve: started on";
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn announce(address: SocketAddr) {
+fn announce(address: SocketAddr) -> std::io::Result<()> {
     let (held, holds) = std::sync::mpsc::channel();
     let line = move || {
         let mut out = std::io::stdout().lock();
         let _ = held.send(());
         let _ = writeln!(out, "{STARTED} {address}").and_then(|()| out.flush());
     };
-    let _ = std::thread::Builder::new().spawn(line);
+    std::thread::Builder::new().spawn(line)?;
     let _ = holds.recv_timeout(run::IDLE);
+    Ok(())
 }
 
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
@@ -93,11 +94,13 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
         return 1;
     }
     let address = wired.listener.address();
-    let Ok(_serving) = wired.listener.serve(unavailable()) else {
-        let _ = health.write(Status::Unhealthy(Reason::Listener));
-        return 1;
+    let _serving = match wired.listener.serve(unavailable()) {
+        Ok(serving) if announce(address).is_ok() => serving,
+        _ => {
+            let _ = health.write(Status::Unhealthy(Reason::Listener));
+            return 1;
+        }
     };
-    announce(address);
     run::run(stepper, &faults, host.wait, &host.stops, &mut health)
 }
 

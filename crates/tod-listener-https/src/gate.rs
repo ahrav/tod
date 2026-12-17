@@ -78,8 +78,17 @@ pub const fn refusal(cause: Cause, connection: Connection) -> &'static [u8] {
 /// `framing` returns the first [`Framing`] error in this order: `Target`, `TransferEncoding`,
 /// `RepeatedLength`, `Length`.
 pub fn framing(head: &Head) -> Result<u64, Framing> {
-    if !head.target().starts_with('/') {
+    let mut target = head.target().bytes();
+    if target.next() != Some(b'/') {
         return Err(Framing::Target);
+    }
+    while let Some(byte) = target.next() {
+        match byte {
+            b'%' if (0..2).all(|_| target.next().is_some_and(|b| b.is_ascii_hexdigit())) => {}
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => {}
+            b if b"-._~!$&'()*+,;=:@/?".contains(&b) => {}
+            _ => return Err(Framing::Target),
+        }
     }
     if head.values("transfer-encoding").next().is_some() {
         return Err(Framing::TransferEncoding);

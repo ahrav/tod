@@ -1,8 +1,8 @@
 # Every refusal is one answer, and the gate decides before a read past the head
 Area: Listener and gate
 
-The gate of the listener decides on a request's head before a handler runs and before the listener makes a read
-past the one that completed the head, in D5's order of issue #209: an unwired gate refuses; the connection is verified; the framing holds;
+The gate decides on the request head before a handler runs or the listener consumes any body bytes from the
+TLS plaintext stream, in D5's order of issue #209: an unwired gate refuses; the connection is verified; the framing holds;
 the method and the target equal, byte for byte, one of `POST /v1/intake`, `GET /v1/health`, `GET /v1/reports`,
 `POST /v1/operator`; the principal holds; the declared length is within the action's bound. This change builds
 the first, the third and the fourth step, with the refusal, the two counts and the admission value; the wired
@@ -10,8 +10,8 @@ gate's change builds the second, the fifth and the sixth. A gate is unwired whil
 at this change's head every gate is unwired, so every request reads the refusal at the first step, and the pure
 functions `framing` and `Action::select` hold the third and the fourth step by their own tables.
 
-The framing holds where the target opens with `/`, which tells the origin form from the asterisk, absolute and
-authority forms; a fragment or a malformed escape behind the slash passes the framing and fails the pair step.
+The target must be an absolute path with an optional query. Framing checks the origin-form characters and the
+two hexadecimal digits of each percent escape. The pair step compares the original bytes.
 The head holds no `Transfer-Encoding`, and
 it holds at most one `Content-Length`, whose value is the ASCII digits of a `u64`; a head with none declares 0.
 The gate decodes, folds and cleans nothing. A head over a bound, or one that does not parse, is no request: the

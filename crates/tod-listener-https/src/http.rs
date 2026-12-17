@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io::{self, BufRead};
 
 /// The greatest length of a head in bytes, its closing empty line included.
 pub const HEAD_BYTES: usize = 16 * 1024;
@@ -46,45 +46,53 @@ pub enum HeadError {
     Stream(io::ErrorKind),
 }
 
-/// Each read asks for at most the room left in a buffer of [`HEAD_BYTES`], and the read that completes the
-/// head is the last. `read_head` returns the head and any trailing bytes from that read. `read_head` invokes the
-/// parser when a read contains a line feed and bytes remain after the leading empty lines. A leading empty line
-/// can supply the line feed.
+/// Consumes the head through its closing empty line. Any body bytes in the same buffered chunk stay in the
+/// reader. Leading empty lines count toward [`HEAD_BYTES`].
 ///
 /// # Errors
 ///
 /// `read_head` returns [`HeadError`] if an incomplete head fills the buffer, the head exceeds [`HEADERS`]
 /// header lines, the parser reports malformed input, the stream ends before the head is complete, or a read
 /// fails with an error other than `io::ErrorKind::Interrupted`.
-pub fn read_head(reader: &mut impl Read) -> Result<(Head, Vec<u8>), HeadError> {
-    let mut buffer = vec![0; HEAD_BYTES];
-    let (mut filled, mut lead) = (0, 0);
+pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HeadError> {
+    let mut buffer = Vec::with_capacity(HEAD_BYTES);
+    let (mut line, mut lead) = (0, 0);
     loop {
+        let filled = buffer.len();
         if filled == HEAD_BYTES {
             return Err(HeadError::Long);
         }
-        let read = match reader.read(&mut buffer[filled..]) {
-            Ok(0) => return Err(HeadError::Ended),
-            Ok(read) => read,
+        let chunk = match reader.fill_buf() {
+            Ok([]) => return Err(HeadError::Ended),
+            Ok(chunk) => &chunk[..chunk.len().min(HEAD_BYTES - filled)],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 return Err(HeadError::Ended);
             }
             Err(error) => return Err(HeadError::Stream(error.kind())),
         };
-        let line_ended = buffer[filled..filled + read].contains(&b'\n');
-        filled += read;
-        while let [b'\n', ..] | [b'\r', b'\n', ..] = &buffer[lead..filled] {
-            lead += if buffer[lead] == b'\n' { 1 } else { 2 };
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            buffer.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                let start = line;
+                line = buffer.len();
+                if matches!(&buffer[start..], b"\n" | b"\r\n") {
+                    if start != lead {
+                        break;
+                    }
+                    lead = line;
+                }
+            }
         }
-        if !line_ended || matches!(&buffer[lead..filled], [] | [b'\r']) {
+        reader.consume(buffer.len() - filled);
+        if line <= filled || matches!(&buffer[lead..], [] | [b'\r']) {
             continue;
         }
         let mut slots = [httparse::EMPTY_HEADER; HEADERS];
         let mut request = httparse::Request::new(&mut slots);
-        match request.parse(&buffer[..filled]) {
-            Ok(httparse::Status::Complete(end)) => {
-                let head = Head {
+        match request.parse(&buffer[lead..]) {
+            Ok(httparse::Status::Complete(_)) => {
+                return Ok(Head {
                     method: request.method.unwrap_or_default().to_owned(),
                     target: request.path.unwrap_or_default().to_owned(),
                     headers: request
@@ -92,8 +100,7 @@ pub fn read_head(reader: &mut impl Read) -> Result<(Head, Vec<u8>), HeadError> {
                         .iter()
                         .map(|header| (header.name.to_owned(), header.value.to_vec()))
                         .collect(),
-                };
-                return Ok((head, buffer[end..filled].to_vec()));
+                });
             }
             Ok(httparse::Status::Partial) => {}
             Err(httparse::Error::TooManyHeaders) => return Err(HeadError::Many),

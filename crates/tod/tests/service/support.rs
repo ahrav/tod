@@ -494,6 +494,7 @@ pub const OUT: usize = 0;
 pub const ERR: usize = 1;
 
 enum Piped {
+    Fed(std::process::ChildStdin, std::io::Result<()>),
     Bytes(usize, Vec<u8>),
     End(usize),
     Over(usize, Held),
@@ -585,17 +586,23 @@ impl Child {
     fn stop(&mut self, why: &str) -> Stopped {
         let _ = self.process.kill();
         let status = self.process.wait().expect("the child is reaped");
-        let err = String::from_utf8_lossy(&self.pipes[ERR].bytes);
-        let why = format!(
-            "the child of the role {} {why}; its standard error: {err}",
-            self.role
-        );
+        let why = format!("the child of the role {} {why}", self.role);
         Stopped { why, status }
     }
 
     fn next(&mut self) -> Result<(), Stopped> {
-        let left = self.end.saturating_duration_since(Instant::now());
+        let Some(left) = self.end.checked_duration_since(Instant::now()) else {
+            return Err(self.stop("ran past its deadline"));
+        };
         match self.events.recv_timeout(left) {
+            Ok(Piped::Fed(stdin, result)) => {
+                if let Err(error) = result
+                    && error.kind() != ErrorKind::BrokenPipe
+                {
+                    return Err(self.stop(&format!("failed to write stdin: {}", error.kind())));
+                }
+                self.process.stdin = Some(stdin);
+            }
             Ok(Piped::Bytes(at, bytes)) => self.pipes[at].bytes.extend(bytes),
             Ok(Piped::End(at)) => self.pipes[at].open = false,
             Ok(Piped::Over(at, held)) => {
@@ -652,9 +659,25 @@ impl Child {
     }
 
     pub fn feed(&mut self, input: &[u8]) {
-        if let Some(stdin) = self.process.stdin.as_mut() {
-            let _ = stdin.write_all(input).and_then(|()| stdin.flush());
+        self.write_input(input)
+            .unwrap_or_else(|stopped| panic!("{}", stopped.why));
+    }
+
+    pub fn write_input(&mut self, input: &[u8]) -> Result<(), Stopped> {
+        if input.is_empty() {
+            return Ok(());
         }
+        let mut stdin = self.process.stdin.take().expect("the child's piped stdin");
+        let events = self.sender.clone();
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&input).and_then(|()| stdin.flush());
+            let _ = events.send(Piped::Fed(stdin, result));
+        });
+        while self.process.stdin.is_none() {
+            self.next()?;
+        }
+        Ok(())
     }
 
     pub fn running(&mut self) -> bool {
@@ -1091,14 +1114,8 @@ impl Up {
         self.0.running()
     }
 
-    pub fn finish(mut self) -> (ExitStatus, Vec<String>, Vec<u8>) {
+    pub fn finish(mut self) -> Ran {
         self.0.close_input();
-        let ran = self.0.ended();
-        let out = String::from_utf8_lossy(&ran.stdout);
-        (
-            ran.status,
-            out.lines().map(str::to_owned).collect(),
-            ran.stderr,
-        )
+        self.0.ended()
     }
 }

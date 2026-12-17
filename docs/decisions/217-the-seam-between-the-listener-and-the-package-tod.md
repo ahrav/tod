@@ -30,7 +30,7 @@ The seam below is the one the wired gate's and the endpoints' changes build on, 
   action and the declared length, and with a reader of the body that yields at most that length, under the
   body's deadline: a body that ends short of the length reads `UnexpectedEof`, and a passed deadline reads
   `TimedOut` or `WouldBlock`, after which the connection closes with no HTTP byte whatever the handler answers.
-  The reader takes the bytes that the head's last read carried past its end first.
+  The body reader starts at the first byte after the head in the same TLS stream.
 - A handler answers an `Answer`: a `Code` of 200, 202, 400 or 503 and the body's bytes. The listener writes the
   status line, `Content-Length`, `Content-Type: application/json` exactly where the body holds a byte, and
   `Connection: close`.

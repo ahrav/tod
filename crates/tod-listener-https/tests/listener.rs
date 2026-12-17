@@ -1042,6 +1042,71 @@ mod ep_14_no_request_text_and_no_key {
     }
 }
 
+const FIXTURE_GUARD: Duration = Duration::from_secs(60);
+
+/// Only stdout lines beginning with `@` count as checkpoints. All checkpoints and the exit share one deadline.
+fn child_case(command: &mut std::process::Command, checkpoints: &[&str], code: i32) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, ExitStatus, Stdio};
+    use std::{sync::mpsc, thread};
+
+    struct Reap(Child);
+    impl Reap {
+        fn wait_until(&mut self, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+            loop {
+                let status = self.0.try_wait()?;
+                if status.is_some() || Instant::now() >= deadline {
+                    return Ok(status);
+                }
+                thread::yield_now();
+            }
+        }
+    }
+
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Ok(None) = self.0.try_wait() {
+                let _ = self.0.kill();
+                let _ = self.wait_until(Instant::now() + FIXTURE_GUARD);
+            }
+        }
+    }
+
+    let mut child = Reap(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the fixture"),
+    );
+    let stdout = child.0.stdout.take().expect("the fixture pipe");
+    let (send, lines) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.expect("read the fixture pipe");
+            if line.starts_with('@') && send.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + FIXTURE_GUARD;
+    let next = || lines.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    for checkpoint in checkpoints {
+        assert_eq!(next().as_deref(), Ok(*checkpoint), "fixture checkpoint");
+    }
+    assert_eq!(
+        next(),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "fixture EOF"
+    );
+    reader.join().expect("read the fixture lines");
+    let status = child
+        .wait_until(deadline)
+        .expect("check the fixture status")
+        .expect("fixture did not exit");
+    assert_eq!(status.code(), Some(code), "{status}");
+}
+
 mod gt_5_no_bypass {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1225,6 +1290,7 @@ mod gt_5_no_bypass {
             .count();
         let keys = keys();
         let serving = serve(&keys);
+        println!("\n@gt5 ready");
         let mut requests = probes();
         requests.push(b"POST /v1/intake HTTP/1.1\r\nx-tod-principal: arn:case:role/front\r\nContent-Length: 2\r\n\r\n{}".to_vec());
         requests.push(b"POST /v1/intake HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec());
@@ -1262,14 +1328,14 @@ mod gt_5_no_bypass {
         for name in SHAPED {
             command.env(name, "1");
         }
-        let output = command.output().expect("the child runs");
-        let out = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{output:?}");
-        let line = out
-            .lines()
-            .find(|line| line.starts_with("@gt5 "))
-            .expect("the child's line");
-        assert_eq!(line, format!("@gt5 seen {} refused 20", SHAPED.len()));
+        child_case(
+            &mut command,
+            &[
+                "@gt5 ready",
+                &format!("@gt5 seen {} refused 20", SHAPED.len()),
+            ],
+            0,
+        );
     }
 }
 
@@ -1423,7 +1489,7 @@ fn a_dropped_serving_ends_its_workers_and_closes_its_socket() {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod a_start_that_the_system_refuses {
     use std::fs::File;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     use std::sync::Mutex;
     use std::thread;
 
@@ -1497,6 +1563,7 @@ mod a_start_that_the_system_refuses {
         let held = descriptors();
         let wake = TcpStream::connect(address).map_err(|error| error.raw_os_error());
         assert_eq!(wake.err(), Some(Some(EMFILE)), "a wake connection");
+        println!("\n@refused full");
         let refused = bound.serve(handler).err();
         let spawn = ListenerError::Spawn(io::ErrorKind::WouldBlock);
         assert_eq!(refused, Some(spawn), "the start's answer");
@@ -1508,6 +1575,7 @@ mod a_start_that_the_system_refuses {
         std::net::TcpListener::bind(address)
             .expect("the port binds on the descriptor the start closed");
         drop(held);
+        println!("@rolled back");
         std::process::exit(ROLLED_BACK);
     }
 
@@ -1517,18 +1585,17 @@ mod a_start_that_the_system_refuses {
             "ulimit -n {DESCRIPTORS} && ulimit -v {} && exec \"$0\" \"$@\"",
             STACKS * STACK / 1024
         );
-        let status = Command::new("/bin/sh")
-            .args(["-c", &limits])
-            .arg(std::env::current_exe().expect("the test binary"))
-            .args(["a_start_that_the_system_refuses::child", "--exact"])
-            .args(["--nocapture", "--test-threads=1"])
-            .env(ROLE, "refused")
-            .env("RUST_MIN_STACK", STACK.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .status()
-            .expect("the child runs");
-        assert_eq!(status.code(), Some(ROLLED_BACK), "{status}");
+        child_case(
+            Command::new("/bin/sh")
+                .args(["-c", &limits])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .args(["a_start_that_the_system_refuses::child", "--exact"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(ROLE, "refused")
+                .env("RUST_MIN_STACK", STACK.to_string()),
+            &["@refused full", "@rolled back"],
+            ROLLED_BACK,
+        );
     }
 }
 
@@ -1540,7 +1607,8 @@ mod a_start_that_the_system_refuses {
 ))]
 mod a_stop_of_a_running_listener {
     use std::fs::File;
-    use std::process::{Command, Stdio};
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
 
@@ -1549,8 +1617,6 @@ mod a_stop_of_a_running_listener {
 
     /// The child exits with `STOPPED` after the stop's checks pass.
     const STOPPED: i32 = 88;
-    const HUNG: i32 = 87;
-    const GUARD: Duration = Duration::from_secs(60);
     /// While a task waits in `accept4`, procfs reports `ACCEPT4` in the first field of its `syscall` file.
     const ACCEPT4: &str = if cfg!(target_arch = "aarch64") {
         "242"
@@ -1558,27 +1624,17 @@ mod a_stop_of_a_running_listener {
         "288"
     };
 
-    fn guard() {
-        let (armed, arms) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = armed.send(());
-            thread::sleep(GUARD);
-            std::process::exit(HUNG);
-        });
-        arms.recv().expect("the guard starts");
-    }
-
-    /// `accepting` returns when one procfs scan observes at least `count` tasks in `accept4`.
-    fn accepting(count: usize) {
+    fn accepting(count: usize) -> Vec<PathBuf> {
         let waits = |task: std::io::Result<std::fs::DirEntry>| {
-            let call = task.expect("a task").path().join("syscall");
-            let call = std::fs::read_to_string(call).expect("a task's system call");
-            call.split(' ').next() == Some(ACCEPT4)
+            let path = task.expect("a task").path();
+            let call = std::fs::read_to_string(path.join("syscall")).expect("a task's system call");
+            (call.split(' ').next() == Some(ACCEPT4)).then_some(path)
         };
         loop {
             let tasks = std::fs::read_dir("/proc/self/task").expect("the process's tasks");
-            if tasks.map(waits).filter(|waits| *waits).count() >= count {
-                return;
+            let idle: Vec<_> = tasks.filter_map(waits).collect();
+            if idle.len() == count {
+                return idle;
             }
             thread::yield_now();
         }
@@ -1600,6 +1656,7 @@ mod a_stop_of_a_running_listener {
         std::net::TcpListener::bind(address)
             .expect("the port binds on a descriptor the stop closed");
         drop(held);
+        println!("@stopped");
         std::process::exit(STOPPED);
     }
 
@@ -1612,26 +1669,36 @@ mod a_stop_of_a_running_listener {
         let serving = bound.serve(handler).expect("the workers start");
         accepting(WORKERS);
         let held = full(address);
-        let stop = Instant::now();
+        println!("\n@idle full");
         drop(serving);
-        let joined = stop.elapsed();
-        assert!(
-            joined < WORKERS as u32 * PAUSE,
-            "the stop joined its idle workers after {joined:?}"
-        );
         freed(address, &calls, held)
     }
 
     fn serving() -> ! {
-        let left = 5 * PAUSE;
-        let (base, readings) = (Instant::now(), AtomicUsize::new(0));
+        let base = Instant::now();
+        let accepted = std::sync::atomic::AtomicBool::new(false);
         let (reached, reaches) = mpsc::channel();
+        let (release, idle) = mpsc::channel::<Vec<PathBuf>>();
+        let idle = std::sync::Mutex::new(idle);
+        let (expire, expired) = mpsc::channel();
         let clock: WorkerClock = Arc::new(move || {
-            if readings.fetch_add(1, Ordering::SeqCst) == 0 {
+            if !accepted.swap(true, Ordering::SeqCst) {
                 return base;
             }
-            let _ = reached.send(Instant::now());
-            base + HEAD - left
+            reached.send(()).expect("report the first deadline check");
+            let workers = idle
+                .lock()
+                .expect("the release")
+                .recv()
+                .expect("the idle workers");
+            // Task-path lookups work at the descriptor limit. Idle workers exit once they observe the stop flag.
+            for worker in workers {
+                while worker.try_exists().expect("an idle worker's task state") {
+                    thread::yield_now();
+                }
+            }
+            expire.send(()).expect("report the deadline");
+            base + HEAD
         });
         let bound = listener(&keys())
             .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -1640,17 +1707,17 @@ mod a_stop_of_a_running_listener {
         let (handler, calls) = counting();
         let serving = bound.serve_on(handler, clock).expect("the workers start");
         let mut peer = TcpStream::connect(address).expect("a connection");
-        let reading = reaches
+        reaches
             .recv()
             .expect("the worker reads the clock before its first read");
-        accepting(WORKERS - 1);
+        let idle = accepting(WORKERS - 1);
         let held = full(address);
+        println!("\n@serving full");
+        release.send(idle).expect("identify the idle workers");
         drop(serving);
-        let joined = reading.elapsed();
-        assert!(
-            joined >= left,
-            "the stop joined {joined:?} after the read began, ahead of the connection's deadline"
-        );
+        expired
+            .try_recv()
+            .expect("the stop joined the worker after its deadline check");
         let mut answer = Vec::new();
         peer.read_to_end(&mut answer).expect("the connection's end");
         assert_eq!(answer, b"", "the connection ends with no HTTP byte");
@@ -1665,33 +1732,31 @@ mod a_stop_of_a_running_listener {
             Ok("serving") => serving,
             _ => return,
         };
-        guard();
         role()
     }
 
-    fn status(role: &str) -> Option<i32> {
+    fn stop_case(role: &str) {
         let limit = format!("ulimit -n {DESCRIPTORS} && exec \"$0\" \"$@\"");
-        let status = Command::new("/bin/sh")
-            .args(["-c", &limit])
-            .arg(std::env::current_exe().expect("the test binary"))
-            .args(["a_stop_of_a_running_listener::child", "--exact"])
-            .args(["--nocapture", "--test-threads=1"])
-            .env(ROLE, role)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .status()
-            .expect("the child runs");
-        status.code()
+        child_case(
+            Command::new("/bin/sh")
+                .args(["-c", &limit])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .args(["a_stop_of_a_running_listener::child", "--exact"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(ROLE, role),
+            &[&format!("@{role} full"), "@stopped"],
+            STOPPED,
+        );
     }
 
     #[test]
     fn a_stop_with_every_worker_idle_joins_all_eight_and_frees_the_port() {
-        assert_eq!(status("idle"), Some(STOPPED));
+        stop_case("idle");
     }
 
     #[test]
     fn a_stop_while_a_worker_serves_joins_after_the_connection_ends_at_its_deadline() {
-        assert_eq!(status("serving"), Some(STOPPED));
+        stop_case("serving");
     }
 }
 

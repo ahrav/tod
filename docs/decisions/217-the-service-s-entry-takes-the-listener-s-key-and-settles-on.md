@@ -21,6 +21,8 @@ answers 1.
 The same file reads "Behind the write of `healthy` the entry hands the one start line, `tod serve: started`, to a
 thread of its own". From this change the thread takes the line behind the settled write and the start of the
 listener's workers, and the line reads `tod serve: started on <address>:<port>`, the listener's bound address.
+If the system refuses the announcement thread, the entry records `unhealthy` with reason `listener`, joins
+the workers, and returns status 1 without entering the service loop.
 
 `216-the-limits-of-the-service-and-its-loop.md` reads "a failed spool handle after the start leaves the file
 `healthy` until a restart", "so the file stays `healthy` while nothing commits" and "the loop commits nothing and
