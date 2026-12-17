@@ -9,7 +9,6 @@
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
 
 use std::fs;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rusqlite::ffi::{SQLITE_BUSY, SQLITE_INTERRUPT};
@@ -102,6 +101,7 @@ pub(crate) const BOUND: u64 = 256 << 20;
 const LONG: u64 = 1_000 * (24 + 512);
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
+const HELD: [i32; 2] = [SQLITE_BUSY, SQLITE_INTERRUPT];
 
 /// The thirteen index columns of a row, each set or null: the twelve entry columns in `ENTRY_PARAMS` order and
 /// `pending_since`.
@@ -232,7 +232,6 @@ pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
     found.class() == ErrorClass::Busy && idle
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pass {
     Whole(i64, i64),
     Held,
@@ -260,9 +259,7 @@ pub(crate) fn checkpoint(
                 Ok(UNCOUNTED) if patient && began.elapsed() < wait => std::thread::sleep(PAUSE),
                 Ok((0, log, copied)) => break Ok(Pass::Whole(log, copied)),
                 Ok(_) => break Ok(Pass::Held),
-                Err(error)
-                    if matches!(extended_code(&error) & 0xff, SQLITE_BUSY | SQLITE_INTERRUPT) =>
-                {
+                Err(error) if HELD.contains(&(extended_code(&error) & 0xff)) => {
                     break Ok(Pass::Held);
                 }
                 Err(error) => break Err(error),
@@ -308,14 +305,12 @@ impl Inner {
     fn log_length(&self) -> u64 {
         let main = self.connection.as_ref().and_then(Connection::path);
         let main = main.filter(|main| !main.is_empty());
-        let found = main.map(|main| fs::symlink_metadata(sidecar(Path::new(main), "-wal")));
+        let found = main.map(|main| fs::symlink_metadata(sidecar(main.as_ref(), "-wal")));
         found.and_then(Result::ok).map_or(0, |found| found.len())
     }
 
     fn room(&mut self) -> Result<(), CommitError> {
-        let Some(connection) = self.connection.as_mut() else {
-            return Err(CommitError::Unavailable);
-        };
+        let connection = self.connection.as_mut().ok_or(CommitError::Unavailable)?;
         match checkpoint(connection, TRUNCATE, true) {
             Ok(Pass::Whole(..)) => Ok(()),
             Ok(Pass::Held) => Err(CommitError::Unavailable),
@@ -324,9 +319,7 @@ impl Inner {
     }
 
     fn copy(&mut self) -> Result<(), CommitError> {
-        let Some(connection) = self.connection.as_mut() else {
-            return Ok(());
-        };
+        let connection = self.connection.as_mut().ok_or(CommitError::Unavailable)?;
         let answer = match row(connection, NOOP) {
             Ok((0, log, copied))
                 if u64::try_from(log).is_ok_and(|log| log >= self.threshold) && log > copied =>
