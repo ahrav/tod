@@ -32,6 +32,8 @@ pub const REPLACE: &str = "TOD_WHOLE_REPLACE";
 /// `newest`: a starting host builds its kernel over the newest spool.
 pub const RESTART: &str = "TOD_WHOLE_RESTART";
 /// `early`: the kernel moves to the next spool on its first seeking pass after the host writes `spool.at`.
+/// `cursor`: on a seeking pass, the kernel moves to the next listed spool if one exists and the stored cursor
+/// is at or beyond the current spool's last position.
 pub const MOVE: &str = "TOD_WHOLE_MOVE";
 /// The feeder sleeps `TOD_WHOLE_FEED_MS` milliseconds between two goals, 40 where unset.
 pub const FEED_MS: &str = "TOD_WHOLE_FEED_MS";
@@ -48,6 +50,7 @@ pub const POINT: &str = "TOD_WHOLE_POINT";
 /// The driver waits `TOD_WHOLE_GAP_MS` milliseconds between a killed host's end and the next host's start,
 /// 300 where unset.
 const GAP_MS: &str = "TOD_WHOLE_GAP_MS";
+const PAIR: &str = "TOD_WHOLE_PAIR";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const POINTER: &str = "spool.at";
 const LOCK: &str = "spool.lock";
@@ -94,6 +97,26 @@ fn write_chain(root: &Path, names: &[String]) {
 fn drained(spool: &IntakeSpool) -> bool {
     let (acked, last) = (spool.acked(&source()), spool.last(&source()));
     matches!((acked, last), (Ok(acked), Ok(last)) if acked == last)
+}
+
+fn passed(spool: &IntakeSpool, records: &dyn RecordStore) -> bool {
+    let (cursor, last) = (cursor_at(records), spool.last(&source()));
+    matches!((cursor, last), (Some(cursor), Ok(last)) if cursor.get() >= last.get())
+}
+
+fn acknowledge_whole(name: &str, spool: &IntakeSpool) {
+    if drained(spool) {
+        return;
+    }
+    let answer = spool
+        .last(&source())
+        .and_then(|last| spool.ack(&source(), last));
+    if let Err(error) = answer {
+        eprintln!(
+            "host: the passed spool {name} keeps its deliveries: {}",
+            error.detail()
+        );
+    }
 }
 
 fn appended(spool: &IntakeSpool) -> Option<u64> {
@@ -220,11 +243,16 @@ pub struct Steps {
     sites: Arc<Sites>,
     early: bool,
     blind: bool,
+    by_cursor: bool,
     made: Option<(String, IntakeSpool)>,
 }
 
 impl Steps {
-    pub fn start(root: &Path, sites: &Arc<Sites>) -> Result<Option<Self>, OpenError> {
+    pub fn start(
+        root: &Path,
+        sites: &Arc<Sites>,
+        records: &dyn RecordStore,
+    ) -> Result<Option<Self>, OpenError> {
         let Some(after) = after() else {
             return Ok(None);
         };
@@ -232,8 +260,16 @@ impl Steps {
         let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
         let handles = opened.collect::<Result<Vec<_>, _>>()?;
         let newest = names.len() - 1;
+        let by_cursor = std::env::var(MOVE).is_ok_and(|rule| rule == "cursor");
         let kernel = if std::env::var(RESTART).is_ok_and(|rule| rule == "newest") {
             newest
+        } else if by_cursor {
+            let ahead = (0..newest).find(|at| !passed(&handles[*at], records));
+            let kernel = ahead.unwrap_or(newest);
+            for at in 0..kernel {
+                acknowledge_whole(&names[at], &handles[at]);
+            }
+            kernel
         } else {
             let behind = (0..newest).find(|at| !drained(&handles[*at]));
             behind.unwrap_or(newest)
@@ -251,6 +287,7 @@ impl Steps {
             sites: Arc::clone(sites),
             early: std::env::var(MOVE).is_ok_and(|rule| rule == "early"),
             blind: std::env::var(POINT).is_ok_and(|rule| rule == "blind"),
+            by_cursor,
             made: None,
         }))
     }
@@ -279,14 +316,20 @@ impl Steps {
         eprintln!("host: the list reads {:?}", self.names);
     }
 
-    pub fn after_pass(&mut self, seeking: bool) -> bool {
+    pub fn after_pass(&mut self, seeking: bool, records: &dyn RecordStore) -> bool {
         self.refresh();
         let newest = self.handles.last().expect("a handle of the newest spool");
         if appended(newest).is_some_and(|count| count >= self.after) {
             self.replace();
         }
         let behind = self.kernel + 1 < self.names.len();
-        seeking && behind && (self.early || drained(&self.handles[self.kernel]))
+        let old = &self.handles[self.kernel];
+        let done = if self.by_cursor {
+            passed(old, records)
+        } else {
+            drained(old)
+        };
+        seeking && behind && (self.early || done)
     }
 
     fn replace(&mut self) {
@@ -343,6 +386,9 @@ impl Steps {
     }
 
     pub fn moved(&mut self) {
+        if self.by_cursor {
+            acknowledge_whole(&self.names[self.kernel], &self.handles[self.kernel]);
+        }
         self.kernel += 1;
         eprintln!("host: the kernel moves to {}", self.names[self.kernel]);
     }
@@ -473,8 +519,34 @@ struct Ran {
     notes: Vec<String>,
 }
 
+fn spools_now(root: &Path) -> String {
+    let unfed = SourceId::new("whole-unfed").expect("a source name");
+    let mut told = Vec::new();
+    for name in chain(root) {
+        let line = match IntakeSpool::open(&root.join(&name)) {
+            Ok(spool) => {
+                let base = spool.acked(&unfed).map_or(0, Position::get);
+                let acked = spool.acked(&source()).map(|at| at.get() - base);
+                let last = spool.last(&source()).map(|at| at.get() - base);
+                format!("{name}:{acked:?}/{last:?}")
+            }
+            Err(error) => format!("{name}:{error:?}"),
+        };
+        told.push(line);
+    }
+    told.join(" ")
+}
+
 fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let root = crate::scratch(run, name, shape);
+    let halt = crate::number(crate::halt::HALT_MS);
+    let halt = halt.map(|millis| Duration::from_millis(millis as u64));
+    let later = halt.is_some() && std::env::var_os(crate::halt::HALT_LATER).is_some();
+    let first = [Cut::Named("replace.point:after")];
+    let planned: Vec<&Cut> = match halt {
+        Some(_) => first.iter().chain(cuts).collect(),
+        None => cuts.iter().collect(),
+    };
     let err = File::create(root.join("feed.err")).expect("the feeder's log");
     let mut feeder = crate::role(&root, "feed", shape)
         .stderr(err)
@@ -482,27 +554,77 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         .spawn()
         .expect("the feeder starts");
     let gap = Duration::from_millis(crate::number(GAP_MS).unwrap_or(300) as u64);
+    let pair = std::env::var_os(PAIR).is_some();
     let (mut hosts, mut killed_at) = (Vec::<HostEnd>::new(), Vec::new());
     let last = [Cut::None];
-    for (nth, cut) in cuts.iter().chain(&last).enumerate() {
-        let tag = format!("{nth}");
-        let mut beside = (None, Vec::new());
-        let end = crate::run_host(&root, shape, cut, &tag, &mut beside);
-        let killed = end.signal == Some(9);
-        hosts.push(end);
-        hosts.extend(beside.0);
-        if !killed {
-            break;
+    let (mut stops, mut halted) = (None, None);
+    std::thread::scope(|scope| {
+        let root = &root;
+        let peer = pair.then(|| {
+            scope.spawn(move || {
+                let mut none = (None, Vec::new());
+                crate::run_host(root, shape, &Cut::None, "peer", &mut none)
+            })
+        });
+        let mut reader = None;
+        for (nth, cut) in planned.iter().copied().chain(&last).enumerate() {
+            let tag = format!("{nth}");
+            let mut beside = (None, Vec::new());
+            let end = crate::run_host(root, shape, cut, &tag, &mut beside);
+            let killed = end.signal == Some(9);
+            let announced = end.at.clone();
+            hosts.push(end);
+            hosts.extend(beside.0);
+            if !killed {
+                break;
+            }
+            let passed = crate::lines_of(&root.join(SITE_LOG));
+            killed_at.push(announced.unwrap_or_else(|| passed.last().cloned().unwrap_or_default()));
+            if let (0, Some(halt)) = (nth, halt) {
+                let primer = crate::halt::prime(&root.join(SPOOL));
+                let pin = crate::halt::hold(root, shape, SPOOL);
+                drop(primer);
+                crate::halt::lengthen(root, SPOOL);
+                stops = Some(pin.tries);
+                reader = Some(scope.spawn(move || {
+                    std::thread::sleep(halt / 2);
+                    let told = format!(
+                        "at half time: spools acked/last {}; {}",
+                        spools_now(root),
+                        crate::operator(root, "status", None)
+                    );
+                    std::thread::sleep(halt / 2);
+                    pin.release();
+                    told
+                }));
+            }
+            std::thread::sleep(gap);
         }
-        let passed = crate::lines_of(&root.join(SITE_LOG));
-        killed_at.push(passed.last().cloned().unwrap_or_default());
-        std::thread::sleep(gap);
-    }
+        if let Some(peer) = peer {
+            hosts.push(peer.join().expect("the peer host's thread ends"));
+        }
+        halted = reader.map(|reader| reader.join().expect("the reader's thread ends"));
+    });
     let fed = feeder.wait().expect("the feeder is collected");
+    let mut stranded = None;
+    if later {
+        let before = crate::report(&root, shape);
+        let differing = crate::differences(&before, &shape.settled());
+        stranded = Some((differing, crate::operator(&root, "status", None)));
+        let mut none = (None, Vec::new());
+        hosts.push(crate::run_host(
+            &root,
+            shape,
+            &Cut::None,
+            "later",
+            &mut none,
+        ));
+    }
     let orphans = crate::standing_peers(&root, Duration::from_secs(5));
     let report = crate::report(&root, shape);
     let mut differing = crate::differences(&report, &shape.settled());
-    let unsettled = |end: &HostEnd| end.signal.is_none() && end.code != Some(0);
+    let timed_out = |end: &HostEnd| later && end.code == Some(crate::host::TIMED_OUT);
+    let unsettled = |end: &HostEnd| end.signal.is_none() && end.code != Some(0) && !timed_out(end);
     if hosts.last().is_none_or(|end| end.signal.is_some()) || hosts.iter().any(unsettled) {
         differing.insert(0, "a host's status".to_owned());
     }
@@ -514,6 +636,18 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     }
     let noted = |line: &&String| line.starts_with("~ spools");
     let mut notes: Vec<String> = report.iter().filter(noted).cloned().collect();
+    if let (Some(stops), Some(told)) = (stops, halted) {
+        let (by_hosts, by_feeder) = crate::halt::refused(&root);
+        notes.push(format!(
+            "~ halt: the reader held a mark at stop {stops}; LOG_FULL lines of hosts {by_hosts}, of the \
+             feeder {by_feeder}; {told}"
+        ));
+    }
+    if let Some((differing, status)) = stranded {
+        notes.push(format!(
+            "~ before the later host: differs {differing:?}; {status}"
+        ));
+    }
     if !differing.is_empty() {
         notes.push(crate::operator(&root, "status", None));
         let told = |line: &&String| line.starts_with("spool ") || line.starts_with("events ");
@@ -571,7 +705,8 @@ pub fn sweep(shape: Shape) {
         }
     }
     if has("kill") {
-        for ordinal in 1..=sites.len() as u64 {
+        let most = crate::number("TOD_WHOLE_KILL_MAX").unwrap_or(sites.len()) as u64;
+        for ordinal in 1..=most.min(sites.len() as u64) {
             cuts.push((format!("kill-{ordinal:03}"), vec![Cut::Site(ordinal)]));
         }
     }

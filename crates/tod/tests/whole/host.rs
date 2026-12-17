@@ -176,7 +176,7 @@ pub fn run(root: &Path) -> i32 {
             return OPEN_STORES;
         }
     };
-    let mut steps = match crate::replace::Steps::start(root, &sites) {
+    let mut steps = match crate::replace::Steps::start(root, &sites, &opened.records) {
         Ok(steps) => steps,
         Err(error) => {
             eprintln!("host: a listed spool refused: {error:?}");
@@ -429,7 +429,7 @@ fn step(
         let seeking = matches!(pass.did, PassKind::Idle | PassKind::Ended(_));
         let mut moved = false;
         if let Some(steps) = steps.as_deref_mut()
-            && steps.after_pass(seeking)
+            && steps.after_pass(seeking, records)
         {
             moved = true;
             steps.sites().pass("replace.move:before");

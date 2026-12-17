@@ -264,10 +264,22 @@ impl Intake for Sited<dyn Intake> {
     }
 
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
-        if self.sites.idle.load(Ordering::SeqCst) {
-            return self.inner.ack(source, through);
+        let started = Instant::now();
+        let answer = if self.sites.idle.load(Ordering::SeqCst) {
+            self.inner.ack(source, through)
+        } else {
+            self.around("spool.ack", |spool| spool.ack(source, through))
+        };
+        if let Err(error) = &answer {
+            eprintln!(
+                "host: ack through {} answered {:?} after {} ms: {}",
+                through.get(),
+                error.kind(),
+                started.elapsed().as_millis(),
+                error.detail()
+            );
         }
-        self.around("spool.ack", |spool| spool.ack(source, through))
+        answer
     }
 }
 

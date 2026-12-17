@@ -4,6 +4,8 @@
 mod crowd;
 #[path = "whole/fixture.rs"]
 mod fixture;
+#[path = "whole/halt.rs"]
+mod halt;
 #[path = "whole/hold.rs"]
 mod hold;
 #[path = "whole/host.rs"]
@@ -323,6 +325,7 @@ struct HostEnd {
     code: Option<i32>,
     signal: Option<i32>,
     took: Duration,
+    at: Option<String>,
 }
 
 fn report(root: &Path, shape: Shape) -> Vec<String> {
@@ -429,11 +432,13 @@ fn run_host_with(
     let started = Instant::now();
     let mut child = command.spawn().expect("the host starts");
     let out = child.stdout.take().expect("the host's output is piped");
+    let announced = std::cell::RefCell::new(None);
     let at_site = || {
         let mut reader = BufReader::new(out);
         let mut line = String::new();
         while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
             if line.starts_with("AT ") {
+                *announced.borrow_mut() = Some(line.trim().to_owned());
                 return true;
             }
             line.clear();
@@ -508,6 +513,7 @@ fn run_host_with(
         code: status.code(),
         signal: status.signal(),
         took: started.elapsed(),
+        at: announced.into_inner(),
     }
 }
 
@@ -1308,7 +1314,12 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 19] = [
+const CASES: [Case; 20] = [
+    (
+        "log_growth_under_a_stalled_reader",
+        true,
+        halt::log_growth_under_a_stalled_reader,
+    ),
     (
         "hold_sweep_matches_the_clean_run",
         true,
@@ -1406,6 +1417,7 @@ fn main() {
             Some("host") => std::process::exit(host::run(&root)),
             Some("create") => fixture::create(&root),
             Some("feed") => fixture::feed(&root),
+            Some("pin") => halt::pin(&root),
             Some("probe") => pace::probe(&root),
             Some("load") => pace::load(&root),
             Some("operator") => std::process::exit(hold::operator_role(&root)),
