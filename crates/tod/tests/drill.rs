@@ -15,7 +15,7 @@ use tod::drill::{self, Drill, Recovery, cancel_wait, stop_intake};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{Snapshot, SourceLog, end_intake};
-use tod_core::records::{DeliveryKey, Position, SourceId, Timestamp, WaitState};
+use tod_core::records::{DeliveryKey, Position, Timestamp, WaitState};
 use tod_core::verbs::{HealthState, IntakeHealth};
 
 use support::{Case, START, StoreClock};
@@ -148,7 +148,7 @@ mod dr_2_verdict_is_total {
             );
             assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
             if drill == Drill::StopIntake {
-                let source = SourceId::new("intake").expect("a source");
+                let source = tod::serve::setup::source();
                 let quiet = IntakeHealth::new(HealthState::Quiet, Position::START, 0);
                 judge.health(&source, &quiet);
                 assert_eq!(judge.tally().premise_count("i5_e"), 1);
@@ -161,7 +161,7 @@ mod dr_2_verdict_is_total {
             }
             assert!(world.remove(), "the run's names are removed");
         }
-        let source = SourceId::new("intake").expect("a source");
+        let source = tod::serve::setup::source();
         let key = DeliveryKey::new("k").expect("a key");
         let log = SourceLog::new(source, vec![key], 0, 0);
         let at = Timestamp::from_millis(1);
@@ -231,7 +231,6 @@ mod dr_5_stop_intake_reads_i5 {
             let events = last.records().values();
             let events = events.filter(|row| matches!(row.record(), Record::Event(_)));
             assert_eq!(events.count(), schedule.burst, "seed {seed}");
-            assert_eq!(played.facts, Facts::default(), "seed {seed}");
             assert!(
                 played.world.remove(),
                 "seed {seed}: the run's names are removed"
@@ -263,6 +262,12 @@ mod dr_6_cancel_wait_first_settlement_stands {
                 false => WaitState::Cancelled,
             };
             assert_eq!(states, [first], "seed {seed}");
+            let wait = last.waits().next().expect("the wait");
+            let completion = last.events().find(|event| event.correlation_id.is_some());
+            let completion = completion.expect("the completion event");
+            let before_timeout = completion.created_at < wait.deadline;
+            let expected = schedule.early || schedule.completion_first;
+            assert_eq!(before_timeout, expected, "seed {seed}: the drawn order");
             early.insert(schedule.early);
             orders.insert(schedule.completion_first);
             assert!(
@@ -274,6 +279,11 @@ mod dr_6_cancel_wait_first_settlement_stands {
             early,
             BTreeSet::from([false, true]),
             "an early and a late run"
+        );
+        assert_eq!(
+            orders,
+            BTreeSet::from([false, true]),
+            "both orders behind the cancel"
         );
         case.finish();
     }

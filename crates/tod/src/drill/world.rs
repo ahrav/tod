@@ -222,3 +222,68 @@ pub fn run(
     });
     written.unwrap_or_else(|| print(out, &Judged::unbuilt()))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    use tod_core::ports::destination::Destination;
+    use tod_core::predicates::HeldWrite;
+    use tod_core::records::{
+        ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt, ScopeId, Serves,
+        TaskId, Timestamp,
+    };
+
+    use super::{DESTINATION, World, held_write};
+    use crate::drill::Drill;
+    use crate::serve::layout::SINK;
+    use crate::stores::Scratch;
+
+    #[test]
+    fn the_snapshot_holds_each_complete_line_of_the_sink_as_a_held_write() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let case = Scratch::new(binary.parent().unwrap(), "drill-sink").expect("a case");
+        let world = World::build(case.path(), Drill::CancelWait, 5).expect("a world");
+        let destination = DestinationId::new(DESTINATION).unwrap();
+        let task = TaskId::mint(Timestamp::from_millis(1), 7).unwrap();
+        let kind = EffectKind::new("post").unwrap();
+        let id = OperationId::derive(world.compartment, task, Serves::Goal, &kind, &destination);
+        let at = Timestamp::from_millis(1);
+        let (hash, scope) = (ContentHash::of(b"x"), ScopeId::STORE);
+        let operation = Operation::new(id, task, hash, destination, scope, world.compartment, at);
+        let receipt = world
+            .opened
+            .sink
+            .deliver(&operation, b"x")
+            .expect("a write");
+        assert_eq!(receipt, Receipt::new("line-1").unwrap());
+        let sink = world.layout.data().join(SINK);
+        let mut file = OpenOptions::new().append(true).open(&sink).unwrap();
+        file.write_all(br#"{"key":"ab"#).expect("a torn line");
+        let snapshot = world.snapshot().expect("a snapshot");
+        let log = snapshot
+            .destinations()
+            .values()
+            .next()
+            .expect("the sink's log");
+        assert_eq!(log.writes, [HeldWrite::new(id, receipt)]);
+        assert!(log.sends.is_empty());
+        let line = std::fs::read_to_string(&sink).unwrap();
+        let first = line.split_inclusive('\n').next().unwrap();
+        assert_eq!(held_write(first).map(|write| write.operation), Some(id));
+        let upper = format!(
+            "{}{}{}",
+            &first[..8],
+            first[8..72].to_uppercase(),
+            &first[72..]
+        );
+        let unquoted = format!("{}{}", &first[..72], &first[73..]);
+        for refused in [upper.as_str(), unquoted.as_str(), "{}\n"] {
+            assert_eq!(held_write(refused), None, "{refused}");
+        }
+        assert!(world.remove(), "the run's names are removed");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case is removed");
+    }
+}
