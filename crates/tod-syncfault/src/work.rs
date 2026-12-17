@@ -809,6 +809,13 @@ fn put<S: Store>(held: Option<&Arc<S>>, log: &Log, id: &str) -> Result<(), Strin
     match answer {
         Ok(detail) => {
             log.line("put", id, "OK", &detail);
+            if let Some(program) = std::env::var_os("SYNCFAULT_ACKED") {
+                let ran = std::process::Command::new(program).arg(id).status();
+                assert!(
+                    ran.is_ok_and(|status| status.success()),
+                    "SYNCFAULT_ACKED ran"
+                );
+            }
             Ok(())
         }
         Err(text) if text.starts_with("SKIP") => {
