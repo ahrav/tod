@@ -2038,6 +2038,25 @@ mod acceptance {
                     names
                 };
                 let retried = open(&root);
+                let check_peer =
+                    |peer: &FsBlobStore,
+                     what: &str,
+                     reason: &str,
+                     before: &[Option<(usize, ContentHash)>]| {
+                        for refused in [
+                            peer.get(home, &hash).map(|_| ()),
+                            peer.put(home, &payload).map(|_| ()),
+                        ] {
+                            let refused = refused.expect_err("the peer refuses the fixture");
+                            assert_eq!(refused.kind(), PortErrorKind::Refused, "{what}: {refused}");
+                            assert!(refused.detail().contains(reason), "{what}: {refused}");
+                        }
+                        assert_eq!(
+                            snapshot(&names),
+                            before,
+                            "{what}: the peer leaves the files unchanged"
+                        );
+                    };
                 assert_eq!(
                     retried.get(working, &hash),
                     Ok(Some(payload.clone())),
@@ -2085,23 +2104,18 @@ mod acceptance {
                         PortErrorKind::Refused,
                         "{what}: a put into the refused file is refused"
                     );
-                    for refused in [
-                        retried.get(home, &hash).map(|_| ()),
-                        retried.put(home, &payload).map(|_| ()),
-                    ] {
-                        let refused = refused.expect_err("a refused file is refused again");
-                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{what}: {refused}");
-                        assert!(
-                            refused.detail().contains(&format!("{reason:?}")),
-                            "{what}: {refused}"
-                        );
-                    }
                     assert_eq!(
                         snapshot(&names),
                         before,
                         "{what}: the file's bytes are unchanged"
                     );
                     assert_eq!(listing(), listed, "{what}: the root lists what it listed");
+                    check_peer(&retried, what, &format!("{reason:?}"), &before);
+                    assert_eq!(
+                        listing(),
+                        listed,
+                        "{what}: the peer leaves the root listing unchanged"
+                    );
                     let more = what.as_bytes();
                     assert_eq!(
                         store.put(working, more),
@@ -2333,14 +2347,13 @@ mod acceptance {
                     for refused in [
                         store.get(home, &hash).map(|_| ()),
                         store.put(home, &payload).map(|_| ()),
-                        retried.get(home, &hash).map(|_| ()),
-                        retried.put(home, &payload).map(|_| ()),
                     ] {
                         let refused = refused.expect_err("the planted state is refused");
                         assert_eq!(refused.kind(), PortErrorKind::Refused, "{what}: {refused}");
                         assert!(refused.detail().contains(reason), "{what}: {refused}");
                     }
                     assert_eq!(snapshot(&names), before, "{what}: the files are unchanged");
+                    check_peer(&retried, what, reason, &before);
                     for &(at, _, _) in files {
                         fs::set_permissions(at, Permissions::from_mode(0o600)).expect("set 0600");
                         fs::remove_file(at).expect("remove the fixture");
@@ -2415,8 +2428,6 @@ mod acceptance {
                         for refused in [
                             store.get(home, &hash).map(|_| ()),
                             store.put(home, &payload).map(|_| ()),
-                            warm.get(home, &hash).map(|_| ()),
-                            warm.put(home, &payload).map(|_| ()),
                         ] {
                             let refused = refused.expect_err("a mode bit is refused");
                             assert_eq!(
@@ -2433,6 +2444,12 @@ mod acceptance {
                             snapshot(&names),
                             before,
                             "bit {bit:03o} on {at:?}: the files are unchanged"
+                        );
+                        check_peer(
+                            &warm,
+                            &format!("bit {bit:03o} on {at:?}"),
+                            "ModeBits",
+                            &before,
                         );
                         for made in [&path, at] {
                             if made.exists() {
@@ -2476,6 +2493,12 @@ mod acceptance {
                         second.get(home, &hash),
                         Ok(Some(payload.clone())),
                         "the handle reads the file once the engine can open it"
+                    );
+                    drop(second);
+                    assert!(
+                        !log.try_exists().expect("stat the log")
+                            && !shm.try_exists().expect("stat the index"),
+                        "the warm handle retries without an existing log or index"
                     );
                     assert_eq!(
                         warm.get(home, &hash),
