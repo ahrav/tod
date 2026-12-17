@@ -37,7 +37,9 @@ the record store's entry 291 has the same title) has it, and the sync of the emp
 `BEGIN IMMEDIATE` and at its pass; beside a peer's running full checkpoint it waits at `BEGIN IMMEDIATE`, since that
 checkpoint holds the write lock. The transaction of the second write ends in `ROLLBACK`, so a caller's rollback
 hook on an adopted connection runs at a first put beside a log that holds bytes under `Full`, also where that put
-answers `Ok`, and again at each retried first put while the first use stays owed; it shows no failed payload.
+answers `Ok`, and again at each retried first put that takes the write lock while the first use stays owed; a retry
+that answers busy at the reading or at `BEGIN IMMEDIATE` opens no transaction and runs no `ROLLBACK`. The hook shows
+no failed payload.
 
 What the second write answers. An engine error of class busy of the reading, of the page size, of `BEGIN IMMEDIATE`
 or of `ROLLBACK` is the step's busy answer: `Unavailable` with the detail `empty the compartment's log failed: busy
@@ -222,7 +224,8 @@ Ten limits stay.
    deployment keeps its stores on XFS.
 3. A healthy log is written again. The first use cannot tell a log that the device holds from one it does not, so
    every first use beside a log that holds bytes pays the write and the sync, and so does each retried first put
-   while the first use stays owed, behind a busy pass among them. By the code, each such first use reads and writes
+   that takes the write lock while the first use stays owed, behind a busy pass among them; a retry that answers busy
+   at the reading or at `BEGIN IMMEDIATE` writes and syncs nothing. By the code, each such first use reads and writes
    the smaller of 32 + frames x (page size + 24) bytes and the log's length under the write lock, from `BEGIN
    IMMEDIATE` to `ROLLBACK`, and syncs the log once more; beside a log file longer than its live frames it writes the
    counted bytes alone, as the case
