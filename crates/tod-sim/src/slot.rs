@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, Origin, Scope,
@@ -457,17 +457,20 @@ fn store_paused(snapshot: &Snapshot) -> bool {
     )
 }
 
-pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
-    let Some(task) = snapshot.task(task) else {
-        return false;
-    };
+pub type Counted = Vec<(Key, u64)>;
+
+pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
+    let task = snapshot.task(task)?;
     let Serves::Finding(finding) = task.serves else {
-        return true;
+        return Some(Vec::new());
     };
-    let Some(chain) = chain(snapshot, task.scope) else {
-        return false;
-    };
-    let rows = || snapshot.records().values().map(Versioned::record);
+    let chain = chain(snapshot, task.scope)?;
+    let mut rows = Vec::new();
+    for scope in &chain {
+        let key = Key::Scope(scope.id);
+        let version = snapshot.records().get(&key)?.version();
+        rows.push((key, version));
+    }
     let counts = |link: &Link| {
         link.to == finding
             && link.origin == Origin::Owner
@@ -476,33 +479,59 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
                 .iter()
                 .all(|scope| scope.authority.can_read(link.compartment))
     };
-    let mut links = rows().filter_map(|row| match row {
-        Record::Link(link) if counts(link) => Some(link),
-        _ => None,
-    });
-    links.all(|link| {
+    for (key, held) in snapshot.records() {
+        let Record::Link(link) = held.record() else {
+            continue;
+        };
+        if !counts(link) {
+            continue;
+        }
         let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
         let mut blobs = link.evidence.iter().filter(blob);
         let (Some(copy), None) = (blobs.next(), blobs.next()) else {
-            return false;
+            return None;
         };
-        let states: Vec<ClaimState> = rows()
-            .filter_map(|row| match row {
+        let results: Vec<(&Key, u64, ClaimState)> = snapshot
+            .records()
+            .iter()
+            .filter_map(|(key, held)| match held.record() {
                 Record::Claim(claim)
                     if claim.subject == finding && claim.evidence.first() == Some(copy) =>
                 {
-                    Some(claim.state)
+                    Some((key, held.version(), claim.state))
                 }
                 _ => None,
             })
             .collect();
-        states.contains(&ClaimState::Verified) && !states.contains(&ClaimState::Disputed)
-    })
+        if results.iter().any(|row| row.2 == ClaimState::Disputed) {
+            return None;
+        }
+        let verified = results.iter().find(|row| row.2 == ClaimState::Verified)?;
+        rows.push((key.clone(), held.version()));
+        rows.push((verified.0.clone(), verified.1));
+    }
+    Some(rows)
+}
+
+pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
+    counted(snapshot, task).is_some()
 }
 
 pub const PAST_ROOM: &str = "finish.past_room";
 
-pub fn finished(mark: &Mark, after: &Snapshot, elsewhere: bool) -> Tally {
+pub const UNCOUNTED: &str = "finish.uncounted";
+
+fn stands(rows: &[(Key, u64)], after: &Snapshot, room: usize) -> bool {
+    let same = |(key, version): &&(Key, u64)| {
+        let held = after.records().get(key);
+        held.is_some_and(|held| held.version() == *version)
+    };
+    let scope = |(key, _): &&(Key, u64)| matches!(key, Key::Scope(_));
+    let (scopes, results): (Vec<_>, Vec<_>) = rows.iter().partition(scope);
+    scopes.iter().all(same) && results.iter().take(room).all(same)
+}
+
+pub fn finished(mark: &Mark, after: &Snapshot, passing: &[Counted], room: usize) -> Tally {
     const NAME: &str = "finished";
     let finish = matches!(
         mark.verb,
@@ -518,7 +547,10 @@ pub fn finished(mark: &Mark, after: &Snapshot, elsewhere: bool) -> Tally {
     if protected(after, lease.task) {
         return tally;
     }
-    if elsewhere {
+    let held = |room| passing.iter().any(|rows| stands(rows, after, room));
+    if held(usize::MAX) {
+        tally.accepted.insert(UNCOUNTED, 1);
+    } else if held(room) {
         tally.accepted.insert(PAST_ROOM, 1);
     } else {
         fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
@@ -1278,7 +1310,10 @@ mod tests {
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Mark, admitted, commit_step, finished, registration};
+        use super::super::{
+            Counted, Mark, PAST_ROOM, UNCOUNTED, admitted, commit_step, counted, finished,
+            registration,
+        };
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -1547,12 +1582,12 @@ mod tests {
             ];
             for edit in passing {
                 let held = judging(Serves::Finding(finding()), edit);
-                let tally = finished(&finish_mark(), &held, false);
+                let tally = finished(&finish_mark(), &held, &[], 64);
                 assert_eq!((concerns(&tally), tally.premises["finished"]), (vec![], 1));
             }
             let disputed: Judged = Box::new(|_, _, claim| claim.state = ClaimState::Disputed);
             let goal = judging(Serves::Goal, disputed);
-            assert_eq!(concerns(&finished(&finish_mark(), &goal, false)), []);
+            assert_eq!(concerns(&finished(&finish_mark(), &goal, &[], 64)), []);
         }
 
         #[test]
@@ -1568,17 +1603,55 @@ mod tests {
                 Box::new(|scopes, _, _| scopes.truncate(1)),
             ];
             let done = Key::Task(task());
-            for edit in failing {
+            let failure = [("admitted.finish", Concern::Key(done))];
+            let passing = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let stood = counted(&passing, task()).expect("a snapshot that passes");
+            let kinds: Vec<bool> = stood
+                .iter()
+                .map(|(key, _)| matches!(key, Key::Scope(_)))
+                .collect();
+            assert_eq!(kinds, [true, true, false, false], "{stood:?}");
+            let (mut scope_moved, mut result_moved) = (stood.clone(), stood.clone());
+            scope_moved[0].1 += 1;
+            result_moved[3].1 += 1;
+            for (at, edit) in failing.into_iter().enumerate() {
                 let held = judging(Serves::Finding(finding()), edit);
-                let failed = concerns(&finished(&finish_mark(), &held, false));
-                assert_eq!(failed, [("admitted.finish", Concern::Key(done.clone()))]);
-                let elsewhere = finished(&finish_mark(), &held, true);
+                let judged = |passing: &[Counted], room| {
+                    let tally = finished(&finish_mark(), &held, passing, room);
+                    let accepted = [UNCOUNTED, PAST_ROOM].map(|state| tally.accepted_count(state));
+                    (concerns(&tally), tally.premises["finished"], accepted)
+                };
+                assert_eq!(judged(&[], 64), (failure.to_vec(), 1, [0, 0]), "edit {at}");
+                let chain = at == 5;
+                let uncounted = if chain {
+                    (failure.to_vec(), 1, [0, 0])
+                } else {
+                    (vec![], 1, [1, 0])
+                };
                 assert_eq!(
-                    (concerns(&elsewhere), elsewhere.premises["finished"]),
-                    (vec![], 1)
+                    judged(std::slice::from_ref(&stood), 64),
+                    uncounted,
+                    "edit {at}"
                 );
-                assert_eq!(elsewhere.accepted_count(super::super::PAST_ROOM), 1);
-                let other = finished(&step_mark(&[]), &held, false);
+                let moved = std::slice::from_ref(&result_moved);
+                assert_eq!(
+                    judged(moved, 64),
+                    (failure.to_vec(), 1, [0, 0]),
+                    "edit {at}"
+                );
+                let past = if chain {
+                    (failure.to_vec(), 1, [0, 0])
+                } else {
+                    (vec![], 1, [0, 1])
+                };
+                assert_eq!(judged(moved, 1), past, "edit {at}");
+                let scoped = std::slice::from_ref(&scope_moved);
+                assert_eq!(
+                    judged(scoped, 0),
+                    (failure.to_vec(), 1, [0, 0]),
+                    "edit {at}"
+                );
+                let other = finished(&step_mark(&[]), &held, &[], 64);
                 assert_eq!((concerns(&other), other.premises["finished"]), (vec![], 0));
             }
         }

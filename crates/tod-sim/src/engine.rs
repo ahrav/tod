@@ -42,8 +42,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    protected, registration,
+    Attempt, Counted, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, counted,
+    finished, registration,
 };
 use crate::world::World;
 
@@ -204,7 +204,7 @@ struct Core {
     lost_send: Option<(OperationId, Option<WorkerId>)>,
     /// The first rung of the fixture's last ladder, where the fixture holds two ladders or more.
     far_rung: Option<ScopeId>,
-    windows: BTreeMap<SlotId, (TaskId, Window)>,
+    windows: BTreeMap<SlotId, (TaskId, Window, Vec<Counted>)>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -1187,18 +1187,26 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
-        let (before, ordinal, paths) = {
+        let (before, ordinal, paths, passing) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
-            for (task, window) in core.windows.values_mut() {
-                if protected(&after, *task) {
-                    window.passed = true;
-                } else {
-                    window.refused = true;
+            for (task, window, passing) in core.windows.values_mut() {
+                match counted(&after, *task) {
+                    Some(rows) => {
+                        window.passed = true;
+                        if !passing.contains(&rows) {
+                            passing.push(rows);
+                        }
+                    }
+                    None => window.refused = true,
                 }
             }
-            (before, core.snapshots, core.paths.clone())
+            let passing = rules.finished.as_ref().and_then(|(mark, _)| {
+                let held = core.windows.get(&mark.slot);
+                held.map(|(_, _, passing)| passing.clone())
+            });
+            (before, core.snapshots, core.paths.clone(), passing)
         };
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
@@ -1226,8 +1234,9 @@ impl Run {
         if let Some(mark) = &rules.admitted {
             fold(&mut scratch, ordinal, &after, admitted(mark, &after), None);
         }
-        if let Some((mark, elsewhere)) = &rules.finished {
-            let tally = finished(mark, &after, *elsewhere);
+        if let Some((mark, room)) = &rules.finished {
+            let passing = passing.unwrap_or_default();
+            let tally = finished(mark, &after, &passing, *room);
             fold(&mut scratch, ordinal, &after, tally, None);
         }
         #[cfg(test)]
@@ -1382,13 +1391,13 @@ struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
-    finished: Option<(Mark, bool)>,
+    finished: Option<(Mark, usize)>,
 }
 
 impl Engine for Run {
     fn window(&self, slot: SlotId) -> Option<Window> {
         let core = self.core();
-        core.windows.get(&slot).map(|(_, window)| *window)
+        core.windows.get(&slot).map(|(_, window, _)| *window)
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
@@ -1844,9 +1853,11 @@ impl Engine for Run {
                         if full {
                             core.count(witness::FINISH_FULL);
                         }
-                        let passed = core.windows.get(&slot);
-                        let passed = passed.is_some_and(|(_, window)| window.passed);
-                        rules.finished = Some((mark.clone(), full && passed));
+                        let counted =
+                            |(key, _): &&(Key, _)| matches!(key, Key::Link(_) | Key::Claim(_));
+                        let fixed = entries - call.checks.iter().filter(counted).count();
+                        let room = TRANSACTION_BOUND.saturating_sub(fixed);
+                        rules.finished = Some((mark.clone(), room));
                     }
                 }
                 _ => {}
@@ -1886,12 +1897,12 @@ impl Engine for Run {
         );
         let judged = finish && self.oracle == Oracle::On && self.world.judged().is_some();
         let window = lease.filter(|_| judged).map(|lease| {
-            let passed = protected(&self.world.snapshot(), lease.task);
+            let rows = counted(&self.world.snapshot(), lease.task);
             let window = Window {
-                passed,
-                refused: !passed,
+                passed: rows.is_some(),
+                refused: rows.is_none(),
             };
-            (lease.task, window)
+            (lease.task, window, rows.into_iter().collect())
         });
         let mut core = self.core();
         core.windows.remove(&slot);
