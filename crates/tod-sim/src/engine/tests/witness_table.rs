@@ -1398,6 +1398,8 @@ struct Schedule {
     nested: bool,
     /// The operations that slot 1's nested step stored ahead of slot 0's first commit, each with its task.
     stored: Vec<(OperationId, TaskId)>,
+    /// Whether a commit of slot 1 put an operation inside the mark behind slot 0's first commit.
+    moved: bool,
     /// The operation puts of each of slot 0's commits inside the mark: the id, the task and the expectation.
     proposed: Vec<Vec<(OperationId, TaskId, Expect)>>,
     /// Slot 0's port calls inside the mark behind its last commit.
@@ -1451,6 +1453,10 @@ fn shared_operation_at(oracle: Oracle, seed: u64) -> (Report, Schedule) {
                     let puts = call.operations.iter().map(|put| (put.id, put.task));
                     schedule.stored.extend(puts);
                 }
+            }
+            (SlotId(1), Method::Commit, Keys::Puts(puts)) => {
+                let stores = puts.iter().any(|key| matches!(key, Key::Operation(_)));
+                schedule.moved |= stores && *outcome == Outcome::Done;
             }
             _ => {}
         }
@@ -1533,10 +1539,12 @@ fn a_shared_operation_s_conflict_earns_nothing_and_the_retry_counts_once_at_a_se
     const SEARCH_BOUND: u64 = 4096;
     let shared = |seed: u64| {
         let (report, schedule) = shared_operation_at(Oracle::Off, seed);
-        (schedule.nested && schedule.stored.len() == 1).then_some((report, schedule))
+        (schedule.nested && schedule.stored.len() == 1 && !schedule.moved)
+            .then_some((report, schedule))
     };
     let premise = "slot 1's nested step stores the one shared operation ahead of slot 0's first commit \
-                   inside its request";
+                   inside its request, and slot 1 puts no operation behind slot 0's first commit inside \
+                   the request";
     let aimed = (0..SEARCH_BOUND)
         .filter(|seed| crate::seed::cohort(*seed) == 1 && crate::seed::episode_digit(*seed) == 3);
     let (seed, off) = crate::search::first_seed(aimed, premise, shared);

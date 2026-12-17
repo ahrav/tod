@@ -16,7 +16,7 @@ so a search runs with the oracle off and the found run runs again with it on; a 
 as one failed source read, stays in the premise and is read again on the judged run. By ticket 271's rulings the
 nested step's twin keeps its verdict in its premise, the twin of the crash before the acknowledgement the four
 counts its conclusion asserts again, and the twin of the lost registration reply runs a candidate with the oracle on
-for the registration rule's count and ends its search at a failing one, passing over no failing run.
+for the registration rule's count and ends its search at a failing one, passing over no failing run. The twin of the shared operation's row asks beside its published premise that slot 1 puts no operation behind slot 0's first commit inside the request, since the first nested step alone left it red under three changes of one port call.
 
 **Failed-seed lines.** A failed-seed line whose defect a premise can state is guarded by a searched test, and the
 line stays in `sim/seeds.txt` as the record of what failed and at which seed; the seed run keeps replaying it. A
