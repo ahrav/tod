@@ -4908,7 +4908,7 @@ mod directory_sync {
         fn a_refused_adoption_removes_a_kept_entry_only_behind_its_sync() {
             for fails in [false, true] {
                 let dir = logged_store("kept-entry-cleanup");
-                let syncs = Syncs::new(&dir, Some("log"));
+                let syncs = Syncs::new(&dir, Some("emptied log"));
                 let answer = body(&dir, Some(connect(&dir)), &syncs).map(drop);
                 let kept = OpenError::Failed {
                     step: SYNC,
