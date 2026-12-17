@@ -4503,7 +4503,7 @@ mod first_use {
             };
         }
         let waived = std::env::var("TOD_P1_WAIVED_ARMS")
-            .is_ok_and(|keys| keys.split(',').any(|key| key.trim() == "denied-open"));
+            .is_ok_and(|keys| keys.split(',').any(|key| key.trim() == "readonly-log"));
         for mode in [0o400, 0o600] {
             let peer = peer(
                 "admission_refuses_a_log_the_engine_holds_read_only",
@@ -4518,7 +4518,7 @@ mod first_use {
                     assert!(
                         waived,
                         concat!(
-                            "TOD_P1_WAIVED_ARMS does not list the key denied-open: ",
+                            "TOD_P1_WAIVED_ARMS does not list the key readonly-log: ",
                             arm!()
                         )
                     );
