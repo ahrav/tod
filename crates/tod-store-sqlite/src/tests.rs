@@ -3996,7 +3996,8 @@ mod directory_sync {
             }
         }
 
-        /// `at` runs on each compilation of the checkpoint statement with the count so far.
+        /// For each non-NOOP `wal_checkpoint` compilation, `at` receives the incremented count. The order records a
+        /// NOOP compilation as `wal_checkpoint = noop`.
         fn counting(
             connection: &mut Connection,
             answer: Authorization,
@@ -4027,7 +4028,7 @@ mod directory_sync {
                     format!("{name} = {}", set.to_ascii_lowercase())
                 });
                 match name.as_str() {
-                    "wal_checkpoint" => {
+                    "wal_checkpoint" if named != "wal_checkpoint = noop" => {
                         ordered.lock().expect("the order").push(name);
                         at(counted.fetch_add(1, Ordering::SeqCst) + 1);
                         answer
@@ -4062,9 +4063,11 @@ mod directory_sync {
                 let due = match context.action {
                     AuthAction::Pragma {
                         pragma_name: "wal_checkpoint",
-                        ..
+                        pragma_value,
                     } => {
-                        counted.fetch_add(1, Ordering::SeqCst);
+                        let reading =
+                            pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("noop"));
+                        counted.fetch_add(usize::from(!reading), Ordering::SeqCst);
                         false
                     }
                     AuthAction::Pragma { pragma_name, .. } => at == Some(pragma_name),
@@ -5100,7 +5103,9 @@ mod directory_sync {
         }
 
         /// `refusing` denies the first compilation matching `name`: either a `busy_timeout` read or a
-        /// `wal_checkpoint`. It records every `busy_timeout` and `wal_checkpoint` compilation in order.
+        /// `wal_checkpoint`. A `wal_checkpoint` with an ASCII case-insensitive `noop` value passes through and leaves
+        /// the denial pending. `refusing` records every `busy_timeout` and `wal_checkpoint` compilation in order, a
+        /// `noop` one as `wal_checkpoint = noop`.
         pub(super) fn refusing(
             connection: &mut Connection,
             name: &'static str,
@@ -5113,8 +5118,15 @@ mod directory_sync {
                     pragma_name: found @ ("busy_timeout" | "wal_checkpoint"),
                     pragma_value,
                 } => {
-                    seen.lock().expect("the order").push(found.to_owned());
-                    let read = found == "wal_checkpoint" || pragma_value.is_none();
+                    let reading =
+                        pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("noop"));
+                    let named = if reading {
+                        "wal_checkpoint = noop"
+                    } else {
+                        found
+                    };
+                    seen.lock().expect("the order").push(named.to_owned());
+                    let read = (found == "wal_checkpoint" && !reading) || pragma_value.is_none();
                     let refuse = found == name && read && !denied;
                     denied |= refuse;
                     if refuse {
@@ -5388,8 +5400,8 @@ mod directory_sync {
                 );
                 assert_eq!(
                     checkpoints(&dir, &store, count),
-                    usize::from(commits) * if adopted { 2 } else { 1 },
-                    "behind the peer's commit the reading and one checkpoint, or one restart through `enter`, and none behind its read; {leg}"
+                    usize::from(commits),
+                    "one checkpoint behind the peer's commit and none behind its read; {leg}"
                 );
                 drop((store, peer));
                 remove(&dir);
