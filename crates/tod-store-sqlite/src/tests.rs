@@ -3755,7 +3755,7 @@ mod directory_sync {
     }
 
     mod open_empties_the_log {
-        use std::cell::RefCell;
+        use std::cell::{Cell, RefCell};
         use std::fs::{self, DirBuilder, File, OpenOptions};
         use std::io::{self, Read, Write};
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -4477,20 +4477,81 @@ mod directory_sync {
             (release, peer)
         }
 
+        struct HeldLock {
+            go: mpsc::Sender<()>,
+            waits: mpsc::Receiver<bool>,
+            release: mpsc::Sender<()>,
+            peer: std::thread::JoinHandle<()>,
+            waited: Cell<Option<bool>>,
+        }
+
+        impl HeldLock {
+            fn new(dir: &Path) -> Self {
+                let (go, gone) = mpsc::channel::<()>();
+                let (waiting, waits) = mpsc::channel();
+                let (release, released) = mpsc::channel::<()>();
+                let path = dir.to_path_buf();
+                let peer = std::thread::spawn(move || {
+                    if gone.recv().is_err() {
+                        return;
+                    }
+                    let mut checkpointer = connect(&path);
+                    first_read(&checkpointer);
+                    let told = waiting.clone();
+                    let handler = move |_: i32| {
+                        let _ = told.send(true);
+                        let _ = released.recv();
+                        false
+                    };
+                    checkpointer
+                        .busy_handler(Some(handler))
+                        .expect("install the busy handler");
+                    let _ = checkpointer.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+                        row.get::<_, i64>(0)
+                    });
+                    let _ = waiting.send(false);
+                });
+                let waited = Cell::new(None);
+                Self {
+                    go,
+                    waits,
+                    release,
+                    peer,
+                    waited,
+                }
+            }
+
+            fn sync(&self, handle: &File) -> io::Result<()> {
+                if self.waited.get().is_none() {
+                    let _ = self.go.send(());
+                    self.waited.set(Some(self.waits.recv().unwrap_or(false)));
+                }
+                handle.sync_all()
+            }
+
+            fn adopt(&self, connection: Connection) -> Result<SqliteStore, OpenError> {
+                let sync = |handle: &File| self.sync(handle);
+                let open = |path: &Path| File::open(path);
+                SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync)
+            }
+
+            fn end(self) -> Option<bool> {
+                let _ = self.release.send(());
+                drop(self.go);
+                self.peer.join().expect("the peer ends");
+                self.waited.get()
+            }
+        }
+
         #[test]
         fn beside_a_peer_s_checkpoint_the_step_is_busy_on_a_zero_timeout_and_waits_under_another() {
             let dir = logged_store("peer-checkpoint-zero");
-            let (release, peer) = peer_checkpoint(&dir);
+            let held = HeldLock::new(&dir);
             let mut connection = zero(&dir);
-            let first = release.clone();
-            let count = counting(&mut connection, Authorization::Allow, move |count| {
-                if count == 2 {
-                    let _ = first.send(());
-                }
-            });
-            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
-            let _ = release.send(());
-            peer.join().expect("the peer ends");
+            let count = counting(&mut connection, Authorization::Allow, |_| {});
+            let answer = held.adopt(connection).map(drop);
+            let waited = held.end();
+            assert_eq!(waited, Some(true), "the peer held the checkpoint lock");
             assert_eq!((answer, count.checkpoints()), (Err(busy()), 1));
             assert_eq!(
                 count.runs(),
@@ -4500,15 +4561,10 @@ mod directory_sync {
             remove(&dir);
 
             let dir = logged_store("peer-checkpoint-denied-timeout");
-            let (release, peer) = peer_checkpoint(&dir);
+            let held = HeldLock::new(&dir);
             let mut connection = zero(&dir);
-            let first = release.clone();
             let deny = Authorization::Deny;
-            let count = counting_with(&mut connection, Authorization::Allow, deny, move |count| {
-                if count == 2 {
-                    let _ = first.send(());
-                }
-            });
+            let count = counting_with(&mut connection, Authorization::Allow, deny, |_| {});
             let answers = Arc::clone(&count.order);
             let answered = move |event: TraceEvent<'_>| {
                 if let TraceEvent::Row(statement) = event
@@ -4521,13 +4577,13 @@ mod directory_sync {
             connection
                 .trace_v2(TraceEventCodes::SQLITE_TRACE_ROW, Some(answered))
                 .expect("install the trace");
-            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+            let answer = held.adopt(connection).map(drop);
             assert!(
-                !peer.is_finished(),
+                !held.peer.is_finished(),
                 "the peer's checkpoint waits until the step has answered"
             );
-            let _ = release.send(());
-            peer.join().expect("the peer ends");
+            let waited = held.end();
+            assert_eq!(waited, Some(true), "the peer held the checkpoint lock");
             let denied = OpenError::Failed {
                 step: EMPTY,
                 class: ErrorClass::Other,
@@ -4549,30 +4605,32 @@ mod directory_sync {
             assert_eq!(
                 observed,
                 [
+                    "wal_checkpoint = noop",
+                    "a row of wal_checkpoint",
                     "busy_timeout",
                     "wal_checkpoint",
                     "a row of wal_checkpoint",
                     "busy_timeout"
                 ],
-                "the statement answers a row beside the waiting peer, ahead of the denied read"
+                "the reading's row, then the statement's row beside the waiting peer, ahead of the denied read"
             );
             remove(&dir);
 
             let dir = logged_store("peer-checkpoint-wait");
-            let (release, peer) = peer_checkpoint(&dir);
+            let held = HeldLock::new(&dir);
             let mut connection = connect(&dir);
             connection
                 .busy_timeout(Duration::from_secs(5))
                 .expect("set a ceiling that a passing run never reaches");
-            let third = release.clone();
+            let third = held.release.clone();
             let count = counting(&mut connection, Authorization::Allow, move |count| {
                 if count == 3 {
                     let _ = third.send(());
                 }
             });
-            let answer = SqliteStore::from_connection(connection, clock());
-            let _ = release.send(());
-            peer.join().expect("the peer ends");
+            let answer = held.adopt(connection);
+            let waited = held.end();
+            assert_eq!(waited, Some(true), "the peer held the checkpoint lock");
             let (runs, count) = (count.runs(), count.checkpoints());
             assert!(
                 answer.is_ok(),
@@ -4587,6 +4645,52 @@ mod directory_sync {
                 runs, expected,
                 "every run between the read of the timeout and its read behind the restore"
             );
+            assert_eq!(len(&dir), Some(0), "the step emptied the log");
+            drop(answer);
+            remove(&dir);
+
+            let dir = logged_store("peer-write-lock-zero");
+            let (release, peer) = peer_checkpoint(&dir);
+            let mut connection = zero(&dir);
+            let count = counting(&mut connection, Authorization::Allow, |_| {});
+            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+            let _ = release.send(());
+            peer.join().expect("the peer ends");
+            assert_eq!(
+                (answer, count.checkpoints()),
+                (Err(busy()), 0),
+                "the peer's write lock answers busy ahead of the pass"
+            );
+            assert!(count.runs().is_empty(), "no timeout read and no run");
+            remove(&dir);
+
+            let dir = logged_store("peer-write-lock-wait");
+            let (release, peer) = peer_checkpoint(&dir);
+            let mut connection = connect(&dir);
+            connection
+                .busy_timeout(Duration::from_secs(5))
+                .expect("set a ceiling that a passing run never reaches");
+            let count = counting(&mut connection, Authorization::Allow, |_| {});
+            let begun = release.clone();
+            let begins = move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && sql == "BEGIN IMMEDIATE"
+                {
+                    let _ = begun.send(());
+                }
+            };
+            connection
+                .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(begins))
+                .expect("install the trace");
+            let answer = SqliteStore::from_connection(connection, clock());
+            let _ = release.send(());
+            peer.join().expect("the peer ends");
+            assert!(
+                answer.is_ok(),
+                "the step waited at the write lock: {:?}",
+                answer.map(drop)
+            );
+            assert_eq!(count.checkpoints(), 1, "one run behind the write lock");
             assert_eq!(len(&dir), Some(0), "the step emptied the log");
             drop(answer);
             remove(&dir);
