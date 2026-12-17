@@ -1406,6 +1406,9 @@ mod tests {
                         panic!("an operation under its key");
                     };
                     held.state = state;
+                    if state == OperationState::Unknown {
+                        held.receipt = None;
+                    }
                     let put = Transaction::new()
                         .put(Record::Operation(held), Expect::Version(row.version()));
                     store.commit(put).unwrap();
@@ -1434,8 +1437,13 @@ mod tests {
             if nested == Some(OperationState::Unknown) {
                 let reopened = Operation {
                     state: OperationState::Unknown,
+                    receipt: None,
                     ..before.clone()
                 };
+                assert!(
+                    before.receipt.is_some(),
+                    "reopened: the nested put cleared a receipt"
+                );
                 let put = held.map(|held| held + 1);
                 let contended = [Attempt("receipt", 0, 0)];
                 let rule = "reopened: Contended (W8), as in p4::failed_operation_is_terminal";

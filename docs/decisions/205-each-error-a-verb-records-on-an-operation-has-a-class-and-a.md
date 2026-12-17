@@ -11,8 +11,10 @@ the build until it has a row. The answer of an outcome's commit is a second clos
 `Refused` never does, so no reply names the row of an attempt left open and no reply pairs a refusal with the
 wrong such entry. A second function, `failed`, builds the stored outcome and holds one `expect`,
 since each code of the table is a valid code label; the unit case
-`entries::tests::each_recorded_error_has_one_row_and_a_code_of_its_own` builds every variant's outcome. This is
-unit U1 and F5 of specification #196.
+`entries::tests::each_recorded_error_has_one_row_and_a_code_of_its_own` builds every variant's outcome. The
+module's test macro `table!` uses each case of a table twice, as an arm of a match that holds no wildcard arm and
+as the value it pairs with the expected answer, so a table of roles or of replies that leaves one out fails the
+build. This is unit U1 and F5 of specification #196.
 
 | Recorded error, by the commit that stores it | Class | Code | Role of its id |
 |---|---|---|---|
