@@ -310,6 +310,13 @@ pub fn report(root: &Path) -> Vec<String> {
         PlannedTask::new(vec![row], cancelled > 0)
     });
     let expected = ExpectedWork::new(planned.collect());
+    if std::env::var_os(crate::replace::LATE_FEED).is_some() {
+        let delivery = DeliveryId::new(source(), goal_key(goals() + 1));
+        let stored = matches!(store.event_by_delivery(&delivery), Ok(Some(_)));
+        notes.push(format!(
+            "~ late delivery of the first source: event stored={stored}"
+        ));
+    }
     let mut lines = vec![
         format!("tasks total={tasks} done={done} cancelled={cancelled}"),
         format!("events total={events} handled={handled} bound={bound}"),

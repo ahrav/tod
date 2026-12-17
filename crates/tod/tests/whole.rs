@@ -421,7 +421,8 @@ fn run_host_with(
     };
     let mut command = role_within(root, "host", shape, limit);
     command.stdout(Stdio::piped()).stderr(err);
-    if tag == "later" {
+    let keeps = tag != "first" && std::env::var_os(replace::NAMED_FIRST).is_some();
+    if tag == "later" || keeps {
         command.env_remove(replace::NAMED);
     }
     if let Some(limit_ms) = limit_ms {

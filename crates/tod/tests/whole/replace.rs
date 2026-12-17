@@ -55,6 +55,8 @@ const PAIR: &str = "TOD_WHOLE_PAIR";
 /// a positive value selects up to that many sources in order.
 pub const NAMED: &str = "TOD_WHOLE_NAMED";
 const NAMED_LATER: &str = "TOD_WHOLE_NAMED_LATER";
+pub const NAMED_FIRST: &str = "TOD_WHOLE_NAMED_FIRST";
+pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
 const FEEDER: &str = "TOD_WHOLE_FEEDER";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
@@ -733,6 +735,36 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let gap = Duration::from_millis(crate::number(GAP_MS).unwrap_or(300) as u64);
     let pair = std::env::var_os(PAIR).is_some();
     let (mut hosts, mut killed_at) = (Vec::<HostEnd>::new(), Vec::new());
+    let first_alone = std::env::var_os(NAMED_FIRST).is_some();
+    let mut behind_first = None;
+    if first_alone {
+        let mut none = (None, Vec::new());
+        hosts.push(crate::run_host(
+            &root,
+            shape,
+            &Cut::None,
+            "first",
+            &mut none,
+        ));
+        let before = crate::report(&root, shape);
+        let differing = crate::differences(&before, &shape.settled());
+        let status = crate::operator(&root, "status", None);
+        let mut told = format!("~ behind the first host: differs {differing:?}; {status}");
+        if std::env::var_os(LATE_FEED).is_some() {
+            let late = crate::goals() + 1;
+            let arrival = crate::fixture::goal_arrival(late);
+            let (spool, at) = Producer::new(&root)
+                .append(&source(), &arrival)
+                .expect("the late delivery is appended");
+            let mut log = OpenOptions::new()
+                .append(true)
+                .open(root.join(FEED_LOG))
+                .expect("the feeder's log opens");
+            writeln!(log, "{spool} {} {late}", at.get()).expect("the log takes a line");
+            told.push_str(&format!("; a late delivery went to {spool}"));
+        }
+        behind_first = Some(told);
+    }
     let last = [Cut::None];
     let (mut stops, mut halted) = (None, None);
     std::thread::scope(|scope| {
@@ -809,7 +841,8 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let mut differing = crate::differences(&report, &shape.settled());
     let timed_out = |end: &HostEnd| later && end.code == Some(crate::host::TIMED_OUT);
     let unsettled = |end: &HostEnd| end.signal.is_none() && end.code != Some(0) && !timed_out(end);
-    if hosts.last().is_none_or(|end| end.signal.is_some()) || hosts.iter().any(unsettled) {
+    let judged = if first_alone { &hosts[1..] } else { &hosts[..] };
+    if hosts.last().is_none_or(|end| end.signal.is_some()) || judged.iter().any(unsettled) {
         differing.insert(0, "a host's status".to_owned());
     }
     if !fed {
@@ -818,8 +851,9 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     if orphans > 0 {
         differing.insert(0, format!("{orphans} peers stand"));
     }
-    let noted = |line: &&String| line.starts_with("~ spools");
+    let noted = |line: &&String| line.starts_with("~ spools") || line.starts_with("~ late");
     let mut notes: Vec<String> = report.iter().filter(noted).cloned().collect();
+    notes.extend(behind_first);
     if let (Some(stops), Some(told)) = (stops, halted) {
         let (by_hosts, by_feeder) = crate::halt::refused(&root);
         notes.push(format!(
