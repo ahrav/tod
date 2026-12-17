@@ -357,6 +357,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-syncfault"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusqlite",
+ "tod",
+ "tod-blob-fs",
+ "tod-core",
+ "tod-destination-file",
+ "tod-intake-spool",
+ "tod-kernel",
+ "tod-store-sqlite",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
