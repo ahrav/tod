@@ -223,6 +223,45 @@ impl TaskPlan {
         }
         pushes
     }
+
+    /// Repeats of the plan's arrivals, each under its original's delivery key. A first row gets two: one
+    /// becomes ready when the store holds the row's event, the other when it also holds the task that event
+    /// starts. A later row gets one, which becomes ready when the store holds both the row's event and the
+    /// task.
+    #[must_use]
+    pub fn repeats(&self) -> Vec<Push> {
+        let mut pushes = Vec::new();
+        for (task, planned) in self.tasks.iter().enumerate() {
+            let finding = planned.finding;
+            for bound in [false, true] {
+                pushes.push(Push {
+                    source: 0,
+                    ready: Box::new(move |view| {
+                        let stored = view.world.unique_event(&delivery(task, 0)).is_some();
+                        stored && (!bound || stored_task(view, task).is_some())
+                    }),
+                    content: Box::new(move |view| {
+                        let subjects = finding.map(|at| view.world.subject(at)).into_iter();
+                        arrival(task, 0, subjects.collect())
+                    }),
+                });
+            }
+            for row in 1..planned.rows.len() {
+                pushes.push(Push {
+                    source: 0,
+                    ready: Box::new(move |view| {
+                        view.world.unique_event(&delivery(task, row)).is_some()
+                            && stored_task(view, task).is_some()
+                    }),
+                    content: Box::new(move |view| {
+                        let id = stored_task(view, task).expect("the task is stored");
+                        arrival(task, row, Vec::new()).with_task(id)
+                    }),
+                });
+            }
+        }
+        pushes
+    }
 }
 
 /// The count of intents in a step over the bound. With the step's fence, its task and one more entry (a

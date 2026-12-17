@@ -108,14 +108,32 @@ fn i2(seed: u64, oracle: Oracle) -> Report {
     run_shape(&I2_SHAPE, I2, seed, oracle)
 }
 
+pub const I1_REPEAT: &str = "sim::i1::a_repeat_beside_binders_stores_no_second_event";
+
+fn repeated(seed: u64, oracle: Oracle) -> Report {
+    captured(I1_REPEAT, seed, || {
+        let plan = TaskPlan::new(&I2_SHAPE, I1_REPEAT, seed);
+        let mut scenario = scenario(&plan, &I2_SHAPE);
+        scenario.arrivals.extend(plan.repeats());
+        run(scenario, I1_REPEAT, seed, oracle)
+    })
+}
+
 /// The cases of the `tasks` scenario.
 #[must_use]
 pub fn cases() -> Vec<Case> {
-    vec![Case {
-        name: I2,
-        invariant: 2,
-        run: i2,
-    }]
+    vec![
+        Case {
+            name: I2,
+            invariant: 2,
+            run: i2,
+        },
+        Case {
+            name: I1_REPEAT,
+            invariant: 1,
+            run: repeated,
+        },
+    ]
 }
 
 #[cfg(test)]
