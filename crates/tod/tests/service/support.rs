@@ -131,13 +131,13 @@ pub fn no_stops() -> Stops {
 }
 
 /// `waived` reports `arm` as passed over on stderr when `key` matches a trimmed, comma-separated entry in
-/// `TOD_P8_WAIVED_ARMS`. Otherwise it panics with a message that names the variable, the key and the arm.
+/// `TOD_SERVE_WAIVED_ARMS`. Otherwise it panics with a message that names the variable, the key and the arm.
 pub fn waived(key: &str, arm: &str) {
-    let keys = std::env::var("TOD_P8_WAIVED_ARMS").unwrap_or_default();
+    let keys = std::env::var("TOD_SERVE_WAIVED_ARMS").unwrap_or_default();
     let listed = keys.split(',').any(|field| field.trim() == key);
     assert!(
         listed,
-        "TOD_P8_WAIVED_ARMS does not list the key {key}: {arm}"
+        "TOD_SERVE_WAIVED_ARMS does not list the key {key}: {arm}"
     );
     eprintln!("passed over: {arm}");
 }
