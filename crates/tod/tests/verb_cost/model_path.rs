@@ -569,6 +569,7 @@ fn a_model_verb_costs_alike_after_ten_times_the_rows_its_checkpoint_leaves_out()
 
 #[cfg(feature = "blob-fs")]
 mod disk {
+    use std::fs;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -579,7 +580,7 @@ mod disk {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{CompartmentId, RunId, WorkerId};
     use tod_kernel::Kernel;
-    use tod_store_sqlite::{HostClock, SqliteStore};
+    use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 
     use super::{
         APPEND, Asked, EACH, Gauge, LATE, LINE, ROOMY, RULES, T, TURNS, answered, at, fill_capped,
@@ -587,6 +588,10 @@ mod disk {
     };
 
     const AROUND: usize = 4;
+
+    fn file_len(path: &Path) -> u64 {
+        fs::metadata(path).expect("the store's file").len()
+    }
 
     fn median_around(times: &[u128], at: usize) -> u128 {
         let from = at.saturating_sub(AROUND);
@@ -644,6 +649,16 @@ mod disk {
         println!("model_cost: on disk: {TURNS} turns: {whole} us");
         drop(kernel);
         let home = CompartmentId::of(scope_id());
+        let scope: String = home
+            .scope()
+            .to_bytes()
+            .iter()
+            .fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"));
+        println!(
+            "model_cost: on disk: {TURNS} turns leave {} bytes in the blob store's file and {} in the record store's",
+            file_len(&blobs.join(scope + ".db")),
+            file_len(&records.join(FILE_NAME))
+        );
         case.remove_stores(case.path(), &[home])
             .expect("the case's stores are removed");
     }
