@@ -115,13 +115,13 @@ impl Drop for Case {
     }
 }
 
-fn failed_log(case: &Case) -> bool {
+fn failed_log(case: &Case, log_name: &str) -> bool {
     let log = case.text("shadow/sync.log");
     let failed = log.lines().find(|line| line.ends_with("\tFAIL"));
-    failed.is_some_and(|line| line.contains("\tspool.db-wal\t"))
+    failed.is_some_and(|line| line.contains(&format!("\t{log_name}\t")))
 }
 
-fn behind_a_failed_log_sync(pages: Pages, guard: bool) {
+fn behind_a_failed_log_sync(pages: Pages, guard: bool, log_name: &str) {
     let plan = ["120", "40", "0"];
     let data = if pages == Pages::Dirty {
         "keep"
@@ -133,12 +133,12 @@ fn behind_a_failed_log_sync(pages: Pages, guard: bool) {
         let case = Case::new();
         let fail = if pages == Pages::Synced { 0 } else { call };
         let ended = !case.host(fail, data, plan, false);
-        if pages == Pages::Synced || (ended && failed_log(&case)) {
+        if pages == Pages::Synced || (ended && failed_log(&case, log_name)) {
             found = Some((case, ended));
             break;
         }
     }
-    let (case, ended) = found.expect("a run whose failed sync call is a sync of the spool's log");
+    let (case, ended) = found.expect("a run whose failed sync call is a sync of the named log");
     if ended {
         assert!(
             case.host(0, data, plan, false),
@@ -181,23 +181,34 @@ fn behind_a_failed_log_sync(pages: Pages, guard: bool) {
 
 #[test]
 fn later_appends_are_taken_in_where_every_sync_passes() {
-    behind_a_failed_log_sync(Pages::Synced, false);
+    behind_a_failed_log_sync(Pages::Synced, false, "spool.db-wal");
 }
 
 #[test]
 fn later_appends_are_taken_in_where_the_failed_sync_leaves_its_pages_dirty() {
-    behind_a_failed_log_sync(Pages::Dirty, false);
+    behind_a_failed_log_sync(Pages::Dirty, false, "spool.db-wal");
 }
 
 #[test]
 #[ignore = "fails on main at ac1e22d0: the cursor stands past the spool's last position"]
 fn later_appends_are_taken_in_where_the_failed_sync_leaves_its_pages_clean() {
-    behind_a_failed_log_sync(Pages::Clean, false);
+    behind_a_failed_log_sync(Pages::Clean, false, "spool.db-wal");
 }
 
 #[test]
 fn later_appends_are_taken_in_where_the_host_replaces_a_spool_behind_a_cursor() {
-    behind_a_failed_log_sync(Pages::Clean, true);
+    behind_a_failed_log_sync(Pages::Clean, true, "spool.db-wal");
+}
+
+#[test]
+#[ignore = "fails on main at ac1e22d0: the record store lost events whose deliveries the spool deleted"]
+fn deliveries_taken_in_stay_where_the_record_stores_failed_sync_leaves_its_pages_clean() {
+    behind_a_failed_log_sync(Pages::Clean, false, "store.db-wal");
+}
+
+#[test]
+fn deliveries_taken_in_stay_where_the_record_stores_failed_sync_leaves_its_pages_dirty() {
+    behind_a_failed_log_sync(Pages::Dirty, false, "store.db-wal");
 }
 
 #[test]

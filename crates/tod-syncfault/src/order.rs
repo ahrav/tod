@@ -412,6 +412,19 @@ fn host(dir: &Path, acks: &Path, plan: Plan, append: bool) -> Ports {
         kernel_at = usable(&spools, kernel_at + 1).expect("a later usable spool");
     }
     shared.line(&format!("H\tstart\t{current}\t{kernel_at}\t{from:?}"));
+    for index in 0..SOURCES {
+        let spool = spools[kernel_at].as_ref().expect("the kernel's spool");
+        let acked = spool.acked(&source(index));
+        let acked = acked.unwrap_or_else(|error| shared.fatal("reading", &error));
+        let cursor = cursor(&shared, &ports, index);
+        let base = (AT + 2 * kernel_at as u64) << 20;
+        if cursor.get() > base && cursor < acked {
+            let (cursor, acked) = (cursor.get(), acked.get());
+            shared.line(&format!(
+                "H\tbehind\t{kernel_at}\t{index}\t{cursor}\t{acked}"
+            ));
+        }
+    }
     let plan = Arc::new(plan);
     for (index, &start) in from.iter().enumerate() {
         let (shared, plan) = (Arc::clone(&shared), Arc::clone(&plan));
