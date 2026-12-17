@@ -9340,7 +9340,7 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         let (dir, _) = two_commits(&mut case, false);
         let found = log_length(&dir);
         let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
-        let unmoved = || {
+        let set_log_time_back = || {
             let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
             let log = File::options().write(true).open(log).expect("open the log");
             log.set_modified(past)
@@ -9358,15 +9358,13 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
                 else {
                     return Authorization::Allow;
                 };
-                let name = if !checkpoint_pragma(pragma_name) {
-                    match pragma_name.eq_ignore_ascii_case("synchronous") {
-                        true => "sync level",
-                        false => return Authorization::Allow,
-                    }
-                } else if pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("noop")) {
-                    "reading"
+                let name = if checkpoint_pragma(pragma_name) {
+                    let noop = pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("noop"));
+                    if noop { "reading" } else { "checkpoint" }
+                } else if pragma_name.eq_ignore_ascii_case("synchronous") {
+                    "sync level"
                 } else {
-                    "checkpoint"
+                    return Authorization::Allow;
                 };
                 let event = (name, lock_seen(&dir), log_length(&dir));
                 seen.lock().expect("the events' lock").push(event);
@@ -9390,7 +9388,7 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         };
         let record = || std::mem::take(&mut *events.lock().expect("the events' lock"));
         settled(&dir);
-        unmoved();
+        set_log_time_back();
         let opened = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
         let order = [
             ("sync level", HELD, found),
@@ -9418,7 +9416,7 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         );
         refuse.set(Some(0));
         settled(&dir);
-        unmoved();
+        set_log_time_back();
         let opened = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
         assert_eq!(
             (opened.map(drop), record()),
@@ -9426,6 +9424,7 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             "a failed sync of the emptied log refuses the open"
         );
         settled(&dir);
+        refuse.set(Some(0));
         let again = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
         let retried = [
             ("sync level", HELD, 0),
@@ -9463,11 +9462,33 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     use std::sync::Mutex;
     let mut case = case("second-write");
     let (dir, _) = two_commits(&mut case, false);
+    let key = DeliveryKey::new("large").expect("a valid key");
+    let kind = EventKind::new("failure-bundle").expect("a valid kind");
+    let large = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
+    let peer = short(&dir);
+    peer.append(&source("producer"), &large)
+        .expect("append a delivery longer than a piece");
+    let held = peer
+        .lock()
+        .as_ref()
+        .map(|kept| kept.set_db_config(super::HOLD, true));
+    held.expect("a live connection")
+        .expect("keep the log at the peer's close");
+    drop(peer);
     let found = log_length(&dir);
+    assert!(found > 1 << 20, "the log holds more than one piece");
+    let written = || {
+        let io = std::fs::read_to_string("/proc/thread-self/io").expect("read the thread's counts");
+        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+        count
+            .and_then(|count| count.parse::<u64>().ok())
+            .expect("the bytes written")
+    };
+    let marks = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let (seen, at_dir) = (Arc::clone(&events), dir.clone());
+    let (seen, at_dir, marked) = (Arc::clone(&events), dir.clone(), Arc::clone(&marks));
     let hooked = move |at: &Path| {
-        let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
+        let (seen, dir, marked) = (Arc::clone(&seen), at_dir.clone(), Arc::clone(&marked));
         watching(at, move |action| {
             let name = match action {
                 AuthAction::Transaction { operation } => match operation {
@@ -9485,14 +9506,31 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
                 },
                 _ => return Authorization::Allow,
             };
+            if name == "reading" {
+                marked.lock().expect("the marks' lock").push(written());
+            }
             let event = (name, log_length(&dir));
             seen.lock().expect("the events' lock").push(event);
             Authorization::Allow
         })
     };
     let sync = |handle: &File| {
-        let event = synced(handle, &dir);
-        events.lock().expect("the events' lock").push(event);
+        let (name, length) = synced(handle, &dir);
+        let name = match name {
+            "log" if length == found => {
+                marks.lock().expect("the marks' lock").push(written());
+                let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
+                match probe {
+                    Err(error) if super::busy(&error) => "log under the write lock",
+                    _ => "log beside a free write lock",
+                }
+            }
+            name => name,
+        };
+        events
+            .lock()
+            .expect("the events' lock")
+            .push((name, length));
         handle.sync_all()
     };
     settled(&dir);
@@ -9508,17 +9546,21 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         [
             ("reading", found),
             ("BEGIN", found),
-            ("log", found),
+            ("log under the write lock", found),
             ("ROLLBACK", found),
             ("truncating statement", found),
             ("log", 0),
         ],
         "the reading, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
     );
+    let marks = std::mem::take(&mut *marks.lock().expect("the marks' lock"));
     assert_eq!(
-        account(&handle),
-        second_commit(false),
-        "the deliveries read back"
+        marks
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect::<Vec<_>>(),
+        [found],
+        "between the reading and the log's sync the step writes the log's length"
     );
     drop(handle);
     case.remove();

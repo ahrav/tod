@@ -1136,25 +1136,33 @@ fn rewrite(
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     use std::os::unix::fs::FileExt;
-    const PIECE: u64 = 1 << 20;
-    let number = |sql: &str, column| {
-        let read = connection.query_row(sql, [], |row| row.get::<_, i64>(column));
-        read.map(|number| u64::try_from(number).unwrap_or(0))
-            .map_err(OpenError::engine(EMPTY))
+    const PIECE: usize = 1 << 20;
+    let size = |left: u64| usize::try_from(left).map_or(PIECE, |left| left.min(PIECE));
+    let reading = connection.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    });
+    let (0, Ok(frames)) = reading
+        .map_err(OpenError::engine(EMPTY))
+        .map(|(busy, frames)| (busy, u64::try_from(frames)))?
+    else {
+        return Err(OpenError::Failed {
+            step: EMPTY,
+            code: 5,
+        });
     };
-    let frames = number("PRAGMA main.wal_checkpoint(NOOP)", 1)?;
-    let page = number("PRAGMA main.page_size", 0)?;
-    let end = 32 + frames * (24 + page);
+    let page: i64 = connection
+        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(OpenError::engine(EMPTY))?;
+    let end = 32 + frames * (24 + page.unsigned_abs());
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
     let written = (|| {
-        let mut piece = vec![0; usize::try_from(end.min(PIECE)).unwrap_or(0)];
+        let mut piece = vec![0; size(end)];
         let mut at = 0;
         while at < end {
-            let want = usize::try_from((end - at).min(PIECE)).unwrap_or(0);
-            let read = log.read_at(&mut piece[..want], at)?;
+            let read = log.read_at(&mut piece[..size(end - at)], at)?;
             if read == 0 {
                 break;
             }
