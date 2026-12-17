@@ -1347,7 +1347,7 @@ fn a_dropped_serving_ends_its_workers_and_closes_its_socket() {
 /// The child runs in a process of its own because its two limits bind a whole process. Its address space holds
 /// `STACKS` thread stacks, so the system refuses a later worker's thread. Its descriptor table is full, so each
 /// new socket of the process fails and the rollback runs with every wake connection refused a descriptor.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod a_start_that_the_system_refuses {
     use std::fs::File;
     use std::process::{Command, Stdio};
