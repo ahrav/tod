@@ -668,14 +668,26 @@ impl Child {
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
     }
 
-    /// `until` returns when `done()` returns true. If `done()` returns false and `remaining()` returns
-    /// `Err(stopped)`, `until` panics with `stopped.why` and `what`.
-    pub fn until(&mut self, what: &str, mut done: impl FnMut() -> bool) {
-        while !done() {
-            if let Err(stopped) = self.remaining() {
-                panic!("{} before {what}", stopped.why);
+    /// `reached` polls `done()` and answers `Ok` once it returns true inside the child's deadline. It answers `Err`
+    /// once the deadline has passed, or once the child has ended and `done()` still returns false.
+    pub fn reached(&mut self, mut done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        loop {
+            self.remaining()?;
+            let ended = self.process.try_wait().expect("the child status reads");
+            if done() {
+                return self.remaining().map(drop);
+            }
+            if ended.is_some() {
+                self.drained()?;
+                return Err(self.stop("ended"));
             }
             std::thread::yield_now();
+        }
+    }
+
+    pub fn until(&mut self, what: &str, done: impl FnMut() -> bool) {
+        if let Err(stopped) = self.reached(done) {
+            panic!("{} before {what}", stopped.why);
         }
     }
 
@@ -739,17 +751,29 @@ impl Drop for Child {
     }
 }
 
-/// The separate non-blocking handle preserves the blocking mode of `descriptor`.
+/// The separate non-blocking handle preserves the blocking mode of `pipe`. `NONBLOCK` is the target's
+/// `O_NONBLOCK`.
 #[cfg(target_os = "linux")]
-pub fn fill(descriptor: i32) -> usize {
+pub fn fill(pipe: impl std::os::fd::AsFd) -> usize {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    const NONBLOCK: i32 = 0o4000;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    const NONBLOCK: i32 = match std::env::consts::ARCH.as_bytes() {
+        [b'm', b'i', b'p', b's', ..] => 0x0080,
+        b"sparc" | b"sparc64" => 0x4000,
+        _ => 0o4000,
+    };
+    let descriptor = pipe.as_fd().as_raw_fd();
     let mut pipe = fs::OpenOptions::new()
         .write(true)
         .custom_flags(NONBLOCK)
         .open(format!("/proc/self/fd/{descriptor}"))
         .expect("the pipe opens again");
+    let kind = pipe
+        .metadata()
+        .expect("the opened descriptor's metadata")
+        .file_type();
+    assert!(kind.is_fifo(), "descriptor {descriptor} names a pipe");
     let mut filled = 0;
     loop {
         match pipe.write(b"\n") {

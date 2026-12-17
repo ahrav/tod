@@ -1008,11 +1008,15 @@ mod sv_05_setup_acts_by_what_it_finds {
         let target = case.dir().join("target");
         fs::create_dir(&target).expect("a directory outside var/tod");
         symlink(&target, case.data()).expect("a link at data");
-        let (refused, used) = uses(&case, &[target.clone()], || {
+        let (refused, used) = uses(&case, std::slice::from_ref(&target), || {
             set_up(&case, &no_stops()).err()
         });
         assert_eq!(refused, Some(Reason::Stores));
-        assert_eq!(used, Vec::new(), "the set-up leaves the link's target unopened");
+        assert_eq!(
+            used,
+            Vec::new(),
+            "the set-up leaves the link's target unopened"
+        );
         let data = case.data();
         case.finish(&[data], &[target]);
     }
@@ -1326,24 +1330,26 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[cfg(target_os = "linux")]
-    fn under(dir: &Path) -> Vec<PathBuf> {
-        let gone = |kind: std::io::ErrorKind| kind == std::io::ErrorKind::NotFound;
+    /// `shared` duplicates the first descriptor it finds for `target`; the duplicate shares that descriptor's open
+    /// file description, and with it the description's lock.
+    #[cfg(target_os = "linux")]
+    fn shared(target: &Path) -> std::os::fd::OwnedFd {
+        use std::os::fd::BorrowedFd;
         let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
-        let mut held = Vec::new();
-        for entry in table {
-            let entry = entry.expect("an entry");
-            match fs::read_link(entry.path()) {
-                Ok(target) if target.starts_with(dir) => held.push(target),
-                Ok(_) => {}
-                Err(error) => {
-                    let again = fs::symlink_metadata(entry.path()).map_err(|error| error.kind());
-                    let closed = gone(error.kind()) && again.is_err_and(gone);
-                    assert!(closed, "a descriptor's target reads: {error}");
-                }
-            }
-        }
-        held.sort();
-        held
+        let entry = table
+            .map(|entry| entry.expect("an entry"))
+            .find(|entry| fs::read_link(entry.path()).is_ok_and(|named| named == target))
+            .expect("a descriptor of the target");
+        let number = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok());
+        let number = number.expect("a descriptor's number");
+        // SAFETY: The descriptor owner must keep `number` open from the `target` match through
+        // `try_clone_to_owned`.
+        let held = unsafe { BorrowedFd::borrow_raw(number) };
+        held.try_clone_to_owned()
+            .expect("a duplicate of the descriptor")
     }
 
     #[cfg(target_os = "linux")]
@@ -1358,11 +1364,12 @@ mod sv_05_setup_acts_by_what_it_finds {
         let stops: Stops = Arc::new(move |stop| {
             let mut log = locked(&log);
             let real = fs::canonicalize(&tod).expect("var/tod resolves");
+            let under = watch::descriptors_under;
             match stop {
-                Stop::Spool => log.push(("spool", under(&real), 0, data.exists())),
+                Stop::Spool => log.push(("spool", under(&real), None, data.exists())),
                 Stop::Dropped(path) => {
                     *locked(&at) = Some((path.to_path_buf(), identity(path)));
-                    log.push(("dropped", under(&real), 0, data.exists()));
+                    log.push(("dropped", under(&real), None, data.exists()));
                 }
                 Stop::Renamed => {
                     let records = listing(&data.join("records"));
@@ -1370,7 +1377,7 @@ mod sv_05_setup_acts_by_what_it_finds {
                         .iter()
                         .filter(|(name, _)| name.contains('-'))
                         .count();
-                    log.push(("renamed", under(&real), engine, data.exists()));
+                    log.push(("renamed", under(&real), Some(engine), data.exists()));
                 }
                 _ => {}
             }
@@ -1392,8 +1399,8 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert_eq!(
             &seen[1..],
             [
-                ("dropped", vec![staged], 0, false),
-                ("renamed", vec![real.join("data")], 0, true)
+                ("dropped", vec![staged], None, false),
+                ("renamed", vec![real.join("data")], Some(0), true)
             ]
         );
         assert_eq!(
@@ -1402,6 +1409,26 @@ mod sv_05_setup_acts_by_what_it_finds {
             "data is the staging directory"
         );
         assert!(!path.exists(), "the staging name is gone");
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_set_up_keeps_its_one_open_of_the_staging_directory_through_the_rename_and_the_open() {
+        let case = Case::new("setup-one-lease");
+        let copy = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&copy);
+        let stops: Stops = Arc::new(move |stop| {
+            if let Stop::Dropped(path) = stop {
+                let real = fs::canonicalize(path).expect("the staging directory resolves");
+                *locked(&kept) = Some(shared(&real));
+            }
+        });
+        let opened = set_up(&case, &stops);
+        let duplicate = locked(&copy).take();
+        assert!(duplicate.is_some(), "a duplicate of the lease's descriptor");
+        drop(opened.expect("the set-up keeps the lease's open through the rename and the open"));
+        drop(duplicate);
         case.finish(&[], &[]);
     }
 
@@ -2559,6 +2586,13 @@ mod cq_17_one_lock_a_directory_at_a_time {
             Some(Unlocked::Held),
             "the lock stands across the rename"
         );
+        let alias = case.dir().join("alias");
+        symlink(&moved, &alias).expect("a link to the moved directory");
+        assert_eq!(
+            stores::lock(&alias).err(),
+            Some(Unlocked::Held),
+            "a link's lock is its target's"
+        );
         drop(again);
         drop(stores::lock(&moved).expect("the moved directory's lock once the holder dropped"));
         let (absent, file) = (case.dir().join("absent"), case.dir().join("file"));
@@ -2571,6 +2605,6 @@ mod cq_17_one_lock_a_directory_at_a_time {
             stores::lock(&file).err(),
             Some(Unlocked::Failed(ErrorKind::NotADirectory))
         );
-        case.finish(&[file], &[moved]);
+        case.finish(&[file, alias], &[moved]);
     }
 }
