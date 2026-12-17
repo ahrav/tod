@@ -3867,7 +3867,7 @@ mod directory_sync {
         }
 
         /// `logged_store` leaves record 2's commit in the log: its writer closes with the close checkpoint held.
-        fn logged_store(name: &str) -> PathBuf {
+        pub(super) fn logged_store(name: &str) -> PathBuf {
             let dir = closed_store(name);
             let writer = connect(&dir);
             writer
@@ -5786,10 +5786,12 @@ mod directory_sync {
     }
 
     mod a_handle_runs_every_checkpoint_itself {
+        use std::fs::{self, File};
+        use std::os::unix::fs::MetadataExt;
         use std::path::{Path, PathBuf};
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::Duration;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, UNIX_EPOCH};
 
         use rusqlite::Connection;
         use rusqlite::ffi::{SQLITE_AUTH, SQLITE_INTERRUPT, SQLITE_IOERR_WRITE};
@@ -5801,11 +5803,11 @@ mod directory_sync {
             CompartmentId, ContentHash, Note, NoteId, ScopeId, SubjectId, Timestamp,
         };
 
-        use super::super::{clock, connect, fresh, live, remove, subject};
+        use super::super::{clock, connect, fresh, layout, live, remove, subject};
         use super::closed_store;
         use super::open_empties_the_log::{
-            behind_the_end, busy, bytes, holds, image, len, put, read_live, read_log, refusing,
-            write_image, zero,
+            behind_the_end, busy, bytes, holds, image, len, logged_store, put, read_live, read_log,
+            refusing, write_image, zero,
         };
         use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
 
@@ -6511,6 +6513,80 @@ mod directory_sync {
                 drop(store);
                 remove(&dir);
             }
+        }
+
+        #[test]
+        fn the_step_writes_the_log_again_and_syncs_it_ahead_of_its_pass() {
+            let dir = logged_store("second-write");
+            let log = dir.join(format!("{FILE_NAME}-wal"));
+            let (full, fixed) = (len(&dir), UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+            File::options()
+                .write(true)
+                .open(&log)
+                .and_then(|file| file.set_modified(fixed))
+                .expect("set the log's modification time");
+            let record = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&record);
+            let hook = move |context: AuthContext<'_>| {
+                let entry = match context.action {
+                    AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
+                    AuthAction::Pragma {
+                        pragma_name: "wal_checkpoint",
+                        pragma_value,
+                    } => Some(format!("wal_checkpoint({})", pragma_value.unwrap_or(""))),
+                    _ => None,
+                };
+                seen.lock().expect("the record").extend(entry);
+                Authorization::Allow
+            };
+            let mut connection = connect(&dir);
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let sync = |handle: &File| {
+                let found = handle.metadata()?;
+                let named = fs::metadata(&log)
+                    .is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino()));
+                let entry = match (named, found.is_dir()) {
+                    (true, _) => {
+                        let moved = found.modified()? != fixed;
+                        format!("the log at {}, moved: {moved}", found.len())
+                    }
+                    (false, true) => "the directory".to_owned(),
+                    (false, false) => "another file".to_owned(),
+                };
+                record.lock().expect("the record").push(entry);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let store = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync)
+                .expect("the call");
+            let found = record.lock().expect("the record").clone();
+            let full = full.expect("the log stands");
+            let expected = [
+                "wal_checkpoint(NOOP)".to_owned(),
+                "Begin".to_owned(),
+                format!("the log at {full}, moved: true"),
+                "Rollback".to_owned(),
+                "wal_checkpoint(TRUNCATE)".to_owned(),
+                "the log at 0, moved: true".to_owned(),
+                "the directory".to_owned(),
+            ];
+            let tail = found
+                .len()
+                .checked_sub(expected.len())
+                .map(|at| &found[at..]);
+            assert_eq!(
+                full, 4_152,
+                "the fixture's log holds its header and one frame"
+            );
+            assert_eq!(
+                tail,
+                Some(&expected[..]),
+                "the reading, the write lock, the written log's sync, the rollback, the pass and its sync, then the directory: {found:?}"
+            );
+            drop(store);
+            remove(&dir);
         }
     }
 }
