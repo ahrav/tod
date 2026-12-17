@@ -368,8 +368,8 @@ impl IntakeSpool {
     /// returns `Failed` at "empty the spool's log" with code 5; another engine error of that pragma,
     /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
     /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
-    /// the system's code, in place of an error of `ROLLBACK`, and a log whose opened file differs from its checked
-    /// entry returns `Failed` at "find the spool's log as a regular file" with code 0.
+    /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
+    /// `Failed` at "find the spool's log as a regular file" with code 0.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
@@ -1114,7 +1114,7 @@ fn empty_log(
         .open(&name)
         .map_err(OpenError::io(LOG_SYNC))?;
     let opened = log.metadata().map_err(OpenError::io(LOG_SYNC))?;
-    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) || has_second_link(&opened) {
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {

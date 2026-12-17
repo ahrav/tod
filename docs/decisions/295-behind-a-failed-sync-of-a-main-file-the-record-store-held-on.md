@@ -39,8 +39,9 @@ The runs used the sync-fault harness of the branch `tod/tod-1/outside/explore-st
 The spool's first open writes its log again before its checkpoint copies a frame
 (`295-the-first-open-writes-the-log-again-before-it-copies-a-frame.md`), and the record store's and the blob
 store's tickets of the same rule do the same for their logs. On ext4 with its default mount that second write is
-no repair. A sync that passes behind a failed write-back of newly allocated blocks leaves their extent unwritten,
-so the bytes written again read as zeros after a power loss. The outside seat's recording on the branch
+no repair. As the losing runs and the kernel's message read, a sync that passes behind a failed write-back of
+newly allocated blocks leaves their extent unwritten, so the bytes written again read as zeros in the replayed
+images below. The outside seat's recording on the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-6` at commit `8fec4542` (its finding 14) read 136 of 414
 power-loss images inside the first-use step as a record store that does not open, in the ruled form of the second
 write and in the comparing form alike, and 0 of 189 on XFS. Each image is replayed from a recorded log of the
@@ -49,21 +50,23 @@ models no torn sector and no device that drops a flush it acknowledged. Under th
 outside rows read no loss in any image that mounts (382,885 images, two of which ext4 does not mount; the seat's
 finding 19).
 The first deployment stands on XFS alone, by the service's start check at every start, which a ticket under the
-service's specification builds and which admits no ext4 mount, `nodelalloc` among them. A repair on ext4 needs
-the bytes in blocks that no failed write-back touched, or a mount without delayed allocation, which that check
-does not admit. The mount rows of the measurement above are one run each, and `nodioread_nolock`, which keeps
-delayed allocation, lost nothing in its run, so these rows show no mount option to be a repair. No code of the
-stores reads a mount option.
+service's specification builds and which admits no ext4 mount, `nodelalloc` among them. By the same reading, a
+repair on ext4 would need the bytes in blocks that no failed write-back touched, or a mount without delayed
+allocation, which that check does not admit; these runs show neither to be necessary or sufficient. The mount rows
+of the measurement above are one run each, and `nodioread_nolock`, which keeps delayed allocation, lost nothing in
+its run, so these rows show no mount option to be a repair. No code of the stores reads a mount option.
 
 ## The sentences this narrows
 
 - The spool's entry `161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md` 52 to 53: "After a failed
   sync of the main file the copied count stands, readers take those pages from the log, and the next complete
-  checkpoint writes the same pages again and syncs them." It holds on XFS as measured; on ext4's default mount that
-  checkpoint's sync passes and the pages are not on the disk.
+  checkpoint writes the same pages again and syncs them." On XFS the runs read every acknowledged item after a
+  remount, with no power cut; on ext4's default mount that checkpoint's sync passed and the pages were not on the
+  disk.
 - The blob store's promise "on a local journaling filesystem whose file and directory syncs and device flushes
-  are honoured" (`crates/tod-blob-fs/src/lib.rs` 19 to 20; `38-two-durability-modes.md` 7 to 8) held behind a
-  failed sync of a main file on XFS and lost on ext4, whose default mount is a limit of it.
+  are honoured" (`crates/tod-blob-fs/src/lib.rs` 19 to 20; `38-two-durability-modes.md` 7 to 8): behind a failed
+  sync of a main file the runs read every payload after a remount on XFS, with no power cut, and lost payloads on
+  ext4, whose default mount is a limit of the promise.
 
 ## What stands elsewhere
 

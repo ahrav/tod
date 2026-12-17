@@ -20,6 +20,6 @@ lacked 540 of the peer's 1,111 acknowledged puts, the spool's file was malformed
 not read its own puts, which a new process found. With no live peer, 1 run each, none lost.
 
 The first deployment stands under the condition that each store has one process, which the service keeps, by a
-ticket under the service's specification. The intake spool has a producer in another process by design, the
-second holder that `295-the-first-open-writes-the-log-again-before-it-copies-a-frame.md` names, so for the
-spool the window stands in the first deployment. No ticket changes the engine.
+ticket under the service's specification. The intake spool has a producer in another process by design, whose
+live connection keeps the index in use while the spool's handle restarts the log, so for the spool the window
+stands in the first deployment. No ticket changes the engine.

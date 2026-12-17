@@ -8813,13 +8813,6 @@ fn recording<'a>(calls: &'a Calls, dir: &'a Path) -> impl Fn(&File) -> std::io::
     }
 }
 
-fn watched(
-    at: &Path,
-    mut judge: impl FnMut(&str) -> Authorization + Send + 'static,
-) -> Result<Connection, OpenError> {
-    pragmas(at, move |pragma, _| judge(pragma))
-}
-
 fn pragmas(
     at: &Path,
     mut judge: impl FnMut(&str, Option<&str>) -> Authorization + Send + 'static,
@@ -9066,7 +9059,7 @@ fn an_open_under_the_shared_lock_holds_its_own_lock_through_the_step() {
     let (seen, at_dir, fixture) = (Arc::clone(&events), dir.clone(), Arc::clone(&holder));
     let hooked = move |at: &Path| {
         let (seen, dir, holder) = (Arc::clone(&seen), at_dir.clone(), Arc::clone(&fixture));
-        watched(at, move |pragma| {
+        pragmas(at, move |pragma, _| {
             if checkpoint_pragma(pragma) {
                 let event = ("checkpoint", opener_seen(&dir, &holder), log_length(&dir));
                 seen.lock().expect("the events' lock").push(event);
@@ -9111,7 +9104,7 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         let before = files(&dir);
         let peer = std::cell::RefCell::new(None);
         let started = |at: &Path| {
-            let kept = watched(at, |_| Authorization::Allow)?;
+            let kept = pragmas(at, |_, _| Authorization::Allow)?;
             let other = other(&dir, Duration::ZERO);
             other
                 .set_db_config(super::HOLD, true)
@@ -9505,14 +9498,7 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     drop(peer);
     let frames = log_length(&dir);
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
-    let padded = File::options()
-        .write(true)
-        .open(&log)
-        .expect("open the log");
-    padded
-        .set_len(frames + 4096)
-        .expect("add zeros past the log's last frame");
-    drop(padded);
+    set_len(&log, frames + 65_536 + 24);
     let found = log_length(&dir);
     let planted = std::fs::read(&log).expect("read the log");
     assert!(
@@ -9527,6 +9513,7 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
             .and_then(|count| count.parse::<u64>().ok())
             .expect("the bytes written")
     };
+    written();
     let marks = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
     let (seen, at_dir, marked) = (Arc::clone(&events), dir.clone(), Arc::clone(&marks));
@@ -9626,13 +9613,15 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
         code: 5,
     };
     let all = ["reading", "page size", "BEGIN", "log", "ROLLBACK"];
-    for (fault, answer, seen) in [
-        ("reading", &denied, &all[..1]),
-        ("page size", &denied, &all[..2]),
-        ("BEGIN", &denied, &all[..3]),
-        ("ROLLBACK", &denied, &all[..]),
-        ("log", &failed, &all[..]),
+    for (fault, fails, answer, seen) in [
+        ("reading", false, &denied, &all[..1]),
+        ("page size", false, &denied, &all[..2]),
+        ("BEGIN", false, &denied, &all[..3]),
+        ("ROLLBACK", false, &denied, &all[..]),
+        ("log", true, &failed, &all[..]),
+        ("ROLLBACK", true, &failed, &all[..]),
     ] {
+        let leg = format!("{fault} refused, the log's sync failing {fails}");
         let mut case = case("write-refused");
         let (dir, _) = two_commits(&mut case, false);
         let before = files(&dir);
@@ -9677,7 +9666,7 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
         let sync = |handle: &File| {
             if synced(handle, &dir).0 == "log" {
                 events.lock().expect("the events' lock").push("log");
-                if fault == "log" {
+                if fails {
                     return Err(std::io::Error::from_raw_os_error(5));
                 }
             }
@@ -9691,21 +9680,109 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
                 events.lock().expect("the events' lock").clone()
             ),
             (Err(answer.clone()), seen.to_vec()),
-            "{fault}: the answer, and the write's statements and syncs from the reading on"
+            "{leg}: the answer, and the write's statements and syncs from the reading on"
         );
         assert_eq!(
             files(&dir),
             before,
-            "{fault}: the file and the log keep their bytes"
+            "{leg}: the file and the log keep their bytes"
         );
         reopens(
             &dir,
             2,
             &[("directory", found), ("log", found), ("log", 0)],
-            fault,
+            &leg,
         );
         case.remove();
     }
+}
+
+#[test]
+fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_calls() {
+    let key = DeliveryKey::new("large").expect("a valid key");
+    let kind = EventKind::new("failure-bundle").expect("a valid kind");
+    let large = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
+    let mut case = case("rewrite-direct");
+    let (dir, log) = logged(&mut case, 8_192, &[large]);
+    let extent = std::fs::metadata(&log).expect("read the log").len();
+    set_len(&log, extent + 65_536 + 24);
+    let before = files(&dir);
+    let connection = other(&dir, Duration::ZERO);
+    connection
+        .set_db_config(super::HOLD, true)
+        .expect("keep the log at close");
+    connection
+        .query_row("SELECT count(*) FROM delivery", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("map the log's index ahead of the count");
+    let written = || {
+        let io = std::fs::read_to_string("/proc/thread-self/io")
+            .expect("read the thread's counts, which a kernel with task I/O accounting gives");
+        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+        count
+            .and_then(|count| count.parse::<u64>().ok())
+            .expect("the bytes written")
+    };
+    let (start, calls) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+    let sync = |handle: &File| {
+        calls.borrow_mut().push(written() - start.get());
+        handle.sync_all()
+    };
+    let opened = |read: bool, write: bool| {
+        let file = File::options().read(read).write(write).open(&log);
+        file.expect("open the log")
+    };
+    let failed = OpenError::Failed {
+        step: super::LOG_SYNC,
+        code: 9,
+    };
+    let countless = OpenError::Failed {
+        step: super::EMPTY,
+        code: 5,
+    };
+    let memory = Connection::open_in_memory().expect("open a connection with no log");
+    for (on, descriptor, answer, synced, leg) in [
+        (
+            &connection,
+            opened(true, true),
+            Ok(()),
+            vec![extent],
+            "a descriptor that reads and writes",
+        ),
+        (
+            &connection,
+            opened(true, false),
+            Err(failed.clone()),
+            vec![],
+            "a descriptor that refuses writes",
+        ),
+        (
+            &connection,
+            opened(false, true),
+            Err(failed),
+            vec![],
+            "a descriptor that refuses reads",
+        ),
+        (
+            &memory,
+            opened(true, true),
+            Err(countless),
+            vec![],
+            "a reading with no frame count",
+        ),
+    ] {
+        start.set(written());
+        assert_eq!(
+            (super::rewrite(on, &descriptor, &sync), calls.take()),
+            (answer, synced),
+            "{leg}: the answer, and the bytes written ahead of each sync"
+        );
+        assert!(on.is_autocommit(), "{leg}: no transaction stays open");
+    }
+    assert_eq!(files(&dir), before, "the file and the log keep their bytes");
+    drop(connection);
+    case.remove();
 }
 
 #[test]
@@ -9769,9 +9846,19 @@ fn a_writer_that_takes_the_lock_behind_the_write_holds_the_checkpoint_back() {
 
 #[test]
 fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
-    for (link, leg) in [
-        (true, "a link to another file"),
-        (false, "a second name of another file"),
+    #[derive(Clone, Copy, PartialEq)]
+    enum Plant {
+        Link,
+        SecondName,
+        Moved,
+        LogsSecondName,
+    }
+    for (plant, length, leg) in [
+        (Plant::Link, 4096, "a link to another file"),
+        (Plant::SecondName, 4096, "a second name of another file"),
+        (Plant::Moved, 4096, "another file moved to the log's name"),
+        (Plant::Moved, 0, "an empty file moved to the log's name"),
+        (Plant::LogsSecondName, 0, "a second name of the log"),
     ] {
         let mut case = case("step-swapped");
         let (dir, _) = two_commits(&mut case, false);
@@ -9780,29 +9867,36 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
         let log = super::sidecar(&main, "-wal");
         let moved = case.file(case.path().join("log-moved"));
         let target = case.file(case.path().join("target"));
-        std::fs::write(&target, vec![9; 4096]).expect("write the other file");
+        let named = case.file(case.path().join("log-named"));
+        std::fs::write(&target, vec![9; length]).expect("write the other file");
         let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
         let time = |path: &Path| std::fs::metadata(path).and_then(|found| found.modified());
-        File::options()
-            .write(true)
-            .open(&target)
-            .and_then(|file| file.set_modified(past))
-            .expect("set the other file's time");
+        for file in [&target, &log] {
+            File::options()
+                .write(true)
+                .open(file)
+                .and_then(|file| file.set_modified(past))
+                .expect("set the file's time");
+        }
+        let planted = files(&dir).1;
         let before = std::fs::read(&main).expect("read the file");
         let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
         let armed = std::cell::Cell::new(false);
         let sync = |handle: &File| {
             calls.borrow_mut().push(synced(handle, &dir));
             if !armed.replace(true) {
-                let (at, moved, target) = (log.clone(), moved.clone(), target.clone());
+                let (at, moved, target, named) =
+                    (log.clone(), moved.clone(), target.clone(), named.clone());
                 let swap = move || {
-                    std::fs::rename(&at, &moved).expect("move the log away");
-                    let planted = if link {
-                        std::os::unix::fs::symlink(&target, &at)
-                    } else {
-                        std::fs::hard_link(&target, &at)
+                    let planted = match plant {
+                        Plant::LogsSecondName => std::fs::hard_link(&at, &named),
+                        _ => std::fs::rename(&at, &moved).and_then(|()| match plant {
+                            Plant::Link => std::os::unix::fs::symlink(&target, &at),
+                            Plant::SecondName => std::fs::hard_link(&target, &at),
+                            _ => std::fs::rename(&target, &at),
+                        }),
                     };
-                    planted.expect("put another file at the log's name");
+                    planted.expect("change the entry at the log's name");
                 };
                 AFTER_METADATA.set(Some((log.clone(), Box::new(swap))));
             }
@@ -9829,21 +9923,30 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
             [("directory", found)],
             "{leg}: the directory's sync alone"
         );
+        let (kept, bytes) = match plant {
+            Plant::Link | Plant::SecondName => (&target, vec![9; length]),
+            Plant::Moved => (&log, vec![9; length]),
+            Plant::LogsSecondName => (&log, planted),
+        };
         assert_eq!(
             (
-                std::fs::read(&target).expect("read the other file"),
-                time(&target).expect("read the other file's time") == past,
+                std::fs::read(kept).expect("read the file at its name"),
+                time(kept).expect("read the file's time") == past,
             ),
-            (vec![9; 4096], true),
-            "{leg}: the other file keeps its bytes and its time"
+            (bytes, true),
+            "{leg}: the file the step did not take keeps its bytes and its time"
         );
         assert_eq!(
             std::fs::read(&main).expect("read the file"),
             before,
             "{leg}: the file keeps its bytes"
         );
-        std::fs::remove_file(&log).expect("remove the planted name");
-        std::fs::rename(&moved, &log).expect("put the log back");
+        if plant == Plant::LogsSecondName {
+            std::fs::remove_file(&named).expect("remove the log's second name");
+        } else {
+            std::fs::remove_file(&log).expect("remove the planted name");
+            std::fs::rename(&moved, &log).expect("put the log back");
+        }
         reopens(
             &dir,
             2,
@@ -10306,6 +10409,12 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
         let mut case = case("header-only");
         let (dir, _) = two_commits(&mut case, false);
         set_len(&super::sidecar(&dir.join(FILE_NAME), "-wal"), length);
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        File::options()
+            .write(true)
+            .open(super::sidecar(&dir.join(FILE_NAME), "-wal"))
+            .and_then(|log| log.set_modified(past))
+            .expect("set the log's modification time");
         let holder = File::open(&dir).expect("open the spool directory");
         if shared {
             holder
@@ -10315,11 +10424,25 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
             settled(&dir);
         }
         let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
-        let sync = recording(&calls, &dir);
+        let moved = std::cell::Cell::new(None);
+        let sync = |handle: &File| {
+            let call = synced(handle, &dir);
+            if call == ("log", length) {
+                let time = handle.metadata().and_then(|found| found.modified());
+                moved.set(Some(time.expect("read the log's time") != past));
+            }
+            calls.borrow_mut().push(call);
+            handle.sync_all()
+        };
         let hold = |at: &Path| File::open(at);
         let handle = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync)
             .expect("open beside a log of its header or less");
         let leg = format!("shared {shared}, a log of {length} bytes");
+        assert_eq!(
+            moved.get(),
+            Some(true),
+            "{leg}: the step writes the log's bytes ahead of the log's sync at its length"
+        );
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take()),
             (2, vec![("directory", length), ("log", length), ("log", 0)]),

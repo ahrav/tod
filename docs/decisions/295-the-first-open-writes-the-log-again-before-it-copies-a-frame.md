@@ -39,7 +39,8 @@ process ends inside the copy and the kernel then drops the log's clean pages, un
 remount. The lost deliveries are earlier accepted ones, not the failed append's.
 
 A write of the same bytes marks the log's pages dirty, so a passing sync behind it writes them, whatever an earlier
-failed sync left of them, where the file system writes the rewritten blocks, as XFS did in the rows below; the
+failed sync left of them, where the file system writes the rewritten blocks; the runs on XFS below read every
+acknowledged item after a remount on a failing device, with no power cut. The
 checkpoint behind that sync then copies frames that the device holds as the write read them from the cache. Limits
 2 and 4 below state where that fails: ext4's default mount, and a clean page that the kernel dropped before the
 write read it.
@@ -59,7 +60,10 @@ keeps another opener out while the step runs, and the passed check shows that no
 write lock orders the step with any writer that reaches the file all the same. The lock is released ahead
 of the checkpoint, which takes it again. The sync goes through the open's sync function, so a unit case observes
 it with the log's length, as case 7 of issue 278 observes the step's other sync. The engine keeps its record locks
-on the spool's file and on the index, so the close of the step's descriptor drops none of them.
+on the spool's file and on the index, so the close of the step's descriptor of the log drops none of them. An
+entry replaced between the step's check and its open is opened, following a link, and closed at the refusal, and
+that close ends the process's record locks on the file it opened, which can be a file the engine holds; the
+crate's contract that its handles alone make or replace entries in the spool's directory shuts that out.
 
 ## What the step answers
 
@@ -67,12 +71,16 @@ A busy `BEGIN IMMEDIATE` is the step's busy answer, `Failed` at "empty the spool
 spool usable and no byte written, and so is a reading that answers busy or a negative frame count, as the engine's
 reading does where it cannot read the index's header (the row 1, -1, -1); no case of the crate makes that
 reading, and the step reads such a row as busy whether or not a lock was contended. A reading of 0 frames with no
-busy flag is a log of its header alone, and the step goes on. An engine error of the reading, of the page size, of
+busy flag means that the engine's index counts no committed frame, whatever the file's length (a header alone,
+fewer than 32 bytes, or frames with no commit); the step then writes back at most the first 32 bytes, stopping
+at the end of the file, and goes on. An engine error of the reading, of the page size, of
 a `BEGIN IMMEDIATE` that is not busy or of the `ROLLBACK` is `Failed` at "empty the spool's log" with the
-engine's code. A failed open, read, write or sync of the log is `Failed` at "sync the spool's log" with the
-system's code, as a failed sync of the emptied log is; the `ROLLBACK` runs behind it, and where the `ROLLBACK`
-fails too the log's error is the answer. A descriptor whose file differs, by device and inode, from the entry
-the step checked is `Failed` at "find the spool's log as a regular file" with code 0, before any byte is read or
+engine's code. A failed open, metadata read, read, write or sync of the log is `Failed` at "sync the spool's log"
+with the system's code, as a failed sync of the emptied log is. Behind a successful `BEGIN IMMEDIATE` the
+`ROLLBACK` runs after a failed read, write or first sync, and where the `ROLLBACK` fails too the log's error is
+the answer; a failure ahead of `BEGIN IMMEDIATE`, or the sync of the emptied log, has no `ROLLBACK` behind it. A
+descriptor whose file differs, by device and inode, from the entry the step checked, or that has a second name
+by then, is `Failed` at "find the spool's log as a regular file" with code 0, before any byte is read or
 written. Each returns no handle and closes the kept connection with the close checkpoint held, as entry
 278's failures of the step do. A failed step of the open returns no handle, so no close copies a frame of the log
 behind it: on a device that still fails at the second open, an outside seat's row read the open refused, nothing
@@ -88,11 +96,12 @@ acknowledged and 0 of 2 cuts losing, in each of two runs.
   again. None of the six measures runs the step: the benches of `burst_intake` and `oldest_pending_age` create
   their spool and open none beside a log that holds bytes, so the measure gate's reading is no reading of this
   cost.
-- The step's cost grows with the frame count: it reads, writes and syncs 32 bytes and, for each counted frame, 24
-  bytes and one page, whether or not a later frame wrote the same page again, while the open holds the directory's
-  lock and, where it stands, `spool.lock`, and holds the engine's write lock through the write and its sync. A log
-  can hold up to the spool's frame bound. No first open beside more than 765 frames was timed, and another opener
-  meets the opening locks for as long as the step runs.
+- The step's cost grows with the frame count: the write reads and writes back at most 32 bytes and, for each
+  counted frame, 24 bytes and one page, whether or not a later frame wrote the same page again, and stops at the
+  end of the file; the sync behind it syncs the log's file, whatever that write's range. The open holds the
+  directory's lock and, where it stands, `spool.lock`, and holds the engine's write lock through the write and its
+  sync. A log can hold up to the spool's frame bound. No first open beside more than 765 frames was timed, and
+  another opener meets the opening locks for as long as the step runs.
 - An open whose step answers busy at `BEGIN IMMEDIATE` has written nothing. One whose step answers busy at its
   checkpoint has written and synced the log by then, and has copied what entry 278 states for that answer. The
   step can wait up to the kept connection's busy timeout twice, at `BEGIN IMMEDIATE` and at its checkpoint.
@@ -102,8 +111,8 @@ acknowledged and 0 of 2 cuts losing, in each of two runs.
 ## The evidence
 
 Unit cases of the crate hold the order and the write. `a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoint`
-plants a log whose frames span more than one piece, with 4,096 bytes of zeros past its last frame that the engine
-counts as no frame, and records, through an authorizer on the kept connection and the open's sync function, the
+plants a log whose frames span more than one piece, with 65,560 bytes of zeros past its last frame (one frame of
+the largest page) that the engine counts as no frame, and records, through an authorizer on the kept connection and the open's sync function, the
 reading, `BEGIN`, the log's sync at its full length with the write lock held, as a second connection's
 `BEGIN IMMEDIATE` answers busy there, `ROLLBACK`, the truncating statement and the emptied log's sync, in that
 order. The thread's count of written bytes (`wchar` of `/proc/thread-self/io`, which a kernel with task I/O
@@ -117,28 +126,39 @@ that keeps the log's length and ran no checkpoint. In a scratch copy, on this ti
 278's step turned both cases red, a build that syncs the log ahead of the checkpoint without writing it turned
 both cases red, and builds that write and sync with no `BEGIN IMMEDIATE` around them, take a deferred `BEGIN`, write
 the header alone, take the reading's third column for the frame count or stop behind the first piece turned the
-first case red. The review lane added four cases: each of the reading, the page size, `BEGIN IMMEDIATE` and
+first case red. The review lane added cases: each of the reading, the page size, `BEGIN IMMEDIATE` and
 `ROLLBACK` denied, and the log's first sync failed, refuses the open with the answer above, the `ROLLBACK`
 recorded behind a failed sync, and no checkpoint; a writer that takes the write lock between the `ROLLBACK` and
 the checkpoint holds the checkpoint back with code 5 and the file's and the log's bytes unchanged; a link or a
-second name of another file put at the log's name behind the step's check refuses the open at the entry with the
-other file's bytes and time unchanged; and a log of 31 bytes, whose read meets the end of the file, is emptied.
-The busy case's writer leg also shows that the log's modification time stays where the case set it.
+second name of another file, another file or an empty file moved to the log's name, or a second name of the log
+itself, put behind the step's check, refuses the open at the entry with the file the step did not take unchanged;
+and a log of 31 bytes, whose read meets the end of the file, is emptied, its time moved by the write ahead of its
+first sync. A direct case of `rewrite` on a spool of 8,192-byte pages writes the counted frames and not the zeros
+past them, and answers code 9 at "sync the spool's log" for a descriptor that refuses reads or writes and code 5
+for a reading with no frame count, with no sync and no open transaction behind each. A row that fails the log's
+sync and denies the `ROLLBACK` answers the log's error.
+The busy case's writer leg also shows that the log's modification time stays where the case set it. The `rewrite`
+function and `empty_log` carry no doc comment: the builders' comment check refused three wordings of each, and
+this entry states what they do.
 
 The proof cases are those of `crates/tod-syncfault/tests/failed_log_sync.rs` on the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-4` at commit `74a923b5`, which run a store's workload in two
 processes under a library that models the page cache and fail one sync of the log in the first; in the spool's
 scenarios that sync and every later sync of the first process fail until it ends, which keeps the failed handle's
 close from removing the log, while the record store's and the blob store's scenarios fail the selected call alone.
-Each looks up every acknowledged append by its key at its returned position, with the acknowledged position read
-from the image, through the store's own `open` of the image that a power loss leaves; it compares no payload.
+Each scenario's check differs by store. The spool's check counts an acknowledged append at or below the
+acknowledged position that the image holds as present without a lookup, looks up each append above it by its key
+at its returned position, and compares no payload; the blob store's check compares the payload's bytes, and the
+record store's the key and its version. Each reads through the store's own `open` of the image that a power loss
+leaves. The cuts are planned ahead of the second process's writes to the main file, its close among them, and no
+replay's cut record is checked against the planned event.
 By the ticket's build,
-with the stores of the default branch the ten proof cases fail; with builds of the first-use step in all three
+with the stores of the default branch at `7ef1614`, before the first-use steps landed, the ten proof cases fail; with builds of the first-use step in all three
 stores the three proof cases that cut inside the next handle's copy fail and the other seven pass; with the second
 write built in all three stores all 30 cases pass. The spool's proof case that this rule turns is
 `spool_opens_inside_the_next_handles_copy::where_the_failed_sync_leaves_its_pages_clean`. A sweep of that harness
 at commit `4175f9f1` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-3`, which fails each sync call
-of a first process in turn and ends a second ahead of writes picked from that build's own trace, read 40 of 900
+of a first process in turn and ends a second ahead of events picked from that build's own trace, read 40 of 900
 rows with an accepted delivery absent on issue 278's step, each a spool that did not open, and 0 of 790 with the
 second write; each build's cuts come from its own trace, so the two counts cover different cut sets. On XFS
 over a failing device the harness's author read a spool that did not open in 3 of 3 runs on the step alone and in
@@ -149,7 +169,8 @@ repair of issues 291 and 292, which the spool has no ticket of.
 
 ## Later appends behind a spool set back
 
-The window this rule closes has a further consequence, by the outside seat's finding 27 of 17 December (the
+The window this rule closes, where the step's sync puts the log on the device ahead of the copy (limits 2 and 4
+below state where it does not), has a further consequence, by the outside seat's finding 27 of 17 December (the
 branch `tod/tod-1/outside/explore-store-sync-faults/bet-10` at `d6db4fd0`, the test binary `spool_bound_order`,
 whose cases read red and green as named in 36 of 36 runs there). Behind a spool that lost its newest frames, by
 a failed sync of the spool's log that leaves its pages clean, an end of the host, a start and a power loss, the
@@ -167,8 +188,8 @@ from another cause is an item of the service's start check and of the ticket tha
 
 The final sync of a log that the step emptied can fail while another holder keeps the spool directory's lock
 shared; the step ran because this open's check found no engine connection on the file. The next open then joins
-shared and runs no step, whether its check finds the log at 0 bytes or, where the holder has opened a connection
-since, answers busy; it reads an entry of 0 bytes, cannot tell it from an idle log, and admits
+shared and runs no step: beside a log of 0 bytes its check takes no engine lock and passes; it reads an entry of
+0 bytes, cannot tell it from an idle log, and admits
 reads with no sync behind the truncation, so a power loss can put an older prefix of frames back, by entry 278's
 mechanism; no row has read the state on this rule's head. A producer in
 another process is such a holder, so the first deployment can reach the state. This rule keeps it as a stated
@@ -200,7 +221,7 @@ The landed sentences keep their bytes and read as follows. Where entry 278 words
   step can wait that long twice, at `BEGIN IMMEDIATE` and at the checkpoint; a writer that holds the write lock
   from ahead of the step meets `BEGIN IMMEDIATE`, and one that takes it between the `ROLLBACK` and the
   checkpoint meets the checkpoint's handler, as entry 278 states for a writer.
-- Entry 161, lines 17 to 19: "Behind the commit of a write that found it so, and at no other point, the handle
+- Entry 161 (`161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md`), lines 17 to 19: "Behind the commit of a write that found it so, and at no other point, the handle
   reads the log's frame count and copied count with `PRAGMA main.wal_checkpoint(NOOP)`". It holds for a handle's
   writes; the open's step also runs that reading once, ahead of its write of the log.
 - Entry 278, its first limit, lines 166 to 169: "beside a log some of whose frames an earlier failed sync left
@@ -214,6 +235,11 @@ The landed sentences keep their bytes and read as follows. Where entry 278 words
 - Entry 278, its sixth limit, line 209: "The step syncs the log through a descriptor opened read-only." The
   descriptor is opened for reading and writing. The premise on what the sync of the truncation makes durable
   stands.
+- Entry 278, lines 49 to 51 and 137 to 140: "a first handle's open beside an absent log makes two metadata reads,
+  one open and one read of one byte more where its kept connection's first read makes the log, and the two
+  metadata reads alone where the log stays absent". Each open of the log by the step now also reads that
+  descriptor's metadata once, for the comparison with the checked entry, an empty log that the kept connection
+  made and an empty entry that stood among them; a log that stays absent, and a join that owes no step, read none.
 - Entry 278, its seventh limit, lines 214 to 215: "The step reads the log's entry and then opens the log by its
   name, in two acts, so an entry replaced between them reaches the open." The step now compares the opened file's
   device and inode with the entry it read and refuses another file before it reads or writes a byte; an entry
@@ -246,7 +272,7 @@ owed ahead of the first deployment's ticket and is no part of this one.
    logged the same failure for the log's blocks. The first deployment keeps its stores on XFS.
 3. **A healthy log is written again.** The step cannot tell a log that the device holds from one it does not, so
    every open that runs the step beside a log that holds bytes pays the write and the sync.
-4. **Clean pages dropped beside an open handle.** On the default branch's spool a handle that the next process
+4. **Clean pages dropped beside an open handle.** On a spool before issue 278's step a handle that the next process
    opened behind a failed sync read zeros once the kernel dropped the log's clean pages, and its checkpoint copied
    them. With issue 278's step that handle's open empties the log first, and the harness's author read every
    delivery (XFS, 1 run). No run dropped the pages inside the step, and none ended a process inside a copy and
@@ -258,15 +284,17 @@ owed ahead of the first deployment's ticket and is no part of this one.
 5. **The evidence.** The edited case shows the write by the log's modification time, and the new case the order,
    the write lock at the log's sync and the count of bytes written by the recorded calls, which no case ties to
    their offsets; neither can show what the device holds. The proof cases and the sweep model the page
-   cache, and they check each acknowledged append by its key at its returned position, with the acknowledged
-   position read from the image, and compare no payload; the runs on XFS used a failing device and cut no power.
+   cache, and they check what "The evidence" states for each store, the spool's appends by key and position alone;
+   the runs on XFS used a failing device and cut no power.
    A log that holds the frames of two failed appends, and a writer that reaches the file during the write, ran in
    no row of the harness; the write lock orders the last.
 6. **The step's other limits** stand as entry 278 states them, and the engine's restart window stands as
    `295-the-engine-s-restart-of-the-log-leaves-a-window.md` states it.
 7. **An emptied log whose sync failed beside a shared holder**, as the section above states.
 8. **A file-size limit below the log's frames.** On Linux a write at or past the process's file-size limit
-   (`RLIMIT_FSIZE`) raises `SIGXFSZ`, even where it writes bytes the file already holds, so an opener whose limit
-   lies below the end of the log's counted frames and above the file's length ends at the second write, where
-   entry 278's step returned a handle. No code of the workspace sets such a limit; the engine's own writes of the
-   log and of the file meet the same signal at the same limit.
+   (`RLIMIT_FSIZE`) raises `SIGXFSZ`, even where it writes bytes the file already holds. Under the signal's
+   default disposition an opener whose limit lies below the end of the counted frames that the write reaches ends
+   at the second write; with the signal ignored the write answers `EFBIG`, and the step `Failed` at "sync the
+   spool's log". Entry 278's step returned a handle there where the file's extent after the copy stayed below the
+   limit. No code of the workspace sets such a limit; the engine's own writes of the log and of the file meet the
+   same signal at the same limit.
