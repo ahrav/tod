@@ -882,7 +882,24 @@ fn halt_spool<'scope, 'env>(
     shape: Shape,
     halt: Duration,
 ) -> (usize, std::thread::ScopedJoinHandle<'scope, String>) {
-    let name = std::env::var(crate::halt::HALT_SPOOL).unwrap_or_else(|_| SPOOL.to_owned());
+    let name = match std::env::var(crate::halt::HALT_SPOOL) {
+        Ok(name) if name == "stranded" => {
+            let unread = |name: &&String| {
+                let spool = IntakeSpool::open(&root.join(name.as_str()));
+                spool.is_ok_and(|spool| {
+                    sources().iter().any(|source| {
+                        let (acked, last) = (spool.acked(source), spool.last(source));
+                        !matches!((acked, last), (Ok(acked), Ok(last)) if acked == last)
+                    })
+                })
+            };
+            let names = chain(root);
+            let held = names.iter().find(unread);
+            held.cloned().unwrap_or_else(|| SPOOL.to_owned())
+        }
+        Ok(name) => name,
+        Err(_) => SPOOL.to_owned(),
+    };
     let primer = crate::halt::prime(&root.join(&name));
     let pin = crate::halt::hold(root, shape, &name);
     drop(primer);
@@ -891,7 +908,7 @@ fn halt_spool<'scope, 'env>(
     let reader = scope.spawn(move || {
         std::thread::sleep(halt / 2);
         let told = format!(
-            "at half time: spools acked/last {}; {}",
+            "the reader stood in {name}; at half time: spools acked/last {}; {}",
             spools_of(root, &sources()),
             crate::operator(root, "status", None)
         );
