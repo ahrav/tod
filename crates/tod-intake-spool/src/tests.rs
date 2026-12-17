@@ -9105,7 +9105,7 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         let sync = recording(&calls, &dir);
         let refused = IntakeSpool::enter(&dir, started, hold, &sync);
         let busy = OpenError::Failed {
-            step: super::EMPTY,
+            step: "empty the spool's log",
             code: 5,
         };
         assert_eq!(refused.map(drop), Err(busy), "{leg}: the busy answer");
@@ -9294,7 +9294,7 @@ fn a_denied_checkpoint_refuses_the_open_at_the_step_and_copies_no_frame() {
     let sync = recording(&calls, &dir);
     let refused = IntakeSpool::enter(&dir, counting(&count, true), hold, &sync);
     let denied = OpenError::Failed {
-        step: super::EMPTY,
+        step: "empty the spool's log",
         code: 23,
     };
     assert_eq!(
@@ -9368,7 +9368,7 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             continue;
         }
         let failed = OpenError::Failed {
-            step: super::LOG_SYNC,
+            step: "sync the spool's log",
             code: 5,
         };
         assert_eq!(
@@ -9928,7 +9928,7 @@ fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
     if denied.get() {
         std::fs::set_permissions(&log, mode).expect("restore the log's mode");
         let failed = OpenError::Failed {
-            step: super::LOG_SYNC,
+            step: "sync the spool's log",
             code: 13,
         };
         let length = u64::try_from(before.1.len()).expect("a length");
