@@ -445,9 +445,13 @@ mod tests {
     #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
     #[test]
     fn a_standing_directory_with_a_bit_for_a_group_or_others_is_refused_and_kept() {
-        let rows = [(0o750, None), (0o705, None), (0o755, None), (0o055, None)];
-        let kept = [(0o700, Some(0o700)), (0o500, Some(0o700))];
-        for (standing, made) in rows.into_iter().chain(kept) {
+        let rows = [
+            (0o750, false),
+            (0o705, false),
+            (0o755, false),
+            (0o055, false),
+        ];
+        for (standing, kept) in rows.into_iter().chain([(0o700, true), (0o500, true)]) {
             let case = scratch("opened");
             let dir = case.path().join("var");
             DirBuilder::new()
@@ -457,9 +461,13 @@ mod tests {
             fs::set_permissions(&dir, Permissions::from_mode(standing)).expect("a mode");
             let uid = super::run_user().expect("the run's user");
             let answer = super::make_owned_dir(&dir, uid).map_err(|error| error.kind());
-            let refused = made.map_or(Err(ErrorKind::PermissionDenied), |_| Ok(()));
-            assert_eq!(answer, refused, "{standing:o}");
-            assert_eq!(mode(&dir), made.unwrap_or(standing), "{standing:o}");
+            let refused = (!kept).then_some(ErrorKind::PermissionDenied);
+            assert_eq!(answer.err(), refused, "{standing:o}");
+            assert_eq!(
+                mode(&dir),
+                if kept { 0o700 } else { standing },
+                "{standing:o}"
+            );
             fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
             case.remove(&[], &[dir, case.path().to_path_buf()])
                 .expect("the case's names are removed");

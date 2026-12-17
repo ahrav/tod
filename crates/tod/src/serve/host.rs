@@ -67,6 +67,6 @@ pub fn mask(status: &str) -> Option<u32> {
         .lines()
         .find_map(|line| line.strip_prefix("Umask:"))?
         .trim();
-    let octal = !value.is_empty() && value.bytes().all(|digit| matches!(digit, b'0'..=b'7'));
+    let octal = value.bytes().all(|digit| matches!(digit, b'0'..=b'7'));
     octal.then(|| u32::from_str_radix(value, 8).ok()).flatten()
 }

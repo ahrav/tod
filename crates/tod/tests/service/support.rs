@@ -185,18 +185,10 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
     }
 }
 
-fn on_xfs(_: &Path) -> Option<String> {
-    Some(XFS.to_owned())
-}
-
-fn mask_0022() -> Option<u32> {
-    Some(0o022)
-}
-
 pub fn fns() -> HostFns {
     HostFns {
-        file_system: on_xfs,
-        umask: mask_0022,
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
         sync: fs::File::sync_all,
     }
 }

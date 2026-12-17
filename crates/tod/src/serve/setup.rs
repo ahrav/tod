@@ -64,10 +64,8 @@ pub fn set_up(
 }
 
 fn on_xfs(fns: HostFns, dir: &Path, reason: Reason) -> Result<(), Reason> {
-    (fns.file_system)(dir)
-        .filter(|kind| kind == XFS)
-        .map(drop)
-        .ok_or(reason)
+    let kind = (fns.file_system)(dir);
+    (kind.as_deref() == Some(XFS)).then_some(()).ok_or(reason)
 }
 
 fn build(
@@ -139,17 +137,13 @@ fn private(path: &Path, dir: bool, uid: u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|found| kind(&found) && owned(found))
 }
 
-fn compartments(blobs: &Path, uid: u32) -> io::Result<bool> {
-    for entry in fs::read_dir(blobs)? {
-        let entry = entry?;
-        if tod_blob_fs::is_compartment_file(&entry.file_name()) {
-            let found = fs::symlink_metadata(entry.path())?;
-            if !found.is_file() || found.uid() != uid {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
+fn compartments(blobs: &Path, uid: u32) -> bool {
+    let judged = |entry: fs::DirEntry| {
+        let found = fs::symlink_metadata(entry.path());
+        !tod_blob_fs::is_compartment_file(&entry.file_name())
+            || found.is_ok_and(|found| found.is_file() && found.uid() == uid)
+    };
+    fs::read_dir(blobs).is_ok_and(|mut listing| listing.all(|entry| entry.is_ok_and(judged)))
 }
 
 fn register(
@@ -194,15 +188,6 @@ fn open(layout: &Layout, store_clock: &HostClock, fns: HostFns) -> Result<Opened
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(|_| Reason::Stores)?;
     let data = layout.data();
-    for (dir, reason) in [
-        (data.to_path_buf(), Reason::Stores),
-        (data.join(RECORDS), Reason::Stores),
-        (data.join(BLOBS), Reason::Stores),
-        (data.join(SPOOL), Reason::Spool),
-    ] {
-        on_xfs(fns, &dir, reason)?;
-    }
-    let uid = stores::run_user().map_err(|_| Reason::Stores)?;
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
     let spool_main = spool.join(tod_intake_spool::FILE_NAME);
@@ -215,6 +200,10 @@ fn open(layout: &Layout, store_clock: &HostClock, fns: HostFns) -> Result<Opened
         (spool_main, false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
+    for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
+        on_xfs(fns, path, *reason)?;
+    }
+    let uid = stores::run_user().map_err(|_| Reason::Stores)?;
     if let Some((_, _, reason)) = parts
         .iter()
         .find(|(path, dir, _)| !private(path, *dir, uid))
@@ -229,7 +218,7 @@ fn open(layout: &Layout, store_clock: &HostClock, fns: HostFns) -> Result<Opened
     if fs::symlink_metadata(index).is_ok_and(|index| !index.is_file()) {
         return Err(Reason::Spool);
     }
-    if !compartments(&data.join(BLOBS), uid).unwrap_or(false) {
+    if !compartments(&data.join(BLOBS), uid) {
         return Err(Reason::Stores);
     }
     let opened = stores::open_on(data, store_clock.clone()).map_err(|_| Reason::Stores)?;
@@ -298,17 +287,12 @@ mod tests {
             fs::write(name, "x").expect("a file");
         }
         let uid = stores::run_user().expect("the run's user");
-        assert_eq!(compartments(&blobs, uid).ok(), Some(true));
-        assert_eq!(
-            compartments(&blobs, uid + 1).ok(),
-            Some(false),
-            "another owner"
-        );
+        assert!(compartments(&blobs, uid));
+        assert!(!compartments(&blobs, uid + 1), "another owner");
         fs::remove_file(&file).expect("the compartment's file is removed");
-        let marker_only = compartments(&blobs, uid + 1).ok();
-        assert_eq!(marker_only, Some(true), "the marker is not judged");
+        assert!(compartments(&blobs, uid + 1), "the marker is not judged");
         assert!(
-            compartments(&blobs.join("absent"), uid).is_err(),
+            !compartments(&blobs.join("absent"), uid),
             "a failed listing"
         );
         case.remove(&[marker], &[blobs, case.path().to_path_buf()])

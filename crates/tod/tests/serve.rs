@@ -3710,15 +3710,6 @@ mod the_set_ups_syncs_at_the_entry {
         (found.dev(), found.ino())
     }
 
-    fn reads(case: &Case) -> (String, Option<String>) {
-        let (status, reason) = support::status(&case.layout());
-        (status, reason.as_str().map(str::to_owned))
-    }
-
-    fn unhealthy(reason: &str) -> (String, Option<String>) {
-        ("unhealthy".to_owned(), Some(reason.to_owned()))
-    }
-
     fn names(dir: &Path) -> Vec<String> {
         support::listing(dir)
             .into_iter()
@@ -3743,7 +3734,11 @@ mod the_set_ups_syncs_at_the_entry {
             let case = Case::new("serve-sync-sink");
             let (status, calls) = start_failing(&case, at);
             assert_eq!(status, 1, "sync {at}");
-            assert_eq!(reads(&case), unhealthy("sink"), "sync {at}");
+            assert_eq!(
+                support::status(&case.layout()),
+                ("unhealthy".to_owned(), "sink".into()),
+                "sync {at}"
+            );
             let tod = case.layout().tod().to_path_buf();
             let left = names(&tod);
             let staging = left.iter().find(|name| name.starts_with("setup-"));
@@ -3769,7 +3764,11 @@ mod the_set_ups_syncs_at_the_entry {
         let layout = case.layout();
         let (status, calls) = start_failing(&case, 3);
         assert_eq!(status, 1, "a first start");
-        assert_eq!(reads(&case), unhealthy("stores"), "a first start");
+        assert_eq!(
+            support::status(&case.layout()),
+            ("unhealthy".to_owned(), "stores".into()),
+            "a first start"
+        );
         assert_eq!(
             names(layout.data()),
             ["blobs", "records", SINK, SPOOL],
@@ -3790,7 +3789,11 @@ mod the_set_ups_syncs_at_the_entry {
         let before = tree(layout.data());
         let (status, calls) = start_failing(&case, 1);
         assert_eq!(status, 1, "a standing root");
-        assert_eq!(reads(&case), unhealthy("stores"), "a standing root");
+        assert_eq!(
+            support::status(&case.layout()),
+            ("unhealthy".to_owned(), "stores".into()),
+            "a standing root"
+        );
         assert_eq!(
             calls,
             [identity(layout.tod())],

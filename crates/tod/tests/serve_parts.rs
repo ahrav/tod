@@ -143,34 +143,16 @@ fn no_stops() -> Stops {
     Arc::new(|_| {})
 }
 
-fn on_xfs(_: &Path) -> Option<String> {
-    Some(XFS.to_owned())
-}
-
-fn mask_0022() -> Option<u32> {
-    Some(0o022)
-}
-
 fn fns() -> HostFns {
     HostFns {
-        file_system: on_xfs,
-        umask: mask_0022,
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
         sync: fs::File::sync_all,
     }
 }
 
 fn set_up_at(case: &Case, store: u64, stops: &Stops) -> Result<Opened, Reason> {
-    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
-    let entropy = case.entropy();
-    let publish = BTreeSet::new();
-    setup::set_up(
-        &case.layout(),
-        &store_clock(store),
-        &publish,
-        (&clock, &entropy),
-        stops,
-        fns(),
-    )
+    set_up_with(case, store, fns(), stops)
 }
 
 fn seeded(seed: u64) -> (u128, u128) {
@@ -197,26 +179,18 @@ fn set_up(case: &Case, stops: &Stops) -> Result<Opened, Reason> {
     set_up_at(case, START, stops)
 }
 
-fn set_up_with(case: &Case, fns: HostFns, stops: &Stops) -> Result<Opened, Reason> {
+fn set_up_with(case: &Case, store: u64, fns: HostFns, stops: &Stops) -> Result<Opened, Reason> {
     let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
     let entropy = case.entropy();
     let publish = BTreeSet::new();
-    let store = store_clock(START);
     setup::set_up(
         &case.layout(),
-        &store,
+        &store_clock(store),
         &publish,
         (&clock, &entropy),
         stops,
         fns,
     )
-}
-
-#[cfg(target_os = "linux")]
-fn held_under(dir: &Path) -> usize {
-    let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
-    let targets = table.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
-    targets.filter(|target| target.starts_with(dir)).count()
 }
 
 fn listing(dir: &Path) -> Vec<(String, u64)> {
@@ -1358,7 +1332,7 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[cfg(target_os = "linux")]
-    fn under(dir: &Path) -> usize {
+    pub(super) fn under(dir: &Path) -> usize {
         let gone = |kind: std::io::ErrorKind| kind == std::io::ErrorKind::NotFound;
         let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
         let mut count = 0;
@@ -2587,8 +2561,12 @@ mod the_host_reads {
                 None,
                 "no line of the device",
             ),
-            (ours(" xfs /dev/nvme0n1p1 rw"), None, "no separator"),
-            (ours(" - "), None, "no type behind the separator"),
+            (format!("{xfs}\n{}", ours(" xfs rw")), None, "no separator"),
+            (
+                format!("{xfs}\n{}", ours(" - ")),
+                None,
+                "no type behind the separator",
+            ),
             (format!("{xfs}\n{bind}"), Some("xfs"), "two lines, one type"),
             (
                 format!("{xfs}\n{}", ours(" - ext4 x rw")),
@@ -2671,7 +2649,7 @@ mod the_mask_at_the_set_up {
             umask: answered,
             ..fns()
         };
-        set_up_with(case, fns, &no_stops())
+        set_up_with(case, START, fns, &no_stops())
     }
 
     #[test]
@@ -2718,7 +2696,8 @@ mod the_file_system_at_the_set_up {
 
     fn asked(dir: &Path) -> Option<String> {
         let tod = dir.ancestors().find(|above| above.ends_with("var/tod"));
-        let held = held_under(tod.expect("a directory under var/tod"));
+        let held =
+            sv_05_setup_acts_by_what_it_finds::under(tod.expect("a directory under var/tod"));
         ASKS.with_borrow_mut(|asks| asks.push((dir.to_path_buf(), held)));
         ANSWER.with_borrow(|answer| match answer {
             Some((at, answer)) if at == dir => answer.map(str::to_owned),
@@ -2738,15 +2717,19 @@ mod the_file_system_at_the_set_up {
             file_system: asked,
             ..fns()
         };
-        let set_up = set_up_with(case, fns, &no_stops());
+        let set_up = set_up_with(case, START, fns, &no_stops());
         ANSWER.set(None);
         (set_up, ASKS.take())
     }
 
     fn dirs(case: &Case) -> [PathBuf; 4] {
         let data = case.data();
-        let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
-        [data, parts[0].clone(), parts[1].clone(), parts[2].clone()]
+        [
+            data.clone(),
+            data.join("records"),
+            data.join("blobs"),
+            data.join("spool"),
+        ]
     }
 
     fn unheld(dirs: &[PathBuf]) -> Asked {
@@ -2771,7 +2754,7 @@ mod the_file_system_at_the_set_up {
             let first = [&[case.tod()][..], &dirs(&case)[..]].concat();
             assert_eq!(asks, unheld(&first), "a first start asks five times");
             assert!(
-                held_under(&case.tod()) > 0,
+                sv_05_setup_acts_by_what_it_finds::under(&case.tod()) > 0,
                 "the opened parts hold descriptors"
             );
             drop(opened);
@@ -2866,7 +2849,7 @@ mod the_set_ups_syncs {
 
     fn logged(file: &fs::File) -> std::io::Result<()> {
         let found = file.metadata()?;
-        let held = DATA.with_borrow(|data| held_under(data));
+        let held = DATA.with_borrow(|data| sv_05_setup_acts_by_what_it_finds::under(data));
         let seen = Seen::Synced((found.dev(), found.ino()), held);
         SEEN.with_borrow_mut(|log| log.push(seen));
         file.sync_all()
@@ -2895,7 +2878,7 @@ mod the_set_ups_syncs {
             sync: logged,
             ..fns()
         };
-        let opened = set_up_with(case, fns, &stops).expect("the set-up builds or opens");
+        let opened = set_up_with(case, START, fns, &stops).expect("the set-up builds or opens");
         (opened, SEEN.take())
     }
 
@@ -2921,7 +2904,7 @@ mod the_set_ups_syncs {
         ];
         assert_eq!(seen, expected);
         assert!(
-            held_under(&data) > 0,
+            sv_05_setup_acts_by_what_it_finds::under(&data) > 0,
             "the control: the opened parts hold descriptors under data"
         );
         drop(opened);

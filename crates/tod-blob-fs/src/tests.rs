@@ -2867,8 +2867,6 @@ fn a_file_past_the_page_limb_is_refused_at_admission() {
     dir.finish();
 }
 
-/// The root's syncs of `create` and of a compartment's first put, reached through the private bodies with
-/// recording or failing functions, or a socket in place of the kept handle.
 #[test]
 fn the_name_of_a_compartments_file_is_taken_and_an_engine_files_name_beside_it_is_not() {
     let dir = fresh("the_name_of_a_compartments_file");
@@ -2889,6 +2887,8 @@ fn the_name_of_a_compartments_file_is_taken_and_an_engine_files_name_beside_it_i
     dir.finish();
 }
 
+/// The root's syncs of `create` and of a compartment's first put, reached through the private bodies with
+/// recording or failing functions, or a socket in place of the kept handle.
 mod directory_sync {
     use std::cell::RefCell;
     use std::fs::{self, File};
