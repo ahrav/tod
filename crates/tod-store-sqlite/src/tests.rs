@@ -4748,7 +4748,7 @@ mod directory_sync {
             connection
                 .progress_handler(1, Some(emptied))
                 .expect("install the progress handler");
-            let syncs = Syncs::new(&dir, true);
+            let syncs = Syncs::new(&dir, Some("log"));
             let answer = body(&dir, Some(connection), &syncs).map(drop);
             assert!(
                 fired.load(Ordering::SeqCst) > 0,
@@ -4766,7 +4766,7 @@ mod directory_sync {
                 "no directory sync follows"
             );
             assert_eq!(len(&dir), Some(0), "the refusal kept the emptied log");
-            let syncs = Syncs::new(&dir, false);
+            let syncs = Syncs::new(&dir, None);
             let store = body(&dir, Some(connect(&dir)), &syncs).expect("the retry");
             assert_eq!(
                 syncs.calls(),
@@ -4792,7 +4792,7 @@ mod directory_sync {
             connection
                 .progress_handler(1, Some(once))
                 .expect("install the progress handler");
-            let syncs = Syncs::new(&dir, false);
+            let syncs = Syncs::new(&dir, None);
             let answer = body(&dir, Some(connection), &syncs).map(drop);
             assert_eq!(
                 answer,
@@ -4801,8 +4801,8 @@ mod directory_sync {
             );
             assert_eq!(
                 syncs.calls(),
-                [("log", Some(0))],
-                "the emptied log is synced before the refusal"
+                [("log", Some(0)), ("log", Some(0))],
+                "the emptied log is synced before the refusal, and before the cleanup removes it"
             );
             let store =
                 SqliteStore::from_connection(connect(&dir), clock()).expect("the call again");
