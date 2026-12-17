@@ -1094,19 +1094,20 @@ fn passes_a_send_mark_of_another_owner(expected: bool) {
 /// behind it, with the worker of slot 0.
 type Forged = ([(Option<WorkerId>, FencingToken); 2], Option<WorkerId>);
 
-/// `registering(&[2])` with a watch that records every commit from the first read of slot 1's nested claim
-/// on. With `forged`, the watch makes one commit through slot 1's wrapped record store behind that read, inside
-/// the claim's mark: the stored task again with its token raised, its expiry one lease term past the store's
-/// time and its holder as stored. The kernel's claim behind it meets the changed version and then a live lease
-/// of the stored holder.
+/// Runs `registering(&[2])`. Its watch records every commit after slot 1's nested claim reads its task; the
+/// claim reads the store's scope row first and the task second. When `forged` is true, the watch commits the
+/// task once through slot 1's wrapped record store after that read, within the claim's mark. The put raises
+/// the token, sets the expiry one lease term past the store's time and keeps the stored holder. The kernel's
+/// claim meets a task version conflict, then reads the stored holder's live lease on retry.
 fn taken_over(forged: bool) -> (Scenario, Hooks, Commits, Arc<Mutex<Option<Forged>>>) {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
     use tod_core::records::Timestamp;
+    const TASK_READ: u32 = 1;
     let (mut hooks, cell) = run_handle();
     let commits: Commits = Arc::default();
     let stored: Arc<Mutex<Option<Forged>>> = Arc::default();
     let (sink, seen) = (Arc::clone(&commits), Arc::clone(&stored));
-    let entered = AtomicBool::new(false);
+    let reads = AtomicU32::new(0);
     hooks.watch = Some(Box::new(move |slot, call, outcome, stack| {
         let run = hold(&cell, "run").upgrade().unwrap();
         let claiming = match run.core().flights.get(&slot).map(|f| &f.mark.verb) {
@@ -1114,9 +1115,9 @@ fn taken_over(forged: bool) -> (Scenario, Hooks, Commits, Arc<Mutex<Option<Forge
             _ => None,
         };
         let read = claiming.filter(|_| call.method == Method::Get);
-        let first = read.filter(|_| !entered.swap(true, Ordering::Relaxed));
+        let first = read.filter(|_| reads.fetch_add(1, Ordering::Relaxed) == TASK_READ);
         if let Keys::Puts(puts) = &call.keys
-            && entered.load(Ordering::Relaxed)
+            && reads.load(Ordering::Relaxed) > TASK_READ
         {
             let commit = (slot, outcome.clone(), stack.to_vec(), puts.clone());
             hold(&sink, "commits").push(commit);
