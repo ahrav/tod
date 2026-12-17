@@ -5147,10 +5147,15 @@ mod directory_sync {
         #[test]
         fn a_refused_read_of_the_timeout_or_statement_refuses_the_step_and_keeps_the_bytes() {
             let legs: [(&str, &[&str]); 2] = [
-                ("busy_timeout", &["busy_timeout"]),
+                ("busy_timeout", &["wal_checkpoint = noop", "busy_timeout"]),
                 (
                     "wal_checkpoint",
-                    &["busy_timeout", "wal_checkpoint", "busy_timeout"],
+                    &[
+                        "wal_checkpoint = noop",
+                        "busy_timeout",
+                        "wal_checkpoint",
+                        "busy_timeout",
+                    ],
                 ),
             ];
             for (name, runs) in legs {
