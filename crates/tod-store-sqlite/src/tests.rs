@@ -6015,6 +6015,11 @@ mod directory_sync {
                 shorter,
                 "the pass beside a log of exactly the bound emptied the log; {leg}"
             );
+            let behind = len(dir);
+            assert!(
+                behind < Some(64 << 10),
+                "the log behind the commit at the bound is shorter than 64 KiB: {behind:?}; {leg}"
+            );
             for draw in [draw + 1, draw + 2] {
                 assert!(holds(store, draw), "the handle reads record {draw}; {leg}");
             }
