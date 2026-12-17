@@ -92,11 +92,19 @@ age reads low by up to the step's size; a hold over every sample gives an age of
 the directory left. No check compares the age with the elapsed time of the run. The case
 `runs_that_end_at_their_deadline_over_a_drained_intake_read_stalled_at_the_bound` holds the streak: its runner
 moves the store's clock past each run's deadline at the run's start, so each run takes three steps, a claim, a
-start and an end at the deadline. The take-in of step 13 is the last that moves the cursor, the load prints
-`stalled` after 64 further steps, and the case counts 26 runs started and 26 tasks `Running`, which the bounds
-64 and 65 give and no other. Under the count by `Stepped::idle` the same case starts 2,400 runs, eight for
-each task. No case holds a take-in of duplicates alone. The cases of the pause and of a store row that stays
-unread hold the words `stalled` and `workload`.
+start and an end at the deadline. The take-in of step 13 is the last that moves the cursor, and the load prints
+`stalled` after 64 further steps. The case reads the load's steps from the record store's calls, the read of
+the cursor, of the pending summary and of the clock that follow each step, and holds 77 of them, with 26 runs
+started and 26 tasks `Running`; a bound of 63 or of 65 gives 76 or 78. Under the count by `Stepped::idle` the
+same case starts 2,400 runs, eight for each task. No case holds a take-in of duplicates alone. The cases of the
+pause and of a store row that stays unread hold the words `stalled` and `workload`. The cases
+`a_scan_that_answers_299_events_or_one_event_pending_prints_no_runs` and
+`a_scan_that_answers_299_tasks_or_one_task_running_prints_no_runs` hold the store's counts: over a record store
+that answers a scan with one row taken away or with one row in another state, a load whose 300 runs finished
+over a drained spool prints `stalled`. The case
+`a_root_whose_store_holds_an_event_or_a_task_behind_an_unmoved_cursor_takes_no_append` holds the scans of the
+admission: a set-up root with one planted event, or one planted task, is refused at the scan that answers the
+row.
 
 Each figure holds for one run of its workload on the host and the disk the command runs on. `concurrent`'s figures
 hold for one worker in one process over a spool that holds the 300 arrivals before the first step; its age counts

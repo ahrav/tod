@@ -17,7 +17,10 @@ no link, owned by the run's user or by user 0, and writable by a group or by oth
 set. A parent chain that fails the rule, a parent of mode 0777 with no sticky bit among them, makes nothing and
 reads `directory`. It then makes `<parent>/tod-<process id>-<nanoseconds since the Unix epoch>` with mode 0700
 by `DirBuilder::create`, which fails where the name exists, so it adopts no directory that another process or an
-earlier run left at the name, and reads the new name with no link followed. A new directory that the run's user
+earlier run left at the name, and reads the new name with no link followed. The create and the checks behind it
+stand in the private function `load::made`, which takes the path that `within` names; the unit case
+`a_name_that_stands_is_refused_and_keeps_its_entry` calls it twice on one name and reads `AlreadyExists`, with the
+directory's mode and entry as they stood. A new directory that the run's user
 does not own is refused with `PermissionDenied` and stays. A new directory whose mode holds a bit for the group or
 for others is removed by name, and the call then returns `PermissionDenied`, or the removal's own error where the
 removal fails and the entry stays; a load reads `directory` in both cases.
