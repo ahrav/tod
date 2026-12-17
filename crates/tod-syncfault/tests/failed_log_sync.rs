@@ -444,7 +444,6 @@ macro_rules! scenario {
             $store,
             $put,
             $span,
-            #[ignore = "fails on main at 7ef16143: open admits a log that the device never received"]
         );
     };
     ($name:ident, $images:ident, $store:literal, $put:literal, $span:ident, $(#[$clean:meta])*) => {
@@ -544,21 +543,24 @@ scenario!(
     inside_the_copy,
     "records-closer",
     "m7",
-    Call
+    Call,
+    #[ignore = "fails on main at 7ba25e41: the first-use step copies a log that the device never received"]
 );
 scenario!(
     spool_opens_inside_the_next_handles_copy,
     inside_the_copy,
     "spool-closer",
     "b7",
-    Rest
+    Rest,
+    #[ignore = "fails on main at 7ba25e41: the first-use step copies a log that the device never received"]
 );
 scenario!(
     blob_store_keeps_its_puts_inside_the_next_handles_copy,
     inside_the_copy,
     "blobs-closer",
     "c1:p6",
-    Call
+    Call,
+    #[ignore = "fails on main at 7ba25e41: the first-use step copies a log that the device never received"]
 );
 scenario!(
     record_store_keeps_the_puts_behind_a_reopen_in_one_process,
@@ -566,7 +568,6 @@ scenario!(
     "records-serve",
     "m7",
     RestThenReopen,
-    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
 );
 scenario!(
     record_store_opens_behind_a_reopen_and_an_automatic_checkpoint,
@@ -574,7 +575,6 @@ scenario!(
     "records-servelong",
     "m7",
     RestThenReopen,
-    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
 );
 scenario!(
     record_store_keeps_the_puts_behind_a_reopen_whose_close_passed,
@@ -596,7 +596,6 @@ scenario!(
     "spool-serve",
     "b7",
     RestThenReopen,
-    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
 );
 scenario!(
     spool_keeps_the_puts_beside_a_kept_faulted_handle,
@@ -647,7 +646,6 @@ scenario!(
     "records-prefix",
     "m7",
     RestThenClose,
-    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
 );
 scenario!(
     record_store_keeps_the_next_starts_puts_behind_a_close_that_passed,
@@ -662,7 +660,6 @@ scenario!(
     "spool-closer",
     "b7",
     RestThenClose,
-    #[ignore = "fails on main at 1b656ea3: open admits a log that a failed close left"]
 );
 scenario!(
     spool_keeps_the_next_starts_puts_behind_a_close_that_passed,
@@ -714,7 +711,6 @@ scenario!(
     "records-retry",
     "m7",
     Call,
-    #[ignore = "fails on main at 1b656ea3: open admits a log that the device never received"]
 );
 scenario!(
     spool_keeps_an_append_that_the_next_start_repeats,
@@ -722,7 +718,6 @@ scenario!(
     "spool-retry",
     "b7",
     Rest,
-    #[ignore = "fails on main at 1b656ea3: open admits a log that the device never received"]
 );
 scenario!(
     blob_store_keeps_a_payload_that_the_next_start_finds_present,

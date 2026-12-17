@@ -222,7 +222,6 @@ fn later_appends_are_taken_in_where_the_failed_sync_leaves_its_pages_dirty() {
 }
 
 #[test]
-#[ignore = "fails on main at ac1e22d0: the cursor stands past the spool's last position"]
 fn later_appends_are_taken_in_where_the_failed_sync_leaves_its_pages_clean() {
     behind_a_failed_log_sync(Pages::Clean, false, "spool.db-wal");
 }
@@ -233,7 +232,6 @@ fn later_appends_are_taken_in_where_the_host_replaces_a_spool_behind_a_cursor() 
 }
 
 #[test]
-#[ignore = "fails on main at ac1e22d0: the record store lost events whose deliveries the spool deleted"]
 fn deliveries_taken_in_stay_where_the_record_stores_failed_sync_leaves_its_pages_clean() {
     behind_a_failed_log_sync(Pages::Clean, false, "store.db-wal");
 }

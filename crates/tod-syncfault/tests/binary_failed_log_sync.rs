@@ -585,9 +585,7 @@ scenario!(
     "status",
     "status",
     Rest,
-    Behind,
-    ignore =
-        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+    Behind
 );
 scenario!(
     pause_behind_a_device_failed_to_its_end,
@@ -614,9 +612,7 @@ scenario!(
     "cancel",
     "status",
     Rest,
-    Behind,
-    ignore =
-        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+    Behind
 );
 scenario!(
     cancel_again_behind_a_device_failed_to_its_end,
@@ -625,9 +621,7 @@ scenario!(
     "cancel",
     "cancel",
     Rest,
-    Behind,
-    ignore =
-        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+    Behind
 );
 scenario!(
     status_inside_the_next_status,
@@ -667,9 +661,7 @@ scenario!(
     "pause",
     "status",
     Rest,
-    Behind,
-    ignore =
-        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+    Behind
 );
 scenario!(
     resume_behind_a_pause_whose_close_failed,
@@ -678,7 +670,5 @@ scenario!(
     "resume",
     "status",
     Rest,
-    Behind,
-    ignore =
-        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+    Behind
 );

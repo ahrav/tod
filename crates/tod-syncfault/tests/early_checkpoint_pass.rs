@@ -259,24 +259,24 @@ macro_rules! losing {
     };
 }
 
-losing!(record_store_beside_a_stopped_reader, "records-reader");
+schedule!(record_store_beside_a_stopped_reader, "records-reader");
 losing!(record_store_beside_a_peer_that_commits, "records-writer");
 losing!(
     record_store_beside_a_peer_past_its_first_put,
     "records-warm"
 );
-losing!(record_store_beside_a_reading_process, "records-process");
+schedule!(record_store_beside_a_reading_process, "records-process");
 losing!(record_store_beside_a_committing_process, "records-pwriter");
 losing!(
     record_store_rewrites_beside_a_peer_that_commits,
     "records-inplace"
 );
 schedule!(record_store_rewrites_straight_through, "records-inplain");
-losing!(
+schedule!(
     record_store_rewrites_beside_a_stopped_reader,
     "records-inreader"
 );
-losing!(
+schedule!(
     record_store_rewrites_beside_a_reading_process,
     "records-inprocess"
 );
