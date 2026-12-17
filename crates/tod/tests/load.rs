@@ -342,6 +342,13 @@ mod ld_3_one_line_and_status {
             assert!(number.is_finite() && number > 0.0, "{name}: {line}");
         }
         assert!(value.get("error").is_none(), "{line}");
+        if load == Load::Concurrent {
+            assert_eq!(
+                figures["runs"].as_u64(),
+                Some(300),
+                "one finished run for each of the 300 arrivals: {line}"
+            );
+        }
         let after = (support::listing(&parent), support::listing(&cwd));
         assert_eq!(after, before, "the load's directory is gone: {line}");
         case.finish();
@@ -376,6 +383,35 @@ mod ld_3_one_line_and_status {
             [],
             "the footprint removed its run"
         );
+        case.finish();
+    }
+
+    #[test]
+    fn growth_over_a_prefix_makes_its_stores_ahead_of_its_reading() {
+        let case = Fixture::new("load-growth-stores");
+        let mut long = case.dir(&"l".repeat(200), 0o700);
+        for name in ["o".repeat(200), "n".repeat(200)] {
+            long = case.keep(&long.join(name), true);
+            fs::create_dir(&long).expect("a long name");
+            fs::set_permissions(&long, Permissions::from_mode(0o700)).expect("the mode is set");
+        }
+        let figures = load::growth(&long, 90);
+        assert_eq!(
+            figures,
+            Err(Word::Workload),
+            "a store path past the record store's bound fails the footprint ahead of its reading"
+        );
+        assert_eq!(
+            load::line(Load::Growth, &figures),
+            r#"{"v":1,"load":"growth","figures":{},"error":"workload"}"#
+        );
+        let left = support::listing(&long);
+        let [(run, _)] = &left[..] else {
+            panic!("the footprint's run directory stays with the store it made: {left:?}")
+        };
+        assert!(run.starts_with("growth-0-"), "{run}");
+        let records = case.keep(&case.keep(&long.join(run), true).join(RECORDS), true);
+        case.engine(&records.join(tod_store_sqlite::FILE_NAME));
         case.finish();
     }
 
@@ -647,6 +683,7 @@ mod ld_3_one_line_and_status {
             fs::create_dir(&long).expect("a long name");
         }
         fs::set_permissions(&long, Permissions::from_mode(0o1777)).expect("the mode is set");
+        let mut roots: Vec<String> = Vec::new();
         for load in [Load::Recovery, Load::Burst] {
             let output = binary(
                 &words(&["load", load.name(), "--json"]),
@@ -663,7 +700,21 @@ mod ld_3_one_line_and_status {
                 format!(r#"{{"v":1,"load":"{name}","figures":{{}},"error":"workload"}}"#),
                 "a store path past the record store's bound fails the workload"
             );
+            let left = support::listing(&long).into_iter();
+            let left: Vec<String> = left.map(|(root, _)| root).collect();
+            let new: Vec<&String> = left.iter().filter(|root| !roots.contains(root)).collect();
+            let [root] = new[..] else {
+                panic!("the failed {name} load leaves one directory of its own: {left:?}")
+            };
+            assert_eq!(left.len(), roots.len() + 1, "{name}: {left:?}");
+            assert_eq!(mode(&long.join(root)), 0o700, "{name}: {root}");
+            roots.push(root.clone());
         }
+        assert_eq!(
+            support::listing(&long.join(&roots[0])),
+            [],
+            "the recovery load's directory holds no entry"
+        );
         let left = support::listing(&long);
         assert_eq!(
             left.len(),
@@ -683,6 +734,10 @@ mod ld_3_one_line_and_status {
             )
         };
         assert!(name.starts_with("burst-0-"), "{name}");
+        assert!(
+            run.starts_with(long.join(&roots[1])),
+            "the burst driver's run stands in the burst load's directory: {run:?}"
+        );
         let spool = case.keep(&case.keep(run, true).join("spool"), true);
         case.engine(&spool.join(tod_intake_spool::FILE_NAME));
         case.keep(&spool.join(tod_intake_spool::LOCK_FILE), false);
@@ -921,6 +976,7 @@ mod ld_5_concurrent_ends_300_runs {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, PoisonError};
+    use tod::serve::run::{Wait, Woke};
     use tod::serve::setup::Opened;
     use tod::serve::wire::{self, Fixed};
     use tod_core::port_error::{PortError, PortErrorKind};
@@ -933,17 +989,31 @@ mod ld_5_concurrent_ends_300_runs {
     use tod_core::ports::runner::{RunPoll, Runner, Submitted};
     use tod_core::ports::wiring::Ports;
     use tod_core::records::{
-        ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key, Position,
-        SourceId, TaskId, TaskState,
+        Authority, ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key,
+        Position, SourceId, TaskId, TaskState,
     };
     use tod_core::run::RunReply;
     use tod_host_os::{OsClock, OsEntropy};
     use tod_intake_spool::IntakeSpool;
 
+    fn grants_no_publish(records: &dyn RecordStore) {
+        let scope = support::registered(records);
+        let row = records.get(&Key::Scope(scope)).expect("a read");
+        let Some(Record::Scope(row)) = row.map(Versioned::into_record) else {
+            panic!("the registered scope's row reads")
+        };
+        assert_eq!(
+            row.authority,
+            Authority::empty().with_read(CompartmentId::of(scope)),
+            "the load's set-up registers its scope with the empty publish set"
+        );
+    }
+
     fn set_up(case: &Fixture) -> support::StoreClock {
         let clock = support::StoreClock::at(START);
         let opened = load::set_up(case.root(), &clock.host()).expect("the service's set-up");
         case.stores(case.root(), &*opened.records);
+        grants_no_publish(&*opened.records);
         clock
     }
 
@@ -993,6 +1063,7 @@ mod ld_5_concurrent_ends_300_runs {
             assert_eq!(event.status, EventStatus::Handled);
             assert!(event.subjects.is_empty() && event.correlation_id.is_none());
         }
+        grants_no_publish(&records);
         drop(records);
         let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the spool opens");
         let last = spool
@@ -1095,6 +1166,82 @@ mod ld_5_concurrent_ends_300_runs {
         case.finish();
     }
 
+    /// The first jump ages the initial pending events; the second tests which timestamp supplies the age baseline.
+    struct Aging {
+        runner: Arc<dyn Runner>,
+        records: Arc<dyn RecordStore>,
+        clock: support::StoreClock,
+        jumps: [u64; 2],
+        seen: Mutex<Vec<u64>>,
+    }
+
+    impl Runner for Aging {
+        fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
+            let pending = self.records.pending_event_summary(&support::source());
+            let oldest = pending.expect("the pending summary reads").oldest();
+            let oldest = oldest.expect("the run's event is pending").as_millis();
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.len() < 2 && seen.last().is_none_or(|first| oldest > *first) {
+                self.clock.advance(self.jumps[seen.len()]);
+                seen.push(oldest);
+            }
+            drop(seen);
+            self.runner.submit(run, task)
+        }
+
+        fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
+            self.runner.poll(run, task)
+        }
+
+        fn answer(
+            &self,
+            run: CorrelationId,
+            task: TaskId,
+            seq: u64,
+            reply: RunReply,
+        ) -> Result<(), PortError> {
+            self.runner.answer(run, task, seq, reply)
+        }
+
+        fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
+            self.runner.stop(run, task)
+        }
+    }
+
+    #[test]
+    fn the_age_at_a_later_jump_counts_from_the_oldest_event_still_pending() {
+        let case = Fixture::new("load-later-jump");
+        let clock = support::StoreClock::at(START);
+        let opened = load::set_up(case.root(), &clock.host()).expect("the service's set-up");
+        case.stores(case.root(), &*opened.records);
+        let fixed = Fixed::default();
+        let runner = Arc::new(Aging {
+            runner: fixed.runner.clone(),
+            records: opened.records.clone(),
+            clock: clock.clone(),
+            jumps: [9_000, 21_250],
+            seen: Mutex::default(),
+        });
+        let figures = load::drive(&opened, host_ports(&opened, &fixed), runner.clone());
+        drop(opened);
+        let seen = runner.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            *seen,
+            [START, START + 9_000],
+            "the second jump finds each event of the first time handled and a later one pending"
+        );
+        drop(seen);
+        drop(runner);
+        assert_eq!(
+            figures,
+            Ok(vec![Figure::Value(21.25), Figure::Count(300)]),
+            "the first events are 9 seconds old at the first jump and handled ahead of the second, which \
+             finds the oldest pending event 21.25 seconds old"
+        );
+        support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
+    }
+
     #[test]
     fn the_load_holds_300_arrivals_a_bound_of_64_steps_and_the_kind_load_concurrent() {
         assert_eq!(
@@ -1178,6 +1325,15 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(spool.last(&support::source()), Ok(last), "no append");
         drop(spool);
         case.finish();
+    }
+
+    /// If the start-line writer holds the stdout lock, the wait returns `Woke::Done` only after the writer releases
+    /// the lock.
+    fn done_behind_the_start_line() -> Wait {
+        Box::new(|_| {
+            drop(std::io::stdout().lock());
+            Woke::Done
+        })
     }
 
     fn host_ports(opened: &Opened, fixed: &Fixed) -> Ports {
@@ -1481,7 +1637,7 @@ mod ld_5_concurrent_ends_300_runs {
             let case = Fixture::new("load-served");
             let clock = support::StoreClock::at(START);
             let serve = || {
-                let wait = support::done_at_first_wait();
+                let wait = done_behind_the_start_line();
                 let host = support::host(&clock, wait, support::no_stops());
                 tod::serve::entry(support::line(), case.root(), host)
             };
@@ -1623,7 +1779,7 @@ mod ld_5_concurrent_ends_300_runs {
         let donor = Fixture::new("load-donor");
         let clock = support::StoreClock::at(START);
         let serve = || {
-            let wait = support::done_at_first_wait();
+            let wait = done_behind_the_start_line();
             let host = support::host(&clock, wait, support::no_stops());
             tod::serve::entry(support::line(), donor.root(), host)
         };
@@ -1734,6 +1890,7 @@ mod ld_5_concurrent_ends_300_runs {
         let now = || tod_store_sqlite::system_clock().as_millis();
         let (run, opened) = load::open_on_host(case.root()).expect("the set-up");
         case.stores(&case.keep(run.path(), true), &*opened.records);
+        grants_no_publish(&*opened.records);
         let before = now();
         let read = opened.records.now().expect("the store's clock").as_millis();
         let after = now();
