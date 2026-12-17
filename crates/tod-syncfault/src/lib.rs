@@ -533,8 +533,10 @@ fn gate(fd: c_int, kind: &str) {
         let arm = config.shadow.join("hold.arm");
         let named = fs::read_to_string(&arm).unwrap_or_default();
         let mut fields = named.split_whitespace();
-        let thread = fields.next().and_then(|text| text.parse::<i64>().ok());
+        let thread = fields.next();
         let own = i64::from(unsafe { libc::gettid() });
+        let armed =
+            thread == Some("any") || thread.and_then(|text| text.parse::<i64>().ok()) == Some(own);
         let log = || {
             let name = descriptor_name(fd);
             name.ends_with("-wal") || name.ends_with("-journal") || name.ends_with("-shm")
@@ -545,7 +547,7 @@ fn gate(fd: c_int, kind: &str) {
             "rewrite" => descriptor_name(fd).ends_with("-wal"),
             _ => !log(),
         };
-        if thread == Some(own)
+        if armed
             && fields.next() == Some(kind)
             && matches!(config.fid_of_fd(fd), Some((_, false)))
             && fits()

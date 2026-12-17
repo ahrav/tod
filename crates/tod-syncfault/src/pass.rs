@@ -168,6 +168,21 @@ pub fn run(args: &[&str]) -> ExitCode {
             };
             line(&log, "O\tOK");
             mark("opened");
+            if let Some(peek) = std::env::var_os("PASS_PEEK").map(PathBuf::from) {
+                let reads = |label: &str| {
+                    let acked = acknowledged(&log);
+                    let absent = acked.iter().filter(|&&n| !store.present(n));
+                    line(&log, &format!("R\t{label}\tabsent={}", absent.count()));
+                };
+                reads("first");
+                let mut reached = peek.clone().into_os_string();
+                reached.push(".reached");
+                std::fs::write(reached, b"").expect("write the peek's file");
+                while !peek.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                reads("second");
+            }
             let gate = std::env::var_os("PASS_WAIT").map(PathBuf::from);
             let ahead = u64::from(gate.is_some()).min(count);
             let mut done = puts(&store, &log, from, ahead, spare());
