@@ -18,7 +18,8 @@
 //! A caller commits a record that names a payload hash only after `put` succeeds for that hash. A kill
 //! between the two commits can leave an unreferenced payload. Under [`Durability::Full`], on a local
 //! journaling filesystem whose file and directory syncs and device flushes are honoured, and on storage
-//! whose writes are powersafe, every committed record still names a stored payload after a power loss.
+//! whose writes are powersafe and that keeps a log's earlier bytes through an interrupted write of the same
+//! bytes, every committed record still names a stored payload after a power loss.
 //! The promise needs the path down to the root durable before the store is used: the caller makes durable
 //! the entries that name the root's parent and every directory above it, the ancestors it made, renamed or
 //! linked among them, and the root's own entry too where it installed a store and passes it to `open`,
@@ -243,7 +244,8 @@ struct Compartment {
     /// since it opened the compartment.
     synced: bool,
     /// Under `Durability::Full`, `close` holds the deferred checkpoint-on-close setting when admission finds a
-    /// nonempty WAL.
+    /// nonempty WAL. The first put restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
+    /// checkpoint.
     close: Option<bool>,
 }
 
