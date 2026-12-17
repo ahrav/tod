@@ -1,8 +1,7 @@
 //! `create` makes a new store directory containing `store.db`. `open` requires an existing store.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
-//! If `gate` finds a nonempty log, `open` and `from_connection` require a successful log sync before returning a
-//! handle.
+//! If the log holds bytes, `open` and `from_connection` empty it with one truncating checkpoint and require a successful sync of the emptied log before returning a handle.
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
