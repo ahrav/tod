@@ -1,5 +1,6 @@
 //! `tod` requires the feature closure seeded by `default` and the kept targets' `required-features` to be
-//! disjoint from the child-process runner's feature and crate names.
+//! disjoint from the child-process runner's feature and crate names, and the test `start` to be the one target
+//! whose `required-features` reach them.
 
 use std::collections::BTreeSet;
 
@@ -20,8 +21,13 @@ fn unquoted(text: &str) -> Option<String> {
     })
 }
 
-fn reached(manifest: &str, kept: &[&str]) -> Result<BTreeSet<String>, String> {
-    let unread = |line: &str| format!("an unread line: {line}");
+type Named = Vec<(String, Vec<String>)>;
+
+fn unread(line: &str) -> String {
+    format!("an unread line: {line}")
+}
+
+fn features(manifest: &str) -> Result<Named, String> {
     let section = manifest
         .split("\n[features]\n")
         .nth(1)
@@ -44,32 +50,42 @@ fn reached(manifest: &str, kept: &[&str]) -> Result<BTreeSet<String>, String> {
         };
         features.push((name, list(items).ok_or_else(|| unread(line))?));
     }
-    let named = |feature: &str| features.iter().find(|(name, _)| name == feature);
-    let mut open = named("default").ok_or("no default features")?.1.clone();
-    let tables = manifest
-        .split("[[")
-        .filter(|table| table.starts_with("bin]]") || table.starts_with("test]]"));
-    let mut found = 0;
-    for table in tables {
-        let name = table.lines().find_map(|line| line.strip_prefix("name ="));
-        let name = name.and_then(unquoted).ok_or_else(|| unread(table))?;
-        if !kept.contains(&name.as_str()) {
+    Ok(features)
+}
+
+/// A target table runs from its `[[bin]]`, `[[test]]`, `[[bench]]` or `[[example]]` line to the next line whose
+/// first non-whitespace character is `[`.
+fn targets(manifest: &str) -> Result<Named, String> {
+    let kinds = ["[[bin]]", "[[test]]", "[[bench]]", "[[example]]"];
+    let mut targets: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut inside = false;
+    for line in manifest.lines() {
+        let head = line.trim_start();
+        if head.starts_with('[') {
+            inside = kinds.iter().any(|kind| head.starts_with(kind));
+            if inside {
+                targets.push((None, Vec::new()));
+            }
             continue;
         }
-        found += 1;
-        for line in table
-            .lines()
-            .filter(|line| line.contains("required-features"))
-        {
-            let items = line
-                .strip_prefix("required-features =")
-                .ok_or_else(|| unread(line))?;
-            open.extend(list(items).ok_or_else(|| unread(line))?);
+        let Some((name, items)) = targets.last_mut().filter(|_| inside) else {
+            continue;
+        };
+        if let Some(text) = line.strip_prefix("name =").filter(|_| name.is_none()) {
+            *name = Some(unquoted(text).ok_or_else(|| unread(line))?);
+        } else if line.contains("required-features") {
+            let text = line.strip_prefix("required-features =");
+            let text = text.ok_or_else(|| unread(line))?;
+            items.extend(list(text).ok_or_else(|| unread(line))?);
         }
     }
-    if found != kept.len() {
-        return Err(format!("{found} of the {} kept tables", kept.len()));
-    }
+    let named = |(name, items): (Option<String>, _)| Some((name?, items));
+    let named: Option<Named> = targets.into_iter().map(named).collect();
+    named.ok_or_else(|| "a target table with no name".to_owned())
+}
+
+fn closure(features: &Named, mut open: Vec<String>) -> Result<BTreeSet<String>, String> {
+    let named = |feature: &str| features.iter().find(|(name, _)| name == feature);
     let mut reached = BTreeSet::new();
     while let Some(feature) = open.pop() {
         if reached.insert(feature.clone()) {
@@ -82,6 +98,34 @@ fn reached(manifest: &str, kept: &[&str]) -> Result<BTreeSet<String>, String> {
         }
     }
     Ok(reached)
+}
+
+fn reached(manifest: &str, kept: &[&str]) -> Result<BTreeSet<String>, String> {
+    let features = features(manifest)?;
+    let default = features.iter().find(|(name, _)| name == "default");
+    let mut open = default.ok_or("no default features")?.1.clone();
+    let mut found = 0;
+    for (name, items) in targets(manifest)? {
+        if kept.contains(&name.as_str()) {
+            found += 1;
+            open.extend(items);
+        }
+    }
+    if found != kept.len() {
+        return Err(format!("{found} of the {} kept tables", kept.len()));
+    }
+    closure(&features, open)
+}
+
+fn gated(manifest: &str) -> Result<Vec<String>, String> {
+    let features = features(manifest)?;
+    let mut gated = Vec::new();
+    for (name, items) in targets(manifest)? {
+        if !runner(&closure(&features, items)?).is_empty() {
+            gated.push(name);
+        }
+    }
+    Ok(gated)
 }
 
 fn runner_entries(manifest: &str) -> Vec<(String, String)> {
@@ -134,6 +178,11 @@ fn no_default_build_and_no_kept_table_reaches_the_child_process_runner() {
         "{reached:?}"
     );
     assert_eq!(runner(&reached), Vec::<&String>::new(), "{reached:?}");
+    assert_eq!(
+        gated(manifest),
+        Ok(vec!["start".to_owned()]),
+        "the descriptor check's test is the one target that requires the runner"
+    );
     assert!(optional_alone(manifest), "{:?}", runner_entries(manifest));
 }
 
@@ -204,6 +253,18 @@ fn the_reader_refuses_a_runner_edge_in_each_form_and_a_line_it_cannot_read() {
             "\"host-os\" = ['dep:tod-host-os', 'runner-child']",
             "runner-child",
         ),
+        (
+            unlinked.as_str(),
+            "name = 'serve'\nrequired-features = ['host-os']",
+            "name = 'serve'\n# [[\nrequired-features = ['host-os', 'runner-child']",
+            "runner-child",
+        ),
+        (
+            unlinked.as_str(),
+            "name = 'serve'\nrequired-features = ['host-os']",
+            "name = 'serve'\n# as [[bench]] does\nrequired-features = ['host-os', 'runner-child']",
+            "runner-child",
+        ),
     ] {
         let planted = manifest.replace(from, to);
         assert_ne!(planted, manifest, "{from}");
@@ -238,4 +299,52 @@ fn the_reader_refuses_a_runner_edge_in_each_form_and_a_line_it_cannot_read() {
         assert!(reached(&planted, &kept).is_err(), "{to}");
     }
     assert!(reached(base, &["tod", "serve", "load"]).is_err());
+}
+
+#[test]
+fn the_reader_names_each_target_that_requires_the_runner() {
+    let base = "[[bin]]\nname = \"tod\"\nrequired-features = [\"host-os\"]\n\n[[test]]\nname = 'serve'\nrequired-features = ['host-os']\n\n[features]\ndefault = [\"host-os\"]\nhost-os = [\"dep:tod-host-os\"]\nchild = [\"runner-child\"]\nrunner-child = [\"dep:tod-runner-child\"]\n\n[dependencies]\n";
+    let kept = ["tod", "serve"];
+    assert_eq!(gated(base), Ok(Vec::new()));
+    for (table, named) in [
+        (
+            "[[test]]\nname = \"serve_child\"\nrequired-features = [\"host-os\", \"runner-child\"]\n\n",
+            "serve_child",
+        ),
+        (
+            "[[test]]\nname = 'load_child'\nrequired-features = ['child']\n\n",
+            "load_child",
+        ),
+        (
+            "[[bench]]\nname = \"serve_bench\"\nharness = false\nrequired-features = [\"dep:tod-runner-child\"]\n\n",
+            "serve_bench",
+        ),
+        (
+            "  [[example]] # one more\nname = \"serve\"\n# [[\nrequired-features = [\"tod-runner-child/x\"]\n\n",
+            "serve",
+        ),
+    ] {
+        let planted = base.replace("[features]", &format!("{table}[features]"));
+        assert_ne!(planted, base, "{table}");
+        assert_eq!(gated(&planted), Ok(vec![named.to_owned()]), "{table}");
+    }
+    let extra = "[[test]]\nname = \"serve_child\"\nrequired-features = [\"runner-child\"]\n\n";
+    let planted = base.replace("[features]", &format!("{extra}[features]"));
+    let unseen = reached(&planted, &kept).expect("the planted manifest reads");
+    assert_eq!(
+        runner(&unseen),
+        Vec::<&String>::new(),
+        "the kept tables' closure leaves a table outside them unread: {unseen:?}"
+    );
+    let clean = "[[test]]\nname = \"serve_more\"\nrequired-features = [\"host-os\"]\n\n";
+    let planted = base.replace("[features]", &format!("{clean}[features]"));
+    assert_eq!(gated(&planted), Ok(Vec::new()), "{clean}");
+    for unread in [
+        "[[test]]\nrequired-features = [\"runner-child\"]\n\n",
+        "[[test]]\nname = \"x\"\nrequired-features = [\n  \"runner-child\",\n]\n\n",
+        "[[test]]\nname = \"x\"\nrequired-features = [\"absent\"]\n\n",
+    ] {
+        let planted = base.replace("[features]", &format!("{unread}[features]"));
+        assert!(gated(&planted).is_err(), "{unread}");
+    }
 }
