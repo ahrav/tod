@@ -59,6 +59,8 @@ pub const NAMED_FIRST: &str = "TOD_WHOLE_NAMED_FIRST";
 pub const EARLY_FIRST: &str = "TOD_WHOLE_EARLY_FIRST";
 const CARRY_ROUNDS: &str = "TOD_WHOLE_CARRY_ROUNDS";
 const STALL_FREE: &str = "TOD_WHOLE_STALL_FREE";
+/// `TOD_WHOLE_WIDTH` overrides the replace sweep's worker count, with a minimum of 1.
+const WIDTH: &str = "TOD_WHOLE_WIDTH";
 const FIRST_LIMIT_MS: &str = "TOD_WHOLE_FIRST_LIMIT_MS";
 pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
@@ -1028,6 +1030,7 @@ pub fn sweep(shape: Shape) {
     let next = AtomicUsize::new(0);
     let outcomes = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+    let workers = crate::number(WIDTH).unwrap_or(workers).max(1);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
