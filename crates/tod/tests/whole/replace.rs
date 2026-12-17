@@ -1123,7 +1123,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         command.spawn().expect("the second feeder starts")
     });
     let gap = Duration::from_millis(crate::number(GAP_MS).unwrap_or(300) as u64);
-    let pair = std::env::var_os(PAIR).is_some();
+    let peers = crate::number(PAIR).unwrap_or(usize::from(std::env::var_os(PAIR).is_some()));
     let (mut hosts, mut killed_at) = (Vec::<HostEnd>::new(), Vec::new());
     let (mut behind_first, mut left) = (None, None);
     if first_alone {
@@ -1176,12 +1176,18 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             stops = Some(tries);
             reader = Some(held);
         }
-        let peer = pair.then(|| {
-            scope.spawn(move || {
-                let mut none = (None, Vec::new());
-                crate::run_host(root, shape, &Cut::None, "peer", &mut none)
+        let beside: Vec<_> = (1..=peers)
+            .map(|nth| {
+                scope.spawn(move || {
+                    let tag = match nth {
+                        1 => "peer".to_owned(),
+                        _ => format!("peer-{nth}"),
+                    };
+                    let mut none = (None, Vec::new());
+                    crate::run_host(root, shape, &Cut::None, &tag, &mut none)
+                })
             })
-        });
+            .collect();
         for (nth, cut) in planned.iter().copied().chain(&last).enumerate() {
             let tag = format!("{nth}");
             let mut beside = (None, Vec::new());
@@ -1210,7 +1216,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             }
             std::thread::sleep(gap);
         }
-        if let Some(peer) = peer {
+        for peer in beside {
             hosts.push(peer.join().expect("the peer host's thread ends"));
         }
         halted = reader.map(|reader| reader.join().expect("the reader's thread ends"));
