@@ -1,7 +1,7 @@
 //! `create` makes a new store directory containing `store.db`. `open` requires an existing store.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
-//! If the log holds bytes, `open` and `from_connection` empty it with one truncating checkpoint and require a successful sync of the emptied log before returning a handle.
+//! If the log holds bytes, `open` and `from_connection` write it again under the write lock and sync it, then empty it with one truncating checkpoint and require a successful sync of the emptied log before returning a handle.
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
@@ -285,15 +285,13 @@ impl SqliteStore {
     /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
     ///
     /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
-    /// When `first_byte` reads a byte, admission requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a successful sync of the WAL descriptor opened before the checkpoint.
+    /// When `first_byte` reads a byte, admission requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a successful sync of the WAL descriptor opened before the checkpoint. When `holds` is true, `rewrite` must succeed before the checkpoint.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
-    /// If an earlier failed sync left log frames unwritten, a power loss between the checkpoint's first write to `store.db` and the sync of the emptied log can lose rows.
-    /// If the lost commit grew `store.db`, the store can remain unreadable until restore (limit 1 of `docs/decisions/277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`).
-    /// A `Pass::Held` checkpoint that copied every frame leaves that exposure standing until a later call empties the log or a writer starts the log again.
+    /// Before the checkpoint, `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
     ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
@@ -467,7 +465,8 @@ impl SqliteStore {
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
-    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
+    /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
+    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
@@ -958,6 +957,7 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     synced.and(emptied)
 }
 
+/// `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
 fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(), OpenError> {
     const PIECE: usize = 1 << 20;
     const HELD: OpenError = OpenError::Failed {
