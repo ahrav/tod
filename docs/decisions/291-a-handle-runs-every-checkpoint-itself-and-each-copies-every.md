@@ -165,8 +165,11 @@ pinned at 3.54.1, as read there, that its pages do not promise: the copy loop te
 write (case `a_pass_that_a_reader_holds_back_marks_no_frame`); a whole pass stores the mark behind the file's sync
 (read from the source; the power-loss image of that case is M0 with every saved frame above the saved mark, and it
 turns red only on a build that moves the mark); the interrupt stays set until the next statement starts while the
-connection has no other active statement (`sqlite3.c` 94109 to 94111; read from the source, since no case observes a
-pending interrupt, and the handle's statements are each finalized by `query_row`, as `from_connection`'s duties ask
+connection has no other active statement (`sqlite3.c` 94109 to 94111; cases
+`a_pass_that_a_reader_holds_back_marks_no_frame` and
+`at_the_bound_a_held_back_pass_refuses_the_commit_and_a_whole_one_lets_it_through` read `is_interrupted()` as false
+behind a held-back pass and turn red at that assertion once the read of the busy timeout behind the restore is
+removed, and the handle's statements are each finalized by `query_row`, as `from_connection`'s duties ask
 of an adopted connection);
 and a busy handler may interrupt its own connection, as the spool's entry reads the engine's page. The handler's
 interrupt reaches the engine only on a connection that owns its SQLite handle: the binding's interrupt handle of a
