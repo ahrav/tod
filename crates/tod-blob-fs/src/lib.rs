@@ -9,8 +9,9 @@
 //! ```
 //!
 //! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root. A compartment's
-//! file opens at the first `put` or `get` that names it, through the same checks as [`FsBlobStore::adopt`],
-//! and the first `put` into a compartment with no file builds the file. A row holds a payload and its hash,
+//! file opens at the first `put`, `get` or `put_batch` of a payload that names it, through the same checks as
+//! [`FsBlobStore::adopt`], and the first `put` or `put_batch` of a payload into a compartment with no file builds
+//! the file; an empty batch opens and builds nothing. A row holds a payload and its hash,
 //! so SQLite commits both atomically: a process kill leaves the payload whole or absent.
 //!
 //! # Order for callers
@@ -99,6 +100,48 @@
 //! Under [`Durability::NoSync`], an acknowledged put survives a process kill and can be lost to an
 //! operating system crash or a power loss.
 //!
+//! # A batch
+//!
+//! [`BlobStore::put_batch`](tod_core::ports::blob_store::BlobStore::put_batch) stores the payloads of one
+//! compartment through the write path of `put`. Of a batch's payloads that are new at the write lock, all are
+//! stored or none, and no earlier blob changes; the sentence is scoped as a put's "whole or absent", to a failed
+//! step and a killed process. An empty batch answers `Ok` with no hash and makes no engine or filesystem call, on a
+//! quarantined handle too. A quarantined handle answers a batch that holds a payload with the same `Unavailable`
+//! without hashing a payload. A batch that holds a payload opens or builds the compartment's file and runs the
+//! handle's first-use syncs through the path `put` uses, then probes each payload outside a transaction. The probe
+//! is advice: where the file holds every payload, the batch takes no write lock, commits nothing and answers the
+//! hashes. Otherwise the payloads the probe found unstored, in input order, take one `BEGIN IMMEDIATE` transaction
+//! at the handle's `synchronous` level, each its upsert and a second probe of the written row, and one `COMMIT`;
+//! two equal payloads of a batch are one row and two equal hashes. Under [`Durability::Full`] the batch's durable
+//! point is the engine's one sync of the log at that commit, for a transaction that writes a row; if another
+//! connection commits every payload the probe missed before the batch acquires the write lock, that connection's
+//! commit sync makes those rows durable. Beside the commit's sync stand the header's sync of a log that restarts, the
+//! syncs of a `pass` in `copy` or when `length >= bound` and, at a connection's first sync of its log, the engine's sync of the
+//! root; frames that the connection spills into the log ahead of the commit, where the batch outgrows its page
+//! cache and its cache spill is on, carry no commit mark, and that one sync covers them. Each failure takes the
+//! class, the quarantine and the fault of a put's step, and a failed step rolls back a transaction that is still
+//! active, so no row of a failed batch is stored by a later commit. After `OutcomeUnknown` from a sync that fails
+//! inside `COMMIT` before the engine publishes the commit in the log's index, a read that starts afterwards reads
+//! the file without the batch, and a later recovery of the file may apply all of it with no sync of its own, as
+//! after a put's. An error that an adopted connection's log hook returns behind the commit also answers
+//! `OutcomeUnknown` and quarantines the handle; the batch then stands committed, a read that starts afterwards sees
+//! it, and the rollback has no transaction left to end. A row that another
+//! connection removes after a batch probes it can be missing behind the last `UPSERT`; a row of `rows` that `PROBE`
+//! finds missing or unequal there fails the batch at `CHECK` and quarantines the handle. An all-hit batch returns
+//! `Ok` before acquiring a write lock and can leave such a row absent at return, as can `put_bytes` in a
+//! put's repeat. For a batch that holds a payload, the order for callers, the first-use syncs and the repeat stated
+//! above, and the errors and the quarantine stated below, apply to the batch as a whole. The caller determines the
+//! batch size. The batch holds the handle's lock through the log hook and `copy`, and
+//! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
+//! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
+//! those that wait in the log under `threshold` frames, and a reader's snapshot can hold back the
+//! log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` only in `empty` and when `length >= bound`,
+//! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
+//! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
+//! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
+//! Under [`Durability::Full`], `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
+//! After a kill a whole batch can stand unreferenced where a put leaves one payload.
+//!
 //! # Errors and the quarantine
 //!
 //! `Refused` names a compartment's file the checks refuse, with the reason's name in its detail, a payload
@@ -133,7 +176,12 @@
 //! is quarantined by an engine error of the
 //! probe, `BEGIN`, the upsert or `COMMIT` other than a busy probe or `BEGIN` or an oversized payload, by
 //! a failed sync that the adapter runs or that an engine call reports, by a connection closed inside its
-//! transaction, and by the engine's corruption error on a payload read. A sync inside the engine's
+//! transaction, by a `BEGIN` that leaves the connection outside a transaction, by a second probe that finds the
+//! payload unwritten, as behind a hash index that names a row of another stored hash, and by the engine's
+//! corruption error on a payload read. A probe reads the row the hash index names and compares that row's stored
+//! hash and bytes, while `get` reads the same row and returns its bytes where they hash to the key, so over a hash
+//! index that names a row of another stored hash whose bytes are the payload's, `get` answers the bytes and a put or
+//! a batch of that payload fails. A sync inside the engine's
 //! automatic checkpoint reports no result, so its failure quarantines nothing; the log keeps the committed
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
@@ -212,8 +260,8 @@ impl Durability {
     }
 }
 
-/// A handle on one blob store root. The first `put` or `get` that names a compartment opens its file. One
-/// mutex guards the handle's compartments, so calls on one handle run one at a time across its
+/// A handle on one blob store root. The first `put`, `get` or `put_batch` of a payload that names a compartment
+/// opens its file. One mutex guards the handle's compartments, so calls on one handle run one at a time across its
 /// compartments; a worker that needs compartments to progress apart takes a handle of its own.
 pub struct FsBlobStore {
     root: PathBuf,
@@ -273,7 +321,8 @@ impl FsBlobStore {
     }
 
     /// The error that quarantined this handle, or `None` while puts still reach the engine. A handle whose root
-    /// never opened at `open` reads `None` before its first put, which answers that open's fault.
+    /// never opened at `open` reads `None` until a put or a batch of a payload reaches the root's first-use sync,
+    /// which answers that open's fault.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
         self.lock().fault
