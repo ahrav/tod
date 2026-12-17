@@ -1801,7 +1801,10 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             .data()
             .join(tod::serve::layout::SPOOL)
             .join(tod_intake_spool::FILE_NAME);
-        let connection = Connection::open(file).expect("a connection of the case");
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let connection =
+            Connection::open_with_flags(file, flags).expect("a connection of the case");
         connection
             .execute(
                 "INSERT INTO delivery (source, position, key, kind, subjects, payload)

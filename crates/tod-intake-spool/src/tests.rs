@@ -79,7 +79,9 @@ fn at(value: u64) -> Position {
 
 /// A connection of the test's own on the spool's file, with a busy timeout of `wait`.
 fn other(dir: &Path, wait: Duration) -> Connection {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let connection = Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open");
     connection.busy_timeout(wait).expect("set the busy timeout");
     connection
