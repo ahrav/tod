@@ -10,8 +10,8 @@ use TaskState::Running;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{PlannedTask, Snapshot};
 use tod_core::records::{
-    DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, Task, TaskId, TaskState,
+    CorrelationId, DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId,
+    OperationState, Receipt, Serves, Task, TaskId, TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::{DenialKind, KernelError};
@@ -192,6 +192,15 @@ pub(crate) fn step_form(
     let step = step.then_some((0, Some(event)));
     let ahead = (!stored && !ctx.tried(Attempt(name, at, row))).then_some((1, None));
     ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect())
+}
+
+/// Whether `view` holds one of `waits` as an `Open` wait of `task`.
+fn open_wait(view: &Snapshot, task: TaskId, waits: &[CorrelationId]) -> bool {
+    let open = |id: &CorrelationId| {
+        view.wait(*id)
+            .is_some_and(|wait| wait.task == task && wait.state == WaitState::Open)
+    };
+    waits.iter().any(open)
 }
 
 fn done(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
@@ -548,17 +557,18 @@ impl Run {
         };
         let rows = &self.plan.tasks[held.at].rows;
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
-            let task = held.lease.task;
-            let open = rows.iter().any(|kind| match kind {
-                RowPlan::Wait(wait) => held.view.wait(wait.correlation).is_some_and(|wait| {
-                    wait.task == task && wait.state == tod_core::records::WaitState::Open
-                }),
-                RowPlan::Effect(_) => false,
-            });
+            let waits: Vec<CorrelationId> = rows
+                .iter()
+                .filter_map(|kind| match kind {
+                    RowPlan::Wait(wait) => Some(wait.correlation),
+                    RowPlan::Effect(_) => None,
+                })
+                .collect();
+            let open = open_wait(&held.view, held.lease.task, &waits);
             if self.plan.bulk && self.bulk_park && open && ctx.phase() == Phase::Fault {
                 self.bulk_park = false;
                 let step = (Vec::new(), None, StepEnd::Park);
-                return self.over_the_bound(ctx, &held, MAX_ROWS, step);
+                return self.over_the_bound(ctx, &held, MAX_ROWS, step, &waits);
             }
             return waits::park(ctx, &held, rows);
         };
@@ -575,7 +585,7 @@ impl Run {
                 RowPlan::Wait(wait) => Some(waits::request(ctx, &wait, false)),
             };
             let step = (vec![event.id], wait, StepEnd::Continue);
-            return self.over_the_bound(ctx, &held, row, step);
+            return self.over_the_bound(ctx, &held, row, step, &[]);
         }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
@@ -593,19 +603,22 @@ impl Run {
     /// and the end of `step`. A slot tries one that handles a row's event and goes on, with the wait of a wait
     /// row, and one that parks beside an open wait. The kernel refuses each with `TooLarge` and stores
     /// nothing, or answers an error of the roles' classes where the task or a wait moved under the call. A
-    /// step that the kernel takes fails the case. The attempt's row is `MAX_ROWS` for the park.
+    /// step that the kernel takes fails the case. The attempt's row is `MAX_ROWS` for the park, and `waits`
+    /// holds the plan's waits of the task, one of which a park's refusal as `IllegalTransition` must find
+    /// settled, as `waits::park` reads it.
     fn over_the_bound(
         &mut self,
         ctx: &mut SlotContext,
         held: &Held,
         row: usize,
         (handled, wait, then): (Vec<EventId>, Option<WaitRequest>, StepEnd),
+        waits: &[CorrelationId],
     ) -> Result<Did, Failure> {
         let task = held.lease.task;
         attempt(ctx, Attempt("bulk", held.at, row), |ctx| {
             let effects = (0..BULK).map(|n| bulk_request(0, n)).collect();
-            let waits = wait.into_iter().collect();
-            let step = Step::new(handled, waits, effects, then);
+            let named = wait.into_iter().collect();
+            let step = Step::new(handled, named, effects, then);
             let verb = step_verb(&step);
             match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
                 Some(Err(KernelError::TooLarge)) => {
@@ -615,8 +628,9 @@ impl Run {
                 Some(Err(error)) => {
                     ctx.count(witness::STEP_OTHER);
                     // A park is refused once its witness settled: the kernel's second plan finds no open wait.
-                    let moved = |view: &Snapshot| not_running(task)(view) || then == StepEnd::Park;
-                    class_after(ctx, &error, moved)
+                    let settled =
+                        |view: &Snapshot| then == StepEnd::Park && !open_wait(view, task, waits);
+                    class_after(ctx, &error, |view| not_running(task)(view) || settled(view))
                 }
                 Some(Ok(())) => Err(Failure {
                     id: FailureId::Clause("bound.step".to_owned()),
