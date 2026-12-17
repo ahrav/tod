@@ -197,8 +197,17 @@ impl Hooked {
         locked(&self.page_reads).clone()
     }
 
+    /// The number of `records_due` calls on `index` through this handle. The count includes a call that a
+    /// queued fault fails.
+    pub fn due_reads(&self, index: DueIndex) -> usize {
+        locked(&self.due_reads)
+            .iter()
+            .filter(|read| **read == index)
+            .count()
+    }
+
     /// The index of each `records_due` call through this handle, in call order.
-    pub fn due_reads(&self) -> Vec<DueIndex> {
+    pub fn due_read_indexes(&self) -> Vec<DueIndex> {
         locked(&self.due_reads).clone()
     }
 
