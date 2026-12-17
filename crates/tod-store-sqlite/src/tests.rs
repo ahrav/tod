@@ -3756,6 +3756,7 @@ mod directory_sync {
         use rusqlite::Connection;
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
         use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
 
         use rusqlite::ffi::{SQLITE_AUTH, SQLITE_BUSY, SQLITE_INTERRUPT};
@@ -4401,7 +4402,23 @@ mod directory_sync {
                     let _ = first.send(());
                 }
             });
+            let answers = Arc::clone(&count.order);
+            let answered = move |event: TraceEvent<'_>| {
+                if let TraceEvent::Row(statement) = event
+                    && statement.sql().contains("wal_checkpoint")
+                {
+                    let row = "a row of wal_checkpoint".to_owned();
+                    answers.lock().expect("the order").push(row);
+                }
+            };
+            connection
+                .trace_v2(TraceEventCodes::SQLITE_TRACE_ROW, Some(answered))
+                .expect("install the trace");
             let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+            assert!(
+                !peer.is_finished(),
+                "the peer's checkpoint waits until the step has answered"
+            );
             let _ = release.send(());
             peer.join().expect("the peer ends");
             let denied = OpenError::Failed {
@@ -4418,6 +4435,19 @@ mod directory_sync {
                 count.runs(),
                 ["busy_timeout", "wal_checkpoint", "busy_timeout"],
                 "the denied read follows the answer of a peer's checkpoint"
+            );
+            let mut observed = count.order();
+            observed
+                .retain(|name| name.contains("wal_checkpoint") || name.starts_with("busy_timeout"));
+            assert_eq!(
+                observed,
+                [
+                    "busy_timeout",
+                    "wal_checkpoint",
+                    "a row of wal_checkpoint",
+                    "busy_timeout"
+                ],
+                "the statement answers a row beside the waiting peer, ahead of the denied read"
             );
             remove(&dir);
 
