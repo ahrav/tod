@@ -252,6 +252,7 @@ refusal at a denied read of the timeout and its wait under a timeout of 5 second
 full checkpoint holds the write lock, where the step answers busy at `BEGIN IMMEDIATE` on a zero timeout with no
 checkpoint statement compiled and, under 5 seconds, waits and empties the log.
 
-Two wrong builds turn no case red. The frame count taken from the file's length in place of the reading: the
-fixture's log holds no byte behind its frames. The write bounded by the frame count alone, with no bound by the
-file's length: no case empties the log between the reading and the lock. The diff shows both.
+One wrong build turns no case red: the frame count taken from the file's length in place of the reading, since the
+fixture's log holds no byte behind its frames; the diff shows the reading. The write bounded by the frame count
+alone, with no bound by the file's length, turns the case of a log of one byte red: its read past the file's end
+answers at `sync the store's log`.
