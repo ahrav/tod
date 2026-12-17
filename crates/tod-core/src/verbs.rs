@@ -1,4 +1,5 @@
 //! The kernel verbs take and return these types; `LEASE_TERM_MS` and `NOTE_CHAIN_DEPTH` bound a claim and a read,
+//! `RESTART_BOUND` bounds a task's grants between committed steps,
 //! and `SANDBOX_TERM_MS` and `QUESTION_TERM_MS` bound a tool call's sandbox and a question's wait. Lease expiry
 //! and wait deadlines use the record store's clock.
 
@@ -15,6 +16,10 @@ pub const LEASE_TERM_MS: u64 = 30_000;
 
 /// `NOTE_CHAIN_DEPTH` limits citations per path from the requested note.
 pub const NOTE_CHAIN_DEPTH: usize = 8;
+
+/// `RESTART_BOUND` limits grants per task between committed steps: `claim` refuses a task whose
+/// `grants_since_step` is at least `RESTART_BOUND`.
+pub const RESTART_BOUND: u32 = 8;
 
 /// The time limit a provisioned sandbox takes, in milliseconds of the record store's clock past the call that
 /// provisions it: a working figure with no measurement behind it.
@@ -519,7 +524,7 @@ mod tests {
     #[test]
     fn the_call_codes_stand_apart_from_the_alert_codes() {
         use crate::records::AlertKind;
-        let alerts = every!(AlertKind: StaleIntake, OldWork, Pause, Budget);
+        let alerts = every!(AlertKind: StaleIntake, OldWork, Pause, Budget, RestartBound);
         let calls = every!(CallKind: Tool, Question);
         for (index, call) in calls.iter().enumerate() {
             for other in &calls[index + 1..] {
