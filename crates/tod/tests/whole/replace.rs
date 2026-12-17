@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::records::{DeliveryId, DeliveryKey, Key, Position, SourceId};
 use tod_intake_spool::{IntakeSpool, OpenError};
@@ -69,6 +69,7 @@ const LOOP: &str = "TOD_WHOLE_LOOP";
 const LOOP_MS: &str = "TOD_WHOLE_LOOP_MS";
 const SAMPLES: &str = "samples.log";
 const CARRY_LOOKS: &str = "TOD_WHOLE_CARRY_LOOKS";
+const CARRY_READS_ON: &str = "TOD_WHOLE_CARRY_READS_ON";
 pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
 const FEEDER: &str = "TOD_WHOLE_FEEDER";
@@ -227,75 +228,107 @@ fn carry(
         if acked == last || !behind {
             continue;
         }
-        let Ok(batch) = spool.read(&source, acked, 64) else {
+        let Ok(mut batch) = spool.read(&source, acked, 64) else {
             continue;
         };
         sites.pass("carry.read:after");
-        let mut checked = true;
-        let mut without = Vec::new();
-        for arrival in batch.arrivals() {
-            let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
-            match records.event_by_delivery(&delivery) {
-                Ok(Some(_)) => {}
-                Ok(None) => without.push(arrival),
-                Err(_) => checked = false,
-            }
-        }
-        sites.pass("carry.check:after");
-        if !without.is_empty() && std::env::var(TIDY).is_ok_and(|rule| rule == "refuse") {
-            eprintln!(
-                "host: {name} of {}: {} of {} deliveries checked have no event, and the spool keeps its \
-                 acknowledged position",
-                source.as_str(),
-                without.len(),
-                batch.arrivals().len()
-            );
+        let Some(told) = copy(root, name, &source, &batch, records, sites) else {
             continue;
-        }
-        let mut producer = Producer::new(root);
-        let looks = std::env::var_os(CARRY_LOOKS).is_some() && !without.is_empty();
-        let ahead = if looks {
-            unread(root, &source, records)
-        } else {
-            BTreeSet::new()
         };
-        let (mut carried, mut stood, mut answers) = (0, 0, 0);
-        for arrival in without {
-            if ahead.contains(arrival.key()) {
-                stood += 1;
-                continue;
+        sites.pass("carry.ack:before");
+        let refused = match spool.ack(&source, batch.position()) {
+            Ok(()) => {
+                advanced = true;
+                false
             }
-            match producer.append(&source, arrival) {
-                Ok((newest, at)) => {
-                    carried += 1;
-                    answers += usize::from(arrival.correlation_id().is_some());
-                    log_carried(root, &source, &newest, at, arrival);
-                    sites.pass("carry.append:after");
-                }
-                Err(_) => checked = false,
+            Err(error) => {
+                eprintln!(
+                    "host: the spool {name} keeps its deliveries of {}: {}",
+                    source.as_str(),
+                    error.detail()
+                );
+                true
             }
+        };
+        sites.pass("carry.ack:after");
+        eprintln!("{told}");
+        while refused && std::env::var_os(CARRY_READS_ON).is_some() {
+            let Ok(next) = spool.read(&source, batch.position(), 64) else {
+                break;
+            };
+            if next.arrivals().is_empty() {
+                break;
+            }
+            let Some(told) = copy(root, name, &source, &next, records, sites) else {
+                break;
+            };
+            eprintln!("{told}");
+            batch = next;
         }
-        if !checked {
+    }
+    advanced
+}
+
+fn copy(
+    root: &Path,
+    name: &str,
+    source: &SourceId,
+    batch: &Batch,
+    records: &dyn RecordStore,
+    sites: &Sites,
+) -> Option<String> {
+    let mut checked = true;
+    let mut without = Vec::new();
+    for arrival in batch.arrivals() {
+        let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
+        match records.event_by_delivery(&delivery) {
+            Ok(Some(_)) => {}
+            Ok(None) => without.push(arrival),
+            Err(_) => checked = false,
+        }
+    }
+    sites.pass("carry.check:after");
+    if !without.is_empty() && std::env::var(TIDY).is_ok_and(|rule| rule == "refuse") {
+        eprintln!(
+            "host: {name} of {}: {} of {} deliveries checked have no event, and the spool keeps its \
+             acknowledged position",
+            source.as_str(),
+            without.len(),
+            batch.arrivals().len()
+        );
+        return None;
+    }
+    let mut producer = Producer::new(root);
+    let looks = std::env::var_os(CARRY_LOOKS).is_some() && !without.is_empty();
+    let ahead = if looks {
+        unread(root, source, records)
+    } else {
+        BTreeSet::new()
+    };
+    let (mut carried, mut stood, mut answers) = (0, 0, 0);
+    for arrival in without {
+        if ahead.contains(arrival.key()) {
+            stood += 1;
             continue;
         }
-        sites.pass("carry.ack:before");
-        match spool.ack(&source, batch.position()) {
-            Ok(()) => advanced = true,
-            Err(error) => eprintln!(
-                "host: the spool {name} keeps its deliveries of {}: {}",
-                source.as_str(),
-                error.detail()
-            ),
+        match producer.append(source, arrival) {
+            Ok((newest, at)) => {
+                carried += 1;
+                answers += usize::from(arrival.correlation_id().is_some());
+                log_carried(root, source, &newest, at, arrival);
+                sites.pass("carry.append:after");
+            }
+            Err(_) => checked = false,
         }
-        sites.pass("carry.ack:after");
-        eprintln!(
+    }
+    checked.then(|| {
+        format!(
             "host: {name} of {}: {} deliveries checked, {carried} had no event and went to the newest spool, \
              {answers} of them completions, {stood} had no event and stood unread ahead of the cursor",
             source.as_str(),
             batch.arrivals().len()
-        );
-    }
-    advanced
+        )
+    })
 }
 
 fn appended(spool: &IntakeSpool) -> Option<u64> {
