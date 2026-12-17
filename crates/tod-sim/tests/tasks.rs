@@ -765,7 +765,7 @@ mod plan {
     /// under the same `next_move` comparison.
     #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
-        for seed in [45, 10, 15, 31, 199, 75, 93, 253, 602] {
+        for seed in [45, 10, 15, 31, 199, 75, 93, 253, 602, 2] {
             let report = run_shape(&I2_SHAPE, I2, seed, Oracle::On);
             assert_eq!(
                 report.failure,
