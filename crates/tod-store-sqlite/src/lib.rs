@@ -333,14 +333,20 @@ impl SqliteStore {
         };
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
+        let mut masked = None;
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 if has_second_link(&found) {
                     return Err(OpenError::NotRegularFile);
                 }
-                mode |= found.permissions().mode();
-                protected |= found.permissions().mode() & 0o200 == 0;
+                let bits = found.permissions().mode();
+                mode |= bits;
                 journal |= suffix == "-journal";
+                if suffix == "-shm" && found.len() == 0 && bits & 0o777 != OWNER_FILE {
+                    masked = Some(found);
+                } else {
+                    protected |= bits & 0o200 == 0;
+                }
             }
         }
         if mode & 0o077 != 0 {
@@ -356,6 +362,10 @@ impl SqliteStore {
             return Err(OpenError::setting(OPEN_FILE));
         }
         compared?;
+        // An empty index at a mode other than 0600 skips the owner-write check above and gets 0600 by path here.
+        if let Some(found) = masked {
+            owner_only(&sidecar(&path, "-shm"), &found)?;
+        }
         let stood = stands(&path);
         let held = open(dir);
         let connection = open_file(&path)?;
@@ -1099,6 +1109,20 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 /// connection's last close.
 fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
+}
+
+fn owner_only(index: &Path, found: &fs::Metadata) -> Result<(), OpenError> {
+    let Some(held) = regular(index)? else {
+        return Ok(());
+    };
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if same && held.len() == 0 {
+        fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io("set the index's mode"))?;
+    } else if !same || held.permissions().mode() & 0o777 != OWNER_FILE {
+        return Err(OpenError::setting(OPEN_FILE));
+    }
+    Ok(())
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no

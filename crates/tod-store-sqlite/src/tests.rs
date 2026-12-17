@@ -5278,6 +5278,9 @@ mod directory_sync {
                 remove(&dir);
             }
         }
+
+        /// These tests exercise repair of an empty index at a masked mode using the log left by `logged_store`.
+        mod repair;
     }
 }
 

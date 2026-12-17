@@ -339,13 +339,15 @@ impl IntakeSpool {
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
     /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. Files of zero
     /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
-    /// journal exists, the log has an irregular file type, or the log or its index is a regular file with more
-    /// than one hard link.
+    /// journal exists, the log or its index has an irregular file type, or the log or its index is a regular file
+    /// with more than one hard link.
     /// Admission checks the application id, layout and base in one read transaction, and the connection the
     /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
+    /// After `check_quiescent` succeeds under the exclusive lock, the first handle applies `owner_only` to
+    /// `spool.db-shm` before opening the kept connection.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
     /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
@@ -440,6 +442,7 @@ impl IntakeSpool {
                 }
                 match check_quiescent(&path) {
                     Ok((base, _)) if exclusive => {
+                        owner_only(&sidecar(&path, "-shm"))?;
                         let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
                         let owed = if stood { Owed::Stood } else { Owed::Made };
                         let kept = kept(&connect, &path)?;
@@ -1282,9 +1285,9 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 
 /// `sound` reads the entries at `path` by name and returns the lengths of `spool.db` and its log, 0 for an
 /// absent log. If `spool.db` has length 0 or 1 byte, `sound` returns `ApplicationId { found: 0 }`. For a
-/// rollback journal, a log of irregular file type, and a log or its index that is a regular file with more than
-/// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
-/// the log and its index.
+/// rollback journal, a log or an index of irregular file type, and a log or its index that is a regular file with
+/// more than one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG`
+/// for both the log and its index.
 fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
     let length = entry(path, fs::Metadata::is_file)?.len();
     if length <= 1 {
@@ -1295,7 +1298,7 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
         return Err(OpenError::Failed { step, code: 0 });
     }
     let index = optional_metadata(&sidecar(path, "-shm"))?;
-    if index.is_some_and(|index| index.is_file() && has_second_link(&index)) {
+    if index.is_some_and(|index| !index.is_file() || has_second_link(&index)) {
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     match optional_metadata(&sidecar(path, "-wal"))? {
@@ -1310,6 +1313,23 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
 fn has_second_link(entry: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     entry.nlink() > 1
+}
+
+fn owner_only(index: &Path) -> Result<(), OpenError> {
+    use std::os::unix::fs::MetadataExt;
+    let empty = |found: &fs::Metadata| found.is_file() && found.nlink() == 1 && found.len() == 0;
+    let Some(first) = optional_metadata(index)?
+        .filter(|found| empty(found) && found.permissions().mode() & 0o777 != OWNER_FILE)
+    else {
+        return Ok(());
+    };
+    let same =
+        |held: fs::Metadata| empty(&held) && (held.dev(), held.ino()) == (first.dev(), first.ino());
+    if optional_metadata(index)?.is_some_and(same) {
+        fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io(LOG))?;
+    }
+    Ok(())
 }
 
 /// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which

@@ -1275,8 +1275,11 @@ fn open_refuses_an_engine_file_without_the_owners_write_bit() {
         let engine_file = dir.join(format!("{FILE_NAME}{suffix}"));
         fs::write(&engine_file, []).expect("write an engine file");
         fs::set_permissions(&engine_file, fs::Permissions::from_mode(mode)).expect("set the mode");
-        if mode == 0o600 {
-            SqliteStore::open(&dir, clock()).expect("an owner-writable log");
+        if mode == 0o600 || suffix == "-shm" {
+            let store = SqliteStore::open(&dir, clock()).expect("an owner-writable engine file");
+            let found = fs::metadata(&engine_file).expect("read the engine file");
+            assert_eq!(found.permissions().mode() & 0o777, 0o600, "{suffix}");
+            drop(store);
             continue;
         }
         let before = listing(&dir);

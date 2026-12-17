@@ -6150,10 +6150,8 @@ fn a_second_link_is_two_names_or_more() {
     case.remove();
 }
 
-/// `sound` accepts a FIFO with two hard links at the index path, and a symbolic link there to a regular file with
-/// two hard links.
 #[test]
-fn sound_passes_an_index_of_another_kind_with_two_names() {
+fn sound_refuses_an_index_of_another_kind_with_two_names() {
     use std::os::unix::fs::MetadataExt;
     let mut case = case("second-link-fifo");
     let dir = case.spool("spool");
@@ -6169,8 +6167,11 @@ fn sound_passes_an_index_of_another_kind_with_two_names() {
         (false, 2),
         "a FIFO with two names"
     );
-    let length = std::fs::metadata(&file).expect("read the spool file").len();
-    assert_eq!(super::sound(&file), Ok((length, 0)));
+    let refused = Err(OpenError::Failed {
+        step: super::LOG,
+        code: 0,
+    });
+    assert_eq!(super::sound(&file), refused);
     std::fs::remove_file(&index).expect("remove the FIFO's second name");
     let target = case.file(case.path().join("target"));
     File::create_new(&target).expect("make the link's target");
@@ -6182,7 +6183,7 @@ fn sound_passes_an_index_of_another_kind_with_two_names() {
         (true, 2),
         "a link to a regular file with two names"
     );
-    assert_eq!(super::sound(&file), Ok((length, 0)));
+    assert_eq!(super::sound(&file), refused);
     case.remove();
 }
 
@@ -10116,5 +10117,170 @@ fn the_kept_connection_lists_the_size_check_as_deterministic() {
         );
     }
     drop(handle);
+    case.remove();
+}
+
+fn index_of(dir: &Path) -> PathBuf {
+    super::sidecar(&dir.join(FILE_NAME), "-shm")
+}
+
+fn set_index_mode(dir: &Path, bits: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(bits);
+    std::fs::set_permissions(index_of(dir), mode).expect("set the index's mode");
+}
+
+fn emptied(dir: &Path, bits: u32) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(index_of(dir))
+        .and_then(|index| index.set_len(0))
+        .expect("empty the index that the writer kept");
+    set_index_mode(dir, bits);
+}
+
+fn reopened(dir: &Path, row: &str) -> ((u64, u64), u32) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let handle = IntakeSpool::open(dir).unwrap_or_else(|error| panic!("{row}: open: {error}"));
+    assert_eq!(
+        account(&handle),
+        second_commit(true),
+        "{row}: every delivery reads"
+    );
+    let name = source("producer");
+    assert_eq!(
+        handle.append(&name, &arrival("c")),
+        Ok(at(BASE + 3)),
+        "{row}"
+    );
+    let found = std::fs::symlink_metadata(index_of(dir)).expect("read the index");
+    drop(handle);
+    (
+        (found.dev(), found.ino()),
+        found.permissions().mode() & 0o777,
+    )
+}
+
+#[test]
+fn a_first_open_sets_0600_on_an_empty_index_and_keeps_an_index_with_bytes() {
+    use std::os::unix::fs::MetadataExt;
+    for (row, bits, empty) in [
+        ("a sound index", 0o600, false),
+        ("the engine's index at 0644", 0o644, false),
+        ("an empty index at 0400", 0o400, true),
+        ("an empty index at 0200", 0o200, true),
+        ("an empty index at 0000", 0o000, true),
+    ] {
+        let mut case = case("masked-index");
+        let (dir, _) = two_commits(&mut case, true);
+        if empty {
+            emptied(&dir, bits);
+        } else {
+            set_index_mode(&dir, bits);
+        }
+        let found = std::fs::symlink_metadata(index_of(&dir)).expect("read the index");
+        assert_eq!(found.len() == 0, empty, "{row}");
+        let (file, mode) = reopened(&dir, row);
+        assert_eq!(
+            file,
+            (found.dev(), found.ino()),
+            "{row}: the index keeps its file"
+        );
+        let expected = if empty { 0o600 } else { bits };
+        assert_eq!(mode, expected, "{row}: the index's mode behind the open");
+        case.remove();
+    }
+}
+
+#[test]
+fn an_open_under_the_shared_lock_leaves_an_empty_index_at_a_masked_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("shared-masked-index");
+    let (dir, _) = two_commits(&mut case, true);
+    emptied(&dir, 0o200);
+    let log = files(&dir).1;
+    let held = File::open(&dir).expect("open the spool directory");
+    held.lock_shared()
+        .expect("hold the directory's lock shared");
+    let answer = IntakeSpool::open(&dir).map(drop);
+    let refused = OpenError::Failed {
+        step: super::CHECK,
+        code: rusqlite::ffi::SQLITE_CANTOPEN,
+    };
+    assert_eq!(
+        answer,
+        Err(refused),
+        "the engine cannot open the index at 0200"
+    );
+    let found = std::fs::symlink_metadata(index_of(&dir)).expect("read the index");
+    let mode = found.permissions().mode() & 0o777;
+    assert_eq!(
+        (found.len(), mode),
+        (0, 0o200),
+        "the index stays empty at 0200"
+    );
+    assert_eq!(files(&dir).1, log, "the log keeps its bytes");
+    drop(held);
+    case.remove();
+}
+
+#[test]
+fn open_refuses_an_index_that_is_no_regular_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mut case = case("irregular-index");
+    let (dir, _) = two_commits(&mut case, true);
+    let index = index_of(&dir);
+    std::fs::remove_file(&index).expect("remove the index that the writer kept");
+    let target = case.file(case.path().join("target"));
+    File::create_new(&target).expect("make the link's target");
+    let log = files(&dir).1;
+    let refused = Err(OpenError::Failed {
+        step: super::LOG,
+        code: 0,
+    });
+    for row in [
+        "a FIFO at 0600",
+        "a FIFO at 0400",
+        "a directory",
+        "a link",
+        "a dangling link",
+    ] {
+        let mut ends = None;
+        match row {
+            "a FIFO at 0600" | "a FIFO at 0400" => {
+                mkfifo(&index);
+                let both = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&index);
+                ends = Some(both.expect("hold both ends of the FIFO"));
+                let bits = if row == "a FIFO at 0400" {
+                    0o400
+                } else {
+                    0o600
+                };
+                set_index_mode(&dir, bits);
+            }
+            "a directory" => std::fs::create_dir(&index).expect("make a directory"),
+            "a link" => symlink(&target, &index).expect("link the index's name"),
+            _ => symlink(case.path().join("absent"), &index).expect("link to no entry"),
+        }
+        let kind = std::fs::symlink_metadata(&index)
+            .expect("read the entry")
+            .file_type();
+        assert_eq!(IntakeSpool::open(&dir).map(drop), refused, "{row}");
+        let found = std::fs::symlink_metadata(&index).expect("read the entry again");
+        assert_eq!(found.file_type(), kind, "{row}: the entry stands");
+        if row == "a FIFO at 0400" {
+            assert_eq!(found.permissions().mode() & 0o777, 0o400, "{row}: its mode");
+        }
+        assert_eq!(files(&dir).1, log, "{row}: the log keeps its bytes");
+        drop(ends);
+        if row == "a directory" {
+            std::fs::remove_dir(&index).expect("remove the directory");
+        } else {
+            std::fs::remove_file(&index).expect("remove the entry");
+        }
+    }
     case.remove();
 }
