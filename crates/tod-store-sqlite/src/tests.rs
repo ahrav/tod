@@ -3526,7 +3526,12 @@ mod directory_sync {
             connection
         };
         let open = |path: &Path| File::open(path);
-        let sync = |_: &File| Err(Error::from_raw_os_error(5));
+        let sync = |handle: &File| {
+            if handle.metadata()?.is_dir() {
+                return Err(Error::from_raw_os_error(5));
+            }
+            handle.sync_all()
+        };
         let store = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &sync)
             .expect("the store opens");
         let phase = store.fault().map(|fault| fault.phase());
