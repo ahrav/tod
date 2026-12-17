@@ -7101,7 +7101,7 @@ mod first_use {
         }
 
         #[test]
-        fn beside_a_log_past_one_piece_the_first_use_copies_every_frame_through_its_pieces() {
+        fn beside_a_log_past_one_piece_the_first_use_writes_every_byte_back() {
             let peer = peer("beside_a_log_past_one_piece", 133, Durability::Full);
             peer.connection
                 .pragma_update(None, "wal_autocheckpoint", 0)
@@ -7110,12 +7110,38 @@ mod first_use {
             for payload in &large {
                 insert(&peer.connection, payload);
             }
-            assert!(
-                log_len(&peer.path) > 1 << 20,
-                "the log runs past one piece of 1 MiB"
-            );
-            let store = open(&peer.root);
+            let log = log_len(&peer.path);
+            assert!(log > 1 << 20, "the log runs past one piece of 1 MiB");
+            let marks = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&marks);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        if matches!(context.action, AuthAction::Transaction { .. }) {
+                            let io = fs::read_to_string("/proc/thread-self/io")
+                                .expect("read the thread's counts of I/O");
+                            let written = io
+                                .lines()
+                                .find_map(|line| line.strip_prefix("wchar: "))
+                                .and_then(|count| count.parse::<u64>().ok())
+                                .expect("the thread's count of written bytes");
+                            seen.lock().expect("lock the marks").push(written);
+                        }
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            marks.lock().expect("lock the marks").clear();
             assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            let marks = marks.lock().expect("lock the marks").clone();
+            assert_eq!(
+                marks
+                    .get(1)
+                    .zip(marks.first())
+                    .map(|(end, start)| end - start),
+                Some(log),
+                "between BEGIN and ROLLBACK the first use writes the log's every byte back: {marks:?}"
+            );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
             drop((store, peer.connection));

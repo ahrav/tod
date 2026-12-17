@@ -56,10 +56,12 @@ bytes are written back, and it keeps out a peer's checkpoint that restarts or tr
 write lock too. A reader reads the same bytes throughout, and a peer's passive checkpoint copies the same bytes. The
 lock is released ahead of the pass, which takes it again: a commit that lands between the two is synced by its writer
 and copied by the pass. A peer's truncating checkpoint between the reading and the lock leaves a log shorter
-than the count; the engine shortens a log only behind a checkpoint that copied every frame into the file and synced
-it, so the write stops at the log's length under the lock and leaves out no byte that still needs a sync. Two
-handles whose first uses overlap beside one log meet this order: the one that takes the lock first truncates the
-log behind its pass while the other waits at `BEGIN IMMEDIATE`. The count is the frame count and not the file's length, since a log file can be far longer
+than the count; the engine shortens a log only behind a checkpoint that copied every frame into the file and,
+at the store's synchronous level, synced it, so the write stops at the log's length under the lock and leaves out no byte that still needs a sync. Two
+handles whose first uses overlap beside one log can meet this order: the one that takes the lock first truncates the
+log behind its pass while the other waits at `BEGIN IMMEDIATE`. In the other order the waiting handle takes the lock
+between the first one's `ROLLBACK` and its pass, writes the log back while that pass waits, and the pass then
+truncates it; both orders end with the log emptied. The count is the frame count and not the file's length, since a log file can be far longer
 than its frames: the bound of "A handle runs every checkpoint itself" lets it reach 256 MiB, and a full pass keeps
 the file's length. The form is the harness's prototype, commit `747e3d05` of the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-3`.
@@ -164,7 +166,8 @@ reading, `BEGIN`, `ROLLBACK` and truncating statement in that order, with the lo
 reading and at `BEGIN` and moved at `ROLLBACK` and at the truncating statement; and a handle that only read beside a
 log closing with the file's and the log's bytes as they were, behind which a handle whose first put passed closes with
 no log left. The pre-PR review added four: a peer's truncating checkpoint at the first use's `BEGIN`, behind which
-the put passes with no fault; a log of more than 1 MiB, every payload of which a later handle reads from the file; a
+the put passes with no fault; a log of more than 1 MiB, every byte of which the first use writes back between `BEGIN` and `ROLLBACK` by the
+thread's count of written bytes, and every payload of which a later handle reads from the file; a
 handle admitted under `NoSync` beside a log that holds bytes, whose close removes the log; and an ignored `BEGIN
 IMMEDIATE`, which quarantines with no byte written. By the lead's ruling on the landed cases that the second write
 moves, two more cases hold what three edited legs held on the base and no longer reach: the pass's wait at a peer's
@@ -209,8 +212,8 @@ Nine limits stay.
 8. A failed `create`. Behind a failed sync of the root, `create` answers its error, and a later `open` of that root
    can pass while the root's entries stand in the kernel's cache alone; the sweep reads those rows on every build, and
    they are no part of this entry.
-9. A page dropped ahead of the write. Where the kernel drops a clean page of the log between the index's rebuild
-   at the admission and the second write's read, the write reads the device's older bytes back, writes them again,
+9. A page dropped ahead of the write. Where the kernel drops a clean page of the log between the last rebuild
+   of the index (at the admission, where no other connection holds it) and the second write's read, the write reads the device's older bytes back, writes them again,
    and the pass copies them unchecked, as "A handle's first use empties a log that holds bytes" states of its own
    copy. For a handle that reads long before its first put the window is that long.
 

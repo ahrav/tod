@@ -287,7 +287,7 @@ fn rewrite(
         .map_err(engine)?;
     let frame = u64::from(page) + 24;
     let end = frames
-        .unsigned_abs()
+        .cast_unsigned()
         .saturating_mul(frame)
         .saturating_add(32);
     connection
