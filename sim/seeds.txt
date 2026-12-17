@@ -81,6 +81,9 @@
 382 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.mark, with the check of the store's scope taken out of the mark of the kernel's `dispatch` in a scratch copy of 700300c; passes at 700300c
 70 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.mark, with the checks of the chain's scopes taken out of that mark in a scratch copy of 700300c; passes at 700300c
 25 # failed: sim::i4::a_bind_and_a_send_commit_under_the_stored_authority, admitted.bind, with the checks of the rows its walk read taken out of the kernel's `bind` in a scratch copy of 700300c; passes at 700300c
+41 # failed: sim::i4::a_walk_across_two_moved_rows_plans_again, unclassified-error, with the answer of the second read of a `bind` over the transaction bound left unused in a scratch copy of a52f37e; passes at a52f37e
+46 # failed: sim::i4::a_walk_across_two_moved_rows_plans_again, unclassified-error, with the answer of the second read of a mark over the transaction bound left unused in the kernel's `dispatch` in a scratch copy of a52f37e; passes at a52f37e
+137 # failed: sim::i4::a_walk_across_two_moved_rows_plans_again, unclassified-error, with the answer of the second read of a finish over the transaction bound left unused in a scratch copy of a52f37e; passes at a52f37e
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
