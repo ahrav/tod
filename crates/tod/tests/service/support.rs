@@ -763,19 +763,30 @@ pub fn fill(pipe: impl std::os::fd::AsFd) -> usize {
         b"sparc" | b"sparc64" => 0x4000,
         _ => 0o4000,
     };
+    const BUDGET: usize = 1 << 24;
     let descriptor = pipe.as_fd().as_raw_fd();
+    let given = pipe.as_fd().try_clone_to_owned().map(fs::File::from);
+    let given = given.expect("a copy of the given descriptor");
     let mut pipe = fs::OpenOptions::new()
         .write(true)
         .custom_flags(NONBLOCK)
         .open(format!("/proc/self/fd/{descriptor}"))
         .expect("the pipe opens again");
-    let kind = pipe
-        .metadata()
-        .expect("the opened descriptor's metadata")
-        .file_type();
-    assert!(kind.is_fifo(), "descriptor {descriptor} names a pipe");
+    let identity = |file: &fs::File| {
+        let found = file.metadata().expect("a descriptor's metadata");
+        (found.file_type().is_fifo(), found.dev(), found.ino())
+    };
+    let reopened = identity(&pipe);
+    assert!(
+        reopened.0 && reopened == identity(&given),
+        "descriptor {descriptor} names a pipe"
+    );
     let mut filled = 0;
     loop {
+        assert!(
+            filled <= BUDGET,
+            "descriptor {descriptor} fills within {BUDGET} bytes"
+        );
         match pipe.write(b"\n") {
             Ok(count) => filled += count,
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
