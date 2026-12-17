@@ -278,8 +278,8 @@ mod witness {
                 && lost.iter().all(|item| count(item) == 0);
             reached.then_some(())
         };
-        let premise =
-            "one crash between an intake commit and its ack, made again by a later intake";
+        let premise = "one crash between an intake commit and its ack, one acknowledgement made again, \
+                       no failed acknowledgement and no applied commit answered Unavailable";
         let crashes = crate::search::with_words(&[tod_sim::report::Word::Crash], SEARCH_BOUND);
         let (seed, ()) = crate::search::first_seed(crashes, premise, recovers);
         let report = tod_sim::report::run_case(

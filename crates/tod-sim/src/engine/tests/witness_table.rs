@@ -1528,23 +1528,17 @@ fn shared_operation(oracle: Oracle) -> Shown {
     judge_shared_operation(seed, oracle, &report, &schedule)
 }
 
-/// Seeds with cohort 1 and episode digit 3 target `request_effect`. The search selects a run in which slot
-/// 1's nested step stores the one operation ahead of slot 0's first commit, and episode 2 fires.
 #[test]
 fn a_shared_operation_s_conflict_earns_nothing_and_the_retry_counts_once_at_a_searched_seed() {
     const SEARCH_BOUND: u64 = 4096;
     let shared = |seed: u64| {
-        let (report, schedule) = shared_operation_at(Oracle::Off, seed);
-        let reached = schedule.nested && schedule.stored.len() == 1 && fired(&report) == Some(2);
-        reached.then_some(())
+        let (_, schedule) = shared_operation_at(Oracle::Off, seed);
+        (schedule.nested && schedule.stored.len() == 1).then_some(())
     };
-    let premise = "slot 1 stores the shared operation inside slot 0's request, and episode 2 fires";
-    let aimed = (0..SEARCH_BOUND).filter(|seed| {
-        (
-            crate::seed::cohort(*seed),
-            crate::seed::episode_digit(*seed),
-        ) == (1, 3)
-    });
+    let premise = "slot 1's nested step stores the one shared operation ahead of slot 0's first commit \
+                   inside its request";
+    let aimed = (0..SEARCH_BOUND)
+        .filter(|seed| crate::seed::cohort(*seed) == 1 && crate::seed::episode_digit(*seed) == 3);
     let (seed, ()) = crate::search::first_seed(aimed, premise, shared);
     for oracle in [Oracle::On, Oracle::Off] {
         let (report, schedule) = shared_operation_at(oracle, seed);
@@ -1686,7 +1680,8 @@ fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant_at_a_searched_se
         let (_, seen) = overtaken(seed, Oracle::Off);
         seen.is_some_and(|(lapsed, _)| lapsed).then_some(())
     };
-    let premise = "a clock move past the new lease's expiry at the claim's commit";
+    let premise = "the store clock stands past the new lease's stored expiry behind the applied commit \
+                   of a claim";
     let moves = || crate::search::with_words(&[crate::report::Word::Delay], SEARCH_BOUND);
     let (first, ()) = crate::search::first_seed(moves(), premise, lapsed);
     let behind = moves().filter(|seed| *seed > first);

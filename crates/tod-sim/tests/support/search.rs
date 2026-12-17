@@ -27,8 +27,17 @@ pub(crate) fn first_seed<T: Send>(
     premise: &str,
     reach: impl Fn(u64) -> Option<T> + Sync,
 ) -> (u64, T) {
-    let seeds: Vec<u64> = seeds.into_iter().collect();
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    first_seed_on(threads, seeds, premise, reach)
+}
+
+fn first_seed_on<T: Send>(
+    threads: usize,
+    seeds: impl IntoIterator<Item = u64>,
+    premise: &str,
+    reach: impl Fn(u64) -> Option<T> + Sync,
+) -> (u64, T) {
+    let seeds: Vec<u64> = seeds.into_iter().collect();
     let next = AtomicUsize::new(0);
     let earliest = AtomicUsize::new(usize::MAX);
     let found: Mutex<Option<(usize, T)>> = Mutex::new(None);
@@ -78,24 +87,41 @@ pub(crate) fn with_words(words: &[Word], bound: u64) -> impl Iterator<Item = u64
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, PoisonError};
 
-    use super::first_seed;
+    use super::{first_seed, first_seed_on};
 
     #[test]
     fn the_earliest_seed_that_reaches_the_premise_is_returned_with_every_seed_ahead_of_it_tried() {
-        let tried = Mutex::new(BTreeSet::new());
-        let reach = |seed: u64| {
-            tried
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(seed);
-            (seed >= 1000 && seed % 7 == 3).then_some(seed * 2)
-        };
-        let found = first_seed(0..4096, "a seed from 1000 that leaves 3 by 7", reach);
-        assert_eq!(found, (1004, 2008));
-        let tried = tried.into_inner().unwrap_or_else(PoisonError::into_inner);
-        assert!((0..=1004).all(|seed| tried.contains(&seed)));
+        let host = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        for threads in [1, 2, 8, host] {
+            let tried = Mutex::new(BTreeSet::new());
+            let later = AtomicBool::new(false);
+            let reach = |seed: u64| {
+                tried
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(seed);
+                if threads > 1 && seed == 1004 {
+                    while !later.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                }
+                let reached = (seed >= 1000 && seed % 7 == 3).then_some(seed * 2);
+                later.fetch_or(seed == 1011, Ordering::Release);
+                reached
+            };
+            let premise = "a seed from 1000 that leaves 3 by 7";
+            let found = first_seed_on(threads, 0..4096, premise, reach);
+            assert_eq!(found, (1004, 2008), "{threads} threads");
+            let tried = tried.into_inner().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                (0..=1004).all(|seed| tried.contains(&seed)),
+                "{threads} threads"
+            );
+            assert!(tried.len() < 4096, "{threads} threads: the search stops");
+        }
     }
 
     #[test]

@@ -611,15 +611,16 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter_at_a_sea
         let hosted = |seed: u64| {
             let seen = nested_step(seed, false);
             // At some seeds the scenario ends with an arrival unpushed; such a run reaches no premise.
-            (seen.failure.is_none() && seen.host == Some((SlotId(0), hosting))).then_some(())
+            (seen.failure.is_none() && seen.host == Some((SlotId(0), hosting))).then_some(seen)
         };
-        let premise =
-            format!("slot 1's step nests inside slot 0's {hosting:?}, and the run passes");
+        let premise = format!(
+            "a run without the nested failure passes, and slot 1's step nests inside the {hosting:?} \
+             of slot 0's intake"
+        );
         let nests = crate::search::with_words(&[crate::report::Word::Reorder], SEARCH_BOUND);
-        let (seed, ()) = crate::search::first_seed(nests, &premise, hosted);
-        for fail in [false, true] {
-            judge_nested_step(seed, hosting, fail, &nested_step(seed, fail));
-        }
+        let (seed, seen) = crate::search::first_seed(nests, &premise, hosted);
+        judge_nested_step(seed, hosting, false, &seen);
+        judge_nested_step(seed, hosting, true, &nested_step(seed, true));
     }
 }
 
@@ -2743,14 +2744,20 @@ fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_ex
             && records.iter().any(granted)
             && records.iter().any(onto)
             && seen.first_liveness_step == Some((expiry, 1, 0));
-        reached.then_some(())
+        reached.then(|| report.digest())
     };
-    let premise =
-        "a claim whose reply is lost, with the store clock moved onto its expiry at the stop";
+    let premise = "slot 1's claim applies under an apply-and-fail grant and returns no lease, the fault \
+                   plan moves the store clock onto the stored expiry, and the liveness phase starts at \
+                   that expiry with one task and no wait";
     let cohort = (0..SEARCH_BOUND).filter(|seed| crate::seed::cohort(*seed) == 2);
-    let (seed, ()) = crate::search::first_seed(cohort, premise, lost_onto_expiry);
+    let (seed, searched) = crate::search::first_seed(cohort, premise, lost_onto_expiry);
     let (report, seen) = observed(seed, Oracle::On);
     passed(&report);
+    assert_eq!(
+        report.digest(),
+        searched,
+        "seed {seed}: the searched run's schedule"
+    );
     let (_, holder, token, expiry) = seen.lost.expect("the premise");
     assert_eq!(
         clock_moves(&report),

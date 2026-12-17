@@ -783,42 +783,43 @@ mod tests {
 
         const SEARCH_BOUND: u64 = 4096;
         let retry_of = |report: &Report, log: &[Entry]| {
-            let counted = report.witnesses.get(FAILED_SOURCE_READ).copied();
             let stored = log.iter().position(|entry| entry.4)?;
             let (nested, method, outcome, stack, _) = &log[stored];
             let [outer, top] = stack.as_slice() else {
                 return None;
             };
-            let later = log[stored + 1..].iter().enumerate();
-            let commits = later.filter(|(_, entry)| entry.0 == *outer && entry.1 == Method::Commit);
-            let commits: Vec<usize> = commits.map(|(at, _)| stored + 1 + at).take(2).collect();
-            let [conflict, cleared] = commits[..] else {
+            let mut commits = log.iter().enumerate().skip(stored + 1);
+            let mut next_commit = || {
+                let at = commits.find(|(_, entry)| entry.0 == *outer && entry.1 == Method::Commit);
+                at.map(|(at, _)| at)
+            };
+            let (Some(conflict), Some(cleared)) = (next_commit(), next_commit()) else {
                 return None;
             };
-            let refused = matches!(log[conflict].2, Outcome::Refused(CommitError::Conflict(_)));
-            let between = &log[conflict + 1..cleared];
-            let puts = between.iter().any(|entry| entry.1 == Method::BlobPut);
+            let pumps = outer != nested && outer.0 < 2 && nested.0 < 2;
+            let recorded =
+                pumps && (top, method, outcome) == (nested, &Method::Commit, &Outcome::Done);
+            let (_, _, met, _, unread) = &log[conflict];
+            let refused = matches!(met, Outcome::Refused(CommitError::Conflict(_))) && *unread;
+            let ahead_of_retry = &log[conflict + 1..cleared];
+            let puts = ahead_of_retry
+                .iter()
+                .any(|entry| entry.1 == Method::BlobPut);
             let alone = log[stored + 1..=cleared]
                 .iter()
                 .all(|entry| entry.0 == *outer);
-            let reached = alone
-                && puts
-                && counted == Some(1)
-                && (top, method, outcome) == (nested, &Method::Commit, &Outcome::Done)
-                && outer != nested
-                && outer.0 < 2
-                && nested.0 < 2
-                && refused
-                && log[conflict].4;
+            let counted = report.witnesses.get(FAILED_SOURCE_READ).copied();
+            let reached = recorded && refused && puts && alone && counted == Some(1);
             reached.then_some(cleared)
         };
         let nested_failure = |seed: u64| {
             let (report, log) = nested_read_failure_under(seed, Oracle::Off);
             retry_of(&report, &log).map(|_| ())
         };
-        let premise = "a pump's failure record stored inside the other pump's read, the outer intake's \
-                       commit behind it refused by a conflict, a blob put ahead of its retry's commit, \
-                       and no other slot's call up to that commit";
+        let premise = "one failed source read, whose failure record a pump's nested step stores inside \
+                       the other pump's read, the outer intake's commit behind it refused by a conflict \
+                       while the failure stands, a blob put ahead of its retry's commit, and no other \
+                       slot's call up to that commit";
         let nests = crate::search::with_words(&[Word::Reorder], SEARCH_BOUND);
         let (seed, ()) = crate::search::first_seed(nests, premise, nested_failure);
         let (report, log) = nested_read_failure(seed);
