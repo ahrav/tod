@@ -3913,6 +3913,8 @@ mod directory_sync {
         struct Syncs {
             dir: PathBuf,
             calls: RefCell<Vec<(&'static str, Option<u64>)>>,
+            /// `"log"` or `"directory"` fails each sync of that file; `"emptied log"` fails a sync of the log
+            /// while it holds 0 bytes.
             fails: Option<&'static str>,
         }
 
@@ -3935,8 +3937,10 @@ mod directory_sync {
                 } else {
                     "other"
                 };
-                self.calls.borrow_mut().push((file, len(&self.dir)));
-                if self.fails == Some(file) {
+                let length = len(&self.dir);
+                self.calls.borrow_mut().push((file, length));
+                let emptied = file == "log" && length == Some(0);
+                if self.fails == Some(file) || (emptied && self.fails == Some("emptied log")) {
                     return Err(io::Error::from_raw_os_error(5));
                 }
                 handle.sync_all()
@@ -4742,15 +4746,15 @@ mod directory_sync {
         }
 
         #[test]
-        fn the_step_syncs_the_emptied_log_behind_the_checkpoint_and_ahead_of_the_directory() {
+        fn the_step_syncs_the_log_ahead_of_its_pass_and_the_emptied_log_ahead_of_the_directory() {
             for adopted in [false, true] {
                 let dir = logged_store("sync-emptied");
-                let syncs = Syncs::new(&dir, None);
+                let (syncs, full) = (Syncs::new(&dir, None), len(&dir));
                 let store = body(&dir, adopted.then(|| connect(&dir)), &syncs).expect("the call");
                 assert_eq!(
                     syncs.calls(),
-                    [("log", Some(0)), ("directory", Some(0))],
-                    "the emptied log once, then the directory; adopted: {adopted}"
+                    [("log", full), ("log", Some(0)), ("directory", Some(0))],
+                    "the log at its full length, the emptied log, then the directory; adopted: {adopted}"
                 );
                 image_holds(&dir, 0, &[1, 2]);
                 drop(store);
@@ -4761,8 +4765,18 @@ mod directory_sync {
                     class: ErrorClass::Io,
                     code: 5,
                 };
+                let (syncs, full) = (Syncs::new(&dir, Some("log")), len(&dir));
+                let answer = body(&dir, adopted.then(|| connect(&dir)), &syncs).map(drop);
+                let leg = format!("the first sync fails; adopted: {adopted}");
+                assert_eq!(answer, Err(failed.clone()), "the call's refusal; {leg}");
+                assert_eq!(
+                    syncs.calls(),
+                    [("log", full)],
+                    "no pass, no other sync; {leg}"
+                );
+                assert_eq!(len(&dir), full, "the log keeps its bytes; {leg}");
                 for (call, step) in [(1, "the step's sync"), (2, "the gate's sync")] {
-                    let syncs = Syncs::new(&dir, Some("log"));
+                    let syncs = Syncs::new(&dir, Some("emptied log"));
                     let answer = body(&dir, adopted.then(|| connect(&dir)), &syncs).map(drop);
                     let leg = format!("call {call}, {step}; adopted: {adopted}");
                     assert_eq!(
@@ -4770,11 +4784,11 @@ mod directory_sync {
                         Err(failed.clone()),
                         "a failed sync of the log refuses the call; {leg}"
                     );
-                    assert_eq!(
-                        syncs.calls(),
-                        [("log", Some(0))],
-                        "no directory sync follows; {leg}"
-                    );
+                    let mut expected = vec![("log", Some(0))];
+                    if call == 1 {
+                        expected.insert(0, ("log", full));
+                    }
+                    assert_eq!(syncs.calls(), expected, "no directory sync follows; {leg}");
                     assert_eq!(
                         len(&dir),
                         Some(0),
