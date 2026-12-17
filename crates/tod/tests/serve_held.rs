@@ -1632,6 +1632,17 @@ fn a_grant_taken_back_ahead_of_the_wake_sends_nothing() {
     assert_eq!(found.sent, None, "{:?}", found.said);
     assert_eq!(found.operations(), [(OperationState::Intended, None)]);
     assert_eq!(found.task().state, TaskState::Waiting);
+    let puts = [(2, true), (2, false)];
+    for then in [Then::Finish, Then::StepOrFinish] {
+        let name = format!("serve-held-grant-back-{then:?}");
+        let found = granted_as_wired(&name, then, 6, &puts);
+        assert_eq!(found.claims, (0..6).collect::<Vec<usize>>());
+        assert_eq!(found.sent, None, "{:?}", found.said);
+        assert_eq!(found.operations(), [(OperationState::Intended, None)]);
+        assert_eq!(found.task().state, TaskState::Running);
+        let confirmed = Said::Effect(OperationState::Confirmed);
+        assert_eq!(found.answered(&confirmed), 0, "{:?}", found.said);
+    }
 }
 
 #[test]
