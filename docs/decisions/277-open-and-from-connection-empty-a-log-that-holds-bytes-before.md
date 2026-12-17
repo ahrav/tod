@@ -69,7 +69,8 @@ The engine gives the answer 0, 0 and 0 to this statement only where the log hold
 log is truncated to no bytes. Where frames were left to copy, this statement synced the log, copied them and
 synced the file through the connection's own descriptor before the engine stored the copied count. The engine
 does not sync the log it truncated, so the step does. Every row visible at the call's first read then stands in
-the file behind a sync, with no older log in front of it, within the limits below; a row committed later stands
+the file behind a sync, with no older log in front of it, within the limits below; that statement holds for one
+process on a store, and limit 9 states what a second process can leave. A row committed later stands
 in the log behind its commit's sync, as before.
 
 The call cannot tell a recovered log from a live peer's, so a live peer's log that holds bytes is emptied too,
@@ -378,6 +379,12 @@ same way.
    handle. The unit case of the
    log's sync reads both refusals through both bodies, the kept entry of 0 bytes, and the later call that syncs it
    ahead of the directory and reads the copied record; the late-interrupt case reads the same with a failing sync.
+9. **More than one process.** What the step makes durable holds for one process on a store. A writer that is
+   killed inside the engine's restart of the log beside a live peer in another process leaves a count of copied
+   frames that the peer trusts, and commits acknowledged behind that count can be absent; an outside measurement
+   of the campaign read 507 of 2,448 acknowledged writes absent in each of two runs. The step trusts that count as
+   every connection of the engine does. The first deployment keeps the condition of one process a store, and
+   issue 295 writes the entry on that window for the three stores.
 
 ## Wrong builds that no case can tell from this one
 
