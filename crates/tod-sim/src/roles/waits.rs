@@ -170,7 +170,7 @@ fn answered(
     classify(&error, false).map(Some)
 }
 
-fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
+pub(crate) fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
     let now = ctx.world().store_time().as_millis();
     let at = now
         .saturating_add(wait.deadline_ms)
@@ -371,6 +371,7 @@ mod tests {
             findings: 0,
             expected: ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]),
             ahead: false,
+            bulk: false,
         });
         (rig, slot, plan, task)
     }

@@ -71,6 +71,9 @@ pub struct TaskPlan {
     pub findings: usize,
     pub expected: ExpectedWork,
     pub ahead: bool,
+    /// Each slot's run step tries in the fault phase, once each, a step and a park over the transaction
+    /// bound, which name `BULK` intents.
+    pub bulk: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -186,6 +189,7 @@ impl TaskPlan {
             tasks,
             closing,
             ahead: shape.waits.ahead,
+            bulk: false,
         }
     }
 
@@ -219,6 +223,19 @@ impl TaskPlan {
         }
         pushes
     }
+}
+
+/// The count of intents in a step over the bound. With the step's fence, its task and one more entry (a
+/// handled event, or a park's check of its witness wait) they are 66 entries, two more than a transaction
+/// holds.
+pub const BULK: usize = 63;
+
+/// The `n`-th intent of a step over the bound at the destination of fixture ordinal `to`. Each has a kind
+/// of its own, so each names an operation of its own.
+#[must_use]
+pub fn bulk_request(to: usize, n: usize) -> EffectRequest {
+    let kind = EffectKind::new(&format!("bulk{n}")).expect("a valid label");
+    EffectRequest::new(kind, destination(to), b"bulk".to_vec())
 }
 
 /// An intent of `kind` `send` at the destination of fixture ordinal `to`, with `payload`.

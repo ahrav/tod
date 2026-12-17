@@ -1,7 +1,7 @@
 //! The list of the rig's cases, each a name, the invariant it gives evidence for, and its run.
 
 use crate::report::Case;
-use crate::scenarios::{authority, burst, tasks, waits};
+use crate::scenarios::{authority, bound, burst, tasks, waits};
 
 #[must_use]
 pub fn all() -> Vec<Case> {
@@ -10,6 +10,7 @@ pub fn all() -> Vec<Case> {
         tasks::cases(),
         waits::cases(),
         authority::cases(),
+        bound::cases(),
     ]
     .concat()
 }
