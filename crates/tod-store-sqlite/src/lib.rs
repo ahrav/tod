@@ -284,6 +284,17 @@ impl SqliteStore {
     ///
     /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
     ///
+    /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
+    /// When `first_byte` reads a byte, admission requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a successful sync of the WAL descriptor opened before the checkpoint.
+    /// The sync makes the truncation durable.
+    /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
+    /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
+    /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
+    /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
+    /// If an earlier failed sync left log frames unwritten, a power loss between the checkpoint's first write to `store.db` and the sync of the emptied log can lose rows.
+    /// If the lost commit grew `store.db`, the store can remain unreadable until restore (limit 1 of `docs/decisions/277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`).
+    /// A `Pass::Held` checkpoint that copied every frame leaves that exposure standing until a later call empties the log or a writer starts the log again.
+    ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
