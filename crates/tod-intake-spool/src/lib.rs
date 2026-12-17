@@ -346,6 +346,13 @@ impl IntakeSpool {
     /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
     /// journal exists, the log has an irregular file type, or the log or its index is a regular file with more
     /// than one hard link.
+    /// Before the mode check, `open` refuses a `spool.db` whose owner differs from the user that `run_user` reads,
+    /// with `Failed` at "find the spool's files under this process's user" and code 0. After the `spool.db` mode
+    /// check passes, `sound` refuses a `spool.db` with more than one hard link with `Failed` at "find the spool file
+    /// under one name" and code 0.
+    /// For a regular log file with one hard link, `sound` rejects an owner mismatch at "find the spool's files
+    /// under this process's user" and a nonempty log missing either the owner read bit or the owner write bit at
+    /// "find the spool's log as a regular file", each with code 0; an empty log passes whatever its mode.
     /// Admission checks the application id, layout and base in one read transaction, and the connection the
     /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
@@ -353,6 +360,12 @@ impl IntakeSpool {
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
     /// If the check passes and the log is nonempty, `empty_log` calls `rewrite` and then truncates the log before
     /// `open` returns the handle.
+    /// Under the exclusive lock, after `check_quiescent` succeeds and before `kept` opens the connection, `repair`
+    /// sets mode 0600 by path when the log is an empty regular file with one hard link, its UID equals `user`, and
+    /// its low nine permission bits differ from 0600.
+    /// Admission compares the stored schema rows with the layout's expected rows in the same read transaction, after
+    /// validating `main.user_version` and before reading `base.position`. A mismatch immediately returns
+    /// `OpenError::Schema` under either lock.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
     /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
@@ -367,8 +380,8 @@ impl IntakeSpool {
     ///
     /// # Errors
     ///
-    /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, or `Layout` for the corresponding validation
-    /// errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
+    /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, `Layout`, or `Schema` for the corresponding
+    /// validation errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
     /// checkpoint answers `Failed` at "empty the spool's log" with code 5, and a failed open, read, write or sync of
     /// the log answers `Failed` at "sync the spool's log" with the system's code. The mode checks resolve entries by
     /// name, so the
@@ -1410,6 +1423,7 @@ fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
 }
 
+/// A new pipe's owner UID identifies the user under which the process creates files.
 fn run_user() -> std::io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
     let (read, _) = std::io::pipe()?;
@@ -1427,6 +1441,8 @@ fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
     Ok(())
 }
 
+/// The engine sets 0600 on a log right after it creates one under the umask, so `repair` restores that mode on an
+/// empty log left by a crash between creation and the mode change. Path-based chmod works even at mode 0000.
 fn repair(log: &Path, found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
     use std::os::unix::fs::MetadataExt;
     let masked = |seen: &fs::Metadata| {
@@ -1463,6 +1479,9 @@ fn schema(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<String>> 
     rows.collect()
 }
 
+/// `layout_rows` derives the expected schema rows by applying `layout::STEP_1` to an in-memory database. The rows
+/// stay in `ROWS` for later calls. A failing call maps the error with `OpenError::engine(SCRATCH)` and returns
+/// before `ROWS.get_or_init`.
 fn layout_rows() -> Result<&'static [String], OpenError> {
     static ROWS: OnceLock<Vec<String>> = OnceLock::new();
     if let Some(rows) = ROWS.get() {
