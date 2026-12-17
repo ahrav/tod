@@ -799,8 +799,8 @@ mod ld_5_concurrent_ends_300_runs {
     use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::intake::{Batch, Intake};
     use tod_core::ports::record_store::{
-        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
-        Transaction, Versioned,
+        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+        RecordStore, Transaction, Versioned,
     };
     use tod_core::ports::runner::{RunPoll, Runner, Submitted};
     use tod_core::ports::wiring::Ports;
@@ -965,6 +965,14 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(figures, Ok(vec![Figure::Value(21.25), Figure::Count(300)]));
         support::ended(&support::open_records(&case.layout(), &clock), 300);
         case.finish();
+    }
+
+    #[test]
+    fn the_load_holds_300_arrivals_a_bound_of_64_steps_and_the_kind_load_concurrent() {
+        assert_eq!(
+            (load::ARRIVALS, load::STALL, load::KIND),
+            (300, 64, "load.concurrent")
+        );
     }
 
     fn positions(case: &Fixture) -> (u64, u64) {
@@ -1213,17 +1221,32 @@ mod ld_5_concurrent_ends_300_runs {
             clock: clock.clone(),
             started: AtomicUsize::new(0),
         });
-        let figures = load::drive(&opened, host_ports(&opened, &fixed), runner.clone());
+        let mut ports = host_ports(&opened, &fixed);
+        let store = watching(&mut ports, |_, rows| rows);
+        let figures = load::drive(&opened, ports, runner.clone());
         drop(opened);
         assert_eq!(figures, Err(Word::Stalled));
         let moved = 3 * (load::ARRIVALS.div_ceil(tod::serve::run::PAGE.get()) - 1) + 1;
-        let steps = moved + load::STALL;
+        let steps = moved + 64;
+        let after_a_step = [
+            Call::Get(Key::SourceCursor(support::source())),
+            Call::Other("pending_event_summary"),
+            Call::Other("now"),
+        ];
+        let calls = store.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        let stepped = calls.windows(3).filter(|calls| *calls == after_a_step);
+        assert_eq!(
+            stepped.count(),
+            steps,
+            "after each step the load reads the cursor, the pending summary and the store's clock; the take-in \
+             of step {moved} is the last that moves the cursor, and 64 steps follow it"
+        );
+        drop(calls);
+        drop(store);
         assert_eq!(
             runner.started.load(Ordering::SeqCst),
             (steps + 1) / 3,
-            "a run takes three steps, a claim, a start and an end at its deadline; the take-in of step {moved} \
-             is the last that moves the cursor, and {} steps follow it",
-            load::STALL
+            "a run takes three steps, a claim, a start and an end at its deadline"
         );
         let records = support::open_records(&case.layout(), &clock);
         assert_eq!(support::events(&records).len(), 300);
@@ -1247,10 +1270,15 @@ mod ld_5_concurrent_ends_300_runs {
         Other(&'static str),
     }
 
-    /// `Watched` passes each call to `store` and keeps the calls in their order.
+    /// The rows that a `Watched` store answers to a scan of a kind, from the rows its store holds.
+    type Shown = fn(RecordKind, Vec<Versioned>) -> Vec<Versioned>;
+
+    /// `Watched` passes each call to `store` and keeps the calls in their order. A scan answers the store's
+    /// rows as `shown` gives them.
     struct Watched {
         store: Arc<dyn RecordStore>,
         calls: Mutex<Vec<Call>>,
+        shown: Shown,
     }
 
     impl Watched {
@@ -1277,7 +1305,7 @@ mod ld_5_concurrent_ends_300_runs {
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
             self.log(Call::Scan(kind));
-            self.store.scan(kind)
+            self.store.scan(kind).map(|rows| (self.shown)(kind, rows))
         }
 
         passed! {
@@ -1293,16 +1321,23 @@ mod ld_5_concurrent_ends_300_runs {
         }
     }
 
+    /// Puts a `Watched` store in the place of the record store of `ports` and returns it.
+    fn watching(ports: &mut Ports, shown: Shown) -> Arc<Watched> {
+        let store = Arc::new(Watched {
+            store: ports.record_store.clone(),
+            calls: Mutex::default(),
+            shown,
+        });
+        ports.record_store = store.clone();
+        store
+    }
+
     /// Runs `load::drive` over the service's ports of `opened` with a `Watched` record store and, where
     /// `unminted` is set, a worker clock past the range of an id. Answers the figures and the store's calls.
     fn watched(opened: &Opened, unminted: bool) -> (Result<Vec<Figure>, Word>, Vec<Call>) {
         let fixed = Fixed::default();
         let mut ports = host_ports(opened, &fixed);
-        let store = Arc::new(Watched {
-            store: ports.record_store.clone(),
-            calls: Mutex::default(),
-        });
-        ports.record_store = store.clone();
+        let store = watching(&mut ports, |_, rows| rows);
         if unminted {
             ports.clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1 << 48)));
         }
@@ -1382,6 +1417,124 @@ mod ld_5_concurrent_ends_300_runs {
             "the root passed and took the appends"
         );
         case.finish();
+    }
+
+    /// Answers `rows` with `change` applied to the last row, which leaves where `change` answers `None`.
+    fn last_as(mut rows: Vec<Versioned>, change: fn(Record) -> Option<Record>) -> Vec<Versioned> {
+        if let Some(row) = rows.pop() {
+            let version = row.version();
+            let changed = change(row.into_record());
+            rows.extend(changed.map(|record| Versioned::new(record, version)));
+        }
+        rows
+    }
+
+    /// Runs `load::drive` on a new set-up root over a record store that answers each scan through `shown`.
+    /// Holds that the load reads `stalled` while the store holds 300 events `Handled` and 300 tasks `Done`
+    /// and the spool is drained.
+    fn miscounted(shown: Shown) {
+        let case = Fixture::new("load-miscounted");
+        let clock = support::StoreClock::at(START);
+        let ticking = store_clock(|reads| START + 1_000 + reads);
+        let opened = load::set_up(case.root(), &ticking).expect("the service's set-up");
+        case.stores(case.root(), &*opened.records);
+        let fixed = Fixed::default();
+        let mut ports = host_ports(&opened, &fixed);
+        let store = watching(&mut ports, shown);
+        let figures = load::drive(&opened, ports, fixed.runner.clone());
+        drop((opened, store));
+        assert_eq!(
+            figures,
+            Err(Word::Stalled),
+            "the figures wait on the rows that the scans answer"
+        );
+        let (last, acked) = positions(&case);
+        assert_eq!(acked, last, "the spool is drained");
+        support::ended(&support::open_records(&case.layout(), &clock), 300);
+        case.finish();
+    }
+
+    #[test]
+    fn a_scan_that_answers_299_events_or_one_event_pending_prints_no_runs() {
+        miscounted(|kind, rows| match kind {
+            RecordKind::Event => last_as(rows, |_| None),
+            _ => rows,
+        });
+        miscounted(|_, rows| {
+            last_as(rows, |row| match row {
+                Record::Event(mut event) => {
+                    event.status = EventStatus::Pending;
+                    Some(Record::Event(event))
+                }
+                other => Some(other),
+            })
+        });
+    }
+
+    #[test]
+    fn a_scan_that_answers_299_tasks_or_one_task_running_prints_no_runs() {
+        miscounted(|kind, rows| match kind {
+            RecordKind::Task => last_as(rows, |_| None),
+            _ => rows,
+        });
+        miscounted(|_, rows| {
+            last_as(rows, |row| match row {
+                Record::Task(mut task) => {
+                    task.state = TaskState::Running;
+                    Some(Record::Task(task))
+                }
+                other => Some(other),
+            })
+        });
+    }
+
+    #[test]
+    fn a_root_whose_store_holds_an_event_or_a_task_behind_an_unmoved_cursor_takes_no_append() {
+        use tod_core::ports::record_store::Expect;
+
+        let donor = Fixture::new("load-donor");
+        let clock = support::StoreClock::at(START);
+        let serve = || {
+            let wait = support::done_at_first_wait();
+            let host = support::host(&clock, wait, support::no_stops());
+            tod::serve::entry(support::line(), donor.root(), host)
+        };
+        assert_eq!(serve(), 0, "the service sets the donor's root up");
+        support::append(&donor.layout(), &["a"]);
+        assert_eq!(serve(), 0, "the service handles one arrival");
+        let records = support::open_records(&donor.layout(), &clock);
+        donor.stores(donor.root(), &records);
+        let (events, tasks) = (
+            support::rows(&records, RecordKind::Event),
+            support::rows(&records, RecordKind::Task),
+        );
+        drop(records);
+        donor.finish();
+        let ([event], [task]) = (&events[..], &tasks[..]) else {
+            panic!("one event and one task: {events:?} {tasks:?}")
+        };
+        let cursor = Call::Get(Key::SourceCursor(support::source()));
+        let scans = [RecordKind::Event, RecordKind::Task].map(Call::Scan);
+        for (row, scanned) in [(event, 1), (task, 2)] {
+            let case = Fixture::new("load-planted");
+            let clock = set_up(&case);
+            let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
+            let planted = Transaction::new().put(row.clone(), Expect::Absent);
+            opened.records.commit(planted).expect("the planted row");
+            let before = positions(&case);
+            assert_eq!(before.0, before.1, "the spool holds no delivery");
+            let (figures, calls) = watched(&opened, false);
+            drop(opened);
+            assert_eq!(figures, Err(Word::Workload), "{row:?}");
+            let mut expected = vec![cursor.clone()];
+            expected.extend_from_slice(&scans[..scanned]);
+            assert_eq!(
+                calls, expected,
+                "the cursor stands at the start, and the scan that answers the row is the last call"
+            );
+            assert_eq!(positions(&case), before, "no append");
+            case.finish();
+        }
     }
 
     #[test]
