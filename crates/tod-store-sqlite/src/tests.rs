@@ -3723,8 +3723,14 @@ mod directory_sync {
             }
         }
 
+        const READ_CAP: u64 = 64 << 20;
+
         fn read_live(path: &Path) -> Vec<u8> {
-            let child = Command::new("cat")
+            let found = fs::symlink_metadata(path).expect("read the live file's entry");
+            assert!(found.is_file(), "{} is a regular file", path.display());
+            let child = Command::new("head")
+                .arg("-c")
+                .arg((READ_CAP + 1).to_string())
                 .arg(path)
                 .output()
                 .expect("read the live file in another process");
@@ -3733,20 +3739,29 @@ mod directory_sync {
                 "{}",
                 String::from_utf8_lossy(&child.stderr)
             );
+            let within = u64::try_from(child.stdout.len()).is_ok_and(|read| read <= READ_CAP);
+            assert!(within, "{} holds at most the cap", path.display());
             child.stdout
         }
 
         fn read_log(dir: &Path, cut: u64) -> Vec<u8> {
             let mut tail = Vec::new();
+            match fs::symlink_metadata(log(dir)) {
+                Ok(found) => assert!(found.is_file(), "the log's entry is a regular file"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return tail,
+                Err(error) => panic!("read the log's entry: {error}"),
+            }
             match File::open(log(dir)) {
                 Ok(file) => file
-                    .take(cut)
+                    .take(cut.min(READ_CAP + 1))
                     .read_to_end(&mut tail)
                     .map(drop)
                     .expect("read the log"),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => panic!("open the log: {error}"),
             }
+            let within = u64::try_from(tail.len()).is_ok_and(|read| read <= READ_CAP);
+            assert!(within, "the log holds at most the cap");
             tail
         }
 
