@@ -764,6 +764,35 @@ mod tests {
     }
 
     #[test]
+    fn a_bind_is_refused_by_size_from_the_chain_length_that_its_ground_names() {
+        use crate::ports::Stage;
+        use crate::slot::grounds;
+        for (rungs, refused) in [(58, false), (59, true)] {
+            let rig = rig_with(laddered(&[rungs]));
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let event = open_bind(&world, &mut slot);
+            let own = world.snapshot().cursor(source(0)).expect("a cursor").scope;
+            let top = world.ladders()[0][0];
+            assert!(Operator::put(&mut slot, own, Form::Hang(top), &[]));
+            assert_eq!(depth(&world), rungs + 2);
+            let state = world.snapshot();
+            let held = grounds(&Verb::Bind(event), None, &state, false);
+            let size = held.iter().find(|ground| ground.stage() == Stage::Size);
+            let size = size.expect("the size ground of a bind");
+            assert_eq!(size.holds(&state), refused, "{rungs} rungs");
+            let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            let too_large = bound == Err(KernelError::TooLarge);
+            assert_eq!(
+                (too_large, bound.is_ok()),
+                (refused, !refused),
+                "{rungs} rungs"
+            );
+            rig.engine.release();
+        }
+    }
+
+    #[test]
     fn a_span_operator_reaches_a_chain_of_both_ladders_and_takes_each_row_back() {
         let rig = rig_with(laddered(&[3, 2]));
         let world = Arc::clone(&rig.shared.world);
