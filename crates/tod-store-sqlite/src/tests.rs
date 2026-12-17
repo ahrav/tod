@@ -5645,8 +5645,8 @@ mod directory_sync {
                 let store = body(&dir, adopted.then(|| connect(&dir)), &syncs).expect("the call");
                 assert_eq!(
                     syncs.calls(),
-                    [("log", Some(0)), ("directory", Some(0))],
-                    "the emptied log, then the directory; adopted: {adopted}"
+                    [("log", Some(1)), ("log", Some(0)), ("directory", Some(0))],
+                    "the log's one byte written back and synced, the emptied log, then the directory; adopted: {adopted}"
                 );
                 assert!(holds(&store, 1), "the record reads; adopted: {adopted}");
                 drop(store);
