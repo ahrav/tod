@@ -128,8 +128,8 @@ wait of the blob store's ticket (#263); adapters share no code, so the loop is t
 A step that is still busy answers `OpenError::Failed` at the step string `empty the store's log`, with the class
 `Busy` and the code 5; an engine error of the statement whose class is busy is the same answer with the engine's
 code. The call returns no handle. The store stays usable: every other handle goes on, nothing is quarantined, and
-the next `open` or `from_connection` finds the log's bytes and runs the step again. A busy step has acknowledged
-nothing.
+the next `open` or `from_connection` finds the log's bytes and runs the step again, except where the opening
+checkpoint's write ended short (limit 10). A busy step has acknowledged nothing.
 
 A busy step can have written the file. It leaves one of three states: nothing copied, where the checkpoint lock
 was busy or a reader of the file alone held the read lock that the copy needs; every frame copied and the file synced, with the log kept, beside an idle writer or a reader at the
@@ -385,6 +385,12 @@ same way.
    of the campaign read 507 of 2,448 acknowledged writes absent in each of two runs. The step trusts that count as
    every connection of the engine does. The first deployment keeps the condition of one process a store, and
    issue 295 writes the entry on that window for the three stores.
+10. **A short write at the open.** A write that ends short while the opening checkpoint extends the file, under a
+   file-size limit or on a full device, can leave part of a last page. `check_length` then answers `Damaged` for
+   every later `open` and `from_connection`, although the log still holds the whole page, so a failed or busy step
+   of that kind leaves no store that the next call opens; it is repaired with the engine's tools, as `open`'s rule
+   on a cut page has it. The base's close checkpoint and automatic checkpoint run the same engine write under the
+   same limit.
 
 ## Wrong builds that no case can tell from this one
 
