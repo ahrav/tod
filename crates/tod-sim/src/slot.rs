@@ -500,6 +500,8 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
     })
 }
 
+pub const PAST_ROOM: &str = "finish.past_room";
+
 pub fn finished(mark: &Mark, after: &Snapshot, elsewhere: bool) -> Tally {
     const NAME: &str = "finished";
     let finish = matches!(
@@ -513,7 +515,12 @@ pub fn finished(mark: &Mark, after: &Snapshot, elsewhere: bool) -> Tally {
         return rule(NAME, false);
     };
     let mut tally = rule(NAME, true);
-    if !elsewhere && !protected(after, lease.task) {
+    if protected(after, lease.task) {
+        return tally;
+    }
+    if elsewhere {
+        tally.accepted.insert(PAST_ROOM, 1);
+    } else {
         fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
     }
     tally
@@ -1570,6 +1577,7 @@ mod tests {
                     (concerns(&elsewhere), elsewhere.premises["finished"]),
                     (vec![], 1)
                 );
+                assert_eq!(elsewhere.accepted_count(super::super::PAST_ROOM), 1);
                 let other = finished(&step_mark(&[]), &held, false);
                 assert_eq!((concerns(&other), other.premises["finished"]), (vec![], 0));
             }
