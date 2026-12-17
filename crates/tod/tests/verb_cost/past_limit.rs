@@ -12,15 +12,15 @@ use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    CompartmentId, CorrelationId, Cost, DeliveryKey, EffectKind, EventId, EventKind,
+    AlertKind, CompartmentId, CorrelationId, Cost, DeliveryKey, EffectKind, EventId, EventKind,
     InstructionVersion, Key, ModelVersion, OperationId, OperationState, Receipt, RunId, Serves,
     Statement, SubjectId, TaskId, Wait, WaitState,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload, run_entry_id};
 use tod_core::verbs::{
-    EffectRequest, LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy, Question, SettleOutcome,
-    Settlement, Step, StepEnd, ToolRequest, WaitRequest, WakeContext,
+    EffectRequest, LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy, Question, RESTART_BOUND,
+    SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest, WakeContext,
 };
 use tod_kernel::{EndCause, KernelError, PassKind, RunLimits, Worker};
 use tod_store_sqlite::HostClock;
@@ -683,6 +683,16 @@ fn past_the_limit_no_request_of_a_run_brings_a_model_answer_back() {
         "past_limit: {PLAIN} refused wakes of one model call and a park: {}",
         line(&whole)
     );
+    let alerts = restart_alerts(&rig);
+    assert_eq!(
+        alerts,
+        [],
+        "each park's step keeps the task under the bound"
+    );
+    println!(
+        "past_limit: behind them status lists {} alerts of the restart bound",
+        alerts.len()
+    );
     drop(worker);
     case.remove();
 }
@@ -968,5 +978,90 @@ fn an_unsent_intent_of_a_finding_moves_to_the_task_that_asks_it_again() {
         "past_limit: one finding, two tasks: an unsent intent moves to the task that asks it again and takes {} bytes out of the first task's checkpoint; a confirmed operation stays with its task",
         operation_line(intended)
     );
+    case.remove();
+}
+
+struct GivesUp {
+    replies: Arc<Mutex<Vec<String>>>,
+}
+
+impl ScriptedPeer for GivesUp {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let Some(reply) = reply else {
+            return PeerMove::Ask(RunRequest::ModelCall(append(0)));
+        };
+        let mut replies = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
+        replies.push(label(reply));
+        PeerMove::Exit
+    }
+}
+
+const ROUNDS: usize = RESTART_BOUND as usize + 16;
+
+fn restart_alerts(rig: &Rig) -> Vec<(Key, bool)> {
+    let status = rig.kernel.status().expect("status");
+    let restarts = status
+        .alerts
+        .iter()
+        .filter(|standing| standing.alert.kind() == AlertKind::RestartBound);
+    restarts
+        .map(|standing| (standing.alert.subject(), standing.recorded))
+        .collect()
+}
+
+#[test]
+fn past_the_limit_a_run_that_ends_with_no_step_is_granted_to_the_restart_bound_and_held() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "past-limit-bound");
+    let now = Arc::new(AtomicU64::new(LATE));
+    let (rig, _family, [task, other]) = open(&mut case, "bound", &now);
+    rig.kernel.cancel_task(other).expect("cancel_task");
+    limit_at(&rig, LIMIT_LINES);
+    wakes(&rig, task, &now, LIMIT_LINES + 1);
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let runner = Arc::new(InMemoryRunner::default());
+    let seen = Arc::clone(&replies);
+    runner.on_submit(Box::new(move |_| {
+        Box::new(GivesUp {
+            replies: Arc::clone(&seen),
+        })
+    }));
+    let limits = RunLimits::new(8, 60_000, PAGE);
+    let sources = vec![source("own")];
+    let worker = Worker::new(rig.ports.clone(), runner, sources, limits).expect("a worker");
+    let mut worker = worker.with_model(policy(), Cost::from_billionths(ROOMY));
+    rig.take();
+    let (mut ends, mut idle, mut whole) = (Vec::new(), 0, NONE);
+    for _ in 0..ROUNDS {
+        now.fetch_add(NEXT_WAKE_MS, Ordering::Relaxed);
+        let mut quiet = 0;
+        while quiet < 2 {
+            let pass = worker.pass();
+            whole = whole.and(&rig.take(), 1);
+            match pass.did {
+                PassKind::Ended(cause) => {
+                    ends.push(cause);
+                    break;
+                }
+                PassKind::Idle => quiet += 1,
+                _ => {}
+            }
+        }
+        idle += usize::from(quiet == 2);
+    }
+    let granted = RESTART_BOUND as usize;
+    assert_eq!(ends, vec![EndCause::PeerGone; granted], "the runs");
+    let replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(*replies, vec![REFUSED; granted], "each run's one reply");
+    assert_eq!(idle, ROUNDS - granted, "the rounds behind the bound");
+    let held = rig.kernel.claim(task);
+    assert_eq!(held, Err(KernelError::RestartBound), "a claim at the bound");
+    let alerts = restart_alerts(&rig);
+    assert_eq!(alerts, [(Key::Task(task), true)], "the restart alert");
+    println!(
+        "past_limit: a run that ends with no step: {granted} grants, each with one model call refused as too long; {idle} later rounds stay idle; a claim answers {held:?}; status lists {} recorded alert of the restart bound; in all: {}",
+        alerts.len(),
+        line(&whole)
+    );
+    drop(worker);
     case.remove();
 }
