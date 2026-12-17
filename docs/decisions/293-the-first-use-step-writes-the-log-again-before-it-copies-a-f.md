@@ -31,22 +31,33 @@ for `open` and for `from_connection` alike:
    `row` of `store.rs`, and the page size with `PRAGMA main.page_size`. The bytes to write are the log's header of
    32 bytes and that many frames of 24 bytes and one page each, and at most the file's length under the lock.
 3. It runs `BEGIN IMMEDIATE`, which takes the write lock under the connection's own busy handler, and reads that
-   the connection has left autocommit, so the write stands under the lock.
+   `main` stands in a write transaction (`TransactionState::Write`), so the write stands under the lock; a main
+   file that the engine opened read-only starts a read transaction there, which that reading refuses.
 4. It reads those bytes through the descriptor in pieces of at most 1 MiB (`PIECE`), writes each piece back at its
-   own offset, syncs the log through the function that takes the step's other syncs, and runs `ROLLBACK` on every
-   path behind the `BEGIN IMMEDIATE`.
+   own offset, and syncs the log through the function that takes the step's other syncs. Behind the `BEGIN
+   IMMEDIATE`, whatever it answered, it runs `ROLLBACK` while the connection is out of autocommit, and once more
+   where that `ROLLBACK` answered an error.
 5. It then runs the pass, the truncating form of `store::checkpoint` that the `291` entry has, and the sync of the
    emptied log that the `277` entry has.
 
 What it answers. A reading whose first column is not 0, the engine's busy row, and a `BEGIN IMMEDIATE` whose error
 is the engine's busy code are the step's busy answer: `Failed` at `empty the store's log` with the class `Busy` and
 the code 5, with the store usable, the step still owed and no byte written. An engine error of the reading, of the
-page size, of a `BEGIN IMMEDIATE` that is not busy or of the `ROLLBACK`, and a `BEGIN IMMEDIATE` that leaves the
-connection in autocommit, answer at `empty the store's log`, as the `277` entry answers an engine error of the
-step's statement. A failed read, write or sync of the log, and a failed read of its metadata under the lock, answer
+page size, of a `BEGIN IMMEDIATE` that is not busy or of the `ROLLBACK`, a `BEGIN IMMEDIATE` that leaves `main`
+outside a write transaction, and a `ROLLBACK` behind which the connection stays out of autocommit, answer at `empty
+the store's log`, as the `277` entry answers an engine error of the step's statement; the last two with the class
+`Other` and the code 0. A failed read, write or sync of the log, and a failed read of its metadata under the lock, answer
 `Failed` at `sync the store's log` with the system's code, as a failed sync of the emptied log does, and the step
-then runs no pass and no second sync. Each returns no handle and closes the connection with the close checkpoint
-held, as every refusal of the call does. The code judges no frame and holds no checksum.
+then runs no pass and no second sync; such an error answers ahead of an error of the `ROLLBACK`. Each returns no
+handle and closes the connection with the close checkpoint held, as every refusal of the call does. The code judges
+no frame and holds no checksum.
+
+The second `ROLLBACK` ends a transaction that a progress handler's interrupt of the first left open. Where a
+caller's progress handler or authorizer fails both, the transaction stays open to the connection's close. The
+binding, rusqlite 0.43.0, keeps a rollback hook's closure as client data of the connection, and the engine's close
+frees that data before its rollback of an open transaction calls the hook; a caller that installs a rollback hook
+beside such a handler meets that order at this close as at the landed closes of a handle whose `ROLLBACK` left its
+transaction open. The order stands in the binding, and the store's own build enables no hook.
 
 **An empty entry is synced where it is found.** The gate syncs an empty entry that its second reading finds,
 whether or not an entry stood at its first, and the reading behind the checks syncs every regular entry it finds,
@@ -75,9 +86,13 @@ covers a peer whose truncating checkpoint emptied the log between the reading an
 what the file holds and no byte past it.
 
 Why the frame count and not the file's length: a log's file can be far longer than its frames, up to the bound of
-256 MiB of the `291` entry, and a full pass keeps the file's length; the frames alone bound the write by what the
-pass copies. Why the step's sync function: a unit case observes that sync with the log's length, as the `277`
-entry's cases observe the step's other syncs. The form is the harness's prototype, commit `747e3d05` of the branch
+256 MiB of the `291` entry, and a full pass keeps the file's length; the write covers the frames that the reading
+counts and at most the file's length under the lock. Those frames include any that an earlier pass already copied:
+the copy into the file says nothing of whether the log's prefix is on the device, and the recovery of a later frame
+reads that prefix. A peer that restarts the log in place between the reading and the lock, behind a full pass, leaves
+the write covering the old generation's frames up to the reading's count, the same bytes that the reading implies
+without such a restart. Why the step's sync function: a unit case observes that sync with the log's length, as the
+`277` entry's cases observe the step's other syncs. The form is the harness's prototype, commit `747e3d05` of the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-3`.
 
 ## What the open leaves where its step answers an error
@@ -87,24 +102,31 @@ or a busy `BEGIN IMMEDIATE` the log and the file are as they were, and the next 
 failed read, write or sync of the log written again, the step has copied no frame: the file keeps its bytes, the log
 keeps its bytes and its name, the refusal's cleanup of an empty log does not run, and the next call finds the log's
 bytes and writes it again; the unit case of the log's sync reads that state through both bodies. Behind a pass held
-back, the log is on the device and the file holds no frame or every frame behind its sync, as the `291` entry has
-it, and the next call writes the log again. The store-sync seat's row on a device that still fails at the second
+back by a peer's lock or by the function's own handler, the log is on the device and the file holds no frame or
+every frame behind its sync, as the `291` entry has it, and the next call writes the log again. An interrupt that a
+caller raises on an adopted connection during the copy also answers busy, and, as the `291` entry states, can leave
+copied pages in `store.db` with no sync of the file; the log, synced by the second write, keeps its frames. The store-sync seat's row on a device that still fails at the second
 open (its finding 19 of 17 December): the open is refused at the step that writes the log again, nothing is
 acknowledged and nothing is lost, in 0 of 8 cuts, twice.
 
-## The open syncs the log ahead of any read
+## The handle serves no read before its step syncs the log
 
 The step runs behind the checks and ahead of the handle's return, so the new handle answers no read and no commit
-before the log that its step copies is synced. So the record store port's sentence on `Unavailable`, "A later read
+before the log that its step copies is synced. The checks and any pending layout step read, and a layout step
+commits, through the log ahead of the step, and limit 7 below states the automatic checkpoint of an adopted
+connection there. So the record store port's sentence on `Unavailable`, "A later read
 shows the current state", holds for this adapter behind a commit whose log sync failed: a put that answered an
-unknown outcome and is put again at the next start meets a store whose log is on the device. The port's text does
+unknown outcome and is put again at the next start meets a store whose log is on the device, within limits 1, 2 and
+8 below. The port's text does
 not change. The seat's row (its finding 23): on the default branch the commit put again answers `Conflict`, the
 records read back, nothing is synced, and 39 of 47 cuts hold none of them; with both repairs the commit stands in
 every image behind that answer, 0 of 17,318.
 
 ## Deliveries in neither store
 
-A delivery that intake took in and acknowledged to the spool keeps its event in every image. Behind a record store
+A delivery that intake took in and acknowledged to the spool keeps its event in every image. That holds within limits
+1, 2, 7 and 8 below; the rows behind it are of the seat's model and of replayed device images, no run at this head
+cut power, and the probe step states the counts at the head. Behind a record store
 that lost its newest commits (a failed sync of its log that leaves its pages clean, an end of the host, a second
 start that takes every delivery in on a healthy device, and a power loss while it runs), the spool has already
 deleted the deliveries of those commits, and the kernel's next intake moves its cursor up to the spool's acknowledged
@@ -128,11 +150,16 @@ that stands under the spool's acknowledged position from another cause is no par
   statement again. The call can wait up to the connection's busy timeout twice, at `BEGIN IMMEDIATE` and at its pass.
 - The call writes to the log's file through a descriptor of its own. The bytes it writes are the bytes it read,
   under the engine's write lock.
-- The second write holds the write lock while it reads, writes and syncs the log: beside a log near the bound of
-  256 MiB that is a read and a write of that much and one sync, and a peer's commit waits behind it under the
-  peer's own busy timeout.
+- The second write holds the write lock while it reads, writes and syncs the log: beside a log whose frames reach
+  near the bound of 256 MiB that is a read and a write of that much and one sync, and a peer's commit waits behind it
+  under the peer's own busy timeout. The pass takes the lock again behind it with a busy timeout of its own. The hold
+  grows with the log's bytes, and no run timed it past 998 frames. A peer's commit that starts inside the write and
+  whose busy timeout passes before the write's sync ends answers `Unavailable` with nothing written, and its handle
+  stays usable.
 - An adopted connection's authorizer sees, ahead of the step's pass, one compilation of the NOOP reading, one of
-  `PRAGMA main.page_size`, and the transaction statements `BEGIN` and `ROLLBACK`.
+  `PRAGMA main.page_size`, and the transaction statements `BEGIN` and `ROLLBACK`, with a second `ROLLBACK` where the
+  first answered an error. A rollback hook that the caller installed runs once inside the call for that `ROLLBACK`;
+  the commit hook runs for none of the step's statements. Beside an absent or empty log the step runs neither.
 - A call beside an empty entry, made by its own first read or by a peer, syncs that entry before it returns a handle.
 
 ## The evidence
@@ -200,10 +227,17 @@ The landed entries keep their bytes. Each row quotes a sentence and says how it 
 | The `277` entry: "syncs the log through the descriptor it opened ahead of the checkpoint, whatever the checkpoint answered, which makes a truncation durable" | It holds for the second of two syncs through that descriptor; the first makes the frames durable ahead of the copy, and where it fails no checkpoint runs. |
 | The `277` entry, its first limit: "beside a log some of whose frames an earlier failed sync left unwritten, so that the engine's sync of the log ahead of the copy passes without writing them, can leave the lost rows gone again or, where the lost commit grew the file, the whole store unreadable until a restore" | That state leaves for a log that a failed sync left unwritten: the step's own sync writes it ahead of the copy. The rest of that limit, the span between the truncation and the sync of the emptied log, stands. |
 | Issue #277, its case 10 (#277:95): "the function is called for the log's file exactly once, the log holds 0 bytes at that call" | Twice: at the log's full length ahead of the pass, and at 0 bytes behind it. |
-| Issue #291, its table of wrong builds: "No wait at a peer's checkpoint inside the function", red at "#277's case 7, of a peer's running checkpoint, at its second leg" | The case's old peer holds the write lock, where the step now waits first. The function keeps its wait at a peer's checkpoint lock, and the legs of case 7 on a peer that holds the checkpoint lock alone, started inside the step's write, hold it: that build turns the leg under a timeout of 5 seconds red. |
+| Issue #291, its table of wrong builds: "No wait at a peer's checkpoint inside the function", red at "#277's case 7, of a peer's running checkpoint, at its second leg" | The case's old peer holds the write lock, where the step now waits first. The function keeps its wait at a peer's checkpoint lock, and the legs of case 7 on a peer that holds the checkpoint lock alone, parked at a holder's write lock that the holder releases before the call, hold it: that build turns the leg under a busy timeout of 5 seconds red. |
 | The `277` entry, of the gate: "The gate reads the log's entry twice." and "An entry of 0 bytes where none stood ahead of the first read ends the step too: this call's first read, or a peer's, made it." | The gate reads the log's entry once, behind the connection's first read, and syncs an empty entry that it finds there whether or not one stood. |
 | The `277` entry: "a build that synced every entry of 0 bytes turned eight landed cases of the directory's sync red" | Those eight cases now read the sync of the empty entry ahead of the directory's; each sync function of theirs that failed the directory's sync now fails the sync of a directory and passes the log's. |
 | The `291` entry, its section "An empty entry that did not stand": "An entry that was absent at the gate's first reading and empty at its second, beside a peer that filled the log and truncated it with no sync between, is not synced." | It is synced before the call returns a handle, and where that sync fails the call answers at `sync the store's log`; the exposure that the section states for such an entry leaves with it. |
+| `190-the-store-s-form-level-is-raised-at-open.md` 70 to 71, which the `277` entry reads as standing: "An `open` of a store at both the binary's layout and its form level starts no `BEGIN IMMEDIATE`" | It holds beside an absent or empty log. Beside a log that holds bytes the second write starts one `BEGIN IMMEDIATE`, on a settled store too. |
+| The `291` entry: "so the step waits about one busy timeout, about 5 seconds in `open`" | The step waits at `BEGIN IMMEDIATE` under the connection's busy handler and then inside `store::checkpoint`, so it can wait up to the busy timeout twice; for an adopted connection whose caller installed its own handler the wait at `BEGIN IMMEDIATE` is that handler's, and neither figure bounds the call. |
+| The `291` entry: "It sees one read of `busy_timeout` ahead of the runs, one checkpoint pragma for each run, and one read of `busy_timeout` behind the restore." | Beside a log that holds bytes it first sees the NOOP reading, `PRAGMA main.page_size`, `BEGIN` and `ROLLBACK`, and then that sequence. |
+| The `277` entry, reading `36-what-a-refusal-leaves-unchanged.md` 12 to 13: "the step opens the log, on which the engine holds none, read-only, syncs it and closes it" | The step opens the log for reading and writing, writes its header and frames back, syncs it twice and closes it; the gate's open of the log stays read-only. |
+| The `277` entry: "the commit, rollback, update and log hooks are not called" | Beside a log that holds bytes the second write's `ROLLBACK` calls a rollback hook that the caller installed, once for each `ROLLBACK` that ends the transaction; the commit, update and log hooks stay uncalled by the step. |
+| The `277` entry: "A settled store whose log or index the engine opened read-only opens and refuses the handle's first write. Beside a log that holds bytes the step's checkpoint is now the first write of a call on a settled store; by the engine's source it answers read-only there, which the call returns as `Failed` at `empty the store's log`." | Beside a log that holds bytes and that the process cannot open for writing, the step's open for reading and writing answers `Failed` at `sync the store's log` with the system's code; such a state stands outside `from_connection`'s contract of writable engine files. A read-only index still answers at `empty the store's log`, now from the reading. |
+| `37-a-failed-writer-is-quarantined.md` 10: "The adapter never retries a commit or a sync and never reopens its connection." | It stands for a handle: no handle commits again or syncs again what its own call failed. The first-use step of a later `open` or `from_connection` writes the log's bytes again and syncs that write before it copies a frame; it runs on that call's connection, returns no handle where it fails, and on ext4's default mount limit 2 holds. |
 
 ## What stays
 
@@ -219,8 +253,10 @@ The landed entries keep their bytes. Each row quotes a sentence and says how it 
 3. **A healthy log is written again.** The step cannot tell a log that the device holds from one it does not, so
    every first use beside a log that holds bytes pays the write and the sync, a second handle's open beside a live
    handle among them.
-4. **A busy step.** Where the pass is held back, the log is on the device and the file holds no frame of it or every
-   frame behind its sync; the next call writes the log again.
+4. **A busy step.** Where a peer's lock or the function's own handler holds the pass back, the log is on the device
+   and the file holds no frame of it or every frame behind its sync; an interrupt that the caller raises on an
+   adopted connection can leave copied pages in `store.db` with no sync of the file, as the `291` entry states, and
+   the log keeps its frames. The next call writes a log that holds bytes again.
 5. **The evidence.** The unit case of the second write shows the write by the log's modification time and the order
    by the recorded calls; it cannot show what the device holds. The proof cases and the sweep model the page cache,
    and the runs on XFS used a failing device and cut no power. A connection that its caller used before the
@@ -247,13 +283,19 @@ The landed entries keep their bytes. Each row quotes a sentence and says how it 
 10. **The open by name.** The step opens the log for reading and writing by its name behind the check of the entry,
    in two acts, as the `277` entry's limit 7 states for its read-only open; the landed precondition that processes
    of this binary alone create or replace entries in the store's directory rules out a replacement between them.
+11. **A soft file-size limit.** The second write writes at offsets up to the log's length; on Linux a write at an
+   offset at or past the process's soft file-size limit raises `SIGXFSZ`, whose default action ends the process.
+   A process whose limit stands below the length of a log that another process wrote ends at the second write, where
+   the step of the `291` entry read that log and wrote no byte of it.
+12. **A rollback hook at a close with the transaction open.** The section on the rule states the order of the
+   binding's close where a caller's handler fails both of the step's `ROLLBACK` statements.
 
 The blob store and the intake spool, whose tickets of the same rule stand beside this one, a repair on ext4, the
 power cut on the deployment's class of volume and a check of the log's checksums are no part of this entry.
 
 ## The cases
 
-Three cases of the module of the `291` entry's cases in `src/tests.rs` hold the rule.
+Three cases of the module of the `291` entry's cases in `src/tests.rs` hold the rule, with the cases below them.
 `the_step_writes_the_log_again_and_syncs_it_ahead_of_its_pass`: beside the `277` entry's fixture of a cleanly
 closed store whose log holds one more commit, 4,152 bytes, with the log's modification time set to a fixed instant
 in the past, an adoption answers `Ok`, and the record of its authorizer and its sync function ends with the reading,
@@ -261,11 +303,25 @@ in the past, an adoption answers `Ok`, and the record of its authorizer and its 
 bytes and the directory's sync; its second leg hands over a connection whose authorizer ignores the step's `BEGIN
 IMMEDIATE`, and the call answers `Failed` at `empty the store's log` with the class `Other` and the code 0, with no
 sync, the file's and the log's bytes as they were and the log's time unmoved.
-`a_denied_statement_of_the_second_write_refuses_the_step_ahead_of_the_pass` denies the reading, the page size and
-the `ROLLBACK` in turn: each refuses at `empty the store's log` with the engine's code for a denied statement and
-runs no pass, and only the denied `ROLLBACK` follows a sync of the log.
-`the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte`, through both bodies, reads a log of three pieces
-of 1 MiB or more unchanged at the step's first sync and every record whole behind the call.
+`a_denied_statement_of_the_second_write_refuses_the_step_ahead_of_the_pass` denies the reading, the page size, the
+step's `BEGIN IMMEDIATE` and the `ROLLBACK` in turn: each refuses at `empty the store's log` with the engine's code
+for a denied statement and runs no pass, and only the denied `ROLLBACK` follows a sync of the log.
+`the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte`, through both bodies, reads a log whose frames
+span three pieces of `PIECE` or more unchanged at the step's first sync and every record whole behind the call; its
+adopted leg reads from `/proc/thread-self/io` that the thread wrote, between the step's `BEGIN` and the log's first
+sync, the header and the reading's frames, at most the file's length.
+`the_second_write_leaves_no_transaction_open_behind_a_refusal` calls `rewrite` on a connection that it keeps, past
+a failed sync, a failed write through a read-only descriptor, a `ROLLBACK` that a progress handler interrupts once,
+a `ROLLBACK` that the authorizer ignores and a main file opened read-only: each refusal, the syncs, the rollback
+hook's calls inside the call, the connection's state and a peer's `BEGIN IMMEDIATE` read that the step leaves no
+transaction open but behind the ignored `ROLLBACK`, which it refuses.
+`a_peer_that_empties_the_log_between_the_reading_and_the_lock_leaves_no_byte_to_write`: a peer's truncating
+checkpoint between the reading and the lock leaves the call `Ok` behind the emptied log's two syncs and the
+directory's, with record 2 read. `an_adopted_connection_s_rollback_hook_runs_once_for_the_second_write` reads one
+call of the rollback hook beside a log that holds bytes, none beside an absent log, and no call of the commit hook.
+`a_writer_that_takes_the_lock_behind_the_second_write_holds_the_pass_back` and
+`a_failed_second_sync_of_the_log_outranks_a_held_pass` read the pass that meets a peer's write lock, and a failed
+sync of the log behind a held pass, as the damaged pass's case does behind its pass.
 
 The landed cases that record the step's statements and syncs read the new order exactly, each edited in a commit of
 its own that names the old and the new expectation; the pull request's description lists them. The authorizers of
@@ -283,9 +339,10 @@ peer whose full checkpoint takes the checkpoint lock and waits at a holder's wri
 before the call, so the step's pass meets the checkpoint lock alone: they keep the function's busy answer on a zero
 timeout, its refusal at a denied read of the timeout, and its wait at that lock.
 
-Two wrong builds turn no case red. The frame count taken from the file's length in place of the reading: the
-fixture's log holds no byte behind its frames, and the diff shows the reading. A write of a prefix of the log alone,
-such as its header or its first piece: the bytes written back equal the bytes they replace, so no unit case can tell
-the pages that were dirtied from those that were not, and the harness's rows, which model the page cache, read that
-difference. The write bounded by the frame count alone, with no bound by the file's length, turns the case of a log
-of one byte red: its read past the file's end answers at `sync the store's log`.
+One wrong build turns no case red: the frame count taken from the file's length in place of the reading, since the
+fixtures' logs hold no byte behind their frames, and the diff shows the reading. A write of a prefix of the log
+alone, such as its first piece, writes back bytes equal to those it replaces, so the byte comparison cannot tell it;
+the count of the bytes the thread wrote, on the several-pieces case's adopted leg, turns it red. The write bounded
+by the frame count alone, with no bound by the file's length, turns the case of a log of one byte red: its read past
+the file's end answers at `sync the store's log`. A busy reading, the engine's busy row of the NOOP statement, has
+no case: no rig of the crate makes the reading meet a writer's update of the index's header.
