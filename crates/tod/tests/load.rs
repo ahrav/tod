@@ -1949,3 +1949,79 @@ mod a3_usage {
         case.finish();
     }
 }
+
+#[cfg(target_os = "linux")]
+mod the_set_up_of_a_load_on_the_hosts_own_reads {
+    use super::*;
+    use tod::serve::host::{HostFns, XFS};
+
+    const MASKED: &str = "load-mask-child";
+
+    #[test]
+    fn under_a_mask_that_takes_a_bit_from_the_owner_the_set_up_of_a_load_makes_nothing() {
+        const CASE: &str = "the_set_up_of_a_load_on_the_hosts_own_reads::under_a_mask_that_takes_a_bit_from_the_owner_the_set_up_of_a_load_makes_nothing";
+        if std::env::args().any(|arg| arg == MASKED) {
+            let case = Fixture::new("load-mask");
+            let opened = load::set_up(case.root(), &load::host_clock());
+            if let Ok(opened) = &opened {
+                case.stores(case.root(), &*opened.records);
+            }
+            let refused = opened.err();
+            let left = support::listing(case.root()).into_iter();
+            let left: Vec<String> = left.map(|(name, _)| name).collect();
+            println!("{MASKED} {refused:?} {left:?}");
+            case.finish();
+            return;
+        }
+        let rows = [
+            (0o277, "Some(Workload) []"),
+            (0o477, "Some(Workload) []"),
+            (0o100, "Some(Workload) []"),
+            (0o022, r#"None ["var"]"#),
+            (0o077, r#"None ["var"]"#),
+        ];
+        for (mask, answer) in rows {
+            let child = Command::new("sh")
+                .args(["-c", "umask \"$1\" && shift && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .arg(format!("{mask:04o}"))
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", MASKED])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{mask:o}: {out} {err}");
+            let line = format!("{MASKED} {answer}\n");
+            assert!(out.contains(&line), "{mask:o}: {out}");
+        }
+    }
+
+    #[test]
+    fn on_a_directory_off_xfs_the_set_up_of_a_load_makes_no_data_and_no_staging_directory() {
+        let off = Path::new("/dev/shm");
+        let kind = (HostFns::system().file_system)(off);
+        assert!(
+            kind.as_deref().is_some_and(|kind| kind != XFS),
+            "the case needs {} on a file system other than XFS: {kind:?}",
+            off.display()
+        );
+        let mut seen = None;
+        let made = load::within(off, |dir| {
+            let refused = load::set_up(dir, &load::host_clock()).err();
+            let layout = Layout::new(dir)?;
+            seen = Some((refused, support::listing(layout.tod())));
+            fs::remove_dir(layout.tod())?;
+            fs::remove_dir(dir.join("var"))
+        });
+        let (refused, left) = seen.expect("the load makes its directory");
+        assert_eq!(refused, Some(Word::Workload));
+        assert_eq!(left, [], "no data and no staging directory");
+        made.expect("the load removes its directory");
+        let case = Fixture::new("load-on-xfs");
+        let opened = load::set_up(case.root(), &load::host_clock());
+        let opened = opened.expect("the control builds on the case's own directory");
+        case.stores(case.root(), &*opened.records);
+        drop(opened);
+        case.finish();
+    }
+}

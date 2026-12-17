@@ -1116,7 +1116,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         case.data().join("spool").join(name)
     }
 
-    fn make_pipe(path: &Path) {
+    pub(super) fn make_pipe(path: &Path) {
         let programs = ["/usr/bin/mkfifo", "/bin/mkfifo"].map(Path::new);
         let program = programs.into_iter().find(|program| program.is_file());
         let program = program.expect("mkfifo stands at a fixed system path");
@@ -2579,6 +2579,11 @@ mod the_host_reads {
                 Some("xfs"),
                 "odd lines of another device",
             ),
+            (
+                ours(" - xfs - rw"),
+                Some("xfs"),
+                "a source that reads as a second separator",
+            ),
             (String::new(), None, "an empty table"),
         ];
         for (table, kind, row) in &rows {
@@ -2630,7 +2635,17 @@ mod the_host_reads {
         for (value, answer) in read {
             assert_eq!(mask(status(value).as_bytes()), Some(answer), "{value}");
         }
-        for value in ["", "0x22", "0089", "22 7", "-022", "+022"] {
+        let unread = [
+            "",
+            "0x22",
+            "0089",
+            "22 7",
+            "-022",
+            "+022",
+            "40000000000",
+            "40000000022",
+        ];
+        for value in unread {
             assert_eq!(mask(status(value).as_bytes()), None, "{value:?}");
         }
         assert_eq!(
@@ -2638,6 +2653,10 @@ mod the_host_reads {
             None,
             "no Umask line"
         );
+        let twice = b"Umask:\t0277\nUmask:\t0022\n";
+        assert_eq!(mask(twice), Some(0o277), "the first Umask line");
+        let held = b"Name:\tUmask:\t0000\nUmask:\t0277\n";
+        assert_eq!(mask(held), Some(0o277), "a name that holds Umask:");
         let named = b"Name:\t\xff\xfe\nUmask:\t0022\nState:\tR (running)\n";
         assert_eq!(mask(named), Some(0o022), "a name of no UTF-8");
         assert_eq!(mask(b"Umask:\t0\xff22\n"), None, "a value of no UTF-8");
@@ -2810,7 +2829,7 @@ mod the_file_system_at_the_set_up {
 
     #[test]
     fn on_a_root_with_no_data_another_type_or_none_for_var_tod_builds_nothing() {
-        for answer in [Some("ext4"), None] {
+        for answer in [Some("ext4"), Some("xfsx"), Some("xf"), Some("XFS"), None] {
             let case = Case::new("setup-fs-first");
             let (refused, asks) = answering(&case, &case.tod(), answer);
             assert_eq!(refused, Some(Reason::Stores), "{answer:?}");
@@ -2866,6 +2885,32 @@ mod the_file_system_at_the_set_up {
         assert_eq!(refused, Some(Reason::Stores), "an unreadable type for data");
         assert_eq!(asks, unheld(&dirs[..1]), "an unreadable type for data");
         assert_eq!(used, Vec::new(), "an unreadable type: no adapter opens");
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn on_a_built_root_the_file_system_is_judged_ahead_of_the_checks_of_the_parts() {
+        let case = Case::new("setup-fs-parts");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let dirs = dirs(&case);
+        let sink = case.data().join("sink.jsonl");
+        fs::set_permissions(&sink, Permissions::from_mode(0o640)).expect("a mode");
+        let (refused, asks) = set_up_asked(&case);
+        assert_eq!(
+            refused.err(),
+            Some(Reason::Sink),
+            "the control: the sink's own refusal"
+        );
+        assert_eq!(asks, unheld(&dirs), "the control asks four times");
+        let (refused, asks) = answering(&case, &dirs[3], Some("ext4"));
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "the last ask refuses ahead of the sink's check"
+        );
+        assert_eq!(asks, unheld(&dirs), "four asks ahead of the sink's check");
+        fs::set_permissions(&sink, Permissions::from_mode(0o600)).expect("a mode");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
         case.finish(&[], &[]);
     }
 }
@@ -2926,6 +2971,9 @@ mod the_compartment_files_at_the_reopen {
             .expect("a directory at a second compartment's name");
         refused_ahead_of_every_open(&case, "a directory");
         fs::remove_dir(&second).expect("the directory is removed");
+        sv_05_setup_acts_by_what_it_finds::make_pipe(&second);
+        refused_ahead_of_every_open(&case, "a named pipe");
+        fs::remove_file(&second).expect("the named pipe is removed");
         drop(set_up(&case, &no_stops()).expect("the untouched root opens"));
         let private = case.data().join("blobs").join(".new-1-0.db");
         fs::hard_link(&registered, &private).expect("a builder's private name");

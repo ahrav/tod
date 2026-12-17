@@ -296,6 +296,8 @@ mod tests {
         assert!(compartments(&blobs, uid), "a directory at another name");
         fs::remove_dir(&other).expect("the directory is removed");
         assert!(compartments(&blobs, uid));
+        fs::set_permissions(&file, Permissions::from_mode(0o644)).expect("a mode");
+        assert!(compartments(&blobs, uid), "a bit for a group or for others");
         assert!(!compartments(&blobs, uid + 1), "another owner");
         fs::remove_file(&file).expect("the compartment's file is removed");
         assert!(compartments(&blobs, uid + 1), "the marker is not judged");

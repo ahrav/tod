@@ -15,9 +15,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
 - `cargo fmt --all --check`
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- `cargo nextest run --workspace`, which passes on Linux where Cargo's target directory stands on XFS and the
-  process's mask holds no bit of 0700: the cases of `tod load concurrent` run the service's set-up on the host's
-  own reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory
+- `cargo nextest run --workspace`, which passes on Linux where Cargo's target directory stands on XFS, `/dev/shm`
+  stands on another file system and the process's mask holds no bit of 0700: the cases of `tod load concurrent`
+  run the service's set-up on the host's own reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory,
+  and one case runs it under `/dev/shm` to read the refusal of a directory off XFS
 - `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
   descriptor check, whose feature no default build of `tod` holds
 - `cargo test --doc --workspace`
