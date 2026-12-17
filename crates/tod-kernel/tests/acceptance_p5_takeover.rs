@@ -449,7 +449,8 @@ impl RecordStore for BeforeGet {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let mut page = self.inner.records_with(entry, after, limit)?;
+        let page = self.inner.records_with(entry, after, limit)?;
+        let mut page = page;
         if let Some((named, row)) = locked(&self.foreign).clone()
             && named == *entry
         {
