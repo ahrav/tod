@@ -18,9 +18,10 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tod::serve::Host;
 use tod::serve::layout::Layout;
@@ -548,10 +549,24 @@ fn child() {
     let dir = std::env::current_dir().expect("the child's working directory");
     let (root, wait): (PathBuf, Wait) = match role.as_str() {
         UP => {
-            let wait = Box::new(|_| {
-                let mut rest = Vec::new();
-                let _ = std::io::stdin().read_to_end(&mut rest);
-                Woke::Done
+            let mut ended: Option<Arc<AtomicBool>> = None;
+            let wait = Box::new(move |_| {
+                let ended = ended.get_or_insert_with(|| {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let raised = Arc::clone(&flag);
+                    std::thread::spawn(move || {
+                        let mut rest = Vec::new();
+                        let _ = std::io::stdin().read_to_end(&mut rest);
+                        raised.store(true, Ordering::SeqCst);
+                    });
+                    flag
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                if ended.load(Ordering::SeqCst) {
+                    Woke::Done
+                } else {
+                    Woke::Again
+                }
             });
             (dir, wait)
         }
@@ -598,6 +613,59 @@ fn the_stop_signal_ends_the_service_and_the_health_file_keeps_its_line() {
     let service = Service::start(case.root());
     assert_eq!(settled(&layout).2, u64::from(std::process::id()));
     assert_eq!(service.stop(), 0);
+    case.finish();
+}
+
+#[test]
+fn a_second_start_over_a_live_root_rewrites_the_health_line_of_the_live_service() {
+    let case = Case::new("walk-second");
+    let layout = case.layout();
+    let data = layout.data().to_path_buf();
+    note("a first service starts in a process of its own");
+    let keys = support::keys().text();
+    let mut up = support::Up::start(CHILD, case.root(), &support::LINE, &keys);
+    let address = up.address();
+    let address = address.unwrap_or_else(|stopped| panic!("{}", stopped.why));
+    let first = (
+        "unhealthy".to_owned(),
+        "gate".to_owned(),
+        u64::from(up.id()),
+    );
+    assert_eq!(settled(&layout), first);
+
+    note("a second start over the same root names the first one's port");
+    let port = address.port().to_string();
+    let mut same = support::LINE;
+    same[5] = &port;
+    assert_eq!(entry(case.root(), &same, support::tls()), 1);
+    let second = settled(&layout);
+    assert_eq!(
+        (second.0.as_str(), second.1.as_str()),
+        ("unhealthy", "listener")
+    );
+    assert_eq!(second.2, u64::from(std::process::id()));
+
+    note("the first service still takes an arrival to its finished task");
+    assert!(up.running(), "the first service runs on");
+    support::append(&layout, &["second-1"]);
+    let end = Instant::now() + support::DEADLINE;
+    loop {
+        let opened = stores::open_on(&data, tod::load::host_clock()).expect("the stores open");
+        let tasks = support::tasks(&opened.records);
+        if tasks.iter().any(|task| task.state == TaskState::Done) {
+            break;
+        }
+        assert!(Instant::now() < end, "the first service finished no task");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    rows(&data);
+    assert_eq!(settled(&layout), second, "the live service wrote no line");
+
+    note("the first service ends at the end of its standard input");
+    let ran = up.finish();
+    println!("child: {}", ran.status);
+    assert_eq!(ran.status.code(), Some(0));
+    assert_eq!(settled(&layout), second);
     case.finish();
 }
 
