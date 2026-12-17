@@ -253,8 +253,8 @@ impl SqliteStore {
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
     /// or another non-directory entry, where the canonical path of `dir` names a different directory, or when
-    /// `dir/store.db` is absent or is
-    /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
+    /// `dir/store.db` is missing, is not a regular file, or has more than one hard link, or where an engine file
+    /// beside it (the log, its shared-memory index, a rollback
     /// journal) has an irregular file type or is a regular file with more than one hard link. `open` returns
     /// `ModeBits` where `dir`, `store.db` or an engine file
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
