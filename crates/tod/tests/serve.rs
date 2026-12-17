@@ -2635,7 +2635,8 @@ mod sv_27_the_start_line_follows_the_settled_start {
         support::delivered(&case.layout(), &StoreClock::at(START), &["a"]);
         child.attach(OUT, reader, filled + support::CAPTURE);
         let started = child.line(OUT, tod::serve::STARTED);
-        assert!(support::started(&started).is_some(), "{started}");
+        let address = support::started(&started).expect("the start line's address");
+        assert_eq!(started, format!("{} {address}", tod::serve::STARTED));
         child.close_input();
         let ran = child.ended();
         assert_eq!(ran.status.code(), Some(0), "{}", ran.status);
