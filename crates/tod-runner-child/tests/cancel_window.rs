@@ -1,0 +1,301 @@
+//! During a waking pass over `ChildRunner`, the task's cancellation commits before the checkpoint entry does.
+
+#![cfg(target_os = "linux")]
+
+#[path = "support/peer.rs"]
+mod peer;
+#[allow(
+    dead_code,
+    reason = "the cases here use a part of the wired world's support"
+)]
+#[path = "support/world.rs"]
+mod world;
+
+mod window {
+    use std::fs;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use tod_core::port_error::PortError;
+    use tod_core::ports::record_store::{
+        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
+        Transaction, Versioned,
+    };
+    use tod_core::records::{
+        CorrelationId, DeliveryId, EventId, Key, SourceId, TaskId, TaskState, Timestamp, WorkerId,
+    };
+    use tod_core::run::{RunReply, RunRequest};
+    use tod_core::verbs::{LEASE_TERM_MS, ToolRequest};
+    use tod_kernel::{EndCause, Kernel, PassKind};
+
+    use crate::peer::{self, GRACE, PACE, Part, Peer};
+    use crate::world::{self, START, Shape, Wired, World};
+
+    const CASE: &str = "window::a_run_started_behind_a_cancel_spends_nothing";
+    const ROLE: &str = "window-";
+    const MARKS: &str = "TOD_WINDOW_MARKS";
+    const STEP_MS: u64 = 100;
+    const PASSES: u32 = 2_000;
+    const ASKS: [&str; 5] = ["wake", "model", "effect", "tool", "none"];
+
+    struct Cancelling {
+        inner: Arc<dyn RecordStore>,
+        armed: AtomicBool,
+        kernel: Kernel,
+        task: TaskId,
+    }
+
+    impl RecordStore for Cancelling {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.inner.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            after: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_with(entry, after, limit)
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_due(index, through, after, limit)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let cancelled = self.kernel.cancel_task(self.task);
+                assert_eq!(cancelled, Ok(()), "the cancel inside the waking pass");
+            }
+            self.inner.commit(transaction)
+        }
+    }
+
+    fn mark(text: &str) {
+        let Some(path) = std::env::var_os(MARKS) else {
+            return;
+        };
+        if let Ok(mut file) = fs::File::options().append(true).create(true).open(path) {
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+
+    fn roles(role: &str, seed: u64) -> Part {
+        let Some(ask) = role.strip_prefix(ROLE) else {
+            return world::role(role, seed).unwrap_or_else(|| panic!("no role is named {role}"));
+        };
+        let shape = Shape::of(seed);
+        let request = match ask {
+            "wake" => Some(RunRequest::WakeContext),
+            "model" => Some(RunRequest::ModelCall(shape.model)),
+            "effect" => Some(RunRequest::RequestEffect(world::effect(seed))),
+            "tool" => Some(RunRequest::RunTool(ToolRequest::new(shape.tool))),
+            _ => None,
+        };
+        Part::Peer(Box::new(move |peer: &mut Peer| {
+            mark("s");
+            let Some(request) = request else {
+                loop {
+                    thread::sleep(PACE);
+                    mark("t");
+                }
+            };
+            peer.send(&request);
+            let refused = |reply: &RunReply| matches!(reply, RunReply::Refused(_));
+            match peer.reply() {
+                Some(reply) if refused(&reply) => mark("r"),
+                Some(_) => mark("a"),
+                None => mark("x"),
+            }
+        }))
+    }
+
+    struct Row {
+        cancelled: bool,
+        end: EndCause,
+        waited: u64,
+        passes: u32,
+        spent: [usize; 4],
+        marks: String,
+    }
+
+    fn row(ask: &str, cancel: bool) -> Row {
+        let seed = peer::seed();
+        let world = World::new(seed, &["window".to_owned()]);
+        let task = world.tasks[0].1;
+        let side = world.ports.worker();
+        let at = Timestamp::from_millis(START);
+        side.clock().set(at);
+        let canceller = WorkerId::mint(at, 3).expect("a time inside the id range");
+        let store = Arc::new(Cancelling {
+            inner: world.store.clone(),
+            armed: AtomicBool::new(false),
+            kernel: Kernel::new(side.ports(), canceller),
+            task,
+        });
+        let mut ports = world.host_ports();
+        ports.record_store = store.clone();
+        let name = format!("tod-window-{}-{ask}-{cancel}", std::process::id());
+        let marks: PathBuf = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&marks);
+        let launch = peer::launch(CASE, &format!("{ROLE}{ask}"), seed, GRACE)
+            .env(MARKS, marks.display().to_string());
+        let mut wired = Wired::over(world, launch, ports, world::limits());
+        let mut did = wired.pass();
+        for _ in 0..PASSES {
+            if did != PassKind::Idle {
+                break;
+            }
+            did = wired.pass();
+        }
+        assert_eq!(did, PassKind::Claimed, "the seeking pass claims the task");
+        store.armed.store(cancel, Ordering::SeqCst);
+        let started = wired.pass();
+        assert_eq!(started, PassKind::Started, "the waking pass starts its run");
+        let cancelled = wired.world.task(task).state == TaskState::Cancelled;
+        let from = wired.world.now();
+        let step = if ask == "none" { STEP_MS } else { 0 };
+        let mut passes = 0;
+        let end = loop {
+            passes += 1;
+            assert!(
+                passes < PASSES,
+                "the run of {ask} ends inside {PASSES} passes"
+            );
+            if let PassKind::Ended(cause) = wired.pass() {
+                break cause;
+            }
+            let next = Timestamp::from_millis(wired.world.now() + step);
+            wired.world.observer().set(next);
+            thread::sleep(PACE);
+        };
+        let waited = wired.world.now() - from;
+        let host = &wired.world.ports;
+        let to = world::tracker();
+        let spent = [
+            host.model_access().calls().len(),
+            host.sandbox().submitted().len(),
+            host.destination().writes(&to).len(),
+            host.destination().sends(&to).len(),
+        ];
+        drop(wired);
+        let read = fs::read_to_string(&marks).unwrap_or_default();
+        let _ = fs::remove_file(&marks);
+        let ticks = read.matches('t').count();
+        let marks = format!("{} and {ticks} ticks", read.replace('t', ""));
+        Row {
+            cancelled,
+            end,
+            waited,
+            passes,
+            spent,
+            marks,
+        }
+    }
+
+    fn line(ask: &str, row: &Row) -> String {
+        let [model, jobs, writes, sends] = row.spent;
+        format!(
+            "cancel_window: first request {ask}, task cancelled {}: the run ends {:?} behind {} passes and \
+             {} ms of the store's clock; model calls {model}, jobs {jobs}, writes {writes}, sends {sends}; \
+             the peer's marks: {}",
+            row.cancelled, row.end, row.passes, row.waited, row.marks
+        )
+    }
+
+    #[test]
+    fn a_run_started_behind_a_cancel_spends_nothing() {
+        peer::play(roles);
+        for ask in ASKS {
+            if ask != "none" {
+                let live = row(ask, false);
+                eprintln!("{}", line(ask, &live));
+                assert!(!live.cancelled, "the control's task stays live");
+                let spent = match ask {
+                    "model" => [1, 0, 0, 0],
+                    "tool" => [0, 1, 0, 0],
+                    "effect" => [0, 0, 1, 1],
+                    _ => [0; 4],
+                };
+                assert_eq!(live.spent, spent, "the live run's {ask} is served");
+            }
+            let dead = row(ask, true);
+            eprintln!("{}", line(ask, &dead));
+            assert!(
+                dead.cancelled,
+                "the task stands cancelled behind the started pass"
+            );
+            assert_eq!(
+                dead.spent, [0; 4],
+                "the run of a cancelled task spends nothing"
+            );
+            let end = match ask {
+                "wake" => EndCause::PeerGone,
+                "effect" => EndCause::LeaseLost,
+                _ => EndCause::Cancelled,
+            };
+            assert_eq!(
+                dead.end, end,
+                "the end of the run whose first request is {ask}"
+            );
+            if ask == "none" {
+                let due = LEASE_TERM_MS / 3;
+                let inside = (due..=due + STEP_MS).contains(&dead.waited);
+                assert!(
+                    inside,
+                    "the renewal ends the run {} ms behind its start",
+                    dead.waited
+                );
+            }
+        }
+    }
+}
