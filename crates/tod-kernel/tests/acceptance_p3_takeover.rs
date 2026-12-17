@@ -681,13 +681,16 @@ impl Fx {
         let finding = Subject::new(subject, kind, rig.scope, home, rig.at());
         rig.put(Record::Subject(finding));
         let build = EventKind::new("build").unwrap();
-        let key = DeliveryKey::new("event-0").unwrap();
-        let first = Arrival::new(key, build, vec![subject], b"event-0".to_vec());
+        let key = DeliveryKey::new("delivery-0").unwrap();
+        let first = Arrival::new(key, build.clone(), vec![subject], b"event-0".to_vec());
         let first = rig.take_in(first);
         let task = rig.kernel.bind(first).unwrap().expect("bind makes a task");
         let mut events = vec![first];
         for n in 1..script.len() {
-            events.push(rig.take_in(arrival(&format!("event-{n}")).with_task(task)));
+            let key = DeliveryKey::new(&format!("delivery-{n}")).unwrap();
+            let payload = format!("event-{n}").into_bytes();
+            let next = Arrival::new(key, build.clone(), vec![], payload).with_task(task);
+            events.push(rig.take_in(next));
         }
         let table = (0..script.len())
             .map(|n| (ContentHash::of(format!("event-{n}").as_bytes()), n))
