@@ -10087,3 +10087,34 @@ fn the_size_check_runs_in_no_view_of_the_spool_file() {
     drop(handle);
     case.remove();
 }
+
+#[test]
+fn the_kept_connection_lists_the_size_check_as_deterministic() {
+    /// The engine's bits for a deterministic function and for one that a top-level statement alone calls.
+    const DETERMINISTIC: i64 = 0x800;
+    const DIRECT_ONLY: i64 = 0x8_0000;
+    let mut case = case("size-check-flags");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let handle = IntakeSpool::open(&dir).expect("open");
+    {
+        let kept = handle.lock();
+        let connection = kept.as_ref().expect("a live connection");
+        let mut listed = Vec::new();
+        connection
+            .pragma_query(None, "function_list", |row| {
+                if row.get::<_, String>("name")? == "spool_check_size" {
+                    listed.push((row.get::<_, i64>("narg")?, row.get::<_, i64>("flags")?));
+                }
+                Ok(())
+            })
+            .expect("read the function list");
+        assert_eq!(
+            listed,
+            [(7, DETERMINISTIC | DIRECT_ONLY)],
+            "PRAGMA function_list holds the size check once, deterministic and direct-only"
+        );
+    }
+    drop(handle);
+    case.remove();
+}
