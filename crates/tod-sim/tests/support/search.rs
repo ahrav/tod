@@ -4,6 +4,7 @@ use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread::ThreadId;
 
 use tod_sim::report::Word;
 
@@ -45,6 +46,28 @@ fn first_seed_on<T: Send>(
     premise: &str,
     reach: impl Fn(u64) -> Option<T> + Sync,
 ) -> (u64, T) {
+    first_seed_with(
+        threads,
+        seeds,
+        premise,
+        reach,
+        &mut std::io::stderr(),
+        &|_| (),
+    )
+}
+
+/// On success, `first_seed_with` writes the found seed's line to `line`. On a seed panic, `first_seed_with`
+/// attempts the write before resuming the panic. On a miss, `first_seed_with` panics before writing to `line`.
+/// The calling thread calls `spawned` once for each thread it asks of the host, with the id of the thread
+/// that started or with `None`, and then walks `seeds` itself.
+fn first_seed_with<T: Send>(
+    threads: usize,
+    seeds: impl IntoIterator<Item = u64>,
+    premise: &str,
+    reach: impl Fn(u64) -> Option<T> + Sync,
+    line: &mut dyn Write,
+    spawned: &dyn Fn(Option<ThreadId>),
+) -> (u64, T) {
     let seeds: Vec<u64> = seeds.into_iter().collect();
     let next = AtomicUsize::new(0);
     let earliest = AtomicUsize::new(usize::MAX);
@@ -64,10 +87,9 @@ fn first_seed_on<T: Send>(
     };
     std::thread::scope(|scope| {
         for _ in 1..threads {
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, walk)
-                .is_err()
-            {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, walk).ok();
+            spawned(worker.as_ref().map(|worker| worker.thread().id()));
+            if worker.is_none() {
                 break;
             }
         }
@@ -76,21 +98,48 @@ fn first_seed_on<T: Send>(
     let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
     let Some((at, ended)) = found else {
         panic!(
-            "no seed of the {} tried reaches the premise: {premise}. {MISS}",
-            seeds.len()
+            "no seed of the {} tried, {}, reaches the premise: {premise}. {MISS}",
+            seeds.len(),
+            range_line(&seeds)
         );
     };
-    let line = found_line(&seeds, at, ended.is_ok(), premise);
+    let text = found_line(&seeds, at, ended.is_ok(), premise);
     match ended {
         Ok(reached) => {
-            eprintln!("{line}");
+            writeln!(line, "{text}").expect("the found seed's line");
             (seeds[at], reached)
         }
         Err(payload) => {
-            let _ = writeln!(std::io::stderr(), "{line}");
+            let _ = writeln!(line, "{text}");
             std::panic::resume_unwind(payload)
         }
     }
+}
+
+/// `range_line` returns `"an empty range"` for empty `seeds`. Otherwise, it formats the first and last seeds
+/// in iterator order, followed by the shared filter list. The list holds each fault word that the cohort of
+/// every seed enables, then the cohort when every seed has the same one, then the episode digit when every
+/// seed has the same one.
+fn range_line(seeds: &[u64]) -> String {
+    let (Some(first), Some(last)) = (seeds.first(), seeds.last()) else {
+        return "an empty range".to_owned();
+    };
+    let enabled = |seed: &u64| tod_sim::faults::COHORTS[usize::from(tod_sim::seed::cohort(*seed))];
+    let every = |of: fn(u64) -> u8| seeds.iter().all(|seed| of(*seed) == of(*first));
+    let words = enabled(first).iter();
+    let words = words.filter(|word| seeds.iter().all(|seed| enabled(seed).contains(word)));
+    let mut shared: Vec<String> = words.map(|word| word.name().to_owned()).collect();
+    if every(tod_sim::seed::cohort) {
+        shared.push(format!("cohort {}", tod_sim::seed::cohort(*first)));
+    }
+    if every(tod_sim::seed::episode_digit) {
+        let digit = tod_sim::seed::episode_digit(*first);
+        shared.push(format!("episode digit {digit}"));
+    }
+    format!(
+        "from seed {first} to seed {last}, filter [{}]",
+        shared.join(", ")
+    )
 }
 
 fn found_line(seeds: &[u64], at: usize, reached: bool, premise: &str) -> String {
@@ -144,12 +193,18 @@ pub(crate) fn with_words(words: &[Word], bound: u64) -> impl Iterator<Item = u64
 
 #[cfg(test)]
 mod tests {
+    use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::thread::ThreadId;
 
     use tod_sim::report::Word;
+    use tod_sim::seed::{cohort, episode_digit};
 
-    use super::{first_seed, first_seed_on, found_line, host, record, record_result, with_words};
+    use super::{
+        first_seed, first_seed_on, first_seed_with, found_line, host, record, record_result,
+        with_words,
+    };
 
     fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
         let text = payload.downcast_ref::<String>().map(String::as_str);
@@ -321,7 +376,8 @@ mod tests {
             let missed = std::panic::catch_unwind(|| first_seed_on(threads, 0..64, premise, reach));
             let payload = missed.expect_err("a range with no reaching seed panics");
             let text = panic_text(&*payload);
-            let head = "no seed of the 64 tried reaches the premise: a seed above 100. ";
+            let head = "no seed of the 64 tried, from seed 0 to seed 63, filter [], reaches the premise: a \
+                        seed above 100. ";
             assert!(text.starts_with(head), "{threads} threads: {text}");
             let at = readings.map(|reading| text.find(reading));
             assert!(
@@ -330,6 +386,29 @@ mod tests {
             );
             let every = Vec::from_iter(0..64);
             assert_eq!(tried(calls), every, "{threads} threads: each seed once");
+        }
+        let delayed = with_words(&[Word::Delay], 64).filter(|seed| *seed > 10);
+        let aimed = (0..4096).filter(|seed| cohort(*seed) == 1 && episode_digit(*seed) == 2);
+        let ranges: [(Vec<u64>, &str); 3] = [
+            (
+                delayed.collect(),
+                "no seed of the 27 tried, from seed 11 to seed 63, filter [delay], reaches the premise: p. ",
+            ),
+            (
+                aimed.collect(),
+                "no seed of the 64 tried, from seed 17 to seed 4049, filter [crash, reorder, cohort 1, \
+                 episode digit 2], reaches the premise: p. ",
+            ),
+            (
+                Vec::new(),
+                "no seed of the 0 tried, an empty range, reaches the premise: p. ",
+            ),
+        ];
+        for (seeds, head) in ranges {
+            let missed = std::panic::catch_unwind(|| first_seed_on(1, seeds, "p", |_| None::<()>));
+            let payload = missed.expect_err("a range with no reaching seed panics");
+            let text = panic_text(&*payload);
+            assert!(text.starts_with(head), "the range of a miss: {text}");
         }
         let panicked = std::panic::catch_unwind(|| {
             first_seed(0..64, "a seed from 20", |seed| {
@@ -343,5 +422,95 @@ mod tests {
             text.contains("the call for seed 10"),
             "the panic resumed: {text}"
         );
+    }
+
+    #[test]
+    fn a_found_seed_or_a_panic_writes_its_line_once_and_a_miss_writes_none() {
+        let seeds = [40, 30, 20];
+        let premise = "a seed below 35";
+        let written = |line: Vec<u8>| String::from_utf8(line).expect("a line of text");
+        for threads in [1, 2] {
+            let mut line = Vec::new();
+            let below = |seed: u64| (seed < 35).then_some(seed);
+            let found = first_seed_with(threads, seeds, premise, below, &mut line, &|_| ());
+            assert_eq!(found, (30, 30), "{threads} threads");
+            assert_eq!(
+                written(line),
+                found_line(&seeds, 1, true, premise) + "\n",
+                "{threads} threads: the found seed's line, once"
+            );
+            let mut line = Vec::new();
+            let panics = |seed: u64| {
+                assert_ne!(seed, 30, "the call for seed 30");
+                None::<u64>
+            };
+            let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                first_seed_with(threads, seeds, premise, panics, &mut line, &|_| ())
+            }));
+            panicked.expect_err("a panic at seed 30");
+            assert_eq!(
+                written(line),
+                found_line(&seeds, 1, false, premise) + "\n",
+                "{threads} threads: the panic's line, once"
+            );
+            let mut line = Vec::new();
+            let missed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                first_seed_with(threads, seeds, premise, |_| None::<u64>, &mut line, &|_| ())
+            }));
+            missed.expect_err("a range with no reaching seed panics");
+            assert_eq!(
+                written(line),
+                "",
+                "{threads} threads: a miss writes no line"
+            );
+        }
+    }
+
+    #[test]
+    fn two_threads_asked_for_two_seeds_enter_reach_on_two_threads() {
+        let caller = std::thread::current().id();
+        let spawns: Mutex<Vec<Option<ThreadId>>> = Mutex::new(Vec::new());
+        let entered = Mutex::new(Vec::new());
+        let second = Condvar::new();
+        let reach = |seed: u64| {
+            let me = std::thread::current().id();
+            let mut entered = entered.lock().unwrap_or_else(PoisonError::into_inner);
+            if !entered.contains(&me) {
+                entered.push(me);
+                second.notify_all();
+            }
+            let spawns = spawns.lock().unwrap_or_else(PoisonError::into_inner);
+            // `first_seed_with` calls `reach` on the calling thread after its spawn attempts, so a spawned
+            // thread waits for the caller, and the caller waits when `spawned` named a started thread.
+            let waits = me != caller || spawns.iter().flatten().any(|worker| *worker != caller);
+            drop(spawns);
+            while waits && entered.len() < 2 {
+                entered = second.wait(entered).unwrap_or_else(PoisonError::into_inner);
+            }
+            (seed == 1).then_some(())
+        };
+        let spawned = |worker: Option<ThreadId>| {
+            spawns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(worker);
+        };
+        let line = &mut std::io::sink();
+        let found = first_seed_with(2, 0..2, "seed 1", reach, line, &spawned);
+        assert_eq!(found, (1, ()));
+        let spawns = spawns.into_inner().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            spawns.len(),
+            1,
+            "two threads asked for: the search asks the host for one beside the calling thread"
+        );
+        let entered = entered.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let [Some(worker)] = spawns[..] {
+            assert!(
+                entered.len() == 2 && entered.contains(&worker) && entered.contains(&caller),
+                "the started thread {worker:?} and the calling thread {caller:?} each enter `reach`: \
+                 {entered:?}"
+            );
+        }
     }
 }
