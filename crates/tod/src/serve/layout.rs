@@ -20,15 +20,14 @@ pub struct Layout {
 }
 
 impl Layout {
-    #[must_use]
-    pub fn new(root: &Path) -> Self {
-        let tod = root.join("var").join("tod");
-        Self {
+    pub fn new(root: &Path) -> io::Result<Self> {
+        let tod = stores::resolve(&root.join("var/tod"))?;
+        Ok(Self {
             health: tod.join(HEALTH),
             health_new: tod.join(HEALTH_NEW),
             data: tod.join(DATA),
             tod,
-        }
+        })
     }
 
     #[must_use]

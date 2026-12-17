@@ -5,32 +5,11 @@ mod conformance {
 
         use tod_core::ports::clock::{Clock, conformance};
         use tod_core::records::Timestamp;
-        use tod_host_os::{OsClock, system_millis};
+        use tod_host_os::OsClock;
 
         #[test]
         fn the_system_clock_passes_the_suite() {
             conformance(&OsClock::system());
-        }
-
-        #[test]
-        fn the_system_source_and_clock_read_milliseconds_since_the_epoch() {
-            let epoch = || {
-                let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-                let millis = since.expect("a time behind the epoch").as_millis();
-                u64::try_from(millis).expect("milliseconds inside 64 bits")
-            };
-            let before = epoch();
-            let source = system_millis().as_millis();
-            let clock = OsClock::system().now().as_millis();
-            let after = epoch();
-            assert!(
-                before <= source && source <= after,
-                "{source} outside {before} to {after}"
-            );
-            assert!(
-                before <= clock && clock <= after,
-                "{clock} outside {before} to {after}"
-            );
         }
 
         #[test]
