@@ -3557,6 +3557,11 @@ mod acceptance {
             assert_eq!(sent(&fx), 0, "a cancelled task's effect is not sent");
             assert_eq!(stored(&fx).state, OperationState::Intended);
             assert_eq!(fx.rig.task(task).0.state, TaskState::Cancelled);
+            fx.worker.take_in();
+            let key = Key::Task(task);
+            let reads = fx.store.reads(&key);
+            assert_eq!(fx.did(), PassKind::Idle);
+            assert_eq!(fx.store.reads(&key), reads, "a cancelled run adds no entry");
         }
 
         #[test]
