@@ -5,11 +5,13 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tod::serve::layout::Layout;
 use tod::serve::run::Woke;
 use tod::serve::setup::Opened;
 use tod::serve::wire::{Fixed, Wired};
@@ -24,22 +26,15 @@ fn descriptors() -> Held {
     let mut held = BTreeMap::new();
     for entry in fs::read_dir("/proc/self/fd").expect("the descriptor table") {
         let entry = entry.expect("an entry");
-        let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let Ok(target) = fs::read_link(entry.path()) else {
-            continue;
-        };
-        if target
-            == Path::new("/proc")
-                .join(std::process::id().to_string())
-                .join("fd")
-        {
-            continue;
-        }
-        let Ok(info) = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")) else {
-            continue;
-        };
+        let fd = entry
+            .file_name()
+            .to_string_lossy()
+            .parse::<i32>()
+            .expect("a descriptor number");
+        let target =
+            fs::read_link(entry.path()).unwrap_or_else(|e| panic!("read descriptor {fd}: {e}"));
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+            .unwrap_or_else(|e| panic!("read descriptor {fd} flags: {e}"));
         let flags = info
             .lines()
             .find_map(|line| line.strip_prefix("flags:"))
@@ -47,6 +42,19 @@ fn descriptors() -> Held {
             .expect("the descriptor's flags");
         held.insert(fd, (target, flags & 0o3 == 0));
     }
+    // Dropping ReadDir closes its descriptor. Other live handles to the table remain observable.
+    let table = PathBuf::from(format!("/proc/{}/fd", std::process::id()));
+    let count = held.len();
+    held.retain(|fd, (target, _)| {
+        target != &table
+            || !fs::symlink_metadata(table.join(fd.to_string()))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    });
+    assert_eq!(
+        count - held.len(),
+        1,
+        "only the enumeration descriptor closed"
+    );
     held
 }
 
@@ -89,7 +97,7 @@ fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64, i64)> {
 }
 
 fn admitted(outside: &[(PathBuf, bool)]) -> bool {
-    let device = (PathBuf::from(tod_host_os::RANDOM_DEVICE), true);
+    let device = (PathBuf::from("/dev/urandom"), true);
     outside.len() <= 1 && outside.iter().all(|held| *held == device)
 }
 
@@ -97,13 +105,32 @@ fn admitted(outside: &[(PathBuf, bool)]) -> bool {
 fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let case = Case::new("shadow");
     let clock = StoreClock::at(START);
-    fs::create_dir(case.root().join("var")).expect("var");
-    fs::write(case.root().join("planted"), "a file of the root").expect("a planted file");
-    fs::write(case.root().join("var").join("planted"), "a file of var").expect("a planted file");
-    let tod = case.layout().tod().to_path_buf();
+    let root = case.root().join("service");
+    let beside = case.root().join("spool-beside");
+    assert_eq!(
+        beside.parent(),
+        root.parent(),
+        "the control is a sibling of the service root"
+    );
+    fs::create_dir_all(root.join("var")).expect("var");
+    let planted = [root.join("planted"), root.join("var").join("planted")];
+    for path in &planted {
+        fs::write(path, "a planted file").expect("a planted file");
+    }
+    let service = Layout::new(&root);
+    let tod = service.tod().to_path_buf();
     let (before, listed) = (descriptors(), observed(case.root(), &tod));
 
-    let fresh = support::wired(&case, &clock);
+    let table = fs::File::open("/proc/self/fd").expect("a second descriptor for the table");
+    assert!(descriptors().contains_key(&table.as_raw_fd()));
+    drop(table);
+
+    let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+    let wired = || {
+        tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops())
+            .expect("the service root wires")
+    };
+    let fresh = wired();
     let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
     drop(fresh);
     let Wired {
@@ -125,7 +152,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
             },
         clock: host_clock,
         entropy,
-    } = support::wired(&case, &clock);
+    } = wired();
     let mut live = live;
     live.push((outside(&before, &tod), observed(case.root(), &tod)));
     for (held, listing) in &live {
@@ -146,25 +173,24 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     );
 
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (log, root, kept) = (Arc::clone(&seen), case.root().to_path_buf(), tod.clone());
-    let (appended, at) = (case.layout(), clock.clone());
+    let (log, scope, kept) = (Arc::clone(&seen), case.root().to_path_buf(), tod.clone());
+    let (appended, at, control_path) = (service.clone(), clock.clone(), beside.clone());
     let wait = Box::new(move |_| {
         let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
-        log.push((outside(&before, &kept), observed(&root, &kept)));
+        log.push((outside(&before, &kept), observed(&scope, &kept)));
         if log.len() == 1 {
             support::append(&appended, &["a"]);
             return Woke::Again;
         }
-        let beside = root.join("spool-beside");
-        let control = IntakeSpool::create(&beside, Timestamp::from_millis(at.now()));
+        let control = IntakeSpool::create(&control_path, Timestamp::from_millis(at.now()));
         let control = control.expect("the control's spool");
-        log.push((outside(&before, &kept), observed(&root, &kept)));
+        log.push((outside(&before, &kept), observed(&scope, &kept)));
         drop(control);
         Woke::Done
     });
     let host = support::host(&clock, wait, support::no_stops());
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
-    support::delivered(&case.layout(), &clock, &["a"]);
+    assert_eq!(tod::serve::entry(support::line(), &root, host), 0);
+    support::delivered(&service, &clock, &["a"]);
 
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let [clean @ .., (control_held, control_listing)] = &seen[..] else {
@@ -182,11 +208,6 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     }
     let mut files = Vec::new();
     support::files_under(case.root(), &mut files);
-    let planted = [
-        case.root().join("planted"),
-        case.root().join("var").join("planted"),
-    ];
-    let beside = case.root().join("spool-beside");
     let stray: Vec<_> = files
         .iter()
         .filter(|file| {
@@ -195,12 +216,16 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         .collect();
     assert!(stray.is_empty(), "{stray:?}");
     assert!(
-        !admitted(control_held),
+        !admitted(control_held)
+            && control_held
+                .iter()
+                .any(|(target, _)| target.starts_with(&beside)),
         "the descriptor observer fails the control"
     );
     assert_ne!(
         *control_listing, listed,
         "the listing observer fails the control"
     );
+    assert!(control_listing.iter().any(|(path, ..)| path == &beside));
     case.finish();
 }

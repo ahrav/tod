@@ -327,9 +327,13 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
 }
 
 pub fn health(layout: &Layout) -> serde_json::Value {
+    read_health(layout).expect("the pasted line parses as JSON")
+}
+
+pub fn read_health(layout: &Layout) -> serde_json::Result<serde_json::Value> {
     let text = fs::read_to_string(layout.health()).expect("the health file reads");
     let pasted = text.lines().collect::<Vec<_>>().join(" ");
-    serde_json::from_str(&pasted).expect("the pasted line parses as JSON")
+    serde_json::from_str(&pasted)
 }
 
 pub fn status(layout: &Layout) -> (String, serde_json::Value) {
@@ -425,9 +429,20 @@ fn case_dir(dir: &Path, parent: &str) -> bool {
     let [Component::Normal(name)] = parts[..] else {
         return false;
     };
-    let mut fields = name.to_str().unwrap_or("").rsplitn(4, '-');
-    let (_, _, process) = (fields.next(), fields.next(), fields.next());
-    process == Some(parent) && fields.next().is_some_and(|name| !name.is_empty())
+    case_name(name.to_str().unwrap_or(""), parent)
+}
+
+pub(super) fn case_name(name: &str, parent: &str) -> bool {
+    let mut fields = name.rsplitn(4, '-');
+    let (Some(count), Some(nanos), Some(process), Some(name)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    process == parent
+        && !name.is_empty()
+        && nanos.parse::<u128>().is_ok_and(|n| n.to_string() == nanos)
+        && count.parse::<u64>().is_ok_and(|n| n.to_string() == count)
 }
 
 #[derive(Debug)]
@@ -575,9 +590,19 @@ impl Child {
         Stopped { why, status }
     }
 
-    fn next(&mut self) -> Result<(), Stopped> {
+    fn remaining(&mut self) -> Result<Duration, Stopped> {
         let left = self.end.saturating_duration_since(Instant::now());
-        match self.events.recv_timeout(left) {
+        if left.is_zero() {
+            return Err(self.stop("ran past its deadline"));
+        }
+        Ok(left)
+    }
+
+    fn next(&mut self) -> Result<(), Stopped> {
+        let left = self.remaining()?;
+        let event = self.events.recv_timeout(left);
+        self.remaining()?;
+        match event {
             Ok(Piped::Bytes(at, bytes)) => self.pipes[at].bytes.extend(bytes),
             Ok(Piped::End(at)) => self.pipes[at].open = false,
             Ok(Piped::Over(at, held)) => {
@@ -597,6 +622,7 @@ impl Child {
 
     pub fn read_line(&mut self, at: usize, token: &str) -> Result<String, Stopped> {
         loop {
+            self.remaining()?;
             let pipe = &mut self.pipes[at];
             while let Some(len) = pipe.bytes[pipe.taken..]
                 .iter()
@@ -606,6 +632,7 @@ impl Child {
                 let line = line.into_owned();
                 pipe.taken += len + 1;
                 if line.starts_with(token) {
+                    self.remaining()?;
                     return Ok(line);
                 }
             }
@@ -633,12 +660,23 @@ impl Child {
         drop(self.process.stdin.take());
     }
 
+    pub(super) fn expire(&mut self) {
+        self.end = Instant::now();
+    }
+
     pub fn settled(mut self) -> Result<Ran, Stopped> {
         while self.pipes.iter().any(|pipe| pipe.open) {
             self.next()?;
         }
-        let _ = self.process.kill();
-        let status = self.process.wait().expect("the child is reaped");
+        self.close_input();
+        let status = loop {
+            let left = self.remaining()?;
+            if let Some(status) = self.process.try_wait().expect("the child status reads") {
+                self.remaining()?;
+                break status;
+            }
+            std::thread::park_timeout(left.min(Duration::from_millis(1)));
+        };
         let [out, err] = std::mem::take(&mut self.pipes);
         Ok(Ran {
             status,
