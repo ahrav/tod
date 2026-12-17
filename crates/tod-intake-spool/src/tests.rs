@@ -10119,8 +10119,8 @@ fn the_kept_connection_lists_the_size_check_as_deterministic() {
     case.remove();
 }
 
-/// Behind a busy answer, a full-log answer and a full-file answer, each of whose transactions ended, the handle
-/// reads not dead and serves the next call.
+/// If the transaction has ended after a busy, full-log or full-file answer, the handle remains usable for the
+/// next call.
 #[test]
 fn a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
     let mut case = case("alive-behind-busy-and-full");
@@ -10204,7 +10204,6 @@ fn a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
     case.remove();
 }
 
-/// Behind a commit that failed the handle reads dead, and a further call leaves it dead.
 #[test]
 fn a_failed_commit_leaves_the_handle_dead_behind_a_further_call() {
     let mut case = case("dead-behind-commit");

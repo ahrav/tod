@@ -1,0 +1,97 @@
+# A dead spool handle ends the host as a store's fault does
+Area: Service
+
+The spool's handle gains `IntakeSpool::is_dead`, which answers `true` once the handle has closed its
+connection. It reads the connection slot that the handle already keeps, under the handle's own lock, and changes
+nothing. A busy answer, a refusal, and a full-log or full-file answer whose transaction ended leave the slot
+filled and read `false`. A dead handle stays dead, and its caller opens a new handle. The type's documentation
+lists every cause that closes the connection, with the two it lacked: a commit whose threshold checkpoint fails
+to read or restore the busy timeout, and an answer whose rollback leaves the transaction open. The read is a
+method of the concrete adapter, as `fault()` of the two stores is, so no port and no port's answer changes.
+
+The loop's one read of the faults, `Faults::any`, which it calls behind each step and behind each wait, reads
+the spool handle that the loop is given as its intake beside `fault()` of the record store and of the blob
+store. Where any of the three names a failure, the loop writes `unhealthy` with the reason `stores` and the
+entry answers status 1. The reason stays `stores` for the spool, by the lead's ruling: at a start the reason
+`spool` names a spool that does not open, and in the loop one word names the one remedy, a new process. An
+intake that answers `Unavailable` and is no dead spool handle keeps the loop stepping: a busy spool, a full spool
+and an intake of another kind. The loop reads the handles' own state and judges no answer of a port.
+
+## The texts this ends or narrows
+
+Each quoted text keeps its bytes where it stands.
+
+- Issue #209's limit of the loop, which `216-the-limits-of-the-service-and-its-loop.md` repeats: "the spool
+  shows a failed handle through no public function, so a failed producer handle leaves the intake at 503 and the
+  file `healthy` until a restart, and a failed reader handle leaves the intake at 202 while nothing is taken in".
+  It ends for the reader handle, which the loop is given: a dead reader handle ends the host. The producer handle
+  that the intake's endpoint appends through comes with #219, which this change's base does not hold. Until a
+  ticket that lands behind #219 gives that handle to the loop's read, a dead producer handle leaves the intake at
+  503 and the file keeping the state that the start wrote, `healthy` once the gate is wired, until a restart.
+- Issue #209's "the spool gains no accessor": the accessor enters here, by the lead's ruling for the first
+  deployment.
+- Issue #209's later-list row "A failed-state accessor on the spool's handle: a host that reads `healthy` while
+  the intake answers 503 to every request": the accessor enters here. The host it names is the producer handle's,
+  which waits for #219 as the first item states.
+- SV-23's check "over an intake that answers `Unavailable` the loop keeps stepping": it stands for a busy and a
+  full spool and for an intake that is no spool. Over a spool handle whose connection has closed the loop ends.
+- `216-the-limits-of-the-service-and-its-loop.md`: "the part that holds now is that the loop reads the faults of
+  the record store and the blob store alone, so a failed spool handle after the start leaves the file `healthy`
+  until a restart." The loop reads the spool's handle as well, and the host ends.
+- `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "After each step and after each wait it reads
+  `fault()` of the two concrete stores and, where either names a fault, writes `unhealthy` with the reason
+  `stores` and returns 1; a wait that answers done meets that read first." After each step and after each wait
+  the loop reads `fault()` of the two concrete stores and `is_dead` of the spool handle, and where any of the
+  three names a failure it writes `unhealthy` with the reason `stores` and returns 1; a wait that answers done
+  meets that read first.
+
+## What the cases under a failed write showed
+
+The test target `serve_failed_write` runs each leg over real adapters. Its first host is a child process that
+wires the root through the entry's public items, runs the loop and prints the three adapters' reads; the host
+that follows is a new start of the entry over the same root with no fault, whose first wait moves the store clock
+past the lease term. On this change's head, on aarch64 Linux 6.18, each leg passed 20 runs of 20:
+
+- The record store under a file size limit: five small arrivals. The longest file under the data directory was
+  `records/store.db` at 61,440 bytes, the floor 126,976 bytes and the limit 249 blocks of 512 bytes (127,488
+  bytes). The first host read the record store's fault with the class `Io` and the code 778 and nothing of the
+  blob store and the spool.
+- The blob store under a file size limit: one arrival of 126,976 bytes and one small arrival, under the same
+  limit. The first host read the blob store's fault, `Io` with the code 778, alone.
+- The spool under a file size limit: three arrivals of one 126,976-byte payload through a producer's handle that
+  the case keeps open, so that the spool's log stood at 432,632 bytes and the limit at 845 blocks (432,640
+  bytes). The first host read the spool dead and nothing of the two stores; the chunk's three events stood and
+  the spool's acknowledged position stood behind its last.
+- The record store on a full memory file system of 4,096 KiB: two arrivals of the empty payload, which the blob
+  store holds since the registration. The first host read the record store's fault, `Full` with the code 13,
+  alone.
+- The blob store on the same full file system: two arrivals of new payloads. The first host read the blob
+  store's fault, `Full` with the code 13, alone.
+
+Each first host ended at status 1 with the health file `unhealthy` and `stores`, and each host that follows ended
+every arrival as one event `Handled` under one task `Done`, with no delivery key under two events. The legs on a
+full file system mount the memory file system in a user namespace and a mount namespace of the child's own with
+the system's `unshare` and `mount`; where the mount alone fails, a leg calls the service's waiver
+`TOD_SERVE_WAIVED_ARMS` with the key `full-disk`. The legs under a file size limit need `sh` with `trap` and
+`ulimit -f`, carry no key, and on a host whose shell sets no limit fail by their own message.
+
+## Timing and the deployment
+
+The loop takes no further step behind a failed write of its own: it reads the three handles behind that step,
+behind one raising of the alerts and the stop point. A handle that fails on another thread is found behind the
+loop's wait, at most one idle period of 5,000 ms later. A command or a request of another process inside that
+window reads the stores' committed state through handles of its own, and the health file reads `healthy` until
+the loop's read. The first host's exit is the deployment's retry (H3 of #209): each exit costs one restart of
+the unit, and the host that follows opens the root and settles the outstanding work, as a kill's successor does
+under R6.
+
+## What stays a limit
+
+- A failed read of the record store that names no fault, #216's limit, unchanged.
+- A spool that answers busy or full for a long time: the file stays `healthy`.
+- A write that fails inside the blob store's lazy open or inside the building of a compartment's file leaves the
+  handle usable by the adapter's rule, so the loop steps on with the file `healthy`.
+- A file system that stays full: the write of `unhealthy` finds no room, the host ends at status 1, and the
+  health file of a host that ended at status 1 can read `healthy`, #216's limit, unchanged. A reader of the
+  health file needs the unit's state beside it, which is the deploying ticket's, #223.
+- A failed write of the sink, which the first deployment's runs never make.
