@@ -18,7 +18,7 @@ use tod_core::{
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
 #[cfg(feature = "listener-https")]
-use tod_listener_https::{Bound, Gate, Listener};
+use tod_listener_https::{Bound, Gate, Listener, ListenerError};
 #[cfg(feature = "listener-https")]
 use tod_reference_reader::{Kind, Reader};
 #[cfg(feature = "listener-https")]
@@ -132,12 +132,12 @@ pub fn wire(
 /// `bound` reads the key, the chain and the trust anchor in that order, and binds a listener over them.
 #[cfg(feature = "listener-https")]
 fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {
-    let read = |reference: Option<&String>, kind| {
-        let read = reference.map(|reference| reader.read(reference, kind));
-        read.and_then(Result::ok).ok_or(Reason::Listener)
+    let resolved = |reference: Option<&str>, kind| {
+        let value = reference.map(|reference| reader.read(reference, kind));
+        value.and_then(Result::ok).ok_or(Reason::Listener)
     };
-    let key = read(references.key.as_ref(), Kind::Sealed)?;
-    let chain = read(references.chain.as_ref(), Kind::Plain)?;
+    let key = resolved(references.key.as_deref(), Kind::Sealed)?;
+    let chain = resolved(references.chain.as_deref(), Kind::Plain)?;
     let gate = match &references.anchor {
         None => Gate::unwired(),
         Some(anchor) => {
@@ -145,9 +145,13 @@ fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound,
             Gate::anchored(&bundle).map_err(|_| Reason::Gate)?
         }
     };
+    let reason = |error| match error {
+        ListenerError::Anchor => Reason::Gate,
+        _ => Reason::Listener,
+    };
     Listener::new(&key, &chain, gate)
         .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
-        .map_err(|_| Reason::Listener)
+        .map_err(reason)
 }
 
 #[cfg(feature = "listener-https")]

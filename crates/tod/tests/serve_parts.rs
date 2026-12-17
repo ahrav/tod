@@ -110,7 +110,12 @@ impl Case {
         }
         let tod = self.tod();
         let health = [tod.join("health.json"), tod.join("health.json.new")];
-        let dirs = [tod, self.dir().join("var"), self.dir().to_path_buf()];
+        let dirs = [
+            tod.join("client"),
+            tod,
+            self.dir().join("var"),
+            self.dir().to_path_buf(),
+        ];
         self.scratch
             .remove(&health, &dirs)
             .expect("the case's directory is removed");
@@ -231,8 +236,8 @@ fn identity(path: &Path) -> (u64, u64) {
 
 fn make_tod(case: &Case) -> PathBuf {
     let tod = case.tod();
-    fs::create_dir_all(&tod).expect("var/tod is made");
-    for dir in [case.dir().join("var"), tod.clone()] {
+    fs::create_dir_all(tod.join("client")).expect("var/tod and its client's home are made");
+    for dir in [case.dir().join("var"), tod.clone(), tod.join("client")] {
         fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
     }
     tod
@@ -776,7 +781,7 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn no_data_builds_data_with_its_four_parts() {
         let case = Case::new("setup-none");
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
-        assert_eq!(names(&listing(&case.tod())), ["data"]);
+        assert_eq!(names(&listing(&case.tod())), ["client", "data"]);
         assert_eq!(
             names(&listing(&case.data())),
             ["blobs", "records", "sink.jsonl", "spool"]
@@ -884,7 +889,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             assert_eq!(after.len(), before.len() + 1, "{after:?}");
             assert_eq!(cut(after.clone()), left, "each leftover keeps its inode");
             let others = strays + usize::from(health);
-            assert_eq!(after.len(), count + 2 + others, "{after:?}");
+            assert_eq!(after.len(), count + 3 + others, "{after:?}");
             let beside: Vec<_> = contents(&case.tod())
                 .into_iter()
                 .filter(|(path, _)| !path.starts_with("data"))
@@ -973,7 +978,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             let before = listing(&case.data());
             assert_eq!(set_up(&case, &no_stops()).err(), Some(reason), "{part}");
             assert_eq!(listing(&case.data()), before, "{part}: data is not rebuilt");
-            assert_eq!(names(&listing(&case.tod())), ["data"]);
+            assert_eq!(names(&listing(&case.tod())), ["client", "data"]);
             fs::rename(&away, &at).expect("the part moves back");
             case.finish(&[], &[]);
         }
@@ -1438,7 +1443,7 @@ mod sv_05_setup_acts_by_what_it_finds {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .expect("a name");
-            assert_eq!(names(&listing(&case.tod())), [stage], "{planted}");
+            assert_eq!(names(&listing(&case.tod())), ["client", stage], "{planted}");
             let kept = fs::read(staging.join(&planted)).expect("the engine file stays");
             assert_eq!(kept, b"x", "{planted}");
             if at > 0 {
@@ -1541,7 +1546,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("a name");
-        assert_eq!(names(&listing(&case.tod())), [stage]);
+        assert_eq!(names(&listing(&case.tod())), ["client", stage]);
         assert_eq!(
             names(&listing(&staging)),
             ["blobs", "records", "sink.jsonl", "spool"]
@@ -2138,10 +2143,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             let set = |mode: u32| {
                 fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("a mode");
             };
+            let before = listing(&case.tod());
             set(opened);
             let first = file.write(Status::Starting);
             assert!(first.is_err(), "{at} at {opened:o}: a first write");
-            assert_eq!(listing(&case.tod()), Vec::new(), "{at}: nothing is written");
+            assert_eq!(listing(&case.tod()), before, "{at}: nothing is written");
             set(0o700);
             file.write(Status::Starting)
                 .expect("the control writes under a private tree");
@@ -2151,7 +2157,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             assert!(later.is_err(), "{at} at {opened:o}: a later write");
             let now = (inode(&case), fs::read(path(&case)).expect("the file"));
             assert_eq!(now, live, "{at}: the live line stands");
-            assert_eq!(names(&listing(&case.tod())), ["health.json"], "{at}");
+            assert_eq!(
+                names(&listing(&case.tod())),
+                ["client", "health.json"],
+                "{at}"
+            );
             set(0o700);
             file.write(Status::Healthy)
                 .expect("the same status writes under a private tree");
@@ -2289,7 +2299,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             .expect("a write over a stale file");
         assert_eq!(read(&case)["status"], "starting");
         assert_eq!(mode(&path(&case)), 0o600);
-        assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        assert_eq!(names(&listing(&case.tod())), ["client", "health.json"]);
         case.finish(&[], &[]);
     }
 
@@ -2490,12 +2500,13 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         }
         let case = Case::new("health-open");
         let tod = make_tod(&case);
+        let before = listing(&tod);
         fs::set_permissions(&tod, Permissions::from_mode(0o777)).expect("a mode");
         let parsed = args::parse(words(&LINE)).expect("the deployment's line");
         let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
         let mut file = HealthFile::new(&case.layout(), parsed.region().clone(), clock, no_stops());
         assert!(file.write(Status::Starting).is_err(), "var/tod at 0777");
-        assert_eq!(listing(&tod), Vec::new(), "nothing is written");
+        assert_eq!(listing(&tod), before, "nothing is written");
         fs::set_permissions(&tod, Permissions::from_mode(0o700)).expect("a mode");
         file.write(Status::Starting)
             .expect("the control writes under a private var/tod");

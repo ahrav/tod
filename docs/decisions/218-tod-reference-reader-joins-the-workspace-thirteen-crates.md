@@ -10,7 +10,7 @@ them. `crates/tod-reference-reader` joins the table of "Four crates, each with i
 a child with a fixed environment, reads at most 16 KiB of its answer through a pipe into a buffer zeroed on
 release, and returns the value that the answer names". It forbids unsafe code and depends on no workspace crate.
 The workspace's member pattern `crates/*` takes it in, and `tod` takes it as an optional dependency behind the new
-default feature `reference-reader` and as a dev-dependency of its tests.
+default feature `reference-reader`, which the feature `listener-https` takes in.
 
 Its direct dependencies are `serde_json` with default features off and `alloc` on, as the workspace declares
 it, and `zeroize` with default features off and `alloc` on. The lock file gains the crate's own entry and the

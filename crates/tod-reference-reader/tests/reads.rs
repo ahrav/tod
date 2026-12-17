@@ -459,6 +459,43 @@ fn a_passed_deadline_gives_late_and_the_reader_kills_the_child() {
 }
 
 #[test]
+fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
+    let scratch = Scratch::new("closed");
+    fifo(&scratch.path("hold"));
+    let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\"\nexec >&-\nexec /bin/cat \"{root}/hold\" > /dev/null\n";
+    let client = scratch.client("client", &[PID, body].concat());
+    let pipe = scratch.pipe("tls-key");
+    let writer = answer(&pipe, parameter(SEALED, "value"));
+    let wait: Wait = Box::new(Ended::within);
+    let deadline = Duration::from_millis(50);
+    let reader = Reader::new(
+        client.clone(),
+        REGION.to_owned(),
+        scratch.home(),
+        deadline,
+        wait,
+    );
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Late);
+    written(writer);
+    assert!(
+        gone(scratch.pid()),
+        "the reader killed and reaped the stand-in"
+    );
+
+    let writer = answer(&pipe, parameter(SEALED, "value"));
+    let release = answer(&scratch.path("hold"), Vec::new());
+    let value = guarded(&client, &scratch.home()).read("tls-key", Kind::Sealed);
+    written(writer);
+    written(release);
+    assert_eq!(
+        value
+            .expect("the control: a child that ends after its output reads")
+            .as_str(),
+        "value"
+    );
+}
+
+#[test]
 fn a_client_that_cannot_start_gives_start() {
     let scratch = Scratch::new("start");
     let home = scratch.home();
@@ -474,6 +511,11 @@ fn a_client_that_cannot_start_gives_start() {
         guarded(&client, &home).read("tls-key", Kind::Sealed),
         Fault::Start,
     );
+}
+
+#[test]
+fn the_bound_is_16_kib() {
+    assert_eq!(BOUND, 16_384);
 }
 
 #[test]
@@ -530,8 +572,27 @@ fn the_child_gets_the_fixed_arguments_the_region_and_the_reference_in_order() {
     written(writer);
     assert_eq!(value.expect("the value").as_str(), "value");
 
-    let mut due = ARGUMENTS.to_vec();
-    due.extend([REGION, "--name", "tod/tls-key"]);
+    let due = [
+        "ssm",
+        "get-parameter",
+        "--with-decryption",
+        "--output",
+        "json",
+        "--no-cli-pager",
+        "--cli-connect-timeout",
+        "2",
+        "--cli-read-timeout",
+        "5",
+        "--region",
+        REGION,
+        "--name",
+        "tod/tls-key",
+    ];
+    assert_eq!(
+        ARGUMENTS[..],
+        due[..11],
+        "the constant names the client's arguments"
+    );
     let report = fs::read_to_string(scratch.path("arguments")).expect("the stand-in's arguments");
     assert_eq!(report.lines().collect::<Vec<_>>(), due);
     assert_eq!(report.lines().count(), ARGUMENTS.len() + 3);
@@ -540,7 +601,7 @@ fn the_child_gets_the_fixed_arguments_the_region_and_the_reference_in_order() {
 #[test]
 fn the_child_gets_the_fixed_environment_and_runs_in_home() {
     let scratch = Scratch::new("environment");
-    let report = "/bin/cat /proc/$$/environ > \"{root}/environ\"\npwd -P > \"{root}/directory\"\n";
+    let report = "/bin/cat /proc/$$/environ > \"{root}/environ\"\npwd -P > \"{root}/directory\"\n/usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\n";
     let client = scratch.client("client", &[report, PRINT].concat());
     let home = scratch.home();
     let writer = answer(&scratch.pipe("tls-key"), parameter(SEALED, "value"));
@@ -548,7 +609,19 @@ fn the_child_gets_the_fixed_environment_and_runs_in_home() {
     written(writer);
     assert_eq!(value.expect("the value").as_str(), "value");
 
-    let mut due: BTreeMap<OsString, OsString> = ENVIRONMENT
+    let fixed = [
+        ("AWS_CONFIG_FILE", "/dev/null"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+        ("AWS_METADATA_SERVICE_NUM_ATTEMPTS", "1"),
+        ("AWS_METADATA_SERVICE_TIMEOUT", "1"),
+        ("AWS_MAX_ATTEMPTS", "1"),
+        ("AWS_CLI_SESSION_ID_DISABLED", "true"),
+    ];
+    assert_eq!(
+        ENVIRONMENT, fixed,
+        "the constant names the fixed environment"
+    );
+    let mut due: BTreeMap<OsString, OsString> = fixed
         .iter()
         .map(|&(name, value)| (name.into(), value.into()))
         .collect();
@@ -585,6 +658,12 @@ fn the_child_gets_the_fixed_environment_and_runs_in_home() {
     );
     assert!(own.iter().all(|name| !held.contains_key(name)));
 
+    let descriptors =
+        fs::read_to_string(scratch.path("descriptors")).expect("the stand-in's descriptors");
+    assert_eq!(
+        descriptors, "/dev/null\n/dev/null\n",
+        "standard input and standard error are the null device"
+    );
     let directory =
         fs::read_to_string(scratch.path("directory")).expect("the stand-in's directory");
     let directory = directory.strip_suffix('\n').expect("one line");

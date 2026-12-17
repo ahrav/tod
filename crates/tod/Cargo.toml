@@ -104,7 +104,6 @@ rusqlite = { workspace = true, features = ["hooks"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tod-sim = { path = "../tod-sim" }
-tod-reference-reader = { path = "../tod-reference-reader" }
 
 [target.'cfg(unix)'.dev-dependencies]
 tod-intake-spool = { path = "../tod-intake-spool" }

@@ -543,14 +543,20 @@ mod sv_02_args_refused_line {
     #[test]
     fn the_sources_read_the_environment_by_the_closed_list_alone() {
         let mut found = Vec::new();
-        sources(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        sources(&manifest.join("src"), &mut found);
+        let reader = manifest.join("../tod-reference-reader/src");
+        sources(&reader, &mut found);
         assert!(
             found
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
+        );
+        assert!(
+            found
+                .iter()
+                .any(|(path, _)| path.ends_with("tod-reference-reader/src/lib.rs")),
+            "the reader's sources stand in the scan"
         );
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
@@ -3793,7 +3799,9 @@ fn admitted_form() -> Vec<Vec<u8>> {
 }
 
 mod sv_27_the_listeners_rows {
+    use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use tod::serve::References;
     use tod_reference_reader::{Ended, Wait as ReadWait};
@@ -3808,10 +3816,22 @@ mod sv_27_the_listeners_rows {
         references: References,
         read_wait: ReadWait,
     ) -> (u8, Vec<&'static str>) {
+        let deadline = tod::serve::READ_DEADLINE;
+        through_by(case, words, stand_in, references, (deadline, read_wait))
+    }
+
+    fn through_by(
+        case: &Case,
+        words: &[&str],
+        stand_in: &StandIn,
+        references: References,
+        (read_deadline, read_wait): (Duration, ReadWait),
+    ) -> (u8, Vec<&'static str>) {
         let (stops, written) = support::written();
         let clock = StoreClock::at(START);
         let mut host = support::host(&clock, support::done_at_first_wait(), stops);
         host.read_wait = read_wait;
+        host.read_deadline = read_deadline;
         let program = stand_in.program();
         let status = tod::serve::entry(
             support::words(words),
@@ -3824,25 +3844,41 @@ mod sv_27_the_listeners_rows {
     }
 
     fn written_by(case: &Case, words: &[&str], stand_in: &StandIn) -> (u8, Vec<&'static str>) {
-        let wait: ReadWait = Box::new(Ended::within);
-        through(case, words, stand_in, support::references(), wait)
+        through(
+            case,
+            words,
+            stand_in,
+            support::references(),
+            support::guarded_read(),
+        )
     }
 
-    fn counted() -> (ReadWait, Arc<AtomicUsize>) {
+    type Deadlines = Arc<Mutex<Vec<Duration>>>;
+
+    fn counted() -> (ReadWait, Deadlines) {
+        let seen = Deadlines::default();
+        let given = Arc::clone(&seen);
+        let wait: ReadWait = Box::new(move |ended: &Ended, deadline| {
+            given
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(deadline);
+            ended.within(support::DEADLINE)
+        });
+        (wait, seen)
+    }
+
+    fn calls(seen: &Deadlines) -> Vec<Duration> {
+        seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn passed_at(late: usize) -> (ReadWait, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
-        let wait: ReadWait = Box::new(move |ended, deadline| {
-            count.fetch_add(1, Ordering::SeqCst);
-            ended.within(deadline)
+        let wait: ReadWait = Box::new(move |ended: &Ended, _| {
+            count.fetch_add(1, Ordering::SeqCst) + 1 != late && ended.within(support::DEADLINE)
         });
         (wait, calls)
-    }
-
-    fn passed_at(late: usize) -> ReadWait {
-        let calls = AtomicUsize::new(0);
-        Box::new(move |ended, deadline| {
-            calls.fetch_add(1, Ordering::SeqCst) + 1 != late && ended.within(deadline)
-        })
     }
 
     fn settled(case: &Case, outcome: (u8, Vec<&'static str>), reason: &str) {
@@ -3903,7 +3939,7 @@ mod sv_27_the_listeners_rows {
                 "key" => references.key = None,
                 _ => references.chain = None,
             }
-            let wait: ReadWait = Box::new(Ended::within);
+            let wait = support::guarded_read();
             settled(
                 &case,
                 through(&case, &LINE, &stand_in, references, wait),
@@ -3928,10 +3964,16 @@ mod sv_27_the_listeners_rows {
             case.finish();
 
             let case = Case::new("serve-row-late");
-            let stand_in = StandIn::new();
+            let stand_in = StandIn::serving(&keys);
             let references = support::references();
-            let outcome = through(&case, &LINE, &stand_in, references, passed_at(late));
+            let (wait, calls) = passed_at(late);
+            let outcome = through(&case, &LINE, &stand_in, references, wait);
             settled(&case, outcome, "listener");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                late,
+                "the late read is the last"
+            );
             case.finish();
         }
     }
@@ -3969,8 +4011,14 @@ mod sv_27_the_listeners_rows {
         }
         let case = Case::new("serve-row-anchor-late");
         let stand_in = StandIn::serving(&keys);
-        let outcome = through(&case, &LINE, &stand_in, support::references(), passed_at(3));
+        let (wait, calls) = passed_at(3);
+        let outcome = through(&case, &LINE, &stand_in, support::references(), wait);
         settled(&case, outcome, "gate");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the anchor's read is the third"
+        );
         case.finish();
     }
 
@@ -3983,19 +4031,49 @@ mod sv_27_the_listeners_rows {
         std::fs::remove_file(&sink).expect("the sink is removed");
         std::fs::create_dir(&sink).expect("a directory at the sink's name");
         let stand_in = StandIn::serving(&keys);
-        let (wait, calls) = counted();
+        let (wait, seen) = counted();
         let outcome = through(&case, &LINE, &stand_in, support::references(), wait);
         assert_eq!(outcome, (1, vec!["starting", "unhealthy"]));
         assert_eq!(support::status(&case.layout()), support::unhealthy("sink"));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "no read");
+        assert_eq!(calls(&seen), Vec::<Duration>::new(), "no read");
         case.finish();
 
         let case = Case::new("serve-row-read-after-data");
         let stand_in = StandIn::new();
-        let (wait, calls) = counted();
+        let (wait, seen) = counted();
         let outcome = through(&case, &LINE, &stand_in, support::references(), wait);
         settled(&case, outcome, "listener");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "the key's read alone");
+        assert_eq!(calls(&seen).len(), 1, "the key's read alone");
+        case.finish();
+    }
+
+    #[test]
+    fn each_read_takes_the_hosts_deadline_and_runs_its_child_in_the_clients_home() {
+        let keys = support::keys();
+        let case = Case::new("serve-row-read-wiring");
+        let stand_in = StandIn::serving(&keys);
+        let (wait, seen) = counted();
+        let deadline = Duration::from_millis(4_321);
+        let references = support::references();
+        let outcome = through_by(&case, &LINE, &stand_in, references, (deadline, wait));
+        assert_eq!(outcome, (0, vec!["starting", "healthy"]));
+        assert_eq!(calls(&seen), [deadline; 3], "each of the three reads");
+        let home = case.layout().client().to_path_buf();
+        let mode = std::fs::metadata(&home).expect("the client's home").mode();
+        assert_eq!(mode & 0o777, 0o700, "the client's home is private");
+        let home = home.to_str().expect("a UTF-8 home").to_owned();
+        for reference in [support::KEY, support::CHAIN, support::ANCHOR] {
+            let report = stand_in.report(reference);
+            let null = "/dev/null".to_owned();
+            let ([held, directory, input, error], rest) = report.split_at(4) else {
+                panic!("the report of {reference}: {report:?}");
+            };
+            assert_eq!([held, directory], [&home, &home], "{reference}");
+            assert_eq!([input, error], [&null, &null], "{reference}");
+            let tail = ["--region", "test-1", "--name", reference].map(str::to_owned);
+            assert!(rest.ends_with(&tail), "{reference}: {rest:?}");
+            assert!(rest.contains(&"--with-decryption".to_owned()), "{rest:?}");
+        }
         case.finish();
     }
 
@@ -4093,7 +4171,7 @@ mod sv_27_the_listeners_rows {
     fn the_unwired_start_writes_starting_then_unhealthy_with_gate_and_no_version_reads_healthy() {
         let case = Case::new("serve-row-unwired");
         let stand_in = StandIn::serving(&support::keys());
-        let wait: ReadWait = Box::new(Ended::within);
+        let wait = support::guarded_read();
         let words = line_with("--bind", "127.0.0.2");
         let outcome = through(&case, &words, &stand_in, support::unwired(), wait);
         assert_eq!(outcome, (0, vec!["starting", "unhealthy"]));
@@ -4231,7 +4309,7 @@ mod jn_4_the_deployments_reads {
             "the admitted request's answer"
         );
         let other = support::keys();
-        let control = support::client(&other, true);
+        let control = support::presenting(&keys, Some(&other));
         assert_eq!(
             support::answer_of(address, &control, &support::admitted()),
             None,

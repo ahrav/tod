@@ -16,7 +16,7 @@ use rustls::{
 };
 use tod_listener_https::{
     ANSWER, Action, Answer, BODY, Closed, Code, Gate, HEAD, Handler, HeadError, Listener,
-    ListenerError, Outcome, PAUSE, PRINCIPAL, PRINCIPAL_HEADER, Refusals, Refused, Serving,
+    ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER, Refusals, Refused, Serving,
     Transport, WORKERS, WorkerClock,
 };
 
@@ -1451,7 +1451,7 @@ mod gt_5_no_bypass {
         assert_eq!(
             lines(&|line| line.contains("Admission")),
             [
-                "Action, Admission, Cause, Connection, Framing, Gate, PRINCIPAL, PRINCIPAL_HEADER, Refusals,",
+                "Action, Admission, Cause, Connection, Framing, Gate, PRINCIPAL_BYTES, PRINCIPAL_HEADER,",
                 "Ok(Admission {",
                 "fn judge(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
                 "impl Admission {",
@@ -1637,31 +1637,12 @@ mod ls_1_one_bind_site {
             "TcpSocket",
             "listen(",
         ];
-        let mut found = relative(&crates, hits(&files, &needles));
-        found.sort_unstable();
-        let wire = ("tod/src/serve/wire.rs".to_owned(), "listen(".to_owned());
-        let expected = vec![
-            (
-                "tod-listener-https/src/server.rs".to_owned(),
-                "TcpListener::bind".to_owned(),
-            ),
-            wire.clone(),
-        ];
+        let found = relative(&crates, hits(&files, &needles));
+        let expected = vec![(
+            "tod-listener-https/src/server.rs".to_owned(),
+            "TcpListener::bind".to_owned(),
+        )];
         assert_eq!(found, expected);
-        let wiring = std::fs::read_to_string(crates.join(&wire.0)).expect("the wiring's source");
-        let calls: Vec<&str> = wiring
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.contains("listen("))
-            .collect();
-        assert_eq!(
-            calls,
-            [
-                "let listener = listen(args, &reader, &reads.references)?;",
-                "fn listen(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {",
-            ],
-            "the wiring's one `listen(` is its own function, which binds through `Listener::bind`"
-        );
         let text =
             std::fs::read_to_string(crates.join(&expected[0].0)).expect("the server's source");
         assert_eq!(text.matches("TcpListener::bind").count(), 1);
@@ -2982,13 +2963,21 @@ mod gt_8_principal_on_verified_only {
     #[test]
     fn a_value_of_2048_visible_bytes_admits_and_one_of_2049_or_with_another_byte_reads_the_refusal()
     {
-        assert_eq!((PRINCIPAL, PRINCIPAL_HEADER), (2_048, "x-tod-principal"));
+        assert_eq!(
+            (PRINCIPAL_BYTES, PRINCIPAL_HEADER),
+            (2_048, "x-tod-principal")
+        );
         let keys = keys();
         let front = front("case front");
         let served = serve_wired(&keys, &front.pem);
         let config = presenting(&keys, &TLS13, &front);
         let visible: Vec<u8> = (0x21..=0x7E).filter(|byte| *byte != b',').collect();
-        let longest: Vec<u8> = visible.iter().copied().cycle().take(PRINCIPAL).collect();
+        let longest: Vec<u8> = visible
+            .iter()
+            .copied()
+            .cycle()
+            .take(PRINCIPAL_BYTES)
+            .collect();
         let admitted = [
             ("x-tod-principal", longest.clone()),
             ("x-tod-principal", b"a".to_vec()),

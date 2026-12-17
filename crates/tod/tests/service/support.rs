@@ -421,7 +421,7 @@ pub fn reads(stand_in: &StandIn) -> Reads {
         references: references(),
         client: stand_in.program().to_path_buf(),
         deadline: tod::serve::READ_DEADLINE,
-        wait: Box::new(Ended::within),
+        wait: guarded_read(),
     }
 }
 
@@ -486,10 +486,6 @@ pub struct Ran {
 
 pub fn spawn(test: &str, role: &str, dir: &Path, words: &[&str]) -> Ran {
     ran(rerun(test, role, dir, words), role)
-}
-
-pub fn spawn_with(test: &str, role: &str, dir: &Path, words: &[&str], input: &str) -> Ran {
-    ran_with(rerun(test, role, dir, words), role, input)
 }
 
 pub fn rerun(test: &str, role: &str, dir: &Path, words: &[&str]) -> Command {
@@ -989,8 +985,10 @@ impl StandIn {
         );
         fs::create_dir(dir.join("pipes")).expect("the pipes' directory");
         let program = dir.join("client");
-        let script =
-            format!("#!/bin/sh\nfor name; do :; done\nexec /bin/cat \"{text}/pipes/$name\"\n");
+        let report = "{ printf '%s\\n' \"$HOME\"; pwd -P; /usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2; printf '%s\\n' \"$@\"; }";
+        let script = format!(
+            "#!/bin/sh\nfor name; do :; done\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipes/$name\"\n"
+        );
         fs::write(&program, script).expect("the stand-in program");
         fs::set_permissions(
             &program,
@@ -1012,6 +1010,15 @@ impl StandIn {
 
     pub fn program(&self) -> &Path {
         &self.program
+    }
+
+    /// `report` reads the last start of the stand-in for `reference`: its home, its working directory, the targets
+    /// of its standard input and standard error, and its arguments, one a line.
+    pub fn report(&self, reference: &str) -> Vec<String> {
+        let case = self.case.as_ref().expect("the stand-in's directory");
+        let report = fs::read_to_string(case.root().join(format!("report-{reference}")));
+        let report = report.expect("the stand-in's report");
+        report.lines().map(str::to_owned).collect()
     }
 
     pub fn pipe(&self, reference: &str) -> PathBuf {
@@ -1084,8 +1091,13 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         wait,
         stops,
         read_deadline: tod::serve::READ_DEADLINE,
-        read_wait: Box::new(Ended::within),
+        read_wait: guarded_read(),
     }
+}
+
+/// `guarded_read` waits for a read's end up to `DEADLINE`, the cases' hang guard, whatever deadline it is given.
+pub fn guarded_read() -> tod_reference_reader::Wait {
+    Box::new(|ended: &Ended, _| ended.within(DEADLINE))
 }
 
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
@@ -1152,6 +1164,11 @@ pub fn probes() -> Vec<Vec<u8>> {
 }
 
 pub fn client(keys: &Keys, certified: bool) -> Arc<rustls::ClientConfig> {
+    presenting(keys, certified.then_some(keys))
+}
+
+/// `presenting` trusts the listener's authority of `keys` and presents the front's certificate of `presented`.
+pub fn presenting(keys: &Keys, presented: Option<&Keys>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(keys.authority.clone()).expect("the authority");
     #[expect(
@@ -1163,9 +1180,11 @@ pub fn client(keys: &Keys, certified: bool) -> Arc<rustls::ClientConfig> {
         .with_safe_default_protocol_versions()
         .expect("the versions")
         .with_root_certificates(roots);
-    let config = if certified {
-        let chain = rustls::pki_types::CertificateDer::from_pem_slice(keys.front_pem.as_bytes());
-        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(keys.front_key_pem.as_bytes());
+    let config = if let Some(presented) = presented {
+        let chain = presented.front_pem.as_bytes();
+        let chain = rustls::pki_types::CertificateDer::from_pem_slice(chain);
+        let key = presented.front_key_pem.as_bytes();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key);
         config
             .with_client_auth_cert(vec![chain.expect("a certificate")], key.expect("a key"))
             .expect("the client's certificate")

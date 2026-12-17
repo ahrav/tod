@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -38,6 +39,9 @@ pub const ENVIRONMENT: [(&str, &str); 6] = [
     ("AWS_MAX_ATTEMPTS", "1"),
     ("AWS_CLI_SESSION_ID_DISABLED", "true"),
 ];
+
+/// The period at which a read checks whether a child that closed its output has exited.
+pub const EXIT_POLL: Duration = Duration::from_millis(1);
 
 /// The answer's `Type` of a sealed value.
 pub const SEALED: &str = "SecureString";
@@ -75,7 +79,7 @@ impl Fault {
     }
 }
 
-type Output = io::Result<Zeroizing<Vec<u8>>>;
+type Output = Result<Zeroizing<Vec<u8>>, Fault>;
 
 pub struct Ended {
     output: Receiver<Output>,
@@ -83,8 +87,8 @@ pub struct Ended {
 }
 
 impl Ended {
-    /// `within` waits up to `deadline` for a read result. A result, including an I/O error, makes this and later
-    /// calls return `true`.
+    /// `within` waits up to `deadline` for a read result. A result, including a fault, makes this and later calls
+    /// return `true`.
     #[must_use]
     pub fn within(&self, deadline: Duration) -> bool {
         if self.got.get().is_none()
@@ -134,6 +138,16 @@ impl Reader {
         if !named(reference) {
             return Err(Fault::Reference);
         }
+        let mut child = self.command(reference).spawn().map_err(|_| Fault::Start)?;
+        let stdout = child.stdout.take();
+        let child = Arc::new(Mutex::new(child));
+        let output = stdout.ok_or(Fault::Start);
+        let output = output.and_then(|stdout| self.output(stdout, &child));
+        let output = output.map_err(|fault| killed(&child, fault))?;
+        answer(&output, kind)
+    }
+
+    fn command(&self, reference: &str) -> Command {
         let mut command = Command::new(&self.client);
         command
             .args(ARGUMENTS)
@@ -147,37 +161,44 @@ impl Reader {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = command.spawn().map_err(|_| Fault::Start)?;
-        let Some(stdout) = child.stdout.take() else {
-            return Err(killed(child, Fault::Start));
-        };
+        command
+    }
+
+    /// `output` returns the child's output once the child has ended with status 0, inside the wait's deadline.
+    fn output(&self, stdout: ChildStdout, child: &Arc<Mutex<Child>>) -> Output {
         let (sender, output) = mpsc::channel();
+        let watched = Arc::clone(child);
         let reading = move || {
-            let _ = sender.send(bounded(stdout));
+            let _ = sender.send(ended(stdout, &watched));
         };
-        if thread::Builder::new().spawn(reading).is_err() {
-            return Err(killed(child, Fault::Start));
-        }
+        thread::Builder::new()
+            .spawn(reading)
+            .map_err(|_| Fault::Start)?;
         let ended = Ended {
             output,
             got: OnceCell::new(),
         };
-        if !(self.wait)(&ended, self.deadline) {
-            return Err(killed(child, Fault::Late));
+        let passed = (self.wait)(&ended, self.deadline);
+        match (passed, ended.got.into_inner()) {
+            (true, Some(output)) => output,
+            _ => Err(Fault::Late),
         }
-        let output = match ended.got.into_inner() {
-            Some(Ok(output)) => output,
-            Some(Err(_)) => return Err(killed(child, Fault::Status)),
-            None => return Err(killed(child, Fault::Late)),
-        };
-        if output.len() > BOUND {
-            return Err(killed(child, Fault::Long));
+    }
+}
+
+/// `ended` reads the child's output to its end and then polls the child every `EXIT_POLL` until it has exited.
+fn ended(stdout: ChildStdout, child: &Mutex<Child>) -> Output {
+    let output = bounded(stdout).map_err(|_| Fault::Status)?;
+    if output.len() > BOUND {
+        return Err(Fault::Long);
+    }
+    loop {
+        let exited = locked(child).try_wait();
+        match exited {
+            Ok(Some(status)) if status.success() => return Ok(output),
+            Ok(Some(_)) | Err(_) => return Err(Fault::Status),
+            Ok(None) => thread::sleep(EXIT_POLL),
         }
-        let ended = child.wait().map_err(|_| Fault::Status)?;
-        if !ended.success() {
-            return Err(Fault::Status);
-        }
-        answer(&output, kind)
     }
 }
 
@@ -205,13 +226,18 @@ fn named(reference: &str) -> bool {
     !reference.is_empty() && !reference.starts_with('-') && reference.bytes().all(allowed)
 }
 
-fn killed(mut child: Child, fault: Fault) -> Fault {
+fn locked(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn killed(child: &Mutex<Child>, fault: Fault) -> Fault {
+    let mut child = locked(child);
     let _ = child.kill();
     let _ = child.wait();
     fault
 }
 
-fn bounded(mut stdout: ChildStdout) -> Output {
+fn bounded(mut stdout: ChildStdout) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut buffer = Zeroizing::new(vec![0; BOUND + 1]);
     let mut filled = 0;
     while filled < buffer.len() {

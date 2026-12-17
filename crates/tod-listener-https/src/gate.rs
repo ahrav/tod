@@ -42,7 +42,7 @@ impl Action {
 }
 
 /// The greatest length in bytes of the principal's one value.
-pub const PRINCIPAL: usize = 2_048;
+pub const PRINCIPAL_BYTES: usize = 2_048;
 
 /// The name of the header that carries the principal, matched in any ASCII case.
 pub const PRINCIPAL_HEADER: &str = "x-tod-principal";
@@ -73,7 +73,7 @@ pub enum Cause {
     Direct,
     Framing(Framing),
     Pair,
-    /// The head holds no [`PRINCIPAL_HEADER`], more than one, or one whose value lies outside 1 to [`PRINCIPAL`]
+    /// The head holds no [`PRINCIPAL_HEADER`], more than one, or one whose value lies outside 1 to [`PRINCIPAL_BYTES`]
     /// bytes of 0x21 to 0x7E with no comma.
     Principal,
     /// The declared length passes the action's [`Action::bound`], or a request of an action with a bound above
@@ -317,7 +317,7 @@ fn principal(head: &Head) -> Option<String> {
         return None;
     };
     let visible = |byte: &u8| matches!(byte, 0x21..=0x7E) && *byte != b',';
-    let held = (1..=PRINCIPAL).contains(&value.len()) && value.iter().all(visible);
+    let held = (1..=PRINCIPAL_BYTES).contains(&value.len()) && value.iter().all(visible);
     held.then(|| String::from_utf8(value.to_vec()).ok())
         .flatten()
 }
