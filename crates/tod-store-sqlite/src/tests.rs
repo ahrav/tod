@@ -3416,10 +3416,10 @@ mod directory_sync {
         let sync = |handle: &File| {
             *syncs.borrow_mut() += 1;
             handle.sync_all()?;
-            if *syncs.borrow() > 1 {
-                return Ok(());
+            if handle.metadata()?.is_dir() {
+                return Err(Error::from_raw_os_error(code));
             }
-            Err(Error::from_raw_os_error(code))
+            Ok(())
         };
         let store = opened(&dir, adopted, &open, &sync);
         let fault = store.fault();
@@ -3441,8 +3441,8 @@ mod directory_sync {
         );
         assert_eq!(
             (opens.into_inner(), syncs.into_inner()),
-            (1, usize::from(!open_fails)),
-            "one open, and one sync where the open passed: a failed open or sync is not tried again"
+            (1, 1 + usize::from(!open_fails)),
+            "one open, the log's empty entry, and one sync of the directory where the open passed: a failed open or sync is not tried again"
         );
         let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let traced = std::sync::Arc::clone(&statements);
