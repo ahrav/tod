@@ -3317,3 +3317,23 @@ fn a_dropped_up_reaps_a_child_that_never_reaches_its_start_line() {
     assert!(!support::signal(pid, 0), "the child is reaped");
     case.finish();
 }
+
+#[test]
+fn an_up_whose_child_writes_past_a_pipes_bound_ends_with_the_guards_failure() {
+    use std::os::unix::process::ExitStatusExt;
+    let case = Case::new("serve-up-flood");
+    for (role, pipe) in [("flood out", "pipe 0"), ("flood err", "pipe 1")] {
+        let command = support::rerun("guarded", role, case.root(), &[]);
+        let mut up = support::Up::guard(command, role, "");
+        let stopped = up.address().expect_err("a capture past the bound");
+        let bound = format!("wrote past the bound of {pipe}");
+        assert!(stopped.why.contains(&bound), "{role}: {}", stopped.why);
+        assert_eq!(
+            stopped.status.signal(),
+            Some(9),
+            "{role}: {}",
+            stopped.status
+        );
+    }
+    case.finish();
+}

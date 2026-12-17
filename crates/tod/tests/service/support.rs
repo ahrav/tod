@@ -975,12 +975,15 @@ pub struct Up(Child);
 
 impl Up {
     pub fn start(test: &str, dir: &Path, words: &[&str], input: &str) -> Self {
-        let mut command = rerun(test, "up", dir, words);
+        Self::guard(rerun(test, "up", dir, words), "up", input)
+    }
+
+    pub fn guard(mut command: Command, role: &str, input: &str) -> Self {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = Child::start(command, "up");
+        let mut child = Child::start(command, role);
         child.feed(input.as_bytes());
         Self(child)
     }
@@ -989,11 +992,14 @@ impl Up {
         self.0.id()
     }
 
-    pub fn address(&mut self) -> Option<std::net::SocketAddr> {
+    /// # Errors
+    ///
+    /// `address` propagates `Stopped` if `read_line` fails before `address` finds a start line.
+    pub fn address(&mut self) -> Result<std::net::SocketAddr, Stopped> {
         loop {
-            let line = self.0.read_line(OUT, "").ok()?;
+            let line = self.0.read_line(OUT, "")?;
             if let Some(address) = started(&line) {
-                return Some(address);
+                return Ok(address);
             }
         }
     }
