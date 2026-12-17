@@ -105,3 +105,42 @@ pub fn case() {
     drop((imaged, store));
     scratch.remove();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_handle_of_open_reads_its_transaction_state_with_no_mutex_of_the_engine() {
+    use rusqlite::{Connection, OpenFlags};
+    use tod_core::ports::record_store::CommitError;
+
+    use crate::engine_mutex;
+
+    let seed = harness::seed();
+    let mut scratch = harness::case_dir("opened-handle-mutex", seed);
+    let dir = scratch.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let twice = || put(record(seed, 1)).put(record(seed, 1), Expect::Absent);
+    let entries = || engine_mutex::entries().expect("the count stands on a Linux target");
+    let opened = SqliteStore::open(&dir, clock()).expect("open");
+    let entered = entries();
+    let refused = opened.commit(twice());
+    assert_eq!(
+        (refused, entries() - entered),
+        (Err(CommitError::Invalid), 0),
+        "the handle that open returns refuses an invalid commit behind a read of its transaction state"
+    );
+    drop(opened);
+    let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
+    let connection = Connection::open_with_flags(dir.join(FILE_NAME), flags)
+        .expect("a connection with the engine's mutex");
+    let adopted = SqliteStore::from_connection(connection, clock()).expect("adopt");
+    let entered = entries();
+    let refused = adopted.commit(twice());
+    assert_eq!(refused, Err(CommitError::Invalid), "the adopted handle");
+    assert!(
+        entries() > entered,
+        "the same read enters the mutex of a connection that has one"
+    );
+    drop(adopted);
+    scratch.remove();
+}
