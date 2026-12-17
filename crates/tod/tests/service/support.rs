@@ -330,7 +330,14 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
 }
 
 pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
-    let arrivals: Vec<Arrival> = ids.iter().map(|id| arrival(id)).collect();
+    let arrivals: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let item = arrival(id);
+            assert_eq!(item.key().as_str(), id, "the fixture's delivery key");
+            item
+        })
+        .collect();
     delivered_arrivals(layout, clock, &arrivals);
 }
 
