@@ -811,3 +811,102 @@ fn in_real_time_a_blob_lock_of_one_minute_leaves_the_task_done() {
     assert_eq!(alerts(&lines, "restarts"), 0, "{lines:?}");
     case.finish();
 }
+
+/// After `PassKind::Claimed`, the commit hook forces each commit attempt on the adopted connection to roll back.
+fn start_with_refused_blob_commit(case: &Case, clock: &StoreClock) -> (u8, Passes) {
+    let Wired {
+        layout,
+        mut health,
+        mut opened,
+        fixed,
+        clock: host_clock,
+        entropy,
+    } = support::wired(case, clock);
+    health.write(Status::Healthy).expect("the healthy line");
+    let at = CompartmentId::of(support::registered(&*opened.records));
+    let mut own =
+        Connection::open(blob_file(&layout, at)).expect("a connection for the store's handle");
+    let armed = Arc::new(AtomicBool::new(false));
+    let refuse = Arc::clone(&armed);
+    own.commit_hook(Some(move || refuse.load(Ordering::SeqCst)))
+        .expect("the commit hook");
+    let blobs = FsBlobStore::open(&layout.data().join("blobs")).expect("a second handle");
+    blobs.adopt(at, own).expect("the adopted connection");
+    opened.blobs = Arc::new(blobs);
+    let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+    let faults = Faults::of(&opened);
+    let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let steps: Steps = Arc::default();
+    let seen = Arc::clone(&steps);
+    let stops = support::stops(move |stop| {
+        let Stop::Stepped(stepped) = stop else {
+            return;
+        };
+        if matches!(stepped, Stepped::Passed(pass) if pass.did == PassKind::Claimed) {
+            armed.store(true, Ordering::SeqCst);
+        }
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(stepped.clone());
+    });
+    let wait = support::done_at_first_wait();
+    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    (status, passes(&taken(&steps)))
+}
+
+#[test]
+fn starts_that_end_unhealthy_behind_a_refused_blob_commit_take_one_grant_each() {
+    let bound = RESTART_BOUND as usize;
+    for starts in [2, 7, bound] {
+        let (case, clock) = set_up("serve-bound-refused", &ARRIVALS[..1]);
+        for start in 1..=starts {
+            let (status, count) = start_with_refused_blob_commit(&case, &clock);
+            assert_eq!(status, 1, "start {start}");
+            assert_eq!((count.claimed, count.not_started), (1, 1), "start {start}");
+            let (word, reason) = support::status(&case.layout());
+            assert_eq!(
+                (word.as_str(), reason.as_str()),
+                ("unhealthy", Some("stores"))
+            );
+            let held = Held::read(&case.layout(), &clock);
+            let grants = held.tasks[0].grants_since_step as usize;
+            assert_eq!(grants, start, "start {start}");
+            clock.advance(TERM);
+        }
+        let count = run_to_the_end(&case, &clock);
+        let held = Held::read(&case.layout(), &clock);
+        let lines = status(&case, &clock);
+        row("starts that end unhealthy", starts, count, &held, &lines);
+        if starts < bound {
+            assert_eq!((count.claimed, count.finished), (1, 1), "the last start");
+            assert_eq!((held.at_bound(), held.done()), (0, 1));
+        } else {
+            assert_eq!((count.claimed, count.started), (0, 0), "the ninth start");
+            assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
+            assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+        }
+        assert_eq!(support::status(&case.layout()).0, "healthy");
+        case.finish();
+    }
+    for tasks in [1, 3] {
+        let (case, clock) = set_up("serve-bound-refused", &ARRIVALS[..tasks]);
+        let mut ended = Vec::new();
+        for _ in 0..RESTART_BOUND {
+            ended.push(start_with_refused_blob_commit(&case, &clock).0);
+            clock.advance(1);
+        }
+        let held = Held::read(&case.layout(), &clock);
+        let grants: Vec<u32> = held.tasks.iter().map(|t| t.grants_since_step).collect();
+        eprintln!(
+            "bound: eight starts inside one lease term under a refused blob commit, tasks {tasks}: the \
+             starts end at {ended:?}, the tasks' grants {grants:?}"
+        );
+        let unhealthy = ended.iter().filter(|status| **status == 1).count();
+        assert_eq!(
+            unhealthy, tasks,
+            "one start ends unhealthy for each due task"
+        );
+        assert_eq!(grants, vec![1; tasks]);
+        case.finish();
+    }
+}
