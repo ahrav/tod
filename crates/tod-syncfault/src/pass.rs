@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    CompartmentId, ContentHash, Note, NoteId, ScopeId, Subject, SubjectId, SubjectKind, Timestamp,
+    CompartmentId, ContentHash, DeliveryKey, EventKind, Note, NoteId, Position, ScopeId, SourceId,
+    Subject, SubjectId, SubjectKind, Timestamp,
 };
+use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
 
 const AT: u64 = 1_700_000_000_000;
@@ -44,7 +47,7 @@ fn large(draw: u128) -> Record {
     Record::Note(note)
 }
 
-fn refused(store: &SqliteStore, from: u64) -> Result<(), String> {
+fn refused(store: &SqliteStore, from: u64) -> Result<&'static str, String> {
     let count = std::env::var("PASS_LARGE").ok();
     let count: u64 = count.and_then(|text| text.parse().ok()).unwrap_or(4);
     let mut puts = Transaction::new();
@@ -52,8 +55,15 @@ fn refused(store: &SqliteStore, from: u64) -> Result<(), String> {
         let draw = 1_000_000 + u128::from(from) * 100 + u128::from(at);
         puts = puts.put(large(draw), Expect::Absent);
     }
-    match store.commit(puts.put(subject(1), Expect::Absent)) {
-        Err(CommitError::Conflict(_)) => Ok(()),
+    let commit = std::env::var_os("PASS_COMMIT").is_some();
+    let last = if commit {
+        subject(9_000_000 + u128::from(from))
+    } else {
+        subject(1)
+    };
+    match store.commit(puts.put(last, Expect::Absent)) {
+        Err(CommitError::Conflict(_)) if !commit => Ok("CONFLICT"),
+        Ok(()) if commit => Ok("COMMITTED"),
         other => Err(format!("{other:?}")),
     }
 }
@@ -79,6 +89,7 @@ fn wait(gate: Option<PathBuf>) {
 enum Held {
     Records(SqliteStore),
     Blobs(FsBlobStore),
+    Spool(IntakeSpool),
 }
 
 fn held(store: &str, dir: &Path) -> Result<Held, String> {
@@ -98,6 +109,14 @@ fn held(store: &str, dir: &Path) -> Result<Held, String> {
             Some(fault) => Err(text(&fault)),
             None => Ok(Held::Records(found)),
         }
+    } else if store == "spool" {
+        let path = dir.join("spool");
+        let found = if path.exists() {
+            IntakeSpool::open(&path)
+        } else {
+            IntakeSpool::create(&path, Timestamp::from_millis(AT))
+        };
+        found.map(Held::Spool).map_err(|error| text(&error))
     } else {
         let path = dir.join("blobs");
         let found = if path.exists() {
@@ -120,6 +139,12 @@ impl Held {
                 let put = store.put(CompartmentId::of(scope()), &payload(n));
                 put.map(|_| ()).map_err(|error| format!("{error:?}"))
             }
+            Self::Spool(store) => {
+                let kind = EventKind::new("note").expect("a valid kind");
+                let arrival = Arrival::new(delivery(n), kind, Vec::new(), payload(n));
+                let put = store.append(&feed(), &arrival);
+                put.map(|_| ()).map_err(|error| format!("{error:?}"))
+            }
         }
     }
 
@@ -133,8 +158,21 @@ impl Held {
                 let found = store.get(CompartmentId::of(scope()), &ContentHash::of(&bytes));
                 matches!(found, Ok(Some(stored)) if stored == bytes)
             }
+            Self::Spool(store) => {
+                let key = delivery(n);
+                let read = store.read(&feed(), Position::START, usize::MAX);
+                read.is_ok_and(|batch| batch.arrivals().iter().any(|held| *held.key() == key))
+            }
         }
     }
+}
+
+fn feed() -> SourceId {
+    SourceId::new("feed").expect("a valid source")
+}
+
+fn delivery(n: u64) -> DeliveryKey {
+    DeliveryKey::new(&format!("p{n}")).expect("a valid key")
 }
 
 fn line(log: &Path, text: &str) {
@@ -238,6 +276,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             }
             done = done && puts(&store, &log, from + ahead, count - ahead, spare());
+            wait(std::env::var_os("PASS_LINGER").map(PathBuf::from));
             std::process::exit(i32::from(!done))
         }
         ["spill", dir, log, ahead, behind] => {
@@ -248,7 +287,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             step("ahead");
             let store = match held("records", &dir) {
                 Ok(Held::Records(store)) => store,
-                Ok(Held::Blobs(_)) => unreachable!("held opens the record store"),
+                Ok(_) => unreachable!("held opens the record store"),
                 Err(error) => {
                     line(&log, &format!("O\tERR\t{error}"));
                     std::process::exit(1);
@@ -261,7 +300,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                 && std::env::var_os("PASS_NO_SPILL").is_none()
             {
                 match refused(records, from) {
-                    Ok(()) => line(&log, "S\tCONFLICT"),
+                    Ok(answer) => line(&log, &format!("S\t{answer}")),
                     Err(error) => {
                         line(&log, &format!("S\tOTHER\t{error}"));
                         std::process::exit(1);
@@ -320,7 +359,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs DIR LOG COUNT | pass spill DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass check records|blobs DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass check records|blobs|spool DIR LOG"
             );
             ExitCode::from(2)
         }
