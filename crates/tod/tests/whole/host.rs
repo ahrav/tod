@@ -477,6 +477,33 @@ fn step(
             };
             steps.sites().pass("replace.move:after");
         }
+        if seeking
+            && !moved
+            && let Some(steps) = steps.as_deref_mut()
+        {
+            match steps.scan(records) {
+                Ok(None) => {}
+                Ok(Some(changed)) => {
+                    moved = true;
+                    settled_at = None;
+                    if changed {
+                        drop(worker);
+                        let next = steps.kernel_spool().map_err(|error| format!("{error:?}"));
+                        worker = match next.and_then(|spool| build(Some(spool))) {
+                            Ok(worker) => worker,
+                            Err(error) => {
+                                eprintln!("host: no worker over the kernel's spool: {error}");
+                                return OPEN_SPOOL;
+                            }
+                        };
+                    }
+                }
+                Err(error) => {
+                    eprintln!("host: a listed spool refused: {error:?}");
+                    return OPEN_SPOOL;
+                }
+            }
+        }
         if tidies
             && (seeking || tidies_any)
             && let Some(steps) = steps.as_deref_mut()

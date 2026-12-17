@@ -68,13 +68,15 @@ const COPIES_TIMES: &str = "TOD_WHOLE_COPIES_TIMES";
 const LOOP: &str = "TOD_WHOLE_LOOP";
 const LOOP_MS: &str = "TOD_WHOLE_LOOP_MS";
 const SAMPLES: &str = "samples.log";
+const SCAN_EVERY: &str = "TOD_WHOLE_SCAN_EVERY";
+const SCAN_UPTO: &str = "TOD_WHOLE_SCAN_UPTO";
 const CARRY_LOOKS: &str = "TOD_WHOLE_CARRY_LOOKS";
 const CARRY_READS_ON: &str = "TOD_WHOLE_CARRY_READS_ON";
 const TIDY_OWN: &str = "TOD_WHOLE_TIDY_OWN";
 pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
 const FEEDER: &str = "TOD_WHOLE_FEEDER";
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+pub const LOCK_WAIT: Duration = Duration::from_secs(2);
 const TIDY_EVERY: Duration = Duration::from_secs(3);
 const POINTER: &str = "spool.at";
 const LOCK: &str = "spool.lock";
@@ -340,7 +342,7 @@ fn appended(spool: &IntakeSpool) -> Option<u64> {
     counts.collect::<Option<Vec<u64>>>()?.into_iter().max()
 }
 
-fn cursor_at(records: &dyn RecordStore, source: &SourceId) -> Option<Position> {
+pub fn cursor_at(records: &dyn RecordStore, source: &SourceId) -> Option<Position> {
     let row = records
         .get(&Key::SourceCursor(source.clone()))
         .ok()
@@ -504,6 +506,9 @@ pub struct Steps {
     carries: bool,
     made: Option<(String, IntakeSpool)>,
     tidy_at: Instant,
+    scans: Option<String>,
+    kept: BTreeMap<String, String>,
+    scan_at: Instant,
 }
 
 impl Steps {
@@ -515,6 +520,11 @@ impl Steps {
         let Some(after) = after() else {
             return Ok(None);
         };
+        let scans = crate::scan::rule();
+        let mut kept = BTreeMap::new();
+        if let Some(rule) = &scans {
+            crate::scan::mend(root, records, sites, rule, &mut kept);
+        }
         let names = chain(root);
         let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
         let handles = opened.collect::<Result<Vec<_>, _>>()?;
@@ -556,7 +566,34 @@ impl Steps {
             carries,
             made: None,
             tidy_at: Instant::now(),
+            scans,
+            kept,
+            scan_at: Instant::now() + TIDY_EVERY,
         }))
+    }
+
+    /// `scan` returns `None` when it retains `self`. After replacing `self`, it returns `Some(true)` if the
+    /// kernel spool name changed and `Some(false)` if the name stayed the same.
+    pub fn scan(&mut self, records: &dyn RecordStore) -> Result<Option<bool>, OpenError> {
+        let Some(rule) = self.scans.clone() else {
+            return Ok(None);
+        };
+        if Instant::now() >= self.scan_at {
+            self.kept.clear();
+            self.scan_at = Instant::now() + TIDY_EVERY;
+        }
+        let back = crate::scan::mend(&self.root, records, &self.sites, &rule, &mut self.kept);
+        if back.is_empty() {
+            return Ok(None);
+        }
+        let before = self.names[self.kernel].clone();
+        let sites = Arc::clone(&self.sites);
+        let Some(placed) = Self::start(&self.root, &sites, records)? else {
+            return Ok(None);
+        };
+        *self = placed;
+        self.sites.pass("scan.place:after");
+        Ok(Some(self.names[self.kernel] != before))
     }
 
     pub fn kernel_spool(&self) -> Result<IntakeSpool, OpenError> {
@@ -611,7 +648,12 @@ impl Steps {
                 let made = newest.replacement(&self.root.join(&name), system_clock());
                 self.sites.pass("replace.create:after");
                 match made {
-                    Ok(handle) => (name, handle),
+                    Ok(handle) => {
+                        if crate::scan::journals() {
+                            crate::scan::journal(&self.root, &name, &handle);
+                        }
+                        (name, handle)
+                    }
                     Err(OpenError::NowNotLater { .. }) => return,
                     Err(error) => {
                         eprintln!("host: the replacement at {name} answered {error:?}");
@@ -964,10 +1006,19 @@ fn halt_spool<'scope, 'env>(
 
 fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let root = crate::scratch(run, name, shape);
+    let stranger = std::env::var(crate::scan::STRANGER).ok();
+    let laid_late = stranger
+        .as_deref()
+        .and_then(|kind| kind.strip_suffix(",late"));
+    if let (Some(kind), None) = (&stranger, laid_late) {
+        crate::scan::lay(&root, kind);
+    }
     let halt = crate::number(crate::halt::HALT_MS);
     let halt = halt.map(|millis| Duration::from_millis(millis as u64));
     let later = (halt.is_some() && std::env::var_os(crate::halt::HALT_LATER).is_some())
-        || std::env::var_os(NAMED_LATER).is_some();
+        || std::env::var_os(NAMED_LATER).is_some()
+        || std::env::var_os(crate::scan::LATER).is_some()
+        || laid_late.is_some();
     let first = [Cut::Named("replace.point:after")];
     let first_alone =
         std::env::var_os(NAMED_FIRST).is_some() || std::env::var_os(EARLY_FIRST).is_some();
@@ -1083,6 +1134,9 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     };
     let mut stranded = None;
     if later {
+        if let Some(kind) = laid_late {
+            crate::scan::lay(&root, kind);
+        }
         let before = crate::report(&root, shape);
         let differing = crate::differences(&before, &shape.settled());
         stranded = Some((differing, crate::operator(&root, "status", None)));
@@ -1141,6 +1195,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     };
     let mut notes: Vec<String> = report.iter().filter(noted).cloned().collect();
     notes.extend(behind_first);
+    notes.extend(crate::scan::told(&root));
     let carried = carries(&root);
     if !carried.is_empty() {
         notes.push(format!(
@@ -1175,6 +1230,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             format!("{name}, the clean run's site {near}, stood at {stood:?}")
         }
         [Cut::StallNamed(_)] => format!("{name}, stood at {stood:?}"),
+        [Cut::StallThen(..)] => format!("{name}, stood at {stood:?}, then {killed_at:?}"),
         _ => format!("{name} at {killed_at:?}"),
     };
     Ran {
@@ -1228,9 +1284,8 @@ pub fn sweep(shape: Shape) {
     }
     if has("stall") {
         let free = std::env::var_os(STALL_FREE).is_some();
-        let locked = |site: &String| {
-            site.ends_with("replace.point:locked") || site.ends_with("replace.point:renamed")
-        };
+        let locked =
+            |site: &String| site.ends_with(".point:locked") || site.ends_with(".point:renamed");
         for ordinal in 1..=sites.len() as u64 {
             if free && locked(&sites[ordinal as usize - 1]) {
                 continue;
@@ -1245,6 +1300,18 @@ pub fn sweep(shape: Shape) {
                 cuts.push((kill, vec![Cut::Named(site)]));
                 let stall = format!("carry-stall-{nth}-{round}");
                 cuts.push((stall, vec![Cut::StallNamed(site)]));
+            }
+        }
+    }
+    if has("scan") {
+        let every = crate::number(SCAN_EVERY).unwrap_or(8).max(1);
+        let upto = crate::number(SCAN_UPTO).unwrap_or(sites.len());
+        for ordinal in (1..=upto.min(sites.len()) as u64).step_by(every) {
+            for (nth, site) in crate::scan::SITES.iter().enumerate() {
+                let kill = format!("scan-kill-{nth}-{ordinal:03}");
+                cuts.push((kill, vec![Cut::StallThen(ordinal, site, true)]));
+                let stall = format!("scan-stall-{nth}-{ordinal:03}");
+                cuts.push((stall, vec![Cut::StallThen(ordinal, site, false)]));
             }
         }
     }

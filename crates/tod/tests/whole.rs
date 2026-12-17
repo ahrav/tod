@@ -18,6 +18,8 @@ mod pace;
 mod peer;
 #[path = "whole/replace.rs"]
 mod replace;
+#[path = "whole/scan.rs"]
+mod scan;
 #[path = "whole/sites.rs"]
 mod sites;
 #[path = "whole/standins.rs"]
@@ -336,6 +338,10 @@ enum Cut {
     Stall(u64),
     /// The host pauses on its first visit to the named site until a second host exits.
     StallNamed(&'static str),
+    /// The first host stalls at the numbered site while the second host runs. At the first host's next pass
+    /// of the named site the driver kills the first host where the flag is true, and otherwise runs a third
+    /// host and then resumes the first host.
+    StallThen(u64, &'static str, bool),
     /// The host stands still at the site while `tod cancel` names the root's first task, and then runs on.
     Cancel(u64),
     /// The host stands still at the site while `tod pause` runs, and runs on; `tod resume` follows.
@@ -435,6 +441,11 @@ fn run_host_with(
     if tag == "later" || keeps {
         command.env_remove(replace::NAMED);
     }
+    if tag != "later"
+        && let Ok(earlier) = std::env::var(scan::LATER)
+    {
+        command.env(scan::EARLIER, earlier);
+    }
     if tag == "first" && std::env::var_os(replace::EARLY_FIRST).is_some() {
         command.env(replace::MOVE, "early");
     }
@@ -448,6 +459,7 @@ fn run_host_with(
     }
     let site = match cut {
         Cut::Site(site) | Cut::Stall(site) | Cut::Cancel(site) | Cut::Pause(site) => Some(*site),
+        Cut::StallThen(site, ..) => Some(*site),
         Cut::None | Cut::Named(_) | Cut::After(_) | Cut::Limit(_) | Cut::Starved(..) => None,
         Cut::Hold(_) | Cut::HoldCursor(_) | Cut::HoldBeside(_) | Cut::StallNamed(_) => None,
     };
@@ -469,10 +481,10 @@ fn run_host_with(
         }
         _ => {}
     }
-    if let Cut::Named(name) | Cut::StallNamed(name) = cut {
+    if let Cut::Named(name) | Cut::StallNamed(name) | Cut::StallThen(_, name, _) = cut {
         command.env(KILL_NAME, name);
     }
-    let stalls = matches!(cut, Cut::Stall(_) | Cut::StallNamed(_));
+    let stalls = matches!(cut, Cut::Stall(_) | Cut::StallNamed(_) | Cut::StallThen(..));
     if stalls || matches!(cut, Cut::Cancel(_) | Cut::Pause(_)) {
         command.stdin(Stdio::piped());
     }
@@ -480,8 +492,8 @@ fn run_host_with(
     let mut child = command.spawn().expect("the host starts");
     let out = child.stdout.take().expect("the host's output is piped");
     let announced = std::cell::RefCell::new(None);
-    let at_site = || {
-        let mut reader = BufReader::new(out);
+    let mut reader = BufReader::new(out);
+    let mut at_site = || {
         let mut line = String::new();
         while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
             if line.starts_with("AT ") {
@@ -528,6 +540,28 @@ fn run_host_with(
                 let mut none = (None, Vec::new());
                 beside.0 = Some(run_host(root, shape, &Cut::None, "second", &mut none));
                 resume(&mut child);
+            }
+        }
+        Cut::StallThen(_, _, kill) => {
+            if at_site() {
+                let mut none = (None, Vec::new());
+                let second = run_host(root, shape, &Cut::None, "second", &mut none);
+                let mut input = child.stdin.take().expect("the host's input is piped");
+                let _ = input.write_all(b"\n");
+                let _ = input.flush();
+                let mut third = None;
+                if at_site() {
+                    if *kill {
+                        child.kill().expect("the kill is sent");
+                    } else {
+                        third = Some(run_host(root, shape, &Cut::None, "third", &mut none));
+                        let _ = input.write_all(b"\n");
+                    }
+                }
+                beside.0 = match third {
+                    Some(third) if second.code == Some(0) => Some(third),
+                    _ => Some(second),
+                };
             }
         }
         Cut::Cancel(_) => {
