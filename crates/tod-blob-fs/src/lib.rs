@@ -82,6 +82,7 @@
 //! The engine discards the result of the checkpoint at a connection's last close; a failed sync of the file there keeps the log.
 //! On ext4's default mount, a second write of the same cached pages behind a failed sync can pass its sync and leave them off the disk.
 //! A later handle's `empty` is such a write: it can then truncate the log, the only durable copy of a payload whose `put` returned `Ok`.
+//! A measurement on a failing device showed that ext4 behavior: limit 4 of `docs/decisions/292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`.
 //! The length bound of the error section below rests on one rule and one duty. A connection is admitted
 //! only where the engine's committed page count for the file, the log's last commit or the file's length
 //! with a partial last page counted, is at or under the bound in whole pages, and no statement of a store
