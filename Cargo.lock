@@ -282,6 +282,7 @@ dependencies = [
  "tod-intake-spool",
  "tod-kernel",
  "tod-runner-child",
+ "tod-sim",
  "tod-store-sqlite",
 ]
 
