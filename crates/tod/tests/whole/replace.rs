@@ -378,6 +378,7 @@ pub struct Producer {
     at: Option<(String, IntakeSpool)>,
     stale: bool,
     stale_from: usize,
+    stale_late: bool,
     done: usize,
     unlocked: Option<Duration>,
 }
@@ -392,6 +393,7 @@ impl Producer {
             at: None,
             stale: std::env::var_os(FEED_STALE).is_some(),
             stale_from: crate::number(FEED_STALE).unwrap_or(1),
+            stale_late: std::env::var(FEED_STALE).is_ok_and(|rule| rule == "late"),
             done: 0,
             unlocked: crate::number(FEED_UNLOCKED)
                 .map(|millis| Duration::from_millis(millis as u64)),
@@ -426,8 +428,9 @@ impl Producer {
         arrival: &Arrival,
     ) -> Result<(String, Position), PortError> {
         let kept = self.at.as_ref().map(|(name, _)| name.clone());
+        let keeps = self.stale && self.done >= self.stale_from;
         let newest = match kept {
-            Some(name) if self.stale && self.done >= self.stale_from => name,
+            Some(name) if keeps && (!self.stale_late || name != SPOOL) => name,
             _ => chain(&self.root).pop().expect("a list of one name or more"),
         };
         if self.at.as_ref().map(|(name, _)| name) != Some(&newest) {
