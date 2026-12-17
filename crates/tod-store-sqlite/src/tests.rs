@@ -5701,7 +5701,7 @@ mod directory_sync {
         fn a_call_that_runs_a_pending_step_beside_a_filled_log_empties_the_log() {
             let dir = logged_store("pending-step");
             let steps = after_steps(&[SECOND_STEP]);
-            let (syncs, before) = (Syncs::new(&dir, None), len(&dir));
+            let syncs = Syncs::new(&dir, None);
             let sync = |handle: &File| syncs.sync(handle);
             let open = |path: &Path| File::open(path);
             let store =
@@ -5711,13 +5711,11 @@ mod directory_sync {
                 .expect("read the layout");
             assert_eq!(user_version, 3, "the call ran the pending step");
             let calls = syncs.calls();
-            let grown = calls
-                .first()
-                .and_then(|&(_, at)| at.filter(|&at| Some(at) > before));
+            let grown = Some(32 + 4 * (24 + 4_096));
             assert_eq!(
                 calls,
                 [("log", grown), ("log", Some(0)), ("directory", Some(0))],
-                "the log that the pending step grew, the emptied log, then the directory"
+                "the log at its header, record 2's frame and the pending step's three, the emptied log, then the directory"
             );
             assert!(holds(&store, 2), "the handle reads record 2");
             drop(store);
