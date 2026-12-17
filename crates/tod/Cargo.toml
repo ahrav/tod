@@ -19,7 +19,7 @@ required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
 name = "load"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "reference-reader"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "start"
@@ -31,15 +31,15 @@ required-features = ["intake-spool", "destination-file"]
 
 [[test]]
 name = "serve"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "reference-reader"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "serve_kill"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "reference-reader"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "shadow"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "reference-reader"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[bench]]
 name = "burst_intake"
@@ -78,7 +78,7 @@ intake-spool = ["dep:tod-intake-spool", "store-sqlite", "blob-fs"]
 runner-child = ["dep:tod-runner-child"]
 host-os = ["dep:tod-host-os"]
 destination-file = ["dep:tod-destination-file"]
-listener-https = ["dep:tod-listener-https"]
+listener-https = ["dep:tod-listener-https", "reference-reader"]
 reference-reader = ["dep:tod-reference-reader"]
 
 [dependencies]

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 use std::{collections::BTreeSet, net::IpAddr, path::Path};
 
 use tod_core::ports::clock::Clock;
@@ -9,24 +9,24 @@ use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::{IndexEntry, PageLimit, Record, RecordStore},
     records::{CompartmentId, ContentHash, Key, ScopeId},
 };
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 use tod_listener_https::{Bound, Gate, Listener};
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 use tod_reference_reader::{Kind, Reader};
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
 use super::peer;
 use super::setup::Opened;
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 use super::{
     Reads, References, Stops,
     args::Args,
@@ -54,7 +54,7 @@ impl Default for Fixed {
     }
 }
 
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
@@ -86,7 +86,7 @@ pub fn service_ports(
     }
 }
 
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 pub fn wire(
     args: &Args,
     root: &Path,
@@ -108,7 +108,7 @@ pub fn wire(
     let home = layout.client().to_path_buf();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
     let started = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
-        let listener = listen(args, &reader, &reads.references)?;
+        let listener = bound(args, &reader, &reads.references)?;
         Ok((opened, entropy, listener))
     });
     match started {
@@ -129,9 +129,9 @@ pub fn wire(
     }
 }
 
-/// `listen` reads the key, the chain and the trust anchor in that order, and binds a listener over them.
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
-fn listen(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {
+/// `bound` reads the key, the chain and the trust anchor in that order, and binds a listener over them.
+#[cfg(feature = "listener-https")]
+fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {
     let read = |reference: Option<&String>, kind| {
         let read = reference.map(|reference| reader.read(reference, kind));
         read.and_then(Result::ok).ok_or(Reason::Listener)
@@ -150,7 +150,7 @@ fn listen(args: &Args, reader: &Reader, references: &References) -> Result<Bound
         .map_err(|_| Reason::Listener)
 }
 
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 fn open(
     layout: &Layout,
     store_clock: &HostClock,
@@ -170,10 +170,10 @@ fn open(
     Ok((opened, entropy))
 }
 
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
-#[cfg(all(feature = "listener-https", feature = "reference-reader"))]
+#[cfg(feature = "listener-https")]
 fn registered(opened: &Opened) -> Result<(), Reason> {
     let sources = opened
         .records
