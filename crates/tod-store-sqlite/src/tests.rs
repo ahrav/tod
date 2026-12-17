@@ -4868,7 +4868,8 @@ mod directory_sync {
                 connection
                     .progress_handler(1, Some(emptied))
                     .expect("install the progress handler");
-                let syncs = Syncs::new(&dir, fails.then_some("log"));
+                let syncs = Syncs::new(&dir, fails.then_some("emptied log"));
+                let full = len(&dir);
                 let answer = body(&dir, Some(connection), &syncs).map(drop);
                 let (step, class, code) = if fails {
                     (SYNC, ErrorClass::Io, 5)
@@ -4882,14 +4883,14 @@ mod directory_sync {
                     Err(refused),
                     "the interrupt refuses the call; {leg}"
                 );
-                let mut calls = vec![("log", Some(0))];
+                let mut calls = vec![("log", full), ("log", Some(0))];
                 if !fails {
                     calls.push(("log", Some(0)));
                 }
                 assert_eq!(
                     syncs.calls(),
                     calls,
-                    "the emptied log is synced before the refusal, and before the cleanup removes it; {leg}"
+                    "the log at its full length ahead of the pass, then the emptied log before the refusal, and before the cleanup removes it; {leg}"
                 );
                 let kept = fails.then_some(0);
                 assert_eq!(len(&dir), kept, "what the refusal's cleanup leaves; {leg}");
