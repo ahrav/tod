@@ -56,6 +56,7 @@ pub const LOSE_SUBMIT: &str = "TOD_WHOLE_LOSE_SUBMIT";
 pub const JOB_MS: &str = "TOD_WHOLE_JOB_MS";
 /// Producers and the worker use two sources when `number(SOURCES)` returns `Some(2)` and one source otherwise.
 pub const SOURCES: &str = "TOD_WHOLE_SOURCES";
+const A_FED: &str = "TOD_WHOLE_A_FED";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
@@ -145,12 +146,17 @@ pub fn sources() -> Vec<SourceId> {
     }
 }
 
-/// Goals laid at root creation and odd-numbered fed goals belong to the first source.
-/// Even-numbered fed goals belong to the last source.
+/// Goals laid at root creation belong to the first source. When `TOD_WHOLE_A_FED` parses as a `usize` N, the
+/// N lowest-numbered fed goals belong to the first source and each later fed goal to the last source.
+/// Otherwise odd-numbered fed goals belong to the first source and even-numbered fed goals to the last.
 pub fn source_of(goal: usize) -> SourceId {
     let mut all = sources();
     let laid = goals() - fed();
-    if goal > laid && (goal - laid).is_multiple_of(2) {
+    let second = match number(A_FED) {
+        Some(first) => goal > laid + first,
+        None => goal > laid && (goal - laid).is_multiple_of(2),
+    };
+    if second {
         all.pop().expect("a source")
     } else {
         all.swap_remove(0)
@@ -326,6 +332,8 @@ enum Cut {
     After(Duration),
     /// The host stands still at the site while a second host settles the root, and then runs on.
     Stall(u64),
+    /// The host pauses on its first visit to the named site until a second host exits.
+    StallNamed(&'static str),
     /// The host stands still at the site while `tod cancel` names the root's first task, and then runs on.
     Cancel(u64),
     /// The host stands still at the site while `tod pause` runs, and runs on; `tod resume` follows.
@@ -425,13 +433,16 @@ fn run_host_with(
     if tag == "later" || keeps {
         command.env_remove(replace::NAMED);
     }
+    if tag == "first" && std::env::var_os(replace::EARLY_FIRST).is_some() {
+        command.env(replace::MOVE, "early");
+    }
     if let Some(limit_ms) = limit_ms {
         command.env(LIMIT_MS, limit_ms.to_string());
     }
     let site = match cut {
         Cut::Site(site) | Cut::Stall(site) | Cut::Cancel(site) | Cut::Pause(site) => Some(*site),
         Cut::None | Cut::Named(_) | Cut::After(_) | Cut::Limit(_) | Cut::Starved(..) => None,
-        Cut::Hold(_) | Cut::HoldCursor(_) | Cut::HoldBeside(_) => None,
+        Cut::Hold(_) | Cut::HoldCursor(_) | Cut::HoldBeside(_) | Cut::StallNamed(_) => None,
     };
     if let Some(site) = site {
         command.env(KILL_AT, site.to_string());
@@ -451,10 +462,11 @@ fn run_host_with(
         }
         _ => {}
     }
-    if let Cut::Named(name) = cut {
+    if let Cut::Named(name) | Cut::StallNamed(name) = cut {
         command.env(KILL_NAME, name);
     }
-    if matches!(cut, Cut::Stall(_) | Cut::Cancel(_) | Cut::Pause(_)) {
+    let stalls = matches!(cut, Cut::Stall(_) | Cut::StallNamed(_));
+    if stalls || matches!(cut, Cut::Cancel(_) | Cut::Pause(_)) {
         command.stdin(Stdio::piped());
     }
     let started = Instant::now();
@@ -504,7 +516,7 @@ fn run_host_with(
             let mut none = (None, Vec::new());
             beside.0 = Some(run_host(root, shape, &Cut::None, "second", &mut none));
         }
-        Cut::Stall(_) => {
+        Cut::Stall(_) | Cut::StallNamed(_) => {
             if at_site() {
                 let mut none = (None, Vec::new());
                 beside.0 = Some(run_host(root, shape, &Cut::None, "second", &mut none));

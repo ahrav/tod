@@ -56,6 +56,9 @@ const PAIR: &str = "TOD_WHOLE_PAIR";
 pub const NAMED: &str = "TOD_WHOLE_NAMED";
 const NAMED_LATER: &str = "TOD_WHOLE_NAMED_LATER";
 pub const NAMED_FIRST: &str = "TOD_WHOLE_NAMED_FIRST";
+pub const EARLY_FIRST: &str = "TOD_WHOLE_EARLY_FIRST";
+const CARRY_ROUNDS: &str = "TOD_WHOLE_CARRY_ROUNDS";
+const STALL_FREE: &str = "TOD_WHOLE_STALL_FREE";
 const FIRST_LIMIT_MS: &str = "TOD_WHOLE_FIRST_LIMIT_MS";
 pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
@@ -179,6 +182,7 @@ fn carry(
     spool: &IntakeSpool,
     records: &dyn RecordStore,
     past: bool,
+    sites: &Sites,
 ) -> bool {
     let mut advanced = false;
     for source in named() {
@@ -194,26 +198,34 @@ fn carry(
         let Ok(batch) = spool.read(&source, acked, 64) else {
             continue;
         };
-        let mut producer = Producer::new(root);
-        let mut carried = 0;
+        sites.pass("carry.read:after");
         let mut checked = true;
+        let mut without = Vec::new();
         for arrival in batch.arrivals() {
             let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
             match records.event_by_delivery(&delivery) {
                 Ok(Some(_)) => {}
-                Ok(None) => match producer.append(&source, arrival) {
-                    Ok((newest, at)) => {
-                        carried += 1;
-                        log_carried(root, &source, &newest, at, arrival);
-                    }
-                    Err(_) => checked = false,
-                },
+                Ok(None) => without.push(arrival),
+                Err(_) => checked = false,
+            }
+        }
+        sites.pass("carry.check:after");
+        let mut producer = Producer::new(root);
+        let mut carried = 0;
+        for arrival in without {
+            match producer.append(&source, arrival) {
+                Ok((newest, at)) => {
+                    carried += 1;
+                    log_carried(root, &source, &newest, at, arrival);
+                    sites.pass("carry.append:after");
+                }
                 Err(_) => checked = false,
             }
         }
         if !checked {
             continue;
         }
+        sites.pass("carry.ack:before");
         match spool.ack(&source, batch.position()) {
             Ok(()) => advanced = true,
             Err(error) => eprintln!(
@@ -222,6 +234,7 @@ fn carry(
                 error.detail()
             ),
         }
+        sites.pass("carry.ack:after");
         eprintln!(
             "host: {name} of {}: {} deliveries checked, {carried} had no event and went to the newest spool",
             source.as_str(),
@@ -421,7 +434,9 @@ impl Steps {
         let carries = std::env::var(TIDY).is_ok_and(|rule| rule == "carry");
         for at in 0..newest {
             let mut rounds = 0;
-            while carries && rounds < 1_000 && carry(root, &names[at], &handles[at], records, true)
+            while carries
+                && rounds < 1_000
+                && carry(root, &names[at], &handles[at], records, true, sites)
             {
                 rounds += 1;
             }
@@ -563,7 +578,7 @@ impl Steps {
         if self.by_cursor && Instant::now() >= self.tidy_at {
             for (name, spool) in self.names.iter().zip(passed) {
                 if self.carries {
-                    carry(&self.root, name, spool, records, false);
+                    carry(&self.root, name, spool, records, false, &self.sites);
                 } else {
                     acknowledge_whole(name, spool);
                 }
@@ -702,6 +717,14 @@ const STEP_SITES: [&str; 9] = [
     "replace.move:after",
 ];
 
+const CARRY_SITES: [&str; 5] = [
+    "carry.read:after",
+    "carry.check:after",
+    "carry.append:after",
+    "carry.ack:before",
+    "carry.ack:after",
+];
+
 struct Ran {
     label: String,
     hosts: Vec<HostEnd>,
@@ -753,7 +776,8 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let gap = Duration::from_millis(crate::number(GAP_MS).unwrap_or(300) as u64);
     let pair = std::env::var_os(PAIR).is_some();
     let (mut hosts, mut killed_at) = (Vec::<HostEnd>::new(), Vec::new());
-    let first_alone = std::env::var_os(NAMED_FIRST).is_some();
+    let first_alone =
+        std::env::var_os(NAMED_FIRST).is_some() || std::env::var_os(EARLY_FIRST).is_some();
     let mut behind_first = None;
     if first_alone {
         let mut none = (None, Vec::new());
@@ -892,13 +916,15 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         let told = |line: &&String| line.starts_with("spool ") || line.starts_with("events ");
         notes.extend(report.iter().filter(told).cloned());
     }
+    let stood = hosts.iter().find_map(|end| end.at.clone());
     let label = match cuts {
         [Cut::After(delay)] => format!("timed {} us", delay.as_micros()),
         [Cut::Stall(site)] => {
             let passed = crate::lines_of(&run.join("clean").join(SITE_LOG));
             let near = passed.get(*site as usize - 1).cloned().unwrap_or_default();
-            format!("{name}, the clean run's site {near}")
+            format!("{name}, the clean run's site {near}, stood at {stood:?}")
         }
+        [Cut::StallNamed(_)] => format!("{name}, stood at {stood:?}"),
         _ => format!("{name} at {killed_at:?}"),
     };
     Ran {
@@ -950,8 +976,25 @@ pub fn sweep(shape: Shape) {
         }
     }
     if has("stall") {
+        let free = std::env::var_os(STALL_FREE).is_some();
+        let locked = |site: &String| {
+            site.ends_with("replace.point:locked") || site.ends_with("replace.point:renamed")
+        };
         for ordinal in 1..=sites.len() as u64 {
+            if free && locked(&sites[ordinal as usize - 1]) {
+                continue;
+            }
             cuts.push((format!("stall-{ordinal:03}"), vec![Cut::Stall(ordinal)]));
+        }
+    }
+    if has("carry") {
+        for round in 0..crate::number(CARRY_ROUNDS).unwrap_or(1) {
+            for (nth, site) in CARRY_SITES.iter().enumerate() {
+                let kill = format!("carry-kill-{nth}-{round}");
+                cuts.push((kill, vec![Cut::Named(site)]));
+                let stall = format!("carry-stall-{nth}-{round}");
+                cuts.push((stall, vec![Cut::StallNamed(site)]));
+            }
         }
     }
     if has("timed") {
@@ -1001,8 +1044,9 @@ pub fn sweep(shape: Shape) {
     });
     let mut outcomes = outcomes.into_inner().expect("no worker panicked");
     outcomes.sort_by_key(|(at, _)| *at);
-    let (mut failed, mut kills) = (0, 0);
+    let (mut failed, mut kills, mut stalls) = (0, 0, 0);
     for (_, ran) in &outcomes {
+        stalls += usize::from(ran.label.contains("stood at Some"));
         let verdict = if ran.differing.is_empty() {
             "same".to_owned()
         } else {
@@ -1021,7 +1065,7 @@ pub fn sweep(shape: Shape) {
         }
     }
     println!(
-        "replace sweep of {shape:?}: {} roots, {kills} kills, {failed} differ",
+        "replace sweep of {shape:?}: {} roots, {kills} kills, {stalls} stalls, {failed} differ",
         outcomes.len()
     );
     assert_eq!(failed, 0, "every cut ends in the clean run's state");
