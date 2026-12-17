@@ -684,6 +684,7 @@ dependencies = [
 name = "tod-reference-reader"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "zeroize",
 ]

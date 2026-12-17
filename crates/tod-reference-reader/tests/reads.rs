@@ -2,27 +2,35 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tod_reference_reader::{
-    ARGUMENTS, BOUND, ENVIRONMENT, Ended, Fault, Kind, Reader, SEALED, Wait, Zeroizing,
+    ARGUMENTS, BOUND, ENVIRONMENT, Ended, Fault, Kind, OVERRIDES, Reader, SEALED, Wait, Zeroizing,
 };
 
 const REGION: &str = "eu-north-1";
 
 const GUARD: Duration = Duration::from_secs(60);
 
-const WORDS: [(Fault, &str); 7] = [
+/// Setting `PIPED` limits the environment case to one re-execution with piped stdin.
+const PIPED: &str = "TOD_READS_PIPED_INPUT";
+
+const SECURE: &str = "SecureString";
+
+const WORDS: [(Fault, &str); 8] = [
     (Fault::Reference, "reference"),
+    (Fault::Home, "home"),
     (Fault::Start, "start"),
     (Fault::Late, "late"),
     (Fault::Status, "status"),
@@ -45,11 +53,25 @@ struct Scratch {
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let root =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reads-{name}-{}", process::id()));
-        let _ = fs::remove_dir_all(&root);
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let count = MADE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("a time after the epoch")
+            .as_nanos();
+        let unique = format!("reads-{name}-{}-{count}-{nanos}", process::id());
+        Self::made(Path::new(env!("CARGO_TARGET_TMPDIR")).join(unique))
+    }
+
+    /// `Scratch::made` panics if `root` already exists.
+    fn made(root: PathBuf) -> Self {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&root).expect("a new scratch directory");
         for tail in ["pipes", "home"] {
-            fs::create_dir_all(root.join(tail)).expect("the scratch directory");
+            builder
+                .create(root.join(tail))
+                .expect("the scratch directory");
         }
         let text = root.to_str().expect("a UTF-8 scratch path");
         assert!(
@@ -199,7 +221,8 @@ impl Key {
     }
 }
 
-/// `holding` skips named pipes under `root` to avoid waiting for a writer.
+/// `holding` skips named pipes under `root` to avoid waiting for a writer. It panics on symlinks, sockets, and
+/// devices.
 fn holding(root: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
     let (mut found, mut open) = (Vec::new(), vec![root.to_path_buf()]);
     while let Some(directory) = open.pop() {
@@ -210,8 +233,16 @@ fn holding(root: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
                 .file_type();
             if kind.is_dir() {
                 open.push(path);
-            } else if kind.is_file() && holds(&fs::read(&path).expect("a file"), needles) {
-                found.push(path);
+            } else if kind.is_file() {
+                if holds(&fs::read(&path).expect("a file"), needles) {
+                    found.push(path);
+                }
+            } else {
+                assert!(
+                    kind.is_fifo(),
+                    "{} is a directory, a file or a pipe",
+                    path.display()
+                );
             }
         }
     }
@@ -266,7 +297,7 @@ fn a_sealed_answer_reads_as_the_key_and_a_plain_answer_as_its_value() {
     let reader = guarded(&client, &scratch.home());
     let key = Key::new();
 
-    let writer = answer(&scratch.pipe("tls-key"), parameter(SEALED, &key.pem));
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, &key.pem));
     let value = reader
         .read("tls-key", Kind::Sealed)
         .expect("the sealed value");
@@ -282,6 +313,17 @@ fn a_sealed_answer_reads_as_the_key_and_a_plain_answer_as_its_value() {
     let value = reader.read("anchor", Kind::Plain).expect("the plain value");
     written(writer);
     assert_eq!(value.as_str(), "plain-value");
+
+    let writer = answer(
+        &scratch.pipe("sealed-anchor"),
+        parameter(SECURE, "sealed-value"),
+    );
+    let value = reader
+        .read("sealed-anchor", Kind::Plain)
+        .expect("a sealed value read as plain");
+    written(writer);
+    assert_eq!(value.as_str(), "sealed-value");
+    assert_eq!(SEALED, SECURE, "the constant names the sealed type");
 }
 
 #[test]
@@ -289,7 +331,7 @@ fn the_value_is_held_by_a_type_that_zeroes_it_on_drop() {
     let scratch = Scratch::new("zeroed");
     let client = scratch.client("client", PRINT);
     let key = Key::new();
-    let writer = answer(&scratch.pipe("tls-key"), parameter(SEALED, &key.pem));
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, &key.pem));
     let value: Zeroizing<String> = guarded(&client, &scratch.home())
         .read("tls-key", Kind::Sealed)
         .expect("the sealed value");
@@ -309,7 +351,7 @@ fn a_status_above_zero_gives_status_with_the_child_gone() {
     .concat();
     let client = scratch.client("client", &body);
     let key = Key::new();
-    let writer = answer(&scratch.pipe("tls-key"), parameter(SEALED, &key.pem));
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, &key.pem));
     let read = guarded(&client, &scratch.home()).read("tls-key", Kind::Sealed);
     written(writer);
     quiet(fault(read, Fault::Status), &key.pem);
@@ -337,7 +379,10 @@ fn output_past_the_bound_gives_long_with_the_child_gone_and_output_of_the_bound_
         fault(reader.read("tls-key", Kind::Plain), Fault::Long),
         &token,
     );
-    let _ = writer.join().expect("the writer");
+    assert!(
+        writer.join().expect("the writer").is_err(),
+        "the reader stopped reading before the writer's end"
+    );
     assert!(
         gone(scratch.pid()),
         "the reader killed and reaped the stand-in"
@@ -381,20 +426,28 @@ fn output_that_is_no_answer_gives_answer_with_the_child_gone() {
     let client = scratch.client("client", &[PID, PRINT].concat());
     let reader = guarded(&client, &scratch.home());
     let (pipe, key) = (scratch.pipe("tls-key"), Key::new());
-    let sealed = parameter(SEALED, &key.pem);
+    let sealed = parameter(SECURE, &key.pem);
     let json = |value: serde_json::Value| serde_json::to_vec(&value).expect("an output");
+    let text = serde_json::to_string(&key.pem).expect("the key as a JSON string");
+    let repeated = |members: &str| members.replace("{key}", &text).into_bytes();
     let outputs = [
+        repeated(
+            r#"{"Parameter":{"Type":"SecureString","Value":"x"},"Parameter":{"Type":"SecureString","Value":{key}}}"#,
+        ),
+        repeated(r#"{"Parameter":{"Type":"SecureString","Value":{key},"Value":"x"}}"#),
+        repeated(r#"{"Parameter":{"Type":"String","Type":"SecureString","Value":{key}}}"#),
+        repeated(r#"{"Parameter":{"Type":"SecureString","Type":"String","Value":{key}}}"#),
         key.pem.clone().into_bytes(),
         Vec::new(),
         b"[]".to_vec(),
-        json(json!({"Type": SEALED, "Value": key.pem})),
-        json(json!({"Parameter": {"Type": SEALED}})),
+        json(json!({"Type": SECURE, "Value": key.pem})),
+        json(json!({"Parameter": {"Type": SECURE}})),
         json(json!({"Parameter": {"Value": key.pem}})),
-        json(json!({"Parameter": {"Type": SEALED, "Value": 7}})),
+        json(json!({"Parameter": {"Type": SECURE, "Value": 7}})),
         json(json!({"Parameter": {"Type": null, "Value": key.pem}})),
-        json(json!({"Parameter": [SEALED, key.pem]})),
-        json(json!([{"Type": SEALED, "Value": key.pem}])),
-        json(json!([[SEALED, key.pem]])),
+        json(json!({"Parameter": [SECURE, key.pem]})),
+        json(json!([{"Type": SECURE, "Value": key.pem}])),
+        json(json!([[SECURE, key.pem]])),
         [sealed.as_slice(), b"x"].concat(),
         sealed[..sealed.len() / 2].to_vec(),
     ];
@@ -462,11 +515,22 @@ fn a_passed_deadline_gives_late_and_the_reader_kills_the_child() {
 fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
     let scratch = Scratch::new("closed");
     fifo(&scratch.path("hold"));
-    let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\"\nexec >&-\nexec /bin/cat \"{root}/hold\" > /dev/null\n";
+    fifo(&scratch.path("closed"));
+    let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\"\nexec >&-\necho closed > \"{root}/closed\"\nexec /bin/cat \"{root}/hold\" > /dev/null\n";
     let client = scratch.client("client", &[PID, body].concat());
     let pipe = scratch.pipe("tls-key");
-    let writer = answer(&pipe, parameter(SEALED, "value"));
-    let wait: Wait = Box::new(Ended::within);
+    let writer = answer(&pipe, parameter(SECURE, "value"));
+    let closed = scratch.path("closed");
+    let wait: Wait = Box::new(move |ended: &Ended, deadline: Duration| {
+        let begun = Instant::now();
+        let mut line = String::new();
+        let _ = File::open(&closed).and_then(|file| BufReader::new(file).read_line(&mut line));
+        assert_eq!(
+            line, "closed\n",
+            "the stand-in closed its output and runs on"
+        );
+        ended.within(begun.elapsed() + deadline)
+    });
     let deadline = Duration::from_millis(50);
     let reader = Reader::new(
         client.clone(),
@@ -482,17 +546,114 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
         "the reader killed and reaped the stand-in"
     );
 
-    let writer = answer(&pipe, parameter(SEALED, "value"));
+    let writer = answer(&pipe, parameter(SECURE, "value"));
+    let drained = {
+        let closed = scratch.path("closed");
+        thread::spawn(move || fs::read(&closed))
+    };
     let release = answer(&scratch.path("hold"), Vec::new());
     let value = guarded(&client, &scratch.home()).read("tls-key", Kind::Sealed);
     written(writer);
     written(release);
+    let drained = drained
+        .join()
+        .expect("the drain")
+        .expect("the checkpoint read");
+    assert_eq!(drained, b"closed\n");
     assert_eq!(
         value
             .expect("the control: a child that ends after its output reads")
             .as_str(),
         "value"
     );
+}
+
+#[test]
+fn a_wait_that_panics_leaves_the_child_killed_and_reaped() {
+    let scratch = Scratch::new("panics");
+    fifo(&scratch.path("pid"));
+    let client = scratch.client("client", &[PID, PRINT].concat());
+    scratch.pipe("tls-key");
+    let seen = Arc::new(Mutex::new(String::new()));
+    let wait: Wait = {
+        let (pid, seen) = (scratch.path("pid"), Arc::clone(&seen));
+        Box::new(move |_: &Ended, _: Duration| {
+            let mut line = String::new();
+            let _ = File::open(&pid).and_then(|file| BufReader::new(file).read_line(&mut line));
+            *seen.lock().expect("the record") = line;
+            panic!("the wait panics");
+        })
+    };
+    let reader = Reader::new(client, REGION.to_owned(), scratch.home(), GUARD, wait);
+    let read = panic::catch_unwind(AssertUnwindSafe(|| reader.read("tls-key", Kind::Sealed)));
+    assert!(read.is_err(), "the wait's panic reaches the caller");
+    let line = seen.lock().expect("the record").clone();
+    let pid = line.trim().parse().expect("the stand-in's process id");
+    assert!(gone(pid), "the reader killed and reaped the stand-in");
+}
+
+#[test]
+fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
+    let scratch = Scratch::new("steered");
+    let client = scratch.client("client", &[MARK, PRINT].concat());
+    let (home, marker) = (scratch.home(), scratch.path("marker"));
+    let reader = guarded(&client, &home);
+    assert_eq!(OVERRIDES, [".aws/cli/alias", ".aws/models"]);
+
+    fs::create_dir_all(home.join(".aws/cli")).expect("the client's directory");
+    fs::write(home.join(".aws/cli/alias"), "[toplevel]\n").expect("an alias file");
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+    assert!(!marker.exists(), "no child started beside an alias file");
+    fs::remove_file(home.join(".aws/cli/alias")).expect("the alias file removed");
+
+    fs::create_dir(home.join(".aws/models")).expect("a models directory");
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+    assert!(
+        !marker.exists(),
+        "no child started beside a models directory"
+    );
+    fs::remove_dir(home.join(".aws/models")).expect("the models directory removed");
+
+    fs::rename(home.join(".aws"), scratch.path("elsewhere")).expect("the directory moved");
+    std::os::unix::fs::symlink(scratch.path("elsewhere"), home.join(".aws")).expect("a link");
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+    assert!(!marker.exists(), "no child started behind a link");
+    fs::remove_file(home.join(".aws")).expect("the link removed");
+
+    fs::create_dir_all(home.join(".aws/cli/cache")).expect("a cache directory");
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, "value"));
+    let value = reader.read("tls-key", Kind::Sealed);
+    written(writer);
+    assert_eq!(
+        value
+            .expect("the control: a home with neither reads")
+            .as_str(),
+        "value"
+    );
+    assert!(marker.exists(), "the control's child started");
+}
+
+#[test]
+fn a_relative_client_or_home_starts_no_child() {
+    let scratch = Scratch::new("relative");
+    let client = scratch.client("client", &[MARK, PRINT].concat());
+    scratch.client("home/client", &[MARK, PRINT].concat());
+    let marker = scratch.path("marker");
+    let relative = guarded(Path::new("./client"), &scratch.home());
+    fault(relative.read("tls-key", Kind::Sealed), Fault::Start);
+    let homeless = guarded(&client, Path::new("home"));
+    fault(homeless.read("tls-key", Kind::Sealed), Fault::Start);
+    assert!(!marker.exists(), "no child started for a relative path");
+}
+
+#[test]
+fn the_scratch_directory_refuses_a_name_that_stands() {
+    let scratch = Scratch::new("standing");
+    let sentinel = scratch.path("sentinel");
+    fs::write(&sentinel, "kept").expect("the sentinel");
+    let made = panic::catch_unwind(|| Scratch::made(scratch.root.clone()));
+    assert!(made.is_err(), "a name that stands is refused");
+    assert_eq!(fs::read_to_string(&sentinel).expect("the sentinel"), "kept");
 }
 
 #[test]
@@ -521,7 +682,7 @@ fn the_bound_is_16_kib() {
 #[test]
 fn each_fault_has_its_own_bare_word() {
     let words: BTreeSet<&str> = WORDS.iter().map(|&(fault, _)| fault.word()).collect();
-    assert_eq!(words.len(), WORDS.len(), "seven words, one for each fault");
+    assert_eq!(words.len(), WORDS.len(), "eight words, one for each fault");
     for (fault, word) in WORDS {
         assert_eq!(fault.word(), word);
         assert!(
@@ -544,7 +705,11 @@ fn a_reference_outside_the_grammar_starts_no_child_and_one_inside_it_reaches_the
         fault(reader.read(reference, Kind::Plain), Fault::Reference);
         assert!(!marker.exists(), "no child started for {reference:?}");
     }
-    for (reference, value) in [("a_b.c/d-e", "nested"), ("/tod/tls-key", "rooted")] {
+    for (reference, value) in [
+        ("a_b.c/d-e", "nested"),
+        ("/tod/tls-key", "rooted"),
+        ("Tod/TLS-Key_2.pem", "mixed"),
+    ] {
         let writer = answer(&scratch.pipe(reference), parameter("String", value));
         let read = reader
             .read(reference, Kind::Plain)
@@ -567,7 +732,7 @@ fn the_child_gets_the_fixed_arguments_the_region_and_the_reference_in_order() {
     let scratch = Scratch::new("arguments");
     let report = "for argument; do printf '%s\\n' \"$argument\"; done > \"{root}/arguments\"\n";
     let client = scratch.client("client", &[report, PRINT].concat());
-    let writer = answer(&scratch.pipe("tod/tls-key"), parameter(SEALED, "value"));
+    let writer = answer(&scratch.pipe("tod/tls-key"), parameter(SECURE, "value"));
     let value = guarded(&client, &scratch.home()).read("tod/tls-key", Kind::Sealed);
     written(writer);
     assert_eq!(value.expect("the value").as_str(), "value");
@@ -600,11 +765,30 @@ fn the_child_gets_the_fixed_arguments_the_region_and_the_reference_in_order() {
 
 #[test]
 fn the_child_gets_the_fixed_environment_and_runs_in_home() {
+    const CASE: &str = "the_child_gets_the_fixed_environment_and_runs_in_home";
+    if std::env::var_os(PIPED).is_none() {
+        let status = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", CASE, "--nocapture"])
+            .env(PIPED, "1")
+            .stdin(Stdio::piped())
+            .status()
+            .expect("the case's child starts");
+        assert!(
+            status.success(),
+            "the case passes in a process whose standard input is a pipe"
+        );
+        return;
+    }
+    let input = fs::read_link("/proc/self/fd/0").expect("the case's standard input");
+    assert!(
+        input.to_string_lossy().starts_with("pipe:"),
+        "the control: the caller's standard input is a pipe"
+    );
     let scratch = Scratch::new("environment");
     let report = "/bin/cat /proc/$$/environ > \"{root}/environ\"\npwd -P > \"{root}/directory\"\n/usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\n";
     let client = scratch.client("client", &[report, PRINT].concat());
     let home = scratch.home();
-    let writer = answer(&scratch.pipe("tls-key"), parameter(SEALED, "value"));
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, "value"));
     let value = guarded(&client, &home).read("tls-key", Kind::Sealed);
     written(writer);
     assert_eq!(value.expect("the value").as_str(), "value");
@@ -616,6 +800,7 @@ fn the_child_gets_the_fixed_environment_and_runs_in_home() {
         ("AWS_METADATA_SERVICE_TIMEOUT", "1"),
         ("AWS_MAX_ATTEMPTS", "1"),
         ("AWS_CLI_SESSION_ID_DISABLED", "true"),
+        ("BOTO_CONFIG", "/dev/null"),
     ];
     assert_eq!(
         ENVIRONMENT, fixed,
@@ -678,7 +863,7 @@ fn after_a_read_no_file_holds_the_key() {
     let scratch = Scratch::new("files");
     let client = scratch.client("client", PRINT);
     let (home, key) = (scratch.home(), Key::new());
-    let writer = answer(&scratch.pipe("tls-key"), parameter(SEALED, &key.pem));
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, &key.pem));
     let value = guarded(&client, &home)
         .read("tls-key", Kind::Sealed)
         .expect("the sealed value");
@@ -699,4 +884,9 @@ fn after_a_read_no_file_holds_the_key() {
             "the control: the search finds the key's spelling"
         );
     }
+    let outside = scratch.path("outside");
+    fs::write(&outside, &needles[0]).expect("a file outside the home");
+    std::os::unix::fs::symlink(&outside, home.join("link")).expect("a link in the home");
+    let scanned = panic::catch_unwind(|| holding(&home, &needles));
+    assert!(scanned.is_err(), "the control: the search refuses a link");
 }

@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
 
 use std::cell::OnceCell;
+use std::fmt;
+use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 pub use zeroize::Zeroizing;
 
 /// A read accepts at most `BOUND` bytes of client output.
@@ -31,24 +34,33 @@ pub const ARGUMENTS: [&str; 11] = [
 ];
 
 /// The child's environment beside `HOME`.
-pub const ENVIRONMENT: [(&str, &str); 6] = [
+pub const ENVIRONMENT: [(&str, &str); 7] = [
     ("AWS_CONFIG_FILE", "/dev/null"),
     ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
     ("AWS_METADATA_SERVICE_NUM_ATTEMPTS", "1"),
     ("AWS_METADATA_SERVICE_TIMEOUT", "1"),
     ("AWS_MAX_ATTEMPTS", "1"),
     ("AWS_CLI_SESSION_ID_DISABLED", "true"),
+    ("BOTO_CONFIG", "/dev/null"),
 ];
+
+/// The client loads command aliases from `.aws/cli/alias` and service models from `.aws/models` under its home.
+pub const OVERRIDES: [&str; 2] = [".aws/cli/alias", ".aws/models"];
 
 /// The period at which a read checks whether a child that closed its output has exited.
 pub const EXIT_POLL: Duration = Duration::from_millis(1);
+
+/// The longest a read waits for a child's exit after it kills the child.
+pub const REAP: Duration = Duration::from_secs(1);
 
 /// The answer's `Type` of a sealed value.
 pub const SEALED: &str = "SecureString";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// A value whose `Type` is [`SEALED`].
     Sealed,
+    /// A value of any `Type`.
     Plain,
 }
 
@@ -56,6 +68,7 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Reference,
+    Home,
     Start,
     Late,
     Status,
@@ -69,6 +82,7 @@ impl Fault {
     pub const fn word(self) -> &'static str {
         match self {
             Self::Reference => "reference",
+            Self::Home => "home",
             Self::Start => "start",
             Self::Late => "late",
             Self::Status => "status",
@@ -84,15 +98,19 @@ type Output = Result<Zeroizing<Vec<u8>>, Fault>;
 pub struct Ended {
     output: Receiver<Output>,
     got: OnceCell<Output>,
+    begun: Instant,
 }
 
 impl Ended {
-    /// `within` waits up to `deadline` for a read result. A result, including a fault, makes this and later calls
+    /// `within` waits for a read result and counts time elapsed since `self.begun` toward `deadline`. A result,
+    /// including a fault, makes this and later calls
     /// return `true`.
     #[must_use]
     pub fn within(&self, deadline: Duration) -> bool {
+        let left = deadline.saturating_sub(self.begun.elapsed());
         if self.got.get().is_none()
-            && let Ok(output) = self.output.recv_timeout(deadline)
+            && !left.is_zero()
+            && let Ok(output) = self.output.recv_timeout(left)
         {
             let _ = self.got.set(output);
         }
@@ -138,12 +156,18 @@ impl Reader {
         if !named(reference) {
             return Err(Fault::Reference);
         }
+        if !self.client.is_absolute() || !self.home.is_absolute() {
+            return Err(Fault::Start);
+        }
+        if steered(&self.home) {
+            return Err(Fault::Home);
+        }
+        let begun = Instant::now();
         let mut child = self.command(reference).spawn().map_err(|_| Fault::Start)?;
         let stdout = child.stdout.take();
-        let child = Arc::new(Mutex::new(child));
-        let output = stdout.ok_or(Fault::Start);
-        let output = output.and_then(|stdout| self.output(stdout, &child));
-        let output = output.map_err(|fault| killed(&child, fault))?;
+        let child = Held(Arc::new(Mutex::new(child)));
+        let stdout = stdout.ok_or(Fault::Start)?;
+        let output = self.output(stdout, &child.0, begun)?;
         answer(&output, kind)
     }
 
@@ -165,7 +189,12 @@ impl Reader {
     }
 
     /// `output` returns the child's output once the child has ended with status 0, inside the wait's deadline.
-    fn output(&self, stdout: ChildStdout, child: &Arc<Mutex<Child>>) -> Output {
+    fn output(
+        &self,
+        stdout: impl Read + Send + 'static,
+        child: &Arc<Mutex<Child>>,
+        begun: Instant,
+    ) -> Output {
         let (sender, output) = mpsc::channel();
         let watched = Arc::clone(child);
         let reading = move || {
@@ -174,12 +203,13 @@ impl Reader {
         thread::Builder::new()
             .spawn(reading)
             .map_err(|_| Fault::Start)?;
-        let ended = Ended {
+        let end = Ended {
             output,
             got: OnceCell::new(),
+            begun,
         };
-        let passed = (self.wait)(&ended, self.deadline);
-        match (passed, ended.got.into_inner()) {
+        let in_time = (self.wait)(&end, self.deadline);
+        match (in_time, end.got.into_inner()) {
             (true, Some(output)) => output,
             _ => Err(Fault::Late),
         }
@@ -187,14 +217,13 @@ impl Reader {
 }
 
 /// `ended` reads the child's output to its end and then polls the child every `EXIT_POLL` until it has exited.
-fn ended(stdout: ChildStdout, child: &Mutex<Child>) -> Output {
+fn ended(stdout: impl Read, child: &Mutex<Child>) -> Output {
     let output = bounded(stdout).map_err(|_| Fault::Status)?;
     if output.len() > BOUND {
         return Err(Fault::Long);
     }
     loop {
-        let exited = locked(child).try_wait();
-        match exited {
+        match exited(child) {
             Ok(Some(status)) if status.success() => return Ok(output),
             Ok(Some(_)) | Err(_) => return Err(Fault::Status),
             Ok(None) => thread::sleep(EXIT_POLL),
@@ -203,22 +232,85 @@ fn ended(stdout: ChildStdout, child: &Mutex<Child>) -> Output {
 }
 
 fn answer(output: &[u8], kind: Kind) -> Result<Zeroizing<String>, Fault> {
-    let mut answer: Map<String, Value> =
+    let Answer(Parameter { held, value }) =
         serde_json::from_slice(output).map_err(|_| Fault::Answer)?;
-    let Some(Value::Object(mut parameter)) = answer.remove("Parameter") else {
-        return Err(Fault::Answer);
-    };
-    let value = match parameter.remove("Value") {
-        Some(Value::String(value)) => Zeroizing::new(value),
-        _ => return Err(Fault::Answer),
-    };
-    let Some(Value::String(held)) = parameter.remove("Type") else {
-        return Err(Fault::Answer);
-    };
     if kind == Kind::Sealed && held != SEALED {
         return Err(Fault::Clear);
     }
     Ok(value)
+}
+
+/// `Answer` reads an object that holds `Parameter` exactly once and ignores its other members.
+struct Answer(Parameter);
+
+/// `Parameter` reads an object that holds the strings `Type` and `Value` exactly once each and ignores its other
+/// members.
+struct Parameter {
+    held: String,
+    value: Zeroizing<String>,
+}
+
+impl<'de> Deserialize<'de> for Answer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Members::<Self>(PhantomData))
+    }
+}
+
+impl<'de> Deserialize<'de> for Parameter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Members::<Self>(PhantomData))
+    }
+}
+
+struct Members<T>(PhantomData<T>);
+
+impl<'de> Visitor<'de> for Members<Answer> {
+    type Value = Answer;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Answer, A::Error> {
+        let mut parameter = None;
+        while let Some(name) = map.next_key::<String>()? {
+            if name != "Parameter" {
+                map.next_value::<IgnoredAny>()?;
+            } else if parameter.replace(map.next_value::<Parameter>()?).is_some() {
+                return Err(de::Error::duplicate_field("Parameter"));
+            }
+        }
+        parameter
+            .map(Answer)
+            .ok_or_else(|| de::Error::missing_field("Parameter"))
+    }
+}
+
+impl<'de> Visitor<'de> for Members<Parameter> {
+    type Value = Parameter;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Parameter, A::Error> {
+        let (mut held, mut value) = (None, None);
+        while let Some(name) = map.next_key::<String>()? {
+            let repeated = match name.as_str() {
+                "Type" => held.replace(map.next_value::<String>()?).is_some(),
+                "Value" => value
+                    .replace(Zeroizing::new(map.next_value::<String>()?))
+                    .is_some(),
+                _ => map.next_value::<IgnoredAny>().map(|_| false)?,
+            };
+            if repeated {
+                return Err(de::Error::custom("a repeated member"));
+            }
+        }
+        let held = held.ok_or_else(|| de::Error::missing_field("Type"))?;
+        let value = value.ok_or_else(|| de::Error::missing_field("Value"))?;
+        Ok(Parameter { held, value })
+    }
 }
 
 fn named(reference: &str) -> bool {
@@ -230,16 +322,47 @@ fn locked(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn killed(child: &Mutex<Child>, fault: Fault) -> Fault {
-    let mut child = locked(child);
-    match child.kill() {
-        Ok(()) => drop(child.wait()),
-        Err(_) => drop(child.try_wait()),
-    }
-    fault
+fn exited(child: &Mutex<Child>) -> io::Result<Option<ExitStatus>> {
+    locked(child).try_wait()
 }
 
-fn bounded(mut stdout: ChildStdout) -> io::Result<Zeroizing<Vec<u8>>> {
+/// `steered` returns `true` if an entry exists at any [`OVERRIDES`] path under `home`, a symlink occupies an
+/// intermediate component below `home`, or a lookup fails for a cause other than an absent entry.
+fn steered(home: &Path) -> bool {
+    OVERRIDES.iter().any(|tail| {
+        let mut path = home.to_path_buf();
+        let mut parts = Path::new(tail).components().peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            match fs::symlink_metadata(&path) {
+                Err(error) => return error.kind() != io::ErrorKind::NotFound,
+                Ok(_) if parts.peek().is_none() => return true,
+                Ok(held) if held.is_symlink() => return true,
+                Ok(held) if !held.is_dir() => return false,
+                Ok(_) => {}
+            }
+        }
+        false
+    })
+}
+
+/// `Held::drop` attempts `kill` when `try_wait` returns `Ok(None)`. After `kill` succeeds, [`REAP`] limits when
+/// another [`EXIT_POLL`] sleep can start; the final poll can occur after [`REAP`].
+struct Held(Arc<Mutex<Child>>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if !matches!(exited(&self.0), Ok(None)) || locked(&self.0).kill().is_err() {
+            return;
+        }
+        let begun = Instant::now();
+        while matches!(exited(&self.0), Ok(None)) && begun.elapsed() < REAP {
+            thread::sleep(EXIT_POLL);
+        }
+    }
+}
+
+fn bounded(mut stdout: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut buffer = Zeroizing::new(vec![0; BOUND + 1]);
     let mut filled = 0;
     while filled < buffer.len() {
@@ -252,4 +375,49 @@ fn bounded(mut stdout: ChildStdout) -> io::Result<Zeroizing<Vec<u8>>> {
     }
     buffer.truncate(filled);
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn zeroed<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    #[test]
+    fn the_pipe_buffer_takes_one_byte_past_the_bound_and_zeroes_on_drop() {
+        let mut source = Cursor::new(vec![b'x'; 4 * BOUND]);
+        let taken = bounded(&mut source).expect("a read of the cursor");
+        zeroed(&taken);
+        assert_eq!(taken.len(), BOUND + 1);
+        assert_eq!(
+            source.position(),
+            u64::try_from(BOUND + 1).expect("a length")
+        );
+        let output: Output = Ok(taken);
+        if let Ok(held) = &output {
+            zeroed(held);
+        }
+    }
+
+    #[test]
+    fn a_result_queued_after_the_budget_is_spent_reads_as_late() {
+        let ended = |begun| {
+            let (sender, output) = mpsc::channel();
+            sender
+                .send(Ok(Zeroizing::new(b"value".to_vec())))
+                .expect("a queued result");
+            Ended {
+                output,
+                got: OnceCell::new(),
+                begun,
+            }
+        };
+        let spent = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("an instant ten seconds back");
+        assert!(!ended(spent).within(Duration::from_secs(5)));
+        assert!(ended(Instant::now()).within(Duration::from_secs(5)));
+    }
 }
