@@ -65,6 +65,8 @@ const TIDY_EVERY: Duration = Duration::from_secs(3);
 const POINTER: &str = "spool.at";
 const LOCK: &str = "spool.lock";
 pub const GATE: &str = "TOD_WHOLE_GATE";
+const FEED_WAIT_MS: &str = "TOD_WHOLE_FEED_WAIT_MS";
+const HELD: &str = "the producers' lock stays held";
 const GATE_FILE: &str = "spool.gate";
 pub const TIDY: &str = "TOD_WHOLE_TIDY";
 pub const NAMED_KERNEL: &str = "TOD_WHOLE_NAMED_KERNEL";
@@ -248,10 +250,26 @@ fn cursor_at(records: &dyn RecordStore, source: &SourceId) -> Option<Position> {
     }
 }
 
+fn share(file: &File, wait: Option<Duration>) -> Result<(), PortError> {
+    let Some(bound) = wait else {
+        file.lock_shared().expect("the producer shares the lock");
+        return Ok(());
+    };
+    let began = Instant::now();
+    while file.try_lock_shared().is_err() {
+        if began.elapsed() > bound {
+            return Err(PortError::new(PortErrorKind::Unavailable, HELD));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    Ok(())
+}
+
 pub struct Producer {
     root: PathBuf,
     lock: File,
     gate: Option<File>,
+    wait: Option<Duration>,
     at: Option<(String, IntakeSpool)>,
     stale: bool,
     unlocked: Option<Duration>,
@@ -263,6 +281,7 @@ impl Producer {
             root: root.to_owned(),
             lock: lock_file(root),
             gate: gate_file(root),
+            wait: crate::number(FEED_WAIT_MS).map(|millis| Duration::from_millis(millis as u64)),
             at: None,
             stale: std::env::var_os(FEED_STALE).is_some(),
             unlocked: crate::number(FEED_UNLOCKED)
@@ -276,13 +295,11 @@ impl Producer {
         arrival: &Arrival,
     ) -> Result<(String, Position), PortError> {
         if let Some(gate) = &self.gate {
-            gate.lock_shared().expect("the producer passes the gate");
+            share(gate, self.wait)?;
             gate.unlock().expect("the producer frees the gate");
         }
         if self.unlocked.is_none() {
-            self.lock
-                .lock_shared()
-                .expect("the producer shares the lock");
+            share(&self.lock, self.wait)?;
         }
         let answer = self.append_locked(source, arrival);
         if self.unlocked.is_none() {
