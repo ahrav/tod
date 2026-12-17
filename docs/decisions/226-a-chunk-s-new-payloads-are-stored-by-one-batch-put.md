@@ -39,8 +39,14 @@ of the port. In order:
 - Each payload is probed outside a transaction. The probe is advice: where the file holds every payload, the
   batch takes no write lock, commits nothing and answers the hashes.
 - Otherwise the batch is one `BEGIN IMMEDIATE` transaction at the handle's sync level: for each payload that the
-  first probe did not find stored, in input order, the upsert and a second probe of the written row, then one
-  `COMMIT`. No statement sets a sync level. Two equal payloads in one batch are one row and two equal hashes.
+  first probe did not find stored, in input order, the upsert and a second probe of the written row, then, behind
+  the last upsert, one more probe of each of those rows ahead of the last, then one `COMMIT`. A later row's upsert
+  can remove or change an earlier row of the batch through a trigger that a peer creates after the handle's schema
+  check; the probe behind the last upsert then finds that row unwritten, and the batch fails at the step "check the
+  written payload", answers `Unavailable`, quarantines the handle and rolls back (finding C42 of the review round on
+  the change as merged with ticket 292's branch). A put, a list of one row, takes no added probe. The probes read
+  the batch's own rows, so a trigger's change to a row outside the batch stays unseen. No statement sets a sync
+  level. Two equal payloads in one batch are one row and two equal hashes.
 - Each failure takes `put`'s class, quarantine and fault: a payload over the length limit answers `Refused` and
   leaves the handle usable, at the probe's bind or at the row's write; a busy probe or `BEGIN` answers
   `Unavailable` and leaves it usable; an engine error of a step, the page cap among them, answers `Unavailable`
@@ -263,8 +269,11 @@ behind a refused arrival, where the kernel's case reads the batch calls of a sou
 on a sound handle that opens no compartment and leaves the root's names as they stand, such as a sync of the root;
 that a wiring hands the kernel a store whose batch
 reaches the override, which the trace's 88 payload commits show for the bench's wiring alone; a hash index that
-misses a stored hash, or holds two entries for one hash. A second probe that finds the payload unwritten is
-observed over a hash index that names a row of another stored hash, and a log hook's error behind the commit by
+misses a stored hash, or holds two entries for one hash; a trigger's change to a row outside the batch. A second
+probe that finds the payload unwritten is
+observed over a hash index that names a row of another stored hash, the probe behind the last upsert that finds an
+earlier row removed or rewritten by its own case, whose trigger a peer creates after the handle's schema check, and
+a log hook's error behind the commit by
 its own case.
 
 ## The span's syncs at the base and at the head

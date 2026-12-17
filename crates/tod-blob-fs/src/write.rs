@@ -160,10 +160,15 @@ impl FsBlobStore {
             guard
                 .execute(UPSERT, params![&hash.as_bytes()[..], bytes])
                 .map_err(|error| write_failure("write the payload", &error, false))?;
-            let stored = holds(connection, hash, bytes)
+            check(holds(connection, hash, bytes))?;
+        }
+        // A later row's write can change an earlier row through a trigger.
+        if let Some((_, earlier @ [_, ..])) = unstored.split_last() {
+            let mut probe = connection
+                .prepare(PROBE)
                 .map_err(|error| write_failure(CHECK, &error, false))?;
-            if !stored {
-                return Err(Fault::other(CHECK).quarantine(PortErrorKind::Unavailable));
+            for (hash, bytes) in earlier {
+                check(probed(&mut probe, hash, bytes))?;
             }
         }
         connection.execute_batch("COMMIT").map_err(|error| {
@@ -192,11 +197,30 @@ fn holds(
     bytes: &[u8],
 ) -> rusqlite::Result<bool> {
     connection
-        .query_row(PROBE, params![&hash.as_bytes()[..], bytes], |row| {
+        .prepare(PROBE)
+        .and_then(|mut probe| probed(&mut probe, hash, bytes))
+}
+
+fn probed(
+    probe: &mut rusqlite::Statement<'_>,
+    hash: &ContentHash,
+    bytes: &[u8],
+) -> rusqlite::Result<bool> {
+    probe
+        .query_row(params![&hash.as_bytes()[..], bytes], |row| {
             row.get::<_, Option<bool>>(0)
         })
         .optional()
         .map(|found| found == Some(Some(true)))
+}
+
+/// A probe that finds the row missing or unequal fails at `CHECK` and quarantines the handle.
+fn check(held: rusqlite::Result<bool>) -> Result<(), Failure> {
+    if held.map_err(|error| write_failure(CHECK, &error, false))? {
+        Ok(())
+    } else {
+        Err(Fault::other(CHECK).quarantine(PortErrorKind::Unavailable))
+    }
 }
 
 fn quarantined(fault: Fault) -> PortError {

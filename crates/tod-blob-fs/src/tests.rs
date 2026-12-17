@@ -7148,4 +7148,83 @@ mod batch {
         drop(next);
         dir.finish();
     }
+
+    fn literal(hash: &ContentHash) -> String {
+        let digits: String = hash
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("x'{digits}'")
+    }
+
+    /// The peer creates the trigger after `store.get` passes the schema check.
+    #[test]
+    fn a_batch_whose_last_write_removes_or_rewrites_an_earlier_row_fails_and_stores_none_of_it() {
+        let payloads = [numbered(1, 64), numbered(2, 64), numbered(3, 64)];
+        let batch: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let last = literal(&ContentHash::of(batch[2]));
+        let legs = [
+            ("removes", "DELETE FROM blob"),
+            ("rewrites", "UPDATE blob SET data = x'00'"),
+        ];
+        for (verb, change) in legs {
+            for place in [0, 1] {
+                let at = compartment(69);
+                let what =
+                    format!("a trigger {verb} the row at place {place} as the last row is written");
+                let name = format!("a_batch_whose_last_write_{verb}_the_row_at_place_{place}");
+                let (dir, root) = stored(&name, at, b"stored");
+                let store = open(&root);
+                assert_eq!(store.get(at, &ContentHash::of(batch[0])), Ok(None));
+                let peer = open_file(&store.path(at)).expect("open the file");
+                let earlier = literal(&ContentHash::of(batch[place]));
+                peer.execute_batch(&format!(
+                    "CREATE TRIGGER later AFTER INSERT ON blob WHEN NEW.hash = {last} \
+                     BEGIN {change} WHERE hash = {earlier}; END;"
+                ))
+                .expect("create the trigger");
+                let (before, _) = changes(&store, at);
+                let answer = store.put_batch(at, &batch);
+                let held: Vec<(Vec<u8>, Vec<u8>)> = peer
+                    .prepare("SELECT hash, data FROM blob NOT INDEXED ORDER BY id")
+                    .and_then(|mut statement| {
+                        statement
+                            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                            .collect()
+                    })
+                    .expect("read the rows through the peer");
+                let error = match answer {
+                    Err(error) => error,
+                    Ok(answered) => panic!(
+                        "{what}: the batch answers {} hashes and the file holds {} rows",
+                        answered.len(),
+                        held.len()
+                    ),
+                };
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{what}: {error}");
+                let fault = store
+                    .fault()
+                    .expect("the failed check quarantines the handle");
+                assert_eq!(fault.step, "check the written payload", "{what}: {fault}");
+                let (after, outside) = changes(&store, at);
+                assert_eq!(
+                    after - before,
+                    4,
+                    "{what}: the check fails behind the three rows' writes and the trigger's change"
+                );
+                assert!(outside, "{what}: the failed batch ends its transaction");
+                assert_eq!(
+                    held,
+                    [(
+                        ContentHash::of(b"stored").as_bytes().to_vec(),
+                        b"stored".to_vec()
+                    )],
+                    "{what}: the peer reads the stored row and no row of the batch"
+                );
+                drop((store, peer));
+                dir.finish();
+            }
+        }
+    }
 }
