@@ -10,6 +10,8 @@ mod halt;
 mod hold;
 #[path = "whole/host.rs"]
 mod host;
+#[path = "whole/list.rs"]
+mod list;
 #[path = "whole/many.rs"]
 mod many;
 #[path = "whole/pace.rs"]
@@ -1215,6 +1217,14 @@ fn replace_sweep_matches_the_clean_run() {
     replace::sweep(Shape::of_env());
 }
 
+fn an_appended_list_reads_by_its_rules() {
+    list::reads_by_its_rules(&new_run());
+}
+
+fn an_appended_list_of_ten_thousand_entries_reads() {
+    list::reads_many(&new_run());
+}
+
 fn operator_sweep_ends_in_a_judged_state() {
     let kinds = std::env::var(CUTS).unwrap_or_else(|_| "cancel,pause".to_owned());
     sweep(Shape::of_env(), &kinds);
@@ -1400,7 +1410,7 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 21] = [
+const CASES: [Case; 23] = [
     ("lock_beside_producers", true, many::lock_beside_producers),
     (
         "log_growth_under_a_stalled_reader",
@@ -1493,6 +1503,16 @@ const CASES: [Case; 21] = [
         "replace_sweep_matches_the_clean_run",
         true,
         replace_sweep_matches_the_clean_run,
+    ),
+    (
+        "an_appended_list_reads_by_its_rules",
+        false,
+        an_appended_list_reads_by_its_rules,
+    ),
+    (
+        "an_appended_list_of_ten_thousand_entries_reads",
+        true,
+        an_appended_list_of_ten_thousand_entries_reads,
     ),
 ];
 

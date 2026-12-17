@@ -22,7 +22,6 @@ use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::records::{DeliveryId, DeliveryKey, Key, Position, SourceId};
 use tod_intake_spool::{IntakeSpool, OpenError};
-use tod_store_sqlite::system_clock;
 
 use crate::sites::Sites;
 use crate::{Cut, HostEnd, SITE_LOG, SPOOL, Shape, source, sources};
@@ -103,8 +102,12 @@ pub fn after() -> Option<u64> {
         .and_then(|text| text.parse().ok())
 }
 
-/// `chain` returns spool names oldest first and defaults to `[SPOOL]` when `spool.at` is unreadable or empty.
+/// `chain` returns spool names oldest first. Under the rename form it defaults to `[SPOOL]` when `spool.at` is
+/// unreadable or empty.
 pub fn chain(root: &Path) -> Vec<String> {
+    if crate::list::appends() {
+        return crate::list::names(root);
+    }
     let listed = fs::read_to_string(root.join(POINTER)).unwrap_or_default();
     let names: Vec<String> = listed.lines().map(str::to_owned).collect();
     if names.is_empty() {
@@ -509,6 +512,8 @@ pub struct Steps {
     scans: Option<String>,
     kept: BTreeMap<String, String>,
     scan_at: Instant,
+    appends: bool,
+    stale: bool,
 }
 
 impl Steps {
@@ -520,7 +525,8 @@ impl Steps {
         let Some(after) = after() else {
             return Ok(None);
         };
-        let scans = crate::scan::rule();
+        let appends = crate::list::appends();
+        let scans = if appends { None } else { crate::scan::rule() };
         let mut kept = BTreeMap::new();
         if let Some(rule) = &scans {
             crate::scan::mend(root, records, sites, rule, &mut kept);
@@ -569,12 +575,39 @@ impl Steps {
             scans,
             kept,
             scan_at: Instant::now() + TIDY_EVERY,
+            appends,
+            stale: false,
         }))
+    }
+
+    /// `follow` returns `Ok(None)` when the listed names match `self.names` or when `Steps::start` returns
+    /// `Ok(None)`. After replacing `self`, it returns whether the kernel's spool name changed.
+    fn follow(&mut self, records: &dyn RecordStore) -> Result<Option<bool>, OpenError> {
+        let listed = chain(&self.root);
+        if listed == self.names {
+            self.stale = false;
+            return Ok(None);
+        }
+        crate::list::told_anew(&listed, &self.names);
+        let before = self.names[self.kernel].clone();
+        let sites = Arc::clone(&self.sites);
+        let Some(placed) = Self::start(&self.root, &sites, records)? else {
+            return Ok(None);
+        };
+        *self = placed;
+        self.sites.pass("list.place:after");
+        Ok(Some(self.names[self.kernel] != before))
     }
 
     /// `scan` returns `None` when it retains `self`. After replacing `self`, it returns `Some(true)` if the
     /// kernel spool name changed and `Some(false)` if the name stayed the same.
     pub fn scan(&mut self, records: &dyn RecordStore) -> Result<Option<bool>, OpenError> {
+        if self.appends {
+            return match crate::list::follows() {
+                true => self.follow(records),
+                false => Ok(None),
+            };
+        }
         let Some(rule) = self.scans.clone() else {
             return Ok(None);
         };
@@ -628,6 +661,9 @@ impl Steps {
     }
 
     pub fn after_pass(&mut self, seeking: bool, records: &dyn RecordStore) -> bool {
+        if self.stale {
+            return false;
+        }
         self.refresh();
         let newest = self.handles.last().expect("a handle of the newest spool");
         if appended(newest).is_some_and(|count| count >= self.after) {
@@ -640,7 +676,9 @@ impl Steps {
         } else {
             drained(old)
         };
-        seeking && behind && (self.early || done)
+        let moves = seeking && behind && (self.early || done);
+        let follows = self.appends && crate::list::follows();
+        moves && !(follows && (self.stale || chain(&self.root) != self.names))
     }
 
     fn replace(&mut self) {
@@ -652,7 +690,7 @@ impl Steps {
                 let name = numbered.find(free).expect("a free directory name");
                 self.sites.pass("replace.create:before");
                 let newest = self.handles.last().expect("a handle of the newest spool");
-                let made = newest.replacement(&self.root.join(&name), system_clock());
+                let made = newest.replacement(&self.root.join(&name), crate::list::now());
                 self.sites.pass("replace.create:after");
                 match made {
                     Ok(handle) => {
@@ -692,6 +730,32 @@ impl Steps {
         }
         let mut names = self.names.clone();
         names.push(name.clone());
+        if self.appends {
+            let Some(base) = crate::scan::base_of(&handle) else {
+                lock.unlock().expect("the host frees the producers' lock");
+                eprintln!("host: the base of {name} did not read, and it stays unused");
+                return;
+            };
+            crate::list::append(&self.root, &name, base);
+            self.sites.pass("replace.point:renamed");
+            let listed = chain(&self.root);
+            lock.unlock().expect("the host frees the producers' lock");
+            self.sites.pass("replace.point:after");
+            let (own, follows) = (listed.contains(&name), crate::list::follows());
+            if own && listed != names {
+                crate::list::told_stale(&name, &listed, &self.names);
+            } else if !own {
+                crate::list::told_near(&name, &listed);
+            }
+            if listed == names || (own && !follows) {
+                self.names = names;
+                self.handles.push(handle);
+                eprintln!("host: producers point at {name}");
+            } else {
+                self.stale = follows;
+            }
+            return;
+        }
         write_chain(&self.root, &names);
         self.sites.pass("replace.point:renamed");
         lock.unlock().expect("the host frees the producers' lock");
@@ -1020,6 +1084,9 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     if let (Some(kind), None) = (&stranger, laid_late) {
         crate::scan::lay(&root, kind);
     }
+    if let Ok(kind) = std::env::var(crate::list::LAID) {
+        crate::list::lay(&root, &kind);
+    }
     let halt = crate::number(crate::halt::HALT_MS);
     let halt = halt.map(|millis| Duration::from_millis(millis as u64));
     let later = (halt.is_some() && std::env::var_os(crate::halt::HALT_LATER).is_some())
@@ -1211,6 +1278,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let mut notes: Vec<String> = report.iter().filter(noted).cloned().collect();
     notes.extend(behind_first);
     notes.extend(crate::scan::told(&root));
+    notes.extend(crate::list::told(&root));
     let carried = carries(&root);
     if !carried.is_empty() {
         notes.push(format!(
@@ -1321,8 +1389,13 @@ pub fn sweep(shape: Shape) {
     if has("scan") {
         let every = crate::number(SCAN_EVERY).unwrap_or(8).max(1);
         let upto = crate::number(SCAN_UPTO).unwrap_or(sites.len());
+        let named: &[&'static str] = if crate::list::appends() {
+            &crate::list::SITES
+        } else {
+            &crate::scan::SITES
+        };
         for ordinal in (1..=upto.min(sites.len()) as u64).step_by(every) {
-            for (nth, site) in crate::scan::SITES.iter().enumerate() {
+            for (nth, site) in named.iter().copied().enumerate() {
                 let kill = format!("scan-kill-{nth}-{ordinal:03}");
                 cuts.push((kill, vec![Cut::StallThen(ordinal, site, true)]));
                 let stall = format!("scan-stall-{nth}-{ordinal:03}");
