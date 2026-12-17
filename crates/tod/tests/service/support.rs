@@ -90,13 +90,24 @@ impl Case {
     }
 
     pub fn finish(self) {
+        self.unreplaced();
+        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
+    }
+
+    pub fn finish_empty(self, child: &str) {
+        self.unreplaced();
+        let inner = self.dir.join(child);
+        fs::remove_dir(&inner).expect("the case's one directory is empty and removed");
+        fs::remove_dir(&self.dir).expect("the case's directory is empty and removed");
+    }
+
+    fn unreplaced(&self) {
         let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
         assert!(
             found.is_dir() && (found.dev(), found.ino()) == self.made,
             "{} is another directory than the one the case made",
             self.dir.display()
         );
-        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
     }
 }
 
@@ -319,7 +330,7 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
     delivered_arrivals(layout, clock, &arrivals);
 }
 
-pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arrival]) {
+pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arrival]) -> Vec<Event> {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
     ended(&opened.records, arrivals.len());
     let (events, tasks) = (events(&opened.records), tasks(&opened.records));
@@ -349,6 +360,7 @@ pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arriv
             "{id}: the payload's bytes"
         );
     }
+    events
 }
 
 pub fn health(layout: &Layout) -> serde_json::Value {

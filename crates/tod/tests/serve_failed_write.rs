@@ -3,9 +3,11 @@
 #[path = "service/support.rs"]
 mod support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,8 +19,9 @@ use tod::serve::run::{self, Faults, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Wired};
 use tod_blob_fs::FsBlobStore;
-use tod_core::ports::intake::Arrival;
-use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN, Position};
+use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::records::{DeliveryKey, EventKind, Key, MAX_BODY_LEN, Position, TaskState};
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
 
@@ -66,8 +69,8 @@ impl Reads {
 fn first_host(
     root: &Path,
     clock: &StoreClock,
-    wait: Wait,
-    at_step: impl Fn(&Reads) + Send + Sync + 'static,
+    mut wait: Wait,
+    at_fault: impl Fn() + Send + Sync + 'static,
 ) -> (u8, String) {
     let Wired {
         mut health,
@@ -87,24 +90,25 @@ fn first_host(
     let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
     let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
     let failed = Arc::new(AtomicBool::new(false));
-    let (seen, latched, behind) = (reads.clone(), Arc::clone(&failed), Arc::clone(&failed));
+    let (seen, behind) = (reads.clone(), Arc::clone(&failed));
     let stops = support::stops(move |stop| {
         if let Stop::Stepped(_) = stop {
             assert!(
-                !latched.load(Ordering::SeqCst),
+                !failed.load(Ordering::SeqCst),
                 "the loop stepped behind a failed write"
             );
-            at_step(&seen);
-            latched.store(seen.any_failed(), Ordering::SeqCst);
+            if seen.any_failed() {
+                failed.store(true, Ordering::SeqCst);
+                at_fault();
+            }
         }
     });
-    let mut inner = wait;
     let wait: Wait = Box::new(move |period| {
         assert!(
             !behind.load(Ordering::SeqCst),
             "the loop waited behind a failed write"
         );
-        inner(period)
+        wait(period)
     });
     let (wait, stops) = support::guarded(wait, stops);
     let status = run::run(stepper, &faults, wait, &stops, &mut health);
@@ -121,7 +125,7 @@ fn child() {
     let dir = std::env::current_dir().expect("the child's working directory");
     let clock = StoreClock::at(START);
     if role == "first host" {
-        let (status, _) = first_host(&dir, &clock, support::done_at_first_wait(), |_| {});
+        let (status, _) = first_host(&dir, &clock, support::done_at_first_wait(), || {});
         std::process::exit(i32::from(status));
     }
     let adapter = role.strip_prefix("full disk ");
@@ -154,14 +158,12 @@ fn full_disk(root: &Path, clock: &StoreClock, adapter: &str, arrivals: &[Arrival
             return Woke::Done;
         }
         append(&producer(&at_wait), &appended);
-        println!("@filled {}", filled(&path));
+        println!("@filled {}", filled(&path, DISK_KIB * 1024));
         Woke::Again
     });
     let removed = filler.clone();
-    let (status, line) = first_host(root, clock, wait, move |reads| {
-        if reads.any_failed() && removed.exists() {
-            fs::remove_file(&removed).expect("the filler is removed");
-        }
+    let (status, line) = first_host(root, clock, wait, move || {
+        fs::remove_file(&removed).expect("the filler is removed");
     });
     ended(
         Some(i32::from(status)),
@@ -173,12 +175,14 @@ fn full_disk(root: &Path, clock: &StoreClock, adapter: &str, arrivals: &[Arrival
     settled_after(root, arrivals);
 }
 
-fn filled(path: &Path) -> u64 {
+fn filled(path: &Path, cap: u64) -> u64 {
     let mut filler = fs::File::create_new(path).expect("the filler opens");
     let chunk = vec![0_u8; 64 * 1024];
-    let (cap, mut written) = (DISK_KIB * 1024, 0);
+    let mut written = 0;
     loop {
-        let count = match filler.write(&chunk) {
+        let room =
+            usize::try_from(cap + 1 - written).map_or(chunk.len(), |room| room.min(chunk.len()));
+        let count = match filler.write(&chunk[..room]) {
             Ok(count) => u64::try_from(count).expect("a count"),
             Err(error) if error.kind() == std::io::ErrorKind::StorageFull => return written,
             Err(error) => panic!("the filler's write: {error}"),
@@ -205,11 +209,12 @@ fn producer(layout: &Layout) -> IntakeSpool {
 }
 
 fn append(spool: &IntakeSpool, arrivals: &[Arrival]) -> Option<Position> {
-    let appended = arrivals.iter().map(|arrival| {
+    let mut last = None;
+    for arrival in arrivals {
         let appended = spool.append(&support::source(), arrival);
-        appended.expect("the append returns")
-    });
-    appended.last()
+        last = Some(appended.expect("the append returns"));
+    }
+    last
 }
 
 fn payload_len(floor: u64) -> usize {
@@ -233,7 +238,7 @@ fn set_up(root: &Path, clock: &StoreClock) {
     assert_eq!(status, 0, "the set-up start");
 }
 
-fn followed(root: &Path, clock: &StoreClock) -> u8 {
+fn followed(root: &Path, clock: &StoreClock, owed: usize) -> u8 {
     let moved = clock.clone();
     let mut waits = 0;
     let wait: Wait = Box::new(move |_| {
@@ -244,7 +249,20 @@ fn followed(root: &Path, clock: &StoreClock) -> u8 {
         moved.advance(tod_core::verbs::LEASE_TERM_MS + 1);
         Woke::Again
     });
-    let host = support::host(clock, wait, support::no_stops());
+    let (layout, at) = (Layout::new(root).expect("the root resolves"), clock.clone());
+    let stops = support::stops(move |stop| {
+        if let Stop::Written(Status::Healthy) = stop {
+            let records = support::open_records(&layout, &at);
+            let tasks = support::tasks(&records);
+            let done = tasks.iter().filter(|task| task.state == TaskState::Done);
+            let done = done.count();
+            assert!(
+                done < owed,
+                "{done} of {owed} tasks stand done ahead of the first step"
+            );
+        }
+    });
+    let host = support::host(clock, wait, stops);
     tod::serve::entry(support::line(), root, host)
 }
 
@@ -326,14 +344,26 @@ fn sizes(layout: &Layout) -> String {
     shown.collect::<Vec<_>>().join(" ")
 }
 
+fn text(ran: &Ran) -> String {
+    let (out, err) = (
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr),
+    );
+    format!("{}\nstdout:\n{out}\nstderr:\n{err}", ran.status)
+}
+
 fn reads_of(ran: &Ran) -> String {
     let out = String::from_utf8_lossy(&ran.stdout);
     let mut found = out
         .lines()
         .filter_map(|line| line.find(READS).map(|at| line[at..].to_owned()));
     let line = found.next();
-    let line = line.unwrap_or_else(|| panic!("no line of the reads: {ran:?}"));
-    assert!(found.next().is_none(), "one line of the reads: {ran:?}");
+    let line = line.unwrap_or_else(|| panic!("no line of the reads: {}", text(ran)));
+    assert!(
+        found.next().is_none(),
+        "one line of the reads: {}",
+        text(ran)
+    );
     line
 }
 
@@ -365,22 +395,17 @@ fn settled_after(root: &Path, arrivals: &[Arrival]) {
         Layout::new(root).expect("the root resolves"),
         StoreClock::at(START),
     );
-    assert_eq!(followed(root, &clock), 0, "the host that follows");
-    assert_eq!(support::status(&layout).0, "healthy");
-    support::delivered_arrivals(&layout, &clock, arrivals);
-    let records = support::open_records(&layout, &clock);
-    let mut bound: Vec<_> = support::events(&records)
-        .iter()
-        .filter_map(|event| event.task)
-        .collect();
-    let mut stored: Vec<_> = support::tasks(&records)
-        .iter()
-        .map(|task| task.id)
-        .collect();
-    bound.sort();
-    stored.sort();
     assert_eq!(
-        bound, stored,
+        followed(root, &clock, arrivals.len()),
+        0,
+        "the host that follows"
+    );
+    assert_eq!(support::status(&layout).0, "healthy");
+    let events = support::delivered_arrivals(&layout, &clock, arrivals);
+    let bound: BTreeSet<_> = events.iter().filter_map(|event| event.task).collect();
+    assert_eq!(
+        bound.len(),
+        arrivals.len(),
         "each arrival's event is bound to a task of its own"
     );
 }
@@ -444,6 +469,8 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
         (acked, spool.last(&support::source()).expect("last"))
     };
     let held = positions(&kept);
+    let pending = kept.read(&support::source(), before, arrivals.len() + 1);
+    let pending = pending.expect("the pending deliveries");
     drop(kept);
     eprintln!(
         "@sizes floor={floor} log={log} `{script}` {}",
@@ -456,10 +483,28 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
         "the acknowledgement stands where it stood ahead of the first host"
     );
     assert!(before < issued, "{before:?} {issued:?}");
-    let records = support::open_records(&layout, &clock);
-    let events = support::events(&records).len();
-    assert_eq!(events, 3, "the chunk's commit stands");
-    drop(records);
+    assert_eq!(
+        (pending.arrivals(), pending.position()),
+        (&arrivals[..], issued),
+        "the spool holds the three deliveries behind the acknowledgement"
+    );
+    {
+        let records = support::open_records(&layout, &clock);
+        assert_eq!(
+            support::events(&records).len(),
+            3,
+            "the chunk's commit stands"
+        );
+        let cursor = records.get(&Key::SourceCursor(support::source()));
+        let cursor = cursor.expect("a read").expect("the source's cursor");
+        let Record::SourceCursor(cursor) = cursor.record() else {
+            panic!("{cursor:?} under the cursor's key");
+        };
+        assert_eq!(
+            cursor.position, issued,
+            "the chunk's commit moves the cursor"
+        );
+    }
     settled_after(case.root(), &arrivals);
     assert_eq!(
         positions(&producer(&layout)),
@@ -488,8 +533,7 @@ fn on_a_full_disk(test: &str, adapter: &str) {
         .output();
     if !mounted.as_ref().is_ok_and(|ran| ran.status.success()) {
         eprintln!("the mount alone: {mounted:?}");
-        fs::remove_dir(&disk).expect("the empty mount point is removed");
-        case.finish();
+        case.finish_empty(DISK);
         let arm = format!("{test}: no private memory file system mounts for this user");
         support::waived("full-disk", &arm);
         return;
@@ -498,9 +542,8 @@ fn on_a_full_disk(test: &str, adapter: &str) {
     let command = support::rerun("child", &role, case.root(), &LINE);
     let ran = support::ran(shelled(&unshare, &mount, &command), &role);
     eprintln!("{}", reads_of(&ran));
-    assert!(ran.status.success(), "{ran:?}");
-    fs::remove_dir(&disk).expect("the empty mount point is removed");
-    case.finish();
+    assert!(ran.status.success(), "{}", text(&ran));
+    case.finish_empty(DISK);
 }
 
 #[test]
@@ -518,15 +561,42 @@ fn a_full_disk_child_over_a_directory_that_is_no_mount_fails_ahead_of_its_first_
     let case = Case::new("serve-disk-unmounted");
     let disk = case.root().join(DISK);
     fs::create_dir(&disk).expect("the directory that stands in for the mount");
-    let role = "full disk records";
-    let ran = support::ran(support::rerun("child", role, case.root(), &LINE), role);
+    let ran = support::spawn("child", "full disk records", case.root(), &LINE);
     let err = String::from_utf8_lossy(&ran.stderr);
-    assert!(!ran.status.success(), "{ran:?}");
+    assert!(!ran.status.success(), "{}", text(&ran));
     let named = format!("{} is no mount of its own", disk.display());
     assert!(err.contains(&named), "{err}");
-    let written = fs::read_dir(&disk).expect("a listing").count();
-    assert_eq!(written, 0, "the child wrote nothing under the directory");
-    fs::remove_dir(&disk).expect("the empty directory is removed");
+    case.finish_empty(DISK);
+}
+
+#[test]
+fn a_case_root_that_holds_more_than_its_mount_point_keeps_its_contents() {
+    let case = Case::new("serve-disk-sentinel");
+    let root = case.root().to_path_buf();
+    fs::create_dir(root.join(DISK)).expect("the mount's directory");
+    let sentinel = root.join("sentinel");
+    fs::write(&sentinel, b"kept").expect("a sentinel");
+    let refused = std::panic::catch_unwind(AssertUnwindSafe(|| case.finish_empty(DISK)));
+    assert!(
+        refused.is_err(),
+        "the removal refuses a root that holds a sentinel"
+    );
+    assert_eq!(fs::read(&sentinel).expect("the sentinel stands"), b"kept");
+    fs::remove_file(&sentinel).expect("the sentinel is removed");
+    fs::remove_dir(&root).expect("the case's directory is removed");
+}
+
+#[test]
+fn the_filler_stops_at_its_cap_and_removes_its_file_where_no_file_system_fills() {
+    let case = Case::new("serve-filler-cap");
+    let filler = case.root().join("filler");
+    let cap = 2 * 64 * 1024;
+    let stopped = std::panic::catch_unwind(|| filled(&filler, cap));
+    let stopped = stopped.expect_err("the filler meets no full file system");
+    let message = stopped.downcast_ref::<String>().expect("a panic message");
+    let named = format!("the filler wrote {}", cap + 1);
+    assert!(message.starts_with(&named), "{message}");
+    assert!(!filler.exists(), "the filler is removed");
     case.finish();
 }
 
@@ -555,12 +625,12 @@ fn a_full_disk_leg_with_no_mount_program_fails_unless_the_variable_lists_its_key
     let arm = format!("{RECORDS_ON_DISK}: no private memory file system mounts for this user");
     let refused = rerun(None);
     let err = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!refused.status.success(), "{}", text(&refused));
     let named = format!("TOD_SERVE_WAIVED_ARMS does not list the key full-disk: {arm}");
     assert!(err.contains(&named), "{err}");
     let waived = rerun(Some("full-disk"));
     let err = String::from_utf8_lossy(&waived.stderr);
-    assert!(waived.status.success(), "{waived:?}");
+    assert!(waived.status.success(), "{}", text(&waived));
     let passed = format!("passed over: {arm}");
     assert!(err.lines().any(|line| line == passed), "{err}");
     case.finish();

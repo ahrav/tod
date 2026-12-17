@@ -70,7 +70,10 @@ change's head, on aarch64 Linux 6.18, each leg passed 20 runs of 20:
 - The spool under a file size limit: three arrivals of one 126,976-byte payload through a producer's handle that
   the case keeps open, so that the spool's log stood at 432,632 bytes and the limit at 845 blocks (432,640
   bytes). The first host read the spool dead and nothing of the two stores; the chunk's three events stood and
-  the spool's acknowledged position stood behind its last.
+  the spool's acknowledged position stood behind its last. The case reads the positions and the three pending
+  deliveries through the kept handle, closes it in its own process with no limit, where that close can fold the
+  log into `spool.db`, and opens the record store to read the three events and the source's cursor at the last
+  position, all ahead of the host that follows.
 - The record store on a full memory file system of 4,096 KiB: two arrivals of the empty payload, which the blob
   store holds since the registration. The first host read the record store's fault, `Full` with the code 13,
   alone.
@@ -87,14 +90,18 @@ key, and on a host whose shell sets no limit of the asked length fail by their o
 Each leg asserts the read it names. The cases make and remove their directories through
 `support::Case` as the cases of `216-the-service-s-cases-remove-their-case-directory-whole.md` do, and run each
 child of the test binary under `support::Child`. The legs on a full file system mount at `disk` of the case's
-directory inside the child's own mount namespace, which ends with the child, and remove `disk` by
-`fs::remove_dir` ahead of `Case::finish`, so the case fails where `disk` still holds a mount or a file.
+directory inside the child's own mount namespace, which ends with the child. Their stop point removes the filler
+at the first step whose reads name a failure, ahead of the loop's read of the faults, so the write of
+`unhealthy`, the first host's closes and the host that follows run with room. The case then removes `disk` and
+its own directory through `Case::finish_empty`, whose `fs::remove_dir` fails where `disk` holds a file or a
+mount of the case's own mount namespace.
 
 ## Timing and the deployment
 
 The loop takes no further step behind a failed write of its own: it reads the three handles behind that step,
 behind at most one raising of the alerts and the stop point. A handle that fails on another thread is found
-behind the loop's wait, at most one idle period of 5,000 ms later. A command or a request of another process
+behind the loop's wait, at most one idle period of 5,000 ms later where the host's wait keeps the period it is
+asked for. A command or a request of another process
 inside that window reads the stores' committed state through handles of its own, and the health file reads
 `healthy` until the loop's read. The first host's exit is the deployment's retry (H3 of #209): each exit costs
 one restart of the unit. In each leg the refusal had ended when the host that follows started, and that host
@@ -112,7 +119,11 @@ opened the root and settled the outstanding work, as a kill's successor does und
 - A failed write of the sink, which the first deployment's runs never make.
 - A cause of a dead spool handle that a new handle meets again, such as a stored delivery with no source row:
   each start that follows ends at status 1 behind the first step whose read meets it, so the outstanding work
-  stays unsettled across the unit's restarts, whose delay and limit are the deploying ticket's, #223.
+  stays unsettled across the unit's restarts, whose delay and limit are the deploying ticket's, #223. That step's
+  `seek` runs `take_in` and then `claim`, so a start can grant a stored task a lease and commit no step of it; once
+  the earlier lease has passed, each such grant raises the task's `grants_since_step`, and a task at
+  `RESTART_BOUND`, 8, stays refused by `claim` after the cause is repaired, since only a committed step sets the
+  count back to 0.
 - A short write of the record store's close checkpoint at the first host's exit, or of its automatic checkpoint,
   under a file size limit or on a full device, can cut a last page of `store.db`: `check_length` then answers
   `Damaged` for every later `open`, as limit 10 of `277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`
