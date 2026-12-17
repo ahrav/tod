@@ -1615,3 +1615,53 @@ fn two_workers_under_a_blob_lock_take_one_grant_a_lease_term_between_them() {
     assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
     assert_eq!(held.tasks[0].fencing_token.get(), u64::from(RESTART_BOUND));
 }
+
+/// `stood` tasks at the restart bound behind a runner that answers `Unavailable` through eight rounds, then
+/// four arrivals and `waits` rounds with no fault. The answer counts the claims of that second loop by the wait
+/// they follow.
+fn arrivals_behind_stood_tasks(stood: usize, waits: usize) -> (BTreeMap<usize, usize>, Row) {
+    let ids: Vec<String> = (0..stood).map(|n| format!("t{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (case, clock) = set_up("serve-stand-behind", &ids);
+    let mut course = Course::of(Shape::Submit(Answer::Unavailable), RESTART_BOUND as usize);
+    course.calm = 1;
+    assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
+    let held = Held::read(&case.layout(), &clock);
+    assert_eq!(held.at_bound(), stood, "each task stands at the bound");
+    support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
+    let row = measured(&case, &clock, Course::quiet(waits, Box::new(|_| {})));
+    let mut by_wait: BTreeMap<usize, usize> = BTreeMap::new();
+    for wait in row.claims() {
+        *by_wait.entry(wait).or_default() += 1;
+    }
+    let count = passes(&row.steps);
+    eprintln!(
+        "stand: {stood} tasks at the bound, then four arrivals and {waits} rounds: claims by wait \
+         {by_wait:?}; started {}, finished {}, idle {}; at the bound {}, done {}",
+        count.started,
+        count.finished,
+        count.idle,
+        row.held.at_bound(),
+        row.held.done(),
+    );
+    case.finish();
+    (by_wait, row)
+}
+
+#[test]
+fn a_page_of_tasks_at_the_bound_holds_each_later_claim_one_idle_wait_a_page() {
+    let page = tod::serve::run::PAGE.get();
+    let (claims, row) = arrivals_behind_stood_tasks(page - 1, 4);
+    assert_eq!(claims, BTreeMap::from([(0, 4)]), "below a page, one round");
+    assert_eq!((row.held.at_bound(), row.held.done()), (page - 1, 4));
+
+    let (claims, row) = arrivals_behind_stood_tasks(page, 8);
+    let expected = BTreeMap::from([(1, 1), (2, 1), (3, 1), (4, 1)]);
+    assert_eq!(claims, expected, "one page, one claim a wait");
+    assert_eq!((row.held.at_bound(), row.held.done()), (page, 4));
+
+    let (claims, row) = arrivals_behind_stood_tasks(2 * page, 12);
+    let expected = BTreeMap::from([(2, 1), (4, 1), (6, 1), (8, 1)]);
+    assert_eq!(claims, expected, "two pages, one claim in two waits");
+    assert_eq!((row.held.at_bound(), row.held.done()), (2 * page, 4));
+}
