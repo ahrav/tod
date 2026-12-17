@@ -243,8 +243,9 @@ instance of a task at each read, since the rule reads a missing instance as a lo
 lasts. A second call by the run beside an open first wait, which stays refused at the finish. The walk's period as
 a setting. A cancel of a call whose accepted id's job is gone beside a second instance of the same limit. Three
 orders that need a change of `run_tool`, the relay or the pause: a `run_tool` whose cancel behind a refused or
-unavailable submit spends its attempts answers `Contended` with its wait `Open`, the relay answers the run `Busy`,
-and a run that calls again gets a second job beside the first call's repeat; a repeat and `run_tool`'s cancel of
+unavailable submit spends its attempts answers `Contended` with its wait `Open` behind the wait's commit, the relay
+answers the run `Busy`, and a run that then retries starts a second job beside the first call's repeat, which needs
+eight foreign commits on the task's or the wait's row inside one cancel, and one worker on a root makes none; a repeat and `run_tool`'s cancel of
 the same call hold no order on the wait row; and the walk reads no pause, as `run_tool` reads none under a held
 lease (`82-either-worker-entry-point-requires-pause-enforcement.md`, `215-claim-refuses-under-the-store-s-pause.md`),
 so under the store's pause it still submits a stored call again and cancels a lost call's wait, and `claim` refuses
