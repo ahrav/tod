@@ -658,6 +658,10 @@ impl Child {
         drop(self.process.stdin.take());
     }
 
+    pub fn expire_in(&mut self, left: Duration) {
+        self.end = Instant::now() + left;
+    }
+
     pub fn feed(&mut self, input: &[u8]) {
         self.write_input(input)
             .unwrap_or_else(|stopped| panic!("{}", stopped.why));
@@ -1074,7 +1078,9 @@ pub fn refused(answer: &[u8]) -> bool {
 
 pub fn started(line: &str) -> Option<std::net::SocketAddr> {
     let at = line.find(tod::serve::STARTED)?;
-    line[at + tod::serve::STARTED.len()..].trim().parse().ok()
+    let address = line[at + tod::serve::STARTED.len()..].strip_prefix(' ')?;
+    let parsed: std::net::SocketAddr = address.parse().ok()?;
+    (address == parsed.to_string()).then_some(parsed)
 }
 
 pub struct Up(Child);

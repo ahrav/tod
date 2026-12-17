@@ -139,14 +139,19 @@ fn child() {
         }
         "stacks" => {
             println!("@fit {}", fitting());
-            let stops = support::stops(|stop| {
-                if let Stop::Written(status) = stop {
+            let stepped = std::sync::atomic::AtomicBool::new(false);
+            let stops = support::stops(move |stop| match stop {
+                Stop::Written(status) => {
                     let reason = match status {
                         Status::Unhealthy(reason) => reason.word(),
                         Status::Starting | Status::Healthy => "none",
                     };
                     println!("@written {} {reason}", status.word());
                 }
+                Stop::Stepped(_) if !stepped.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+                    println!("@stepped");
+                }
+                _ => {}
             });
             (dir.clone(), stops)
         }
@@ -386,11 +391,15 @@ mod sv_02_args_refused_line {
         let output = support::spawn("child", CHILD, case.root(), &words);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8_lossy(&output.stdout);
-        let started = out
+        let started: Vec<&str> = out
             .lines()
-            .filter(|line| support::started(line).is_some())
-            .count();
-        assert_eq!(started, 1, "the start line, once: {out}");
+            .filter(|line| line.contains(tod::serve::STARTED))
+            .collect();
+        assert_eq!(started.len(), 1, "the start line, once: {out}");
+        assert_eq!(out.matches(tod::serve::STARTED).count(), 1, "{out}");
+        let address = support::started(started[0]).expect("the start line's address");
+        let line = format!("{} {address}\n", tod::serve::STARTED);
+        assert_eq!(out.matches(&line).count(), 1, "the line's exact end: {out}");
         let streams = [output.stdout, output.stderr].concat();
         let found = |bytes: &[u8]| {
             bytes
@@ -2618,7 +2627,15 @@ mod sv_27_the_start_line_follows_the_settled_start {
             .lines()
             .filter_map(|line| match line.split_once('@') {
                 Some((_, mark)) => Some(format!("@{mark}")),
-                None => support::started(line).map(|_| tod::serve::STARTED.to_owned()),
+                None => line.contains(tod::serve::STARTED).then(|| {
+                    let address = support::started(line).map(|address| address.to_string());
+                    let whole = format!("{} {}", tod::serve::STARTED, address.unwrap_or_default());
+                    if line == whole {
+                        tod::serve::STARTED.to_owned()
+                    } else {
+                        line.to_owned()
+                    }
+                }),
             })
             .collect();
         assert_eq!(
@@ -3068,6 +3085,37 @@ mod the_guard_of_a_test_child {
         assert_eq!(stopped.status.signal(), Some(9));
         assert!(!support::signal(pid, 0), "the guard reaps the child");
     }
+
+    #[test]
+    fn a_write_that_is_pending_when_a_live_deadline_expires_stops_at_the_deadline() {
+        let (reader, release) = std::io::pipe().expect("a separate control pipe");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read first; echo \"@read $first\"; read hold <&2"])
+            .stderr(reader)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = Child::start(command, "stop reading");
+        let pid = child.id();
+        child.feed(b"taken\n");
+        assert_eq!(child.line(OUT, "@read "), "@read taken");
+        let (send, recv) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            child.expire_in(Duration::from_millis(500));
+            let _ = send.send(child.write_input(&vec![b'x'; 4 * 1024 * 1024]));
+        });
+        let stopped = recv.recv_timeout(support::DEADLINE);
+        drop(release);
+        writer
+            .join()
+            .expect("the writer ends when the control pipe closes");
+        let stopped = stopped
+            .expect("the guard responded")
+            .expect_err("the write must time out");
+        assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+        assert_eq!(stopped.status.signal(), Some(9));
+        assert!(!support::signal(pid, 0), "the guard reaps the child");
+    }
 }
 
 fn line_with<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
@@ -3153,6 +3201,7 @@ mod sv_27_the_listeners_rows {
                 "fit 9",
                 "written starting none",
                 "written unhealthy gate",
+                "stepped",
                 "released 9"
             ],
             "{out}"
@@ -3346,10 +3395,35 @@ mod ep_14_no_request_text_and_no_key {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    fn base64(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let digit = |word: u32, at: u32| char::from(DIGITS[(word >> (18 - 6 * at) & 63) as usize]);
+        let (groups, _) = bytes.as_chunks::<3>();
+        let words = groups
+            .iter()
+            .map(|[a, b, c]| u32::from_be_bytes([0, *a, *b, *c]));
+        words
+            .flat_map(|word| (0..4).map(move |at| digit(word, at)))
+            .collect()
+    }
+
+    fn spellings(marker: &[u8]) -> Vec<Vec<u8>> {
+        let mut spellings = vec![marker.to_vec(), hex(marker).into_bytes()];
+        spellings.push(hex(marker).to_ascii_uppercase().into_bytes());
+        for lead in 0..3 {
+            let led = [&[0_u8; 2][..lead], marker].concat();
+            let text = base64(&led[..led.len() / 3 * 3]);
+            spellings.push(text.as_bytes()[4 * lead.min(1)..].to_vec());
+        }
+        spellings
+    }
+
     fn needles(key_pem: &str) -> Vec<Vec<u8>> {
         let der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("the key");
         let der = der.secret_der().to_vec();
-        let mut needles = vec![MARKER.as_bytes().to_vec(), der.clone()];
+        let mut needles = spellings(MARKER.as_bytes());
+        needles.push(der.clone());
         needles.push(hex(&der).into_bytes());
         needles.push(hex(&der).to_ascii_uppercase().into_bytes());
         let body = key_pem.lines().filter(|line| !line.starts_with("-----"));
@@ -3502,6 +3576,21 @@ mod ep_14_no_request_text_and_no_key {
             found(line.as_bytes(), &searched),
             "the control: the key's base64 is found"
         );
+        for lead in 0..3 {
+            let note = format!("{}{MARKER}\r\n\r\n", "x".repeat(lead));
+            let shown = hex(note.as_bytes());
+            for shown in [shown.to_ascii_uppercase(), shown] {
+                assert!(
+                    found(shown.as_bytes(), &searched),
+                    "the control: the marker's hexadecimal digits are found"
+                );
+            }
+            let encoded = base64(&note.as_bytes()[..note.len() / 3 * 3]);
+            assert!(
+                found(encoded.as_bytes(), &searched),
+                "the control: the marker's base64 is found behind {lead} bytes"
+            );
+        }
         refused_key.finish();
         case.finish();
     }
