@@ -10255,11 +10255,11 @@ fn the_size_check_runs_in_no_view_of_the_spool_file() {
     let mut case = case("size-check-direct");
     let (dir, created) = spool(&mut case);
     drop(created);
+    let handle = IntakeSpool::open(&dir).expect("open");
     let edit = other(&dir, Duration::ZERO);
     edit.execute_batch("CREATE VIEW sized AS SELECT spool_check_size(1, 1, 0, 0, 0, 0, 0) AS fits")
         .expect("store a view that calls the size check");
     drop(edit);
-    let handle = IntakeSpool::open(&dir).expect("open");
     {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");
