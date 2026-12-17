@@ -469,14 +469,12 @@ impl IntakeSpool {
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
                         let log = sidecar(&path, "-wal");
-                        let stood = optional_metadata(&log)?;
-                        if let Some(found) = &stood {
-                            repair(&log, found, user)?;
-                        }
-                        let owed = if stood.is_some() {
-                            Owed::Stood
-                        } else {
-                            Owed::Made
+                        let owed = match optional_metadata(&log)? {
+                            Some(found) => {
+                                repair(&log, &found, user)?;
+                                Owed::Stood
+                            }
+                            None => Owed::Made,
                         };
                         let kept = kept(&connect, &path, user)?;
                         return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);

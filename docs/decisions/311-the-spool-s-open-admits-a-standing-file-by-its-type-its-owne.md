@@ -45,8 +45,9 @@ kept connection's own run of the entries' read judges what stands at the name. A
 metadata". The repair opens no descriptor on the log, changes no length and removes no name. It runs while the
 directory's lock is held exclusively, so no other handle of the spool lives, and the file held no byte at either
 read, so it holds no frame; a log that holds bytes is never changed, whatever its mode. A change of mode by path
-changes nothing for a descriptor that is open, and 0600 is the mode that `create` gives the spool's files and that
-the engine gives an empty log it has opened. An open under the shared lock runs no repair, since beside a live
+changes nothing for a descriptor that is open, and 0600 is the mode that `create` gives the spool's files; the
+engine gives an empty log that it opens the low nine bits of the main file's mode, which are 0600 for a spool that
+`create` made. An open under the shared lock runs no repair, since beside a live
 handle the log is that handle's, and `create` runs none. The repair stands behind the passed check, so an open
 that the check refuses leaves the log's mode as found. The condition on the owner keeps the repair off a file of
 another owner, which the kept connection's entries' read then refuses.
@@ -121,7 +122,8 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
 3. An open under the shared lock repairs nothing: beside a live handle the log is that handle's. Such an open keeps
    the engine's answer: at a mode without the owner's read bit it fails at the check's step with the engine's code,
    and at 0400 it passes with a handle whose first append fails and closes that handle, while the first handle
-   still appends.
+   still appends. The engine itself gives an empty log that it can open the main file's mode, so such a log's mode
+   stands behind a joining open only where the engine cannot open it.
 4. The schema is compared as text. Two schemas that the engine reads alike and that differ in a space or in the
    case of a keyword differ for the comparison. Every spool that this crate created holds the layout's own text,
    so none is refused; a file on which another program ran `ANALYZE`, which adds tables of statistics, or renamed a
@@ -130,11 +132,19 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
    changed is judged by the landed checks of each call. Settings that are no row of the schema, a foreign-key
    setting or a journal mode other than the write-ahead log, are not judged. The limit bounds the rows the read
    returns; the engine still scans the schema table into its sort, so a file with many extra entries costs a scan
-   of them, whatever the count of deliveries.
+   of them, whatever the count of deliveries. A schema entry that the engine cannot load, such as a cell past the
+   connection's row limit of 4,194,304 bytes or a text it cannot parse, answers `Failed` at the check's step with
+   the engine's code and not `Schema`, and an open under the shared lock tries that answer again until the busy
+   timeout has passed.
 6. A second name is counted, not found: the refusal names no path of the other name, and the operator finds it by
    the inode number.
 7. A file's owner is read from its metadata by name. Where the spool's directory stands behind a mount that maps
-   owners, the check judges the owner as that view shows it.
+   owners, the check judges the owner as that view shows it. In a user namespace that maps neither this process's
+   user nor the file's owner, both read as the kernel's overflow user, and the check passes the file; the engine's
+   own access then rests on the process's real user.
+8. The repair's change of mode is a change by path, which follows a symbolic link that stands at the log's name
+   after the second read. The caller keeps the directory and its entries as they are for the span of the call, as
+   for limit 2, and no other writer of the spool's directory stands beside an open.
 
 **The cases.** Ten unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
 starts its own test binary again through `unshare --user --map-root-user --mount`; the child binds `/etc/passwd`
