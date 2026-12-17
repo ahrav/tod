@@ -54,7 +54,8 @@
 //! before the rename. A failed sync of the root after the rename is a failed restore: it leaves a marker
 //! that `open` accepts, and a power loss can erase the rename, so a destination whose last root sync failed
 //! is not used. Every sync must succeed before `open`, `adopt` or any other program opens a restored file:
-//! the first put of a handle syncs the root and the log alone, and a
+//! the first put of a handle syncs the root and the log, and the compartment's file only where `empty`
+//! copies frames into it, and a
 //! repeat acknowledges a row it finds in the file with no sync of that file. The syncs belong to
 //! [`Durability::Full`] alone.
 //!
@@ -65,8 +66,9 @@
 //! place, so they observe neither condition.
 //! The promise holds for an adopted connection on a private cache and the engine's default file system,
 //! and, beyond those conditions, with four limits. Where an earlier sync of a compartment's log failed,
-//! the kernel can have marked the log's pages clean, and the sync before a handle's first put then covers
-//! nothing. A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
+//! the kernel can have marked the log's pages clean. When `held` is true on a handle's first put, `rewrite`
+//! writes the same bytes to mark those pages dirty again and syncs the log before `empty` copies a frame.
+//! A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
 //! or because another connection committed while it ran, advances the log's backfill mark with no sync of
 //! the compartment's file. Where writeback of that pass's pages then failed, as a later failed sync of the
 //! file reports, the kernel can have marked them clean: a later checkpoint copies only the frames past
@@ -76,7 +78,7 @@
 //! takes a connection configured and unused. The promise also needs every connection that writes or
 //! checkpoints a compartment's file to run at the store's `synchronous` level: a peer that no handle holds,
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that
-//! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
+//! admission found beside no log or an empty one and that only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers.
 //! A checkpoint that reports a failed file sync fails the put and quarantines the handle. On an adopted
 //! connection, the caller's progress handler can mask that failure with `SQLITE_INTERRUPT`. The handle then
@@ -141,6 +143,7 @@
 //! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
+//! Before the first-use checkpoint, `rewrite` quarantines the handle if a log read, write, or sync fails.
 //! At a log of `LOG_BOUND` bytes or more, `Pass::Held` and engine errors of class `ErrorClass::Busy` from the put's `TRUNCATE` checkpoint return `PortErrorKind::Unavailable` and leave the handle usable.
 //! `failed` quarantines the handle with `PortErrorKind::Unavailable` for all other engine errors of that checkpoint.
 //! When `copied` returns an error, `failed` quarantines the handle with `PortErrorKind::OutcomeUnknown` and
@@ -239,6 +242,8 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
+    /// Under `Durability::Full`, `close` holds the deferred checkpoint-on-close setting when admission finds a
+    /// nonempty WAL.
     close: Option<bool>,
 }
 

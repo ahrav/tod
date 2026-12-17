@@ -273,6 +273,9 @@ const fn busy(step: &'static str) -> Fault {
     }
 }
 
+/// A write of the same bytes marks the log's pages dirty, so the sync writes the pages that an earlier failed
+/// sync left clean. The write lock keeps a writer or a peer's checkpoint from starting the log again under the
+/// write.
 fn rewrite(
     connection: &Connection,
     log: &File,
