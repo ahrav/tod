@@ -478,9 +478,12 @@ pub const ERR: usize = 1;
 enum Piped {
     Bytes(usize, Vec<u8>),
     End(usize),
-    Over(usize),
-    Failed(usize, ErrorKind),
+    Over(usize, Held),
+    Failed(usize, ErrorKind, Held),
 }
+
+/// `Held` keeps the pipe's read end open until `self.stop` returns.
+type Held = Box<dyn Send>;
 
 #[derive(Default)]
 struct Pipe {
@@ -537,22 +540,27 @@ impl Child {
         let events = self.sender.clone();
         std::thread::spawn(move || {
             let (mut left, mut chunk) = (bound, [0_u8; 4096]);
-            loop {
+            let over = loop {
                 let event = match stream.read(&mut chunk) {
                     Ok(0) => Piped::End(at),
-                    Ok(count) if count > left => Piped::Over(at),
+                    Ok(count) if count > left => break None,
                     Ok(count) => {
                         left -= count;
                         Piped::Bytes(at, chunk[..count].to_vec())
                     }
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => Piped::Failed(at, error.kind()),
+                    Err(error) => break Some(error.kind()),
                 };
                 let more = matches!(event, Piped::Bytes(..));
                 if events.send(event).is_err() || !more {
                     return;
                 }
-            }
+            };
+            let held: Held = Box::new(stream);
+            let _ = events.send(match over {
+                None => Piped::Over(at, held),
+                Some(kind) => Piped::Failed(at, kind, held),
+            });
         });
     }
 
@@ -572,11 +580,15 @@ impl Child {
         match self.events.recv_timeout(left) {
             Ok(Piped::Bytes(at, bytes)) => self.pipes[at].bytes.extend(bytes),
             Ok(Piped::End(at)) => self.pipes[at].open = false,
-            Ok(Piped::Over(at)) => {
-                return Err(self.stop(&format!("wrote past the bound of pipe {at}")));
+            Ok(Piped::Over(at, held)) => {
+                let stopped = self.stop(&format!("wrote past the bound of pipe {at}"));
+                drop(held);
+                return Err(stopped);
             }
-            Ok(Piped::Failed(at, kind)) => {
-                return Err(self.stop(&format!("left pipe {at} unread: {kind}")));
+            Ok(Piped::Failed(at, kind, held)) => {
+                let stopped = self.stop(&format!("left pipe {at} unread: {kind}"));
+                drop(held);
+                return Err(stopped);
             }
             Err(_) => return Err(self.stop("ran past its deadline")),
         }
@@ -607,6 +619,10 @@ impl Child {
     pub fn line(&mut self, at: usize, token: &str) -> String {
         let line = self.read_line(at, token);
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
+    }
+
+    pub fn id(&self) -> u32 {
+        self.process.id()
     }
 
     pub fn signal(&self, number: i32) -> bool {
