@@ -1,8 +1,8 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,9 @@ pub const BODY: Duration = Duration::from_secs(30);
 /// The deadline of the answer's write, counted from the worker's accept.
 pub const ANSWER: Duration = Duration::from_secs(40);
 
-/// After a failed accept, the worker waits `PAUSE` before retrying. The delay limits retries while the
-/// descriptor table is full.
+/// `Listener::bind` sets `PAUSE` as the receive timeout of the listening socket, so on Linux an idle `accept`
+/// returns after `PAUSE` and `work` reads the stop flag. After an `accept` that fails for another cause, `work`
+/// sleeps `PAUSE` before its next `accept`, which limits retries while the descriptor table is full.
 pub const PAUSE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +168,9 @@ impl Listener {
         };
         let failed = |error: io::Error| ListenerError::Bind(error.kind());
         let socket = TcpListener::bind((host, port)).map_err(failed)?;
+        let socket = TcpStream::from(OwnedFd::from(socket));
+        socket.set_read_timeout(Some(PAUSE)).map_err(failed)?;
+        let socket = TcpListener::from(OwnedFd::from(socket));
         let address = socket.local_addr().map_err(failed)?;
         Ok(Bound {
             listener: self,
@@ -268,36 +272,38 @@ impl Bound {
     ///
     /// # Errors
     ///
-    /// Each worker waits at the start latch before its first accept, and `serve_on` releases the latch once
-    /// every worker has spawned. If a worker fails to spawn, `serve_on` cancels the latch, joins the workers
-    /// already started, which end at the latch, and returns [`ListenerError::Spawn`].
+    /// `serve_on` holds the lock of `Shared::stop` while it spawns, so each worker waits in `Shared::stop`
+    /// before its first `accept`. If a worker fails to spawn, `serve_on` sets the flag to `true`, the workers
+    /// already started exit `work` at the first stop check, dropping the `Serving` joins them, and `serve_on`
+    /// returns [`ListenerError::Spawn`].
     pub fn serve_on(self, handler: Handler, clock: WorkerClock) -> Result<Serving, ListenerError> {
         let shared = Arc::new(Shared {
             bound: self,
             handler,
-            stop: AtomicBool::new(false),
+            stop: Mutex::new(false),
             clock,
-            started: OnceLock::new(),
         });
         let mut serving = Serving {
             shared,
             workers: Vec::with_capacity(WORKERS),
         };
+        let mut stop = serving.shared.stop();
         for _ in 0..WORKERS {
             let shared = Arc::clone(&serving.shared);
             let worker = thread::Builder::new().spawn(move || work(&shared));
+            *stop = worker.is_err();
             let failed = |error: io::Error| ListenerError::Spawn(error.kind());
             serving.workers.push(worker.map_err(failed)?);
         }
-        let _ = serving.shared.started.set(true);
+        drop(stop);
         Ok(serving)
     }
 }
 
-/// Dropping a `Serving` sets the stop flag, attempts one wake connection for each worker with a one-second
-/// timeout each, and joins the workers if every attempt succeeds. If an attempt fails, the socket stays open
-/// until each idle worker's next accept returns. A `Serving` that drops before `serve_on` releases the start
-/// latch cancels the latch and joins its workers, which end at the latch.
+/// Dropping a `Serving` sets the stop flag to `true` and joins every worker. An idle worker returns when its
+/// `accept` ends at the socket's receive timeout of `PAUSE`. A worker inside `Listener::connection` returns
+/// when that call returns, under the connection's own deadlines. The listening socket closes when the last
+/// worker has returned and the `Serving` is dropped.
 #[must_use = "dropping the `Serving` stops its workers"]
 pub struct Serving {
     shared: Arc<Shared>,
@@ -306,15 +312,9 @@ pub struct Serving {
 
 impl Drop for Serving {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        let cancelled = self.shared.started.set(false).is_ok();
-        let address = self.shared.bound.address;
-        let wake = || TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
-        let woken = self.workers.iter().filter(|_| cancelled || wake()).count();
-        if woken == self.workers.len() {
-            for worker in self.workers.drain(..) {
-                let _ = worker.join();
-            }
+        *self.shared.stop() = true;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -322,23 +322,30 @@ impl Drop for Serving {
 struct Shared {
     bound: Bound,
     handler: Handler,
-    stop: AtomicBool,
+    stop: Mutex<bool>,
     clock: WorkerClock,
-    /// `started` is the start latch. `serve_on` sets it to `true` once every worker has spawned, and a
-    /// `Serving` that drops before that sets it to `false`.
-    started: OnceLock<bool>,
 }
 
-/// `work` waits at the start latch before its first accept and returns at a cancelled latch.
+impl Shared {
+    fn stop(&self) -> MutexGuard<'_, bool> {
+        self.stop.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// `work` closes a connection that `accept` returns after the stop flag is set.
 fn work(shared: &Shared) {
-    while *shared.started.wait() && !shared.stop.load(Ordering::SeqCst) {
+    while !*shared.stop() {
         let accepted = shared.bound.socket.accept();
-        if shared.stop.load(Ordering::SeqCst) {
+        if *shared.stop() {
             return;
         }
-        let Ok((stream, _)) = accepted else {
-            thread::sleep(PAUSE);
-            continue;
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(error) if late(error.kind()) => continue,
+            Err(_) => {
+                thread::sleep(PAUSE);
+                continue;
+            }
         };
         let (listener, now) = (&shared.bound.listener, &*shared.clock);
         let serve = || listener.connection(stream, now(), now, &shared.handler);

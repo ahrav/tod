@@ -13,14 +13,15 @@ The seam below is the one the wired gate's and the endpoints' changes build on, 
   leaf and compare.
 - `Listener::bind(address, port)` binds in one call and answers a `Bound`; `Bound::serve(handler)` starts the
   eight workers in a second and answers a `Serving`, so the entry settles its start between the two. Where the
-  system refuses a thread, `serve` cancels the start latch, at which each worker waits before its first
-  accept, joins the workers already started and answers `ListenerError::Spawn`.
+  system refuses a thread, `serve` sets the workers' stop flag, behind whose lock each worker waits before its
+  first accept, joins the workers already started and answers `ListenerError::Spawn`.
   `Bound::serve_on(handler, clock)` starts them on a clock that its caller passes, from which each worker reads
   its accept time and its deadlines, so a case drives the workers' clock; `serve` passes the system's monotonic
   clock. A step of that clock takes effect at the worker's next read, write or flush: a socket call already in
   progress runs to the time left that the call took. `Serving` is `must_use`. A dropped `Serving` sets its
-  workers' stop flag, makes one wake connection for each worker, and joins the workers where every wake
-  connects.
+  workers' stop flag and joins the eight workers: an idle worker leaves when its accept ends at the listening
+  socket's receive timeout of `PAUSE`, a worker in service when its connection ends, and the port is free when
+  the drop returns.
 - The bind site admits `127/8`, `10/8`, `172.16/12` and `192.168/16` alone and answers
   `ListenerError::Address` for every other address, `0.0.0.0`, every IPv6 address and a public one among them.
   Where the gate is unwired it binds `127.0.0.1` at the given port whatever the address (R16), and a port of 0

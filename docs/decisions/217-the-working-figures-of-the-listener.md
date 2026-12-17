@@ -12,9 +12,10 @@ later decision file.
 - The deadline of the handshake and the head, `HEAD`: 10 s from the worker's accept.
 - The deadline of the body, `BODY`: 30 s from the worker's accept.
 - The deadline of the answer's write, `ANSWER`: 40 s from the worker's accept, 10 s past the body's deadline.
-- The pause after an accept that fails, `PAUSE`: 100 ms, so a lasting failure such as a full descriptor table
-  leaves the eight workers idle between tries.
-- The wake of a dropped `Serving`: one connection a worker, each under a connect timeout of 1 s.
+- The workers' pause, `PAUSE`: 100 ms. It is the receive timeout of the listening socket, so an idle accept
+  ends after it with no connection and the worker reads the stop flag: an idle worker wakes 10 times a second,
+  the eight 80 times. It is also the worker's wait after an accept that fails for another cause, so a lasting
+  failure such as a full descriptor table leaves the eight workers idle between tries.
 
 Each deadline is total: before each read, each write and each flush the listener reads its clock and, where the
 deadline has passed, ends the connection; otherwise it bounds the one call by the time left. No read or write
@@ -26,6 +27,23 @@ write, so the records of one flight leave in one call; the standard library's so
 `MSG_NOSIGNAL`, so a peer that has gone reads as an error and raises no `SIGPIPE`. The joined buffer holds the
 records that the library queued at once, at most one part of the answer and its framing. A head that completes
 at or past the head's deadline closes with no HTTP byte.
+
+The stop. A dropped `Serving` sets one stop flag and joins the eight workers. An idle worker leaves when its
+accept ends at the receive timeout, inside one `PAUSE`, the kernel's timer tick and the scheduler's delay, and a
+worker in service leaves when its connection ends under its own deadlines; the listening socket then closes, so
+the port is free when the drop returns. The stop makes no connection. Of the two forms that end an idle accept
+by the standard library alone, the receive timeout stands. `Listener::bind` sets it through the library's safe
+conversions between the listener, its owned descriptor and a stream, and on Linux `accept` then answers
+`WouldBlock` at the timeout; the stop's two cases hold this in a child whose descriptor table is full, with each
+idle worker seen in `accept` before the stop. Under it a connection that arrives is accepted at once, and a
+worker that goes from one connection to the next makes no added wakeup. The other form, a nonblocking listener
+whose workers sleep `PAUSE` between tries, makes the same 10 idle wakeups a second for each worker, and a worker
+that finds no connection behind the one it served sleeps one `PAUSE`, so a connection that arrives meanwhile
+waits up to one `PAUSE` for its accept. An accepted socket inherits the receive timeout on Linux; the listener
+sets a connection's timeouts before each read, write and flush, so the inherited value bounds no call. The start
+and the stop are one mechanism: the flag stands behind a lock that the start holds while it spawns, so each
+worker waits there before its first accept, and where the system refuses a worker the start sets the flag and
+joins the started workers, which leave before any accept.
 
 The limits that stand. Issue #209 states the first two in D7, its sender's rule states the reset of a refused
 body, and the catalog's LS-6 states the handler's panic; this change records the others from its build and its
@@ -52,14 +70,14 @@ reviews:
   carried past the head's end stay unparsed. Where a peer sent body bytes that the kernel still holds, the close
   reads as a reset, and such a peer can miss the refusal; the deployment's probes carry
   no body. A refused POST with a large body, from the front once the gate is wired, can meet the same reset.
-- A dropped `Serving` joins its workers once every wake connects, so its drop waits for each connection in
-  service: up to the answer's deadline at this head, 40 s from the worker's accept, since a refusal's write runs
-  under that deadline, and up to that deadline and the handler's time once a gate admits. Where a wake fails the
-  drop takes up to 8 s, one connect timeout a worker, and joins none; the socket then stays open until each idle
-  worker's next accept ends it, and a worker that finishes a connection reads the stop flag before it accepts
-  again. Each worker waits at a start latch before its first accept, so where the system refuses a worker at
-  the start, the start cancels the latch and joins the started workers before it answers, with no wake
-  connection.
+- A dropped `Serving` joins its eight workers, so its drop waits for each connection in service: up to the
+  answer's deadline at this head, 40 s from the worker's accept, since a refusal's write runs under that
+  deadline, and up to that deadline and the handler's time once a gate admits. A worker that finishes a
+  connection reads the stop flag before it accepts again, and a connection that a worker accepts after the flag
+  is set closes with no byte read.
+- The stop rests on an `accept` that ends at the socket's receive timeout, which Linux gives. On a system
+  whose `accept` ignores that timeout an idle worker stays in `accept` and the drop waits for it; the stop's
+  cases run on Linux on aarch64 and x86-64.
 - The workers keep no count of a failed accept or of a connection that closes before its head parses; the
   gate's two counts move only for a parsed request, so a listener whose workers silent peers hold and an idle
   listener read the same counts.
