@@ -1,0 +1,1075 @@
+//! `LD_PRELOAD` loads this library into a workload process, where it intercepts the C library's file and sync
+//! calls from the bundled SQLite engine and from Rust's `std`.
+//!
+//! The library numbers the `fsync` and `fdatasync` calls on tracked files and directories from 1 in each
+//! process. The call numbered by `SYNCFAULT_FAIL` sets `errno` to `EIO` and returns -1 before invoking the
+//! underlying sync. `sync.log` of the shadow directory holds one line for each call.
+//!
+//! The shadow directory named by `SYNCFAULT_SHADOW` holds the image a power loss leaves. The driver enrolls
+//! the root, and the library tracks each file created inside a tracked directory.
+//!
+//! - Data. Writes, truncations and allocations mark each affected system page dirty. A passed sync copies
+//!   the file's dirty pages into the file's durable copy and sets that copy's length. With `SYNCFAULT_DATA`
+//!   set to `drop`, a failed sync clears the file's dirty marks. With `keep`, the marks stay.
+//! - Names. Each create, link, unlink, rename, mkdir and rmdir in a tracked directory waits in
+//!   `pending.names`. With `SYNCFAULT_NAMES` set to `strict`, a passed sync of that directory makes them
+//!   durable. With `journal`, any passed sync makes every waiting name durable.
+//!
+//! `SYNCFAULT_SKIP` numbers a sync call that returns 0 and covers nothing: the kernel's sync is left out and
+//! the model keeps the file's dirty marks and the waiting names. `SYNCFAULT_CUT` numbers a sync call at which
+//! the process ends, ahead of the call with `SYNCFAULT_SIDE` set to `ahead` and behind it otherwise, so the
+//! shadow directory holds the image of a power loss at that instant.
+//!
+//! With `SYNCFAULT_BEFORE` and `SYNCFAULT_AFTER` set, those two programs run around sync call
+//! `SYNCFAULT_FAIL`, which then returns the kernel's own answer. With `SYNCFAULT_AROUND` set to `truncate`,
+//! they run around the first truncation of a main file behind sync call `SYNCFAULT_FAIL` instead: the
+//! truncation a checkpoint makes between its copy and its sync of the main file.
+//!
+//! The gate stops one thread inside one call. `hold.arm` of the shadow directory names a thread id and a
+//! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
+//! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. With
+//! `rewrite`, it stops ahead of its next `pwrite` to a log. The stopped thread removes `hold.arm`, writes
+//! `hold.reached` and goes on once `hold.release` stands.
+//!
+//! While the workload's step holds the word of `SYNCFAULT_QUIET`, sync calls run and are logged with the
+//! number 0 and take no fault, so a step whose count of sync calls varies from run to run leaves the later
+//! calls their numbers. A process that a workload starts logs its sync calls in `sync.child.log`.
+//!
+//! With `SYNCFAULT_EVENTS` set, the library numbers every write, truncation and sync of a tracked file from 1
+//! in each process, ahead of the call, and `events.log` of the shadow directory holds one line for each. The
+//! process ends ahead of the event numbered by `SYNCFAULT_CUT_EVENT`, so the shadow directory and the live
+//! files hold the two ends of what a power loss at that instant leaves.
+//!
+//! With `SYNCFAULT_KERNEL` set to `skip`, the library models a read that bypasses the page cache. An open
+//! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
+//! the file's dirty pages into the durable copy, as the kernel writes a range back ahead of a direct read,
+//! and then answers from the durable copy. A page that a failed sync left clean and unwritten therefore
+//! reads as the device holds it. With `SYNCFAULT_DIRECT` set to `cache`, such a read answers from the live
+//! file instead, as a file system does that serves a direct read from its page cache.
+//!
+//! The state lives in files, so a later process on the same shadow directory continues from it. The
+//! tracking covers `write`, `pwrite`, `ftruncate`, `fallocate` and `posix_fallocate`. A bookkeeping error
+//! aborts the process with its message.
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::Cell;
+use std::ffi::{CStr, OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use libc::{c_char, c_int, c_uint, c_void, mode_t, off_t, size_t, ssize_t};
+
+struct Config {
+    shadow: PathBuf,
+    /// The number of the sync call that fails; 0 fails none.
+    fail: usize,
+    /// When `drop` is true, a failed file sync clears the file's dirty marks.
+    drop: bool,
+    /// When `journal` is true, any passed sync makes every waiting name durable.
+    journal: bool,
+    /// The file the workload writes its current step into.
+    step: Option<PathBuf>,
+    /// When `crash` is true, the process exits inside the failed sync call.
+    crash: bool,
+    kernel: bool,
+    rest: bool,
+    /// The number of the sync call that is left out; 0 leaves none out.
+    skip: usize,
+    /// The number of the sync call at which the process ends; 0 ends at none.
+    cut: usize,
+    /// When `ahead` is true, the process ends before call `cut` runs.
+    ahead: bool,
+    /// When `events` is true, every write, truncation and sync of a tracked file is numbered and logged.
+    events: bool,
+    /// The number of the event ahead of which the process ends; 0 ends at none.
+    cut_event: usize,
+    /// While the workload's step holds this word, sync calls take no number and no fault.
+    quiet: Option<String>,
+    /// When `cached` is true, a read through a descriptor opened with `O_DIRECT` answers from the live file.
+    cached: bool,
+    /// The log of this process's sync calls: `sync.child.log` for a process that a workload started.
+    log: &'static str,
+    /// When set, `around` disables failure injection. Its programs bracket call `fail`, which returns the
+    /// kernel's result when `kernel` is true and 0 otherwise.
+    around: Option<(PathBuf, PathBuf)>,
+    /// When `truncation` is true, the programs of `around` bracket the first truncation of a main file
+    /// behind call `fail`, and no sync call.
+    truncation: bool,
+    page: u64,
+}
+
+static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
+static LOCK: Mutex<()> = Mutex::new(());
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+/// The descriptors this process opened with `O_DIRECT` on tracked files, each with its file's identity.
+static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
+static EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// While `BUSY` is true, this thread forwards bookkeeping calls to the next symbol definition.
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn load() -> Option<Config> {
+    let shadow = PathBuf::from(std::env::var_os("SYNCFAULT_SHADOW")?);
+    let text = |name: &str| std::env::var(name).unwrap_or_default();
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(Config {
+        shadow,
+        fail: text("SYNCFAULT_FAIL").parse().unwrap_or(0),
+        drop: text("SYNCFAULT_DATA") != "keep",
+        journal: text("SYNCFAULT_NAMES") == "journal",
+        step: std::env::var_os("SYNCFAULT_STEP").map(PathBuf::from),
+        crash: text("SYNCFAULT_EXIT") == "crash",
+        kernel: text("SYNCFAULT_KERNEL") != "skip",
+        rest: text("SYNCFAULT_SHAPE") == "rest",
+        truncation: text("SYNCFAULT_AROUND") == "truncate",
+        skip: text("SYNCFAULT_SKIP").parse().unwrap_or(0),
+        cut: text("SYNCFAULT_CUT").parse().unwrap_or(0),
+        ahead: text("SYNCFAULT_SIDE") == "ahead",
+        events: !text("SYNCFAULT_EVENTS").is_empty(),
+        cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
+        quiet: Some(text("SYNCFAULT_QUIET")).filter(|word| !word.is_empty()),
+        cached: text("SYNCFAULT_DIRECT") == "cache",
+        log: if text("SYNCFAULT_ROLE") == "child" {
+            "sync.child.log"
+        } else {
+            "sync.log"
+        },
+        around: std::env::var_os("SYNCFAULT_BEFORE")
+            .zip(std::env::var_os("SYNCFAULT_AFTER"))
+            .map(|(before, after)| (PathBuf::from(before), PathBuf::from(after))),
+        page: u64::try_from(page)
+            .ok()
+            .filter(|&page| page > 0)
+            .unwrap_or(4096),
+    })
+}
+
+/// Runs `body` as bookkeeping, one call at a time. Returns `None` where `SYNCFAULT_SHADOW` is unset or the
+/// call came from the bookkeeping itself.
+fn track<T>(body: impl FnOnce(&Config) -> T) -> Option<T> {
+    if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+        return None;
+    }
+    let out = CONFIG.get_or_init(load).as_ref().map(|config| {
+        let _held = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        body(config)
+    });
+    let _ = BUSY.try_with(|busy| busy.set(false));
+    out
+}
+
+/// The resolver looks up the next definition of an interposed symbol.
+macro_rules! real {
+    ($name:literal, $ty:ty) => {{
+        static REAL: OnceLock<usize> = OnceLock::new();
+        let address = *REAL.get_or_init(|| {
+            let found =
+                unsafe { libc::dlsym(libc::RTLD_NEXT, concat!($name, "\0").as_ptr().cast()) };
+            assert!(!found.is_null(), concat!("the C library defines ", $name));
+            found as usize
+        });
+        unsafe { std::mem::transmute::<usize, $ty>(address) }
+    }};
+}
+
+fn fatal<T, E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> T + '_ {
+    move |error| panic!("syncfault: {what}: {error}")
+}
+
+fn identity(fd: c_int) -> Option<(u64, u64, bool)> {
+    let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, found.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let found = unsafe { found.assume_init() };
+    let kind = found.st_mode & libc::S_IFMT;
+    if kind != libc::S_IFREG && kind != libc::S_IFDIR {
+        return None;
+    }
+    Some((found.st_dev, found.st_ino, kind == libc::S_IFDIR))
+}
+
+impl Config {
+    fn id_path(&self, dev: u64, ino: u64) -> PathBuf {
+        self.shadow.join(format!("ids/{dev}-{ino}"))
+    }
+
+    fn fid(&self, dev: u64, ino: u64) -> Option<u64> {
+        let text = fs::read_to_string(self.id_path(dev, ino)).ok()?;
+        text.trim().parse().ok()
+    }
+
+    fn fid_of_fd(&self, fd: c_int) -> Option<(u64, bool)> {
+        let (dev, ino, dir) = identity(fd)?;
+        Some((self.fid(dev, ino)?, dir))
+    }
+
+    fn fid_of_path(&self, path: &Path) -> Option<(u64, bool)> {
+        let found = fs::symlink_metadata(path).ok()?;
+        Some((self.fid(found.dev(), found.ino())?, found.is_dir()))
+    }
+
+    fn enroll(&self, dev: u64, ino: u64) -> u64 {
+        let counter = self.shadow.join("next");
+        let next: u64 = fs::read_to_string(&counter)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(2);
+        fs::write(&counter, (next + 1).to_string()).unwrap_or_else(fatal("write the counter"));
+        fs::write(self.id_path(dev, ino), next.to_string()).unwrap_or_else(fatal("write an id"));
+        next
+    }
+
+    fn append(&self, name: &str, line: &str) {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.shadow.join(name))
+            .unwrap_or_else(fatal("open a state file"));
+        file.write_all(line.as_bytes())
+            .unwrap_or_else(fatal("append to a state file"));
+    }
+
+    fn dirty(&self, fid: u64, start: u64, end: u64) {
+        let first = start / self.page * self.page;
+        let last = end.div_ceil(self.page).saturating_mul(self.page);
+        self.append(&format!("dirty/{fid}"), &format!("{first} {last}\n"));
+    }
+
+    fn step(&self) -> String {
+        let read = self
+            .step
+            .as_ref()
+            .and_then(|path| fs::read_to_string(path).ok());
+        read.map_or_else(|| "-".to_owned(), |text| text.trim().to_owned())
+    }
+
+    fn flush(&self, fid: u64, fd: c_int) {
+        let marks = self.shadow.join(format!("dirty/{fid}"));
+        let ranges = fs::read_to_string(&marks).unwrap_or_default();
+        let live = fs::File::open(format!("/proc/self/fd/{fd}"))
+            .unwrap_or_else(fatal("open the live file"));
+        let length = live
+            .metadata()
+            .unwrap_or_else(fatal("read the live length"))
+            .len();
+        let copy = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.shadow.join(format!("data/{fid}")))
+            .unwrap_or_else(fatal("open the durable copy"));
+        let mut buffer = vec![0_u8; 1 << 16];
+        for range in ranges.lines() {
+            let mut bounds = range.split(' ').filter_map(|text| text.parse::<u64>().ok());
+            let (Some(mut at), Some(end)) = (bounds.next(), bounds.next()) else {
+                panic!("syncfault: a dirty mark reads {range:?}");
+            };
+            let end = end.min(length);
+            while at < end {
+                let want =
+                    usize::try_from(end - at).map_or(buffer.len(), |left| left.min(buffer.len()));
+                let got = live
+                    .read_at(&mut buffer[..want], at)
+                    .unwrap_or_else(fatal("read a dirty page"));
+                if got == 0 {
+                    break;
+                }
+                copy.write_all_at(&buffer[..got], at)
+                    .unwrap_or_else(fatal("write the durable copy"));
+                at += got as u64;
+            }
+        }
+        copy.set_len(length)
+            .unwrap_or_else(fatal("set the durable length"));
+        let _ = fs::remove_file(marks);
+    }
+}
+
+impl Config {
+    fn added(&self, parent: u64, fid: u64, dir: bool, name: &OsStr) {
+        let kind = if dir { 'D' } else { 'F' };
+        let name = name.to_string_lossy();
+        self.append(
+            "pending.names",
+            &format!("+\t{parent}\t{fid}\t{kind}\t{name}\n"),
+        );
+    }
+
+    fn removed(&self, parent: u64, name: &OsStr) {
+        let name = name.to_string_lossy();
+        self.append("pending.names", &format!("-\t{parent}\t{name}\n"));
+    }
+
+    fn settle(&self, parent: Option<u64>) {
+        let waiting = self.shadow.join("pending.names");
+        let text = fs::read_to_string(&waiting).unwrap_or_default();
+        let mut kept = String::new();
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let owner: u64 = fields
+                .get(1)
+                .and_then(|text| text.parse().ok())
+                .unwrap_or_else(|| panic!("syncfault: a waiting name reads {line:?}"));
+            if parent.is_some_and(|parent| parent != owner) {
+                kept.push_str(line);
+                kept.push('\n');
+                continue;
+            }
+            let path = self.shadow.join(format!("names/{owner}"));
+            let held = fs::read_to_string(&path).unwrap_or_default();
+            let name = fields[fields.len() - 1];
+            let mut entries: Vec<&str> = held
+                .lines()
+                .filter(|entry| entry.rsplit('\t').next() != Some(name))
+                .collect();
+            let entry;
+            if fields[0] == "+" {
+                entry = fields[2..].join("\t");
+                entries.push(&entry);
+            }
+            let mut out = entries.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            fs::write(&path, out).unwrap_or_else(fatal("write the durable names"));
+        }
+        fs::write(&waiting, kept).unwrap_or_else(fatal("write the waiting names"));
+    }
+}
+
+fn descriptor_name(fd: c_int) -> String {
+    fs::read_link(format!("/proc/self/fd/{fd}")).map_or_else(
+        |_| "?".to_owned(),
+        |path| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            name.to_string_lossy().into_owned()
+        },
+    )
+}
+
+/// Numbers one write, truncation or sync of a tracked file ahead of the call and logs it. The process ends
+/// here where the event is the one `SYNCFAULT_CUT_EVENT` numbers.
+fn event(fd: c_int, kind: &str, at: i64, count: u64) {
+    track(|config| {
+        if !config.events || !matches!(config.fid_of_fd(fd), Some((_, false))) {
+            return;
+        }
+        let number = EVENTS.fetch_add(1, Ordering::SeqCst) + 1;
+        let cut = number == config.cut_event;
+        let (name, step) = (descriptor_name(fd), config.step());
+        let mark = if cut { "CUT" } else { "-" };
+        let own = std::process::id();
+        config.append(
+            "events.log",
+            &format!("{own}\t{number}\t{kind}\t{name}\t{at}\t{count}\t{step}\t{mark}\n"),
+        );
+        if cut {
+            unsafe { libc::_exit(0) };
+        }
+    });
+}
+
+fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_int {
+    event(fd, kind, 0, 0);
+    let tracked = track(|config| {
+        let (fid, dir) = config.fid_of_fd(fd)?;
+        // A call inside a quiet step takes the number 0, which names no fault, skip or cut.
+        let quiet = config.quiet.as_ref();
+        let quiet = quiet.is_some_and(|word| config.step().contains(word.as_str()));
+        let number = if quiet {
+            0
+        } else {
+            CALLS.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let hit = |target: usize| number > 0 && number == target;
+        let what = if dir { "dir" } else { "file" };
+        let record = |result: &str| {
+            let (name, step) = (descriptor_name(fd), config.step());
+            config.append(
+                config.log,
+                &format!("{number}\t{kind}\t{what}\t{name}\t{step}\t{result}\n"),
+            );
+        };
+        if hit(config.cut) && config.ahead {
+            record("CUT ahead");
+            unsafe { libc::_exit(0) };
+        }
+        let around = config.around.as_ref();
+        let around = around.filter(|_| hit(config.fail) && !config.truncation);
+        let failed = config.around.is_none()
+            && (hit(config.fail) || (config.rest && config.fail > 0 && number > config.fail));
+        let skipped = !failed && hit(config.skip);
+        if let Some((before, _)) = around {
+            run(before);
+        }
+        let answer = match (failed, skipped || !config.kernel) {
+            (true, _) => -1,
+            (false, false) => unsafe { real(fd) },
+            (false, true) => 0,
+        };
+        let errno = unsafe { *libc::__errno_location() };
+        if let Some((_, after)) = around {
+            run(after);
+        }
+        let passed = answer == 0;
+        if skipped {
+            // A sync that is left out covers nothing: the marks and the waiting names stay.
+        } else if dir {
+            if passed {
+                config.settle(if config.journal { None } else { Some(fid) });
+            }
+        } else if passed {
+            config.flush(fid, fd);
+            if config.journal {
+                config.settle(None);
+            }
+        } else if config.drop {
+            let _ = fs::remove_file(config.shadow.join(format!("dirty/{fid}")));
+        }
+        record(match (failed, skipped, passed) {
+            (true, ..) => "FAIL",
+            (false, true, _) => "SKIP",
+            (false, false, true) => "ok",
+            (false, false, false) => "FAIL by the kernel",
+        });
+        if (failed && config.crash) || hit(config.cut) {
+            unsafe { libc::_exit(0) };
+        }
+        Some((answer, if failed { libc::EIO } else { errno }))
+    });
+    match tracked.flatten() {
+        Some((answer, errno)) => {
+            if answer != 0 {
+                unsafe { *libc::__errno_location() = errno };
+            }
+            answer
+        }
+        None => unsafe { real(fd) },
+    }
+}
+
+/// Stops the calling thread where `hold.arm` names it and `kind`, until `hold.release` stands.
+fn gate(fd: c_int, kind: &str) {
+    if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+        return;
+    }
+    if let Some(config) = CONFIG.get_or_init(load).as_ref() {
+        let arm = config.shadow.join("hold.arm");
+        let named = fs::read_to_string(&arm).unwrap_or_default();
+        let mut fields = named.split_whitespace();
+        let thread = fields.next().and_then(|text| text.parse::<i64>().ok());
+        let own = i64::from(unsafe { libc::gettid() });
+        let log = || {
+            let name = descriptor_name(fd);
+            name.ends_with("-wal") || name.ends_with("-journal") || name.ends_with("-shm")
+        };
+        // `read` stops at any tracked file, `rewrite` at a log, and `copy` at a main file.
+        let fits = || match kind {
+            "read" => true,
+            "rewrite" => descriptor_name(fd).ends_with("-wal"),
+            _ => !log(),
+        };
+        if thread == Some(own)
+            && fields.next() == Some(kind)
+            && matches!(config.fid_of_fd(fd), Some((_, false)))
+            && fits()
+        {
+            let release = config.shadow.join("hold.release");
+            let _ = fs::remove_file(&arm);
+            fs::write(config.shadow.join("hold.reached"), descriptor_name(fd))
+                .unwrap_or_else(fatal("write the gate's mark"));
+            while !release.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = fs::remove_file(release);
+        }
+    }
+    let _ = BUSY.try_with(|busy| busy.set(false));
+}
+
+type ReadAt = unsafe extern "C" fn(c_int, *mut c_void, size_t, off_t) -> ssize_t;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pread(
+    fd: c_int,
+    buffer: *mut c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    gate(fd, "read");
+    if let Some(done) = direct_read(fd, buffer, count, at) {
+        return done;
+    }
+    let call = real!("pread", ReadAt);
+    unsafe { call(fd, buffer, count, at) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pread64(
+    fd: c_int,
+    buffer: *mut c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    gate(fd, "read");
+    if let Some(done) = direct_read(fd, buffer, count, at) {
+        return done;
+    }
+    let call = real!("pread64", ReadAt);
+    unsafe { call(fd, buffer, count, at) }
+}
+
+/// Answers a `pread` through a descriptor that `opened` recorded as direct: the file's dirty pages go into
+/// the durable copy, and the bytes come from that copy. Returns `None` for every other descriptor.
+fn direct_read(fd: c_int, buffer: *mut c_void, count: size_t, at: off_t) -> Option<ssize_t> {
+    let (dev, ino, _) = identity(fd)?;
+    let listed = {
+        let direct = DIRECT.lock().unwrap_or_else(PoisonError::into_inner);
+        direct.contains(&(fd, dev, ino))
+    };
+    if !listed {
+        return None;
+    }
+    track(|config| {
+        if config.cached {
+            return None;
+        }
+        let fid = config.fid(dev, ino)?;
+        config.flush(fid, fd);
+        let copy = fs::File::open(config.shadow.join(format!("data/{fid}")))
+            .unwrap_or_else(fatal("open the durable copy"));
+        // SAFETY: the caller of `pread` passes a buffer of `count` writable bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
+        let (mut have, start) = (0, u64::try_from(at).unwrap_or(0));
+        while have < count {
+            let got = copy
+                .read_at(&mut into[have..], start + have as u64)
+                .unwrap_or_else(fatal("read the durable copy"));
+            if got == 0 {
+                break;
+            }
+            have += got;
+        }
+        Some(have as ssize_t)
+    })
+    .flatten()
+}
+
+fn run(program: &Path) {
+    let status = std::process::Command::new(program)
+        .env_remove("LD_PRELOAD")
+        .status()
+        .unwrap_or_else(fatal("start a program around the sync"));
+    assert!(
+        status.success(),
+        "syncfault: {} ended with {status}",
+        program.display()
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fsync(fd: c_int) -> c_int {
+    sync(
+        fd,
+        "fsync",
+        real!("fsync", unsafe extern "C" fn(c_int) -> c_int),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    sync(
+        fd,
+        "fdatasync",
+        real!("fdatasync", unsafe extern "C" fn(c_int) -> c_int),
+    )
+}
+
+fn wrote(fd: c_int, at: Option<u64>, count: u64) {
+    track(|config| {
+        let Some((fid, false)) = config.fid_of_fd(fd) else {
+            return;
+        };
+        let end = at.map_or_else(
+            || u64::try_from(unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }).unwrap_or(u64::MAX),
+            |at| at.saturating_add(count),
+        );
+        config.dirty(fid, end.saturating_sub(count), end);
+    });
+}
+
+fn cut(fd: c_int, start: u64, end: u64) {
+    track(|config| {
+        if let Some((fid, false)) = config.fid_of_fd(fd) {
+            config.dirty(fid, start, end);
+        }
+    });
+}
+
+type WriteFn = unsafe extern "C" fn(c_int, *const c_void, size_t) -> ssize_t;
+type WriteAt = unsafe extern "C" fn(c_int, *const c_void, size_t, off_t) -> ssize_t;
+type Truncate = unsafe extern "C" fn(c_int, off_t) -> c_int;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: size_t) -> ssize_t {
+    event(fd, "write", -1, count as u64);
+    let done = {
+        let call = real!("write", WriteFn);
+        unsafe { call(fd, buffer, count) }
+    };
+    if let Ok(done @ 1..) = u64::try_from(done) {
+        wrote(fd, None, done);
+    }
+    done
+}
+
+fn wrote_at(done: ssize_t, fd: c_int, at: off_t) -> ssize_t {
+    if let (Ok(done @ 1..), Ok(at)) = (u64::try_from(done), u64::try_from(at)) {
+        wrote(fd, Some(at), done);
+    }
+    done
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwrite(
+    fd: c_int,
+    buffer: *const c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    gate(fd, "copy");
+    gate(fd, "rewrite");
+    event(fd, "pwrite", at, count as u64);
+    wrote_at(
+        {
+            let call = real!("pwrite", WriteAt);
+            unsafe { call(fd, buffer, count, at) }
+        },
+        fd,
+        at,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwrite64(
+    fd: c_int,
+    buffer: *const c_void,
+    count: size_t,
+    at: off_t,
+) -> ssize_t {
+    gate(fd, "copy");
+    gate(fd, "rewrite");
+    event(fd, "pwrite", at, count as u64);
+    wrote_at(
+        {
+            let call = real!("pwrite64", WriteAt);
+            unsafe { call(fd, buffer, count, at) }
+        },
+        fd,
+        at,
+    )
+}
+
+fn truncated(done: c_int, fd: c_int, length: off_t) -> c_int {
+    if let (0, Ok(length)) = (done, u64::try_from(length)) {
+        cut(fd, length, u64::MAX);
+    }
+    done
+}
+
+static BRACKETED: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs `call`, the truncation of `fd`, between the two programs of `around` where this is the first
+/// truncation of a main file behind sync call `fail`, and logs the kernel's answer.
+fn bracketed(fd: c_int, call: impl FnOnce() -> c_int) -> c_int {
+    let chosen = track(|config| {
+        let (before, after) = config.around.as_ref().filter(|_| config.truncation)?;
+        let name = descriptor_name(fd);
+        let main = !name.ends_with("-wal") && !name.ends_with("-journal");
+        let due = CALLS.load(Ordering::SeqCst) == config.fail && main;
+        let first = due && matches!(config.fid_of_fd(fd), Some((_, false)));
+        (first && BRACKETED.swap(1, Ordering::SeqCst) == 0).then(|| (before.clone(), after.clone()))
+    });
+    let Some((before, after)) = chosen.flatten() else {
+        return call();
+    };
+    run(&before);
+    let done = call();
+    let errno = unsafe { *libc::__errno_location() };
+    run(&after);
+    track(|config| {
+        let result = if done == 0 {
+            "ok"
+        } else {
+            "FAIL by the kernel"
+        };
+        let (name, step) = (descriptor_name(fd), config.step());
+        config.append(
+            "sync.log",
+            &format!("-\tftruncate\tfile\t{name}\t{step}\t{result}\n"),
+        );
+    });
+    unsafe { *libc::__errno_location() = errno };
+    done
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
+    event(fd, "ftruncate", length, 0);
+    truncated(
+        bracketed(fd, || {
+            let call = real!("ftruncate", Truncate);
+            unsafe { call(fd, length) }
+        }),
+        fd,
+        length,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
+    event(fd, "ftruncate", length, 0);
+    truncated(
+        bracketed(fd, || {
+            let call = real!("ftruncate64", Truncate);
+            unsafe { call(fd, length) }
+        }),
+        fd,
+        length,
+    )
+}
+
+fn allocated(done: c_int, fd: c_int, at: off_t, length: off_t) -> c_int {
+    if let (0, Ok(at), Ok(length)) = (done, u64::try_from(at), u64::try_from(length)) {
+        cut(fd, at, at.saturating_add(length));
+    }
+    done
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, at: off_t, length: off_t) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, c_int, off_t, off_t) -> c_int;
+    allocated(
+        {
+            let call = real!("fallocate", Real);
+            unsafe { call(fd, mode, at, length) }
+        },
+        fd,
+        at,
+        length,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_fallocate(fd: c_int, at: off_t, length: off_t) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, off_t, off_t) -> c_int;
+    allocated(
+        {
+            let call = real!("posix_fallocate", Real);
+            unsafe { call(fd, at, length) }
+        },
+        fd,
+        at,
+        length,
+    )
+}
+
+fn place(at: c_int, path: *const c_char) -> Option<(PathBuf, OsString)> {
+    if path.is_null() {
+        return None;
+    }
+    let path = Path::new(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(path) }.to_bytes(),
+    ));
+    let full = if path.is_absolute() || at == libc::AT_FDCWD {
+        path.to_owned()
+    } else {
+        PathBuf::from(format!("/proc/self/fd/{at}")).join(path)
+    };
+    let name = full.file_name()?.to_owned();
+    let parent = match full.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+        _ => PathBuf::from("."),
+    };
+    Some((parent, name))
+}
+
+struct Entry {
+    parent: u64,
+    path: PathBuf,
+    name: OsString,
+    held: Option<(u64, bool)>,
+    stood: bool,
+}
+
+fn entry(at: c_int, path: *const c_char) -> Option<Entry> {
+    track(|config| {
+        let (parent, name) = place(at, path)?;
+        let (owner, true) = config.fid_of_path(&fs::canonicalize(&parent).ok()?)? else {
+            return None;
+        };
+        let path = parent.join(&name);
+        Some(Entry {
+            parent: owner,
+            held: config.fid_of_path(&path),
+            stood: fs::symlink_metadata(&path).is_ok(),
+            path,
+            name,
+        })
+    })
+    .flatten()
+}
+
+fn made(entry: &Entry) {
+    track(|config| {
+        if let Ok(found) = fs::symlink_metadata(&entry.path) {
+            let fid = config.enroll(found.dev(), found.ino());
+            config.added(entry.parent, fid, found.is_dir(), &entry.name);
+        }
+    });
+}
+
+fn gone(entry: &Entry) {
+    track(|config| config.removed(entry.parent, &entry.name));
+}
+
+/// The flags of the real call: where the library models the page cache, an open drops `O_DIRECT`.
+fn plain(flags: c_int) -> c_int {
+    let modeled = CONFIG.get_or_init(load).as_ref();
+    if modeled.is_some_and(|config| !config.kernel) {
+        flags & !libc::O_DIRECT
+    } else {
+        flags
+    }
+}
+
+fn opened(
+    at: c_int,
+    path: *const c_char,
+    flags: c_int,
+    call: impl FnOnce(c_int) -> c_int,
+) -> c_int {
+    let before = if flags & (libc::O_CREAT | libc::O_TRUNC) == 0 {
+        None
+    } else {
+        entry(at, path)
+    };
+    let fd = call(plain(flags));
+    if let (Some(entry), true) = (before, fd >= 0) {
+        if !entry.stood {
+            made(&entry);
+        } else if flags & libc::O_TRUNC != 0 {
+            cut(fd, 0, u64::MAX);
+        }
+    }
+    if fd >= 0 {
+        // A descriptor's number names a new file once its earlier file is closed. The list's lock is
+        // free during `track`, whose own opens come back through this function.
+        let listed = || DIRECT.lock().unwrap_or_else(PoisonError::into_inner);
+        listed().retain(|held| held.0 != fd);
+        let modeled = flags != plain(flags);
+        let tracked = modeled && track(|config| config.fid_of_fd(fd).is_some()).unwrap_or(false);
+        if let (true, Some((dev, ino, false))) = (tracked, identity(fd)) {
+            listed().push((fd, dev, ino));
+        }
+    }
+    fd
+}
+
+type Open = unsafe extern "C" fn(*const c_char, c_int, c_uint) -> c_int;
+type OpenAt = unsafe extern "C" fn(c_int, *const c_char, c_int, c_uint) -> c_int;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(libc::AT_FDCWD, path, flags, |flags| {
+        let call = real!("open", Open);
+        unsafe { call(path, flags, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(libc::AT_FDCWD, path, flags, |flags| {
+        let call = real!("open64", Open);
+        unsafe { call(path, flags, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn openat(
+    at: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mut rest: ...
+) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(at, path, flags, |flags| {
+        let call = real!("openat", OpenAt);
+        unsafe { call(at, path, flags, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn openat64(
+    at: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mut rest: ...
+) -> c_int {
+    let mode = unsafe { rest.next_arg::<c_uint>() };
+    opened(at, path, flags, |flags| {
+        let call = real!("openat64", OpenAt);
+        unsafe { call(at, path, flags, mode) }
+    })
+}
+
+fn dropped(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
+    let before = entry(at, path);
+    let done = call();
+    if let (Some(entry), 0) = (before, done) {
+        gone(&entry);
+    }
+    done
+}
+
+fn created(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
+    let before = entry(at, path);
+    let done = call();
+    if let (Some(entry), 0) = (before, done) {
+        made(&entry);
+    }
+    done
+}
+
+fn linked(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
+    let before = entry(at, path);
+    let done = call();
+    if let (Some(entry), 0) = (before, done) {
+        track(|config| {
+            if let Some((fid, dir)) = config.fid_of_path(&entry.path) {
+                config.added(entry.parent, fid, dir, &entry.name);
+            }
+        });
+    }
+    done
+}
+
+fn moved(
+    from: (c_int, *const c_char),
+    to: (c_int, *const c_char),
+    call: impl FnOnce() -> c_int,
+) -> c_int {
+    let (old, new) = (entry(from.0, from.1), entry(to.0, to.1));
+    let done = call();
+    if done == 0 {
+        if let Some(old) = &old {
+            gone(old);
+        }
+        if let (Some(new), Some((fid, dir))) = (new, old.and_then(|old| old.held)) {
+            track(|config| config.added(new.parent, fid, dir, &new.name));
+        }
+    }
+    done
+}
+
+type OnePath = unsafe extern "C" fn(*const c_char) -> c_int;
+type TwoPaths = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+type PathMode = unsafe extern "C" fn(*const c_char, mode_t) -> c_int;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    dropped(libc::AT_FDCWD, path, || {
+        let call = real!("unlink", OnePath);
+        unsafe { call(path) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    dropped(libc::AT_FDCWD, path, || {
+        let call = real!("rmdir", OnePath);
+        unsafe { call(path) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlinkat(at: c_int, path: *const c_char, flags: c_int) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int;
+    dropped(at, path, || {
+        let call = real!("unlinkat", Real);
+        unsafe { call(at, path, flags) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
+    created(libc::AT_FDCWD, path, || {
+        let call = real!("mkdir", PathMode);
+        unsafe { call(path, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdirat(at: c_int, path: *const c_char, mode: mode_t) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, mode_t) -> c_int;
+    created(at, path, || {
+        let call = real!("mkdirat", Real);
+        unsafe { call(at, path, mode) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn link(old: *const c_char, new: *const c_char) -> c_int {
+    linked(libc::AT_FDCWD, new, || {
+        let call = real!("link", TwoPaths);
+        unsafe { call(old, new) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn linkat(
+    from: c_int,
+    old: *const c_char,
+    to: c_int,
+    new: *const c_char,
+    flags: c_int,
+) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int;
+    linked(to, new, || {
+        let call = real!("linkat", Real);
+        unsafe { call(from, old, to, new, flags) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {
+    let at = libc::AT_FDCWD;
+    moved((at, old), (at, new), || {
+        let call = real!("rename", TwoPaths);
+        unsafe { call(old, new) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat(
+    from: c_int,
+    old: *const c_char,
+    to: c_int,
+    new: *const c_char,
+) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char) -> c_int;
+    moved((from, old), (to, new), || {
+        let call = real!("renameat", Real);
+        unsafe { call(from, old, to, new) }
+    })
+}
