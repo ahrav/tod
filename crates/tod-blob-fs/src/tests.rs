@@ -6844,4 +6844,203 @@ mod batch {
             dir.finish();
         }
     }
+
+    fn log_reading(path: &Path) -> (i64, i64, i64) {
+        open_file(path)
+            .expect("open a reading connection")
+            .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("read the log's frame count and mark")
+    }
+
+    fn whole(path: &Path) -> Vec<u8> {
+        const MOST: u64 = 1 << 20;
+        let found = fs::symlink_metadata(path).expect("read the entry");
+        assert!(
+            found.is_file() && found.len() <= MOST,
+            "{path:?} is a regular file of at most {MOST} bytes"
+        );
+        fs::read(path).expect("read the file")
+    }
+
+    #[test]
+    fn a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::ErrorClass;
+
+        const DENIED: &str = "copy the compartment's log failed: other error, code 23";
+        const GATE: usize = 2 * 536;
+        let at = compartment(68);
+        let (dir, root) = stored("a_batchs_commit_runs_one_pass", at, b"stored");
+        let store = open(&root);
+        let path = store.path(at);
+        let log = crate::file::sidecar(&path, "-wal");
+        assert_eq!(
+            store.put_batch(at, &[b"stored"]),
+            Ok(vec![ContentHash::of(b"stored")]),
+            "a batch of the stored payload makes the handle's first use"
+        );
+        let statements: [Arc<AtomicUsize>; 3] = Default::default();
+        let denying = Arc::new(AtomicBool::new(false));
+        {
+            let (counts, denied) = (statements.clone(), Arc::clone(&denying));
+            let mut state = store.lock();
+            state.threshold = 2;
+            let entry = state.open.get_mut(&at).expect("the compartment is open");
+            entry
+                .connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    let AuthAction::Pragma {
+                        pragma_name,
+                        pragma_value: Some(mode),
+                    } = context.action
+                    else {
+                        return Authorization::Allow;
+                    };
+                    if !pragma_name.eq_ignore_ascii_case("wal_checkpoint") {
+                        return Authorization::Allow;
+                    }
+                    let modes = ["NOOP", "FULL", "TRUNCATE"];
+                    if let Some(place) = modes
+                        .iter()
+                        .position(|name| mode.eq_ignore_ascii_case(name))
+                    {
+                        counts[place].fetch_add(1, Ordering::SeqCst);
+                    }
+                    if mode.eq_ignore_ascii_case("FULL") && denied.load(Ordering::SeqCst) {
+                        return Authorization::Deny;
+                    }
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+        }
+        let ran = || {
+            statements
+                .each_ref()
+                .map(|count| count.load(Ordering::SeqCst))
+        };
+        let new: Vec<Vec<u8>> = (0..9).map(|n| numbered(n, 400)).collect();
+        assert!(
+            new.iter().all(|bytes| bytes.len() < GATE)
+                && new[..3].iter().map(Vec::len).sum::<usize>() >= GATE,
+            "each new payload stays under the byte gate of {GATE} and the first batch's three reach it"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&log).map_or(0, |found| found.len()),
+            0,
+            "the log holds no byte ahead of the first batch that writes"
+        );
+
+        let first: [&[u8]; 4] = [&new[0], b"stored", &new[1], &new[2]];
+        assert_eq!(store.put_batch(at, &first), Ok(hashes(&first)));
+        assert_eq!(
+            ran(),
+            [1, 1, 0],
+            "the batch's commit reads the log once and runs one full pass"
+        );
+        let (busy, frames, mark) = log_reading(&path);
+        assert!(
+            busy == 0 && frames >= 2 && mark == frames,
+            "the pass behind the batch's commit copies every frame: {frames} frames, the mark at {mark}"
+        );
+
+        store.lock().bound = 1;
+        let second: [&[u8]; 3] = [&new[3], &new[4], &new[5]];
+        assert_eq!(store.put_batch(at, &second), Ok(hashes(&second)));
+        store.lock().bound = crate::write::LOG_BOUND;
+        assert_eq!(
+            ran(),
+            [2, 2, 1],
+            "at the bound the batch runs one truncating pass ahead of its write and one full pass behind its commit"
+        );
+        let (busy, frames, mark) = log_reading(&path);
+        assert!(
+            busy == 0 && frames >= 2 && mark == frames,
+            "the pass behind the second batch's commit copies every frame: {frames} frames, the mark at {mark}"
+        );
+
+        let unwritten = whole(&path);
+        denying.store(true, Ordering::SeqCst);
+        let third: [&[u8]; 4] = [&new[6], &new[7], b"stored", &new[8]];
+        let error = store
+            .put_batch(at, &third)
+            .expect_err("the denied pass fails its batch");
+        assert_eq!(
+            (error.kind(), error.detail()),
+            (PortErrorKind::OutcomeUnknown, DENIED)
+        );
+        assert_eq!(
+            ran(),
+            [3, 3, 1],
+            "the failed batch read the log once and ran the denied pass once"
+        );
+        let fault = store
+            .fault()
+            .expect("the failed pass quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            ("copy the compartment's log", ErrorClass::Other, 23)
+        );
+        let (busy, frames, mark) = log_reading(&path);
+        assert!(
+            busy == 0 && frames >= 2 && mark == 0,
+            "the denied pass copies no frame of the failed batch's commit: {frames} frames, the mark at {mark}"
+        );
+        assert!(
+            whole(&path) == unwritten,
+            "the denied pass writes no page of the file"
+        );
+        for bytes in third {
+            assert_eq!(
+                store.get(at, &ContentHash::of(bytes)),
+                Ok(Some(bytes.to_vec())),
+                "each payload of the failed batch stands behind its commit"
+            );
+        }
+        assert_eq!(rows(&root, at), 10, "the three batches stored nine rows");
+        let refused = store
+            .put_batch(at, &[b"later"])
+            .expect_err("the quarantined handle refuses the next batch");
+        assert_eq!(
+            (refused.kind(), refused.detail()),
+            (
+                PortErrorKind::Unavailable,
+                &*format!("the handle is quarantined by its first fault: {DENIED}")
+            )
+        );
+        let kept = [whole(&path), whole(&log)];
+        assert!(
+            !kept[1].is_empty(),
+            "the log holds the failed batch's frames"
+        );
+        drop(store);
+        assert!(
+            [whole(&path), whole(&log)] == kept,
+            "the close behind the failed pass keeps the file's and the log's bytes"
+        );
+
+        let next = open(&root);
+        assert_eq!(
+            next.put_batch(at, &third),
+            Ok(hashes(&third)),
+            "a new handle's first batch of the failed batch's payloads is a repeat"
+        );
+        assert_eq!(
+            whole(&log).len(),
+            0,
+            "the new handle's first use empties the log ahead of the batch's probes"
+        );
+        assert_eq!(rows(&root, at), 10, "the repeated batch stores no row");
+        for bytes in &new {
+            assert_eq!(
+                next.get(at, &ContentHash::of(bytes)),
+                Ok(Some(bytes.clone())),
+                "every payload of the three batches reads back"
+            );
+        }
+        drop(next);
+        dir.finish();
+    }
 }
