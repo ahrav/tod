@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
     Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
@@ -303,17 +304,23 @@ impl Other {
                 format!("{:?}", store.commit(put))
             }
             Act::Receipt => {
-                let writes = self.host.destination().writes(&tracker());
                 let rows = operations_of(&self.host, self.task).into_iter();
-                let held = rows.filter(|row| is_sent(row.state)).filter_map(|row| {
-                    let write = writes.iter().find(|write| write.operation_id() == row.id);
-                    write.map(|write| (row.id, write.receipt().clone()))
-                });
-                let held: Vec<_> = held.collect();
-                let Some((id, receipt)) = chosen(&held, pick) else {
-                    return "no held write".to_owned();
+                let sent: Vec<Operation> = rows.filter(|row| is_sent(row.state)).collect();
+                let Some(row) = chosen(&sent, pick) else {
+                    return "no sent operation".to_owned();
                 };
-                format!("{:?}", self.kernel.record_receipt(*id, receipt.clone()))
+                let writes = self.host.destination().writes(&tracker());
+                let held = writes.iter().find(|write| write.operation_id() == row.id);
+                let (receipt, how) = match held {
+                    Some(write) => (write.receipt().clone(), "a held write"),
+                    None => {
+                        let late = self.host.destination().deliver(row, b"payload");
+                        let late = late.expect("the in-memory destination takes a write");
+                        (late, "a late write")
+                    }
+                };
+                let recorded = self.kernel.record_receipt(row.id, receipt);
+                format!("{how}: {recorded:?}")
             }
             Act::WaitLands => {
                 let id = CorrelationId::mint(at(START), 5_000 + u128::from(pick));
