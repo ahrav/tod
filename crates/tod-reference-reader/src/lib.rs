@@ -232,8 +232,10 @@ fn locked(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
 
 fn killed(child: &Mutex<Child>, fault: Fault) -> Fault {
     let mut child = locked(child);
-    let _ = child.kill();
-    let _ = child.wait();
+    match child.kill() {
+        Ok(()) => drop(child.wait()),
+        Err(_) => drop(child.try_wait()),
+    }
     fault
 }
 

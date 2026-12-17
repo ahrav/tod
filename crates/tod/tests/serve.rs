@@ -3048,21 +3048,33 @@ mod sv_27_the_start_line_follows_the_settled_start {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn a_start_that_cannot_spawn_the_writer_returns_failure() {
-        let case = Case::new("serve-writer-stack");
-        let mut command = support::rerun("child", "ready", case.root(), &LINE);
-        command.env("RUST_MIN_STACK", (1_u64 << 62).to_string());
-        let ran = support::ran(command, "ready");
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-        let (status, reason) = support::status(&case.layout());
-        assert_eq!(
-            (status.as_str(), reason.as_str()),
-            ("unhealthy", Some("listener"))
-        );
-        let out = String::from_utf8(ran.stdout).expect("UTF-8");
-        for absent in ["@written healthy", "@stepped", tod::serve::STARTED] {
-            assert!(!out.contains(absent), "{out}");
+        for (name, references) in [
+            ("serve-writer-wired", support::references()),
+            ("serve-writer-unwired", support::unwired()),
+        ] {
+            let case = Case::new(name);
+            let ran = limited(&case, 10, &references);
+            assert_eq!(ran.status.code(), Some(1), "{name}: {ran:?}");
+            let (status, reason) = support::status(&case.layout());
+            assert_eq!(
+                (status.as_str(), reason.as_str()),
+                ("unhealthy", Some("listener")),
+                "{name}"
+            );
+            let out = String::from_utf8(ran.stdout).expect("UTF-8");
+            let marks = marks(&out);
+            assert_eq!(marks.first().map(String::as_str), Some("fit 8"), "{out}");
+            assert_eq!(
+                marks[1..marks.len() - 1],
+                ["written starting none", "written unhealthy listener"],
+                "{name}: the workers and the writer start ahead of the settled write: {out}"
+            );
+            for absent in ["written healthy", "written unhealthy gate", "@stepped"] {
+                assert!(!out.contains(absent), "{name}: {out}");
+            }
+            assert!(!out.contains(tod::serve::STARTED), "{name}: {out}");
+            case.finish();
         }
-        case.finish();
     }
 
     #[test]
@@ -3798,6 +3810,37 @@ fn admitted_form() -> Vec<Vec<u8>> {
     ]
 }
 
+/// `limited` runs the role `stacks` in a child under an address-space limit of `stacks` stacks of 1 GiB each.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn limited(case: &Case, stacks: usize, references: &tod::serve::References) -> support::Ran {
+    use std::process::{Command, Stdio};
+    const STACK: usize = 1 << 30;
+    let mut child = support::rerun("child", "stacks", case.root(), &LINE);
+    let stand_in = support::StandIn::serving(&support::keys());
+    support::give(&mut child, &stand_in, references);
+    let limit = format!("ulimit -v {} && exec \"$0\" \"$@\"", stacks * STACK / 1024);
+    let mut limited = Command::new("/bin/sh");
+    limited
+        .args(["-c", &limit])
+        .arg(child.get_program())
+        .args(child.get_args())
+        .envs(
+            child
+                .get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        )
+        .env("RUST_MIN_STACK", STACK.to_string())
+        .current_dir(case.root())
+        .stdin(Stdio::null());
+    support::ran_with(limited, "stacks", "")
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn marks(out: &str) -> Vec<String> {
+    let marks = out.lines().filter_map(|line| line.split_once('@'));
+    marks.map(|(_, mark)| mark.to_owned()).collect()
+}
+
 mod sv_27_the_listeners_rows {
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4092,13 +4135,6 @@ mod sv_27_the_listeners_rows {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn worker_or_announcer_spawn_failure_ends_unhealthy_with_listener_and_releases_workers() {
-        use std::process::{Command, Stdio};
-        const STACK: usize = 1 << 30;
-        let marks = |out: &str| -> Vec<String> {
-            let marks = out.lines().filter_map(|line| line.split_once('@'));
-            marks.map(|(_, mark)| mark.to_owned()).collect()
-        };
-
         let fits = Case::new("serve-row-workers-fit");
         let output = support::spawn("child", "stacks", fits.root(), &LINE);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -4120,22 +4156,7 @@ mod sv_27_the_listeners_rows {
 
         for (name, stacks) in [("serve-row-workers", 5), ("serve-row-announcer", 10)] {
             let case = Case::new(name);
-            let child = support::rerun("child", "stacks", case.root(), &LINE);
-            let limit = format!("ulimit -v {} && exec \"$0\" \"$@\"", stacks * STACK / 1024);
-            let mut limited = Command::new("/bin/sh");
-            limited
-                .args(["-c", &limit])
-                .arg(child.get_program())
-                .args(child.get_args())
-                .envs(
-                    child
-                        .get_envs()
-                        .filter_map(|(name, value)| Some((name, value?))),
-                )
-                .env("RUST_MIN_STACK", STACK.to_string())
-                .current_dir(case.root())
-                .stdin(Stdio::null());
-            let output = support::ran(limited, "stacks");
+            let output = limited(&case, stacks, &support::references());
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             let out = String::from_utf8(output.stdout).expect("UTF-8");
             let marks = marks(&out);
@@ -4151,12 +4172,8 @@ mod sv_27_the_listeners_rows {
             assert_eq!(marks.last(), Some(&format!("released {fit}")), "{out}");
             assert_eq!(
                 marks[1..marks.len() - 1],
-                [
-                    "written starting none",
-                    "written healthy none",
-                    "written unhealthy listener"
-                ],
-                "{out}"
+                ["written starting none", "written unhealthy listener"],
+                "no version reads healthy: {out}"
             );
             assert!(!out.contains(tod::serve::STARTED), "{out}");
             assert_eq!(

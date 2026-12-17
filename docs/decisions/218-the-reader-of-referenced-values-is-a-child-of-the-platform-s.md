@@ -47,16 +47,18 @@ are working figures. `serde_json` parses the answer from the buffer as an object
 object reads `Fault::Answer`, and the reader moves the `Value` member's string into the `Zeroizing<String>` with no
 copy before it reads `Type`.
 
-What the zeroing covers: the reader's buffer and the value it returns. Three copies of the key stand outside
-them and are released unzeroed: a PEM value always holds escaped line ends in JSON, so every key passes through
+What the zeroing covers: the reader's buffer and the value it returns. Three copies of the key stand outside them
+and are released unzeroed: a PEM value always holds escaped line ends in JSON, so every key passes through
 `serde_json`'s own scratch buffer; the PEM parser of `rustls-pki-types` collects the key's base64 text in a buffer
-of its own; and the TLS library drops the decoded key once it has built its signer. None of them reaches a file,
-a log, an error value or a command line. A grandchild of the client that keeps the output's pipe open keeps the
-thread that reads it, with its buffer, until it closes the pipe; the read itself ends at its deadline, and a late
-read ends the start.
+of its own; and the TLS library drops the decoded key once it has built its signer. An answer that fails its parse
+after the `Value` member, such as one with a byte behind the document or a repeated member, drops the parser's
+string of that member unzeroed as well. None of them reaches a file, a log, an error value or a command line. A
+grandchild of the client that keeps the output's pipe open keeps the thread that reads it, with its buffer, until
+it closes the pipe; the read itself ends at its deadline, and a late read ends the start.
 
-The client's home, `var/tod/client`, is made with mode 0700, as `var/tod` is; a home that already stands with
-another mode and no write bit for others keeps it, as `var/tod` does.
+The client's home, `var/tod/client`, is made with mode 0700 and judged as `var/tod` is: a home that a group or
+others can write is refused, one that lacks an owner bit is given 0700, and one that keeps the owner's bits with
+no write bit for a group or others, such as 0755, keeps its mode.
 
 The client's path is one constant of the binary, `tod::serve::CLIENT_PROGRAM`, `/usr/bin/aws`, the path of the
 package that the host image's public page describes (https://docs.aws.amazon.com/linux/al2023/ug/awscli2.html),

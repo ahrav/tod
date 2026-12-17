@@ -70,17 +70,18 @@ pub struct Reads {
     pub wait: tod_reference_reader::Wait,
 }
 
-/// After `entry` records listener health and `wired.listener.serve` succeeds, `announce` attempts to spawn a
-/// thread that writes `STARTED` and the bound address on one line to standard output.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 pub const STARTED: &str = "tod serve: started on";
 
-/// `announce` returns the receiver on which the writer thread sends one message after it flushes the line.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn announce(address: SocketAddr) -> std::io::Result<mpsc::Receiver<()>> {
+fn announce(address: SocketAddr) -> std::io::Result<Announcer> {
+    let (go, released) = mpsc::channel();
     let (held, holds) = mpsc::channel();
     let (flushed, receipt) = mpsc::channel();
     let line = move || {
+        if released.recv().is_err() {
+            return;
+        }
         let mut out = std::io::stdout().lock();
         let _ = held.send(());
         if writeln!(out, "{STARTED} {address}")
@@ -91,8 +92,23 @@ fn announce(address: SocketAddr) -> std::io::Result<mpsc::Receiver<()>> {
         }
     };
     std::thread::Builder::new().spawn(line)?;
-    let _ = holds.recv_timeout(run::IDLE);
-    Ok(receipt)
+    Ok(Announcer { go, holds, receipt })
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+struct Announcer {
+    go: mpsc::Sender<()>,
+    holds: mpsc::Receiver<()>,
+    receipt: mpsc::Receiver<()>,
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+impl Announcer {
+    fn release(self) -> mpsc::Receiver<()> {
+        let _ = self.go.send(());
+        let _ = self.holds.recv_timeout(run::IDLE);
+        self.receipt
+    }
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -144,17 +160,17 @@ pub fn entry(
     } else {
         Status::Unhealthy(Reason::Gate)
     };
+    let address = wired.listener.address();
+    let Ok(_serving) = wired.listener.serve(unavailable()) else {
+        return listener_down(&mut health);
+    };
+    let Ok(announcer) = announce(address) else {
+        return listener_down(&mut health);
+    };
     if health.write(settled).is_err() {
         return 1;
     }
-    let address = wired.listener.address();
-    let (_serving, receipt) = match wired.listener.serve(unavailable()) {
-        Ok(serving) => match announce(address) {
-            Ok(receipt) => (serving, receipt),
-            Err(_) => return listener_down(&mut health),
-        },
-        Err(_) => return listener_down(&mut health),
-    };
+    let receipt = announcer.release();
     let status = run::run(stepper, &faults, host.wait, &host.stops, &mut health);
     if status == 0 && receipt.recv_timeout(Duration::from_millis(100)).is_err() {
         return 1;

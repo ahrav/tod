@@ -41,3 +41,18 @@ second paragraph above replaces, and "From this change the entry also takes the 
 chain as PEM text, `tod::serve::Tls`, from its caller", since the entry reads them through the reader. Its last
 paragraph's word holds from this change: a wired start settles `healthy`, and the three limits of
 `216-the-limits-of-the-service-and-its-loop.md` read as written again.
+
+A wired start publishes `healthy` only behind the start of every thread. The entry starts the listener's eight
+workers and then the thread that writes the start line, which it holds until the settled write succeeds; it then
+writes the settled state, releases the writer and waits for it to take standard output before the loop's first
+step. A refused thread ends the start `unhealthy` with the reason `listener` at status 1, and no version of the
+health file reads `healthy`; the unwired start takes the same order. This entry ends, quoted, two sentences of
+`217-the-service-s-entry-takes-the-listener-s-key-and-settles-on.md`: "From this change the entry spawns that thread
+behind the settled write and the start of the listener's workers, and a refused thread ends the start `unhealthy`
+with the reason `listener` at status 1 before the loop runs, so the loop runs only beside a writer thread that the
+system started" and "A wired start publishes `healthy` ahead of the spawn, and a refused spawn then replaces it
+with `unhealthy` and `listener`; no head builds a wired gate before PR4". The three sentences of
+`216-a-clean-service-exit-confirms-the-start-line.md` that the first of them ended read as written again: "The
+service starts the output thread before publishing `healthy`", "A thread creation error therefore cannot leave a
+healthy service with no writer" and "Only a successful health-file write releases the output thread". The rest of
+that paragraph of the listener's entry stands.

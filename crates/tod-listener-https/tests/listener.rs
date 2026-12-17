@@ -3363,6 +3363,18 @@ mod ls_3_declared_length_on_a_verified_connection {
                 b"2\r\n{}\r\n0\r\n\r\n",
             ),
             request(
+                "GET",
+                "/v1/health",
+                &format!("{one}Transfer-Encoding: chunked\r\n"),
+                b"0\r\n\r\n",
+            ),
+            request(
+                "POST",
+                "/v1/intake",
+                &format!("{one}Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"),
+                b"0\r\n\r\n",
+            ),
+            request(
                 "POST",
                 "/v1/intake",
                 &format!("{one}Content-Length: 2\r\nContent-Length: 2\r\n"),
