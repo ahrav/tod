@@ -78,6 +78,7 @@ const HOLD_LOG: &str = "set the close checkpoint";
 const CHUNK: &str = "clear the store file's chunk size";
 const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
+const PIECE: usize = 1 << 20;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
@@ -959,7 +960,6 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
 
 /// `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
 fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(), OpenError> {
-    const PIECE: usize = 1 << 20;
     const HELD: OpenError = OpenError::Failed {
         step: EMPTY_LOG,
         class: ErrorClass::Busy,
@@ -972,28 +972,30 @@ fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(),
     };
     let page: i64 = scalar(connection, "PRAGMA main.page_size", EMPTY_LOG)?;
     let end = u64::try_from(frames.saturating_mul(24 + page).saturating_add(32)).unwrap_or(0);
-    match connection.execute_batch("BEGIN IMMEDIATE") {
-        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
-            return Err(HELD);
-        }
-        begun => begun.map_err(OpenError::engine(EMPTY_LOG))?,
-    }
-    if connection.is_autocommit() {
-        return Err(OpenError::setting(EMPTY_LOG));
-    }
-    let written = log.metadata().and_then(|found| {
-        let (end, mut piece) = (end.min(found.len()), vec![0; PIECE]);
+    let held = |kept: bool| kept.then_some(()).ok_or(OpenError::setting(EMPTY_LOG));
+    let begun = match connection.execute_batch("BEGIN IMMEDIATE") {
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Err(HELD),
+        begun => begun.map_err(OpenError::engine(EMPTY_LOG)),
+    };
+    let state = connection.transaction_state(Some(rusqlite::MAIN_DB));
+    let write = || {
+        let (end, mut piece) = (end.min(log.metadata()?.len()), vec![0; PIECE]);
         for at in (0..end).step_by(PIECE) {
             piece.truncate(usize::try_from(end - at).unwrap_or(PIECE));
             log.read_exact_at(&mut piece, at)?;
             log.write_all_at(&piece, at)?;
         }
         sync(log)
-    });
-    let rolled = connection
-        .execute_batch("ROLLBACK")
-        .map_err(OpenError::engine(EMPTY_LOG));
-    written.map_err(OpenError::io(SYNC_LOG)).and(rolled)
+    };
+    let written = begun.and(held(state == Ok(TransactionState::Write)));
+    let written = written.and_then(|()| write().map_err(OpenError::io(SYNC_LOG)));
+    let roll = || match connection.is_autocommit() {
+        true => Ok(()),
+        false => connection.execute_batch("ROLLBACK"),
+    };
+    let rolled = roll().or_else(|error| roll().and(Err(error)));
+    let rolled = rolled.map_err(OpenError::engine(EMPTY_LOG));
+    written.and(rolled).and(held(connection.is_autocommit()))
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
