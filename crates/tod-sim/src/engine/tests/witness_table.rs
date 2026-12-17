@@ -1628,12 +1628,12 @@ type Overtaken = Arc<Mutex<Option<(bool, bool)>>>;
 
 /// `registering` with no episode, and a watch on the first applied commit of a `claim` that puts its task. The
 /// watch reads whether the store's clock stands past the stored expiry behind that commit and, at the next port
-/// call, whether the engine holds the task's first claim.
+/// call, whether `first_claims` records the committed fencing token for that task.
 fn claimed_under_a_clock_move() -> (Scenario, Hooks, Overtaken) {
     let (mut hooks, cell) = run_handle();
     let seen: Overtaken = Arc::default();
     let sink = Arc::clone(&seen);
-    let claimed: Mutex<Option<(TaskId, bool)>> = Mutex::new(None);
+    let claimed: Mutex<Option<(TaskId, FencingToken, bool)>> = Mutex::new(None);
     hooks.watch = Some(Box::new(move |slot, call, outcome, _| {
         let run = hold(&cell, "run").upgrade().unwrap();
         let mut seen = hold(&sink, "seen");
@@ -1641,8 +1641,9 @@ fn claimed_under_a_clock_move() -> (Scenario, Hooks, Overtaken) {
         if seen.is_some() {
             return;
         }
-        if let Some((task, lapsed)) = *claimed {
-            *seen = Some((lapsed, run.core().first_claims.contains_key(&task)));
+        if let Some((task, granted, lapsed)) = *claimed {
+            let first = run.core().first_claims.get(&task).map(|(token, _)| *token);
+            *seen = Some((lapsed, first == Some(granted)));
             return;
         }
         let mark = run.core().flights.get(&slot).map(|f| f.mark.verb.clone());
@@ -1652,7 +1653,8 @@ fn claimed_under_a_clock_move() -> (Scenario, Hooks, Overtaken) {
         if *outcome == Outcome::Done && puts.contains(&Key::Task(task)) {
             let held = run.world.task(task).expect("the claimed task");
             let expiry = held.lease_expires_at.expect("the claim's expiry");
-            *claimed = Some((task, expiry < run.world.store_time()));
+            let lapsed = expiry < run.world.store_time();
+            *claimed = Some((task, held.fencing_token, lapsed));
         }
     }));
     (registering(&[]), hooks, seen)
