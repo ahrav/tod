@@ -42,10 +42,10 @@ pub const fn verdict(facts: Facts) -> Verdict {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judged {
-    pub facts: Facts,
-    pub violations: Vec<&'static str>,
+    facts: Facts,
+    violations: Vec<&'static str>,
 }
 
 impl Judged {
@@ -62,6 +62,14 @@ impl Judged {
 
     pub const fn verdict(&self) -> Verdict {
         verdict(self.facts)
+    }
+
+    pub const fn facts(&self) -> Facts {
+        self.facts
+    }
+
+    pub fn violations(&self) -> &[&'static str] {
+        &self.violations
     }
 }
 
@@ -105,9 +113,9 @@ impl Judge {
         }
     }
 
-    pub fn end(&mut self, end: fn(&Snapshot) -> Tally) {
+    pub fn end(&mut self, drill: Drill) {
         if let Some(last) = &self.last {
-            join(&mut self.tally, end(last));
+            join(&mut self.tally, drill.end()(last));
         }
     }
 

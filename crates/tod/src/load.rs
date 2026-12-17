@@ -122,7 +122,7 @@ pub fn parent(tmpdir: Option<OsString>) -> PathBuf {
 ))]
 pub use workloads::{
     ARRIVALS, KIND, STALL, burst_figures, concurrent, cursor, drive, growth, growth_figures,
-    host_clock, open_on_host, recovery_figures, removed, run, set_up, within,
+    host_clock, open_on_host, private, recovery_figures, removed, run, set_up, within,
 };
 
 #[cfg(all(
@@ -330,7 +330,7 @@ mod workloads {
 
     /// `private` returns the resolved directory if the run's user owns it, write permission is restricted to
     /// the owner, and `stores::refused` accepts the resolved path for the run's user.
-    fn private(dir: &Path) -> Result<PathBuf, Word> {
+    pub fn private(dir: &Path) -> Result<PathBuf, Word> {
         let refused = |_| Word::Workload;
         let (dir, uid) = (
             stores::resolve(dir).map_err(refused)?,

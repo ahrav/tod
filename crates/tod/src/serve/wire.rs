@@ -11,7 +11,7 @@ use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CompartmentId, ContentHash, Key, ScopeId};
+use tod_core::records::{CompartmentId, ContentHash, DestinationId, Key, ScopeId};
 use tod_host_os::{OsClock, OsEntropy};
 use tod_store_sqlite::HostClock;
 
@@ -112,13 +112,15 @@ fn open(
         .try_lock_shared()
         .map_err(|_| Reason::Spool)?;
     drop(producer_directory);
-    registered(&opened)?;
+    registered(&opened, &BTreeSet::new())?;
     Ok((opened, entropy))
 }
 
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
-fn registered(opened: &Opened) -> Result<(), Reason> {
+type Publish = BTreeSet<DestinationId>;
+
+pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Result<CompartmentId, Reason> {
     let sources = opened
         .records
         .records_with(&IndexEntry::Source, None, SOURCES);
@@ -142,8 +144,8 @@ fn registered(opened: &Opened) -> Result<(), Reason> {
         && cursor.compartment == compartment
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
-        && scope.authority.publish_set().next().is_none();
+        && scope.authority.publish_set().eq(publish);
     let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
-    let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
-    (placed && stored).then_some(()).ok_or(Reason::Stores)
+    let found = placed && matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
+    found.then_some(compartment).ok_or(Reason::Stores)
 }

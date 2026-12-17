@@ -19,22 +19,33 @@ fails:
 {"v":1,"drill":NAME,"result":"pass"|"fail"|"invalid","seed":N,"invariants":[...],"faults":[...],"violations":[...]}
 ```
 
-`tod::drill::line` prints it by hand, as the load's line is printed. `invariants` holds the drill's invariant,
+`tod::drill::verdict::line` formats it by hand, as the load's line is printed, and `tod::drill::world::run` writes
+it. `invariants` holds the drill's invariant,
 `I5` for `stop-intake` and `I3` for `cancel-wait`; `faults` holds the deployment's fault word of the drill, `delay`
 and `reorder`; `violations` holds the clause id of each violation the predicates reported, one entry for each
 violation in the order of the joined tally, so the control of `stop-intake` prints `I1.e` once for each delivery
-of its burst and once for its source. A clause id is a fixed text of the core and holds no quote or backslash.
+of its burst and once for its source. A clause id is a fixed text of the core and holds no quote or backslash, and
+the line's list holds no other text: `Judged` keeps its facts and its clause ids private, `Judge::judged` and
+`Judged::unbuilt` alone build one, and `Judge` takes each clause from the core's predicates, `Judge::end` through
+the `Drill` it is given.
 
-The seed is a `u64`. `main` takes it from `drill::seed`, the low 64 bits of the host's reading of the nanoseconds
-since the Unix epoch, and reads no `TOD_SEED`; the case `no_source_file_of_the_binary_reads_tod_seed` reads every
-source file of the package. The library function `drill::world::run(drill, seed, parent, recovery, out)` takes the
-seed as an argument, so a repository test replays a printed seed and reads the same bytes.
+The seed is a `u64`. `main` takes it from `drill::seed`, the host's reading of the nanoseconds since the Unix
+epoch masked to its low 53 bits (`drill::SEED_BOUND`, 2^53 - 1), so a reader that holds JSON numbers as 64-bit
+floats reads the printed seed exactly; it reads no `TOD_SEED`, and the case
+`no_source_file_of_the_binary_reads_tod_seed` reads every source file of the package. The library function
+`drill::world::run(drill, seed, parent, recovery, out)` takes any `u64` seed as an argument, so a repository test
+replays a printed seed and reads the same bytes. A seed fixes the schedule, the ids and the store's clock; the
+host's timing stands outside it. The spool's opening waits on its locks against the host's clock, so a stall of
+the host past the spool's busy timeout of 5,000 ms inside the set-up reads as a world that was not built, and the
+line reads `invalid` at any seed.
 
 The status is 0 whenever the line was written, whatever its result, and 1 where the write to standard output
 failed; the command then tries one line, `tod drill: standard output failed`, on standard error. A step's error
 becomes a verdict and never a panic: an error of a kernel verb, a store or the spool on a step of the script ends
 the script and reads as a missed expected answer, and a directory, a set-up or a registration that fails reads as
-a world that was not built. By the verdict's order of
+a world that was not built. A script that a step's error ended takes one more snapshot, whose rows go to
+`check_state` and `check_step` where it reads, since an erring verb may have committed, and the drill's end
+condition, which judges a script that reached its end, is not called. By the verdict's order of
 `221-the-verdict-s-order-and-why-a-pass-needs-a-premise.md`, a step that errs before the drill observed its fault
 leaves that fault unseen and prints `invalid`, and one that errs after prints `fail`, unless a predicate reported a
 violation, which prints `fail` in both cases.
@@ -43,7 +54,8 @@ violation, which prints `fail` in both cases.
 the case `the_sources_read_the_environment_by_the_closed_list_alone`, in `crates/tod/tests/serve.rs` and in
 `crates/tod/tests/serve_parts.rs`, names that read, `load::parent(std::env::var_os("TMPDIR"))`, in `src/main.rs`,
 where it named `load::run(name, &load::parent(std::env::var_os("TMPDIR")))`; each case still finds the read once
-in `src/main.rs` and reports every other read of the environment under `src`.
+in `src/main.rs` and reports every other read of the environment under `src`, and it finds `parent()` called on
+two lines of `src/main.rs` alone, the load arm's and then the drill arm's, with a planted third caller refused.
 
 These landed passages turn false with the word `drill`; each is quoted and ends here, and the landed files keep
 their bytes:
@@ -60,3 +72,6 @@ their bytes:
   one of three arms, and a drill line calls `drill::world::run`, which writes the drill's
   line. `main` converts the one
   `Exit` of each arm once.
+
+The exception that `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` states for a store beneath a load's
+directory holds for a drill's stores too, as `221-a-drill-s-directory-and-its-world.md` states.

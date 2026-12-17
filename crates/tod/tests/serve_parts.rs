@@ -601,6 +601,16 @@ mod sv_02_args_refused_line {
     const READS: [(&str, &str); 1] =
         [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
 
+    /// `two_arms` assumes each `parent()` call shares a line with its enclosing `run` call.
+    fn two_arms(text: &str) -> bool {
+        let kept = outside_tests(text);
+        let calls = kept.lines().filter(|line| line.contains("parent()"));
+        let calls: Vec<&str> = calls.filter(|line| !line.contains("fn parent()")).collect();
+        calls.len() == 2
+            && calls[0].contains("load::run(")
+            && calls[1].contains("drill::world::run(")
+    }
+
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
     /// matches, and the count of each entry's matches in its file.
     fn judged(found: &[(String, String)]) -> (Vec<String>, Vec<usize>) {
@@ -647,6 +657,19 @@ mod sv_02_args_refused_line {
         assert_eq!(counts, [1], "each read of the list stands once in its file");
         let read = READS[0].1;
         let at = |file: &str| format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
+        let main = found.iter().find(|(path, _)| *path == at("src/main.rs"));
+        let main = &main.expect("src/main.rs is read").1;
+        assert!(
+            two_arms(main),
+            "parent() serves the load and drill arms alone"
+        );
+        let third = format!("{main}\nfn other() {{\n    let _ = status(&parent());\n}}\n");
+        assert!(!two_arms(&third), "a third caller of parent() is refused");
+        let swapped = main.replace("drill::world::run(", "operator::run(");
+        assert!(
+            !two_arms(&swapped),
+            "a caller outside the drill arm is refused"
+        );
         let planted = [
             (
                 at("src/main.rs"),

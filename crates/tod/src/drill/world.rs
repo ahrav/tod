@@ -4,21 +4,21 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use tod_core::port_error::PortError;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{RecordKind, RecordStore};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    CompartmentId, DeliveryKey, DestinationId, EventKind, Key, Position, Receipt, SourceCursor,
-    Timestamp, WorkerId,
+    CompartmentId, ContentHash, DeliveryId, DeliveryKey, DestinationId, EventId, EventKind, Key,
+    Position, Receipt, SourceCursor, Timestamp, WorkerId,
 };
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::Kernel;
 use tod_store_sqlite::HostClock;
 
 use super::verdict::{Facts, Judge, Judged, Verdict, line};
-use super::{Drill, Recovery, cancel_wait, stop_intake};
+use super::{DESTINATION, Drill, Recovery, cancel_wait, stop_intake};
 use crate::load;
 use crate::serve::Stops;
 use crate::serve::layout::{Layout, SINK};
@@ -27,7 +27,6 @@ use crate::serve::stop::Stop;
 use crate::serve::wire::{self, Fixed};
 use crate::stores::Scratch;
 
-pub const DESTINATION: &str = "test";
 pub const START: Timestamp = Timestamp::from_millis(1_767_225_600_000);
 pub(super) const KIND: &str = "drill";
 pub(super) const TAKE: usize = 64;
@@ -35,14 +34,8 @@ pub(super) const TAKE: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Missed;
 
-impl From<KernelError> for Missed {
-    fn from(_: KernelError) -> Self {
-        Self
-    }
-}
-
-impl From<PortError> for Missed {
-    fn from(_: PortError) -> Self {
+impl<E: std::error::Error> From<E> for Missed {
+    fn from(_: E) -> Self {
         Self
     }
 }
@@ -53,13 +46,14 @@ pub struct World {
     pub(super) clock: Arc<InMemoryClock>,
     opened: Opened,
     pub(super) kernel: Kernel,
-    appended: Vec<(Position, DeliveryKey)>,
+    base: Position,
+    appended: Vec<DeliveryKey>,
     compartment: CompartmentId,
 }
 
 impl World {
     pub fn build(dir: &Path, drill: Drill, id_seed: u64) -> Option<Self> {
-        let run = Scratch::new(dir, drill.name()).ok()?;
+        let run = Scratch::new(&load::private(dir).ok()?, drill.name()).ok()?;
         let clock = Arc::new(InMemoryClock::new(START));
         let read = clock.clone();
         let store_clock: HostClock = Arc::new(move || read.now());
@@ -70,14 +64,16 @@ impl World {
         let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &*entropy);
         let opened = setup::set_up(&layout, &store_clock, &publish, ids, &stops).ok()?;
         let worker = WorkerId::mint(START, entropy.next_u128())?;
+        let compartment = wire::registered(&opened, &publish).ok()?;
+        let base = opened.spool.acked(&setup::source()).ok()?;
         let ports = wire::service_ports(&opened, &Fixed::default(), clock.clone(), entropy);
-        let compartment = load::cursor(&*opened.records).ok()?.compartment;
         Some(Self {
             run,
             layout,
             clock,
             opened,
             kernel: Kernel::new(ports, worker),
+            base,
             appended: Vec::new(),
             compartment,
         })
@@ -88,11 +84,24 @@ impl World {
     }
 
     pub(super) fn append(&mut self, arrival: &Arrival) -> Result<(), Missed> {
-        let at = self.opened.spool.append(&setup::source(), arrival)?;
-        self.appended.push((at, arrival.key().clone()));
+        self.opened.spool.append(&setup::source(), arrival)?;
+        self.appended.push(arrival.key().clone());
         Ok(())
     }
 
+    pub(super) fn stored(&self, judge: &Judge, sent: &Arrival) -> Result<Option<EventId>, Missed> {
+        let delivery = DeliveryId::new(setup::source(), sent.key().clone());
+        let last = judge.last().ok_or(Missed)?;
+        let mut events = last.events().filter(|event| event.delivery_id == delivery);
+        let (Some(event), None) = (events.next(), events.next()) else {
+            return Ok(None);
+        };
+        let blobs = &self.opened.blobs;
+        let bytes = blobs.get(self.compartment, &event.payload_hash)?;
+        Ok((bytes.as_deref() == Some(sent.payload())).then_some(event.id))
+    }
+
+    /// A stable record store, spool and sink let `snapshot` observe one consistent state across sequential reads.
     pub fn snapshot(&self) -> Result<Snapshot, Missed> {
         let records = &*self.opened.records;
         let at = records.now()?;
@@ -101,11 +110,14 @@ impl World {
             rows.extend(records.scan(kind)?);
         }
         let source = setup::source();
-        let stored = self.cursor()?.position;
-        let acked = self.opened.spool.acked(&source)?;
-        let through = |at: Position| self.appended.iter().filter(|(put, _)| *put <= at).count();
-        let pushed = self.appended.iter().map(|(_, key)| key.clone()).collect();
-        let log = SourceLog::new(source, pushed, through(stored), through(acked));
+        let ordinal = |at: Position| match at.get().checked_sub(self.base.get()) {
+            Some(n) => usize::try_from(n).map_err(|_| Missed),
+            None if at == Position::START => Ok(0),
+            None => Err(Missed),
+        };
+        let stored = ordinal(self.cursor()?.position)?;
+        let acked = ordinal(self.opened.spool.acked(&source)?)?;
+        let log = SourceLog::new(source, self.appended.clone(), stored, acked);
         let writes = held_writes(&self.layout.data().join(SINK))?;
         let destination = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
         let sink = DestinationLog::new(destination, writes, Vec::new());
@@ -128,22 +140,37 @@ fn held_writes(sink: &Path) -> Result<Vec<HeldWrite>, Missed> {
     let lines = text
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'));
-    lines.map(held_write).collect::<Option<_>>().ok_or(Missed)
+    let writes = lines.enumerate().map(|(n, line)| held_write(n + 1, line));
+    let writes: Vec<HeldWrite> = writes.collect::<Option<_>>().ok_or(Missed)?;
+    let keys: BTreeSet<_> = writes.iter().map(|write| write.operation).collect();
+    (keys.len() == writes.len()).then_some(writes).ok_or(Missed)
 }
 
-fn held_write(line: &str) -> Option<HeldWrite> {
-    let (key, rest) = line.strip_prefix(r#"{"key":""#)?.split_at_checked(64)?;
-    let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
-    if !rest.starts_with('"') || !key.bytes().all(hex) {
-        return None;
-    }
-    let byte = |at: usize| u8::from_str_radix(&key[2 * at..2 * at + 2], 16).ok();
-    let bytes: Vec<u8> = (0..32).map(byte).collect::<Option<_>>()?;
-    let Ok(Key::Operation(operation)) = Key::from_bytes(RecordKind::Operation, &bytes) else {
+fn held_write(n: usize, line: &str) -> Option<HeldWrite> {
+    let field = |name: &str| {
+        let (_, rest) = line.split_once(&format!(r#""{name}":""#))?;
+        rest.split_once('"').map(|(value, _)| value)
+    };
+    let bytes = |hex: &str| -> Option<Vec<u8>> {
+        let pair = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok();
+        (0..hex.len()).step_by(2).map(pair).collect()
+    };
+    let (key, payload) = (bytes(field("key")?)?, bytes(field("payload")?)?);
+    let Ok(Key::Operation(operation)) = Key::from_bytes(RecordKind::Operation, &key) else {
         return None;
     };
-    let (_, receipt) = line.strip_suffix("\"}\n")?.rsplit_once(r#""receipt":""#)?;
-    Some(HeldWrite::new(operation, Receipt::new(receipt).ok()?))
+    let receipt = Receipt::new(&format!("line-{n}")).ok()?;
+    let hash = ContentHash::of(&payload);
+    let [key, to, payload, hash] =
+        [&key, DESTINATION.as_bytes(), &payload, hash.as_bytes()].map(hex);
+    let canonical = format!(
+        r#"{{"key":"{key}","destination":"{to}","payload":"{payload}","payload_hash":"{hash}","receipt":"line-{n}"}}"#
+    );
+    (line.strip_suffix('\n')? == canonical).then(|| HeldWrite::new(operation, receipt))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(super) fn arrival(key: &str) -> Result<Arrival, Missed> {
@@ -164,7 +191,10 @@ pub struct Played {
 }
 
 pub fn play(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Option<Played> {
-    let mut world = World::build(dir, drill, !seed)?;
+    World::build(dir, drill, !seed).map(|world| played(drill, seed, world, recovery))
+}
+
+pub fn played(drill: Drill, seed: u64, mut world: World, recovery: Recovery) -> Played {
     let (mut judge, draws) = (Judge::default(), InMemoryEntropy::new(seed));
     let mut facts = Facts {
         unseen: true,
@@ -180,22 +210,27 @@ pub fn play(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Option<P
             cancel_wait::script(&mut world, &mut judge, &schedule, recovery, &mut facts)
         }
     };
-    facts.missed |= played.is_err();
-    judge.end(drill.end());
-    Some(Played {
+    if played.is_ok() {
+        judge.end(drill);
+    } else {
+        facts.missed = true;
+        let _ = world.observe(&mut judge);
+    }
+    Played {
         world,
         judge,
         facts,
-    })
+    }
 }
 
 pub fn judge(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Judged {
-    let Some(played) = play(drill, seed, dir, recovery) else {
+    play(drill, seed, dir, recovery).map_or_else(Judged::unbuilt, |played| judged(drill, played))
+}
+
+pub fn judged(drill: Drill, played: Played) -> Judged {
+    let judged = played.judge.judged(drill, played.facts);
+    if judged.verdict() == Verdict::Pass && !played.world.remove() {
         return Judged::unbuilt();
-    };
-    let mut judged = played.judge.judged(drill, played.facts);
-    if judged.verdict() == Verdict::Pass {
-        judged.facts.unbuilt = !played.world.remove();
     }
     judged
 }
@@ -225,65 +260,206 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::fs::OpenOptions;
+    use std::fs::{self, OpenOptions};
     use std::io::Write;
 
     use tod_core::ports::destination::Destination;
+    use tod_core::ports::intake::Intake;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::predicates::HeldWrite;
     use tod_core::records::{
-        ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt, ScopeId, Serves,
-        TaskId, Timestamp,
+        ContentHash, DestinationId, EffectKind, Key, Operation, OperationId, Position, Receipt,
+        ScopeId, Serves, TaskId, Timestamp,
     };
 
-    use super::{DESTINATION, World, held_write};
-    use crate::drill::Drill;
+    use super::{
+        DESTINATION, Missed, World, arrival, held_write, held_writes, hex, judge, judged, played,
+    };
+    use crate::drill::verdict::{Judge, Judged, Verdict};
+    use crate::drill::{Drill, Recovery};
     use crate::serve::layout::SINK;
+    use crate::serve::setup;
     use crate::stores::Scratch;
+
+    fn case(name: &str) -> Scratch {
+        let binary = std::env::current_exe().expect("the test binary");
+        Scratch::new(binary.parent().unwrap(), name).expect("a case")
+    }
+
+    fn finish(case: &Scratch) {
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case is removed");
+    }
+
+    fn operation(world: &World, effect: &str, payload: &[u8]) -> Operation {
+        let destination = DestinationId::new(DESTINATION).unwrap();
+        let task = TaskId::mint(Timestamp::from_millis(1), 7).unwrap();
+        let kind = EffectKind::new(effect).unwrap();
+        let id = OperationId::derive(world.compartment, task, Serves::Goal, &kind, &destination);
+        let (hash, at) = (ContentHash::of(payload), Timestamp::from_millis(1));
+        let compartment = world.compartment;
+        Operation::new(id, task, hash, destination, ScopeId::STORE, compartment, at)
+    }
 
     #[test]
     fn the_snapshot_holds_each_complete_line_of_the_sink_as_a_held_write() {
-        let binary = std::env::current_exe().expect("the test binary");
-        let case = Scratch::new(binary.parent().unwrap(), "drill-sink").expect("a case");
+        let case = case("drill-sink");
         let world = World::build(case.path(), Drill::CancelWait, 5).expect("a world");
-        let destination = DestinationId::new(DESTINATION).unwrap();
-        let task = TaskId::mint(Timestamp::from_millis(1), 7).unwrap();
-        let kind = EffectKind::new("post").unwrap();
-        let id = OperationId::derive(world.compartment, task, Serves::Goal, &kind, &destination);
-        let at = Timestamp::from_millis(1);
-        let (hash, scope) = (ContentHash::of(b"x"), ScopeId::STORE);
-        let operation = Operation::new(id, task, hash, destination, scope, world.compartment, at);
-        let receipt = world
-            .opened
-            .sink
-            .deliver(&operation, b"x")
-            .expect("a write");
-        assert_eq!(receipt, Receipt::new("line-1").unwrap());
+        let mut sent = [("post", b"one".as_slice()), ("note", b"".as_slice())]
+            .map(|(effect, payload)| (operation(&world, effect, payload), payload));
+        sent.sort_by_key(|one| std::cmp::Reverse(one.0.id));
+        for (n, (operation, payload)) in sent.iter().enumerate() {
+            let receipt = world.opened.sink.deliver(operation, payload);
+            let line = Receipt::new(&format!("line-{}", n + 1)).unwrap();
+            assert_eq!(receipt.expect("a write"), line);
+        }
         let sink = world.layout.data().join(SINK);
         let mut file = OpenOptions::new().append(true).open(&sink).unwrap();
         file.write_all(br#"{"key":"ab"#).expect("a torn line");
         let snapshot = world.snapshot().expect("a snapshot");
-        let log = snapshot
-            .destinations()
-            .values()
-            .next()
-            .expect("the sink's log");
-        assert_eq!(log.writes, [HeldWrite::new(id, receipt)]);
+        let test = DestinationId::new("test").unwrap();
+        let log = &snapshot.destinations()[&test];
+        let writes = ["line-1", "line-2"].map(|line| Receipt::new(line).unwrap());
+        let writes = [0, 1].map(|n| HeldWrite::new(sent[n].0.id, writes[n].clone()));
+        assert_eq!(log.writes, writes, "both writes in landing order");
         assert!(log.sends.is_empty());
-        let line = std::fs::read_to_string(&sink).unwrap();
-        let first = line.split_inclusive('\n').next().unwrap();
-        assert_eq!(held_write(first).map(|write| write.operation), Some(id));
+        let text = fs::read_to_string(&sink).unwrap();
+        let first = text.split_inclusive('\n').next().unwrap();
+        let found = held_write(1, first).map(|write| write.operation);
+        assert_eq!(found, Some(sent[0].0.id));
+        assert_eq!(
+            held_write(2, first),
+            None,
+            "the receipt names the line's ordinal"
+        );
         let upper = format!(
             "{}{}{}",
             &first[..8],
             first[8..72].to_uppercase(),
             &first[72..]
         );
-        let unquoted = format!("{}{}", &first[..72], &first[73..]);
-        for refused in [upper.as_str(), unquoted.as_str(), "{}\n"] {
-            assert_eq!(held_write(refused), None, "{refused}");
+        let hash = |bytes: &[u8]| hex(ContentHash::of(bytes).as_bytes());
+        let refused = [
+            upper,
+            format!("{}{}", &first[..72], &first[73..]),
+            first.replacen(r#"","destination"#, r#"""destination"#, 1),
+            first.replacen(&hex(b"test"), &hex(b"tesu"), 1),
+            first.replacen(&hash(sent[0].1), &hash(b"other"), 1),
+            first.replacen("line-1", "line-2", 1),
+            "{}\n".to_owned(),
+        ];
+        for line in &refused {
+            assert_ne!(line, first);
+            assert_eq!(held_write(1, line), None, "{line}");
         }
+        let repeated = case.path().join("repeated.jsonl");
+        let again = first.replacen("line-1", "line-2", 1);
+        assert!(held_write(2, &again).is_some(), "{again}");
+        fs::write(&repeated, format!("{first}{again}")).unwrap();
+        assert_eq!(held_writes(&repeated), Err(Missed), "a repeated key");
+        fs::remove_file(&repeated).unwrap();
         assert!(world.remove(), "the run's names are removed");
-        case.remove(&[], &[case.path().to_path_buf()])
-            .expect("the case is removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn the_world_grants_publish_on_test_alone() {
+        let case = case("drill-grant");
+        let world = World::build(case.path(), Drill::StopIntake, 1).expect("a world");
+        let cursor = world.cursor().expect("the cursor");
+        let row = world.opened.records.get(&Key::Scope(cursor.scope));
+        let Ok(Some(row)) = row else {
+            panic!("the scope reads");
+        };
+        let Record::Scope(scope) = row.into_record() else {
+            panic!("a scope");
+        };
+        let test = DestinationId::new("test").unwrap();
+        let granted: Vec<&DestinationId> = scope.authority.publish_set().collect();
+        assert_eq!(granted, [&test]);
+        let snapshot = world.snapshot().expect("a snapshot");
+        let logs: Vec<&DestinationId> = snapshot.destinations().keys().collect();
+        assert_eq!(logs, [&test]);
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn each_snapshot_goes_to_check_state_with_the_spools_ordinals() {
+        let case = case("drill-ordinals");
+        let mut world = World::build(case.path(), Drill::StopIntake, 2).expect("a world");
+        let source = setup::source();
+        let base = world.opened.spool.acked(&source).unwrap();
+        world.append(&arrival("k").unwrap()).unwrap();
+        let tail = Position::new(base.get() + 1).unwrap();
+        world.opened.spool.ack(&source, tail).unwrap();
+        let mut judge = Judge::default();
+        world.observe(&mut judge).expect("a snapshot");
+        let clauses = |judge: &Judge| {
+            let violations = judge.tally().violations.iter();
+            violations
+                .map(|violation| violation.clause)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(clauses(&judge), ["I1.b"], "acknowledged ahead of stored");
+        let log = &judge.last().unwrap().sources()[&source];
+        assert_eq!((log.stored, log.acked), (0, 1));
+        let row = world.opened.records.get(&Key::SourceCursor(source.clone()));
+        let row = row.unwrap().unwrap();
+        let version = row.version();
+        let Record::SourceCursor(mut cursor) = row.into_record() else {
+            panic!("a cursor");
+        };
+        cursor.position = Position::new(base.get() + 2).unwrap();
+        let put = Record::SourceCursor(cursor);
+        let commit = Transaction::new().put(put, Expect::Version(version));
+        world.opened.records.commit(commit).expect("a commit");
+        let mut judge = Judge::default();
+        world.observe(&mut judge).expect("a snapshot");
+        let log = &judge.last().unwrap().sources()[&source];
+        assert_eq!((log.stored, log.acked), (2, 1), "a cursor past the tail");
+        assert!(clauses(&judge).contains(&"I1.a"), "{:?}", clauses(&judge));
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_step_error_before_the_fault_reads_invalid_with_no_end_clause() {
+        let case = case("drill-cut");
+        for drill in Drill::ALL {
+            let world = World::build(case.path(), drill, 3).expect("a world");
+            let sink = world.layout.data().join(SINK);
+            fs::remove_file(&sink).unwrap();
+            fs::create_dir(&sink).unwrap();
+            let played = played(drill, 3, world, Recovery::Played);
+            assert!(played.facts.unseen && played.facts.missed, "{drill:?}");
+            let judged = played.judge.judged(drill, played.facts);
+            assert!(judged.violations().is_empty(), "{judged:?}");
+            assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
+            fs::remove_dir(&sink).unwrap();
+            fs::write(&sink, b"").unwrap();
+            assert!(played.world.remove(), "the run's names are removed");
+        }
+        finish(&case);
+    }
+
+    #[test]
+    fn a_passing_world_whose_removal_fails_reads_invalid_and_keeps_its_directory() {
+        let case = case("drill-unremoved");
+        let absent = case.path().join("absent");
+        let unbuilt = judge(Drill::StopIntake, 0, &absent, Recovery::Played);
+        assert_eq!(unbuilt, Judged::unbuilt());
+        let world = World::build(case.path(), Drill::StopIntake, 0).expect("a world");
+        let run = world.run.path().to_path_buf();
+        let planted = run.join("planted");
+        fs::write(&planted, b"kept").unwrap();
+        let played = played(Drill::StopIntake, 0, world, Recovery::Played);
+        let found = played.judge.judged(Drill::StopIntake, played.facts);
+        assert_eq!(found.verdict(), Verdict::Pass, "{found:?}");
+        assert_eq!(judged(Drill::StopIntake, played), Judged::unbuilt());
+        assert_eq!(fs::read(&planted).unwrap(), b"kept");
+        fs::remove_file(&planted).unwrap();
+        fs::remove_dir(&run).unwrap();
+        finish(&case);
     }
 }
