@@ -8,7 +8,8 @@ log's index and synced nothing. The pass that next reached the log's end copied 
 synced the file. Where that one sync failed, no call reported it, the pass after it copied only the frames above
 the mark behind a sync that passed, and the engine then started the log again: the pages of the early pass stood
 in no log and on no disk. That is the second limit of "Two durability modes". A model that fails one sync call at a
-time measured it, and the first-use step of "A handle's first use empties a log that holds bytes" could make such
+time measured it (the crate `tod-syncfault` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-2` at
+`eaddead1`, which no branch of the repository merges), and the first-use step of "A handle's first use empties a log that holds bytes" could make such
 an early pass itself at a first put beside a reader. The rule is the intake spool's
 (`161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md`); adapters share no code, so the function is
 this crate's own. Below, the *mark* is the count of frames that the index holds as copied, a *pass* is one
@@ -66,15 +67,17 @@ fill, 1,000 frames of 536 bytes or 536,000 bytes, the handle reads the log's fra
 main.wal_checkpoint(NOOP)`, which copies nothing and takes no checkpoint lock (71299). Where that reading is one row
 with first column 0, at least `threshold` frames and more frames than the mark, the handle runs the function with
 the full statement, not patient. A reading whose first column is not 0 runs no pass, and neither does an engine
-error of the reading whose primary code is busy. Whole or held back, the put answers `Ok`; a held-back pass runs
+error of the reading or of the pass whose class is busy, primary code 5 or 6: a peer of a shared cache inside a
+transaction answers 6 to every checkpoint statement, and the engine then copies nothing (`sqlite3.c` 84135 to 84136).
+Whole or held back, the put answers `Ok`; a held-back pass runs
 again behind the next commit whose reading shows the same. Both durability modes take it. The payload's length
 stands in the gate because a put can carry the log past the threshold by itself: with the length read ahead of the
 write alone, a first put of 1 MiB runs no pass, and the landed case
 `the_log_of_an_open_compartment_stays_near_the_engines_checkpoint_threshold`, which holds the log between 1 MiB and
 2 MiB behind four puts of 1 MiB, fails.
 
-**A failed pass is the answer of the put that ran it.** An engine error of the reading that is not busy, or of the
-pass, quarantines the handle with a fault at the step `copy the compartment's log`, with the error's class and the
+**A failed pass is the answer of the put that ran it.** An engine error of the reading or of the pass whose class is
+not busy quarantines the handle with a fault at the step `copy the compartment's log`, with the error's class and the
 engine's extended code, and the put answers `OutcomeUnknown`, the kind the crate answers for an engine error from
 `COMMIT`. A failed sync of the compartment's file inside the pass is such an error: the engine returns it ahead of
 the mark's store, so the mark stands where it stood and the log keeps every frame. The put's commit itself stands:
@@ -99,7 +102,8 @@ failed, though one of the log can have, whose commit is not in the index.
 (256 MiB), the handle first runs the function with the truncating statement, patient. Whole: the log is empty and
 the put goes on. Held back: the put answers `Unavailable` with the detail `copy the compartment's log failed: busy
 error, code 5`, sets no fault and writes nothing, and the handle stays usable, as behind a busy `BEGIN`; the next put
-tries again. An engine error: the handle is quarantined at that step and the put answers `Unavailable`, with nothing
+tries again. An engine error of class busy, such as code 6 of a shared cache, answers the same with its own code and
+no fault. Any other engine error: the handle is quarantined at that step and the put answers `Unavailable`, with nothing
 written. So a put starts its write only beside a log shorter than the bound, and the log's file holds at most the
 bound and one payload's frames for each handle that writes, since each handle reads the length ahead of its own
 write. The handle runs no sync of its own for the truncation at the bound: the engine syncs the log ahead of the
@@ -132,7 +136,13 @@ promise: the copy loop tests the interrupt before its first write; a whole pass 
 sync; the interrupt stays set until the next statement; and a busy handler may interrupt its own connection, as the
 spool's entry reads the engine's page, which says that a busy handler "should not take any actions which modify the
 database connection that invoked the busy handler" (https://www.sqlite.org/c3ref/busy_handler.html). An interrupt
-stores one flag and takes no lock. A change of the engine's version lands only with the four cases below green.
+stores one flag and takes no lock. The binding's interrupt handle interrupts a connection that owns its native
+handle and does nothing on a wrapper from `Connection::from_handle`, so the rule rests on the condition that
+`adopt` states, that the connection owns its native handle. The cases hold the first and the third behaviors; the
+second, the sync of the file ahead of the mark's store (`sqlite3.c` 69282 to 69291), rests on a reading of the
+source alone, since no case can fail a sync. A change of the engine's version lands only with the cases below green
+and with that part of `walCheckpoint`, from the copy loop to the store of the mark, read again at the new version,
+or with a run of the sync-fault harness over the new build.
 
 **The costs.** Where the log's length cannot be read, the handle runs no bound and reads the log only where the
 payload alone reaches the gate. A full pass keeps the log file's length, so once the file has reached 536,000 bytes
@@ -182,15 +192,20 @@ Eight limits stay.
    that only reads runs no pass, and its last close is such a checkpoint. That the log stays where that checkpoint
    fails is read from the source and held by no case.
 4. The file system. On ext4's default mount a second write of the same cached pages behind a failed sync leaves
-   them off the disk although its sync passes; the spool's ticket, published beside this one, states it for all
-   three stores. The quarantine stops this handle's puts and reports the failure. It repairs nothing there: that
-   connection's close runs no checkpoint, and a later handle's step runs one from the same cache through a new
-   descriptor.
+   them off the disk although its sync passes: a measurement outside the repository on a failing device showed it
+   for all three stores, as the ticket of the intake spool's rule, published beside this one, states; no case of
+   this repository measures it. The quarantine stops this handle's puts and reports the failure. It repairs nothing
+   there: that connection's close runs no checkpoint, and a later handle's step runs one from the same cache
+   through a new descriptor.
 5. The evidence. No case fails the engine's sync of a compartment's file: the crate's tests have no seam under the
    engine's file layer. The case of a failed pass plants the engine error that the crate's tests can reach, a denied
    statement, and the function answers every engine error that is neither busy nor an interrupt in one arm. The
-   images are models. A harness outside the repository that fails the real sync call, one call at a time, under the
-   engine and keeps the image that a power loss would leave, is the measurement of the rule.
+   images are models built from the file and the log as the running kernel's page cache shows them: no image is
+   cold, torn or partly copied, and none follows the truncation at the bound, whose claim after a power loss rests
+   on the engine's sync of the new log's header (71080). A harness outside the repository that fails the real sync
+   call, one call at a time, under the engine and keeps the image that a power loss would leave, is the measurement
+   of the rule; the cases cover the mark and the file's bytes of the harness's rows, and the probe stage runs the
+   harness over this build.
 6. Costs on the serving path, stated above and not tuned here.
 7. No order among handles. Peers' transactions that span each commit, a reader's or a writer's, can hold every pass
    back until the bound, which then refuses puts until a pass is whole. No case measures how often a pass is held
@@ -198,18 +213,21 @@ Eight limits stay.
 8. `NoSync`. The passes run in both modes; the mode promises nothing after a power loss, as before, the step does not
    run under it, and no case of this entry runs under it.
 
-**The cases.** Four unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
+**The cases.** Five unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
 behind the log's end holds back, behind a put past the threshold on a connection of the lazy open, leaves the mark at
 0, the file's bytes as they were and the busy timeout at 5,000 ms, and runs again and whole once the reader has
 left; an image of the saved file with the pages of the saved log's frames above the saved mark written over it, and
-no log, answers every payload acknowledged ahead of the save. It stands for the model's rows `blobs-reader`. A full
+no log, answers every payload acknowledged ahead of the save, and an image whose mark stands at the reader's
+snapshot, as the automatic checkpoint left it, lacks the three payloads of the early pass. It covers the mark and
+the file's bytes of the model's rows `blobs-reader`. A full
 pass that an authorizer denies answers its put `OutcomeUnknown` with the detail `copy the compartment's log failed:
 other error, code 23` and quarantines, the payload stands for `get` and in the image of the file beside the log, the
 handle's drop keeps the file's and the log's bytes, and a new handle's first put, a repeat, empties the log. A step
-beside a reader behind the log's end answers busy, quarantines nothing and moves no mark; it stands for the model's
-row `blobs-opener`. At a lowered bound a pass that a reader holds back refuses the put with the busy detail at `copy
+beside a reader behind the log's end answers busy, quarantines nothing and moves no mark; it covers the mark of the
+model's row `blobs-opener`. At a lowered bound a pass that a reader holds back refuses the put with the busy detail at `copy
 the compartment's log`, no fault and nothing written, and a whole pass lets the same put through beside a log shorter
-than the bound. Five cases of the first-use step read the step through the function, by the lead's ruling of 17
+than the bound. A reading that a sibling of a shared cache locks answers the put's commit `Ok` with no fault, and the
+pass behind the sibling's end is whole. Five cases of the first-use step read the step through the function, by the lead's ruling of 17
 December: a step reads the busy timeout twice, a busy step beside an older reader leaves the mark at 0, and an
 interrupt behind the checkpoint statement's row holds the step back.
 
