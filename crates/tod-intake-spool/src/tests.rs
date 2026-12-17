@@ -10238,3 +10238,47 @@ fn a_failed_commit_leaves_the_handle_dead_behind_a_further_call() {
     drop(handle);
     case.remove();
 }
+
+#[test]
+fn a_commit_whose_threshold_checkpoint_cannot_read_the_busy_timeout_leaves_the_handle_dead() {
+    for (denied, leg) in [(2, "ahead of the checkpoint"), (3, "behind the restore")] {
+        let mut case = case("dead-behind-timeout-read");
+        let (_, mut handle) = spool(&mut case);
+        let name = source("producer");
+        handle.threshold = 1;
+        assert_eq!(handle.append(&name, &arrival("a")), Ok(at(BASE + 1)));
+        let reads = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&reads);
+        handle
+            .lock()
+            .as_mut()
+            .expect("a live connection")
+            .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                        && seen.fetch_add(1, Ordering::Relaxed) + 1 == denied =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }))
+            .expect("install the authorizer");
+        assert_eq!(
+            handle.append(&name, &arrival("b")),
+            Ok(at(BASE + 2)),
+            "{leg}: the commit stands and the call answers its position"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            denied,
+            "{leg}: the reads of the busy timeout up to the denied one"
+        );
+        assert!(handle.is_dead(), "{leg}: the handle reads dead");
+        assert!(
+            unavailable(handle.last(&name)),
+            "{leg}: a further call answers unavailable"
+        );
+        drop(handle);
+        case.remove();
+    }
+}
