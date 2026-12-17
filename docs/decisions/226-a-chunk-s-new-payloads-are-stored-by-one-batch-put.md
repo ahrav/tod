@@ -335,9 +335,14 @@ leave the span stand nowhere else in the trace.
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
 `burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. The measure gate's five
 runs of each bench on the hardware class, base against this change's last code head, give the burst pair's
-readings and their distances from those limits. They are owed: a documents step behind the gate's run writes them
-here with the measured commit. Runs on a host outside the hardware class are a rehearsal that grades nothing, and
-this entry takes no distance from them. Close would be 216,436 events/s or more and 0.0088 s or less.
+readings and their distances from those limits. The gate measured the commit `62e00f98` against its base
+`965a5b39`, and `62e00f98` is the last head whose code lines equal this change's final head's, as issue 226's
+definition of a decision entry has it. `burst_intake` read 571.559667 events/s at the base and 2723.222031
+events/s at the head, and `oldest_pending_age` read 3.296 s at the base and 0.687 s at the head. The head's
+`burst_intake` stands at 1.13 percent of its limit, the limit 88.3 times the reading, and the head's
+`oldest_pending_age` at 85.9 times its limit. Runs on a host outside the hardware class are a rehearsal that
+grades nothing, and this entry takes no distance from them. Close would be 216,436 events/s or more and 0.0088 s
+or less. Neither reading reaches them, at the base or at the head.
 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of
