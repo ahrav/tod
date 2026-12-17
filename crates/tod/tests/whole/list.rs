@@ -23,6 +23,8 @@ pub const LIST: &str = "TOD_WHOLE_LIST";
 pub const CLOCK_MS: &str = "TOD_WHOLE_CLOCK_MS";
 /// With `TOD_WHOLE_LIST_LAID=torn`, `lay` leaves `spool.at` ending at the entry's base field.
 pub const LAID: &str = "TOD_WHOLE_LIST_LAID";
+pub const GONE: &str = "TOD_WHOLE_LIST_GONE";
+const PHANTOM: &str = "spool-77";
 const FILE: &str = "spool.at";
 const FLOOR: u64 = 1 << 21;
 const END: &str = "end";
@@ -124,6 +126,23 @@ pub fn lay(root: &Path, kind: &str) {
     if kind == "torn" {
         fs::write(root.join(FILE), "spool-9 18848").expect("the torn entry is laid");
     }
+    if kind == "phantom" && appends() {
+        let later = system_clock().as_millis() + 3_600_000;
+        append(root, PHANTOM, later << 20);
+    } else if kind == "phantom" {
+        crate::replace::write_chain(root, &[SPOOL.to_owned(), PHANTOM.to_owned()]);
+    }
+}
+
+/// After `remove` succeeds, the chain still names the spool at its original path.
+pub fn remove(root: &Path, which: &str) -> Option<String> {
+    let names = crate::replace::chain(root);
+    let name = match which {
+        "newest" => names.last()?,
+        _ => names.get(1)?,
+    };
+    fs::rename(root.join(name), root.join(format!("gone-{name}"))).ok()?;
+    Some(name.clone())
 }
 
 pub fn told_stale(name: &str, listed: &[String], view: &[String]) {

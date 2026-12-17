@@ -531,9 +531,17 @@ impl Steps {
         if let Some(rule) = &scans {
             crate::scan::mend(root, records, sites, rule, &mut kept);
         }
+        let began = Instant::now();
         let names = chain(root);
+        let read_in = began.elapsed();
         let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
         let handles = opened.collect::<Result<Vec<_>, _>>()?;
+        eprintln!(
+            "host: start: {} listed spools, the list read in {} us, the spools opened in {} us",
+            names.len(),
+            read_in.as_micros(),
+            (began.elapsed() - read_in).as_micros()
+        );
         let newest = names.len() - 1;
         let carries = std::env::var(TIDY).is_ok_and(|rule| rule == "carry" || rule == "refuse");
         for at in 0..newest {
@@ -1092,6 +1100,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let later = (halt.is_some() && std::env::var_os(crate::halt::HALT_LATER).is_some())
         || std::env::var_os(NAMED_LATER).is_some()
         || std::env::var_os(crate::scan::LATER).is_some()
+        || std::env::var_os(crate::list::GONE).is_some()
         || laid_late.is_some();
     let first = [Cut::Named("replace.point:after")];
     let first_alone =
@@ -1215,9 +1224,13 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         None => fed.success(),
     };
     let mut stranded = None;
+    let mut gone = None;
     if later {
         if let Some(kind) = laid_late {
             crate::scan::lay(&root, kind);
+        }
+        if let Ok(which) = std::env::var(crate::list::GONE) {
+            gone = crate::list::remove(&root, &which);
         }
         let before = crate::report(&root, shape);
         let differing = crate::differences(&before, &shape.settled());
@@ -1279,6 +1292,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     notes.extend(behind_first);
     notes.extend(crate::scan::told(&root));
     notes.extend(crate::list::told(&root));
+    notes.extend(gone.map(|name| format!("~ gone: the directory of {name} was moved away")));
     let carried = carries(&root);
     if !carried.is_empty() {
         notes.push(format!(
