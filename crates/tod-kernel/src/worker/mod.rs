@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{DueIndex, PageLimit, Record};
+use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -17,7 +17,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
-use crate::{Kernel, KernelError, unpack};
+use crate::{Kernel, KernelError, Plan, unpack};
 
 mod inbox;
 mod relay;
@@ -283,7 +283,7 @@ impl Worker {
         let Ok(listed) = self.claimable_page(after.as_ref()) else {
             return (Phase::Seeking, PassKind::Idle);
         };
-        for &task in &listed {
+        for &(task, _) in &listed {
             match self.kernel.claim(task) {
                 Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
                 Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
@@ -291,22 +291,24 @@ impl Worker {
             }
         }
         let last = listed.last().filter(|_| listed.len() == page.get());
-        self.claim_after = last.and_then(|&task| self.listed_at(task));
+        self.claim_after = last.map(|&(task, at)| (at, Key::Task(task)));
         (Phase::Seeking, PassKind::Idle)
     }
 
-    fn claimable_page(&self, after: Option<&(Timestamp, Key)>) -> Result<Vec<TaskId>, KernelError> {
+    /// `seek` takes its cursor from the `ClaimableFrom` time listed here, so a renewal of the page's last task
+    /// that commits inside the pass leaves the cursor at the page's end.
+    fn claimable_page(
+        &self,
+        after: Option<&(Timestamp, Key)>,
+    ) -> Result<Vec<(TaskId, Timestamp)>, KernelError> {
         let index = DueIndex::ClaimableFrom;
         let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
-        let ids = rows.into_iter().map(|row| Ok(unpack::<Task>(row)?.0.id));
-        ids.collect()
-    }
-
-    fn listed_at(&self, task: TaskId) -> Option<(Timestamp, Key)> {
-        let key = Key::Task(task);
-        let (row, _) = self.kernel.load::<Task>(&key).ok()??;
-        let at = DueIndex::ClaimableFrom.time_of(&Record::Task(row))?;
-        Some((at, key))
+        let listed = rows.into_iter().map(|row| {
+            let at = index.time_of(row.record());
+            let (task, _) = unpack::<Task>(row)?;
+            Ok((task.id, at.ok_or(KernelError::Unavailable)?))
+        });
+        listed.collect()
     }
 
     fn wake(
@@ -354,13 +356,23 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        self.kernel.wake_context(lease.task)?;
+        self.repeated(|| self.kernel.wake_context(lease.task))?;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let jobs = self.kernel.jobs(lease.task)?;
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
-        self.kernel.begin_run(lease, run_id, &pairs)?;
+        self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))
+    }
+
+    fn repeated<T>(
+        &self,
+        mut call: impl FnMut() -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        self.kernel.attempt(|| match call() {
+            Err(KernelError::Contended) => Ok(Plan::Retry),
+            answer => answer.map(Plan::Done),
+        })
     }
 
     fn run(

@@ -47,6 +47,7 @@ pub struct Hooked {
     get_fault: Mutex<Option<(Key, PortErrorKind)>>,
     gets: Mutex<Vec<Key>>,
     page_reads: Mutex<Vec<(IndexEntry, usize)>>,
+    due_reads: Mutex<Vec<DueIndex>>,
     lookups: Mutex<Vec<DeliveryId>>,
     clock_reads: Mutex<usize>,
     clock_faults: Mutex<Vec<PortErrorKind>>,
@@ -85,6 +86,7 @@ impl Hooked {
             get_fault: Mutex::new(None),
             gets: Mutex::new(vec![]),
             page_reads: Mutex::new(vec![]),
+            due_reads: Mutex::new(vec![]),
             lookups: Mutex::new(vec![]),
             clock_reads: Mutex::new(0),
             clock_faults: Mutex::new(vec![]),
@@ -185,6 +187,15 @@ impl Hooked {
     /// that a queued fault fails.
     pub fn page_reads(&self) -> Vec<(IndexEntry, usize)> {
         locked(&self.page_reads).clone()
+    }
+
+    /// The number of `records_due` calls on `index` through this handle. The count includes a call that a
+    /// queued fault fails.
+    pub fn due_reads(&self, index: DueIndex) -> usize {
+        locked(&self.due_reads)
+            .iter()
+            .filter(|read| **read == index)
+            .count()
     }
 
     /// `event_by_delivery` records each `DeliveryId` before `read_hook` can return an error.
@@ -385,6 +396,7 @@ impl RecordStore for Hooked {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        locked(&self.due_reads).push(index);
         self.read_hook()?;
         self.read_done(self.inner.records_due(index, through, after, limit))
     }
