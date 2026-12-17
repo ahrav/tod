@@ -3912,7 +3912,7 @@ mod directory_sync {
             dir: PathBuf,
             calls: RefCell<Vec<(&'static str, Option<u64>)>>,
             /// `"log"` or `"directory"` fails each sync of that file; `"emptied log"` fails a sync of the log
-            /// while it holds 0 bytes.
+            /// while it holds 0 bytes; `"second log"` fails the second sync of the log.
             fails: Option<&'static str>,
         }
 
@@ -3938,7 +3938,17 @@ mod directory_sync {
                 let length = len(&self.dir);
                 self.calls.borrow_mut().push((file, length));
                 let emptied = file == "log" && length == Some(0);
-                if self.fails == Some(file) || (emptied && self.fails == Some("emptied log")) {
+                let logs = self
+                    .calls
+                    .borrow()
+                    .iter()
+                    .filter(|(at, _)| *at == "log")
+                    .count();
+                let second = file == "log" && logs == 2 && self.fails == Some("second log");
+                if self.fails == Some(file)
+                    || (emptied && self.fails == Some("emptied log"))
+                    || second
+                {
                     return Err(io::Error::from_raw_os_error(5));
                 }
                 handle.sync_all()
@@ -4339,6 +4349,73 @@ mod directory_sync {
                 drop((store, peer));
                 remove(&dir);
             }
+        }
+
+        #[test]
+        fn a_writer_that_takes_the_lock_behind_the_second_write_holds_the_pass_back() {
+            let dir = logged_store("busy-step-late-writer");
+            let before = bytes(&dir);
+            let mut connection = zero(&dir);
+            let (peer, path) = (Arc::new(Mutex::new(None)), dir.clone());
+            let held = Arc::clone(&peer);
+            let count = acting(&mut connection, Some("busy_timeout"), move || {
+                let writer = connect(&path);
+                let begun = writer.execute_batch("BEGIN IMMEDIATE");
+                *held.lock().expect("the peer") = Some((writer, begun));
+            });
+            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+            let (writer, begun) = peer.lock().expect("the peer").take().expect("the peer ran");
+            assert_eq!(
+                begun,
+                Ok(()),
+                "the peer takes the write lock behind the second write"
+            );
+            assert_eq!(answer, Err(busy()), "the pass meets the peer's write lock");
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "the checkpoint statement ran once"
+            );
+            assert_eq!(bytes(&dir), before, "the file and the log keep their bytes");
+            writer
+                .execute_batch("ROLLBACK")
+                .expect("end the peer's transaction");
+            let store = SqliteStore::from_connection(zero(&dir), clock()).expect("adopt again");
+            assert_eq!(len(&dir), Some(0), "the next call emptied the log");
+            assert!(holds(&store, 2), "the record reads");
+            drop((store, writer));
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_failed_second_sync_of_the_log_outranks_a_held_pass() {
+            let dir = logged_store("busy-step-second-sync");
+            let peer = connect(&dir);
+            peer.execute_batch("BEGIN")
+                .expect("begin the peer's transaction");
+            first_read(&peer);
+            let held = len(&dir);
+            let syncs = Syncs::new(&dir, Some("second log"));
+            let answer = body(&dir, Some(zero(&dir)), &syncs).map(drop);
+            let failed = OpenError::Failed {
+                step: SYNC,
+                class: ErrorClass::Io,
+                code: 5,
+            };
+            assert_eq!(
+                answer,
+                Err(failed),
+                "the failed sync answers in place of busy"
+            );
+            assert_eq!(
+                syncs.calls(),
+                [("log", held), ("log", held)],
+                "both syncs of the log at its length and none of the directory"
+            );
+            peer.execute_batch("COMMIT")
+                .expect("end the peer's transaction");
+            drop(peer);
+            remove(&dir);
         }
 
         #[test]
@@ -5482,7 +5559,7 @@ mod directory_sync {
         }
 
         #[test]
-        fn the_gate_s_second_read_sees_what_arrived_behind_its_first() {
+        fn the_gate_judges_what_a_peer_left_ahead_of_its_reading() {
             for (commits, adopted) in [(true, false), (false, false), (true, true), (false, true)] {
                 let dir = closed_store("gate-between");
                 let peer = Arc::new(std::sync::Mutex::new(None));
@@ -5525,7 +5602,7 @@ mod directory_sync {
                     .expect("the peer's slot")
                     .as_ref()
                     .map(|at| at.1);
-                let (file, held) = left.expect("the peer arrived between the gate's reads");
+                let (file, held) = left.expect("the peer arrived ahead of the gate's reading");
                 let mut expected = vec![("log", Some(0)), ("directory", Some(0))];
                 if commits {
                     expected.insert(0, ("log", Some(held)));
@@ -5722,6 +5799,12 @@ mod directory_sync {
 
         #[test]
         fn a_checkpoint_that_reads_damage_answers_damaged() {
+            for fails in [None, Some("second log")] {
+                damaged_step(fails);
+            }
+        }
+
+        fn damaged_step(fails: Option<&'static str>) {
             let dir = closed_store("damaged-step");
             let grown = connect(&dir);
             grown
@@ -5754,21 +5837,33 @@ mod directory_sync {
                 let ended = usize::from(ended.is_ok_and(|status| status.success()));
                 done.fetch_add(ended, Ordering::SeqCst);
             });
-            let syncs = Syncs::new(&dir, None);
+            let syncs = Syncs::new(&dir, fails);
             let answer = body(&dir, Some(connection), &syncs).map(drop);
             let cut = cut.load(Ordering::SeqCst);
-            assert_eq!(cut, 1, "another process cut the store file to one page");
+            assert_eq!(
+                cut, 1,
+                "another process cut the store file to one page; {fails:?}"
+            );
+            let expected = if fails.is_some() {
+                OpenError::Failed {
+                    step: SYNC,
+                    class: ErrorClass::Io,
+                    code: 5,
+                }
+            } else {
+                OpenError::Damaged { code: 11 }
+            };
             assert_eq!(
                 (answer, count.checkpoints()),
-                (Err(OpenError::Damaged { code: 11 }), 1),
-                "the checkpoint beside a store file cut to one page"
+                (Err(expected), 1),
+                "the checkpoint beside a store file cut to one page; {fails:?}"
             );
             assert_eq!(
                 syncs.calls(),
                 [("log", held), ("log", held)],
-                "the log alone is synced, ahead of the checkpoint and behind it"
+                "the log alone is synced, ahead of the checkpoint and behind it; {fails:?}"
             );
-            assert_eq!(len(&dir), held, "the log keeps its length");
+            assert_eq!(len(&dir), held, "the log keeps its length; {fails:?}");
             remove(&dir);
         }
 
@@ -6720,6 +6815,24 @@ mod directory_sync {
             }
         }
 
+        fn no_proc_io() -> bool {
+            std::env::var_os("TOD_NO_PROC_IO").is_some()
+        }
+
+        fn written_by_this_thread() -> Option<u64> {
+            let read = fs::read_to_string("/proc/thread-self/io");
+            let found = read
+                .as_deref()
+                .ok()
+                .and_then(|text| text.lines().find_map(|line| line.strip_prefix("wchar: ")));
+            let count = found.and_then(|count| count.parse().ok());
+            assert!(
+                count.is_some() || no_proc_io(),
+                "read wchar of /proc/thread-self/io: {read:?}; set TOD_NO_PROC_IO where the system has no such file"
+            );
+            count
+        }
+
         #[test]
         fn the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte() {
             for adopted in [false, true] {
@@ -6732,21 +6845,56 @@ mod directory_sync {
                 for draw in 2..=6 {
                     writer.commit(one(draw)).expect("commit a large record");
                 }
+                let (_, frames, _) = reading(live(&writer.raw()));
+                let page: i64 = live(&writer.raw())
+                    .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+                    .expect("the page size");
                 drop(writer);
                 let logged = read_log(&dir, u64::MAX);
-                let pieces = logged.len().div_ceil(1 << 20);
-                assert!(pieces >= 3, "the log spans three pieces or more: {pieces}");
+                let covered = u64::try_from(32 + frames * (24 + page)).expect("a frame count");
+                let covered = covered.min(u64::try_from(logged.len()).expect("the log's length"));
+                let pieces = covered.div_ceil(u64::try_from(crate::PIECE).expect("a piece"));
+                assert!(
+                    pieces >= 3,
+                    "the frames the write covers span three pieces or more: {pieces}"
+                );
+                let (start, wrote) = (Arc::new(Mutex::new(None)), std::cell::Cell::new(None));
+                let mut connection = connect(&dir);
+                if adopted {
+                    let (began, mut read) = (Arc::clone(&start), false);
+                    let hook = move |context: AuthContext<'_>| {
+                        match context.action {
+                            AuthAction::Pragma {
+                                pragma_name: "wal_checkpoint",
+                                pragma_value: Some("NOOP"),
+                            } => read = true,
+                            AuthAction::Transaction {
+                                operation: TransactionOperation::Begin,
+                            } if read => {
+                                read = false;
+                                *began.lock().expect("the start") = Some(written_by_this_thread());
+                            }
+                            _ => {}
+                        }
+                        Authorization::Allow
+                    };
+                    connection
+                        .authorizer(Some(hook))
+                        .expect("install the authorizer");
+                }
                 let first = std::cell::RefCell::new(None);
                 let sync = |handle: &File| {
                     if first.borrow().is_none() {
+                        wrote.set(Some(written_by_this_thread()));
                         *first.borrow_mut() = Some(read_log(&dir, u64::MAX) == logged);
                     }
                     handle.sync_all()
                 };
                 let open = |path: &Path| File::open(path);
                 let store = if adopted {
-                    SqliteStore::adopt(connect(&dir), clock(), layout::STEPS, &open, &sync)
+                    SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync)
                 } else {
+                    drop(connection);
                     SqliteStore::enter(&dir, clock(), &open, &sync)
                 };
                 let store = store.expect("the call");
@@ -6757,6 +6905,19 @@ mod directory_sync {
                     Some(true),
                     "the log's bytes at its first sync; {leg}"
                 );
+                let start = start.lock().expect("the start").take();
+                if let (Some(Some(start)), Some(Some(wrote))) = (start, wrote.get()) {
+                    assert_eq!(
+                        wrote - start,
+                        covered,
+                        "the bytes written between the step's BEGIN and the log's first sync"
+                    );
+                } else {
+                    assert!(
+                        !adopted || no_proc_io(),
+                        "the adoption read the bytes written"
+                    );
+                }
                 assert_eq!(len(&dir), Some(0), "the pass emptied the log; {leg}");
                 for draw in 2..=6 {
                     let read = store.get(&large(draw).key()).map_err(|error| error.kind());
@@ -6883,6 +7044,109 @@ mod directory_sync {
                 drop((peer, connection));
                 remove(&dir);
             }
+        }
+
+        #[test]
+        fn an_adopted_connection_s_rollback_hook_runs_once_for_the_second_write() {
+            for filled in [true, false] {
+                let dir = if filled {
+                    logged_store("second-write-hooks")
+                } else {
+                    closed_store("second-write-hooks-closed")
+                };
+                let mut connection = connect(&dir);
+                let (rolled, committed) =
+                    (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+                let (rolls, commits) = (Arc::clone(&rolled), Arc::clone(&committed));
+                connection
+                    .rollback_hook(Some(move || {
+                        rolls.fetch_add(1, Ordering::SeqCst);
+                    }))
+                    .expect("install the rollback hook");
+                connection
+                    .commit_hook(Some(move || {
+                        commits.fetch_add(1, Ordering::SeqCst);
+                        false
+                    }))
+                    .expect("install the commit hook");
+                let store = SqliteStore::from_connection(connection, clock()).expect("the call");
+                let calls = (
+                    rolled.load(Ordering::SeqCst),
+                    committed.load(Ordering::SeqCst),
+                );
+                assert_eq!(
+                    calls,
+                    (usize::from(filled), 0),
+                    "the rollback and commit hooks' calls; the log holds bytes: {filled}"
+                );
+                drop(store);
+                remove(&dir);
+            }
+        }
+
+        #[test]
+        fn a_peer_that_empties_the_log_between_the_reading_and_the_lock_leaves_no_byte_to_write() {
+            let dir = logged_store("second-write-emptied");
+            let mut connection = connect(&dir);
+            let (answered, path, mut read) = (Arc::new(Mutex::new(None)), dir.clone(), false);
+            let seen = Arc::clone(&answered);
+            let hook = move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::Pragma {
+                        pragma_name: "wal_checkpoint",
+                        pragma_value: Some("NOOP"),
+                    } => read = true,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    } if read => {
+                        read = false;
+                        let peer = connect(&path);
+                        let sql = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+                        let row = peer.query_row(sql, [], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        });
+                        *seen.lock().expect("the peer's row") = Some(row);
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            };
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let calls = std::cell::RefCell::new(Vec::new());
+            let sync = |handle: &File| {
+                let found = handle.metadata()?;
+                let entry = if found.is_dir() {
+                    "the directory".to_owned()
+                } else {
+                    format!("the log at {}", found.len())
+                };
+                calls.borrow_mut().push(entry);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let store = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
+            let row = answered.lock().expect("the peer's row").take();
+            assert_eq!(
+                row,
+                Some(Ok((0, 0, 0))),
+                "the peer emptied the log ahead of the lock"
+            );
+            let store = store.expect("the call");
+            assert_eq!(
+                calls.into_inner(),
+                ["the log at 0", "the log at 0", "the directory"],
+                "the second write's sync of the emptied log, the pass's, then the directory"
+            );
+            assert_eq!(len(&dir), Some(0), "the log stands empty");
+            assert!(holds(&store, 2), "record 2 reads");
+            drop(store);
+            remove(&dir);
         }
     }
 }
