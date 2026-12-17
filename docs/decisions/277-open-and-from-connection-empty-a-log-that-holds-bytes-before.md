@@ -36,7 +36,7 @@ with no link followed, and judges this second reading:
 
 - No entry ends the step: the call prepares no statement, takes no lock of the engine and syncs no log.
 - An entry that is no regular file, that has a second hard link, or that shares its device and inode with the
-  store file or the index (a file mount over the log's name), is refused with `NotRegularFile`, as `open`'s checks
+  store file or the index, is refused with `NotRegularFile`, as `open`'s checks
   by name refuse a linked engine file. `from_connection` read no engine file's kind or link count
   before; this is its one such read, and it keeps the standard library's open of the log, and the engine's
   truncation, off the store file and the index. A failed read answers `Failed` at `read a store file's metadata`,
@@ -161,7 +161,8 @@ during the copy can leave a prefix written with the file not synced, and a short
 leave part of a page, which the next call refuses as `Damaged` until the store is repaired with the engine's
 tools, as `open`'s rule on a cut page has it. An interrupt that the engine reports behind the truncation leaves
 the frames copied and the log emptied, and the step's sync of the log runs ahead of the refusal, which a unit case
-reads. A busy answer, and a refusal at `sync the store's log`, are retried as they stand; an error of the
+reads. A busy answer, and a refusal at `sync the store's log`, are retried as they stand, apart from a store whose
+last page a short write cut (limit 10); an error of the
 checkpoint's own writes or syncs puts the storage in doubt. A refused call
 closes its connection as every refusal does, with the close checkpoint held, so the log keeps what it holds.
 Behind a refusal at `sync the store's log` the landed cleanup of a refusal beside an empty log does not run, so
@@ -365,9 +366,13 @@ same way.
 7. **The open by name.** The step reads the log's entry and then opens the log by its name, in two acts, and an
    entry replaced between them reaches the open. The landed precondition rules that out: processes of this binary
    alone create or replace entries in the store's directory. The blob store's open of its log by name is the same
-   limit, and the two are settled together. A file mount at the log's name that shows a file other than the store
-   file or the index passes the step's checks, as it passes the engine's own writes, which overwrite such a file at
-   the first commit; it rests on the same precondition.
+   limit, and the two are settled together. A file mount at the log's name that shows a file other than this store's
+   file or index passes the entry's checks: `shared` compares the entry's device and inode with the store file's and
+   the index's and reads its link count, and the mounted file has the directory's device, one link and a regular
+   type. The step then empties that file at the open, where the base's first commit writes over it. The landed
+   precondition of one host and the compiled-in engine alone on a live store
+   (`docs/decisions/36-one-host-and-the-compiled-in-engine-alone-on-a-live-store.md`) rules the mount out, and the
+   check of a mount is a condition of the first deployment.
 8. **A failed sync of the log.** The call answers `Failed` at `sync the store's log` and returns no handle, and the
    refusal's cleanup leaves the emptied entry where it stands. A later call finds an entry of 0 bytes that stood and
    syncs it again before it returns, or refuses again at the same step where that sync fails; that this sync then
