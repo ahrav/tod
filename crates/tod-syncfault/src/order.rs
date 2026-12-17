@@ -514,6 +514,28 @@ fn check(dir: &Path, acks: &Path) {
         hold: true,
     };
     let ports = host(dir, &side, plan, false);
+    let mut at = 0;
+    while spool_dir(dir, at).exists() {
+        if let Ok(spool) = IntakeSpool::open(&spool_dir(dir, at)) {
+            for index in 0..SOURCES {
+                let name = source(index);
+                let read = |answer: Result<Position, PortError>| {
+                    answer.map_or_else(|error| format!("{error:?}"), |at| at.get().to_string())
+                };
+                let (acked, last) = (read(spool.acked(&name)), read(spool.last(&name)));
+                let key = Key::SourceCursor(name);
+                let cursor = match ports.record_store.get(&key) {
+                    Ok(Some(row)) => match row.into_record() {
+                        Record::SourceCursor(cursor) => cursor.position.get().to_string(),
+                        _ => "-".to_owned(),
+                    },
+                    other => format!("{other:?}"),
+                };
+                println!("SPOOL\t{at}\t{index}\tacked={acked}\tlast={last}\tcursor={cursor}");
+            }
+        }
+        at += 1;
+    }
     let log = fs::read_to_string(&side).expect("read the check's log");
     let mut acked: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); SOURCES];
     let mut prefix = 0;
@@ -555,7 +577,7 @@ fn check(dir: &Path, acks: &Path) {
             }
         }
     }
-    let (mut lost, mut twice, mut order, mut total) = (0, 0, 0, 0);
+    let (mut lost, mut twice, mut order, mut total, mut bare) = (0, 0, 0, 0, 0);
     for index in 0..SOURCES {
         let low = if index == 0 { prefix } else { 0 };
         let high = acked[index].last().map_or(low, |last| last + 1);
@@ -568,7 +590,19 @@ fn check(dir: &Path, acks: &Path) {
                 None,
                 PageLimit::MAX,
             );
-            match found.unwrap_or_else(|error| failed(error)).len() {
+            let found = found.unwrap_or_else(|error| failed(error));
+            for row in &found {
+                let Record::Event(event) = row.record() else {
+                    continue;
+                };
+                let held = ports.blob_store.get(event.compartment, &event.payload_hash);
+                if !matches!(held, Ok(Some(_))) {
+                    bare += 1;
+                    let state = held.map(|_| "absent").unwrap_or("unreadable");
+                    println!("PAYLOAD\t{index}\t{n}\t{state}");
+                }
+            }
+            match found.len() {
                 0 => absent += 1,
                 count => {
                     counts[index].insert(n, count as u32);
@@ -628,7 +662,7 @@ fn check(dir: &Path, acks: &Path) {
         }
         println!("EVENTS\t{index}\t{stored}");
     }
-    println!("SUM\tacked={total}\tlost={lost}\ttwice={twice}\torder={order}");
+    println!("SUM\tacked={total}\tlost={lost}\ttwice={twice}\torder={order}\tpayload={bare}");
 }
 
 fn enroll(case: &Path) {
