@@ -100,9 +100,9 @@ starts once one period has passed since that page's clock reading.
   under the call's id and its result settles nothing, as behind `run_tool`'s own submit.
 - The walk holds no lease. Its cancel is the crate-private `Kernel::cancel_parked` beside `run_tool`'s: one commit
   with no fence that puts the wait `Cancelled` under the version read and the task `Pending` under the version
-  read, as a completion and a timeout put a parked task. It is made only where, in its own plan, the wait still
-  reads `Open` and the task's row still reads `Waiting`; a task that woke meanwhile ends it with no commit, and a row
-  that moved makes it plan again.
+  read, as a completion and a timeout put a parked task. It is made only where, in each of its plans, the wait still
+  reads `Open` under the parked task whose row the walk read and that task's row still reads `Waiting`; a task that
+  woke meanwhile and a wait moved to another task end it with no commit, and a row that moved makes it plan again.
 - A call whose serve fails (a read of its rows, of the instances, of the command, of the clock or of the stored
   completions, or the cancel's commit) is passed: the error is dropped, the cursor moves behind its row, and the
   walk goes on, as the due walk goes on behind a failed settle. The next walk meets the call again. A failed read
@@ -286,7 +286,8 @@ the sandbox refuses, a task that woke by the settlement of its other wait inside
 commits at the walk's cancel and wins, and a failed read of the stored completions that cancels nothing; a repeat on
 the greatest handle of two instances of the call's limit beside an instance of another limit, a missing command, an
 instance past its limit and one that reaches its limit inside the command's read, a wait moved to another task
-behind the probe in each pass, a note and a wait outside the task's compartment, a walk's bound that holds calls
+behind the probe in each pass and inside the walk's cancel, a claim and a park at the walk's cancel behind which the
+cancel plans again and commits, a note and a wait outside the task's compartment, a walk's bound that holds calls
 made behind its first page out of it, and a walk at the clock's ceiling. Four landed
 cases hold rewritten expectations: the leg of a tool wait with no job in
 `acceptance::p5::fresh_session_finishes_after_a_worker_kill`, whose fresh run's checkpoint lists the job `Live`
