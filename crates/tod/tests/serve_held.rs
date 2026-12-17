@@ -1,0 +1,923 @@
+//! The cases exercise a file-sink write whose operation remains unconfirmed after the append.
+
+#![cfg(target_os = "linux")]
+
+#[path = "../../tod-intake-spool/tests/support/kill.rs"]
+mod kill;
+#[path = "service/support.rs"]
+mod support;
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Command as Process, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rusqlite::Connection;
+use tod::cli::Command;
+use tod::operator::{self, Exit};
+use tod::serve::health::{HealthFile, Status};
+use tod::serve::layout::{Layout, SINK};
+use tod::serve::run::{self, Faults, Stepped, Stepper, Wait, Woke};
+use tod::serve::setup::{self, Opened};
+use tod::serve::stop::Stop;
+use tod::serve::wire::{self, Fixed};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::clock::Clock;
+use tod_core::ports::destination::Destination;
+use tod_core::ports::entropy::Entropy;
+use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
+use tod_core::records::{
+    CancelRule, CorrelationId, DestinationId, EffectKind, Event, EventId, EventStatus, Operation,
+    OperationId, OperationState, Receipt, Task, TaskId, TaskState, Timestamp, Trigger, WorkerId,
+};
+use tod_core::run::{RunReply, RunRequest};
+use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
+use tod_destination_file::FileDestination;
+use tod_host_os::{OsClock, OsEntropy};
+use tod_kernel::{EndCause, Kernel, PassKind};
+
+use support::{Case, START, StoreClock};
+
+const TERM: u64 = LEASE_TERM_MS + 1;
+const DESTINATION: &str = "sink";
+const PAYLOAD: &[u8] = b"a held write";
+const TEST: &str = "child";
+const TOKEN: &str = "@tod-kill ";
+const APPENDED: &str = "at appended";
+
+type Switch = Arc<dyn Fn() + Send + Sync>;
+
+fn idle() -> Switch {
+    Arc::new(|| {})
+}
+
+fn destination() -> DestinationId {
+    DestinationId::new(DESTINATION).expect("a destination's name")
+}
+
+fn effect() -> EffectRequest {
+    let kind = EffectKind::new("comment").expect("an effect's kind");
+    EffectRequest::new(kind, destination(), PAYLOAD.to_vec())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bend {
+    Straight,
+    Dropped,
+    Switched,
+    Killed,
+    Partial,
+}
+
+struct Bent {
+    sink: Arc<FileDestination>,
+    file: PathBuf,
+    bend: Bend,
+    armed: AtomicBool,
+    then: Switch,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn key_prefix(operation: OperationId) -> String {
+    format!(r#"{{"key":"{}","#, hex(operation.as_bytes()))
+}
+
+fn unknown(detail: &str) -> PortError {
+    PortError::new(PortErrorKind::OutcomeUnknown, detail)
+}
+
+impl Destination for Bent {
+    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        if self.bend == Bend::Straight || !self.armed.swap(false, Ordering::SeqCst) {
+            return self.sink.deliver(operation, payload);
+        }
+        if self.bend == Bend::Partial {
+            let opening = format!("{}\"destination\":\"", key_prefix(operation.id));
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.file)
+                .expect("the sink's file opens");
+            file.write_all(opening.as_bytes())
+                .and_then(|()| file.sync_data())
+                .expect("the opening half is appended");
+            return Err(unknown("the case's append stopped inside its line"));
+        }
+        let receipt = self.sink.deliver(operation, payload)?;
+        match self.bend {
+            Bend::Dropped => Err(unknown("the case drops the sink's answer")),
+            Bend::Switched => {
+                (self.then)();
+                Ok(receipt)
+            }
+            Bend::Killed => {
+                kill::report(APPENDED);
+                kill::block()
+            }
+            Bend::Straight | Bend::Partial => Ok(receipt),
+        }
+    }
+
+    fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.sink.lookup(operation)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Exit,
+    Again,
+    Finish,
+    Park,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Said {
+    Listed(Vec<OperationState>),
+    Effect(OperationState),
+    Refused(String),
+    Stepped,
+}
+
+type Log = Arc<Mutex<Vec<Said>>>;
+
+const PARK_TERMS: u64 = 20;
+
+struct Peer {
+    log: Log,
+    then: Then,
+    answered: Switch,
+    handled: Vec<EventId>,
+    replied: bool,
+}
+
+impl Peer {
+    fn say(&self, said: Said) {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(said);
+    }
+
+    fn step(&self, waits: Vec<WaitRequest>, then: StepEnd) -> PeerMove {
+        let step = Step::new(self.handled.clone(), waits, Vec::new(), then);
+        PeerMove::Ask(RunRequest::CommitStep(step))
+    }
+
+    fn after(&mut self) -> PeerMove {
+        if std::mem::replace(&mut self.replied, true) {
+            return PeerMove::Exit;
+        }
+        (self.answered)();
+        match self.then {
+            Then::Exit => PeerMove::Exit,
+            Then::Again => PeerMove::Ask(RunRequest::RequestEffect(effect())),
+            Then::Finish => self.step(Vec::new(), StepEnd::Finish),
+            Then::Park => {
+                let at = Timestamp::from_millis(START);
+                let id = CorrelationId::mint(at, 7).expect("a wait's id");
+                let deadline = Timestamp::from_millis(START + PARK_TERMS * TERM);
+                let rule = CancelRule::WithTask;
+                let wait = WaitRequest::new(id, Trigger::CompletionEvent, deadline, rule);
+                self.step(vec![wait], StepEnd::Park)
+            }
+        }
+    }
+}
+
+impl ScriptedPeer for Peer {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        match reply {
+            None => PeerMove::Ask(RunRequest::WakeContext),
+            Some(RunReply::WakeContext(context)) => {
+                self.handled.clone_from(&context.pending_events);
+                let states: Vec<OperationState> =
+                    context.operations.iter().map(|row| row.state).collect();
+                self.say(Said::Listed(states.clone()));
+                let confirmed = |state: &OperationState| *state == OperationState::Confirmed;
+                if !states.is_empty() && states.iter().all(confirmed) {
+                    self.replied = true;
+                    self.step(Vec::new(), StepEnd::Finish)
+                } else {
+                    PeerMove::Ask(RunRequest::RequestEffect(effect()))
+                }
+            }
+            Some(RunReply::Effect(_, state)) => {
+                self.say(Said::Effect(*state));
+                self.after()
+            }
+            Some(RunReply::Refused(refusal)) => {
+                self.say(Said::Refused(format!("{refusal:?}")));
+                self.after()
+            }
+            Some(RunReply::Stepped) => {
+                self.say(Said::Stepped);
+                PeerMove::Exit
+            }
+            Some(_) => PeerMove::Exit,
+        }
+    }
+}
+
+fn opened(layout: &Layout, clock: &StoreClock, publish: bool) -> Opened {
+    let set: BTreeSet<DestinationId> = publish.then(destination).into_iter().collect();
+    let entropy = OsEntropy::system().expect("the host's entropy");
+    let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &entropy);
+    let made = setup::set_up(layout, &clock.host(), &set, ids, &support::no_stops());
+    made.unwrap_or_else(|reason| panic!("the root sets up: {reason:?}"))
+}
+
+fn publishing(name: &str, arrivals: &[&str]) -> (Case, StoreClock) {
+    let (case, clock) = (Case::new(name), StoreClock::at(START));
+    drop(opened(&case.layout(), &clock, true));
+    support::append(&case.layout(), arrivals);
+    (case, clock)
+}
+
+#[derive(Clone)]
+struct Plan {
+    bend: Bend,
+    then: Then,
+    switched: Switch,
+    answered: Switch,
+}
+
+impl Plan {
+    fn of(bend: Bend, then: Then) -> Self {
+        Self {
+            bend,
+            then,
+            switched: idle(),
+            answered: idle(),
+        }
+    }
+
+    fn straight() -> Self {
+        Self::of(Bend::Straight, Then::Exit)
+    }
+}
+
+const SPIN: usize = 512;
+
+fn taken<T: Clone>(held: &Arc<Mutex<Vec<T>>>) -> Vec<T> {
+    held.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn looped_over(
+    layout: &Layout,
+    clock: &StoreClock,
+    opened: Opened,
+    plan: &Plan,
+    rounds: usize,
+) -> (Vec<Stepped>, Vec<Said>) {
+    let fixed = Fixed::default();
+    let host_clock = Arc::new(OsClock::system());
+    let entropy = Arc::new(OsEntropy::system().expect("the host's entropy"));
+    let mut ports = wire::service_ports(&opened, &fixed, host_clock.clone(), entropy);
+    ports.destination = Arc::new(Bent {
+        sink: opened.sink.clone(),
+        file: layout.data().join(SINK),
+        bend: plan.bend,
+        armed: AtomicBool::new(true),
+        then: plan.switched.clone(),
+    });
+    let log: Log = Arc::default();
+    let runner = Arc::new(InMemoryRunner::default());
+    let (said, then, answered) = (Arc::clone(&log), plan.then, plan.answered.clone());
+    runner.on_submit(Box::new(move |_| {
+        Box::new(Peer {
+            log: Arc::clone(&said),
+            then,
+            answered: answered.clone(),
+            handled: Vec::new(),
+            replied: false,
+        })
+    }));
+    let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+    let region = args.region().clone();
+    let mut health = HealthFile::new(layout, region, host_clock, support::no_stops());
+    health.write(Status::Starting).expect("the starting line");
+    health.write(Status::Healthy).expect("the healthy line");
+    let faults = Faults::of(&opened);
+    let stepper = Stepper::new(ports, runner).expect("a worker");
+    let steps: Arc<Mutex<Vec<Stepped>>> = Arc::default();
+    let (seen, spun) = (Arc::clone(&steps), Arc::new(AtomicUsize::new(0)));
+    let since = Arc::clone(&spun);
+    let stops = support::stops(move |stop| {
+        if let Stop::Stepped(stepped) = stop {
+            let count = spun.fetch_add(1, Ordering::SeqCst);
+            assert!(count < SPIN, "the loop took {SPIN} steps with no wait");
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(stepped.clone());
+        }
+    });
+    let (clock, mut waits) = (clock.clone(), 0);
+    let wait: Wait = Box::new(move |_| {
+        since.store(0, Ordering::SeqCst);
+        waits += 1;
+        clock.advance(TERM);
+        if waits >= rounds {
+            Woke::Done
+        } else {
+            Woke::Again
+        }
+    });
+    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    assert_eq!(status, 0, "the loop's status");
+    (taken(&steps), taken(&log))
+}
+
+fn looped(
+    case: &Case,
+    clock: &StoreClock,
+    plan: &Plan,
+    rounds: usize,
+) -> (Vec<Stepped>, Vec<Said>) {
+    let layout = case.layout();
+    let opened = opened(&layout, clock, true);
+    looped_over(&layout, clock, opened, plan, rounds)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Passes {
+    claimed: usize,
+    started: usize,
+    not_started: usize,
+    relayed: usize,
+    finished: usize,
+    parked: usize,
+    cancelled: usize,
+    gone: usize,
+    idle: usize,
+    other: usize,
+}
+
+fn passes(steps: &[Stepped]) -> Passes {
+    let mut count = Passes::default();
+    for step in steps {
+        let Stepped::Passed(pass) = step else {
+            count.other += 1;
+            continue;
+        };
+        match pass.did {
+            PassKind::Claimed => count.claimed += 1,
+            PassKind::Started => count.started += 1,
+            PassKind::Relayed(_) => count.relayed += 1,
+            PassKind::Idle => count.idle += 1,
+            PassKind::Ended(EndCause::NotStarted) => count.not_started += 1,
+            PassKind::Ended(EndCause::Finished) => count.finished += 1,
+            PassKind::Ended(EndCause::Parked) => count.parked += 1,
+            PassKind::Ended(EndCause::Cancelled) => count.cancelled += 1,
+            PassKind::Ended(EndCause::PeerGone) => count.gone += 1,
+            PassKind::Quiet | PassKind::Ended(_) => count.other += 1,
+        }
+    }
+    count
+}
+
+struct Held {
+    operations: Vec<Operation>,
+    tasks: Vec<Task>,
+    events: Vec<Event>,
+    sink: Vec<u8>,
+}
+
+impl Held {
+    fn read(case: &Case, clock: &StoreClock) -> Self {
+        let layout = case.layout();
+        let records = support::open_records(&layout, clock);
+        let rows = support::rows(&records, RecordKind::Operation).into_iter();
+        let operations = rows.map(|row| match row {
+            Record::Operation(operation) => operation,
+            other => panic!("{other:?} under an operation key"),
+        });
+        Self {
+            operations: operations.collect(),
+            tasks: support::tasks(&records),
+            events: support::events(&records),
+            sink: std::fs::read(layout.data().join(SINK)).expect("the sink reads"),
+        }
+    }
+
+    fn lines(&self) -> usize {
+        self.sink.iter().filter(|&&byte| byte == b'\n').count()
+    }
+
+    fn holds(&self, operation: OperationId) -> bool {
+        let key = key_prefix(operation);
+        let end = self.sink.iter().rposition(|&byte| byte == b'\n');
+        let complete = &self.sink[..end.map_or(0, |at| at + 1)];
+        let mut lines = complete.split(|&byte| byte == b'\n');
+        lines.any(|line| line.starts_with(key.as_bytes()))
+    }
+
+    fn stands(&self, operation: OperationId) -> (OperationState, Option<String>, bool) {
+        let row = self.operations.iter().find(|row| row.id == operation);
+        let row = row.expect("the operation's row");
+        let receipt = row
+            .receipt
+            .as_ref()
+            .map(|receipt| receipt.as_str().to_owned());
+        (row.state, receipt, self.holds(operation))
+    }
+
+    fn task(&self, id: TaskId) -> &Task {
+        let found = self.tasks.iter().find(|task| task.id == id);
+        found.expect("the task's row")
+    }
+
+    fn handled(&self) -> usize {
+        let handled = |event: &&Event| event.status == EventStatus::Handled;
+        self.events.iter().filter(handled).count()
+    }
+}
+
+fn status(case: &Case, clock: &StoreClock) -> Vec<String> {
+    let ports = support::operator_ports(&case.layout(), clock);
+    let root = case.root().to_path_buf();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit = operator::run(&Command::Status { root }, &ports, &mut out, &mut err);
+    assert_eq!(exit, Exit::Ran, "{}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8(out).expect("the status prints UTF-8");
+    text.lines().map(str::to_owned).collect()
+}
+
+fn cancel(root: &std::path::Path, clock: &StoreClock) -> String {
+    let layout = Layout::new(root).expect("the case root resolves");
+    let tasks = support::tasks(&support::open_records(&layout, clock));
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let command = Command::Cancel {
+        root: root.to_path_buf(),
+        task: tasks[0].id,
+    };
+    let ports = support::operator_ports(&layout, clock);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit = operator::run(&command, &ports, &mut out, &mut err);
+    assert_eq!(exit, Exit::Ran, "{}", String::from_utf8_lossy(&err));
+    String::from_utf8(out).expect("the cancel prints UTF-8")
+}
+
+fn cancels(case: &Case, clock: &StoreClock) -> Switch {
+    let (root, clock) = (case.root().to_path_buf(), clock.clone());
+    Arc::new(move || {
+        let line = cancel(&root, &clock);
+        assert!(line.trim_end().ends_with("state=cancelled"), "{line}");
+    })
+}
+
+fn reconciled_by_hand(case: &Case, clock: &StoreClock, operation: OperationId) -> OperationState {
+    let layout = case.layout();
+    let mut ports = support::operator_ports(&layout, clock);
+    let sink = FileDestination::open(&layout.data().join(SINK)).expect("the sink opens");
+    ports.destination = Arc::new(sink);
+    let worker = WorkerId::mint(Timestamp::from_millis(0), 2).expect("a worker's id");
+    let answer = Kernel::new(ports, worker).reconcile(operation);
+    answer.expect("the reconcile answers")
+}
+
+fn lock(layout: &Layout) -> (Switch, Switch) {
+    let file = layout
+        .data()
+        .join(tod::stores::RECORDS)
+        .join(tod_store_sqlite::FILE_NAME);
+    let peer = Connection::open(file).expect("a second connection on the record file");
+    let peer = Arc::new(Mutex::new(peer));
+    let held = Arc::clone(&peer);
+    let begin: Switch = Arc::new(move || {
+        let peer = held.lock().unwrap_or_else(PoisonError::into_inner);
+        peer.execute_batch("BEGIN IMMEDIATE")
+            .expect("the second connection takes the write lock");
+    });
+    let end: Switch = Arc::new(move || {
+        let peer = peer.lock().unwrap_or_else(PoisonError::into_inner);
+        if !peer.is_autocommit() {
+            peer.execute_batch("ROLLBACK")
+                .expect("the second connection gives the write lock back");
+        }
+    });
+    (begin, end)
+}
+
+const AWAY: usize = 64;
+const AFRESH: usize = 16;
+const LINE: &str = "line-1";
+
+fn one(held: &Held) -> OperationId {
+    assert_eq!(held.operations.len(), 1, "{:?}", held.operations);
+    held.operations[0].id
+}
+
+fn confirmed_at_a_wake(road: &str, case: &Case, clock: &StoreClock, operation: OperationId) {
+    let (steps, said) = looped(case, clock, &Plan::straight(), 3);
+    let (count, held) = (passes(&steps), Held::read(case, clock));
+    let confirmed = (OperationState::Confirmed, Some(LINE.to_owned()), true);
+    assert_eq!(held.stands(operation), confirmed, "{road}");
+    let listed = Said::Listed(vec![OperationState::Confirmed]);
+    assert_eq!(said, [listed, Said::Stepped], "{road}");
+    let ended = (held.tasks[0].state, held.handled(), held.lines());
+    assert_eq!(ended, (TaskState::Done, 1, 1), "{road}");
+    eprintln!(
+        "held: {road}: with no cancel the next wake confirms: claimed {}, finished {}; the operation \
+         Confirmed with {LINE}, the task done, {} line in the sink",
+        count.claimed,
+        count.finished,
+        held.lines()
+    );
+}
+
+fn unconfirmed_for_good(
+    road: &str,
+    case: &Case,
+    clock: &StoreClock,
+    left: OperationState,
+    claims: usize,
+) {
+    let held = Held::read(case, clock);
+    let operation = one(&held);
+    let open = (left, None, true);
+    assert_eq!(held.stands(operation), open, "{road}: {AWAY} lease terms");
+    assert_eq!(held.tasks[0].state, TaskState::Cancelled, "{road}");
+    assert_eq!(claims, 0, "{road}: claims behind the cancel");
+    let (steps, said) = looped(case, clock, &Plan::straight(), AFRESH);
+    let fresh = passes(&steps);
+    let woke = (fresh.claimed, fresh.started, said.len());
+    assert_eq!(woke, (0, 0, 0), "{road}: a fresh start");
+    let held = Held::read(case, clock);
+    assert_eq!(held.stands(operation), open, "{road}: a fresh start");
+    let lines = status(case, clock);
+    let key = hex(operation.as_bytes());
+    let names = |line: &&String| line.contains(&key) || line.contains("operation");
+    let named = lines.iter().filter(names).count();
+    eprintln!(
+        "held: {road}: behind a cancel, {} lease terms ({} ms) and a fresh start the operation stands \
+         {left:?}, receipt stored: false, line held: true; claims behind the cancel: {claims} and {}; \
+         idle passes of the fresh start: {}; status prints {} lines, {named} of the operation: {lines:?}",
+        AWAY + AFRESH,
+        (AWAY + AFRESH) as u64 * TERM,
+        fresh.claimed,
+        fresh.idle,
+        lines.len()
+    );
+    assert_eq!(named, 0, "{lines:?}");
+    support::pause(&case.layout(), clock);
+    support::resume(&case.layout(), clock);
+    let again = cancel(case.root(), clock);
+    assert!(again.trim_end().ends_with("state=cancelled"), "{again}");
+    let held = Held::read(case, clock);
+    assert_eq!(held.stands(operation), open, "{road}: the operator's words");
+    let by_hand = reconciled_by_hand(case, clock, operation);
+    assert_eq!(by_hand, OperationState::Confirmed, "{road}");
+    let held = Held::read(case, clock);
+    let confirmed = (OperationState::Confirmed, Some(LINE.to_owned()), true);
+    assert_eq!(held.stands(operation), confirmed, "{road}: by hand");
+}
+
+#[test]
+fn the_service_as_wired_sends_nothing_for_an_asked_effect() {
+    let (case, clock) = (Case::new("serve-held-wired"), StoreClock::at(START));
+    let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    support::append(&case.layout(), &["a"]);
+    let wired = support::wired(&case, &clock);
+    let plan = Plan::of(Bend::Straight, Then::Finish);
+    let (steps, said) = looped_over(&case.layout(), &clock, wired.opened, &plan, 2);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    let operation = one(&held);
+    let intended = (OperationState::Intended, None, false);
+    assert_eq!(held.stands(operation), intended, "{said:?}");
+    assert!(
+        held.sink.is_empty(),
+        "the sink holds {} bytes",
+        held.sink.len()
+    );
+    let refused = |word: &str| Said::Refused(word.to_owned());
+    let first = [Said::Listed(vec![]), refused("Denied"), refused("Invalid")];
+    assert_eq!(said[..3], first, "{said:?}");
+    let task = &held.tasks[0];
+    eprintln!(
+        "held: as wired: the run is answered {said:?}; operation rows 1, {:?}; the sink holds {} bytes; \
+         the task {:?} with {} grants and no step; claimed {}, started {}",
+        held.operations[0].state,
+        held.sink.len(),
+        task.state,
+        task.grants_since_step,
+        count.claimed,
+        count.started
+    );
+    case.finish();
+}
+
+#[test]
+fn the_service_refuses_a_root_whose_scope_may_publish() {
+    let (case, clock) = publishing("serve-held-refused", &[]);
+    let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 1);
+    let (status, reason) = support::status(&case.layout());
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("unhealthy", Some("stores"))
+    );
+    case.finish();
+}
+
+fn left_open(road: &str, bend: Bend, left: OperationState, reply: Said) {
+    let (case, clock) = publishing(&format!("serve-held-{road}-control"), &["a"]);
+    let (begin, end) = lock(&case.layout());
+    let plan = Plan {
+        bend,
+        then: Then::Finish,
+        switched: begin,
+        answered: end,
+    };
+    let (steps, said) = looped(&case, &clock, &plan, 1);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    let operation = one(&held);
+    assert_eq!(held.stands(operation), (left, None, true), "{road}");
+    let refused = Said::Refused("Invalid".to_owned());
+    assert_eq!(said, [Said::Listed(vec![]), reply, refused], "{road}");
+    assert_eq!(held.tasks[0].state, TaskState::Running, "{road}");
+    eprintln!(
+        "held: {road}: the run is answered {said:?}; the operation stands {left:?}, receipt stored: \
+         false, line held: true; claimed {}, started {}, ended with no step {}",
+        count.claimed, count.started, count.gone
+    );
+    confirmed_at_a_wake(road, &case, &clock, operation);
+    case.finish();
+}
+
+fn cancelled_in_its_run(road: &str, bend: Bend, left: OperationState) {
+    let (case, clock) = publishing(&format!("serve-held-{road}-cancel"), &["a"]);
+    let (begin, end) = lock(&case.layout());
+    let cancel = cancels(&case, &clock);
+    let answered: Switch = Arc::new(move || {
+        end();
+        cancel();
+    });
+    let plan = Plan {
+        bend,
+        then: Then::Finish,
+        switched: begin,
+        answered,
+    };
+    let (steps, said) = looped(&case, &clock, &plan, AWAY);
+    let count = passes(&steps);
+    let ends: Vec<EndCause> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Stepped::Passed(pass) => match pass.did {
+                PassKind::Ended(cause) => Some(cause),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    eprintln!(
+        "held: {road}: cancelled inside its run: the run is answered {said:?} and ends {ends:?}; \
+         claimed {}, started {}",
+        count.claimed, count.started
+    );
+    assert_eq!((count.claimed, count.started), (1, 1), "{road}: {said:?}");
+    assert_eq!(ends.len(), 1, "{road}: one run, ended once");
+    unconfirmed_for_good(road, &case, &clock, left, count.claimed - 1);
+    case.finish();
+}
+
+#[test]
+fn a_dropped_answer_leaves_the_operation_unknown_until_the_next_wake() {
+    let reply = Said::Effect(OperationState::Unknown);
+    left_open("dropped", Bend::Dropped, OperationState::Unknown, reply);
+}
+
+#[test]
+fn a_dropped_answer_behind_a_cancel_stays_unknown() {
+    cancelled_in_its_run("dropped", Bend::Dropped, OperationState::Unknown);
+}
+
+#[test]
+fn a_refused_outcome_commit_leaves_the_operation_dispatched_until_the_next_wake() {
+    let reply = Said::Refused("OutcomeUnknown".to_owned());
+    left_open("locked", Bend::Switched, OperationState::Dispatched, reply);
+}
+
+#[test]
+fn a_refused_outcome_commit_behind_a_cancel_stays_dispatched() {
+    cancelled_in_its_run("locked", Bend::Switched, OperationState::Dispatched);
+}
+
+#[test]
+fn a_run_that_asks_again_confirms_a_dispatched_operation_and_keeps_an_unknown_one() {
+    let rows = [
+        ("dropped", Bend::Dropped, OperationState::Unknown),
+        ("locked", Bend::Switched, OperationState::Confirmed),
+    ];
+    for (road, bend, ends) in rows {
+        let (case, clock) = publishing(&format!("serve-held-{road}-again"), &["a"]);
+        let (begin, end) = lock(&case.layout());
+        let plan = Plan {
+            bend,
+            then: Then::Again,
+            switched: begin,
+            answered: end,
+        };
+        let (_, said) = looped(&case, &clock, &plan, 1);
+        let held = Held::read(&case, &clock);
+        let operation = one(&held);
+        assert_eq!(said.last(), Some(&Said::Effect(ends)), "{road}: {said:?}");
+        assert_eq!(held.stands(operation).0, ends, "{road}");
+        eprintln!(
+            "held: {road}: a run that asks the same effect again is answered {said:?}; the operation \
+             stands {ends:?}, receipt stored: {}",
+            held.operations[0].receipt.is_some()
+        );
+        case.finish();
+    }
+}
+
+#[test]
+fn child() {
+    let Some(role) = kill::role() else {
+        return;
+    };
+    assert_eq!(role, "kill appended");
+    let layout = Layout::new(&kill::dir()).expect("the case root resolves");
+    let clock = StoreClock::at(START);
+    let opened = opened(&layout, &clock, true);
+    let plan = Plan::of(Bend::Killed, Then::Exit);
+    let _ = looped_over(&layout, &clock, opened, &plan, 4);
+    panic!("the child's loop returned before its point");
+}
+
+fn killed_behind_the_append(case: &Case, clock: &StoreClock) -> OperationId {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let mut command = Process::new(exe);
+    command
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", "kill appended")
+        .env("TOD_KILL_DIR", case.root())
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = support::Child::start(command, "kill appended");
+    let report = format!("{TOKEN}{APPENDED}");
+    assert_eq!(child.line(support::OUT, TOKEN), report);
+    let ran = child.kill();
+    assert_eq!(ran.status.signal(), Some(9), "SIGKILL ended the child");
+    let held = Held::read(case, clock);
+    let operation = one(&held);
+    let open = (OperationState::Dispatched, None, true);
+    assert_eq!(held.stands(operation), open, "behind the kill");
+    assert_eq!(held.tasks[0].state, TaskState::Running, "behind the kill");
+    eprintln!(
+        "held: killed: behind a kill between the sink's append and the outcome commit the operation \
+         stands Dispatched, receipt stored: false, line held: true; the task Running"
+    );
+    operation
+}
+
+#[test]
+fn a_kill_behind_the_append_leaves_the_operation_dispatched_until_the_next_wake() {
+    let (case, clock) = publishing("serve-held-killed-control", &["a"]);
+    let operation = killed_behind_the_append(&case, &clock);
+    confirmed_at_a_wake("killed", &case, &clock, operation);
+    case.finish();
+}
+
+#[test]
+fn a_kill_behind_the_append_and_a_cancel_stay_dispatched() {
+    let (case, clock) = publishing("serve-held-killed-cancel", &["a"]);
+    killed_behind_the_append(&case, &clock);
+    let line = cancel(case.root(), &clock);
+    assert!(line.trim_end().ends_with("state=cancelled"), "{line}");
+    let (steps, said) = looped(&case, &clock, &Plan::straight(), AWAY);
+    assert!(said.is_empty(), "{said:?}");
+    let claims = passes(&steps).claimed;
+    unconfirmed_for_good("killed", &case, &clock, OperationState::Dispatched, claims);
+    case.finish();
+}
+
+#[test]
+fn a_parked_task_keeps_its_held_write_unconfirmed_until_its_wait_settles() {
+    let (case, clock) = publishing("serve-held-parked", &["a"]);
+    let plan = Plan::of(Bend::Dropped, Then::Park);
+    let rounds = usize::try_from(PARK_TERMS).expect("a count of rounds") - 1;
+    let (steps, said) = looped(&case, &clock, &plan, rounds);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    let operation = one(&held);
+    let unknown = Said::Effect(OperationState::Unknown);
+    assert_eq!(said, [Said::Listed(vec![]), unknown, Said::Stepped]);
+    let open = (OperationState::Unknown, None, true);
+    assert_eq!(held.stands(operation), open, "inside the park");
+    assert_eq!(held.tasks[0].state, TaskState::Waiting);
+    assert_eq!((count.claimed, count.parked), (1, 1));
+    eprintln!(
+        "held: parked: behind {rounds} lease terms ({} ms) of a park the operation stands Unknown, \
+         receipt stored: false, line held: true; claimed {}, parked {}",
+        rounds as u64 * TERM,
+        count.claimed,
+        count.parked
+    );
+    let (steps, said) = looped(&case, &clock, &Plan::straight(), 4);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    let confirmed = (OperationState::Confirmed, Some(LINE.to_owned()), true);
+    assert_eq!(held.stands(operation), confirmed, "{said:?}");
+    eprintln!(
+        "held: parked: the wake behind the wait's deadline confirms: claimed {}, the run is answered \
+         {said:?}, the task {:?}",
+        count.claimed, held.tasks[0].state
+    );
+    case.finish();
+}
+
+fn alerts(lines: &[String], kind: &str) -> usize {
+    let prefix = format!("alert kind={kind} ");
+    let of_kind = |line: &&String| line.starts_with(&prefix);
+    lines.iter().filter(of_kind).count()
+}
+
+#[test]
+fn a_partial_line_in_the_sink_brings_its_task_to_the_restart_bound_with_the_operation_open() {
+    let (case, clock) = publishing("serve-held-partial", &["a", "b"]);
+    let bound = RESTART_BOUND as usize;
+    let plan = Plan::of(Bend::Partial, Then::Exit);
+    let (steps, said) = looped(&case, &clock, &plan, bound + 4);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    assert_eq!(held.operations.len(), 2, "{:?}", held.operations);
+    let opens = |row: &&Operation| held.sink.starts_with(key_prefix(row.id).as_bytes());
+    let torn = held
+        .operations
+        .iter()
+        .find(opens)
+        .expect("the partial line's operation");
+    let other = held.operations.iter().find(|row| row.id != torn.id);
+    let other = other.expect("the second task's operation");
+    assert_eq!(held.lines(), 0, "the sink holds a partial line alone");
+    assert_eq!(held.stands(torn.id), (OperationState::Unknown, None, false));
+    assert_eq!(
+        held.stands(other.id),
+        (OperationState::Dispatched, None, false)
+    );
+    let at_bound =
+        |task: &Task| task.state == TaskState::Running && task.grants_since_step >= RESTART_BOUND;
+    assert!(at_bound(held.task(torn.task)), "{:?}", held.task(torn.task));
+    let lines = status(&case, &clock);
+    let health = support::status(&case.layout()).0;
+    let unknowns = said.iter().filter(|said| matches!(said, Said::Refused(_)));
+    eprintln!(
+        "held: partial: behind {} lease terms the partial line's task stands at the bound ({} grants, \
+         operation Unknown), the second task {:?} with {} grants (operation Dispatched, 0 lines); \
+         claimed {}, started {}, not started {}, ended with no step {}; refusals answered to runs: {}; \
+         status alerts: restarts {}; the health file reads {health}; the sink holds {} bytes and {} lines",
+        bound + 4,
+        held.task(torn.task).grants_since_step,
+        held.task(other.task).state,
+        held.task(other.task).grants_since_step,
+        count.claimed,
+        count.started,
+        count.not_started,
+        count.gone,
+        unknowns.count(),
+        alerts(&lines, "restarts"),
+        held.sink.len(),
+        held.lines()
+    );
+    assert_eq!(
+        count.not_started,
+        bound - 1,
+        "the wakes that end at the lookup"
+    );
+    let rest = format!(
+        "{}\",\"payload\":\"{}\",\"payload_hash\":\"{}\",\"receipt\":\"{LINE}\"}}\n",
+        hex(DESTINATION.as_bytes()),
+        hex(PAYLOAD),
+        hex(torn.payload_hash.as_bytes()),
+    );
+    let sink = case.layout().data().join(SINK);
+    let mut file = std::fs::OpenOptions::new().append(true).open(sink);
+    let file = file.as_mut().expect("the sink's file opens");
+    file.write_all(rest.as_bytes()).expect("the line's rest");
+    file.sync_data().expect("the repair is synced");
+    let (steps, later) = looped(&case, &clock, &Plan::straight(), bound);
+    let (fresh, held) = (passes(&steps), Held::read(&case, &clock));
+    assert_eq!(held.stands(torn.id), (OperationState::Unknown, None, true));
+    eprintln!(
+        "held: partial: behind the repair and {bound} lease terms more the operation stands Unknown, \
+         receipt stored: false, line held: true; claimed {}, started {}; runs answered {later:?}",
+        fresh.claimed, fresh.started
+    );
+    assert_eq!(
+        (fresh.claimed, fresh.started),
+        (0, 0),
+        "both tasks stand at the bound"
+    );
+    let by_hand = reconciled_by_hand(&case, &clock, torn.id);
+    assert_eq!(by_hand, OperationState::Confirmed);
+    case.finish();
+}
