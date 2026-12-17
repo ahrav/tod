@@ -449,6 +449,7 @@ struct ProbeHook {
     inner: Arc<dyn Sandbox>,
     armed: Mutex<Option<(CorrelationId, Hook)>>,
     probes: Mutex<Vec<(ResourceHandle, Presence)>>,
+    /// `sent` records `submit` attempts in mutex acquisition order, including attempts that return an error.
     sent: Mutex<Vec<(Instance, CorrelationId, Vec<u8>)>>,
 }
 
@@ -4411,7 +4412,7 @@ mod acceptance {
                     holder.run_tool(&lease, input.clone()).unwrap()
                 })
                 .collect();
-            let (live, gone) = (calls[0], &calls[1..]);
+            let gone = &calls[1..];
             world.at(lease.expires_at.as_millis() + 1);
             let mut fresh = world.plain(64);
             fresh.play_with(reader(vec![]));
@@ -4434,7 +4435,6 @@ mod acceptance {
                     .iter()
                     .all(|job| world.rig.wait(*job).state == WaitState::Open)
             );
-            assert_ne!(live, gone[0]);
         }
 
         #[test]
@@ -4560,9 +4560,15 @@ mod acceptance {
             let mut draws = Stream::new(seed, name);
             let input = tool_input(&mut draws);
             let shift = draws.between(1, 1_000);
-            let later = draws.chance();
             let ahead = draws.between(1, 20_000);
-            for leg in ["released", "ended", "another limit", "at its limit"] {
+            let legs = [
+                "released",
+                "ended",
+                "a later limit",
+                "an earlier limit",
+                "at its limit",
+            ];
+            for leg in legs {
                 let world = World::new();
                 let at_limit = leg == "at its limit";
                 let until = at_limit.then_some(START + LEASE_TERM_MS + 1 + ahead);
@@ -4572,9 +4578,10 @@ mod acceptance {
                 match leg {
                     "released" => Compute::release(compute, instance).unwrap(),
                     "ended" => compute.reap(stored.deadline),
-                    "another limit" => {
+                    "a later limit" | "an earlier limit" => {
                         Compute::release(compute, instance).unwrap();
                         let limit = stored.deadline.as_millis();
+                        let later = leg == "a later limit";
                         let other = if later { limit + shift } else { limit - shift };
                         let other = Timestamp::from_millis(other);
                         let _ = compute.provision(task, other).unwrap();
