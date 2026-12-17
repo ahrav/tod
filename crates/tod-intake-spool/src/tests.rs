@@ -1,3 +1,4 @@
+mod cost;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
