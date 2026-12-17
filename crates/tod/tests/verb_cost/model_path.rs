@@ -12,19 +12,21 @@ use tod_core::ports::model_access::{
     ModelRequest, Submitted,
 };
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, Cost, InstructionVersion, Key, ModelVersion,
     PayloadRef, RunId, TaskId, TraceId, TraceKind, WorkerId,
 };
+use tod_core::run::{RunReply, RunRequest};
 use tod_core::trace::{Manifest, TraceContext, TraceLabel, TracePayload, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy, SettleOutcome, Settlement, Step, StepEnd};
-use tod_kernel::Kernel;
+use tod_kernel::{EndCause, Kernel, PassKind, RequestKind, RunLimits, Worker};
 use tod_store_sqlite::HostClock;
 
 use super::{
-    Cost3, Counted, KINDS, Kind, LATE, LINE, Meter, N, SLACK, Scratch, at, counted, fill_capped,
-    scope_id, wait_at,
+    Cost3, Counted, KINDS, Kind, LATE, LINE, Meter, N, PAGE, SLACK, Scratch, at, counted,
+    fill_capped, scope_id, source, wait_at,
 };
 
 const ROOMY: u64 = 1 << 50;
@@ -112,6 +114,7 @@ struct Rig {
     gauge: Gauge,
     store: Arc<Counted>,
     blobs: Arc<dyn BlobStore>,
+    ports: Ports,
     kernel: Kernel,
     policy: ModelPolicy,
 }
@@ -151,13 +154,14 @@ impl Rig {
             ..ports
         };
         let worker = WorkerId::mint(at(LATE), 2).expect("an id time inside the id range");
-        let kernel = Kernel::new(ports, worker);
+        let kernel = Kernel::new(ports.clone(), worker);
         meter.take();
         Self {
             meter,
             gauge,
             store,
             blobs,
+            ports,
             kernel,
             policy: policy(),
         }
@@ -292,8 +296,13 @@ fn a_turn_reads_three_times_the_run_before_it() {
     let (rig, task) = opened(&mut case, "run", &Arc::new(AtomicU64::new(LATE)));
     let (lease, run) = rig.begin(task, 1);
     let turns: Vec<Turn> = (0..TURNS).map(|turn| rig.ask(&lease, run, turn)).collect();
+    each_earlier_turn_adds("turn", &turns);
+    case.remove();
+}
+
+fn each_earlier_turn_adds(name: &str, turns: &[Turn]) {
     for at in [0, 1, T, 10 * T] {
-        println!("model_cost: turn {at}: {}", line(&turns[at]));
+        println!("model_cost: {name} {at}: {}", line(&turns[at]));
     }
     println!(
         "model_cost: each earlier turn adds: {}",
@@ -302,11 +311,11 @@ fn a_turn_reads_three_times_the_run_before_it() {
     let first_request = (RULES + APPEND) as u64 + LINE;
     for (at, turn) in turns.iter().enumerate() {
         let earlier = at as u64;
-        assert_eq!(turn.sent, first_request + earlier * EACH, "turn {at}");
+        assert_eq!(turn.sent, first_request + earlier * EACH, "{name} {at}");
         let listed = turns[0].manifest() + earlier * MANIFEST_STEP;
         assert!(
             turn.manifest().abs_diff(listed) <= FRAME,
-            "turn {at}: a manifest of {} bytes against {listed}",
+            "{name} {at}: a manifest of {} bytes against {listed}",
             turn.manifest()
         );
         let Some(before) = at.checked_sub(1) else {
@@ -317,13 +326,13 @@ fn a_turn_reads_three_times_the_run_before_it() {
         assert_eq!(
             turn.read,
             stored + 2 * turn.sent + manifests,
-            "turn {at} reads its stored parts, its request twice and two manifests"
+            "{name} {at} reads its stored parts, its request twice and two manifests"
         );
         let expected = turns[1].and(&EARLIER_TURN, earlier - 1);
         let steps = expected.store.steps;
         assert!(
             turn.store.steps.abs_diff(steps) <= SLACK,
-            "turn {at}: {} steps against {steps}",
+            "{name} {at}: {} steps against {steps}",
             turn.store.steps
         );
         let store = Cost3 {
@@ -337,14 +346,62 @@ fn a_turn_reads_three_times_the_run_before_it() {
             read,
             ..*turn
         };
-        assert_eq!(counted, expected, "turn {at}");
+        assert_eq!(counted, expected, "{name} {at}");
     }
     let whole = turns.iter().fold(NONE, |sum, turn| sum.and(turn, 1));
-    println!("model_cost: {TURNS} turns: {}", line(&whole));
+    println!("model_cost: {TURNS} {name}s: {}", line(&whole));
     println!(
-        "model_cost: {TURNS} turns at the first turn's cost: {}",
+        "model_cost: {TURNS} {name}s at the first one's cost: {}",
         line(&NONE.and(&turns[0], TURNS as u64))
     );
+}
+
+struct Asks {
+    asked: usize,
+}
+
+impl ScriptedPeer for Asks {
+    fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+        if self.asked == TURNS {
+            return PeerMove::Exit;
+        }
+        self.asked += 1;
+        PeerMove::Ask(RunRequest::ModelCall(append(self.asked - 1)))
+    }
+}
+
+#[test]
+fn a_relayed_turn_grows_as_the_kernels_turn_grows() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "model-cost-relay");
+    let (rig, _) = opened(&mut case, "relay", &Arc::new(AtomicU64::new(LATE)));
+    let runner = Arc::new(InMemoryRunner::default());
+    runner.on_submit(Box::new(|_| Box::new(Asks { asked: 0 })));
+    let limits = RunLimits::new(TURNS as u32, 60_000, PAGE);
+    let sources = vec![source("own")];
+    let worker = Worker::new(rig.ports.clone(), runner, sources, limits).expect("a worker");
+    let mut worker = worker.with_model(policy(), Cost::from_billionths(0));
+    rig.take();
+    let mut turns = Vec::with_capacity(TURNS);
+    let ended = loop {
+        let pass = worker.pass();
+        let cost = rig.take();
+        match pass.did {
+            PassKind::Relayed(turn) => {
+                assert_eq!(turn.request, RequestKind::ModelCall);
+                assert_eq!(turn.refused, None, "relayed turn {}", turns.len());
+                turns.push(cost);
+            }
+            PassKind::Ended(cause) => break cause,
+            PassKind::Idle | PassKind::Claimed | PassKind::Started | PassKind::Quiet => {}
+        }
+    };
+    assert_eq!(
+        ended,
+        EndCause::PeerGone,
+        "the run ends behind its last turn"
+    );
+    assert_eq!(turns.len(), TURNS, "each request of the run is relayed");
+    each_earlier_turn_adds("relayed turn", &turns);
     case.remove();
 }
 
