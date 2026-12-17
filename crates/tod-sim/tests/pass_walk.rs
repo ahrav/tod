@@ -916,7 +916,7 @@ fn the_waking_pass_keeps_four_rules_of_the_record() {
 }
 
 #[test]
-fn a_lost_commit_answer_inside_the_waking_pass() {
+fn only_a_lost_commit_answer_leaves_a_checkpoint_behind_an_ended_wake() {
     let (calm, armed) = walk_all("lost", &LOST);
     let shown = [calm.shown, armed.shown.clone()].concat().join("\n");
     let first: u64 = calm.red.iter().chain(&armed.red[..ENDED_CLEAN]).sum();
