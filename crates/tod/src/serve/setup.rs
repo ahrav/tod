@@ -21,7 +21,7 @@ use super::Stops;
 use super::health::Reason;
 use super::layout::{LEFTOVERS, Layout, SINK, SPOOL};
 use super::stop::Stop;
-use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Stores};
+use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores};
 
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
@@ -37,6 +37,9 @@ pub struct Opened {
     pub blobs: Arc<FsBlobStore>,
     pub spool: Arc<IntakeSpool>,
     pub sink: Arc<FileDestination>,
+    /// Keeping `lease` last holds the data directory's lock while `Opened` drops its four handles. Callers must
+    /// keep `Opened` alive until all cloned handles drop.
+    pub lease: Lock,
 }
 
 pub fn set_up(
@@ -47,14 +50,16 @@ pub fn set_up(
     stops: &Stops,
 ) -> Result<Opened, Reason> {
     layout.make().map_err(|_| Reason::Stores)?;
-    if !stores::stands(layout.data()).map_err(|_| Reason::Stores)? {
+    let lease = if stores::stands(layout.data()).map_err(|_| Reason::Stores)? {
+        stores::lock(layout.data()).map_err(|_| Reason::Stores)?
+    } else {
         let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;
         if leftovers >= LEFTOVERS {
             return Err(Reason::Stores);
         }
-        build(layout, store_clock, publish, ids, stops)?;
-    }
-    open(layout, store_clock)
+        build(layout, store_clock, publish, ids, stops)?
+    };
+    open(layout, store_clock, lease)
 }
 
 fn build(
@@ -63,12 +68,13 @@ fn build(
     publish: &BTreeSet<DestinationId>,
     ids: (&dyn Clock, &dyn Entropy),
     stops: &Stops,
-) -> Result<(), Reason> {
+) -> Result<Lock, Reason> {
     let (_, entropy) = ids;
     let staging = layout
         .tod()
         .join(format!("setup-{:032x}", entropy.next_u128()));
     stores::make_new_private_dir(&staging).map_err(|_| Reason::Stores)?;
+    let lease = stores::lock(&staging).map_err(|_| Reason::Stores)?;
     stops(Stop::Staging(&staging));
     make_sink(&staging).map_err(|_| Reason::Sink)?;
     stops(Stop::Sink);
@@ -85,7 +91,7 @@ fn build(
     }
     fs::rename(&staging, layout.data()).map_err(|_| Reason::Stores)?;
     stops(Stop::Renamed);
-    Ok(())
+    Ok(lease)
 }
 
 fn make_sink(staging: &Path) -> io::Result<()> {
@@ -162,7 +168,7 @@ fn register(
     Ok(())
 }
 
-fn open(layout: &Layout, store_clock: &HostClock) -> Result<Opened, Reason> {
+fn open(layout: &Layout, store_clock: &HostClock, lease: Lock) -> Result<Opened, Reason> {
     File::open(layout.tod())
         .and_then(|dir| dir.sync_all())
         .map_err(|_| Reason::Stores)?;
@@ -205,6 +211,7 @@ fn open(layout: &Layout, store_clock: &HostClock) -> Result<Opened, Reason> {
         blobs: Arc::new(opened.blobs),
         spool: Arc::new(spool),
         sink: Arc::new(sink),
+        lease,
     })
 }
 

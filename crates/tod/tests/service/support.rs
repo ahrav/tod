@@ -668,6 +668,17 @@ impl Child {
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
     }
 
+    /// `until` panics with `stopped.why` and `what` if `done()` returns false and `remaining()` returns
+    /// `Err(stopped)`.
+    pub fn until(&mut self, what: &str, mut done: impl FnMut() -> bool) {
+        while !done() {
+            if let Err(stopped) = self.remaining() {
+                panic!("{} before {what}", stopped.why);
+            }
+            std::thread::yield_now();
+        }
+    }
+
     pub fn id(&self) -> u32 {
         self.process.id()
     }
@@ -731,20 +742,26 @@ impl Drop for Child {
 /// A separate non-blocking handle preserves the blocking mode of file descriptor 1.
 #[cfg(target_os = "linux")]
 pub fn fill_standard_output() -> usize {
+    fill(1)
+}
+
+/// The separate non-blocking handle preserves the blocking mode of `descriptor`.
+#[cfg(target_os = "linux")]
+pub fn fill(descriptor: i32) -> usize {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     const NONBLOCK: i32 = 0o4000;
     let mut pipe = fs::OpenOptions::new()
         .write(true)
         .custom_flags(NONBLOCK)
-        .open("/proc/self/fd/1")
-        .expect("standard output opens again");
+        .open(format!("/proc/self/fd/{descriptor}"))
+        .expect("the pipe opens again");
     let mut filled = 0;
     loop {
         match pipe.write(b"\n") {
             Ok(count) => filled += count,
             Err(error) if error.kind() == ErrorKind::WouldBlock => return filled,
-            Err(error) => panic!("standard output fills: {error}"),
+            Err(error) => panic!("the pipe fills: {error}"),
         }
     }
 }

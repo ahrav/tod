@@ -18,6 +18,15 @@ pub const NAMES: u32 = MOVED_FROM | MOVED_TO | CREATE | DELETE;
 /// `Event` holds the watched path, the event's mask, and the child name for directory-entry events.
 pub type Event = (PathBuf, u32, String);
 
+pub const CLOSE_NOWRITE: u32 = 0x10;
+pub const IS_DIR: u32 = 0x4000_0000;
+
+/// `looked` lists the events of one open and close of the watched directory `dir` itself.
+pub fn looked(dir: &Path) -> Vec<Event> {
+    let event = |mask: u32| (dir.to_path_buf(), mask | IS_DIR, String::new());
+    vec![event(OPEN), event(CLOSE_NOWRITE)]
+}
+
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn inotify_init1(flags: std::ffi::c_int) -> std::ffi::c_int;

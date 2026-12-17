@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use super::health::{HealthFile, Reason, Status};
 use super::layout::{Layout, SPOOL};
 use super::peer;
 use super::setup::{self, Opened};
+use crate::stores::{self, Lock, Unlocked};
 
 pub struct Fixed {
     pub runner: Arc<InMemoryRunner>,
@@ -48,6 +50,9 @@ pub struct Wired {
     pub fixed: Fixed,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
+    /// The service locks `var/tod` before its first health-file write. Keeping `lock` last holds that lock
+    /// while `Wired` drops the opened handles and their lease.
+    pub lock: Lock,
 }
 
 #[must_use]
@@ -79,6 +84,16 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     let layout = Layout::new(root).ok()?;
     let clock = Arc::new(OsClock::system());
     layout.make().ok()?;
+    let lock = match stores::lock(layout.tod()) {
+        Err(Unlocked::Held) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "tod serve: another process holds the root"
+            );
+            return None;
+        }
+        locked => locked.ok()?,
+    };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
     match open(&layout, store_clock, &clock, stops) {
@@ -89,6 +104,7 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
             fixed: Fixed::default(),
             clock,
             entropy,
+            lock,
         }),
         Err(reason) => {
             let _ = health.write(Status::Unhealthy(reason));

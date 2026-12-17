@@ -173,11 +173,40 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
+        "hold" => {
+            wait = Box::new(|_| {
+                println!("@waiting");
+                held();
+                Woke::Done
+            });
+            (dir.clone(), support::no_stops())
+        }
+        "hold staging" | "hold renamed" => {
+            let staging = role == "hold staging";
+            let stops = support::stops(move |stop| {
+                let point = match stop {
+                    Stop::Staging(path) if staging => path.display().to_string(),
+                    Stop::Renamed if !staging => "renamed".to_owned(),
+                    _ => return,
+                };
+                println!("\n@held {point}");
+                held();
+            });
+            (dir.clone(), stops)
+        }
         _ => (dir.clone(), support::no_stops()),
     };
     let host = support::host(&clock, wait, stops);
     let status = tod::serve::entry(words, &root, host);
     std::process::exit(i32::from(status));
+}
+
+/// `held` returns once the parent closes the child's standard input.
+fn held() {
+    use std::io::Read;
+    let mut rest = Vec::new();
+    let read = std::io::stdin().read_to_end(&mut rest);
+    read.expect("standard input reads to its end");
 }
 
 const CHILD: &str = "child";
@@ -742,24 +771,30 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn before_the_rename_the_process_holds_no_descriptor_under_var_tod() {
+    fn before_the_rename_the_process_holds_under_var_tod_the_descriptors_of_var_tod_and_the_staging_directory_alone()
+     {
         let case = Case::new("serve-setup-descriptors");
         let layout = case.layout();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
+        let staged = Arc::new(Mutex::new(None));
+        let (log, at) = (Arc::clone(&seen), Arc::clone(&staged));
         let stops = support::stops(move |stop| {
             let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = || {
+                let mut held = under(layout.tod());
+                held.sort();
+                held
+            };
             match stop {
-                Stop::Spool => {
-                    log.push(("spool", under(layout.tod()).len(), layout.data().exists()))
-                }
-                Stop::Dropped(_) => {
-                    log.push(("dropped", under(layout.tod()).len(), layout.data().exists()))
+                Stop::Spool => log.push(("spool", held(), 0, layout.data().exists())),
+                Stop::Dropped(path) => {
+                    *at.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.to_path_buf());
+                    log.push(("dropped", held(), 0, layout.data().exists()));
                 }
                 Stop::Renamed => {
                     let names = support::listing(&layout.data().join("records"));
                     let engine = names.iter().filter(|(name, _)| name.contains('-')).count();
-                    log.push(("renamed", engine, layout.data().exists()));
+                    log.push(("renamed", held(), engine, layout.data().exists()));
                 }
                 _ => {}
             }
@@ -769,11 +804,30 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(seen.len(), 3, "{seen:?}");
+        let staging = staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let staging = staging.expect("the staging directory");
         assert!(
-            seen[0].1 > 0 && !seen[0].2,
+            seen[0]
+                .1
+                .iter()
+                .any(|held| held.starts_with(&staging) && *held != staging)
+                && !seen[0].3,
             "the control: the open parts hold descriptors: {seen:?}"
         );
-        assert_eq!(&seen[1..], [("dropped", 0, false), ("renamed", 0, true)]);
+        let (tod, data) = (
+            case.layout().tod().to_path_buf(),
+            case.layout().data().to_path_buf(),
+        );
+        assert_eq!(
+            &seen[1..],
+            [
+                ("dropped", vec![tod.clone(), staging], 0, false),
+                ("renamed", vec![tod, data], 0, true)
+            ]
+        );
         case.finish();
     }
 
@@ -1814,6 +1868,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            lock: _lock,
         } = support::wired(case, &clock);
         health.write(Status::Healthy).expect("the healthy line");
         let file = layout
@@ -3618,5 +3673,361 @@ mod the_guard_of_a_test_child {
             .settled()
             .expect_err("the deadline passed behind the pipes' end");
         assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+    }
+}
+
+/// CQ-17 of the catalog of `tod serve`: a root has one owning process. A holder is the entry in a child of this
+/// binary that holds its root at its wait or at a stop point of its set-up; a second process is the built binary
+/// for the four commands and the entry in a second child for a second start.
+#[cfg(target_os = "linux")]
+mod cq_17_a_root_has_one_owning_process {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use support::watch::{self, Event};
+    use support::{Child, OUT, Ran};
+    use tod::serve::layout::Layout;
+    use tod::stores;
+    use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+    use tod_core::records::{EventStatus, Key, ScopeId};
+
+    const SIGSTOP: i32 = 19;
+    const SIGCONT: i32 = 18;
+    const TASK: &str = "0123456789abcdef0123456789abcdef";
+
+    fn holder(case: &Case, role: &str) -> Child {
+        let mut command = support::rerun("child", role, case.root(), &LINE);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Child::start(command, role)
+    }
+
+    fn released(mut holder: Child) {
+        holder.close_input();
+        let ran = holder.ended();
+        assert_eq!(ran.status.code(), Some(0), "the released holder: {ran:?}");
+    }
+
+    fn command(word: &str, root: &Path) -> Ran {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg(word).arg(root).stdin(Stdio::null());
+        if word == "cancel" {
+            command.arg(TASK);
+        }
+        support::ran(command, word)
+    }
+
+    fn refused(ran: &Ran, word: &str) {
+        assert_eq!(ran.status.code(), Some(3), "{word}: {ran:?}");
+        let err = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(err, format!("tod {word}: the service holds the root\n"));
+        assert!(ran.stdout.is_empty(), "{word}: {ran:?}");
+    }
+
+    fn ran(ran: &Ran, what: &str) {
+        assert_eq!(ran.status.code(), Some(0), "{what}: {ran:?}");
+    }
+
+    /// The data directory and its three store directories.
+    fn stores_of(layout: &Layout) -> Vec<PathBuf> {
+        let data = layout.data().to_path_buf();
+        let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
+        [vec![data], parts.to_vec()].concat()
+    }
+
+    fn watched<T>(case: &Case, run: impl FnOnce() -> T) -> (T, Vec<Event>) {
+        let dirs = stores_of(&case.layout());
+        watch::during(&case.root().join("watch-end"), &dirs, watch::USES, run)
+    }
+
+    fn second_start(case: &Case) -> Ran {
+        support::spawn("child", CHILD, case.root(), &LINE)
+    }
+
+    fn second_refused(ran: &Ran) {
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let err = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(err, "tod serve: another process holds the root\n");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(!out.contains(tod::serve::STARTED), "{out}");
+    }
+
+    /// The state letter of the process `pid`, the field behind its name in `/proc/<pid>/stat`.
+    fn state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.trim_start().chars().next()
+    }
+
+    fn paused(records: &dyn RecordStore) -> bool {
+        let row = records.get(&Key::Scope(ScopeId::STORE));
+        let row = row.expect("the store's scope row reads");
+        matches!(row.map(Versioned::into_record), Some(Record::Scope(scope)) if scope.paused_at.is_some())
+    }
+
+    #[test]
+    fn each_command_beside_a_live_holder_ends_at_status_3_and_opens_no_entry_of_the_data_directory()
+    {
+        let case = Case::new("serve-own-commands");
+        let data = case.layout().data().to_path_buf();
+        let mut holder = holder(&case, "hold");
+        holder.line(OUT, "@waiting");
+        for word in ["status", "pause", "resume", "cancel"] {
+            let (held, events) = watched(&case, || command(word, &data));
+            refused(&held, word);
+            assert_eq!(
+                events,
+                watch::looked(&data),
+                "{word}: the lease's look alone"
+            );
+        }
+        released(holder);
+        let (free, events) = watched(&case, || command("status", &data));
+        ran(&free, "the control");
+        let records = data.join("records");
+        assert!(
+            events.iter().any(|(path, mask, name)| *path == records
+                && mask & watch::OPEN != 0
+                && name == tod_store_sqlite::FILE_NAME),
+            "the control: the watch sees the open of the record store's file: {events:?}"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_second_start_beside_a_live_holder_ends_at_status_1_and_writes_and_opens_nothing() {
+        let case = Case::new("serve-own-second");
+        let layout = case.layout();
+        let mut holder = holder(&case, "hold");
+        holder.line(OUT, "@waiting");
+        let health = std::fs::read(layout.health()).expect("the holder's health file");
+        let listed = support::listing(layout.tod());
+        let (second, events) = watched(&case, || second_start(&case));
+        second_refused(&second);
+        assert_eq!(
+            std::fs::read(layout.health()).expect("the holder's health file"),
+            health,
+            "the holder's health file keeps its bytes"
+        );
+        assert_eq!(support::status(&layout).0, "healthy");
+        assert_eq!(support::listing(layout.tod()), listed, "names with inodes");
+        assert_eq!(
+            events,
+            Vec::new(),
+            "the second start opens nothing below var/tod"
+        );
+        released(holder);
+        case.finish();
+    }
+
+    /// A guard: it passes on the base as well.
+    #[test]
+    fn a_pause_the_binary_commits_on_a_stopped_root_holds_the_next_arrival_until_a_resume() {
+        let case = Case::new("serve-own-stopped");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        let data = layout.data().to_path_buf();
+        let mut holder = holder(&case, "hold");
+        holder.line(OUT, "@waiting");
+        released(holder);
+        let pause = command("pause", &data);
+        ran(&pause, "the pause");
+        let line = String::from_utf8_lossy(&pause.stdout);
+        assert!(
+            line.starts_with("status at_ms=")
+                && line.contains(" paused=yes paused_at_ms=")
+                && line.ends_with(" sources=-\n"),
+            "{line}"
+        );
+        support::append(&layout, &["a"]);
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&layout, &clock);
+        let events = support::events(&records);
+        assert!(
+            matches!(&events[..], [event] if event.status == EventStatus::Pending && event.task.is_none()),
+            "{events:?}"
+        );
+        assert!(
+            support::tasks(&records).is_empty(),
+            "no task under the pause"
+        );
+        drop(records);
+        ran(&command("resume", &data), "the resume");
+        assert_eq!(start(&case), 0);
+        support::delivered(&layout, &clock, &["a"]);
+        case.finish();
+    }
+
+    #[test]
+    fn a_killed_holder_leaves_its_lease_to_the_next_process_and_a_stopped_holder_keeps_it() {
+        let case = Case::new("serve-own-kill");
+        let data = case.layout().data().to_path_buf();
+        let mut first = holder(&case, "hold");
+        first.line(OUT, "@waiting");
+        refused(&command("status", &data), "status");
+        let killed = first.kill();
+        assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
+        ran(&command("status", &data), "behind the kill");
+        assert_eq!(start(&case), 0, "the next start takes both locks");
+        assert_eq!(support::status(&case.layout()).0, "healthy");
+        let mut stopped = holder(&case, "hold");
+        stopped.line(OUT, "@waiting");
+        let id = stopped.id();
+        assert!(stopped.signal(SIGSTOP), "the stop signal is sent");
+        stopped.until("the holder's stop", || state(id) == Some('T'));
+        refused(&command("status", &data), "status");
+        assert_eq!(state(id), Some('T'), "the holder is still stopped");
+        assert!(stopped.signal(SIGCONT), "the signal to go on is sent");
+        released(stopped);
+        ran(&command("status", &data), "behind the holder's end");
+        case.finish();
+    }
+
+    #[test]
+    fn a_first_start_holds_the_lease_through_the_build_and_the_rename() {
+        let case = Case::new("serve-own-renamed");
+        let data = case.layout().data().to_path_buf();
+        let mut first = holder(&case, "hold renamed");
+        first.line(OUT, "@held renamed");
+        refused(&command("status", &data), "status");
+        released(first);
+        assert_eq!(support::status(&case.layout()).0, "healthy");
+        ran(&command("status", &data), "behind the start's end");
+        case.finish();
+        let case = Case::new("serve-own-staging");
+        let mut first = holder(&case, "hold staging");
+        let line = first.line(OUT, "@held ");
+        let staging = PathBuf::from(line.strip_prefix("@held ").expect("the point's name"));
+        assert!(
+            staging.starts_with(case.layout().tod()),
+            "{}",
+            staging.display()
+        );
+        refused(&command("status", &staging), "status");
+        released(first);
+        ran(
+            &command("status", case.layout().data()),
+            "behind the start's end",
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_second_first_start_beside_a_first_start_that_builds_writes_nothing() {
+        let case = Case::new("serve-own-two-first");
+        let layout = case.layout();
+        let mut first = holder(&case, "hold staging");
+        first.line(OUT, "@held ");
+        let health = std::fs::read(layout.health()).expect("the first start's health file");
+        let listed = support::listing(layout.tod());
+        second_refused(&second_start(&case));
+        assert_eq!(
+            std::fs::read(layout.health()).expect("the first start's health file"),
+            health
+        );
+        assert_eq!(
+            support::listing(layout.tod()),
+            listed,
+            "no second staging directory and no data"
+        );
+        released(first);
+        assert_eq!(support::status(&layout).0, "healthy");
+        case.finish();
+    }
+
+    #[test]
+    fn a_start_beside_a_held_data_directory_ends_unhealthy_with_stores_and_opens_no_store() {
+        let case = Case::new("serve-own-held-data");
+        let layout = case.layout();
+        assert_eq!(start(&case), 0);
+        let lease = stores::lock(layout.data()).expect("the case's lease");
+        let (refused, events) = watched(&case, || {
+            support::spawn("child", "ready", case.root(), &LINE)
+        });
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(refused.stderr.is_empty(), "{refused:?}");
+        let out = String::from_utf8_lossy(&refused.stdout);
+        let written: Vec<&str> = out
+            .lines()
+            .filter_map(|line| line.find("@written ").map(|at| &line[at..]))
+            .collect();
+        assert_eq!(written, ["@written starting", "@written unhealthy"]);
+        let (status, reason) = support::status(&layout);
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        assert_eq!(
+            events,
+            watch::looked(layout.data()),
+            "the lease's look alone"
+        );
+        drop(lease);
+        assert_eq!(start(&case), 0);
+        assert_eq!(support::status(&layout).0, "healthy");
+        case.finish();
+    }
+
+    #[test]
+    fn a_command_held_inside_its_run_keeps_the_lease_to_its_end() {
+        use std::os::fd::AsRawFd;
+        let case = Case::new("serve-own-held-command");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        assert_eq!(start(&case), 0);
+        let data = layout.data().to_path_buf();
+        let records = support::open_records(&layout, &clock);
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let filled = support::fill(writer.as_raw_fd());
+        let mut pause = Command::new(env!("CARGO_BIN_EXE_tod"));
+        pause
+            .arg("pause")
+            .arg(&data)
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(Stdio::piped());
+        let mut pause = Child::start(pause, "pause");
+        pause.until("the pause's commit", || paused(&records));
+        drop(records);
+        refused(&command("status", &data), "status");
+        pause.attach(OUT, reader, filled + support::CAPTURE);
+        let held = pause.ended();
+        ran(&held, "the held pause");
+        let out = String::from_utf8(held.stdout).expect("UTF-8");
+        let line = out.trim_start_matches('\n');
+        assert_eq!(
+            out.len() - line.len(),
+            filled,
+            "the filled bytes come first"
+        );
+        assert!(
+            line.starts_with("status at_ms=") && line.contains(" paused=yes "),
+            "{line}"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_command_meets_the_lease_of_its_own_root_alone() {
+        let case = Case::new("serve-own-root");
+        let layout = case.layout();
+        assert_eq!(start(&case), 0);
+        let data = layout.data().to_path_buf();
+        let lease = stores::lock(&data).expect("the case's lease");
+        refused(&command("status", &data), "status");
+        drop(lease);
+        let lock = stores::lock(layout.tod()).expect("the lock of var/tod");
+        ran(
+            &command("status", &data),
+            "beside the lock of var/tod alone",
+        );
+        drop(lock);
+        let absent = command("status", &case.root().join("absent"));
+        assert_eq!(absent.status.code(), Some(1), "{absent:?}");
+        let err = String::from_utf8_lossy(&absent.stderr);
+        assert_eq!(err, "tod status: the stores did not open\n");
+        assert!(absent.stdout.is_empty(), "{absent:?}");
+        case.finish();
     }
 }

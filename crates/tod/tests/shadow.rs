@@ -142,6 +142,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
                 blobs,
                 spool,
                 sink,
+                lease,
             },
         fixed:
             Fixed {
@@ -152,6 +153,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
             },
         clock: host_clock,
         entropy,
+        lock,
     } = wired();
     let mut live = live;
     live.push((outside(&before, &tod), observed(case.root(), &tod)));
@@ -164,8 +166,16 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         );
     }
     assert_eq!(layout.tod(), tod);
-    drop((health, records, blobs, spool, sink));
-    drop((runner, model_access, sandbox, compute, host_clock, entropy));
+    drop((health, records, blobs, spool, sink, lease));
+    drop((
+        runner,
+        model_access,
+        sandbox,
+        compute,
+        host_clock,
+        entropy,
+        lock,
+    ));
     assert_eq!(
         outside(&before, &tod),
         Vec::new(),

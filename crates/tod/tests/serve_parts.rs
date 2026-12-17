@@ -1049,11 +1049,11 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn refusal(case: &Case, leg: &str) -> Option<Reason> {
         let data = case.data();
         let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
-        let watched = [&[data][..], &parts[..]].concat();
+        let watched = [&[data.clone()][..], &parts[..]].concat();
         let (refused, used) = uses(case, &watched, || set_up(case, &no_stops()).err());
         assert_eq!(
             used,
-            Vec::new(),
+            watch::looked(&data),
             "{leg}: the refusal opens no entry of data"
         );
         refused
@@ -1310,14 +1310,15 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[cfg(target_os = "linux")]
-    fn under(dir: &Path) -> usize {
+    fn under(dir: &Path) -> Vec<PathBuf> {
         let gone = |kind: std::io::ErrorKind| kind == std::io::ErrorKind::NotFound;
         let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
-        let mut count = 0;
+        let mut held = Vec::new();
         for entry in table {
             let entry = entry.expect("an entry");
             match fs::read_link(entry.path()) {
-                Ok(target) => count += usize::from(target.starts_with(dir)),
+                Ok(target) if target.starts_with(dir) => held.push(target),
+                Ok(_) => {}
                 Err(error) => {
                     let again = fs::symlink_metadata(entry.path()).map_err(|error| error.kind());
                     let closed = gone(error.kind()) && again.is_err_and(gone);
@@ -1325,12 +1326,13 @@ mod sv_05_setup_acts_by_what_it_finds {
                 }
             }
         }
-        count
+        held.sort();
+        held
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn before_the_rename_the_process_holds_no_descriptor_under_var_tod_and_the_staging_directory_becomes_data()
+    fn before_the_rename_the_process_holds_under_var_tod_the_lease_s_descriptor_alone_and_the_staging_directory_becomes_data()
      {
         let case = Case::new("setup-descriptors");
         let (tod, data) = (case.tod(), case.data());
@@ -1341,10 +1343,10 @@ mod sv_05_setup_acts_by_what_it_finds {
             let mut log = locked(&log);
             let real = fs::canonicalize(&tod).expect("var/tod resolves");
             match stop {
-                Stop::Spool => log.push(("spool", under(&real), data.exists())),
+                Stop::Spool => log.push(("spool", under(&real), 0, data.exists())),
                 Stop::Dropped(path) => {
                     *locked(&at) = Some((path.to_path_buf(), identity(path)));
-                    log.push(("dropped", under(&real), data.exists()));
+                    log.push(("dropped", under(&real), 0, data.exists()));
                 }
                 Stop::Renamed => {
                     let records = listing(&data.join("records"));
@@ -1352,7 +1354,7 @@ mod sv_05_setup_acts_by_what_it_finds {
                         .iter()
                         .filter(|(name, _)| name.contains('-'))
                         .count();
-                    log.push(("renamed", engine + under(&real), data.exists()));
+                    log.push(("renamed", under(&real), engine, data.exists()));
                 }
                 _ => {}
             }
@@ -1360,12 +1362,24 @@ mod sv_05_setup_acts_by_what_it_finds {
         drop(set_up(&case, &stops).expect("the set-up builds"));
         let seen = locked(&seen).clone();
         assert_eq!(seen.len(), 3, "{seen:?}");
-        assert!(
-            seen[0].1 > 0 && !seen[0].2,
-            "the control: the open parts hold descriptors: {seen:?}"
-        );
-        assert_eq!(&seen[1..], [("dropped", 0, false), ("renamed", 0, true)]);
         let (path, staging) = locked(&staged).clone().expect("the staging directory");
+        let real = fs::canonicalize(case.tod()).expect("var/tod resolves");
+        let lease = real.join(path.file_name().expect("the staging directory's name"));
+        assert!(
+            seen[0]
+                .1
+                .iter()
+                .any(|held| held.starts_with(&lease) && *held != lease)
+                && !seen[0].3,
+            "the control: the open parts hold descriptors under the staging directory: {seen:?}"
+        );
+        assert_eq!(
+            &seen[1..],
+            [
+                ("dropped", vec![lease], 0, false),
+                ("renamed", vec![real.join("data")], 0, true)
+            ]
+        );
         assert_eq!(
             identity(&case.data()),
             staging,
@@ -2501,5 +2515,46 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             .expect("the control writes under a private var/tod");
         assert_eq!(read(&case)["status"], "starting");
         case.finish(&[], &[]);
+    }
+}
+
+mod cq_17_one_lock_a_directory_at_a_time {
+    use super::*;
+    use std::io::ErrorKind;
+    use tod::stores::{self, Unlocked};
+
+    #[test]
+    fn a_lock_refuses_a_second_lock_of_its_directory_until_it_drops_and_follows_the_directory_across_a_rename()
+     {
+        let case = Case::new("lock-rules");
+        let (dir, moved) = (case.dir().join("held"), case.dir().join("moved"));
+        fs::create_dir(&dir).expect("a directory");
+        let first = stores::lock(&dir).expect("the first lock");
+        assert_eq!(
+            stores::lock(&dir).err(),
+            Some(Unlocked::Held),
+            "a second ask"
+        );
+        drop(first);
+        let again = stores::lock(&dir).expect("the lock is given once the first dropped");
+        fs::rename(&dir, &moved).expect("the directory moves");
+        assert_eq!(
+            stores::lock(&moved).err(),
+            Some(Unlocked::Held),
+            "the lock stands across the rename"
+        );
+        drop(again);
+        drop(stores::lock(&moved).expect("the moved directory's lock once the holder dropped"));
+        let (absent, file) = (case.dir().join("absent"), case.dir().join("file"));
+        fs::write(&file, "x").expect("a regular file");
+        assert_eq!(
+            stores::lock(&absent).err(),
+            Some(Unlocked::Failed(ErrorKind::NotFound))
+        );
+        assert_eq!(
+            stores::lock(&file).err(),
+            Some(Unlocked::Failed(ErrorKind::NotADirectory))
+        );
+        case.finish(&[file], &[moved]);
     }
 }
