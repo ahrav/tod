@@ -556,6 +556,23 @@ impl ScriptedPeer for Leaves {
     }
 }
 
+struct Asks(u8);
+
+impl ScriptedPeer for Asks {
+    fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+        self.0 += 1;
+        match self.0 {
+            1 => PeerMove::Ask(tod_core::run::RunRequest::WakeContext),
+            2 => {
+                let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+                let wait = WaitRequest::new(mint_wait(9_000), trigger, at(START + FAR_MS), rule);
+                PeerMove::Ask(tod_core::run::RunRequest::RegisterWait(wait))
+            }
+            _ => PeerMove::Exit,
+        }
+    }
+}
+
 struct World {
     host: Arc<InMemoryPorts>,
     hand: Arc<Hand>,
@@ -662,7 +679,13 @@ fn world(seed: u64) -> World {
 
     let (ports, _gate) = slot_ports(WORKER, seat(SEEK), hand.clone());
     let runner = Arc::new(InMemoryRunner::default());
-    runner.on_submit(Box::new(|_| Box::new(Leaves)));
+    runner.on_submit(Box::new(|_| {
+        if std::env::var_os("TOD_PROBE").is_some() {
+            Box::new(Asks(0))
+        } else {
+            Box::new(Leaves)
+        }
+    }));
     let page = 4 + usize::try_from(draw.below(13)).expect("a draw below 13");
     let page = PageLimit::new(page).expect("a page limit of 4 to 16");
     let limits = RunLimits::new(8, 60_000, page);
@@ -811,6 +834,13 @@ fn walk(seed: u64, plan: Vec<(u64, Act, u64)>) -> Seen {
         drop(worker);
         checked[TAKEN_UP] += 1;
         broken.extend(taken_up((&host, &hand, &runner), task));
+    } else if std::env::var_os("TOD_PROBE").is_some() {
+        let cancelled = is_cancelled(&host, task);
+        let first = worker.pass().did;
+        let second = worker.pass().did;
+        println!(
+            "probe: seed {seed}: behind the start, cancelled {cancelled}: {first:?}; {second:?}"
+        );
     }
     Seen {
         did,
