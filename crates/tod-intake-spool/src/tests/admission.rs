@@ -528,21 +528,49 @@ fn open_answers_schema_for_a_missing_a_changed_or_an_extra_entry() {
     first
         .append(&source("producer"), &arrival("b"))
         .expect("an append leaves frames in the log");
+    let (joined, handles, connections) = entered(&dir);
+    let joined = joined.expect("beside the live handle the layout's own file opens");
+    assert_eq!(
+        (handles, connections),
+        (1, 1),
+        "the control joins through its kept connection"
+    );
+    reads(&joined, &["a", "b"]);
+    drop(joined);
     other(&dir, Duration::from_secs(5))
         .execute_batch("CREATE TRIGGER extra AFTER INSERT ON delivery BEGIN SELECT 1; END")
         .expect("add a trigger beside the live handle");
-    let path = dir.join(FILE_NAME);
-    let files =
-        || ["", "-wal"].map(|suffix| fs::read(sidecar(&path, suffix)).expect("read a file"));
-    let before = files();
-    assert!(before[1].len() > 32, "the live handle's log holds frames");
+    let listed = || {
+        let mut all = found(&dir);
+        for entry in &mut all {
+            if entry.0 == "spool.db-shm" {
+                entry.2 = None;
+            }
+        }
+        all
+    };
+    let before = listed();
+    assert!(
+        before
+            .iter()
+            .any(|entry| entry.0 == "spool.db-wal" && entry.1.3 > 32),
+        "the live handle's log holds frames"
+    );
     let (answer, handles, connections) = entered(&dir);
     assert_eq!(
         (answer.map(drop), handles, connections),
         (Err(OpenError::Schema), 1, 1),
         "beside a live handle whose log holds frames, the kept connection's check answers"
     );
-    assert!(files() == before, "the main file and the log as found");
+    assert_eq!(
+        listed(),
+        before,
+        "every name, mode and byte as found, the live index's bytes aside"
+    );
+    first
+        .append(&source("producer"), &arrival("c"))
+        .expect("the first handle still appends");
+    reads(&first, &["a", "b", "c"]);
     drop(first);
     case.remove();
 }
@@ -593,7 +621,8 @@ const OTHER_OWNER_PARENT: &str = "TOD_SPOOL_OTHER_OWNER_PARENT";
 const OTHER_OWNER_ARM: &str = "open_refuses_a_spool_file_or_a_log_of_another_owner: the host gives the \
      process no user namespace with a mount over a file of another owner";
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
-const OWNERS: [&str; 4] = ["main", "log", "empty", "control"];
+const OWNERS: [&str; 5] = ["main", "log", "empty", "unwritable", "control"];
+const UNWRITABLE: &str = "/sys/devices/system/cpu/online";
 
 fn mount_namespace() -> Option<OsString> {
     fs::read_link("/proc/self/ns/mnt")
@@ -616,7 +645,12 @@ fn host_binds(case: &Path) -> bool {
         fs::symlink_metadata(path)
             .is_ok_and(|found| found.is_file() && found.uid() != own && (found.len() == 0) == empty)
     };
-    probe && another("/etc/passwd", false) && another("/proc/version", true)
+    let unwritable = fs::symlink_metadata(UNWRITABLE).is_ok_and(|found| found.mode() & 0o200 == 0);
+    probe
+        && another("/etc/passwd", false)
+        && another("/proc/version", true)
+        && another(UNWRITABLE, false)
+        && unwritable
 }
 
 fn handed(named: &std::ffi::OsStr) -> PathBuf {
@@ -635,7 +669,7 @@ fn handed(named: &std::ffi::OsStr) -> PathBuf {
 }
 
 fn bound_and_refused(case: &Path) {
-    let [main, log, empty, control] = OWNERS.map(|name| case.join(name));
+    let [main, log, empty, unwritable, control] = OWNERS.map(|name| case.join(name));
     let own = fs::symlink_metadata(case)
         .expect("read the case directory")
         .uid();
@@ -651,6 +685,11 @@ fn bound_and_refused(case: &Path) {
             sidecar(&empty.join(FILE_NAME), "-wal"),
             "/proc/version",
             false,
+        ),
+        (
+            sidecar(&unwritable.join(FILE_NAME), "-wal"),
+            UNWRITABLE,
+            true,
         ),
     ];
     for (target, other, bytes) in &targets {
@@ -672,7 +711,14 @@ fn bound_and_refused(case: &Path) {
             target.display()
         );
     }
-    for dir in [&main, &log, &empty] {
+    let held = fs::symlink_metadata(sidecar(&unwritable.join(FILE_NAME), "-wal"))
+        .expect("read the bound log");
+    assert_eq!(
+        held.mode() & 0o200,
+        0,
+        "a log of another owner that holds bytes and lacks its owner's write bit"
+    );
+    for dir in [&main, &log, &empty, &unwritable] {
         let (answer, handles, connections) = entered(dir);
         assert_eq!(
             (answer.map(drop), handles, connections),
@@ -681,7 +727,7 @@ fn bound_and_refused(case: &Path) {
             dir.display()
         );
     }
-    for dir in [&log, &empty] {
+    for dir in [&log, &empty, &unwritable] {
         assert_eq!(
             crate::sound(&dir.join(FILE_NAME), own),
             Err(failed(crate::OWNER)),
@@ -702,40 +748,42 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
     }
     let mut case = case("other-owner");
     let dirs = OWNERS.map(|name| stored(&mut case, name, &["a"]));
-    for dir in &dirs[1..3] {
+    for dir in &dirs[1..4] {
         let log = sidecar(&dir.join(FILE_NAME), "-wal");
         File::create_new(&log).expect("make the log's name");
         mode(&log, 0o600);
     }
     let before = dirs.each_ref().map(|dir| found(dir));
     let binary = std::env::current_exe().expect("the test binary's path");
-    let mut wrong = std::process::Command::new(&binary);
-    wrong
-        .args([
-            OTHER_OWNER_CASE,
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(OTHER_OWNER_CHILD, case.path())
-        .env_remove(OTHER_OWNER_PARENT)
-        .stdin(std::process::Stdio::null());
-    if let Some(parent) = mount_namespace() {
-        wrong.env(OTHER_OWNER_PARENT, parent);
+    if !super::privileged() {
+        let mut wrong = std::process::Command::new(&binary);
+        wrong
+            .args([
+                OTHER_OWNER_CASE,
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(OTHER_OWNER_CHILD, case.path())
+            .env_remove(OTHER_OWNER_PARENT)
+            .stdin(std::process::Stdio::null());
+        if let Some(parent) = mount_namespace() {
+            wrong.env(OTHER_OWNER_PARENT, parent);
+        }
+        let refused = wrong
+            .output()
+            .expect("run the child in this mount namespace");
+        assert!(
+            !refused.status.success()
+                && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
+            "a child in the parent's own mount namespace refuses its handoff"
+        );
+        assert_eq!(
+            dirs.each_ref().map(|dir| found(dir)),
+            before,
+            "a refused handoff changes nothing"
+        );
     }
-    let refused = wrong
-        .output()
-        .expect("run the child in this mount namespace");
-    assert!(
-        !refused.status.success()
-            && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
-        "a child in the parent's own mount namespace refuses its handoff"
-    );
-    assert_eq!(
-        dirs.each_ref().map(|dir| found(dir)),
-        before,
-        "a refused handoff changes nothing"
-    );
     if host_binds(case.path()) {
         let mut command = std::process::Command::new("unshare");
         command
