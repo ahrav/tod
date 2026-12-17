@@ -315,6 +315,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-host-os"
+version = "0.1.0"
+dependencies = [
+ "tod-core",
+]
+
+[[package]]
 name = "tod-intake-spool"
 version = "0.1.0"
 dependencies = [

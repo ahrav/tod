@@ -260,6 +260,11 @@ impl FsBlobStore {
         self.lock().fault
     }
 
+    #[must_use]
+    pub fn root_fault(&self) -> Option<Fault> {
+        self.root_handle.as_ref().err().copied()
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

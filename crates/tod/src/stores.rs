@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::records::CompartmentId;
-use tod_store_sqlite::{SqliteStore, system_clock};
+use tod_store_sqlite::{HostClock, SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
@@ -79,10 +79,23 @@ impl std::error::Error for Error {
 /// new handle holds a fault. After a `Quarantined` or `Blobs` error, `root/records` holds the record store that
 /// `create` made, and a second `create` on that root returns `OneOfTwo` or `Records(PathExists)`.
 pub fn create(root: &Path) -> Result<Stores, Error> {
-    create_with(root, File::sync_all)
+    create_on(root, Arc::new(system_clock))
 }
 
-fn create_with(root: &Path, sync: impl FnOnce(&File) -> io::Result<()>) -> Result<Stores, Error> {
+/// `create_on` is `create` with `clock` as the record store's clock.
+///
+/// # Errors
+///
+/// The errors of `create`.
+pub fn create_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
+    create_with(root, clock, File::sync_all)
+}
+
+fn create_with(
+    root: &Path,
+    clock: HostClock,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     make_private_root(&root).map_err(root_error)?;
     if one_of_two(&root)? {
@@ -91,8 +104,7 @@ fn create_with(root: &Path, sync: impl FnOnce(&File) -> io::Result<()>) -> Resul
     File::open(root.join(".."))
         .and_then(|parent| sync(&parent))
         .map_err(root_error)?;
-    let records =
-        SqliteStore::create(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
+    let records = SqliteStore::create(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
     let blobs = FsBlobStore::create(&root.join(BLOBS), Durability::Full).map_err(Error::Blobs)?;
     Ok(Stores { records, blobs })
@@ -108,6 +120,15 @@ fn create_with(root: &Path, sync: impl FnOnce(&File) -> io::Result<()>) -> Resul
 /// and `Quarantined` when the record store's handle holds a fault, with both handles dropped. `open` wraps
 /// adapter errors in `Records` or `Blobs`.
 pub fn open(root: &Path) -> Result<Stores, Error> {
+    open_on(root, Arc::new(system_clock))
+}
+
+/// `open_on` is `open` with `clock` as the record store's clock.
+///
+/// # Errors
+///
+/// The errors of `open`.
+pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     check_private_root(&root).map_err(root_error)?;
     one_of_two(&root)?;
@@ -115,8 +136,7 @@ pub fn open(root: &Path) -> Result<Stores, Error> {
     if blobs.durability() != Durability::Full {
         return Err(Error::NotFull(blobs.durability()));
     }
-    let records =
-        SqliteStore::open(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
+    let records = SqliteStore::open(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
     Ok(Stores { records, blobs })
 }
@@ -145,7 +165,29 @@ pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     check_private_root(root).map(drop)
 }
 
-fn run_user() -> io::Result<u32> {
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+pub(crate) fn make_owned_dir(dir: &Path, uid: u32) -> io::Result<()> {
+    let dir = resolve(dir)?;
+    make_private_root(&dir)?;
+    let found = fs::symlink_metadata(&dir)?;
+    if found.uid() != uid {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    if found.mode() & 0o700 != 0o700 {
+        restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn make_new_private_dir(dir: &Path) -> io::Result<u32> {
+    let dir = resolve(dir)?;
+    let uid = run_user()?;
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
+    Ok(uid)
+}
+
+pub(crate) fn run_user() -> io::Result<u32> {
     let (read, _) = io::pipe()?;
     Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
 }
@@ -261,9 +303,7 @@ impl Scratch {
             return Err(ErrorKind::InvalidInput.into());
         }
         let dir = root.join(name);
-        let uid = run_user()?;
-        DirBuilder::new().mode(0o700).create(&dir)?;
-        restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
+        let uid = make_new_private_dir(&dir)?;
         Ok(Self { root, dir, uid })
     }
 
@@ -364,6 +404,10 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
+    use std::sync::Arc;
+
+    use tod_store_sqlite::system_clock;
+
     use super::{
         BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
     };
@@ -376,6 +420,26 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).expect("the name reads").mode() & 0o7777
+    }
+
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    #[test]
+    fn a_standing_directory_of_another_owner_is_refused_and_kept() {
+        let case = scratch("owned");
+        let dir = case.path().join("var");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("a directory");
+        fs::write(dir.join("kept"), "x").expect("a file in it");
+        let uid = super::run_user().expect("the run's user");
+        let refused = super::make_owned_dir(&dir, uid + 1).map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::PermissionDenied));
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(fs::read(dir.join("kept")).expect("the file"), b"x");
+        super::make_owned_dir(&dir, uid).expect("the run's user owns it");
+        case.remove(&[dir.join("kept")], &[dir, case.path().to_path_buf()])
+            .expect("the case's names are removed");
     }
 
     #[test]
@@ -775,7 +839,7 @@ mod tests {
             .map(|_| spare())
             .collect();
         let (mut parent, mut held) = (None, None);
-        let made = create_with(&root, |dir| {
+        let made = create_with(&root, Arc::new(system_clock), |dir| {
             parent = Some(dir.as_raw_fd());
             drop(spares);
             if control {
@@ -826,7 +890,7 @@ mod tests {
         ] {
             let stores = || root.join(RECORDS).exists() || root.join(BLOBS).exists();
             let mut synced = None;
-            let refused = create_with(root, |dir| {
+            let refused = create_with(root, Arc::new(system_clock), |dir| {
                 let found = dir.metadata()?;
                 synced = Some(((found.dev(), found.ino()), stores()));
                 Err(ErrorKind::PermissionDenied.into())

@@ -31,6 +31,7 @@ line of this file that opens with `- ` is an area:
 - Benchmarks
 - File destination
 - Worker loop
+- Service
 - Eval rig
 
 An area is added as one line of this list, in the commit that adds its first decision; the test `decisions` of
