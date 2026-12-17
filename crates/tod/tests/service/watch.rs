@@ -47,71 +47,78 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
-/// `during` creates `end`, watches `paths` for `mask`, runs `run`, opens `end`, and returns the events
-/// queued before that open. It removes `end` by name.
+/// `QUEUE_FLAGS` is `IN_NONBLOCK | IN_CLOEXEC`, the target's `O_NONBLOCK | O_CLOEXEC`.
+#[cfg(target_os = "linux")]
+const QUEUE_FLAGS: std::ffi::c_int = match std::env::consts::ARCH.as_bytes() {
+    [b'm', b'i', b'p', b's', ..] => 0x0080 | 0o2_000_000,
+    b"sparc" | b"sparc64" => 0x4000 | 0x40_0000,
+    _ => 0o4000 | 0o2_000_000,
+};
+
+/// `during` watches `paths` for `mask` on a non-blocking, close-on-exec queue, runs `run`, and returns the
+/// events it reads after `run` returns until the first `WouldBlock`.
 #[cfg(target_os = "linux")]
 pub fn during<T>(
-    end: &Path,
+    _: &Path,
     paths: &[PathBuf],
     mask: u32,
     run: impl FnOnce() -> T,
 ) -> (T, Vec<Event>) {
     use std::ffi::{CString, c_int};
-    use std::fs::{self, File};
-    use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::fs::File;
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
 
-    drop(File::create_new(end).expect("a new file that ends the reading"));
     // SAFETY: `inotify_init1` takes one integer and returns a new descriptor or -1.
-    let queue = unsafe { inotify_init1(0) };
+    let queue = unsafe { inotify_init1(QUEUE_FLAGS) };
     assert!(queue >= 0, "an inotify instance");
     // SAFETY: `queue` is an open descriptor created above, and `file` is its only owner.
-    let file = unsafe { File::from_raw_fd(queue) };
-    let copy = file.try_clone().expect("a close-on-exec copy of the queue");
-    drop(file);
-    let mut file = copy;
-    let queue = file.as_raw_fd();
-    let watch = |path: &Path, mask: u32| {
+    let mut file = unsafe { File::from_raw_fd(queue) };
+    let watch = |path: &Path| {
         let name = CString::new(path.as_os_str().as_bytes()).expect("a path");
         // SAFETY: `name` is a NUL-terminated string that outlives the call.
         let watched = unsafe { inotify_add_watch(queue, name.as_ptr(), mask) };
         assert!(watched >= 0, "a watch on {}", path.display());
         watched
     };
-    let watched: Vec<c_int> = paths.iter().map(|path| watch(path, mask)).collect();
-    let last = watch(end, OPEN);
+    let watched: Vec<c_int> = paths.iter().map(|path| watch(path)).collect();
     let out = run();
-    drop(File::open(end).expect("the end file opens"));
     let (mut seen, mut bytes) = (Vec::new(), [0_u8; 4096]);
-    'queue: loop {
-        let read = file.read(&mut bytes).expect("the queue reads");
-        let mut at = 0;
-        while at < read {
-            let word = |from: usize| {
-                let four = bytes[from..from + 4].try_into().expect("four bytes");
-                u32::from_ne_bytes(four)
-            };
-            let (id, bits, len) = (word(at), word(at + 4), word(at + 12) as usize);
-            let name = bytes[at + 16..at + 16 + len]
-                .split(|byte| *byte == 0)
-                .next();
-            let name = String::from_utf8_lossy(name.unwrap_or_default()).into_owned();
-            at += 16 + len;
-            assert!(
-                bits & Q_OVERFLOW == 0,
-                "the inotify queue overflowed and lost events"
-            );
-            if id == last.cast_unsigned() {
-                break 'queue;
-            }
-            let path = watched.iter().position(|wd| wd.cast_unsigned() == id);
-            let path = path.map(|at| paths[at].clone()).unwrap_or_default();
-            seen.push((path, bits, name));
+    loop {
+        match file.read(&mut bytes) {
+            Ok(0) => panic!("the queue reads an empty batch"),
+            Ok(read) => decode(&bytes[..read], &watched, paths, &mut seen),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return (out, seen),
+            Err(error) => panic!("the queue reads: {error}"),
         }
     }
-    fs::remove_file(end).expect("the end file is removed");
-    (out, seen)
+}
+
+/// `decode` appends to `seen` the events of one read of the queue, each with the path of its watch, and fails on
+/// a queue overflow or an unknown watch descriptor.
+#[cfg(target_os = "linux")]
+pub fn decode(bytes: &[u8], watched: &[std::ffi::c_int], paths: &[PathBuf], seen: &mut Vec<Event>) {
+    let mut at = 0;
+    while at < bytes.len() {
+        let word = |from: usize| {
+            let four = bytes[from..from + 4].try_into().expect("four bytes");
+            u32::from_ne_bytes(four)
+        };
+        let (id, bits, len) = (word(at), word(at + 4), word(at + 12) as usize);
+        assert!(
+            bits & Q_OVERFLOW == 0,
+            "the inotify queue overflowed and lost events"
+        );
+        let name = bytes[at + 16..at + 16 + len]
+            .split(|byte| *byte == 0)
+            .next();
+        let name = String::from_utf8_lossy(name.unwrap_or_default()).into_owned();
+        at += 16 + len;
+        let path = watched.iter().position(|wd| wd.cast_unsigned() == id);
+        let path = path.map(|at| paths[at].clone());
+        seen.push((path.expect("an event of a watched path"), bits, name));
+    }
 }
 
 /// Outside Linux, `during` runs `run` and returns an empty event list.

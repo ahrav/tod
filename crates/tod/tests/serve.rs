@@ -3740,6 +3740,21 @@ mod the_guard_of_a_test_child {
         assert!(!out.is_empty() && !out.contains("inotify"), "{ran:?}");
         case.finish();
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watch_record_of_a_queue_overflow_fails_the_watch() {
+        let record: Vec<u8> = [u32::MAX, 0x4000, 0, 0]
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect();
+        let decoded = std::panic::catch_unwind(|| {
+            support::watch::decode(&record, &[], &[], &mut Vec::new());
+        });
+        let refused = decoded.expect_err("an overflow record fails the watch");
+        let message = refused.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert_eq!(message, "the inotify queue overflowed and lost events");
+    }
 }
 
 /// CQ-17 of the catalog of `tod serve`: a root has one owning process. A holder is the entry in a child of this
