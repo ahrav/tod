@@ -29,6 +29,9 @@ use super::{
     fill_capped, scope_id, source, wait_at,
 };
 
+#[path = "past_limit.rs"]
+mod past_limit;
+
 const ROOMY: u64 = 1 << 50;
 const NO_LIMIT: Cost = Cost::from_billionths(u64::MAX);
 const RULES: usize = 256;
