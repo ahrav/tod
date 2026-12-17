@@ -44,6 +44,11 @@ Each quoted text keeps its bytes where it stands.
   the loop reads `fault()` of the two concrete stores and `is_dead` of the spool handle, and where any of the
   three names a failure it writes `unhealthy` with the reason `stores` and returns 1; a wait that answers done
   meets that read first.
+- `217-the-service-s-entry-takes-the-listener-s-key-and-settles-on.md` says of the spool and two record-store
+  limits: "At this change's head the start settles on `unhealthy` with the reason `gate`, so in the three limits
+  the file keeps that settled state; the wired gate's change returns the settled state to `healthy`, and the
+  three sentences read as written again from it." For a dead reader spool handle, the loop replaces either
+  startup state with `unhealthy` and reason `stores` and returns 1. The two record-store limits still apply.
 
 ## What the cases under a failed write showed
 
