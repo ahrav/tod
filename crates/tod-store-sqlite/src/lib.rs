@@ -419,7 +419,6 @@ impl SqliteStore {
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
     /// `open`, with `open`'s answers: the call can return a handle whose `fault()` is set, and the caller leaves
     /// that state as `open` states. Pending layout steps and the raise commit before the sync.
-    /// When `gate` returns `Ok(true)`, `empty_log` also completes before that sync: one `store::TRUNCATE` checkpoint on the caller's connection empties the caller's log, whatever the caller's close-checkpoint setting.
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
