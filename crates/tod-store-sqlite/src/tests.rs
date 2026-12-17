@@ -4896,6 +4896,7 @@ mod directory_sync {
                     code: 5,
                 };
                 let (syncs, full) = (Syncs::new(&dir, Some("log")), len(&dir));
+                let before = bytes(&dir);
                 let answer = body(&dir, adopted.then(|| connect(&dir)), &syncs).map(drop);
                 let leg = format!("the first sync fails; adopted: {adopted}");
                 assert_eq!(answer, Err(failed.clone()), "the call's refusal; {leg}");
@@ -4904,7 +4905,12 @@ mod directory_sync {
                     [("log", full)],
                     "no pass, no other sync; {leg}"
                 );
-                assert_eq!(len(&dir), full, "the log keeps its bytes; {leg}");
+                assert_eq!(len(&dir), full, "the log keeps its length; {leg}");
+                assert_eq!(
+                    bytes(&dir),
+                    before,
+                    "no frame copied, and the log's bytes as they were; {leg}"
+                );
                 for (call, step) in [(1, "the step's sync"), (2, "the gate's sync")] {
                     let syncs = Syncs::new(&dir, Some("emptied log"));
                     let answer = body(&dir, adopted.then(|| connect(&dir)), &syncs).map(drop);
