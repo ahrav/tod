@@ -3625,6 +3625,7 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     use super::*;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tod::serve::layout::Layout;
     use tod::serve::run::Stepper;
     use tod::serve::wire;
     use tod_blob_fs::{Durability, FsBlobStore};
@@ -3633,7 +3634,7 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     use tod_core::ports::intake::COMMIT_BOUND;
     use tod_core::ports::runner::Runner;
     use tod_core::ports::wiring::Ports;
-    use tod_core::records::{CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event};
+    use tod_core::records::{CompartmentId, ContentHash, DeliveryId};
 
     /// `PutByPut` exercises the default `BlobStore::put_batch`, which calls `put` once a payload.
     struct PutByPut(Arc<FsBlobStore>);
@@ -3654,14 +3655,9 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
 
     /// The commit hook observes only the connection adopted for `compartment`.
     fn counted(blobs: &Path, compartment: CompartmentId) -> (Arc<FsBlobStore>, Arc<AtomicUsize>) {
-        let hex: String = compartment
-            .scope()
-            .to_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let mut connection = rusqlite::Connection::open(blobs.join(format!("{hex}.db")))
-            .expect("the compartment's file opens");
+        let file = blobs.join(format!("{}.db", compartment.scope()));
+        let mut connection =
+            rusqlite::Connection::open(file).expect("the compartment's file opens");
         let commits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&commits);
         connection
@@ -3683,15 +3679,15 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
             .collect()
     }
 
-    fn taken(
-        case: &Case,
+    fn commits_in_one_step(
+        layout: &Layout,
         ports: Ports,
         runner: Arc<dyn Runner>,
         ids: &[String],
         commits: &AtomicUsize,
     ) -> usize {
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        support::append(&case.layout(), &ids);
+        support::append(layout, &ids);
         let mut stepper = Stepper::new(ports, runner).expect("a worker");
         let before = commits.load(Ordering::SeqCst);
         let stepped = stepper.step();
@@ -3721,12 +3717,12 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
         let (through_wiring, through_default) = (chunk("wired"), chunk("default"));
         let runner = wired.fixed.runner.clone();
         assert_eq!(
-            taken(&case, ports, runner.clone(), &through_wiring, &commits),
+            commits_in_one_step(&layout, ports, runner.clone(), &through_wiring, &commits),
             1,
             "one commit for the chunk through the wiring's ports"
         );
         assert_eq!(
-            taken(&case, control, runner, &through_default, &commits),
+            commits_in_one_step(&layout, control, runner, &through_default, &commits),
             COMMIT_BOUND,
             "one commit a payload through the port's default batch"
         );
@@ -3737,9 +3733,8 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
         let mut hashes = BTreeSet::new();
         for id in through_wiring.iter().chain(&through_default) {
             let arrival = support::arrival(id);
-            let key = DeliveryKey::new(id.as_str()).expect("a delivery key");
-            let delivery = DeliveryId::new(support::source(), key);
-            let found: Vec<&Event> = events
+            let delivery = DeliveryId::new(support::source(), arrival.key().clone());
+            let found: Vec<_> = events
                 .iter()
                 .filter(|event| event.delivery_id == delivery)
                 .collect();
