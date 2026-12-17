@@ -25,6 +25,10 @@
 #[cfg(test)]
 extern crate self as tod_sim;
 
+#[cfg(test)]
+#[path = "../tests/support/search.rs"]
+mod search;
+
 pub mod cases;
 pub mod cli;
 pub mod engine;

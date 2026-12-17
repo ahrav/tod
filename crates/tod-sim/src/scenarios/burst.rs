@@ -655,6 +655,10 @@ mod tests {
     );
 
     fn nested_read_failure(seed: u64) -> (Report, Vec<Entry>) {
+        nested_read_failure_under(seed, Oracle::On)
+    }
+
+    fn nested_read_failure_under(seed: u64, oracle: Oracle) -> (Report, Vec<Entry>) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
@@ -704,13 +708,7 @@ mod tests {
             let entry = (slot, call.method, outcome.clone(), stack.to_vec(), stored);
             hold(&sink, "the log").push(entry);
         }));
-        let (report, _) = execute(
-            super::scenario(plan, I5_PROFILE),
-            I5,
-            seed,
-            Oracle::On,
-            hooks,
-        );
+        let (report, _) = execute(super::scenario(plan, I5_PROFILE), I5, seed, oracle, hooks);
         let log = std::mem::take(&mut *hold(&log, "the log"));
         (report, log)
     }
@@ -770,6 +768,76 @@ mod tests {
             count(PROBE_FAILURE_STORED),
             0,
             "no probe judged the stored failure: {}",
+            report.line()
+        );
+    }
+
+    #[test]
+    fn an_intake_in_flight_clears_a_nested_pump_s_failure_at_a_searched_seed() {
+        use tod_core::ports::record_store::CommitError;
+
+        use crate::engine::witness::FAILED_SOURCE_READ;
+        use crate::ports::{Method, Outcome};
+        use crate::report::Word;
+        use crate::roles::intake::PROBE_FAILURE_STORED;
+
+        const SEARCH_BOUND: u64 = 4096;
+        let retry_of = |report: &Report, log: &[Entry]| {
+            let counted = report.witnesses.get(FAILED_SOURCE_READ).copied();
+            let stored = log.iter().position(|entry| entry.4)?;
+            let (nested, method, outcome, stack, _) = &log[stored];
+            let [outer, top] = stack.as_slice() else {
+                return None;
+            };
+            let later = log[stored + 1..].iter().enumerate();
+            let commits = later.filter(|(_, entry)| entry.0 == *outer && entry.1 == Method::Commit);
+            let commits: Vec<usize> = commits.map(|(at, _)| stored + 1 + at).take(2).collect();
+            let [conflict, cleared] = commits[..] else {
+                return None;
+            };
+            let refused = matches!(log[conflict].2, Outcome::Refused(CommitError::Conflict(_)));
+            let between = &log[conflict + 1..cleared];
+            let puts = between.iter().any(|entry| entry.1 == Method::BlobPut);
+            let alone = log[stored + 1..=cleared]
+                .iter()
+                .all(|entry| entry.0 == *outer);
+            let reached = alone
+                && puts
+                && counted == Some(1)
+                && (top, method, outcome) == (nested, &Method::Commit, &Outcome::Done)
+                && outer != nested
+                && outer.0 < 2
+                && nested.0 < 2
+                && refused
+                && log[conflict].4;
+            reached.then_some(cleared)
+        };
+        let nested_failure = |seed: u64| {
+            let (report, log) = nested_read_failure_under(seed, Oracle::Off);
+            retry_of(&report, &log).map(|_| ())
+        };
+        let premise = "a pump's failure record stored inside the other pump's read, the outer intake's \
+                       commit behind it refused by a conflict, a blob put ahead of its retry's commit, \
+                       and no other slot's call up to that commit";
+        let nests = crate::search::with_words(&[Word::Reorder], SEARCH_BOUND);
+        let (seed, ()) = crate::search::first_seed(nests, premise, nested_failure);
+        let (report, log) = nested_read_failure(seed);
+        assert!(
+            report.failure.is_none(),
+            "seed {seed}: {:?}",
+            report.failure_text()
+        );
+        let cleared = retry_of(&report, &log).expect(premise);
+        assert_eq!(
+            (&log[cleared].2, log[cleared].4),
+            (&Outcome::Done, false),
+            "seed {seed}: the retry inside the same verb clears the failure"
+        );
+        let probed = report.witnesses.get(PROBE_FAILURE_STORED).copied();
+        assert_eq!(
+            probed.unwrap_or(0),
+            0,
+            "seed {seed}: no probe judged the stored failure: {}",
             report.line()
         );
     }
