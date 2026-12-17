@@ -124,9 +124,9 @@ pub fn pause(ports: &Ports) -> Result<Header, Failure> {
 }
 
 /// For a paused scope, `resume` clears `paused_at` with `Expect::Version`, so a concurrent update triggers a
-/// retry. It reads the store's scope through the kernel's loader, as `status`, `bind` and the dispatch mark do,
-/// so it lifts every pause the kernel honours at the store's scope and keeps every other field of the record as
-/// stored. The kernel honours no pause on a row out of `Scope::store`'s shape. A pause on a scope of a cursor's
+/// retry. It reads the store's scope through the kernel's loader, as `status`, `claim`, `bind` and the dispatch
+/// mark do, so it lifts every pause the kernel honours at the store's scope and keeps every other field of the
+/// record as stored. The kernel honours no pause on a row out of `Scope::store`'s shape. A pause on a scope of a cursor's
 /// chain is outside the command.
 ///
 /// # Errors
