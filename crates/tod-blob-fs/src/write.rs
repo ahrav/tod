@@ -8,8 +8,12 @@ use crate::error::{Failure, Fault, settle, write_failure};
 use crate::file::sidecar;
 use crate::{Durability, FsBlobStore, State};
 
-const PROBE: &str = "SELECT data = ?2 FROM blob WHERE hash = ?1;";
-const UPSERT: &str = "INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = excluded.data WHERE blob.data IS NOT excluded.data;";
+/// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
+/// `+b.hash=?1` as an index lookup constraint.
+const PROBE: &str =
+    "SELECT b.data=?2 FROM blob a, blob b WHERE a.hash=?1 AND b.id=a.id AND +b.hash=?1;";
+/// The stored-hash check protects a row of another hash that the hash index names as the conflict.
+const UPSERT: &str = "INSERT INTO blob(hash,data) VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=?2 WHERE hash=excluded.hash AND data IS NOT excluded.data;";
 const BEGIN: &str = "begin the write";
 const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
