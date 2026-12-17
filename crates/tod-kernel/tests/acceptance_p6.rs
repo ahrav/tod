@@ -1474,10 +1474,24 @@ mod acceptance {
                 at,
             );
             rig.put(Record::Link(linked));
+            let note = world.note_in(rig.scope, world.home(), vec![subject.clone()]);
+            let Record::Note(mut cited) = rig.row(&note).into_record() else {
+                unreachable!("a note key")
+            };
+            let closed = CompartmentId::of(world.scope_id());
+            let (Key::Subject(far), Key::Subject(outside)) = (
+                world.subject_in(rig.scope, world.far()),
+                world.subject_in(rig.scope, closed),
+            ) else {
+                unreachable!("subject keys")
+            };
+            let absent = SubjectId::mint(rig.at(), rig.draw()).unwrap();
+            cited.subjects = vec![far, outside, absent];
+            rig.put(Record::Note(cited));
             let mut rows = vec![
                 subject.clone(),
                 Key::Scope(rig.scope),
-                world.note_in(rig.scope, world.home(), vec![subject]),
+                note,
                 world.claim_in(rig.scope, world.home(), false, ClaimState::Claimed),
                 Key::Task(home),
                 Key::Wait(wait),
@@ -1857,11 +1871,21 @@ mod acceptance {
             for (trigger, put, asked, want) in [
                 (&requested, moved(&requested, unread), &requested, Err(READ)),
                 (&lifted, moved(&lifted, unread), &lifted, Err(READ)),
-                (&quoted, moved(&quoted, world.far()), &quoting, Ok(())),
-                (&nested, moved(&nested, world.far()), &outer, Ok(())),
+                (
+                    &quoted,
+                    moved(&quoted, world.far()),
+                    &quoting,
+                    Ok(Some(stored(&quoting))),
+                ),
+                (
+                    &nested,
+                    moved(&nested, world.far()),
+                    &outer,
+                    Ok(Some(stored(&outer))),
+                ),
                 (&far_leaf, moved(&far_leaf, unread), &far_outer, Err(READ)),
-                (&rewired, cites(&rewired, &private), &rewired, Ok(())),
-                (&relinked, cites(&relinked, &private), &above, Ok(())),
+                (&rewired, cites(&rewired, &private), &rewired, Ok(None)),
+                (&relinked, cites(&relinked, &private), &above, Ok(None)),
                 (&leaf, cites(&far_note, &outside), &top, Err(READ)),
                 (&held_leaf, moved(&held_leaf, unread), &held_note, Err(READ)),
                 (&tail, moved(&head, unread), &paired, Err(READ)),
@@ -1884,7 +1908,12 @@ mod acceptance {
                     assert_refused_after_hook(observer, caller, to, &handoff, refusal, call);
                 } else {
                     let why = "the read answers the row as the store holds it behind the put of";
-                    assert_eq!(call(), Ok(stored(asked)), "{asked:?}: {why} {moving:?}");
+                    let served = call();
+                    assert_eq!(served, Ok(stored(asked)), "{asked:?}: {why} {moving:?}");
+                    if let Ok(Some(note)) = want {
+                        let why = "the read answers the note as it stood before the put of";
+                        assert_eq!(served, Ok(note), "{asked:?}: {why} {moving:?}");
+                    }
                 }
                 assert_eq!(
                     world.store.ran().after_get - ran,
