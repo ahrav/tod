@@ -69,7 +69,12 @@ pub fn journal(root: &Path, name: &str, spool: &IntakeSpool) {
         .append(true)
         .open(root.join(JOURNAL))
         .expect("the journal opens");
-    writeln!(file, "{name} {base}").expect("the journal takes a line");
+    // Submitting each journal entry in one `write` reduces the risk of interleaving across hosts.
+    let line = format!("{name} {base}\n");
+    let written = file
+        .write(line.as_bytes())
+        .expect("the journal takes a line");
+    assert_eq!(written, line.len(), "the journal takes its line whole");
     file.sync_all().expect("the journal syncs");
     let dir = File::open(root).expect("the root opens");
     dir.sync_all().expect("the root syncs");
