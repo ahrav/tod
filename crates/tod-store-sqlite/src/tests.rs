@@ -4956,7 +4956,7 @@ mod directory_sync {
             connection
                 .progress_handler(1, Some(emptied))
                 .expect("install the progress handler");
-            let syncs = Syncs::new(&dir, Some("log"));
+            let (syncs, full) = (Syncs::new(&dir, Some("emptied log")), len(&dir));
             let answer = body(&dir, Some(connection), &syncs).map(drop);
             assert!(
                 fired.load(Ordering::SeqCst) > 0,
@@ -4970,8 +4970,8 @@ mod directory_sync {
             assert_eq!(answer, Err(failed), "the failed sync answers the call");
             assert_eq!(
                 syncs.calls(),
-                [("log", Some(0))],
-                "no directory sync follows"
+                [("log", full), ("log", Some(0))],
+                "the log at its full length ahead of the pass, the failed sync of the emptied log, and no directory sync"
             );
             assert_eq!(len(&dir), Some(0), "the refusal kept the emptied log");
             let syncs = Syncs::new(&dir, None);
