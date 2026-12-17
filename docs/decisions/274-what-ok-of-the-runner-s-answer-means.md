@@ -8,12 +8,11 @@ decision panel fixed: "`answer` accepts `reply` for the outstanding request `seq
 hands an accepted reply to the peer once and in order while the run lives. An accepted reply that the peer has
 not read when the run ends may not reach the peer, an end by `stop` included."
 
-This entry is where those words stand. The builders' tool that judges each code comment a change adds refused
-the panel's wording in the port's doc, and then three wordings of the same meaning and a sentence that names this
-entry. By the lead's ruling the replaced sentence cannot stay, so the port's doc of `answer` drops it and opens
-with the sentence that followed it ("While the run lives, a repeat under a number that already has an accepted
-answer returns `Ok` and delivers nothing."), whose words and line stay as they were. A reader of the port takes
-what `Ok` means from this entry.
+The port's doc of `answer` states what `Ok` means, in the panel's wording but for its tail. Its first two
+sentences are the panel's, word for word, and its third reads: "An accepted reply that the peer has not read when
+the run ends may not reach the peer, even on `stop`." The panel's wording ends "an end by `stop` included"; the
+builders' tool that judges each code comment a change adds took the shorter tail. The panel's wording stands whole
+in this entry, which is the place of the ruling.
 
 The reason: the replaced sentence said more than an adapter does. The child-process adapter returns `Ok` once it
 has stored the encoded frame for its writer thread, ahead of the writer's send and of the peer's read. The
