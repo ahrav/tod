@@ -299,3 +299,54 @@ mod window {
         }
     }
 }
+
+mod start {
+    use tod_core::ports::record_store::{Record, RecordKind};
+    use tod_core::records::{TaskId, TaskState};
+    use tod_core::trace::TraceLabel;
+    use tod_core::verbs::RESTART_BOUND;
+    use tod_kernel::{EndCause, PassKind};
+    use tod_runner_child::Launch;
+
+    use crate::peer;
+    use crate::world::{Wired, World};
+
+    fn checkpoints(wired: &Wired, task: TaskId) -> usize {
+        let kind = TraceLabel::Checkpoint.kind();
+        let rows = wired.world.rows(RecordKind::TraceEntry).into_iter();
+        let own = rows.filter(|row| {
+            matches!(row, Record::TraceEntry(entry) if entry.task == task && entry.kind == kind)
+        });
+        own.count()
+    }
+
+    #[test]
+    fn a_child_that_cannot_start_leaves_a_checkpoint_behind_each_ended_wake() {
+        let world = World::new(peer::seed(), &["start".to_owned()]);
+        let task = world.tasks[0].1;
+        let mut wired = Wired::new(world, Launch::new("/nonexistent/tod-peer"));
+        let mut wakes = 0;
+        while (0..4).any(|_| wired.pass() == PassKind::Claimed) {
+            let before = checkpoints(&wired, task);
+            let woke = wired.pass();
+            let after = checkpoints(&wired, task);
+            wakes += 1;
+            eprintln!("refused_start: wake {wakes} answers {woke:?}; checkpoint entries {after}");
+            assert_eq!(woke, PassKind::Ended(EndCause::NotStarted));
+            assert_eq!(
+                after,
+                before + 1,
+                "the ended wake stored one checkpoint entry"
+            );
+            wired.world.expire(task);
+        }
+        let held = wired.world.task(task);
+        assert_eq!(
+            wakes, RESTART_BOUND,
+            "each grant up to the restart bound woke"
+        );
+        assert_eq!(held.grants_since_step, RESTART_BOUND);
+        assert_eq!(held.state, TaskState::Running);
+        assert_eq!(checkpoints(&wired, task), wakes as usize);
+    }
+}
