@@ -11,7 +11,7 @@ use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
     CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind, Operation,
     OperationId, Position, ScopeId, Serves, SourceId, Subject, SubjectId, SubjectKind, TaskId,
@@ -259,6 +259,15 @@ impl Store for Records {
                 transaction = transaction.put(subject(number(id) * 1_000_000 + at), Expect::Absent);
             }
             let done = self.0.commit(transaction);
+            // When `retry` meets `CommitError::Conflict`, it returns `repeat` only if the store reports
+            // no fault and reads back all 64 records.
+            if variant() == "retry"
+                && matches!(done, Err(CommitError::Conflict(_)))
+                && self.0.fault().is_none()
+                && self.present(id, "")
+            {
+                return Ok("repeat".to_owned());
+            }
             return done
                 .map(|()| String::new())
                 .map_err(|error| format!("{error:?}"));
@@ -349,6 +358,14 @@ impl Store for Records {
             // is copied into the store file page by page.
             let early = [Create, Put("r1"), Put("r2"), Put("m3"), Close, Open];
             return early.into_iter().chain([Put("m7"), Put("r4")]).collect();
+        }
+        if variant() == "retry" {
+            let early = [Create, Put("r1"), Put("r2"), Put("m3"), Close, Open];
+            return if phase == "first" {
+                early.into_iter().chain([Put("r4"), Put("m7")]).collect()
+            } else {
+                vec![Open, Put("m7"), Put("r101")]
+            };
         }
         if variant() == "closer" {
             // The second process closes its handle, and the engine's checkpoint at that close copies the
@@ -512,6 +529,29 @@ impl Store for Blobs {
             // The second process puts once and closes, and the engine's checkpoint at that close copies
             // the compartment's log.
             return vec![Open, Put("c1:p101"), Close];
+        }
+        if variant() == "retry" {
+            return if phase == "first" {
+                let early = [Create, Put("c1:p1"), Put("c1:p2"), Close, Open];
+                early
+                    .into_iter()
+                    .chain([Put("c1:p4"), Put("c1:p7")])
+                    .collect()
+            } else {
+                vec![Open, Put("c1:p7"), Put("c1:p101")]
+            };
+        }
+        if variant() == "retrypick" {
+            let pick = std::env::var("SYNCFAULT_PICK").unwrap_or_else(|_| "c1:p201".to_owned());
+            let pick: &'static str = Box::leak(pick.into_boxed_str());
+            return if phase == "first" {
+                let fill = [Create, Op::Puts(150), Close, Open];
+                fill.into_iter()
+                    .chain([Put("c1:p151"), Put(pick)])
+                    .collect()
+            } else {
+                vec![Open, Put(pick), Put("c1:p101")]
+            };
         }
         if variant() == "prefix" {
             // The commit of c1:p4 stands in the compartment's log ahead of the commit of c1:p7.
@@ -681,6 +721,17 @@ impl Store for Spool {
             // log in place.
             let late = [Op::Peer, Put("b7"), Put("a4")];
             return early.into_iter().chain(late).collect();
+        }
+        if variant() == "retry" {
+            let early = [Create, Put("a1"), Put("a2"), Put("b3"), Put("k2")];
+            return if phase == "first" {
+                early
+                    .into_iter()
+                    .chain([Close, Open, Put("a4"), Put("b7")])
+                    .collect()
+            } else {
+                vec![Open, Put("b7"), Put("a101")]
+            };
         }
         if matches!(variant(), "closer" | "idle") {
             // One handle a process. The append a4 stands in the log ahead of b7's append of 77 pages.
@@ -1500,6 +1551,8 @@ fn base(store: &str) -> &str {
         "servelong",
         "serveturn",
         "servepick",
+        "retrypick",
+        "retry",
         "serve",
     ] {
         if let Some(short) = store

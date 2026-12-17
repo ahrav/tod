@@ -708,3 +708,33 @@ scenario!(
     RestThenClose,
     #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that a failed close left"]
 );
+scenario!(
+    record_store_keeps_a_commit_that_the_next_start_finds_present,
+    behind_the_second_process,
+    "records-retry",
+    "m7",
+    Call,
+    #[ignore = "fails on main at 1b656ea3: open admits a log that the device never received"]
+);
+scenario!(
+    spool_keeps_an_append_that_the_next_start_repeats,
+    behind_the_second_process,
+    "spool-retry",
+    "b7",
+    Rest,
+    #[ignore = "fails on main at 1b656ea3: open admits a log that the device never received"]
+);
+scenario!(
+    blob_store_keeps_a_payload_that_the_next_start_finds_present,
+    behind_the_second_process,
+    "blobs-retry",
+    "c1:p7",
+    Call,
+);
+scenario!(
+    blob_store_keeps_a_payload_of_a_filled_compartment_that_the_next_start_finds_present,
+    behind_the_second_process,
+    "blobs-retrypick",
+    "c1:p201",
+    Call,
+);
