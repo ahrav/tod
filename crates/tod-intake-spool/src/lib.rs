@@ -1093,8 +1093,13 @@ fn empty_log(
         (None, true) => return Ok(()),
         _ => return Err(OpenError::Failed { step: LOG, code: 0 }),
     }
-    let log = File::open(&name).map_err(OpenError::io(LOG_SYNC))?;
+    let log = File::options()
+        .read(true)
+        .write(true)
+        .open(&name)
+        .map_err(OpenError::io(LOG_SYNC))?;
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
+        rewrite(connection, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1110,6 +1115,44 @@ fn empty_log(
         return Ok(());
     }
     sync(&log).map_err(OpenError::io(LOG_SYNC))
+}
+
+fn rewrite(
+    connection: &Connection,
+    log: &File,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+) -> Result<(), OpenError> {
+    use std::os::unix::fs::FileExt;
+    const PIECE: u64 = 1 << 20;
+    let number = |sql: &str, column| {
+        let read = connection.query_row(sql, [], |row| row.get::<_, i64>(column));
+        read.map(|number| u64::try_from(number).unwrap_or(0))
+            .map_err(OpenError::engine(EMPTY))
+    };
+    let frames = number("PRAGMA main.wal_checkpoint(NOOP)", 1)?;
+    let page = number("PRAGMA main.page_size", 0)?;
+    let end = 32 + frames * (24 + page);
+    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
+        let code = if busy(&error) { 5 } else { code(&error) };
+        return Err(OpenError::Failed { step: EMPTY, code });
+    }
+    let written = (|| {
+        let mut piece = vec![0; usize::try_from(end.min(PIECE)).unwrap_or(0)];
+        let mut at = 0;
+        while at < end {
+            let want = usize::try_from((end - at).min(PIECE)).unwrap_or(0);
+            let read = log.read_at(&mut piece[..want], at)?;
+            if read == 0 {
+                break;
+            }
+            log.write_all_at(&piece[..read], at)?;
+            at += read as u64;
+        }
+        sync(log)
+    })();
+    let ended = connection.execute_batch("ROLLBACK");
+    written.map_err(OpenError::io(LOG_SYNC))?;
+    ended.map_err(OpenError::engine(EMPTY))
 }
 
 fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {

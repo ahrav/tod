@@ -8809,14 +8809,21 @@ fn watched(
     at: &Path,
     mut judge: impl FnMut(&str) -> Authorization + Send + 'static,
 ) -> Result<Connection, OpenError> {
+    watching(at, move |action| match action {
+        AuthAction::Pragma { pragma_name, .. } => judge(pragma_name),
+        _ => Authorization::Allow,
+    })
+}
+
+fn watching(
+    at: &Path,
+    mut judge: impl FnMut(AuthAction<'_>) -> Authorization + Send + 'static,
+) -> Result<Connection, OpenError> {
     let mut connection = connect(at)?;
     connection
         .busy_timeout(Duration::ZERO)
         .expect("set a zero busy timeout");
-    let judged = move |context: AuthContext<'_>| match context.action {
-        AuthAction::Pragma { pragma_name, .. } => judge(pragma_name),
-        _ => Authorization::Allow,
-    };
+    let judged = move |context: AuthContext<'_>| judge(context.action);
     connection
         .authorizer(Some(judged))
         .expect("install the authorizer");
@@ -9325,44 +9332,70 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         let mut case = case("step-order");
         let (dir, _) = two_commits(&mut case, false);
         let found = log_length(&dir);
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        let unmoved = || {
+            let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+            let log = File::options().write(true).open(log).expect("open the log");
+            log.set_modified(past)
+                .expect("set the log's modification time");
+        };
         let events = Arc::new(Mutex::new(Vec::new()));
         let (seen, at_dir) = (Arc::clone(&events), dir.clone());
         let hooked = move |at: &Path| {
             let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
-            watched(at, move |pragma| {
-                let name = if checkpoint_pragma(pragma) {
-                    "checkpoint"
-                } else if pragma.eq_ignore_ascii_case("synchronous") {
-                    "sync level"
-                } else {
+            watching(at, move |action| {
+                let AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value,
+                } = action
+                else {
                     return Authorization::Allow;
+                };
+                let name = if !checkpoint_pragma(pragma_name) {
+                    match pragma_name.eq_ignore_ascii_case("synchronous") {
+                        true => "sync level",
+                        false => return Authorization::Allow,
+                    }
+                } else if pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("noop")) {
+                    "reading"
+                } else {
+                    "checkpoint"
                 };
                 let event = (name, lock_seen(&dir), log_length(&dir));
                 seen.lock().expect("the events' lock").push(event);
                 Authorization::Allow
             })
         };
+        let refuse = std::cell::Cell::new(fails.then_some(found));
         let sync = |handle: &File| {
             let (name, length) = synced(handle, &dir);
+            let time = |file: &File| file.metadata().and_then(|found| found.modified());
+            let name = match name {
+                "log" if time(handle).expect("read the log's time") == past => "unwritten log",
+                name => name,
+            };
             let event = (name, lock_seen(&dir), length);
             events.lock().expect("the events' lock").push(event);
-            if fails && name == "log" {
+            if name == "log" && refuse.get() == Some(length) {
                 return Err(std::io::Error::from_raw_os_error(5));
             }
             handle.sync_all()
         };
         let record = || std::mem::take(&mut *events.lock().expect("the events' lock"));
         settled(&dir);
+        unmoved();
         let opened = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
         let order = [
             ("sync level", HELD, found),
             ("sync level", HELD, found),
             ("directory", HELD, found),
+            ("reading", HELD, found),
+            ("log", HELD, found),
             ("checkpoint", HELD, found),
             ("log", HELD, 0),
         ];
-        assert_eq!(record(), order, "failing {fails}: the step's order");
         if !fails {
+            assert_eq!(record(), order, "the step's order");
             drop(opened.expect("open"));
             case.remove();
             continue;
@@ -9372,9 +9405,18 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             code: 5,
         };
         assert_eq!(
-            opened.map(drop),
-            Err(failed.clone()),
-            "a failed sync of the log refuses the open"
+            (opened.map(drop), record(), log_length(&dir)),
+            (Err(failed.clone()), order[..5].to_vec(), found),
+            "a failed first sync of the log refuses the open ahead of the checkpoint"
+        );
+        refuse.set(Some(0));
+        settled(&dir);
+        unmoved();
+        let opened = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
+        assert_eq!(
+            (opened.map(drop), record()),
+            (Err(failed.clone()), order.to_vec()),
+            "a failed sync of the emptied log refuses the open"
         );
         settled(&dir);
         let again = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
@@ -9407,6 +9449,72 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         drop(handle);
         case.remove();
     }
+}
+
+#[test]
+fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoint() {
+    use std::sync::Mutex;
+    let mut case = case("second-write");
+    let (dir, _) = two_commits(&mut case, false);
+    let found = log_length(&dir);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (seen, at_dir) = (Arc::clone(&events), dir.clone());
+    let hooked = move |at: &Path| {
+        let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
+        watching(at, move |action| {
+            let name = match action {
+                AuthAction::Transaction { operation } => match operation {
+                    TransactionOperation::Begin => "BEGIN",
+                    TransactionOperation::Rollback => "ROLLBACK",
+                    _ => "another transaction statement",
+                },
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value: Some(mode),
+                } if checkpoint_pragma(pragma_name) => match mode.to_ascii_uppercase().as_str() {
+                    "NOOP" => "reading",
+                    "TRUNCATE" => "truncating statement",
+                    _ => "another checkpoint",
+                },
+                _ => return Authorization::Allow,
+            };
+            let event = (name, log_length(&dir));
+            seen.lock().expect("the events' lock").push(event);
+            Authorization::Allow
+        })
+    };
+    let sync = |handle: &File| {
+        let event = synced(handle, &dir);
+        events.lock().expect("the events' lock").push(event);
+        handle.sync_all()
+    };
+    settled(&dir);
+    let handle = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync)
+        .expect("open beside a log that holds bytes");
+    let record = std::mem::take(&mut *events.lock().expect("the events' lock"));
+    let from = record
+        .iter()
+        .position(|(name, _)| *name == "reading")
+        .expect("the step reads the log's frame count");
+    assert_eq!(
+        record[from..],
+        [
+            ("reading", found),
+            ("BEGIN", found),
+            ("log", found),
+            ("ROLLBACK", found),
+            ("truncating statement", found),
+            ("log", 0),
+        ],
+        "the reading, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
+    );
+    assert_eq!(
+        account(&handle),
+        second_commit(false),
+        "the deliveries read back"
+    );
+    drop(handle);
+    case.remove();
 }
 
 #[test]
