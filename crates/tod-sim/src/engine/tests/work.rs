@@ -962,8 +962,28 @@ fn a_lost_registration_reply_still_counts_the_durable_wait_at_a_searched_seed() 
         let off = run_shape_with(&I3_SHAPE, I3, seed, Oracle::Off, hooks);
         let candidate = lost.load(Ordering::Relaxed);
         let on = candidate.then(|| run_shape(&I3_SHAPE, I3, seed, Oracle::On))?;
-        (on.failure.is_some() || premises(&on, "registration") == 2).then_some((off, on))
+        registration_judged(&on).then_some((off, on))
     };
+    let mut built = Report::new(I3, 0);
+    built.premises.insert("registration", 1);
+    assert!(
+        !registration_judged(&built),
+        "a passing candidate with one count"
+    );
+    built.premises.insert("registration", 2);
+    assert!(
+        registration_judged(&built),
+        "a passing candidate with two counts"
+    );
+    built.premises.insert("registration", 1);
+    built.failure = Some(Failure {
+        id: FailureId::UnclassifiedError,
+        detail: String::new(),
+    });
+    assert!(
+        registration_judged(&built),
+        "a failing candidate with one count"
+    );
     let premise = "a commit applies under an apply-and-fail grant and creates the wait of a register_wait \
                    in flight at its first version, while the flight's mark says that its completion was \
                    pending at the verb's start, and the run with the oracle on fails or counts the \
@@ -978,6 +998,12 @@ fn a_lost_registration_reply_still_counts_the_durable_wait_at_a_searched_seed() 
         (off.digest(), off.witnesses),
         "seed {seed}"
     );
+}
+
+/// The lost registration reply search accepts a candidate if its oracle-on run fails or counts the registration
+/// rule's premise exactly twice.
+fn registration_judged(on: &Report) -> bool {
+    on.failure.is_some() || premises(on, "registration") == 2
 }
 
 /// The search form of the seed list's entry 1351, which failed `sim::i3::` by I6.c and I6.d with the lease's
@@ -1862,23 +1888,30 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
     let seen = Arc::clone(&created);
     hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, _| {
         let run = hold(&cell, "run").upgrade().expect("the run stands");
-        let registers =
-            run.core()
-                .flights
-                .get(&slot)
-                .and_then(|f| match (&f.mark.verb, &f.mark.lease) {
-                    (Verb::RegisterWait(id), Some(lease)) => Some((*id, lease.task)),
-                    _ => None,
-                });
+        let (registers, faulting) = {
+            let core = run.core();
+            let registers =
+                core.flights
+                    .get(&slot)
+                    .and_then(|f| match (&f.mark.verb, &f.mark.lease) {
+                        (Verb::RegisterWait(id), Some(lease)) => Some((*id, lease.task)),
+                        _ => None,
+                    });
+            (registers, core.phase == Phase::Fault)
+        };
         let Some((id, task)) = registers else {
             return;
         };
         let creates = matches!(&call.keys, Keys::Puts(puts) if puts.contains(&Key::Wait(id)));
+        let first = run
+            .world
+            .stored(&Key::Wait(id))
+            .is_some_and(|row| row.version() == 1);
         let stretched = run
             .world
             .task(task)
             .is_some_and(|held| held.lease_expires_at == Some(far));
-        if creates && stretched && *outcome == Outcome::Done {
+        if faulting && creates && first && stretched && *outcome == Outcome::Done {
             seen.store(true, Ordering::Relaxed);
         }
     }));
@@ -1892,7 +1925,8 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
     );
     assert!(
         created.load(Ordering::Relaxed),
-        "seed {seed}: a register_wait commit creates its wait while the task stores the far expiry"
+        "seed {seed}: in the fault phase, a register_wait commit creates its wait while the task stores the \
+         far expiry"
     );
 }
 

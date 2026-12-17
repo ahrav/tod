@@ -1,6 +1,5 @@
 //! Rig tests search a seed range for the first run that reaches the premise.
 
-use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -15,7 +14,9 @@ const MISS: &str = "Read the change that brought this miss against the premise, 
     names the condition and why the old one cannot hold. No seed is pinned in the search's place, and no \
     premise is narrowed to pass over a failing run.";
 
-type Ended<T> = Result<T, Box<dyn Any + Send>>;
+fn host() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
 
 /// Returns the first seed of `seeds`, in iterator order, whose `reach` returns `Some`, with its value.
 /// Calls to `reach` can complete out of iterator order, and `reach` can also run for entries behind the
@@ -34,8 +35,7 @@ pub(crate) fn first_seed<T: Send>(
     premise: &str,
     reach: impl Fn(u64) -> Option<T> + Sync,
 ) -> (u64, T) {
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    first_seed_on(threads, seeds, premise, reach)
+    first_seed_on(host(), seeds, premise, reach)
 }
 
 fn first_seed_on<T: Send>(
@@ -47,21 +47,26 @@ fn first_seed_on<T: Send>(
     let seeds: Vec<u64> = seeds.into_iter().collect();
     let next = AtomicUsize::new(0);
     let earliest = AtomicUsize::new(usize::MAX);
-    let found: Mutex<Option<(usize, Ended<T>)>> = Mutex::new(None);
+    let found: Mutex<Option<(usize, std::thread::Result<T>)>> = Mutex::new(None);
     let walk = || {
         loop {
             let at = next.fetch_add(1, Ordering::Relaxed);
             if at >= seeds.len() || at > earliest.load(Ordering::Relaxed) {
                 break;
             }
-            let ended = match std::panic::catch_unwind(AssertUnwindSafe(|| reach(seeds[at]))) {
-                Ok(None) => continue,
-                Ok(Some(reached)) => Ok(reached),
-                Err(payload) => Err(payload),
+            let called = std::panic::catch_unwind(AssertUnwindSafe(|| reach(seeds[at])));
+            let Some(ended) = called.transpose() else {
+                continue;
             };
-            let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
-            record(&mut found, at, ended);
+            let lost = record(
+                &mut found.lock().unwrap_or_else(PoisonError::into_inner),
+                at,
+                ended,
+            );
             earliest.fetch_min(at, Ordering::Relaxed);
+            if let Some(Err(payload)) = lost {
+                std::mem::forget(payload);
+            }
         }
     };
     std::thread::scope(|scope| {
@@ -96,9 +101,10 @@ fn first_seed_on<T: Send>(
     }
 }
 
-fn record<T>(found: &mut Option<(usize, T)>, at: usize, ended: T) {
-    if found.as_ref().is_none_or(|(held, _)| at < *held) {
-        *found = Some((at, ended));
+fn record<T>(found: &mut Option<(usize, T)>, at: usize, ended: T) -> Option<T> {
+    match found {
+        Some((held, _)) if *held <= at => Some(ended),
+        _ => found.replace((at, ended)).map(|(_, lost)| lost),
     }
 }
 
@@ -112,17 +118,11 @@ pub(crate) fn with_words(words: &[Word], bound: u64) -> impl Iterator<Item = u64
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::panic::AssertUnwindSafe;
     use std::sync::{Mutex, PoisonError};
 
     use tod_sim::report::Word;
 
-    use super::{first_seed, first_seed_on, record, with_words};
-
-    fn host() -> usize {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-    }
+    use super::{first_seed, first_seed_on, host, record, with_words};
 
     fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
         let text = payload.downcast_ref::<String>().map(String::as_str);
@@ -130,51 +130,106 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn tried(calls: Mutex<Vec<u64>>) -> Vec<u64> {
+        let mut calls = calls.into_inner().unwrap_or_else(PoisonError::into_inner);
+        calls.sort_unstable();
+        calls
+    }
+
     #[test]
     fn the_earliest_seed_that_reaches_the_premise_is_returned_with_every_seed_ahead_of_it_tried() {
         let mut found = None;
-        for (at, ended) in [(7, Err("a later panic")), (3, Ok('a')), (5, Ok('b'))] {
-            record(&mut found, at, ended);
-        }
-        assert_eq!(found, Some((3, Ok('a'))), "a later entry recorded first");
+        let order = [(7, Err("a later panic")), (3, Ok('a')), (5, Ok('b'))];
+        let lost: Vec<_> = order
+            .into_iter()
+            .filter_map(|(at, ended)| record(&mut found, at, ended))
+            .collect();
+        assert_eq!(
+            found,
+            Some((3, Ok('a'))),
+            "record: a later entry recorded first"
+        );
+        assert_eq!(
+            lost,
+            [Err("a later panic"), Ok('b')],
+            "record: the losing entries"
+        );
         let mut found = None;
-        for (at, ended) in [(3, Err("an earlier panic")), (7, Ok('a'))] {
-            record(&mut found, at, ended);
-        }
+        let order = [(3, Err("an earlier panic")), (7, Ok('a'))];
+        let lost: Vec<_> = order
+            .into_iter()
+            .filter_map(|(at, ended)| record(&mut found, at, ended))
+            .collect();
         assert_eq!(
             found,
             Some((3, Err("an earlier panic"))),
-            "an earlier entry recorded first"
+            "record: an earlier entry recorded first"
         );
+        assert_eq!(lost, [Ok('a')], "record: the losing entry");
         let reaches = |seed: u64| seed >= 1000 && seed % 7 == 3;
         let reaching = (0..4096).filter(|seed| reaches(*seed)).count();
         for threads in [1, 2, 8, host()] {
-            let tried = Mutex::new(BTreeSet::new());
+            let calls = Mutex::new(Vec::new());
             let reach = |seed: u64| {
-                let mut tried = tried.lock().unwrap_or_else(PoisonError::into_inner);
-                tried.insert(seed);
+                calls
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(seed);
                 reaches(seed).then_some(seed * 2)
             };
             let premise = "a seed from 1000 that leaves 3 by 7";
             let found = first_seed_on(threads, 0..4096, premise, reach);
             assert_eq!(found, (1004, 2008), "{threads} threads");
-            let tried = tried.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let tried = tried(calls);
             assert!(
-                (0..=1004).all(|seed| tried.contains(&seed)),
-                "{threads} threads"
+                (0..=1004).all(|seed| tried.binary_search(&seed).is_ok()),
+                "{threads} threads: every seed ahead of the found one"
             );
             if threads < reaching {
-                assert!(tried.len() < 4096, "{threads} threads: the search stops");
+                assert!(
+                    tried.len() < 4096,
+                    "{threads} threads, fewer than the {reaching} reaching seeds: a thread that records a \
+                     reached seed takes no seed behind it, so the search stops ahead of the range's end"
+                );
             }
             let last = |seed: u64| (seed == 4095).then_some(seed);
             let found = first_seed_on(threads, 0..4096, "the range's last seed", last);
-            assert_eq!(found, (4095, 4095), "{threads} threads");
+            assert_eq!(found, (4095, 4095), "{threads} threads: the last seed");
+            let calls = Mutex::new(Vec::new());
+            let tens = |seed: u64| {
+                calls
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(seed);
+                (seed.is_multiple_of(10) && seed < 35).then_some(seed + 1)
+            };
+            let seeds = [40, 30, 20, 10, 25, 15];
+            let found = first_seed_on(threads, seeds, "a multiple of ten below 35", tens);
+            assert_eq!(
+                found,
+                (30, 31),
+                "{threads} threads: the first in iterator order"
+            );
+            if threads == 1 {
+                let calls = calls.into_inner().unwrap_or_else(PoisonError::into_inner);
+                assert_eq!(calls, [40, 30], "one thread: the calls in iterator order");
+            }
         }
         let words = |words: &[Word], bound| with_words(words, bound).collect::<Vec<_>>();
-        assert_eq!(words(&[], 12), Vec::from_iter(0..12));
-        assert_eq!(words(&[Word::Reorder], 12), [1, 3, 6, 7, 9, 11]);
-        assert_eq!(words(&[Word::Reorder, Word::Delay], 12), [3, 7, 11]);
-        assert_eq!(words(&[Word::Reorder, Word::Delay], 11), [3, 7]);
+        assert_eq!(words(&[], 12), Vec::from_iter(0..12), "with_words: no word");
+        let reorder = [Word::Reorder];
+        assert_eq!(
+            words(&reorder, 12),
+            [1, 3, 6, 7, 9, 11],
+            "with_words: reorder"
+        );
+        let both = [Word::Reorder, Word::Delay];
+        assert_eq!(
+            words(&both, 12),
+            [3, 7, 11],
+            "with_words: reorder and delay"
+        );
+        assert_eq!(words(&both, 11), [3, 7], "with_words: below a bound of 11");
     }
 
     #[test]
@@ -185,16 +240,16 @@ mod tests {
             "Third: the change made",
         ];
         for threads in [1, 2, host()] {
-            let tried = Mutex::new(BTreeSet::new());
+            let calls = Mutex::new(Vec::new());
             let reach = |seed: u64| {
-                let mut tried = tried.lock().unwrap_or_else(PoisonError::into_inner);
-                tried.insert(seed);
+                calls
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(seed);
                 (seed > 100).then_some(())
             };
             let premise = "a seed above 100";
-            let missed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                first_seed_on(threads, 0..64, premise, reach)
-            }));
+            let missed = std::panic::catch_unwind(|| first_seed_on(threads, 0..64, premise, reach));
             let payload = missed.expect_err("a range with no reaching seed panics");
             let text = panic_text(&*payload);
             let head = "no seed of the 64 tried reaches the premise: a seed above 100. ";
@@ -204,8 +259,8 @@ mod tests {
                 at.iter().all(Option::is_some) && at.is_sorted(),
                 "{threads} threads: the three readings in their order: {text}"
             );
-            let tried = tried.into_inner().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(tried, BTreeSet::from_iter(0..64), "{threads} threads");
+            let every = Vec::from_iter(0..64);
+            assert_eq!(tried(calls), every, "{threads} threads: each seed once");
         }
         let panicked = std::panic::catch_unwind(|| {
             first_seed(0..64, "a seed from 20", |seed| {
@@ -214,6 +269,10 @@ mod tests {
             })
         });
         let payload = panicked.expect_err("a panic ahead of the first reaching seed");
-        assert!(panic_text(&*payload).contains("the call for seed 10"));
+        let text = panic_text(&*payload);
+        assert!(
+            text.contains("the call for seed 10"),
+            "the panic resumed: {text}"
+        );
     }
 }

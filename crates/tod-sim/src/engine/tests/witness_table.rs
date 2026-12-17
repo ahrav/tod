@@ -1541,6 +1541,7 @@ fn a_shared_operation_s_conflict_earns_nothing_and_the_retry_counts_once_at_a_se
         .filter(|seed| crate::seed::cohort(*seed) == 1 && crate::seed::episode_digit(*seed) == 3);
     let (seed, off) = crate::search::first_seed(aimed, premise, shared);
     let on = shared_operation_at(Oracle::On, seed);
+    let digests = (on.0.digest(), off.0.digest());
     for (oracle, (report, schedule)) in [(Oracle::On, on), (Oracle::Off, off)] {
         let own = judge_shared_operation(seed, oracle, &report, &schedule);
         assert!(
@@ -1553,6 +1554,10 @@ fn a_shared_operation_s_conflict_earns_nothing_and_the_retry_counts_once_at_a_se
             "seed {seed}, {oracle:?}: the kernel's own commit fires the episode and counts once"
         );
     }
+    assert_eq!(
+        digests.0, digests.1,
+        "seed {seed}: the searched run's schedule"
+    );
 }
 
 /// The assertions of `shared_operation` over one run at `seed`.
@@ -1684,11 +1689,9 @@ fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant_at_a_searched_se
     let premise = "the store clock stands past the new lease's stored expiry behind the applied commit \
                    of a claim";
     let moves = || crate::search::with_words(&[crate::report::Word::Delay], SEARCH_BOUND);
-    let (first, first_off) = crate::search::first_seed(moves(), premise, lapsed);
-    let behind = moves().filter(|seed| *seed > first);
-    let (second, second_off) = crate::search::first_seed(behind, premise, lapsed);
-    for (seed, off) in [(first, first_off), (second, second_off)] {
+    let judge = |seed: u64, off: (Report, _)| {
         let on = overtaken(seed, Oracle::On);
+        let digests = (on.0.digest(), off.0.digest());
         for (oracle, (report, seen)) in [(Oracle::On, on), (Oracle::Off, off)] {
             passed(&report);
             assert_eq!(
@@ -1697,7 +1700,16 @@ fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant_at_a_searched_se
                 "seed {seed}, {oracle:?}: the clock passed the expiry, and the claim is the first grant"
             );
         }
-    }
+        assert_eq!(
+            digests.0, digests.1,
+            "seed {seed}: the searched run's schedule"
+        );
+    };
+    let (first, off) = crate::search::first_seed(moves(), premise, lapsed);
+    judge(first, off);
+    let behind = moves().filter(|seed| *seed > first);
+    let (second, off) = crate::search::first_seed(behind, premise, lapsed);
+    judge(second, off);
 }
 
 #[test]
