@@ -133,6 +133,7 @@
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
 //! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
+//! A busy engine error at the first-use checkpoint leaves the handle usable; any other engine error at that checkpoint quarantines the handle.
 //!
 //! # The root's namespace
 //!
