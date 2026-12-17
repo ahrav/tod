@@ -238,9 +238,9 @@ pub(crate) fn stands(path: &Path) -> io::Result<bool> {
 }
 
 /// `Lock` holds an exclusive advisory lock on one directory through an open of it. Dropping the value closes this
-/// process's descriptor; the system releases the lock at the last close of that open. A forked child inherits a
-/// descriptor for the same open file description, and the child's descriptor keeps the lock alive until that
-/// descriptor closes.
+/// process's descriptor; the system releases the lock when it releases that open file description. A forked child
+/// inherits a descriptor for the same open file description, and the child's descriptor keeps the lock alive until
+/// that descriptor closes.
 #[derive(Debug)]
 #[must_use = "dropping the value closes the lock's descriptor"]
 pub struct Lock {

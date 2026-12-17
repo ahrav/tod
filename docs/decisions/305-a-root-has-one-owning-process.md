@@ -9,7 +9,8 @@ pipe at the name answers the open's error at once, and takes an exclusive adviso
 `Unlocked::Held` where another open of the directory holds the lock, a second ask inside one process among them; or
 `Unlocked::Failed` with the kind of the error of the resolve, the open or the lock call. The lock stays with the
 directory's inode, so it holds across a rename of the directory and whatever path a second process comes by, and the
-system releases it when the last descriptor of that open closes. The standard library opens the directory
+system releases it when it releases that open file description, which a descriptor that a forked child inherits or
+an instant's kernel reference to the open can delay past this process's close. The standard library opens the directory
 close-on-exec, so a child that the process starts holds the lock only between its fork and its exec; a holder killed
 in that instant leaves the lock held until the child's exec or end. No lock stands on a file of an engine: a close
 of any descriptor of an engine's file drops the process's record locks on that file, which are the engine's own.
@@ -27,16 +28,21 @@ beside a first start that is still building. An error of that lock that is no he
 making of `var/tod` ends it: status 1, no line, no health file. The lock is the wiring's and not the set-up's, since
 inside the set-up it would stand behind the write of `starting`.
 
-**The lease in the set-up.** Where `data` stands, `setup::set_up` takes the lease on it ahead of its open, so ahead
-of every check and of every adapter's open of the data directory. Where `data` does not stand, the build takes the
-lease on its staging directory directly behind the directory's making, ahead of the sink and of every store, and
-keeps it across the drop of the build's handles, the rename to `data` and the open, so from the rename on a command
-finds `data` standing and held, and the builder opens no store of a directory whose lease it does not hold. The
+**The lease in the set-up.** `setup::set_up` reads the kind of `data` without following a link. A directory takes
+the lease ahead of its open, so ahead of every check and of every adapter's open of the data directory; a missing
+name builds; and every other entry, a link or a regular file among them, ends the set-up with `stores` before any
+lock, since a link's target can be another root's data directory. A command's `<root>` follows a final link, as the
+limits below state, since the command's name for its root is the operator's. Where `data` does not stand, the build
+takes the lease on its staging directory directly behind the directory's making, ahead of the sink and of every
+store, and keeps it across the drop of the build's handles, the rename to `data` and the open, so from the rename
+on a command finds `data` standing and held, and, where the staging and data names stay in place, the builder opens
+no store of a directory whose lease it does not hold. The
 lease is the last field of the set-up's opened value, `Opened::lease`, and drops behind its four handles; every
 caller of the set-up gets it with no line of its own. A lease that another process holds ends the set-up with the
 reason `stores`, as a `data` that does not open does. Through the entry that is a start beside a running command,
 since a second service never reaches the set-up: it writes `starting` and then `unhealthy` with `stores`, ends at
-status 1, opens no store, and a start of the unit behind the command's end takes the root. The set-up never waits
+status 1, opens no store, and a later start of the unit takes the lease where no other process holds it by then;
+the stores' checks still decide whether that start reads `healthy`. The set-up never waits
 for the lease.
 
 **The four commands.** Behind the parse and ahead of the open of the stores, `main` takes the lease on the command's
@@ -55,11 +61,16 @@ last field of `Opened`, the service's lock the last field of `Wired`, and in `ma
 arm of a command, so it drops behind the command's ports. The entry keeps the wired value until it returns, and the
 process ends there. The order rests on the fields' order and on the binding's name: a `let` whose pattern ignores
 the field, or binds it by `_`, releases the lock at the end of that statement, and a reorder of the fields compiles.
+Fields that one pattern binds by value drop in the reverse order of their bindings, so a pattern that binds the
+lock last releases it first; a caller that takes the value apart binds the lock first or drops the handles by name.
 In `main` the running arm binds the lease as `_lease`, which holds it to the end of the arm, and on a failed store
 open `leased` drops the lease before `main` writes its line. Three
 groups of cases (a second start, two first starts and a command held inside its run) see from outside that each lock
-stands for its holder's life; the order of the last drops rests on the declaration order and on the rustdoc of both
-values, which states it. The loads, the drills and the cases that set a root up twice in one process drop the first
+stands for its holder's life. The order of the last drops rests on the declaration order and on the rustdoc of both
+values, which states it, and on Linux the case
+`the_wired_value_closes_its_stores_then_the_lease_then_the_service_s_lock`, the release of the second start's
+holder and the control of the four commands' case watch the closes of an intact value's handles, its lease and the
+service's lock in that order. The loads, the drills and the cases that set a root up twice in one process drop the first
 value before the second set-up, which takes the lease again; one process holds one wired value of a root at a time.
 The cases take their locks in the test process and run one case to a process, as `cargo nextest` runs them; in a
 process that runs cases on threads, a sibling case's child holds a copy of a lock from its fork to its exec.
@@ -102,7 +113,10 @@ follows goes by the name. A person or a program that renames, removes or replace
 or the data directory
 under a live holder, or between a process's ask and its open, leaves the name on a directory that no process holds:
 a second start then builds beside the first and the first writes its health file by the name, and a command runs on
-stores that the service does not serve. The operator keeps `var`, `var/tod` and the data directory in place while a
+stores that the service does not serve. A staging directory replaced between its making and the set-up's rename, or a
+`data` replaced between the lease and the open, leaves the service serving stores whose lease is free, and a command
+can open those same stores beside it. The operator keeps `var`, `var/tod`, the staging directory from its making to
+the set-up's rename, and the data directory in place while a
 process holds them, as the module doc of `stores` asks for the root and the directories above it.
 
 The rename's window is one such place. The set-up reads that `data` does not stand and later renames its staging
@@ -123,8 +137,11 @@ a command ends at status 3, and otherwise the stores' open refuses the link as b
 local file system; the first deployment's stores stand on one. The locks say nothing of a process on another host:
 each region's host holds its own stores. The lease stands on the data directory's inode, so a store directory
 below it that is a mount of another root's store directory shares that other root's stores under a second lease;
-the operator keeps each store directory a plain child of its own data directory. Any process that can open a
-directory for reading can hold its lock. A `var/tod` whose bits give read to a group or to others lets another
+the operator keeps each store directory a plain child of its own data directory. A mount of one engine's file, or a
+second name of an engine's main file in another root, shares that file under a second lease as well; the set-up
+refuses a main file with a second name, the four commands open the stores as before, and the operator keeps each
+engine file a plain file of its own store directory. Any process that can search the path to a directory and open
+it for reading can hold its lock. A `var/tod` whose bits give read to a group or to others lets another
 account hold the service's lock, and each start then ends at status 1 with the held line; a command's `<root>`
 that a group or others can read is held so too, and each command there ends at status 3.
 
@@ -193,6 +210,7 @@ every landed entry keep their bytes.
   Its statuses' "1 for a start that ends `unhealthy` or a write of the health file that fails" gains that start,
   which writes no `unhealthy`.
 - `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`: "The name `data` alone decides what a start
-  does." The service's lock on `var/tod` decides first, and on a standing `data` the lease decides whether the start
-  opens it. The build's "a drop of every handle" keeps the lease's descriptor of the staging directory, which the
+  does." The service's lock on `var/tod` decides first; the kind of `data`, read without following a link, decides
+  next, so a directory takes the lease, a missing name builds and every other entry ends the set-up with `stores`; and
+  on a standing directory the lease decides whether the start opens it. The build's "a drop of every handle" keeps the lease's descriptor of the staging directory, which the
   rename carries to `data`, and "Every start then syncs `var/tod` and opens `data`." holds behind the lease.
