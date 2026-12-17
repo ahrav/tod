@@ -1051,6 +1051,16 @@ pub fn sweep(shape: Shape) {
             }
         }
     }
+    if has("carry2") {
+        for round in 0..crate::number(CARRY_ROUNDS).unwrap_or(1) {
+            for (first, earlier) in CARRY_SITES.iter().enumerate() {
+                for (second, later) in CARRY_SITES.iter().enumerate() {
+                    let name = format!("carry2-{first}{second}-{round}");
+                    cuts.push((name, vec![Cut::Named(earlier), Cut::Named(later)]));
+                }
+            }
+        }
+    }
     if has("timed") {
         let timed = crate::number("TOD_WHOLE_TIMED").unwrap_or(48) as u32;
         let over = crate::number("TOD_WHOLE_TIMED_OVER_MS");
