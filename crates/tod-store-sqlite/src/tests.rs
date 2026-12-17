@@ -5031,12 +5031,17 @@ mod directory_sync {
         fn release_on_busy(
             dir: &Path,
             behind: Connection,
+            armed: Arc<AtomicBool>,
             done: Arc<AtomicBool>,
         ) -> std::thread::JoinHandle<bool> {
             let probe = zero(dir);
             std::thread::spawn(move || {
                 let mut seen = false;
                 while !seen && !done.load(Ordering::SeqCst) {
+                    if !armed.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                        continue;
+                    }
                     match probe.execute_batch("BEGIN IMMEDIATE") {
                         Ok(()) => probe.execute_batch("ROLLBACK").expect("end the probe"),
                         Err(_) => seen = true,
@@ -5062,12 +5067,15 @@ mod directory_sync {
             let behind = behind_the_end(&dir);
             peer.commit(put(3)).expect("the peer's second commit");
             let done = Arc::new(AtomicBool::new(false));
-            let released = release_on_busy(&dir, behind, Arc::clone(&done));
+            let armed = Arc::new(AtomicBool::new(false));
+            let released = release_on_busy(&dir, behind, Arc::clone(&armed), Arc::clone(&done));
             let mut connection = connect(&dir);
             connection
                 .busy_timeout(Duration::from_secs(5))
                 .expect("set a ceiling that a passing run never reaches");
-            let count = counting(&mut connection, Authorization::Allow, |_| {});
+            let count = counting(&mut connection, Authorization::Allow, move |_| {
+                armed.store(true, Ordering::SeqCst);
+            });
             let answer = SqliteStore::from_connection(connection, clock()).map(drop);
             done.store(true, Ordering::SeqCst);
             let seen = released.join().expect("the probe ends");
@@ -5091,7 +5099,8 @@ mod directory_sync {
                 draw += 1;
             }
             let done = Arc::new(AtomicBool::new(false));
-            let released = release_on_busy(&dir, behind, Arc::clone(&done));
+            let armed = Arc::new(AtomicBool::new(true));
+            let released = release_on_busy(&dir, behind, armed, Arc::clone(&done));
             let answer = store.commit(put(draw));
             done.store(true, Ordering::SeqCst);
             let seen = released.join().expect("the probe ends");
