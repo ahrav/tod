@@ -8977,8 +8977,8 @@ fn opened_image(ack: bool, lock: ImageLock) {
     let leg = format!("acknowledged {ack}, {lock:?}");
     assert_eq!(
         calls.take(),
-        [("directory", found), ("log", 0)],
-        "{leg}: the directory's sync, then the emptied log's"
+        [("directory", found), ("log", found), ("log", 0)],
+        "{leg}: the directory's sync, then the log's at its length and the emptied log's"
     );
     let gate = if gated {
         "under the opening lock"
@@ -8987,7 +8987,7 @@ fn opened_image(ack: bool, lock: ImageLock) {
     };
     assert_eq!(
         locks.take(),
-        [(held, gate), (held, gate)],
+        [(held, gate), (held, gate), (held, gate)],
         "{leg}: the locks at each sync"
     );
     if lock == ImageLock::NoLockFile {
@@ -9066,6 +9066,8 @@ fn an_open_under_the_shared_lock_holds_its_own_lock_through_the_step() {
         [
             ("directory", OWN_SHARED, found),
             ("checkpoint", OWN_SHARED, found),
+            ("log", OWN_SHARED, found),
+            ("checkpoint", OWN_SHARED, found),
             ("log", OWN_SHARED, 0),
         ],
         "with the fixture's lock released, the opener's shared lock refuses an exclusive probe at each point"
@@ -9117,10 +9119,15 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         };
         assert_eq!(refused.map(drop), Err(busy), "{leg}: the busy answer");
         let length = u64::try_from(before.1.len()).expect("a length");
+        let synced = if writer {
+            &[][..]
+        } else {
+            &[("log", length)][..]
+        };
         assert_eq!(
             calls.take(),
-            [("directory", length)],
-            "{leg}: the refused open syncs the directory alone"
+            [&[("directory", length)][..], synced].concat(),
+            "{leg}: the refused open syncs the directory, and the log where it took the write lock"
         );
         let after = files(&dir);
         assert_eq!(after.1, before.1, "{leg}: the log keeps its bytes");
@@ -9139,7 +9146,7 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
             IntakeSpool::enter(&dir, counting(&count, false), hold, &sync).expect("the next open");
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take()),
-            (1, vec![("directory", length), ("log", 0)]),
+            (2, vec![("directory", length), ("log", length), ("log", 0)]),
             "{leg}: the next open runs the step again and empties the log"
         );
         assert_eq!(
@@ -9318,8 +9325,8 @@ fn a_denied_checkpoint_refuses_the_open_at_the_step_and_copies_no_frame() {
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
     reopens(
         &dir,
-        1,
-        &[("directory", length), ("log", 0)],
+        2,
+        &[("directory", length), ("log", length), ("log", 0)],
         "the denied statement",
     );
     case.remove();
@@ -9780,8 +9787,8 @@ fn a_failed_read_of_the_logs_entry_refuses_the_open_at_the_step() {
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
     reopens(
         &dir,
-        1,
-        &[("directory", length), ("log", 0)],
+        2,
+        &[("directory", length), ("log", length), ("log", 0)],
         "the failed read",
     );
     case.remove();
@@ -9901,8 +9908,8 @@ fn a_failed_read_of_the_logs_entry_ahead_of_the_kept_connection_refuses_the_open
     let length = u64::try_from(before.1.len()).expect("a length");
     reopens(
         &dir,
-        1,
-        &[("directory", length), ("log", 0)],
+        2,
+        &[("directory", length), ("log", length), ("log", 0)],
         "the failed read ahead of the kept connection",
     );
     case.remove();
@@ -9941,8 +9948,8 @@ fn a_first_open_empties_a_log_that_gains_bytes_behind_its_read_of_an_absent_entr
     assert!(length > 0, "the peer's commit stands in the log");
     assert_eq!(
         (count.load(Ordering::Relaxed), calls.take()),
-        (1, vec![("directory", length), ("log", 0)]),
-        "one checkpoint statement, the directory's sync and the emptied log's"
+        (2, vec![("directory", length), ("log", length), ("log", 0)]),
+        "the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
     );
     assert_eq!(log_length(&dir), 0, "the open emptied the log");
     let batch = handle.read(&name, Position::START, 4).expect("read");
@@ -9976,8 +9983,8 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
             .expect("open beside a log of 32 bytes");
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take()),
-            (1, vec![("directory", 32), ("log", 0)]),
-            "shared {shared}: one checkpoint statement, the directory's sync and the emptied log's"
+            (2, vec![("directory", 32), ("log", 32), ("log", 0)]),
+            "shared {shared}: the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
         );
         assert_eq!(
             log_length(&dir),
@@ -10048,8 +10055,8 @@ fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
         assert_eq!(files(&dir), before, "the file and the log keep their bytes");
         reopens(
             &dir,
-            1,
-            &[("directory", length), ("log", 0)],
+            2,
+            &[("directory", length), ("log", length), ("log", 0)],
             "the log's refused open",
         );
         case.remove();
