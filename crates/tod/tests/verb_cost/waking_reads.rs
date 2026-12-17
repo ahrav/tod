@@ -15,7 +15,7 @@ use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, Key,
-    OperationState, SourceId, TaskId, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    OperationState, RunId, SourceId, TaskId, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, SettleOutcome, Settlement, Step, StepEnd};
@@ -648,5 +648,115 @@ fn a_wait_settled_inside_a_waking_pass_stands_in_its_checkpoint_once() {
     }
     let both = ["TimedOut", "Open"].map(|state| states.iter().any(|seen| seen == state));
     assert_eq!(both, [true, true], "the states by read: {states:?}");
+    case.remove();
+}
+
+const CALLS: [&str; 5] = [
+    "claim",
+    "reconcile_task",
+    "wake_context",
+    "jobs",
+    "begin_run",
+];
+
+#[test]
+fn each_waking_call_is_handed_the_settled_rows_of_its_kind() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "verb-cost-calls");
+    let dir = case.store("calls");
+    let now = Arc::new(AtomicU64::new(LATE));
+    let reading = Arc::clone(&now);
+    let clock: HostClock = Arc::new(move || at(reading.load(Ordering::Relaxed)));
+    let family = InMemoryPorts::new(0);
+    family.clock().set(at(LATE));
+    let [task, _] = fill(&dir, &clock, &family, None, 0);
+    let (meter, _store, ports) = counted(&dir, &clock, &family);
+    let tally = Tally::default();
+    let sorted = Sorted {
+        inner: Arc::clone(&ports.record_store),
+        tally: tally.clone(),
+    };
+    let ports = Ports {
+        record_store: Arc::new(sorted),
+        ..ports
+    };
+    let id = WorkerId::mint(at(LATE), 2).expect("an id time inside the id range");
+    let kernel = Kernel::new(ports, id);
+    meter.take();
+    tally.take();
+    let seen = || Seen {
+        cost: meter.take(),
+        split: tally.take(),
+    };
+
+    let mut wakes: Vec<[Seen; 5]> = Vec::with_capacity(LIFE);
+    for wake in 0..LIFE {
+        let lease = kernel.claim(task).expect("claim");
+        let claimed = seen();
+        kernel.reconcile_task(task).expect("reconcile_task");
+        let reconciled = seen();
+        let context = kernel.wake_context(task).expect("wake_context");
+        let read = seen();
+        let jobs = kernel.jobs(task).expect("jobs");
+        assert!(jobs.is_empty(), "wake {wake}: no wait of the task is a job");
+        let listed = seen();
+        let draw = 1_000 + wake as u128;
+        let run = RunId::mint(at(LATE), draw).expect("an id time inside the id range");
+        kernel.begin_run(&lease, run, &[]).expect("begin_run");
+        wakes.push([claimed, reconciled, read, listed, seen()]);
+
+        if wake == 0 {
+            let far = wait_at(500, LATE + FAR_MS);
+            let kept = kernel.register_wait(&lease, far);
+            assert_eq!(kept, Ok(WaitState::Open), "the wait that stays open");
+            let kind = EffectKind::new("unsent").expect("a valid label");
+            let unsent = EffectRequest::new(kind, tracker(), b"unsent".to_vec());
+            kernel
+                .request_effect(&lease, unsent)
+                .expect("the effect that stays unsent");
+        }
+        let kind = EffectKind::new(&format!("send-{wake}")).expect("a valid label");
+        let effect = EffectRequest::new(kind, tracker(), b"payload".to_vec());
+        let operation = kernel
+            .request_effect(&lease, effect)
+            .expect("request_effect");
+        let sent = kernel.dispatch(&lease, operation);
+        assert_eq!(sent, Ok(OperationState::Confirmed), "wake {wake}");
+        let wait = wait_at(draw, now.load(Ordering::Relaxed) + 1_000);
+        let timer = wait.correlation_id;
+        let events = context.pending_events;
+        let park = Step::new(events, vec![wait], Vec::new(), StepEnd::Park);
+        kernel.commit_step(&lease, park).expect("the parking step");
+        now.fetch_add(2_000, Ordering::Relaxed);
+        let settled = kernel.settle_wait(timer, Settlement::Timeout);
+        assert_eq!(settled, Ok(SettleOutcome::Settled), "wake {wake}");
+        seen();
+    }
+
+    for (wake, calls) in wakes.iter().enumerate() {
+        if [0, 1, 128, 256].contains(&wake) {
+            for (name, call) in CALLS.iter().zip(calls) {
+                println!(
+                    "waking_reads: by hand: wake {wake}: {name}: {}",
+                    call.line()
+                );
+            }
+        }
+        let settled = wake as u64;
+        let rows = |call: usize| (calls[call].split.waits, calls[call].split.operations);
+        assert_eq!(rows(0), (0, 0), "wake {wake}: claim");
+        assert_eq!(rows(1), (0, settled), "wake {wake}: reconcile_task");
+        assert_eq!(rows(2), (settled, settled), "wake {wake}: wake_context");
+        assert_eq!(rows(3), (0, 0), "wake {wake}: jobs");
+        assert_eq!(rows(4), (settled, settled), "wake {wake}: begin_run");
+    }
+    for (nth, name) in CALLS.iter().enumerate() {
+        let whole = wakes
+            .iter()
+            .fold(NOTHING, |whole, calls| whole.and(&calls[nth], 1));
+        println!(
+            "waking_reads: by hand: {LIFE} wakes: {name}: {}",
+            whole.line()
+        );
+    }
     case.remove();
 }
