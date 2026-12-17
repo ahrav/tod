@@ -1,4 +1,5 @@
-//! `create` makes a new store directory containing `store.db`. `open` requires an existing store.
+//! `create` makes a new store directory containing `store.db`. `open` requires an existing store whose
+//! `store.db` has one hard link. The process user must own `store.db` and any existing log.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
 //! If the log holds bytes, `open` and `from_connection` empty it with one truncating checkpoint and require a successful sync of the emptied log before returning a handle.
@@ -30,6 +31,7 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -70,6 +72,13 @@ const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
 const AUTOCHECKPOINT: &str = "turn the automatic checkpoint off";
 const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
+const OWNER: &str = "check a store file's owner";
+const LOG_LENGTH: &str = "check the log's length";
+const LOG_MODE: &str = "set the log's mode";
+/// The engine counts a log's frames in 32 bits and its index's mapped 32 KiB regions in the 16-bit `nRegion`
+/// field. `MAX_FRAMES` ends at the last frame of region 65,527. For frame number `f`, the 32-bit sum `f + 33` in
+/// `walFramePage` first wraps at `f = 2^32 - 33`.
+const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
@@ -252,6 +261,10 @@ impl SqliteStore {
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
     /// bytes.
     ///
+    /// `open` returns `OpenError::setting(OWNER)` if the owner UID of `store.db` or the log differs from the UID
+    /// from `run_user`, and `OpenError::setting(LOG_LENGTH)` where `bounded` finds the log past `MAX_FRAMES`.
+    /// Both errors take precedence over `ModeBits`.
+    ///
     /// `open` resolves `dir` once and requires `dir` and its canonical path, with links followed, to identify
     /// directories with matching device and inode numbers.
     ///
@@ -265,10 +278,14 @@ impl SqliteStore {
     /// engine can reset the mode of an empty log or index.
     ///
     /// The caller gives a store whose files the engine can write, as for `from_connection`: `open` reads the
-    /// owner's write bit of the main file and of each engine file, and the main file's access. If a pending layout
+    /// owner's write bit of the main file, the index and the journal, the owner's read and write bits of a
+    /// nonempty log, and the main file's access. If a pending layout
     /// step or form-level raise requires a write, `open` fails when the engine refuses the write.
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
+    ///
+    /// When the `-wal` file is empty and its low nine mode bits differ from 0600, `open` calls `owner_only` to set
+    /// its mode to 0600 by path.
     ///
     /// If resolving the canonical path of `dir` fails for a cause other than an absent entry, `open` returns
     /// `Failed` at "resolve the store directory" at once. If a metadata read of the directory comparison fails
@@ -335,6 +352,7 @@ impl SqliteStore {
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
+        let user = run_user().map_err(OpenError::io(OWNER))?;
         // A trailing separator makes lstat follow the final symbolic link on Unix.
         let directory = match fs::symlink_metadata(dir.components().as_path()) {
             Ok(found) if found.is_dir() => found,
@@ -352,15 +370,25 @@ impl SqliteStore {
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
         };
+        owned(&file, Some(user))?;
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
+        let mut masked = None;
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
-                if has_second_link(&found) {
-                    return Err(OpenError::NotRegularFile);
+                let log = suffix == "-wal";
+                owned(&found, log.then_some(user))?;
+                if log {
+                    bounded(&found)?;
                 }
-                mode |= found.permissions().mode();
-                protected |= found.permissions().mode() & 0o200 == 0;
+                let bits = found.permissions().mode();
+                let needed = if log { OWNER_FILE } else { 0o200 };
+                mode |= bits;
+                if log && found.len() == 0 && bits & 0o777 != OWNER_FILE {
+                    masked = Some(found);
+                } else {
+                    protected |= bits & needed != needed;
+                }
                 journal |= suffix == "-journal";
             }
         }
@@ -377,6 +405,9 @@ impl SqliteStore {
             return Err(OpenError::setting(OPEN_FILE));
         }
         compared?;
+        if let Some(found) = masked {
+            owner_only(&sidecar(&path, "-wal"), &found)?;
+        }
         let stood = stands(&path);
         let held = open(dir);
         let mut connection = open_file(&path)?;
@@ -452,7 +483,10 @@ impl SqliteStore {
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement.
-    /// `NotRegularFile` where the entry at the main file's name is no regular file.
+    /// `preflight` requires the entry at the main file's name to be a regular file with a single hard link; it
+    /// returns `OpenError::NotRegularFile` for any other entry type or a second hard link.
+    /// `OpenError::setting(OWNER)` where the main file's owner differs from `run_user`, and
+    /// `OpenError::setting(LOG_LENGTH)` where a regular file at the log's name holds more than `MAX_FRAMES` frames.
     /// `gate` and `empty_log` require each existing `-wal` entry to be a regular file with one hard link and a device and inode pair distinct from those of the store file and the index.
     /// Each function returns `NotRegularFile` if the entry violates any requirement.
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes.
@@ -1028,12 +1062,19 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(());
     }
+    let user = run_user().map_err(OpenError::io(OWNER))?;
     let found =
         fs::symlink_metadata(main).map_err(OpenError::io("read the store file's metadata"))?;
     // The `unix` VFS follows a symbolic link at the name, so a link to the connection's own 0-byte file passes
     // the moved-file check.
     if !found.is_file() {
         return Err(OpenError::NotRegularFile);
+    }
+    owned(&found, Some(user))?;
+    if let Ok(log) = fs::symlink_metadata(sidecar(main, "-wal"))
+        && log.is_file()
+    {
+        bounded(&log)?;
     }
     if found.len() <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
@@ -1137,6 +1178,50 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 /// connection's last close.
 fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
+}
+
+fn owned(found: &fs::Metadata, user: Option<u32>) -> Result<(), OpenError> {
+    if has_second_link(found) {
+        return Err(OpenError::NotRegularFile);
+    }
+    if user.is_some_and(|user| found.uid() != user) {
+        return Err(OpenError::setting(OWNER));
+    }
+    Ok(())
+}
+
+/// A new pipe's owner is the user under which this process creates files.
+fn run_user() -> std::io::Result<u32> {
+    let (read, _) = std::io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+/// `bounded` returns `OpenError::setting(LOG_LENGTH)` when the log holds more than `MAX_FRAMES` whole frames
+/// after its 32-byte header. It counts frames at the engine's smallest frame, a 512-byte page and its 24-byte
+/// header, so the count is never below the engine's.
+fn bounded(log: &fs::Metadata) -> Result<(), OpenError> {
+    if log.len().saturating_sub(32) / 536 > MAX_FRAMES {
+        return Err(OpenError::setting(LOG_LENGTH));
+    }
+    Ok(())
+}
+
+/// `owner_only` sets 0600 by path when a second metadata read finds an empty regular file with one name and
+/// `found`'s device and inode. A name that vanished between the reads passes. Another file, a second name, and
+/// a nonempty file whose low nine permission bits differ from 0600 each trigger `OpenError::setting(OPEN_FILE)`.
+/// `owner_only` reports permission-change errors at `LOG_MODE`.
+fn owner_only(path: &Path, found: &fs::Metadata) -> Result<(), OpenError> {
+    let Some(held) = regular(path)? else {
+        return Ok(());
+    };
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if same && held.len() == 0 {
+        fs::set_permissions(path, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io(LOG_MODE))?;
+    } else if !same || held.permissions().mode() & 0o777 != OWNER_FILE {
+        return Err(OpenError::setting(OPEN_FILE));
+    }
+    Ok(())
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no

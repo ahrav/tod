@@ -836,7 +836,7 @@ fn open_refuses_a_level_1_store_whose_log_has_a_second_link() {
 }
 
 #[test]
-fn open_admits_a_store_file_with_a_second_link() {
+fn open_refuses_a_store_file_with_a_second_link() {
     let mut case = scratch::Scratch::new(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         "store-file-second-link-main",
@@ -851,7 +851,57 @@ fn open_admits_a_store_file_with_a_second_link() {
     fs::hard_link(&file, outside.join(FILE_NAME)).expect("a second name");
     let links = fs::metadata(&file).expect("read the store file").nlink();
     assert_eq!(links, 2, "the fixture's count of links");
-    drop(SqliteStore::open(&dir, clock()).expect("open"));
+    let before = [&dir, &outside].map(|at| identities(at));
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).map(drop),
+        Err(OpenError::NotRegularFile),
+        "a store file with a second name"
+    );
+    assert_eq!([&dir, &outside].map(|at| identities(at)), before);
+    fs::remove_file(outside.join(FILE_NAME)).expect("remove the second name");
+    drop(SqliteStore::open(&dir, clock()).expect("with one name the store opens"));
+    case.remove();
+}
+
+#[test]
+fn from_connection_refuses_a_store_file_with_a_second_link_and_keeps_the_log() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link-adopted",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    case.store("source");
+    let log = committed_log(case.path());
+    let main = fs::read(case.path().join("source").join(FILE_NAME)).expect("read the store");
+    let dir = case.store("store");
+    store_beside_log(&dir, &main, 0, &log);
+    let file = dir.join(FILE_NAME);
+    let outside = case.store("outside");
+    fs::create_dir(&outside).expect("make the second name's directory");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    fs::hard_link(&file, outside.join(FILE_NAME)).expect("a second name");
+    let before = [&dir, &outside].map(|at| identities(at));
+    let connection = Connection::open(&file).expect("open the caller's connection");
+    assert_eq!(
+        SqliteStore::from_connection(connection, lagging()).map(drop),
+        Err(OpenError::NotRegularFile),
+        "a store file with a second name"
+    );
+    assert_eq!(
+        [&dir, &outside].map(|at| identities(at)),
+        before,
+        "both directories as found: the log keeps its bytes and no index stands"
+    );
+    assert!(!dir.join(format!("{FILE_NAME}-shm")).exists());
+    fs::remove_file(outside.join(FILE_NAME)).expect("remove the second name");
+    let connection = Connection::open(&file).expect("open the caller's connection");
+    let adopted = SqliteStore::from_connection(connection, lagging()).expect("the store adopts");
+    assert_eq!(
+        adopted.now().expect("a reading").as_millis(),
+        7,
+        "the frame's mark reads"
+    );
+    drop(adopted);
     case.remove();
 }
 
@@ -1269,11 +1319,15 @@ fn open_refuses_a_rollback_journal_beside_the_store_file() {
 fn open_refuses_an_engine_file_without_the_owners_write_bit() {
     let parent = fresh("protected-engine-file");
     let base = base_store(&parent);
-    for (suffix, mode) in [("-wal", 0o400), ("-shm", 0o400), ("-wal", 0o600)] {
+    for (suffix, mode, bytes) in [
+        ("-wal", 0o400, &[0][..]),
+        ("-shm", 0o400, &[]),
+        ("-wal", 0o600, &[]),
+    ] {
         let dir = parent.join(format!("{suffix}-{mode:o}"));
         owner_store(&dir, &base);
         let engine_file = dir.join(format!("{FILE_NAME}{suffix}"));
-        fs::write(&engine_file, []).expect("write an engine file");
+        fs::write(&engine_file, bytes).expect("write an engine file");
         fs::set_permissions(&engine_file, fs::Permissions::from_mode(mode)).expect("set the mode");
         if mode == 0o600 {
             SqliteStore::open(&dir, clock()).expect("an owner-writable log");
