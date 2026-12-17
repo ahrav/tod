@@ -5672,6 +5672,9 @@ mod directory_sync {
                     .map(|fault| (fault.phase(), fault.class(), fault.code()));
                 let named = (Phase::Checkpoint, ErrorClass::Other, SQLITE_AUTH);
                 assert_eq!(fault, Some(named), "the quarantine names the pass; {leg}");
+                let shown = store.fault().map(|fault| fault.to_string());
+                let text = "checkpoint failed: other error, code 23";
+                assert_eq!(shown.as_deref(), Some(text), "the fault's text; {leg}");
                 let (now_main, now_logged) = bytes(&dir);
                 assert_eq!(now_main, main, "the failed pass left the file; {leg}");
                 assert!(
@@ -6022,6 +6025,7 @@ mod directory_sync {
             assert!(len(&dir) >= Some(536_000), "the log reaches the length");
             let (_, frames, copied) = reading(live(&store.raw()));
             assert_eq!(copied, 0, "below the threshold no pass ran");
+            let reader = behind_the_end(&dir);
             let empty = || store.commit(Transaction::new());
             store.raw().threshold = frames + 1;
             assert_eq!(empty(), Ok(()), "an empty commit below the threshold");
@@ -6045,7 +6049,17 @@ mod directory_sync {
             let ran = refusals.load(Ordering::SeqCst);
             assert_eq!(ran, 0, "no pass runs on a log that a pass copied");
             assert_eq!(store.fault(), None, "the gate quarantines nothing");
-            drop(store);
+            let answer = store.commit(put(2));
+            let (_, longer, copied) = reading(live(&store.raw()));
+            assert!(longer > frames, "beside the reader the log grows");
+            assert_eq!(copied, frames, "the mark stands below the log's end");
+            let ran = refusals.load(Ordering::SeqCst);
+            assert_eq!(
+                ran, 1,
+                "a commit that leaves frames above the mark runs the pass"
+            );
+            assert_eq!(answer, Err(CommitError::Unavailable), "the denied pass");
+            drop((store, reader));
             remove(&dir);
         }
 
