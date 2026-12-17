@@ -733,20 +733,21 @@ struct Ran {
     differing: Vec<String>,
     notes: Vec<String>,
     /// `unlogged` counts stored appends that the append logs lack when the sole report difference is an
-    /// oracle state with one `i1_a/I1.a` entry per such append and `end=[]`.
+    /// oracle state with one `i1_a/I1.a` entry per source that has such an append and `end=[]`.
     unlogged: usize,
 }
 
-/// `log_gaps` sums each source's excess stored appends over its distinct logged `(spool, position)` pairs.
-/// Feeder 0 also counts `crate::goals() - crate::fed()` toward its accounted appends.
-fn log_gaps(root: &Path) -> usize {
+/// `log_gaps` returns, for each source, its stored appends in excess of its distinct logged
+/// `(spool, position)` pairs. Feeder 0 also counts `crate::goals() - crate::fed()` toward its accounted
+/// appends.
+fn log_gaps(root: &Path) -> Vec<usize> {
     if crate::waits() {
-        return 0;
+        return Vec::new();
     }
-    let mut gaps = 0;
+    let mut gaps = Vec::new();
     for (feeder, source) in sources().iter().enumerate() {
         let Ok(facts) = facts(root, source, Position::START) else {
-            return 0;
+            return Vec::new();
         };
         let text = fs::read_to_string(root.join(FEED_LOGS[feeder])).unwrap_or_default();
         let mut logged = std::collections::BTreeSet::new();
@@ -759,7 +760,7 @@ fn log_gaps(root: &Path) -> usize {
         } else {
             0
         };
-        gaps += facts.appended.saturating_sub(laid + logged.len());
+        gaps.push(facts.appended.saturating_sub(laid + logged.len()));
     }
     gaps
 }
@@ -915,11 +916,13 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let orphans = crate::standing_peers(&root, Duration::from_secs(5));
     let report = crate::report(&root, shape);
     let mut differing = crate::differences(&report, &shape.settled());
+    // The report matcher expects one `i1_a/I1.a` entry per source with a positive gap.
     let gaps = log_gaps(&root);
-    let lone = format!("oracle state={:?} end=[]", vec!["i1_a/I1.a"; gaps]);
-    let unlogged = if gaps > 0 && differing == [lone] {
+    let short = gaps.iter().filter(|excess| **excess > 0).count();
+    let lone = format!("oracle state={:?} end=[]", vec!["i1_a/I1.a"; short]);
+    let unlogged = if short > 0 && differing == [lone] {
         differing.clear();
-        gaps
+        gaps.iter().sum()
     } else {
         0
     };
