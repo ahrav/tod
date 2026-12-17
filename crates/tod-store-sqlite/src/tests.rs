@@ -3682,6 +3682,33 @@ mod directory_sync {
         remove(&outside);
     }
 
+    #[test]
+    fn open_answers_a_write_protected_store_file_ahead_of_the_directory_handle() {
+        let dir = closed_store("open-protected-before-handle");
+        let path = dir.join(FILE_NAME);
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o400))
+            .expect("take the owner's write bit");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer = SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop);
+        let refused = OpenError::Failed {
+            step: "open the store file",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (Err(refused), 0),
+            "the file's mode answers ahead of the directory's open"
+        );
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("give the owner's write bit back");
+        remove(&dir);
+    }
+
     mod open_empties_the_log {
         use std::cell::RefCell;
         use std::fs::{self, DirBuilder, File, OpenOptions};
