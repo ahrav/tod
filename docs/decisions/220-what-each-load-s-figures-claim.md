@@ -54,10 +54,11 @@ of one of them judges the reading itself; `load` passes each reading through the
   so one such error in the last chunk's acknowledgement leaves the counts whole over a spool whose acknowledged
   position stands behind its last. The check reads the two positions as they stand after the last step: an
   acknowledgement that failed and that a later take-in repeated with success leaves a drained spool, and such a
-  load prints its figures. The loop is the library function `load::drive`, which takes the opened root, the
+  load prints its figures. The library function `load::drive` runs the loop with the opened root, the
   service's ports of that root and a runner, so a case replaces one port; `load::concurrent` and the command
-  build the ports on the host's clock and entropy with the fixed peer's runner and call it. An age of 0 is no
-  value above zero and prints `reading`, and `drive` returns that word ahead of the removal of the layout, so
+  build the ports on the host's clock and entropy with the fixed peer's runner and run the same loop, preparing
+  entropy before each step. An age of 0 is no
+  value above zero and prints `reading`, and the loop returns that word ahead of the removal of the layout, so
   the load's directory and its stores stay. Ahead of its first append the load refuses with `workload` a root
   whose stored cursor of `intake` stands past `Position::START`, whose spool holds a delivery of `intake` past
   its acknowledgement, or whose store holds an event or a task. By the decision panel's ruling on this pull

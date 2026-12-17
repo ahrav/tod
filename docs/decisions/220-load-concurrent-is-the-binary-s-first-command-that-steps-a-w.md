@@ -24,14 +24,14 @@ published sentences turn false with them; each is quoted and ends here, and the 
   `216-how-each-part-of-72-s-blocking-condition-is-met.md`; the word `serve` still enters there.
 - "The service's wiring is the crate's one user: it reads the host's clock and entropy for the worker's ids and
   the scope's id" of `216-the-host-s-clock-and-entropy-stand-in-one-adapter-crate.md`: the service's wiring and
-  `load` both build `OsClock` and `OsEntropy`. `load::set_up` mints the ids of the service's set-up from them and
-  `load concurrent`'s worker mints its ids from them; the store's clock that `load concurrent` reads for its age
+  `load` both use `OsClock` and the host's random device. `load::set_up` and the worker mint their ids from
+  that clock and device; the store's clock that `load concurrent` reads for its age
   is the record store's own clock, `load::host_clock` on the binary's path.
 
 What holds in their place:
 
 - `load concurrent` steps one worker through the service's step function, `serve::run::Stepper::step`: the loop
-  of `load::drive` calls `Stepper::step` and nothing else of the worker. The case
+  shared by `load::drive` and the command advances the worker only through `Stepper::step`. The case
   `one_call_site_of_the_pass_and_one_of_the_take_in_stand_under_tod_src` of `crates/tod/tests/serve.rs` is a
   literal source check: it counts the spellings `.pass(`, `.take_in(`, `::pass` and `::take_in` under
   `crates/tod/src` and finds one of each name, in `serve/run.rs`; it resolves no alias, macro or indirect call.
@@ -52,10 +52,11 @@ What holds in their place:
   that store's pause; the load sets no pause there. `load burst` and `load growth` claim nothing.
 - The run of `load concurrent` is the host's own fixed peer, a script of the core's in-memory runner under
   `crates/tod/src/serve/peer.rs`: it asks for the wake context and commits one finishing step, and it starts no
-  child process, no model call and no tool call. `load concurrent` draws its ids through `Entropy::next_u128` of
-  an `OsEntropy`, which panics with `tod_host_os::SHORT_READ` where the random device cannot fill a draw, as the
-  service does; such a load ends with the panic's status and message and no line, and its directory stays. A
-  failed open of `OsEntropy::system` reads `workload`. No command of the
+  child process, no model call and no tool call. `load concurrent` reads 16 device bytes per draw. It prepares
+  two draws for set-up (staging name and scope id) and one for the worker id. Before each step it tops up the
+  reserve for one page of event ids and one page of task ids, allowing eight transaction attempts per item.
+  This also covers the two ids for starting a run. A failed open or incomplete read returns `workload` with
+  empty figures and leaves the load's directory in place. No command of the
   binary calls `descriptors::child_runner` or builds a `ChildRunner`, which holds #72's rule S12 for the
   binary's commands (R11 of issue #209); the source names the runner in `src/descriptors.rs` alone. The case
   `no_command_names_an_item_of_the_child_process_runner` of `crates/tod/tests/serve.rs` is a literal source

@@ -136,7 +136,7 @@ mod workloads {
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use tod_core::ports::clock::Clock;
@@ -149,7 +149,7 @@ mod workloads {
         CompartmentId, DeliveryKey, EventKind, EventStatus, Key, Position, ScopeId, SourceCursor,
         TaskState,
     };
-    use tod_host_os::{OsClock, OsEntropy};
+    use tod_host_os::{OsClock, RANDOM_DEVICE};
     use tod_kernel::{EndCause, PassKind};
     use tod_store_sqlite::{HostClock, system_clock};
 
@@ -166,6 +166,35 @@ mod workloads {
     pub const ARRIVALS: usize = 300;
     pub const STALL: usize = 64;
     pub const KIND: &str = "load.concurrent";
+
+    #[derive(Default)]
+    struct Draws(Mutex<Vec<[u8; 16]>>);
+
+    impl Draws {
+        fn prepare(&self, device: &mut impl io::Read, count: usize) -> Result<(), Word> {
+            let mut draws = self.0.lock().expect("exclusive access to load entropy");
+            let len = draws.len();
+            if len < count {
+                draws.resize(count, [0; 16]);
+                if device.read_exact(draws[len..].as_flattened_mut()).is_err() {
+                    draws.truncate(len);
+                    return Err(Word::Workload);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Entropy for Draws {
+        fn next_u128(&self) -> u128 {
+            let mut draws = self.0.lock().expect("exclusive access to load entropy");
+            u128::from_le_bytes(draws.pop().expect("prepared draws cover the operation"))
+        }
+    }
+
+    fn random_device() -> Result<fs::File, Word> {
+        fs::File::open(RANDOM_DEVICE).map_err(|_| Word::Workload)
+    }
 
     pub fn within<T, E: From<io::Error>>(
         parent: &Path,
@@ -271,7 +300,16 @@ mod workloads {
     /// `set_up` initializes `root` through `setup::set_up` with an empty publish set and opens the record store
     /// on `store_clock`.
     pub fn set_up(root: &Path, store_clock: &HostClock) -> Result<Opened, Word> {
-        let entropy = OsEntropy::system().map_err(|_| Word::Workload)?;
+        set_up_from(root, store_clock, random_device()?)
+    }
+
+    fn set_up_from(
+        root: &Path,
+        store_clock: &HostClock,
+        mut device: impl io::Read,
+    ) -> Result<Opened, Word> {
+        let entropy = Draws::default();
+        entropy.prepare(&mut device, 2)?; // Staging name and scope id.
         let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &entropy);
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let publish = BTreeSet::new();
@@ -353,11 +391,23 @@ mod workloads {
     }
 
     fn steps(opened: &Opened) -> Result<Vec<Figure>, Word> {
+        steps_from(opened, random_device()?)
+    }
+
+    fn steps_from(opened: &Opened, mut device: impl io::Read) -> Result<Vec<Figure>, Word> {
         let fixed = Fixed::default();
-        let entropy = OsEntropy::system().map_err(|_| Word::Workload)?;
+        let entropy = Arc::new(Draws::default());
+        entropy.prepare(&mut device, 1)?; // Worker id in Stepper::new.
         let clock = Arc::new(OsClock::system());
-        let ports = wire::service_ports(opened, &fixed, clock, Arc::new(entropy));
-        drive(opened, ports, fixed.runner.clone())
+        let ports = wire::service_ports(opened, &fixed, clock, entropy.clone());
+        drive_with(opened, ports, fixed.runner, |stepper| {
+            // A seeking step takes one page of admissible arrivals and binds one page of
+            // events. Each transaction has eight attempts, each with one id per item.
+            // A waking step needs two ids; the fixed peer consumes zero entropy draws while running.
+            let bound = 2 * crate::serve::run::PAGE.get() * 8;
+            entropy.prepare(&mut device, bound)?;
+            Ok(stepper.step())
+        })
     }
 
     /// `drive` appends the arrivals to the spool of `opened` and steps a worker over `ports` and `runner`. The
@@ -368,6 +418,15 @@ mod workloads {
         opened: &Opened,
         ports: Ports,
         runner: Arc<dyn Runner>,
+    ) -> Result<Vec<Figure>, Word> {
+        drive_with(opened, ports, runner, |stepper| Ok(stepper.step()))
+    }
+
+    fn drive_with(
+        opened: &Opened,
+        ports: Ports,
+        runner: Arc<dyn Runner>,
+        mut step: impl FnMut(&mut Stepper) -> Result<Stepped, Word>,
     ) -> Result<Vec<Figure>, Word> {
         let store = ports.record_store.clone();
         let records = &*store;
@@ -380,7 +439,7 @@ mod workloads {
         let (end, mut unread) = (PassKind::Ended(EndCause::Finished), false);
         let mut taken = cursor(records)?.position;
         while finished < ARRIVALS && idle < STALL {
-            let stepped = stepper.step();
+            let stepped = step(&mut stepper)?;
             let finish = matches!(&stepped, Stepped::Passed(pass) if pass.did == end);
             finished += usize::from(finish);
             let at = cursor(records)?.position;
@@ -460,6 +519,47 @@ mod workloads {
         use std::os::unix::fs::MetadataExt;
 
         use crate::stores::Scratch;
+
+        #[test]
+        fn a_device_that_ends_after_the_worker_id_fails_the_load() {
+            use super::{Load, Word, cursor, line, open_on_host, removed, steps_from};
+
+            let binary = std::env::current_exe().expect("the test binary");
+            let case = Scratch::new(binary.parent().unwrap(), "load-worker-draw").unwrap();
+            let (run, opened) = open_on_host(case.path()).unwrap();
+            let compartment = cursor(&*opened.records).unwrap().compartment;
+            let result = steps_from(&opened, std::io::Cursor::new([0; 31]));
+            assert_eq!(result, Err(Word::Workload));
+            assert_eq!(
+                line(Load::Concurrent, &result),
+                r#"{"v":1,"load":"concurrent","figures":{},"error":"workload"}"#
+            );
+            drop(opened);
+            removed(&run, compartment).unwrap();
+            case.remove(&[], &[case.path().to_owned()]).unwrap();
+        }
+
+        #[test]
+        fn a_short_setup_draw_returns_workload_and_keeps_the_private_directory() {
+            use super::{Load, Word, host_clock, line, set_up_from, within};
+
+            let binary = std::env::current_exe().expect("the test binary");
+            let case = Scratch::new(binary.parent().unwrap(), "load-short-draw").unwrap();
+            let mut kept = None;
+            let result = within(case.path(), |dir| {
+                kept = Some(dir.to_owned());
+                set_up_from(dir, &host_clock(), std::io::Cursor::new([0; 31]))?;
+                Ok(Vec::new())
+            });
+            assert_eq!(result, Err(Word::Workload));
+            assert_eq!(
+                line(Load::Concurrent, &result),
+                r#"{"v":1,"load":"concurrent","figures":{},"error":"workload"}"#
+            );
+            let kept = kept.unwrap();
+            assert_eq!(fs::symlink_metadata(&kept).unwrap().mode() & 0o7777, 0o700);
+            case.remove(&[], &[kept, case.path().to_owned()]).unwrap();
+        }
 
         #[test]
         fn a_name_that_stands_is_refused_and_keeps_its_entry() {
