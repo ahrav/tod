@@ -259,3 +259,127 @@ fn a_create_that_the_volume_refuses_leaves_a_root_that_no_start_admits() {
     }
     assert!(refused > 0, "no create met the full volume");
 }
+
+impl Case {
+    fn puts(&self, store: &str, count: &str, fill: Option<Fill>) -> bool {
+        let mut command = Command::new(EXE);
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with("SYNCFAULT_") || name.starts_with("ORDER_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .args(["pass", "puts", store])
+            .arg(self.dir.join("world"))
+            .arg(self.dir.join("puts"))
+            .arg(count)
+            .env("LD_PRELOAD", library())
+            .env("SYNCFAULT_SHADOW", self.dir.join("shadow"))
+            .env("SYNCFAULT_STEP", self.dir.join("step"))
+            .env("SYNCFAULT_KERNEL", "skip")
+            .env("SYNCFAULT_NAMES", "journal")
+            .env("SYNCFAULT_DATA", "drop")
+            .env("SYNCFAULT_FAIL", "0")
+            .env("SYNCFAULT_NOTE", self.dir.join("puts"));
+        if let Some(fill) = fill {
+            command
+                .env("SYNCFAULT_FULL", fill.call.to_string())
+                .env("SYNCFAULT_FULL_SHAPE", fill.shape);
+            if let Some(file) = fill.file {
+                command.env("SYNCFAULT_FULL_FILE", file);
+            }
+        }
+        command.status().expect("start the puts").success()
+    }
+
+    fn present(&self, store: &str, dir: &Path) -> String {
+        let mut command = Command::new(EXE);
+        command
+            .args(["pass", "check", store])
+            .arg(dir)
+            .arg(self.dir.join("puts"));
+        output(&mut command)
+    }
+
+    fn behind_the_refused_write(&self) -> String {
+        let log = self.text("puts");
+        let mut lines = log.lines().skip_while(|line| !line.starts_with("F\t"));
+        let refused = lines.next().unwrap_or("no refused write").to_owned();
+        let answer = lines.find(|line| !line.starts_with("F\t")).unwrap_or("");
+        format!("{refused} => {answer}")
+    }
+}
+
+fn a_main_file_write_is_refused(store: &str, call: usize) -> Case {
+    let case = Case::new();
+    assert!(case.puts(store, "40", None), "the first process puts");
+    let fill = Fill {
+        call,
+        shape: "once",
+        file: Some(".db"),
+    };
+    case.puts(store, "900", Some(fill));
+    let seen = case.behind_the_refused_write();
+    assert!(seen.starts_with("F\t"), "refused call {call}: {seen}");
+    case
+}
+
+fn the_call_answers_an_error(store: &str, calls: &[usize]) {
+    for &call in calls {
+        let case = a_main_file_write_is_refused(store, call);
+        let seen = case.behind_the_refused_write();
+        assert!(
+            !seen.ends_with("\tOK"),
+            "a put answered Ok behind refused write {call} of the store's file: {seen}"
+        );
+    }
+}
+
+fn every_put_is_read(store: &str, calls: &[usize]) {
+    for &call in calls {
+        let case = a_main_file_write_is_refused(store, call);
+        let image = case.image();
+        let held = case.present(store, &image);
+        assert!(
+            held.contains("\tabsent=0"),
+            "the image a power loss leaves behind refused write {call}: {held}"
+        );
+        assert!(
+            case.puts(store, "20", None),
+            "with room back the process behind refused write {call} puts"
+        );
+        let held = case.present(store, &case.dir.join("world"));
+        assert!(
+            held.contains("\tabsent=0"),
+            "the live files behind refused write {call}: {held}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "fails on main at 0d4e5127: a commit answers Ok behind a refused write of the engine's automatic checkpoint"]
+fn the_record_store_answers_a_refused_write_of_its_file_with_an_error() {
+    the_call_answers_an_error("records", &[1, 9, 17, 25, 33]);
+}
+
+#[test]
+fn every_commit_is_read_behind_a_refused_write_of_the_record_stores_file() {
+    every_put_is_read("records", &[1, 17, 33]);
+}
+
+#[test]
+#[ignore = "fails on main at 0d4e5127: a put answers Ok behind a refused write of the engine's automatic checkpoint"]
+fn the_blob_store_answers_a_refused_write_of_a_compartments_file_with_an_error() {
+    the_call_answers_an_error("blobs", &[40, 80, 120, 149]);
+}
+
+#[test]
+fn the_blob_stores_first_use_step_answers_a_refused_write_with_an_error() {
+    the_call_answers_an_error("blobs", &[1, 10, 20]);
+}
+
+#[test]
+fn every_payload_is_read_behind_a_refused_write_of_a_compartments_file() {
+    every_put_is_read("blobs", &[5, 40, 120]);
+}
