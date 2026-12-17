@@ -18,9 +18,10 @@ The step reads the log's entry by its name with no link followed and refuses an 
 or has a second hard link, at "find the spool's log as a regular file" with code 0, as the open's three earlier
 reads of that entry answer; this read is the last one ahead of the standard library's open, which follows a
 link. Where no entry stands at the step, the step refuses at the same step with code 0 where an entry stood ahead
-of the kept connection's first read, and otherwise ends with no statement, no lock of the engine and no sync, as
+of the kept connection's first read or the open's check read the log with bytes, and otherwise, where a first
+handle's open found no entry ahead of that read, it ends with no statement, no lock of the engine and no sync, as
 the earlier reads admit an absent log: a file that the engine keeps in its rollback journal mode has no log, and
-its open runs no step, as it ran none before this change. It opens the log read-only by its name, reads at most
+its open makes the step's two metadata reads and no more. It opens the log read-only by its name, reads at most
 one byte at offset 0 through that descriptor and decides by that read. Beside a byte it runs one truncating
 checkpoint, `PRAGMA main.wal_checkpoint(TRUNCATE)`, through the spool's checkpoint function in its patient form,
 and where that function answers complete it syncs the log through the same descriptor, which makes the
@@ -30,8 +31,10 @@ bytes does not show that its truncation is durable; where that read made the ent
 statement, no lock of the engine and no sync. An open under the shared lock ends the step the same way beside no
 byte, also where a log that its check read with bytes was emptied before the step, since it syncs no entry of 0
 bytes (limit 3). The loss that the sync of an empty entry closes needs three faults: an earlier failed sync that
-left frames of the log unwritten, an open that was killed between its step's truncation and its sync, and a
-power loss ahead of the log's next sync, behind which the old log stands again in front of a newer file.
+left frames of the log unwritten, an open whose step truncated the log and ended ahead of a passing sync of the
+emptied log (killed there, or refused there by a failed sync of that log or by a busy timeout that cannot be set
+or read back behind the truncation), and a power loss ahead of the log's next sync, behind which the old log
+stands again in front of a newer file.
 
 The read of one byte through the descriptor stands in place of a metadata read of the log's length, by the lead's
 ruling for this lane, which carries ruling 14 of cycle 38 for the steps of the three stores. On XFS a buffered
@@ -44,17 +47,22 @@ bytes that this open's first read made ends the step" and "its branch under the 
 where the log holds bytes behind the kept connection's first read" (Scope item 1), and "A first handle's open
 makes two metadata reads more beside an absent log" (Scope item 4). The step reads the entry by its name for its
 kind and its links, as Scope item 1 has it, and decides that the log holds no bytes by the read of one byte, so a
-first handle's open makes two metadata reads, one open and one read of one byte more beside an absent log. The open
-under the shared lock keeps the check's own metadata read of the length, read before the kept connection opens,
-and adds no read: it owes the step where its check passed beside a log that held bytes, since that pass is what
+first handle's open beside an absent log makes two metadata reads, one open and one read of one byte more where
+its kept connection's first read makes the log, and the two metadata reads alone where the log stays absent. The
+open under the shared lock keeps the check's own metadata read of the length, read before the kept connection
+opens, and adds no read: it owes the step where its check passed beside a log that held bytes, since that pass is
+what
 shows that no engine connection held the file.
 
 The step stands behind the kept connection's own check of the file, the registration of its size function, the
 setting of `synchronous=FULL` and the directory's sync, and ahead of the lock's change to shared, for three
 reasons. Behind the checks, a spool that the checks refuse keeps its file's and its log's bytes, as the landed
-entries have it. Behind the directory's sync, an open that the sync refuses has changed neither the file nor the
-log, as `67-a-failed-directory-sync-takes-away-the-empty-log-that-open-m.md` states in lines 12 to 14 and its
-landed case holds; the step makes and removes no name, so the directory's sync covers nothing of it. Ahead of the
+entries have it. Behind the directory's sync, an open that the sync refuses has run no step, and it leaves a file
+and a log that holds frames as it found them, as
+`67-a-failed-directory-sync-takes-away-the-empty-log-that-open-m.md` states in lines 12 to 14 and its landed case
+holds; where the log holds no bytes, that entry lets the refused open's close remove it and, in a join, fold a
+peer's later commit into the file. The step makes and removes no name, so the directory's sync covers nothing of
+it. Ahead of the
 lock's change and of the handle's return, no read, append or acknowledgement is answered before it, and under the
 exclusive lock no other handle of the spool exists while it runs. The step runs while the close checkpoint is
 held, so a refused open closes with the log as the step left it, and it keeps the connection's settings as the
@@ -97,31 +105,39 @@ log" with the system's code; a busy timeout that cannot be read or set back arou
 busy timeout"; and a failed read of the log's entry at "read the spool's metadata" with the system's code. The
 copy needs room on the volume for the file's growth: on a full volume the checkpoint answers the engine's code
 at "empty the spool's log", the log keeps its bytes, and the next open whose check passes runs the step again
-once room exists.
+once room exists. An open can also refuse earlier, at the kept connection's check, where the log's index needs
+room on the volume that it cannot get, as on the base.
 
-What changes for a caller. An open that runs the step beside a log that holds bytes copies the frames that the
-file lacks, truncates the log and syncs it before it returns. It pays that copy, about the 1,000 frames of the
-handle's own threshold where each threshold checkpoint completed and up to the spool's frame bound where readers
-held them back, and up to three syncs beyond the landed ones: the engine's of the log and of the file where the
-recovered log holds a committed frame that the file lacks, and the step's of the emptied log. Where the
+What changes for a caller. An open that runs the step beside a log that holds bytes copies into the file the
+newest frame of each page that the recovered log's committed frames hold, whether or not the file holds that page
+already, since the rebuilt index starts the copied count at 0, truncates the log and syncs it before it returns.
+The handle's threshold of 1,000 frames is the length that a write checks ahead of itself, so the recovered log
+holds that threshold and the frames of the last write where each threshold checkpoint completed, more where one
+large commit passed it or a reader or writer held a threshold checkpoint back, and at most the spool's frame
+bound. The open pays that copy and up to three syncs beyond the landed ones: the engine's of the log and of the
+file where the recovered log holds a committed frame, and the step's of the emptied log. Where the
 recovered log holds a committed frame, the checkpoint syncs the engine's log, and the engine's one unchecked
-sync of the directory, which it makes with a connection's first sync of a log it opened, moves from the handle's
-first commit into that open, behind the spool's own checked sync; beside a log that holds no committed frame it
-stays with the first write's sync of the log's new header. The first write behind a step that emptied the log,
-an append or an acknowledgement that moves a cursor, writes a new header of the log and syncs it ahead of its
-frames, on the engine's default Unix file methods at `synchronous=FULL`: one sync more than that write makes
-beside a recovered log that it extends.
+attempt to sync the directory, which follows the first sync of a log that a connection opened, moves from the
+handle's first commit into that open, behind the spool's own checked sync; beside a log that holds no committed
+frame it stays with the first write's sync of the log's new header. The first write behind a step that emptied
+the log, an append or an acknowledgement that moves a cursor, writes a new header of the log and syncs it ahead of
+its frames, on the workspace's Linux build of the engine's default Unix file methods, whose files lack the
+sequential capability, at `synchronous=FULL`: one sync more than that write makes beside a recovered log that it
+extends.
 `open` has two new answers, `Failed` at "empty the spool's log" with code 5 for a busy step or with another
 engine code, and `Failed` at "sync the spool's log" with the system's code. A first handle's open can wait up to
 the kept connection's busy timeout at the step's checkpoint and then pays the copy, the truncation and the
-syncs, which no timeout bounds, while it holds `spool.lock` and the directory's lock exclusively; an open under
-the shared lock that runs the step holds `spool.lock` and the directory's lock shared for that time. Another
-opener waits at `spool.lock` and gives up after its own 5 seconds. Behind such an open the log starts at no
-bytes, so a reader that begins behind the open pins no frame of an earlier writer. `create`, and an
-open whose check answered busy, make the calls, take the locks and run the syncs that they made before. An open
-under the shared lock whose check passed beside a log of no bytes makes no call more. A first handle's open makes
-two metadata reads, one open and one read of one byte of the log more beside an absent log, and beside an empty
-entry that stood before it the same and one sync of that entry.
+syncs, which no timeout bounds. With a usable lock file both opens that run the step hold `spool.lock`
+exclusively for that time, a first handle's open with the directory's lock exclusive and an open under the shared
+lock with it shared, and another opener waits at `spool.lock` and gives up after its own 5 seconds; without a
+usable lock file a first handle holds the directory's lock alone, exclusively, and another opener waits there.
+Behind such an open the log starts at no bytes, so a reader that begins behind the open pins no frame of an
+earlier writer. `create`, and an open whose check answered busy, make the calls, take the locks and run the syncs
+that they made before. An open under the shared lock whose check passed beside a log of no bytes makes no call
+more. A first handle's open beside an absent log makes two metadata reads, one open and one read of one byte of
+the log more where its kept connection's first read makes the log, and the two metadata reads alone where the log
+stays absent, as in the rollback journal mode; beside an empty entry that stood before it, it makes the same two
+reads, the open and the read, and one sync of that entry.
 
 Two landed cases are edited. Each planted a delivery's commit in the log ahead of the open, so that a reader that
 starts behind the open pins a frame and holds back the truncating checkpoint of a write that finds the log full;
@@ -172,16 +188,16 @@ What stays.
    sync: below the threshold the landed build's exposure opens at that close and lasts until a later open's
    directory sync, and the step is worse beside a handle that never closes cleanly.
 2. **A live handle that dies beside a joining open.** A joining open runs no step, and neither does an open under
-   the shared lock whose check passed beside a log of no bytes. Where the live handle's
-   connection ends without a clean close (its process killed, or its close checkpoint failed under a lasting
-   sync fault) inside a commit between such an open's check, or its check's read of the log's length, and its
-   first read of the file, the open's connection is the first on the file and rebuilds the index with that commit
-   in it, as it does for an index rebuilt while handles live, by a writer killed inside its write of the index's
-   header.
+   the shared lock whose check passed beside a log of no bytes. Where the live handle's connection is the last on
+   the file's index and ends without a clean close (its process killed, or its close checkpoint failed under a
+   lasting sync fault) between such an open's check, or its check's read of the log's length, and its first read
+   of the file, behind a commit whose frames it wrote in full and whose sync had not passed, the open's connection
+   is the first on the file and rebuilds the index with that commit in it, as it does for an index rebuilt while
+   other connections live, by a writer killed inside its write of the index's header.
 3. **An empty entry under the shared lock.** An open under the shared lock syncs no entry of 0 bytes. Where a step
-   under the shared lock was killed between its truncation and its sync and the other holder of that lock still
-   holds it, the next open returns a handle in front of a truncation that no sync of an open covers; under the
-   exclusive lock the next open syncs the entry.
+   under the shared lock was killed or refused between its truncation and a passing sync of the emptied log and
+   the other holder of that lock still holds it, the next open returns a handle in front of a truncation that no
+   sync of an open covers; under the exclusive lock the next open syncs the entry.
 4. **Another SQLite client.** The crate's contract shuts out a client that is no spool handle. Beside an absent or
    empty log the check takes no lock of the engine, so such a client is not seen there, and a commit it makes at a
    lower sync level, or frames it leaves, stand outside what the step establishes.
@@ -198,12 +214,12 @@ What stays.
 7. **The open by name.** The step reads the log's entry and then opens the log by its name, in two acts, so an
    entry replaced between them reaches the open. The landed precondition rules that out: this crate's handles
    alone make or replace entries in the spool's directory.
-8. **A failed sync of the log.** The open answers `Failed` at "sync the spool's log" and returns no handle. A later
-   open of a first handle finds an entry of 0 bytes and issues another sync of it, through a new descriptor,
-   before it returns one. That this sync's pass makes the truncation durable rests on a premise beyond limit 6:
-   that the file system, behind a failed sync, keeps the log's change of size for a later sync to write, or stops,
-   so that the later sync fails too. No case observes that premise, and limit 1 stands until such a sync passes;
-   under the shared lock limit 3 holds.
+8. **A failed sync of the log.** The open answers `Failed` at "sync the spool's log" and returns no handle, and a
+   later open of a first handle that finds an entry of 0 bytes issues another sync of it through a new descriptor
+   before it returns one (under the shared lock limit 3 holds). That this sync's pass makes the truncation
+   durable, here and behind a failed truncation that left the entry at 0 bytes, rests on a premise beyond limit 6
+   that no case observes, that the file system behind a failed sync or truncation keeps the change of size for a
+   later sync to write or stops, so that the later sync fails too; limit 1 stands until such a sync passes.
 9. **A later cycle's write of the log.** A later cycle of the stores has the spool's first open write the log again
    and sync it ahead of its checkpoint, by the decision panel's ruling of 16 December on an outside seat's
    finding; this ticket builds the step without it, and a finding on a power loss inside the step's copy is that
@@ -219,9 +235,10 @@ The landed sentences that this entry narrows, at commit `1ef15d9`, keep their by
   refused file keeps its bytes and the frames of a log that a killed writer left."; and
   `67-the-kept-connection-checks-the-file-again.md` 8 to 9: "the held checkpoint leaves a refused file's log as
   it found it". Both hold for a file that the checks refuse. An open that is refused at the step keeps the log's
-  frames where the checkpoint copied none; beside a reader at the log's end it has copied them into the file, an
-  engine error behind the copy can have written the file, and a failed sync of the emptied log has truncated the
-  log.
+  frames where the checkpoint copied none, as behind a denied statement or a busy-timeout read that fails ahead of
+  it; beside a reader at the log's end it has copied them into the file, an engine error behind the copy can have
+  written the file, and a failed sync of the emptied log, or a busy timeout that cannot be set or read back behind
+  a complete truncation, leaves the log truncated.
 - `67-a-failed-directory-sync-takes-away-the-empty-log-that-open-m.md` 20 to 22: "A first open keeps the
   directory's lock exclusive from its check through the kept connection's first read, which makes the log, and
   through the checked sync, and `adopt` turns the lock shared only once that sync has passed". It keeps the lock

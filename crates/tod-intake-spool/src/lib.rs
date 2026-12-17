@@ -441,7 +441,7 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok((base, _)) if exclusive => {
                         let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
-                        let owed = if stood { Owed::Stood } else { Owed::Bytes };
+                        let owed = if stood { Owed::Stood } else { Owed::Made };
                         let kept = kept(&connect, &path)?;
                         return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);
                     }
@@ -551,6 +551,11 @@ impl IntakeSpool {
                 let started = std::time::Instant::now();
                 until(|| started.elapsed(), || live.try_lock_shared())?;
             }
+        } else if !matches!(owed, Owed::Nothing) {
+            return Err(OpenError::Failed {
+                step: LIVE,
+                code: 0,
+            });
         }
         connection
             .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
@@ -1029,6 +1034,7 @@ enum Checkpoint {
 
 enum Owed {
     Nothing,
+    Made,
     Bytes,
     Stood,
 }
@@ -1075,15 +1081,16 @@ fn empty_log(
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     use std::os::unix::fs::FileExt;
-    let stood = match owed {
+    let (absent, stood) = match owed {
         Owed::Nothing => return Ok(()),
-        Owed::Bytes => false,
-        Owed::Stood => true,
+        Owed::Made => (true, false),
+        Owed::Bytes => (false, false),
+        Owed::Stood => (false, true),
     };
     let name = sidecar(path, "-wal");
-    match (optional_metadata(&name)?, stood) {
+    match (optional_metadata(&name)?, absent) {
         (Some(log), _) if log.is_file() && !has_second_link(&log) => {}
-        (None, false) => return Ok(()),
+        (None, true) => return Ok(()),
         _ => return Err(OpenError::Failed { step: LOG, code: 0 }),
     }
     let log = File::open(&name).map_err(OpenError::io(LOG_SYNC))?;
