@@ -1,8 +1,10 @@
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use rusqlite::{Connection, OpenFlags};
 use tod_core::ports::record_store::RecordStore;
 
 use super::super::super::{clock, remove};
@@ -25,7 +27,19 @@ fn mode(path: &Path) -> u32 {
 }
 
 fn set_mode(path: &Path, bits: u32) {
-    fs::set_permissions(path, fs::Permissions::from_mode(bits)).expect("set the index's mode");
+    fs::set_permissions(path, fs::Permissions::from_mode(bits)).expect("set the mode");
+}
+
+fn absent(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == ErrorKind::NotFound => true,
+        Err(error) => panic!("read the entry {}: {error}", path.display()),
+    }
+}
+
+fn file_of(found: &fs::Metadata) -> (u64, u64) {
+    (found.dev(), found.ino())
 }
 
 fn planted(name: &str, bits: u32) -> PathBuf {
@@ -39,64 +53,125 @@ fn planted(name: &str, bits: u32) -> PathBuf {
     dir
 }
 
+fn entered(dir: &Path) -> (Result<SqliteStore, OpenError>, Option<(u64, u32)>) {
+    let seen = Cell::new(None);
+    let at = index(dir);
+    let opened = SqliteStore::enter(
+        dir,
+        clock(),
+        &|path: &Path| {
+            let found = fs::symlink_metadata(&at).expect("read the index");
+            seen.set(Some((found.len(), found.permissions().mode() & 0o777)));
+            File::open(path)
+        },
+        &File::sync_all,
+    );
+    (opened, seen.get())
+}
+
+fn reader(dir: &Path) -> Connection {
+    let uri = format!("file:{}?readonly_shm=1", dir.join(FILE_NAME).display());
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let reader = Connection::open_with_flags(uri, flags).expect("open the reader");
+    let read: i64 = reader
+        .query_row("SELECT count(*) FROM record", [], |row| row.get(0))
+        .expect("read through the reader");
+    assert!(read > 0, "the reader reads the records");
+    reader
+}
+
 #[test]
 fn open_sets_0600_on_an_empty_index_at_a_masked_mode_and_every_record_reads() {
     for bits in [0o400, 0o200, 0o000] {
-        let dir = planted("masked-index", bits);
-        let found = fs::symlink_metadata(index(&dir)).expect("read the planted index");
-        let store = SqliteStore::open(&dir, clock()).expect("open beside the masked index");
+        let dir = planted("masked-index", 0o600);
+        let pin = File::open(index(&dir)).expect("hold the index's file");
+        set_mode(&index(&dir), bits);
+        let found = pin.metadata().expect("read the planted index");
+        let (store, seen) = entered(&dir);
+        let store = store.expect("open beside the masked index");
+        assert_eq!(
+            seen,
+            Some((0, 0o600)),
+            "{bits:03o}: the index ahead of the engine"
+        );
         assert!(
             holds(&store, 1) && holds(&store, 2),
             "{bits:03o}: every record reads"
         );
         assert!(store.fault().is_none(), "{bits:03o}: no fault stands");
-        assert_eq!(mode(&index(&dir)), 0o600, "{bits:03o}: the index at 0600");
         let after = fs::symlink_metadata(index(&dir)).expect("read the index");
+        let held = (file_of(&after), after.permissions().mode() & 0o777);
         assert_eq!(
-            after.ino(),
-            found.ino(),
-            "{bits:03o}: the index keeps its file"
+            held,
+            (file_of(&found), 0o600),
+            "{bits:03o}: the same index at 0600"
         );
         store.commit(put(3)).expect("one more commit");
         assert!(holds(&store, 3), "{bits:03o}: the new record reads");
         drop(store);
+        drop(pin);
         remove(&dir);
     }
 }
 
 #[test]
-fn open_sets_0600_on_an_empty_index_beside_no_log_and_the_handle_writes() {
-    for bits in [0o400, 0o200, 0o000] {
-        let dir = closed_store("masked-index-no-log");
-        File::create_new(index(&dir)).expect("make an empty index");
-        set_mode(&index(&dir), bits);
-        assert!(!log(&dir).exists(), "{bits:03o}: no log stands");
-        let store = SqliteStore::open(&dir, clock()).expect("open beside the masked index");
-        assert_eq!(mode(&index(&dir)), 0o600, "{bits:03o}: the index at 0600");
-        store.commit(put(2)).expect("a commit through the handle");
-        assert!(
-            holds(&store, 1) && holds(&store, 2),
-            "{bits:03o}: every record reads"
-        );
-        assert!(store.fault().is_none(), "{bits:03o}: no fault stands");
-        drop(store);
-        remove(&dir);
+fn open_sets_0600_on_an_empty_index_beside_no_log_or_an_empty_log_and_the_handle_writes() {
+    for log_stands in [false, true] {
+        for bits in [0o400, 0o200, 0o000] {
+            let row = format!("{bits:03o}, a log standing: {log_stands}");
+            let dir = closed_store("masked-index-no-log");
+            if log_stands {
+                File::create_new(log(&dir)).expect("make an empty log");
+                set_mode(&log(&dir), 0o600);
+            }
+            let pin = File::create_new(index(&dir)).expect("make an empty index");
+            set_mode(&index(&dir), bits);
+            let found = pin.metadata().expect("read the planted index");
+            let length = (!absent(&log(&dir))).then(|| mode_and_len(&log(&dir)).1);
+            assert_eq!(
+                length,
+                log_stands.then_some(0),
+                "{row}: the log ahead of the open"
+            );
+            let (store, seen) = entered(&dir);
+            let store = store.expect("open beside the masked index");
+            assert_eq!(
+                seen,
+                Some((0, 0o600)),
+                "{row}: the index ahead of the engine"
+            );
+            let after = fs::symlink_metadata(index(&dir)).expect("read the index");
+            let held = (file_of(&after), after.permissions().mode() & 0o777);
+            assert_eq!(
+                held,
+                (file_of(&found), 0o600),
+                "{row}: the same index at 0600"
+            );
+            store.commit(put(2)).expect("a commit through the handle");
+            assert!(
+                holds(&store, 1) && holds(&store, 2),
+                "{row}: every record reads"
+            );
+            assert!(store.fault().is_none(), "{row}: no fault stands");
+            drop(store);
+            drop(pin);
+            remove(&dir);
+        }
     }
 }
 
+fn mode_and_len(path: &Path) -> (u32, u64) {
+    let found = fs::symlink_metadata(path).expect("read the entry");
+    (found.permissions().mode() & 0o777, found.len())
+}
+
 #[test]
-fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_fails_until_the_reader_closes() {
+fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_and_a_log_with_bytes_fails_until_it_closes()
+ {
     let dir = planted("same-process-reader", 0o400);
-    if OpenOptions::new().write(true).open(index(&dir)).is_ok() {
-        eprintln!("unexercised: this runner opens the index at 0400 for writing");
-        remove(&dir);
-        return;
-    }
-    let reader = super::connect(&dir);
-    let read: i64 = reader
-        .query_row("SELECT count(*) FROM record", [], |row| row.get(0))
-        .expect("read through the log");
-    assert_eq!(read, 2, "the reader reads both records");
+    let held = reader(&dir);
     set_mode(&index(&dir), 0o400);
     let before = bytes(&dir);
     let opened = SqliteStore::open(&dir, clock()).map(drop);
@@ -108,9 +183,51 @@ fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_fails_until_the
     assert_eq!(opened, Err(refused), "beside the reader's read-only index");
     assert_eq!(mode(&index(&dir)), 0o600, "the repair set the index's mode");
     assert_eq!(bytes(&dir), before, "the log keeps its bytes");
-    drop(reader);
+    drop(held);
     let store = SqliteStore::open(&dir, clock()).expect("open once the reader closed");
     assert!(holds(&store, 1) && holds(&store, 2), "every record reads");
+    store.commit(put(3)).expect("one more commit");
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_and_an_empty_log_gives_a_handle_that_cannot_commit()
+ {
+    let dir = closed_store("same-process-reader-empty-log");
+    File::create_new(index(&dir)).expect("make an empty index");
+    set_mode(&index(&dir), 0o400);
+    let held = reader(&dir);
+    assert_eq!(mode_and_len(&log(&dir)).1, 0, "the reader's log is empty");
+    set_mode(&index(&dir), 0o400);
+    let store = SqliteStore::open(&dir, clock()).expect("open beside the reader");
+    assert_eq!(mode(&index(&dir)), 0o600, "the repair set the index's mode");
+    assert!(store.fault().is_none(), "no fault stands behind the open");
+    assert!(store.commit(put(2)).is_err(), "the first commit fails");
+    assert!(store.fault().is_some(), "the failed commit leaves a fault");
+    drop(store);
+    drop(held);
+    let store = SqliteStore::open(&dir, clock()).expect("open once both closed");
+    store.commit(put(2)).expect("a commit behind the reopen");
+    assert!(holds(&store, 1) && holds(&store, 2), "every record reads");
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn open_beside_a_main_file_at_0700_repairs_an_empty_index_and_the_engine_sets_the_main_file_s_mode()
+{
+    let dir = planted("main-file-at-0700", 0o400);
+    set_mode(&dir.join(FILE_NAME), 0o700);
+    let (store, seen) = entered(&dir);
+    let store = store.expect("open beside a main file at 0700");
+    assert_eq!(seen, Some((0, 0o600)), "the index ahead of the engine");
+    assert!(holds(&store, 1) && holds(&store, 2), "every record reads");
+    assert_eq!(
+        mode(&index(&dir)),
+        0o700,
+        "the engine's attach sets the main file's mode"
+    );
     store.commit(put(3)).expect("one more commit");
     drop(store);
     remove(&dir);
@@ -128,7 +245,7 @@ fn open_keeps_the_landed_answers_for_an_index_with_bytes_and_a_linked_empty_inde
     let opened = SqliteStore::open(&dir, clock()).map(drop);
     assert_eq!(opened, Err(REFUSED), "an index with bytes at 0400");
     let after = fs::symlink_metadata(&at).expect("read the index again");
-    assert_eq!(after.ino(), found.ino(), "the index keeps its file");
+    assert_eq!(file_of(&after), file_of(&found), "the index keeps its file");
     assert_eq!(mode(&at), 0o400, "the index keeps its mode");
     assert_eq!(
         fs::read(&at).expect("read the index"),
@@ -144,8 +261,8 @@ fn open_keeps_the_landed_answers_for_an_index_with_bytes_and_a_linked_empty_inde
     );
     let after = fs::symlink_metadata(&at).expect("read the index behind the open");
     assert_eq!(
-        (after.ino(), mode(&at)),
-        (found.ino(), 0o700),
+        (file_of(&after), mode(&at)),
+        (file_of(&found), 0o700),
         "an index with bytes at 0700 keeps its file and its mode"
     );
     drop(store);
@@ -168,6 +285,23 @@ fn open_keeps_the_landed_answers_for_an_index_with_bytes_and_a_linked_empty_inde
         "beside a linked index the log keeps its bytes"
     );
     remove(&dir);
+
+    let dir = planted("protected-log", 0o400);
+    set_mode(&log(&dir), 0o400);
+    let before = bytes(&dir);
+    let opened = SqliteStore::open(&dir, clock()).map(drop);
+    assert_eq!(opened, Err(REFUSED), "a log without the owner's write bit");
+    assert_eq!(
+        mode_and_len(&index(&dir)),
+        (0o400, 0),
+        "beside a refused log the empty index keeps its mode"
+    );
+    assert_eq!(
+        bytes(&dir),
+        before,
+        "beside a refused log the log keeps its bytes"
+    );
+    remove(&dir);
 }
 
 #[test]
@@ -180,20 +314,21 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
     assert_eq!(owner_only(&at, &found), Ok(()), "an empty index at 0000");
     let after = fs::symlink_metadata(&at).expect("read the repaired index");
     assert_eq!(
-        (after.dev(), after.ino(), after.nlink(), after.len()),
-        (found.dev(), found.ino(), 1, 0),
+        (file_of(&after), after.nlink(), after.len()),
+        (file_of(&found), 1, 0),
         "the repair keeps the same file, with one link and no bytes"
     );
     assert_eq!(mode(&at), 0o600, "the index at 0600");
     drop(pinned);
     fs::remove_file(&at).expect("remove the index");
     assert_eq!(owner_only(&at, &found), Ok(()), "a vanished name passes");
-    assert!(!at.exists(), "the vanished name stays absent");
+    assert!(absent(&at), "the vanished name stays absent");
 
     let mut grown = File::create_new(&at).expect("make an empty index");
     set_mode(&at, 0o400);
     let found = fs::symlink_metadata(&at).expect("the first read");
     grown.write_all(b"index").expect("give the index bytes");
+    drop(grown);
     for (bits, answer) in [(0o600, Ok(())), (0o400, Err(REFUSED))] {
         set_mode(&at, bits);
         assert_eq!(owner_only(&at, &found), answer, "bytes at {bits:03o}");
@@ -204,27 +339,37 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
 
     let other = dir.with_file_name("other");
     for (bits, second) in [(0o400, "second"), (0o600, "second-0600")] {
+        fs::remove_file(&at).expect("remove the row's index");
+        File::create_new(&at).expect("make an empty index");
+        set_mode(&at, 0o400);
+        let original = fs::symlink_metadata(&at).expect("the first read");
         File::create_new(&other).expect("make another file");
         set_mode(&other, bits);
         fs::rename(&other, &at).expect("replace the index");
         let replaced = fs::symlink_metadata(&at).expect("read the replaced index");
-        assert_ne!(replaced.ino(), found.ino(), "another file at the name");
+        assert_ne!(
+            file_of(&replaced),
+            file_of(&original),
+            "another file at the name"
+        );
         assert_eq!(
-            owner_only(&at, &found),
+            owner_only(&at, &original),
             Err(REFUSED),
             "a replaced file at {bits:03o}"
         );
         assert_eq!(mode(&at), bits, "the replaced file keeps its mode");
 
+        set_mode(&at, 0o400);
+        let single = fs::symlink_metadata(&at).expect("the first read of one link");
         fs::hard_link(&at, dir.with_file_name(second)).expect("link the index");
         plant(&dir, second);
+        set_mode(&at, bits);
         assert_eq!(
-            owner_only(&at, &replaced),
+            owner_only(&at, &single),
             Err(REFUSED),
             "a second link at {bits:03o}"
         );
         assert_eq!(mode(&at), bits, "the linked index keeps its mode");
     }
-    drop(grown);
     remove(&dir);
 }

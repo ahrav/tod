@@ -9,12 +9,14 @@ of mode only where the file system writes its log, as `225-the-compiled-in-engin
 states. On a file system that logs both changes with the inode and replays its log in order, the ground that this
 entry takes for XFS from the entry of #225 and assumes for every other file system, a power loss in a process of the
 main file's owner leaves one state that the owner's engine cannot use: an empty index at a masked mode, a mode whose
-low nine bits are not 0600, beside a log whose commits survive. The exposure ends at the first sync of the log that
-follows a change of the log's length: that sync forces the file system's log, which holds the engine's change of
-mode ahead of it. So the state stands beside commits that reached storage before the engine made the index, as in a
-log that an earlier connection left. No committed byte is lost, and on the base the spool's open failed: at 0400 the
-engine opened the index read-only and the step of #278 answered `Failed` at `empty the spool's log` with the
-engine's code 8, and at 0200 and 0000 the engine could not open the index.
+low nine bits are not 0600, beside a log whose commits survive. On XFS, by the entry of #225, the exposure ends no
+later than a successful sync of the log that forces a change of the log's length made after the engine's change of
+mode, since that sync forces the file system's log through the change of mode; an earlier write of the file system's
+log ends it sooner, and of another file system this entry assumes nothing about when it ends. Beside the masked
+index can stand commits that reached storage before the engine made the index, as in a log that an earlier
+connection left, and commits that overwrite the log inside its length. No committed byte is lost, and on the base
+the spool's open failed: at 0400 the engine opened the index read-only and the step of #278 answered `Failed` at
+`empty the spool's log` with the engine's code 8, and at 0200 and 0000 the engine could not open the index.
 
 ## Two changes of `open`
 
@@ -57,9 +59,10 @@ that holds bytes inside an open that answers `Ok`.
   another mode that `open` admits, such as 0700, the engine's attach sets the empty index to the main file's mode.
 - An index with bytes at a masked mode: as on the base; the index keeps its file and its mode.
 - An empty index at a masked mode with a second link: as on the base, refused as a linked index.
-- An index under another owner, empty at a masked mode: `Failed` at the landed step of the log's entry with the
-  system's error number, from the failed change of mode. Every other index under another owner answers as on the
-  base.
+- An index under another owner, empty at a masked mode: for an opener without the right to change another user's
+  file, `Failed` at the landed step of the log's entry with the system's error number, from the failed change of
+  mode; a root opener changes the mode, as the engine's own attach would. Every other index under another owner
+  answers as on the base.
 - A sound index: as on the base, with one metadata read more.
 - An entry at the index's name that is no regular file: `Failed` at `find the spool's log as a regular file` with
   code 0, where the base passed the entry to the engine.
@@ -87,7 +90,10 @@ The cases stand on the fixture `two_commits` of #278, a spool closed with its cl
 the delivery `a` and the acknowledgement of the delivery before it, and add the plant of the index: the index that
 the writer kept, emptied and set to a mode. Each case whose open reaches the directory's lock first waits, through
 the landed helper `settled`, until no lock of the fixture's handle stands on the directory, since a child that
-another case forks can hold that lock for a moment after the handle's close.
+another case forks can hold that lock for a moment after the handle's close. The case beside no log or an empty log
+stands on a spool that `create` made and closed, with a new empty index; the case of a refused check stands on
+`hot_foreign`, a log whose frame holds another application id; and the second read's cases call the repair's
+function directly on an empty file, through the unit tests' metadata seam.
 
 One landed case is edited, since it pinned the clause that this entry replaces.
 `sound_passes_an_index_of_another_kind_with_two_names` in `src/tests.rs` asserted that the entries' read passes a
@@ -107,6 +113,11 @@ check refused each wording of its doc comment, and the case stands without one.
    specification, ahead of #223, refuses, ahead of the first open of the data directory, a store whose main file
    another user owns and a store directory on a file system other than XFS. A later ticket repairs an index under
    another owner in the three stores together with the log's mode and owner.
+
+   When this entry was written, that ticket had not landed: the service's set-up refused a part of the data
+   directory, among them the record store's and the spool's directories and main files, that another user owns or
+   that has a group or other bit, and it checked no file system's type; a deployment keeps XFS as its condition
+   until that ticket lands.
 2. The log. An empty log at a masked mode keeps every landed answer.
 3. An open of the spool under the shared lock runs no repair: beside an empty index at a masked mode it answers as
    on the base, the engine's error at 0200, until an open of a first handle sets the mode.
@@ -117,7 +128,7 @@ check refused each wording of its doc comment, and the case stands without one.
    copy of its own; a repair that runs there changes nothing for it. The engine shares one handle of the index among
    the connections of a process, so a connection of another process can write the index behind the repair, and a
    connection of the same process can once every connection of that process on the file has closed. The rustdoc of
-   `open` asks the caller to close other clients of the file before it opens the first handle.
+   `create` asks the caller to close other SQLite clients before opening the first handle.
 6. Three acts by name. The two reads follow no link; the change of mode follows one, and resolves the spool
    directory's ancestors again: a link at the name, or a replaced ancestor, between the second read and the change
    would have its target's mode set, where the process may change it (under root, any file). The landed contract of
@@ -131,4 +142,5 @@ check refused each wording of its doc comment, and the case stands without one.
    the change of mode.
 8. The file system. The one state that the repair covers rests on a file system that logs a change of mode and of
    length with the inode and replays its log in order, as the entry of #225 derives for XFS. The ticket that limit 1
-   names makes the service's set-up refuse a store directory on another file system.
+   names makes the service's set-up refuse a store directory on another file system; the note under item 1 gives its
+   state when this entry was written.
