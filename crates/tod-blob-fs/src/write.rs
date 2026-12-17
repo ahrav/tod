@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::error::{ErrorClass, Failure, Fault, settle, write_failure};
+use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
 use crate::file::sidecar;
 use crate::{Durability, FsBlobStore, State};
 
@@ -23,6 +23,13 @@ const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
 const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
+const COPY: &str = "copy the compartment's log";
+const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
+const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+pub(crate) const THRESHOLD: u64 = 1_000;
+pub(crate) const LOG_BOUND: u64 = 1 << 28;
+const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
@@ -57,6 +64,7 @@ impl FsBlobStore {
         hash: &ContentHash,
         bytes: &[u8],
     ) -> Result<(), Failure> {
+        let (threshold, bound) = (state.threshold, state.bound);
         if self.opened(state, compartment)?.is_none() {
             self.build(compartment)?;
         }
@@ -74,7 +82,7 @@ impl FsBlobStore {
                 let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
                 let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
                 let step = if held {
-                    empty(&entry.connection)
+                    empty(&mut entry.connection)
                 } else {
                     Ok(())
                 };
@@ -97,6 +105,22 @@ impl FsBlobStore {
         if repeat == Some(Some(true)) {
             return Ok(());
         }
+        let length = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
+            .map_or(0, |found| found.len());
+        if length >= bound {
+            match pass(&mut entry.connection, TRUNCATE, true) {
+                Ok(Pass::Whole(..)) => {}
+                Ok(Pass::Held) => return Err(busy(COPY).usable()),
+                Err(error) => {
+                    return Err(failed(
+                        &entry.connection,
+                        &error,
+                        PortErrorKind::Unavailable,
+                    ));
+                }
+            }
+        }
+        let connection = &entry.connection;
         let guard = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
             .map_err(|error| write_failure(BEGIN, &error, true))?;
         if connection.is_autocommit() {
@@ -121,49 +145,113 @@ impl FsBlobStore {
             return Err(Fault::other(COMMIT).quarantine(PortErrorKind::OutcomeUnknown));
         }
         drop(guard);
+        let payload = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
+            let connection = &mut entry.connection;
+            let copied = match answer(connection, NOOP) {
+                Ok((0, frames, mark))
+                    if u64::try_from(frames).is_ok_and(|frames| frames >= threshold)
+                        && frames > mark =>
+                {
+                    pass(connection, FULL, false).map(drop)
+                }
+                Err(error) if extended_code(&error) & 0xff == ffi::SQLITE_BUSY => Ok(()),
+                read => read.map(drop),
+            };
+            copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
+        }
         Ok(())
     }
 }
 
-/// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
-fn empty(connection: &Connection) -> Result<(), Failure> {
-    let busy = Fault {
-        step: EMPTY,
+enum Pass {
+    Whole(i64, i64),
+    Held,
+}
+
+fn pass(connection: &mut Connection, statement: &str, patient: bool) -> rusqlite::Result<Pass> {
+    let wait = timeout(connection)?;
+    let began = Instant::now();
+    let interrupt = connection.get_interrupt_handle();
+    let handler = move |_| {
+        if patient && began.elapsed() < wait {
+            thread::sleep(PAUSE);
+            return true;
+        }
+        interrupt.interrupt();
+        false
+    };
+    let installed = connection.busy_handler(Some(handler));
+    let answered = installed.and_then(|()| {
+        loop {
+            match answer(connection, statement) {
+                Ok((0, log, copied)) => break Ok(Pass::Whole(log, copied)),
+                Ok(UNCOUNTED) if patient => {
+                    thread::sleep(PAUSE.min(wait.saturating_sub(began.elapsed())));
+                    if began.elapsed() >= wait {
+                        break Ok(Pass::Held);
+                    }
+                }
+                Ok(_) => break Ok(Pass::Held),
+                Err(error)
+                    if matches!(
+                        extended_code(&error) & 0xff,
+                        ffi::SQLITE_BUSY | ffi::SQLITE_INTERRUPT
+                    ) =>
+                {
+                    break Ok(Pass::Held);
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    });
+    let restored = connection
+        .busy_timeout(wait)
+        .and_then(|()| timeout(connection));
+    let answered = answered?;
+    restored?;
+    Ok(answered)
+}
+
+fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i64, i64)> {
+    connection.query_one(statement, [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+}
+
+fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
+    let millis: u32 = connection.query_one("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    Ok(Duration::from_millis(millis.into()))
+}
+
+fn failed(connection: &Connection, error: &rusqlite::Error, kind: PortErrorKind) -> Failure {
+    drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+    Fault::engine(COPY, error).quarantine(kind)
+}
+
+const fn busy(step: &'static str) -> Fault {
+    Fault {
+        step,
         class: ErrorClass::Busy,
         code: ffi::SQLITE_BUSY,
-    };
-    let failed = |error: rusqlite::Error| {
-        let fault = Fault::engine(EMPTY, &error);
-        if fault.class == ErrorClass::Busy {
-            fault.usable()
-        } else {
-            fault.quarantine(PortErrorKind::Unavailable)
-        }
-    };
-    let began = Instant::now();
-    loop {
-        let answer: (i64, i64, i64) = connection
-            .query_one("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    }
+}
+
+/// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
+fn empty(connection: &mut Connection) -> Result<(), Failure> {
+    match pass(connection, TRUNCATE, true) {
+        Ok(Pass::Whole(0, 0)) => connection
+            .release_memory()
+            .map_err(|error| Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable)),
+        Ok(Pass::Whole(..)) => Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
+        Ok(Pass::Held) => Err(busy(EMPTY).usable()),
+        Err(error) => {
+            let fault = Fault::engine(EMPTY, &error);
+            Err(if fault.class == ErrorClass::Busy {
+                fault.usable()
+            } else {
+                fault.quarantine(PortErrorKind::Unavailable)
             })
-            .map_err(failed)?;
-        match answer {
-            (0, 0, 0) => {
-                return connection.release_memory().map_err(|error| {
-                    Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable)
-                });
-            }
-            UNCOUNTED => {}
-            (1, _, _) => return Err(busy.usable()),
-            _ => return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
-        }
-        let timeout: u32 = connection
-            .query_one("PRAGMA busy_timeout", [], |row| row.get(0))
-            .map_err(failed)?;
-        let timeout = Duration::from_millis(timeout.into());
-        thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));
-        if began.elapsed() >= timeout {
-            return Err(busy.usable());
         }
     }
 }

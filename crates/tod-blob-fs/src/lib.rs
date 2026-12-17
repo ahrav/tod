@@ -216,6 +216,8 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
+    threshold: u64,
+    bound: u64,
 }
 
 struct Compartment {
@@ -243,6 +245,8 @@ impl FsBlobStore {
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
+                threshold: write::THRESHOLD,
+                bound: write::LOG_BOUND,
             }),
         }
     }
