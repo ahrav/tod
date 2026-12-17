@@ -4022,6 +4022,7 @@ mod directory_sync {
             (peer, cut)
         }
 
+        #[track_caller]
         fn image_holds(dir: &Path, cut: u64, draws: &[u128]) {
             let (copy, image) = image(dir, cut);
             let image = image.expect("the image opens");
@@ -4624,6 +4625,7 @@ mod directory_sync {
                     [("log", Some(0)), ("directory", Some(0))],
                     "the emptied log once, then the directory; adopted: {adopted}"
                 );
+                image_holds(&dir, 0, &[1, 2]);
                 drop(store);
                 remove(&dir);
                 let dir = logged_store("sync-emptied-fails");
