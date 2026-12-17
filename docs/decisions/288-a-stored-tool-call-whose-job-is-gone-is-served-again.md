@@ -44,7 +44,8 @@ was provisioned behind the call.
   started answers `Duplicate`. That holds where every worker submits and probes through one sandbox authority with
   one history of accepted ids, and reads one compute authority's `held`, as limit 10 states; the port's repeat rule
   holds within the acceptance history of one adapter value.
-- The rule cancels in one state only, the one in which the sandbox can accept no later submit of the call. With
+- The rule cancels in one state only, the one in which, at its read of the instances, the sandbox can accept no
+  later submit of the call to the call's own instance. With
   no instance of the wait's limit, the call's instance was released or has ended, and the sandbox refuses a submit
   to such an instance where its id was never accepted. So a cancel cannot race a first submit that a stalled
   earlier holder still has under way: that submit names the lost instance and is refused. Where the id was
@@ -213,10 +214,12 @@ with no job in the states of limits 1, 2, 4 and 5 below.
    deadline ends `Cancelled` or `TimedOut` by which pass comes first.
 6. Each worker walks on its own count of store time, so two workers probe each parked call twice in a period. Two
    walks that meet at one call submit twice, and the second submit answers `Duplicate`; two cancels of one wait
-   commit once. A cancel judged on one worker's read of the instances can commit beside a repeat that another
-   worker submitted to an instance of the wait's limit provisioned for the task behind that read; `run_tool`
-   provisions an instance at its call's clock reading plus one sandbox term, so that needs two calls of the task
-   in one millisecond.
+   commit once. The read of the instances is a snapshot: a cancel judged on one worker's read can commit beside one
+   repeat that a second worker submitted, behind that read and ahead of the cancel's commit, to a replacement
+   instance of the same limit. That replacement needs another caller of `Compute::provision` that supplies the
+   wait's limit, or two of `run_tool`'s provisions for the task at one reading of the store's clock, since
+   `run_tool` provisions at its call's clock reading plus one sandbox term. A guarded write of the wait ahead of the
+   submit would order the two; it stands on the kernel's list for the ticket that admits a second worker on a store.
 7. The walk cancels with no fence. It writes a parked task's row as a settlement does, and a row that moved makes
    it plan again.
 8. The rule's cancel is held behind a stored completion alone. A result that the intake has not stored yet, as one
