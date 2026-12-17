@@ -5363,11 +5363,16 @@ mod directory_sync {
                     (SqliteStore::enter(&dir, clock(), &open, &sync), None)
                 };
                 let store = store.expect("the call");
-                let expected = if commits {
-                    vec![("log", Some(0)), ("directory", Some(0))]
-                } else {
-                    vec![("log", Some(0)), ("directory", Some(0))]
-                };
+                let left = peer
+                    .lock()
+                    .expect("the peer's slot")
+                    .as_ref()
+                    .map(|at| at.1);
+                let (file, held) = left.expect("the peer arrived between the gate's reads");
+                let mut expected = vec![("log", Some(0)), ("directory", Some(0))];
+                if commits {
+                    expected.insert(0, ("log", Some(held)));
+                }
                 let leg = format!("commits: {commits}, adopted: {adopted}");
                 assert_eq!(syncs.calls(), expected, "{leg}");
                 assert_eq!(
@@ -5375,12 +5380,6 @@ mod directory_sync {
                     Some(0),
                     "the log holds 0 bytes behind the call; {leg}"
                 );
-                let left = peer
-                    .lock()
-                    .expect("the peer's slot")
-                    .as_ref()
-                    .map(|at| at.1);
-                let (file, held) = left.expect("the peer arrived between the gate's reads");
                 let kept = if commits { 0 } else { held };
                 assert_eq!(
                     log_entry(&dir),
@@ -5389,8 +5388,8 @@ mod directory_sync {
                 );
                 assert_eq!(
                     checkpoints(&dir, &store, count),
-                    usize::from(commits),
-                    "one checkpoint behind the peer's commit and none behind its read; {leg}"
+                    usize::from(commits) * if adopted { 2 } else { 1 },
+                    "behind the peer's commit the reading and one checkpoint, or one restart through `enter`, and none behind its read; {leg}"
                 );
                 drop((store, peer));
                 remove(&dir);
