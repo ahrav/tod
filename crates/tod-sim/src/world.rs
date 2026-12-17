@@ -31,6 +31,9 @@ pub struct Fixture {
     pub sources: Vec<FixtureSource>,
     pub destinations: Vec<DestinationId>,
     pub subjects: usize,
+    /// The length of each ladder: a line of scopes that hold the fixture's grant, each the child of the next
+    /// and the last the child of the root. No source's scope stands under a ladder at the start.
+    pub ladders: Vec<usize>,
 }
 
 pub struct Filled {
@@ -103,6 +106,7 @@ pub struct World {
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
+    ladders: Vec<Vec<ScopeId>>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
@@ -178,6 +182,16 @@ impl World {
             let subject = Subject::new(id, finding.clone(), root, CompartmentId::of(root), start);
             Record::Subject(subject)
         }));
+        let mut ladders = Vec::new();
+        for &length in &fixture.ladders {
+            let rungs: Vec<ScopeId> = (0..length).map(|_| checked(scope())).collect();
+            for (at, &id) in rungs.iter().enumerate() {
+                let mut rung = grant(id);
+                rung.parent = Some(rungs.get(at + 1).copied().unwrap_or(root));
+                records.push(Record::Scope(rung));
+            }
+            ladders.push(rungs);
+        }
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
@@ -198,6 +212,7 @@ impl World {
             host,
             fixture,
             subjects,
+            ladders,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
@@ -284,6 +299,11 @@ impl World {
     /// Where the fixture holds no subject of that ordinal.
     pub fn subject(&self, ordinal: usize) -> SubjectId {
         self.subjects[ordinal]
+    }
+
+    /// The rungs of each ladder of the fixture, from the rung farthest from the root to the root's child.
+    pub fn ladders(&self) -> &[Vec<ScopeId>] {
+        &self.ladders
     }
 
     /// Pushes `arrival` to the fixture's source at ordinal `source` through the host handle, logs its key for
@@ -505,6 +525,7 @@ pub(crate) mod testing {
             sources: vec![source(0), source(1)],
             destinations: vec![to(0), to(1)],
             subjects: 2,
+            ladders: Vec::new(),
         }
     }
 
@@ -531,6 +552,10 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn rig() -> Rig {
+        rig_with(fixture())
+    }
+
+    pub(crate) fn rig_with(fixture: Fixture) -> Rig {
         let engine = Arc::new(Scripted::default());
         let applied = Arc::new(AtomicU64::new(0));
         let written = Arc::new(AtomicU64::new(0));
@@ -546,7 +571,7 @@ pub(crate) mod testing {
         let decisions = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&decisions);
         let shared = Shared {
-            world: Arc::new(World::new(5, START, fixture())),
+            world: Arc::new(World::new(5, START, fixture)),
             engine: engine.clone(),
             applied,
             written,
@@ -926,6 +951,7 @@ mod tests {
             destinations,
             sources: vec![],
             subjects: 0,
+            ladders: Vec::new(),
         };
         assert!(matches!(
             World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),

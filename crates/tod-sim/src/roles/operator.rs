@@ -1,12 +1,17 @@
 //! One slot pauses, narrows and restores the fixture's scope rows while the other slots bind, dispatch and
 //! finish. Each move is one commit through the slot's wrapped store: it puts the row as read, with one field
 //! changed, under the version read. The move stands outside every verb mark.
+//!
+//! An operator on the fixture's ladders moves a parent instead. Row 0 is the first source's scope and row
+//! `k` is the last rung of ladder `k - 1`; a hang puts row `k` under the first rung of ladder `k`, and its
+//! restore puts it under the root again. One row hangs at a time, so the longest chain that any one state
+//! of the store holds is the source's scope, the first ladder and the root.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
     Authority, CompartmentId, DestinationId, Event, EventStatus, Key, Operation, OperationState,
-    Scope, ScopeId, Timestamp,
+    Scope, ScopeId, TaskState, Timestamp,
 };
 
 use crate::report::Failure;
@@ -18,7 +23,7 @@ use crate::slot::{Attempt, Phase, SlotContext};
 /// fixture's destination `d` out of the publish set, and the last form restores.
 pub const KIND_OPERATE: u16 = 0x0600;
 
-/// An operator pauses or narrows at most `MOVES` times in the fault phase.
+/// An operator pauses, narrows or hangs at most `MOVES` times in the fault phase.
 pub const MOVES: u32 = 6;
 
 /// Each counter counts a move that a read after the commit finds stored.
@@ -26,6 +31,9 @@ pub mod witness {
     pub const PAUSED: &str = "authority.paused";
     pub const NARROWED: &str = "authority.narrowed";
     pub const RESTORED: &str = "authority.restored";
+    /// A hang of row `k` counts under `HUNG[k.min(1)]`.
+    pub const HUNG: [&str; 2] = ["ladder.hung_source", "ladder.hung_rung"];
+    pub const UNHUNG: &str = "ladder.unhung";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +42,15 @@ enum Form {
     /// The ordinal indexes the fixture's destinations.
     Narrow(usize),
     Restore,
+    /// The row takes this scope as its parent.
+    Hang(ScopeId),
+}
+
+/// The rows an operator moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    Grants,
+    Ladders,
 }
 
 /// In the fault phase the operator moves a row only while a bind or a send is open and every scope row holds
@@ -41,11 +58,33 @@ enum Form {
 /// run ends on the fixture's grant.
 pub struct Operator {
     left: u32,
+    /// The hangs left for the time when no bind and no send is open and a task runs toward its finish.
+    late: u32,
+    moves: Moves,
 }
 
 impl Default for Operator {
     fn default() -> Self {
-        Self { left: MOVES }
+        Self {
+            left: MOVES,
+            late: 0,
+            moves: Moves::Grants,
+        }
+    }
+}
+
+impl Operator {
+    /// An operator that hangs a row under a ladder of the fixture and restores it at its next step. In the
+    /// fault phase it hangs a row while no row hangs: at most `2 * MOVES` times while a bind or a send is
+    /// open, and at most `MOVES` times more while none is open and a task runs, which has its finish ahead.
+    /// In the liveness phase it restores only.
+    #[must_use]
+    pub const fn on_ladders() -> Self {
+        Self {
+            left: 2 * MOVES,
+            late: MOVES,
+            moves: Moves::Ladders,
+        }
     }
 }
 
@@ -90,8 +129,28 @@ fn changed(
                 scope.authority = publish.fold(scope.authority, Authority::with_publish);
             }
         }
+        Form::Hang(parent) => scope.parent = Some(parent),
     }
     Some(scope)
+}
+
+/// The fixture's root and the rows a ladder move changes: the first source's scope, then the last rung of
+/// each ladder but the last. `None` where the snapshot holds no cursor of that source or no root.
+fn hangers(ctx: &SlotContext, snapshot: &Snapshot) -> Option<(ScopeId, Vec<ScopeId>)> {
+    let first = ctx.world().fixture().sources.first()?.source.clone();
+    let first = snapshot.cursor(first)?.scope;
+    let ladders = ctx.world().ladders();
+    let ends = ladders.iter().take(ladders.len().saturating_sub(1));
+    let ends = ends.filter_map(|rungs| rungs.last().copied());
+    let mut scopes = snapshot
+        .records()
+        .values()
+        .filter_map(|held| match held.record() {
+            Record::Scope(scope) => Some(scope),
+            _ => None,
+        });
+    let root = scopes.find(|scope| scope.parent.is_none() && scope.id != ScopeId::STORE)?;
+    Some((root.id, [first].into_iter().chain(ends).collect()))
 }
 
 fn open_work(snapshot: &Snapshot) -> bool {
@@ -137,8 +196,69 @@ impl Operator {
     }
 }
 
+impl Operator {
+    /// One ladder move. The pick's ordinal is `2 * row` for a hang and `2 * row + 1` for its restore.
+    fn climb(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        let snapshot = ctx.world().snapshot();
+        let Some((root, rows)) = hangers(ctx, &snapshot) else {
+            return Ok(Did::Idle);
+        };
+        let tops = ctx.world().ladders().iter();
+        let tops: Vec<Option<ScopeId>> = tops.map(|rungs| rungs.first().copied()).collect();
+        let parent = |id: &ScopeId| match snapshot.records().get(&Key::Scope(*id)) {
+            Some(held) => match held.record() {
+                Record::Scope(scope) => scope.parent,
+                _ => None,
+            },
+            None => None,
+        };
+        let hung = rows.iter().position(|id| parent(id) != Some(root));
+        // A running task has a finish ahead, whose protected check walks the chain.
+        let running = snapshot
+            .tasks()
+            .any(|task| task.state == TaskState::Running);
+        let early = open_work(&snapshot);
+        let budget = if early { self.left } else { self.late };
+        // Each candidate is the pick's ordinal with the row, its new parent and whether the move hangs.
+        let mut candidates = Vec::new();
+        if let Some(row) = hung {
+            candidates.push((2 * row + 1, (row, root, false)));
+        } else if ctx.phase() == Phase::Fault && budget > 0 && (early || running) {
+            for (row, top) in tops.iter().enumerate().take(rows.len()) {
+                if let Some(top) = top {
+                    candidates.push((2 * row, (row, *top, true)));
+                }
+            }
+        }
+        candidates.retain(|(at, _)| !ctx.tried(Attempt("climb", *at, 0)));
+        let Some((row, to, hangs)) = ctx.pick(KIND_OPERATE, candidates) else {
+            return Ok(Did::Idle);
+        };
+        let ordinal = 2 * row + usize::from(!hangs);
+        attempt(ctx, Attempt("climb", ordinal, 0), |ctx| {
+            if Self::put(ctx, rows[row], Form::Hang(to), &[]) {
+                if hangs {
+                    ctx.count(witness::HUNG[row.min(1)]);
+                    let budget = if early {
+                        &mut self.left
+                    } else {
+                        &mut self.late
+                    };
+                    *budget = budget.saturating_sub(1);
+                } else {
+                    ctx.count(witness::UNHUNG);
+                }
+            }
+            Ok(None)
+        })
+    }
+}
+
 impl Role for Operator {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        if self.moves == Moves::Ladders {
+            return self.climb(ctx);
+        }
         let snapshot = ctx.world().snapshot();
         let destinations = ctx.world().fixture().destinations.clone();
         let rows = snapshot.records().values().map(Versioned::record);
@@ -163,7 +283,7 @@ impl Role for Operator {
             let form = match form {
                 Form::Pause => 0,
                 Form::Narrow(to) => 1 + to,
-                Form::Restore => forms - 1,
+                Form::Restore | Form::Hang(_) => forms - 1,
             };
             target * forms + form
         };
@@ -190,7 +310,7 @@ impl Role for Operator {
                 let counter = match form {
                     Form::Pause => witness::PAUSED,
                     Form::Narrow(_) => witness::NARROWED,
-                    Form::Restore => witness::RESTORED,
+                    Form::Restore | Form::Hang(_) => witness::RESTORED,
                 };
                 ctx.count(counter);
                 if form != Form::Restore {
@@ -212,9 +332,11 @@ mod tests {
     use super::{Form, KIND_OPERATE, MOVES, Operator, changed, moved, witness};
     use crate::ports::Verb;
     use crate::roles::{Did, Role};
+    use crate::scenarios::authority::LADDERS;
     use crate::slot::{Phase, SlotContext};
-    use crate::world::World;
-    use crate::world::testing::{A, START, arrival, rig, source, to};
+    use crate::world::testing::{A, START, arrival, fixture, rig, rig_with, source, to};
+    use crate::world::{Fixture, World};
+    use tod_kernel::KernelError;
 
     fn scopes(world: &World) -> Vec<Scope> {
         let snapshot = world.snapshot();
@@ -350,6 +472,101 @@ mod tests {
             let restored = changed(restore, held.id, row, START, &destinations, &compartments);
             assert_eq!(restored, Some(held));
         }
+        rig.engine.release();
+    }
+
+    fn laddered(ladders: &[usize]) -> Fixture {
+        Fixture {
+            ladders: ladders.to_vec(),
+            ..fixture()
+        }
+    }
+
+    /// The count of scopes from the first source's scope to the root, by the rows' parents.
+    fn depth(world: &World) -> usize {
+        let rows = scopes(world);
+        let cursor = world.snapshot().cursor(source(0)).expect("a cursor").scope;
+        let mut next = Some(cursor);
+        let mut count = 0;
+        while let Some(id) = next {
+            let held = rows.iter().find(|scope| scope.id == id);
+            next = held.expect("a stored scope").parent;
+            count += 1;
+        }
+        count
+    }
+
+    #[test]
+    fn a_ladder_operator_hangs_one_row_and_takes_it_back_at_its_next_step() {
+        let rig = rig_with(laddered(&[3, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_ladders();
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "no open work");
+        open_bind(&world, &mut slot);
+        let before = granted(&world);
+        assert_eq!(depth(&world), 2);
+        for n in 0..2 * MOVES {
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "hang {n}");
+            let hung = granted(&world);
+            let differ = hung.iter().zip(&before).filter(|(now, was)| now != was);
+            assert_eq!(differ.count(), 1, "hang {n}: one row hangs");
+            assert!([2, 5].contains(&depth(&world)), "hang {n}");
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
+            assert_eq!(granted(&world), before, "restore {n}");
+        }
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "past the bound");
+        let counts = slot.counters();
+        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+        let hangs = count(witness::HUNG[0]) + count(witness::HUNG[1]);
+        assert_eq!(hangs, u64::from(2 * MOVES));
+        assert!(count(witness::HUNG[0]) > 0 && count(witness::HUNG[1]) > 0);
+        assert_eq!(count(witness::UNHUNG), u64::from(2 * MOVES));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn in_the_liveness_phase_a_ladder_operator_takes_the_hung_row_back_and_hangs_none() {
+        let rig = rig_with(laddered(&[3, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_ladders();
+        open_bind(&world, &mut slot);
+        let before = granted(&world);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        slot.set_phase(Phase::Liveness);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(granted(&world), before);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle));
+        rig.engine.release();
+    }
+
+    /// The sizes of the case's ladders. Under the first ladder the source's chain fits a bind's commit. With
+    /// both rows hung by hand, a state the operator never makes, the chain holds more scopes than the bind's
+    /// transaction takes, and the kernel answers `TooLarge` from rows that stand.
+    #[test]
+    fn the_case_s_ladders_fit_a_bind_under_one_hung_row_and_not_under_two() {
+        let rig = rig_with(laddered(&LADDERS));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let event = open_bind(&world, &mut slot);
+        let bind = |slot: &mut SlotContext| {
+            slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event))
+        };
+        let own = world.snapshot().cursor(source(0)).expect("a cursor").scope;
+        let tops: Vec<ScopeId> = world.ladders().iter().map(|rungs| rungs[0]).collect();
+        let end = *world.ladders()[0].last().expect("a rung");
+        assert!(Operator::put(&mut slot, own, Form::Hang(tops[0]), &[]));
+        assert_eq!(depth(&world), LADDERS[0] + 2);
+        assert!(Operator::put(&mut slot, end, Form::Hang(tops[1]), &[]));
+        assert_eq!(depth(&world), LADDERS[0] + LADDERS[1] + 2);
+        assert_eq!(bind(&mut slot), Err(KernelError::TooLarge));
+        let root = scopes(&world)
+            .into_iter()
+            .find(|scope| scope.parent.is_none() && scope.id != ScopeId::STORE);
+        let root = root.expect("the root").id;
+        assert!(Operator::put(&mut slot, end, Form::Hang(root), &[]));
+        assert!(matches!(bind(&mut slot), Ok(Some(_))));
         rig.engine.release();
     }
 }
