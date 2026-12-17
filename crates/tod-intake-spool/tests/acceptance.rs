@@ -993,13 +993,13 @@ mod acceptance {
                     spool.ack(&name, at(u64::MAX))
                 }),
             ];
+            // A copy of the kernel's REFUSAL text, which crates/tod-kernel/tests/acceptance_p2.rs pins.
+            let reserved = "the arrival is too large to store or to bind";
             for (what, call) in refusals {
                 let error = call().expect_err("the call is refused");
                 let kind = error.kind();
                 assert_eq!(kind, PortErrorKind::Refused, "{what} is refused");
-                // crates/tod-kernel/tests/acceptance_p2.rs checks the kernel's exact REFUSAL text.
-                let reserved = "the arrival is too large to store or to bind";
-                assert_ne!(error.detail(), reserved, "{what}");
+                assert_ne!(error.detail(), reserved, "{what} carries its own detail");
                 let idle_rows: i64 = shared::connection(&dir)
                     .query_row(
                         "SELECT count(*) FROM source WHERE name = ?1",

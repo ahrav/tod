@@ -822,12 +822,12 @@ mod acceptance {
                 );
                 let hash = ContentHash::of(&encoding);
                 let cursor = world.cursor(&ci);
-                let mut tasks = Vec::new();
                 for (id, key) in outcome.stored.iter().zip(&keys) {
                     let event = world.event(*id);
                     let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
-                    assert_eq!(event.delivery_id, delivery);
+                    assert_eq!(event.delivery_id, delivery, "in delivery order");
                 }
+                let mut tasks = Vec::new();
                 let mut ids = Vec::new();
                 for (key, bundle) in keys.iter().zip(&bundles) {
                     // Each key's one event, matched by its delivery id.
@@ -1520,11 +1520,11 @@ mod acceptance {
                     );
                     assert_eq!(outcome.position, world.cursor(&ci).position);
                     assert_eq!(world.acked(&ci), outcome.position);
-                    let now = world.now();
                     for (id, key) in outcome.stored.iter().zip(&keys) {
                         let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
-                        assert_eq!(world.event(*id).delivery_id, delivery);
+                        assert_eq!(world.event(*id).delivery_id, delivery, "in delivery order");
                     }
+                    let now = world.now();
                     let mut ids = Vec::new();
                     for ((key, payload), (subjects, correlation, task)) in
                         keys.iter().zip(&payloads).zip(&named)
@@ -2175,8 +2175,8 @@ mod acceptance {
                 let refused = refusal(world.now()).reason().clone();
                 let beyond = Position::new(u64::MAX).unwrap();
                 let past = world.ports.intake().read(&ci, beyond, 1).unwrap_err();
-                assert_eq!(past.kind(), PortErrorKind::Refused);
-                assert_ne!(past.detail(), refused.detail());
+                assert_eq!(past.kind(), PortErrorKind::Refused, "a read after u64::MAX");
+                assert_ne!(past.detail(), refused.detail(), "the intake's own detail");
                 let unavailable = PortError::new(PortErrorKind::Unavailable, refused.detail());
                 world.fail(&ci, &unavailable);
                 let stored = Some(IntakeFailure::new(world.now(), unavailable));
