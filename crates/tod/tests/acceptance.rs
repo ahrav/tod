@@ -1438,6 +1438,8 @@ mod acceptance {
             }
 
             fn lower(connection: &Connection) -> Vec<Row> {
+                use tod_core::records::{DeliveredBy, Event};
+
                 let mut lowered = Vec::new();
                 for (code, key, mut body) in rows(connection) {
                     let kind = [RecordKind::Event, RecordKind::TraceEntry]
@@ -1445,26 +1447,44 @@ mod acceptance {
                         .find(|kind| kind.code() == code)
                         .expect("a kind of the two");
                     assert_eq!(body[0], 2, "the store wrote the body at level 2");
-                    let (filled, cut) = match decode(kind, &body).expect("the level 2 body decodes")
-                    {
+                    let level_2 = decode(kind, &body).expect("the level 2 body decodes");
+                    let (stored, filled, cut) = match level_2 {
                         Record::Event(event) => {
                             assert_eq!(
                                 body.last(),
                                 Some(&0),
                                 "the event's last byte is `delivered_by`"
                             );
-                            (Record::Event(event), 1)
+                            let filled = Event {
+                                delivered_by: DeliveredBy::Unrecorded,
+                                ..event.clone()
+                            };
+                            (Record::Event(event), Record::Event(filled), 1)
                         }
                         Record::TraceEntry(entry) => {
                             assert!(
                                 body.ends_with(&NEW_ENTRY_TAIL),
                                 "the entry ends in the fields of a new entry"
                             );
-                            let filled = TraceEntry {
+                            let stored = TraceEntry {
                                 cause: Cause::Legacy,
                                 ..entry
                             };
-                            (Record::TraceEntry(filled), NEW_ENTRY_TAIL.len())
+                            let filled = TraceEntry {
+                                trace: None,
+                                cause: Cause::Legacy,
+                                inputs: Vec::new(),
+                                started_at: None,
+                                ended_at: None,
+                                component: None,
+                                outcome: None,
+                                ..stored.clone()
+                            };
+                            (
+                                Record::TraceEntry(stored),
+                                Record::TraceEntry(filled),
+                                NEW_ENTRY_TAIL.len(),
+                            )
                         }
                         other => panic!("a row of {kind:?} holds {other:?}"),
                     };
@@ -1484,12 +1504,26 @@ mod acceptance {
                         )
                         .expect("the body cell is lowered");
                     assert_eq!(changed, 1, "one row is lowered");
+                    let read: Vec<u8> = connection
+                        .query_one(
+                            "SELECT body FROM record WHERE kind = ?1 AND key = ?2",
+                            params![code, key],
+                            |row| row.get(0),
+                        )
+                        .expect("the lowered body reads");
+                    assert_eq!(read, body, "the row holds the lowered body");
+                    assert_eq!(read[0], 1, "the lowered body's tag is 1");
                     assert_eq!(
-                        decode(kind, &body),
+                        decode(kind, &read),
                         Ok(filled),
                         "the lowered body decodes to the record with the fill's values"
                     );
-                    lowered.push((code, key, body));
+                    assert_eq!(
+                        decode(kind, &read),
+                        Ok(stored),
+                        "the lowered body decodes to the level 2 body's record, an entry's cause apart"
+                    );
+                    lowered.push((code, key, read));
                 }
                 lowered
             }

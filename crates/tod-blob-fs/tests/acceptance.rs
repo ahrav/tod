@@ -2400,9 +2400,12 @@ mod acceptance {
                         "acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
                     );
                 } else {
+                    let second = open(&root);
                     for failed in [
                         store.get(home, &hash).map(|_| ()),
                         store.put(home, &payload).map(|_| ()),
+                        second.get(home, &hash).map(|_| ()),
+                        second.put(home, &payload).map(|_| ()),
                     ] {
                         let failed = failed.expect_err("the engine cannot open the file");
                         assert_eq!(
@@ -2417,6 +2420,11 @@ mod acceptance {
                     }
                     assert_eq!(store.fault(), None, "a failed open quarantines nothing");
                     fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
+                    assert_eq!(
+                        second.get(home, &hash),
+                        Ok(Some(payload.clone())),
+                        "the handle reads the file once the engine can open it"
+                    );
                 }
                 assert_eq!(
                     open(&root).get(home, &hash),
