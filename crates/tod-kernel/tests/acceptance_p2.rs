@@ -823,9 +823,14 @@ mod acceptance {
                 let hash = ContentHash::of(&encoding);
                 let cursor = world.cursor(&ci);
                 let mut tasks = Vec::new();
+                for (id, key) in outcome.stored.iter().zip(&keys) {
+                    let event = world.event(*id);
+                    let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
+                    assert_eq!(event.delivery_id, delivery);
+                }
                 let mut ids = Vec::new();
                 for (key, bundle) in keys.iter().zip(&bundles) {
-                    // Each key's one event, matched by its delivery id: the outcome's order is unspecified.
+                    // Each key's one event, matched by its delivery id.
                     let events = world.deliveries(&ci, key);
                     let [event] = &events[..] else {
                         panic!("one event under {key}: {events:?}");
@@ -1516,11 +1521,15 @@ mod acceptance {
                     assert_eq!(outcome.position, world.cursor(&ci).position);
                     assert_eq!(world.acked(&ci), outcome.position);
                     let now = world.now();
+                    for (id, key) in outcome.stored.iter().zip(&keys) {
+                        let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
+                        assert_eq!(world.event(*id).delivery_id, delivery);
+                    }
                     let mut ids = Vec::new();
                     for ((key, payload), (subjects, correlation, task)) in
                         keys.iter().zip(&payloads).zip(&named)
                     {
-                        // Each key's one event, matched by its delivery id: the outcome's order is unspecified.
+                        // Each key's one event, matched by its delivery id.
                         let events = world.deliveries(&ci, key);
                         let [event] = &events[..] else {
                             panic!("one event under {key}: {events:?}");
@@ -2164,6 +2173,10 @@ mod acceptance {
                 let cleared = world.cursor(&ci).last_failure;
                 assert_eq!(cleared, None, "a read of 0 clears another detail");
                 let refused = refusal(world.now()).reason().clone();
+                let beyond = Position::new(u64::MAX).unwrap();
+                let past = world.ports.intake().read(&ci, beyond, 1).unwrap_err();
+                assert_eq!(past.kind(), PortErrorKind::Refused);
+                assert_ne!(past.detail(), refused.detail());
                 let unavailable = PortError::new(PortErrorKind::Unavailable, refused.detail());
                 world.fail(&ci, &unavailable);
                 let stored = Some(IntakeFailure::new(world.now(), unavailable));

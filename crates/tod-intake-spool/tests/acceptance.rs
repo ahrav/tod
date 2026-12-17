@@ -994,8 +994,12 @@ mod acceptance {
                 }),
             ];
             for (what, call) in refusals {
-                let kind = call().expect_err("the call is refused").kind();
+                let error = call().expect_err("the call is refused");
+                let kind = error.kind();
                 assert_eq!(kind, PortErrorKind::Refused, "{what} is refused");
+                // crates/tod-kernel/tests/acceptance_p2.rs checks the kernel's exact REFUSAL text.
+                let reserved = "the arrival is too large to store or to bind";
+                assert_ne!(error.detail(), reserved, "{what}");
                 let idle_rows: i64 = shared::connection(&dir)
                     .query_row(
                         "SELECT count(*) FROM source WHERE name = ?1",
