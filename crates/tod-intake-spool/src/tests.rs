@@ -9862,3 +9862,78 @@ fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
         ),
     }
 }
+
+#[test]
+fn a_first_handles_failed_check_that_is_not_busy_asks_for_no_further_try() {
+    let mut case = case("check-no-retry");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let edit = other(&dir, Duration::ZERO);
+    edit.execute("UPDATE base SET position = 1", [])
+        .expect("store a base below the first");
+    drop(edit);
+    settled(&dir);
+    let mut asked = 0;
+    let refused = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        std::time::Instant::now,
+        |_, _| {
+            asked += 1;
+            false
+        },
+    );
+    let failed = OpenError::Failed {
+        step: super::CHECK,
+        code: 0,
+    };
+    assert_eq!(
+        (refused.map(drop), asked),
+        (Err(failed), 0),
+        "under the exclusive lock the check's answer returns at once"
+    );
+    case.remove();
+}
+
+#[test]
+fn read_takes_a_delivery_at_the_length_budget_and_refuses_one_byte_more() {
+    let mut case = case("row-budget-edge");
+    let (dir, handle) = spool(&mut case);
+    // The budget is the limit of 1,024 less 8 and the source's 9 bytes; the key and the kind take 133 of it.
+    for (name, payload, fits) in [("exactlyat", 874, true), ("onebeyond", 875, false)] {
+        let name = source(name);
+        let event = Arrival::new(
+            DeliveryKey::new(&"k".repeat(128)).expect("valid key"),
+            EventKind::new("event").expect("valid kind"),
+            Vec::new(),
+            vec![42; payload],
+        );
+        handle.append(&name, &event).expect("append");
+        let limited = IntakeSpool::open(&dir).expect("open");
+        limited
+            .lock()
+            .as_ref()
+            .expect("live connection")
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1024)
+            .expect("lower the read limit");
+        let read = limited.read(&name, Position::START, 1);
+        if fits {
+            let batch = read.expect("a delivery of 1,007 bytes is within the budget");
+            assert_eq!(batch.arrivals(), [event], "the delivery at the budget");
+        } else {
+            let error = read.expect_err("a delivery of 1,008 bytes is past the budget");
+            assert_eq!(
+                (error.kind(), error.detail()),
+                (
+                    PortErrorKind::Unavailable,
+                    "read the deliveries failed with code 18"
+                ),
+                "the delivery one byte past the budget"
+            );
+        }
+    }
+    drop(handle);
+    case.remove();
+}
