@@ -5806,6 +5806,7 @@ mod directory_sync {
         use std::time::{Duration, UNIX_EPOCH};
 
         use rusqlite::Connection;
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
         use rusqlite::ffi::{SQLITE_AUTH, SQLITE_INTERRUPT, SQLITE_IOERR_WRITE};
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
         use tod_core::ports::record_store::{
@@ -6652,6 +6653,116 @@ mod directory_sync {
             let written = written.expect("read the log's modification time") != fixed;
             assert!(!written, "no byte of the log is written");
             remove(&dir);
+        }
+
+        #[test]
+        fn a_denied_statement_of_the_second_write_refuses_the_step_ahead_of_the_pass() {
+            for statement in ["reading", "page size", "rollback"] {
+                let dir = logged_store("second-write-denied");
+                let mut connection = connect(&dir);
+                let (mut read, mut denied) = (false, false);
+                let hook = move |context: AuthContext<'_>| {
+                    let at = match context.action {
+                        AuthAction::Pragma {
+                            pragma_name: "wal_checkpoint",
+                            pragma_value: Some("NOOP"),
+                        } => {
+                            read = true;
+                            "reading"
+                        }
+                        AuthAction::Pragma {
+                            pragma_name: "page_size",
+                            ..
+                        } if read => "page size",
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Rollback,
+                        } if read => "rollback",
+                        _ => "",
+                    };
+                    let deny = at == statement && !denied;
+                    denied |= deny;
+                    if deny {
+                        Authorization::Deny
+                    } else {
+                        Authorization::Allow
+                    }
+                };
+                connection
+                    .authorizer(Some(hook))
+                    .expect("install the authorizer");
+                let (before, full) = (bytes(&dir), len(&dir).expect("the log stands"));
+                let lengths = std::cell::RefCell::new(Vec::new());
+                let sync = |handle: &File| {
+                    lengths.borrow_mut().push(handle.metadata()?.len());
+                    handle.sync_all()
+                };
+                let open = |path: &Path| File::open(path);
+                let answer = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
+                let refused = OpenError::Failed {
+                    step: "empty the store's log",
+                    class: ErrorClass::Other,
+                    code: SQLITE_AUTH,
+                };
+                let leg = format!("denied: {statement}");
+                assert_eq!(answer.map(drop), Err(refused), "the refusal; {leg}");
+                let synced = if statement == "rollback" {
+                    vec![full]
+                } else {
+                    Vec::new()
+                };
+                let lengths = lengths.into_inner();
+                assert_eq!(lengths, synced, "no pass and no second sync; {leg}");
+                assert_eq!(bytes(&dir), before, "the file and the log; {leg}");
+                remove(&dir);
+            }
+        }
+
+        #[test]
+        fn the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte() {
+            for adopted in [false, true] {
+                let dir = closed_store("second-write-pieces");
+                let writer = connect(&dir);
+                writer
+                    .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .expect("hold the close checkpoint");
+                let writer = SqliteStore::from_connection(writer, clock()).expect("the writer");
+                for draw in 2..=6 {
+                    writer.commit(one(draw)).expect("commit a large record");
+                }
+                drop(writer);
+                let logged = read_log(&dir, u64::MAX);
+                let pieces = logged.len().div_ceil(1 << 20);
+                assert!(pieces >= 3, "the log spans three pieces or more: {pieces}");
+                let first = std::cell::RefCell::new(None);
+                let sync = |handle: &File| {
+                    if first.borrow().is_none() {
+                        *first.borrow_mut() = Some(read_log(&dir, u64::MAX) == logged);
+                    }
+                    handle.sync_all()
+                };
+                let open = |path: &Path| File::open(path);
+                let store = if adopted {
+                    SqliteStore::adopt(connect(&dir), clock(), layout::STEPS, &open, &sync)
+                } else {
+                    SqliteStore::enter(&dir, clock(), &open, &sync)
+                };
+                let store = store.expect("the call");
+                let leg = format!("adopted: {adopted}");
+                let unchanged = first.borrow().to_owned();
+                assert_eq!(
+                    unchanged,
+                    Some(true),
+                    "the log's bytes at its first sync; {leg}"
+                );
+                assert_eq!(len(&dir), Some(0), "the pass emptied the log; {leg}");
+                for draw in 2..=6 {
+                    let read = store.get(&large(draw).key()).map_err(|error| error.kind());
+                    let stored = Some(Versioned::new(large(draw), 1));
+                    assert_eq!(read, Ok(stored), "record {draw} reads whole; {leg}");
+                }
+                drop(store);
+                remove(&dir);
+            }
         }
     }
 }
