@@ -392,6 +392,9 @@ fn output_that_is_no_answer_gives_answer_with_the_child_gone() {
         json(json!({"Parameter": {"Value": key.pem}})),
         json(json!({"Parameter": {"Type": SEALED, "Value": 7}})),
         json(json!({"Parameter": {"Type": null, "Value": key.pem}})),
+        json(json!({"Parameter": [SEALED, key.pem]})),
+        json(json!([{"Type": SEALED, "Value": key.pem}])),
+        json(json!([[SEALED, key.pem]])),
         [sealed.as_slice(), b"x"].concat(),
         sealed[..sealed.len() / 2].to_vec(),
     ];

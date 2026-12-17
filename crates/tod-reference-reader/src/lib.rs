@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
 pub use zeroize::Zeroizing;
 
 /// A read accepts at most `BOUND` bytes of client output.
@@ -177,13 +177,27 @@ impl Reader {
         if !ended.success() {
             return Err(Fault::Status);
         }
-        let answer: Answer = serde_json::from_slice(&output).map_err(|_| Fault::Answer)?;
-        let Parameter { kind: held, value } = answer.parameter;
-        if kind == Kind::Sealed && held != SEALED {
-            return Err(Fault::Clear);
-        }
-        Ok(value.0)
+        answer(&output, kind)
     }
+}
+
+fn answer(output: &[u8], kind: Kind) -> Result<Zeroizing<String>, Fault> {
+    let mut answer: Map<String, Value> =
+        serde_json::from_slice(output).map_err(|_| Fault::Answer)?;
+    let Some(Value::Object(mut parameter)) = answer.remove("Parameter") else {
+        return Err(Fault::Answer);
+    };
+    let value = match parameter.remove("Value") {
+        Some(Value::String(value)) => Zeroizing::new(value),
+        _ => return Err(Fault::Answer),
+    };
+    let Some(Value::String(held)) = parameter.remove("Type") else {
+        return Err(Fault::Answer);
+    };
+    if kind == Kind::Sealed && held != SEALED {
+        return Err(Fault::Clear);
+    }
+    Ok(value)
 }
 
 fn named(reference: &str) -> bool {
@@ -210,26 +224,4 @@ fn bounded(mut stdout: ChildStdout) -> Output {
     }
     buffer.truncate(filled);
     Ok(buffer)
-}
-
-#[derive(Deserialize)]
-struct Answer {
-    #[serde(rename = "Parameter")]
-    parameter: Parameter,
-}
-
-#[derive(Deserialize)]
-struct Parameter {
-    #[serde(rename = "Type")]
-    kind: String,
-    #[serde(rename = "Value")]
-    value: Value,
-}
-
-struct Value(Zeroizing<String>);
-
-impl<'de> Deserialize<'de> for Value {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(|text| Self(Zeroizing::new(text)))
-    }
 }

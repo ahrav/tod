@@ -9,6 +9,5 @@ description = "Tod's reader of referenced values: it starts the platform's comma
 layer = "adapter"
 
 [dependencies]
-serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
