@@ -5457,7 +5457,7 @@ mod directory_sync {
         use std::time::Duration;
 
         use rusqlite::Connection;
-        use rusqlite::ffi::{SQLITE_AUTH, SQLITE_INTERRUPT};
+        use rusqlite::ffi::{SQLITE_AUTH, SQLITE_INTERRUPT, SQLITE_IOERR_WRITE};
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use tod_core::ports::record_store::{
             CommitError, Expect, Record, RecordStore, Transaction, Versioned,
@@ -5466,7 +5466,7 @@ mod directory_sync {
             CompartmentId, ContentHash, Note, NoteId, ScopeId, SubjectId, Timestamp,
         };
 
-        use super::super::{clock, connect, fresh, live, remove};
+        use super::super::{clock, connect, fresh, live, remove, subject};
         use super::closed_store;
         use super::open_empties_the_log::{
             behind_the_end, busy, bytes, holds, image, len, put, read_live, read_log, refusing,
@@ -5857,7 +5857,111 @@ mod directory_sync {
             remove(&dir);
         }
 
+        fn sized(draw: u128, subjects: usize) -> Record {
+            let Record::Note(mut note) = large(draw) else {
+                unreachable!("large makes a note")
+            };
+            note.subjects.truncate(subjects);
+            Record::Note(note)
+        }
+
+        const LIMITED: &str = "TOD_STORE_SQLITE_LIMITED_PASS";
+        const LIMIT: u64 = 1_400 * 512;
+
+        fn under_the_limit(dir: &Path) {
+            let store = SqliteStore::open(dir, clock()).expect("open under the limit");
+            store.raw().threshold = 4;
+            let medium = Transaction::new().put(sized(2, 34_000), Expect::Absent);
+            store
+                .commit(medium)
+                .expect("a commit whose frames stay under the limit");
+            let logged = len(dir).expect("a log");
+            assert!(
+                (536_000..LIMIT).contains(&logged),
+                "the log passes the length and stays under the limit: {logged}"
+            );
+            let answer = store.commit(put(3));
+            assert_eq!(
+                answer,
+                Err(CommitError::Unavailable),
+                "the commit whose pass fails"
+            );
+            let fault = store
+                .fault()
+                .map(|fault| (fault.phase(), fault.class(), fault.code()));
+            let named = (Phase::Checkpoint, ErrorClass::Io, SQLITE_IOERR_WRITE);
+            assert_eq!(fault, Some(named), "the quarantine names the pass's write");
+            assert!(
+                holds(&store, 3),
+                "the handle reads the failed call's record"
+            );
+            let (_, frames, copied) = reading(live(&store.raw()));
+            assert!(frames > 0, "the log keeps its frames");
+            assert_eq!(copied, 0, "the failed pass moved no mark");
+            assert_eq!(
+                store.commit(put(4)),
+                Err(CommitError::Unavailable),
+                "the next commit"
+            );
+        }
+
+        #[test]
+        fn a_pass_whose_write_the_kernel_refuses_is_the_commit_s_answer() {
+            const CASE: &str = "tests::directory_sync::a_handle_runs_every_checkpoint_itself::\
+                a_pass_whose_write_the_kernel_refuses_is_the_commit_s_answer";
+            if let Some(dir) = std::env::var_os(LIMITED) {
+                return under_the_limit(Path::new(&dir));
+            }
+            let dir = closed_store("limited-pass");
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            store.commit(one(1)).expect("one large commit");
+            drop(store);
+            assert_eq!(len(&dir), None, "a clean close removes the log");
+            let file = std::fs::metadata(dir.join(FILE_NAME)).expect("the store file");
+            assert!(file.len() > LIMIT, "the store file ends above the limit");
+            let script = format!("trap '' XFSZ; ulimit -f {}; exec \"$@\"", LIMIT / 512);
+            let child = std::process::Command::new("sh")
+                .args(["-c", &script, "sh"])
+                .arg(std::env::current_exe().expect("the test binary's path"))
+                .args(["--exact", CASE, "--test-threads", "1", "--nocapture"])
+                .env(LIMITED, &dir)
+                .output()
+                .expect("run the case under a file-size limit");
+            assert!(
+                child.status.success(),
+                "the case under the limit: {}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let ran = String::from_utf8_lossy(&child.stdout).contains("1 passed");
+            assert!(ran, "the child ran the case");
+            assert!(len(&dir) >= Some(536_000), "the close kept the log");
+            let kept = |handle: &SqliteStore, read: &str| {
+                for (draw, subjects) in [(1, 48_000), (2, 34_000)] {
+                    let record = sized(draw, subjects);
+                    let read_back = handle.get(&record.key()).map_err(|error| error.kind());
+                    let stored = Some(Versioned::new(record, 1));
+                    assert_eq!(read_back, Ok(stored), "{read} holds record {draw}");
+                }
+                assert!(holds(handle, 3), "{read} holds the failed call's record");
+                assert!(!holds(handle, 4), "{read} holds no refused record");
+            };
+            let (copy, opened) = image(&dir, u64::MAX);
+            kept(&opened.expect("the image opens"), "the image");
+            remove(&copy);
+            let reopened = SqliteStore::open(&dir, clock()).expect("open again");
+            assert_eq!(len(&dir), Some(0), "the open emptied the log");
+            kept(&reopened, "the second open");
+            drop(reopened);
+            remove(&dir);
+        }
+
         fn passes(store: &SqliteStore, dir: &Path, draw: u128, leg: &str) {
+            let figures = {
+                let inner = store.raw();
+                (inner.threshold, inner.bound)
+            };
+            assert_eq!(figures, (1_000, 256 << 20), "the handle's figures; {leg}");
             store.raw().threshold = 4;
             store.commit(one(draw)).expect("one large commit");
             store
@@ -5866,12 +5970,15 @@ mod directory_sync {
             let (held, frames, copied) = reading(live(&store.raw()));
             let whole = (held, copied) == (0, frames) && frames > 0;
             assert!(whole, "the pass behind the commit was whole; {leg}");
-            let bound = 64 << 10;
+            let bound = len(dir).expect("the log stands");
             store.raw().bound = bound;
-            assert!(len(dir) >= Some(bound), "the log reaches the bound; {leg}");
+            assert!(bound >= 64 << 10, "the log holds the large commit; {leg}");
             store.commit(put(draw + 2)).expect("a commit at the bound");
             let shorter = len(dir) < Some(bound);
-            assert!(shorter, "the pass at the bound emptied the log; {leg}");
+            assert!(
+                shorter,
+                "the pass beside a log of exactly the bound emptied the log; {leg}"
+            );
             for draw in [draw + 1, draw + 2] {
                 assert!(holds(store, draw), "the handle reads record {draw}; {leg}");
             }
@@ -5921,6 +6028,11 @@ mod directory_sync {
             let below = reading(live(&store.raw()));
             assert_eq!(below, (0, frames, 0), "below the threshold no pass ran");
             store.raw().threshold = frames;
+            let refused = store.commit(put(1));
+            let conflict = Err(CommitError::Conflict(subject(1).key()));
+            assert_eq!(refused, conflict, "a commit that a guard refuses");
+            let behind = reading(live(&store.raw()));
+            assert_eq!(behind, (0, frames, 0), "a refused commit runs no pass");
             assert_eq!(empty(), Ok(()), "an empty commit at the threshold");
             let at = reading(live(&store.raw()));
             assert_eq!(
