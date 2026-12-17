@@ -6,7 +6,8 @@
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
-//! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine
+//! reads use the index columns that every put writes. When `checkpoint` returns `Pass::Held`, or the NOOP read
+//! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
 //! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
 //! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
@@ -103,7 +104,7 @@ struct Inner {
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
-    threshold: u64,
+    threshold: i64,
     bound: u64,
 }
 
@@ -285,8 +286,8 @@ impl SqliteStore {
     /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
     /// a peer commits during close. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
-    /// After `failed` quarantines the handle at `Phase::Checkpoint`, it requests `NO_CHECKPOINT` if the handle has
-    /// a connection.
+    /// A handle quarantined at `Phase::Checkpoint` requests `NO_CHECKPOINT` if it has a connection. On close, the log
+    /// retains every frame; the next `open` empties it.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
