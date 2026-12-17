@@ -2816,6 +2816,25 @@ mod the_compartment_files_at_the_reopen {
         fs::rename(&registered, &away).expect("the file moves");
         symlink(&away, &registered).expect("a link at the compartment's name");
         refused_ahead_of_every_open(&case, "a link to a regular file");
+        let index = format!("{}-shm", tod_intake_spool::FILE_NAME);
+        let index = case.data().join("spool").join(index);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&index)
+            .expect("a directory at the spool's index");
+        let blobs = [case.data().join("blobs")];
+        let (refused, used) = uses(&case, &blobs, || set_up(&case, &no_stops()).err());
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "an index of another kind beside the link"
+        );
+        assert_eq!(
+            used,
+            Vec::new(),
+            "the spool's checks stand ahead of the listing"
+        );
+        fs::remove_dir(&index).expect("the index's directory is removed");
         fs::remove_file(&registered).expect("the link is removed");
         fs::rename(&away, &registered).expect("the file moves back");
         let scope = ScopeId::mint(Timestamp::from_millis(IDS), 9).expect("an id");
