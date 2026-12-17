@@ -2118,6 +2118,39 @@ mod adapter {
         remove(&dir);
     }
 
+    #[test]
+    fn a_read_of_the_mark_with_no_settle_ahead_of_it_refuses_an_open_transaction() {
+        let (dir, store) = store_with("open-read", subject(1));
+        let mut inner = store.raw();
+        super::live(&inner)
+            .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;")
+            .expect("leave a transaction open");
+        let read = inner.mark().map_err(|error| error.kind());
+        assert_eq!(
+            read,
+            Err(PortErrorKind::Unavailable),
+            "the read behind no settle"
+        );
+        assert!(
+            !super::live(&inner).is_autocommit(),
+            "the refused read leaves the transaction"
+        );
+        assert!(
+            inner.fault.is_none(),
+            "the refused read quarantines nothing"
+        );
+        drop(inner);
+        assert!(store.now().is_ok(), "now settles ahead of its read");
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Rollback, ErrorClass::Other, 0)),
+            "the settle quarantines"
+        );
+        assert_eq!(super::mark(&dir), 0, "the open transaction's write is gone");
+        drop(store);
+        remove(&dir);
+    }
+
     /// A record cell of another storage class, a version stored as text or a pending time stored as text, is
     /// damage: the read returns `Unavailable`, the fault names the read, and the next commit is refused.
     #[test]
