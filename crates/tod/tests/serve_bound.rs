@@ -441,6 +441,7 @@ fn a_blob_lock_through_eight_grants_leaves_each_task_at_the_bound_with_the_lock_
             let lines = status(&case, &clock);
             ended_at_the_bound("blob lock", rounds, count, &held, &lines);
             assert_eq!(held.entries(), 0, "the put precedes the entry's commit");
+            assert_eq!(support::status(&case.layout()).0, "healthy");
             case.finish();
         }
     }
@@ -609,6 +610,7 @@ fn eight_starts_that_end_behind_their_claim_leave_the_task_at_the_bound() {
     assert_eq!((count.claimed, count.started), (0, 0), "the ninth start");
     assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
     assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+    assert_eq!(support::status(&case.layout()).0, "healthy");
     case.finish();
 }
 
@@ -627,6 +629,7 @@ fn the_entry_with_its_own_busy_timeout_counts_the_same_grants() {
         } else {
             ended_at_the_bound("the entry under a blob lock", rounds, count, &held, &lines);
             assert_eq!(held.entries(), 0);
+            assert_eq!(support::status(&case.layout()).0, "healthy");
         }
         case.finish();
     }
@@ -714,6 +717,7 @@ fn in_real_time_a_blob_lock_of_five_minutes_leaves_the_task_at_the_bound() {
     assert_eq!(claims, RESTART_BOUND as usize, "{seen:?}");
     assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
     assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+    assert_eq!(support::status(&case.layout()).0, "healthy");
     case.finish();
 }
 
