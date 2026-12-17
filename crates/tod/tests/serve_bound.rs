@@ -1507,3 +1507,99 @@ fn a_lost_grant_inside_a_stand_changes_nothing() {
         );
     }
 }
+
+/// Two workers of distinct ids step over one root, each to its first idle step in every round, and the worker
+/// that steps first alternates. A blob lock begins at the first claim and ends behind `rounds` rounds; the
+/// course runs `calm` rounds more. The answer holds each worker's steps.
+fn two_workers(case: &Case, clock: &StoreClock, rounds: usize, calm: usize) -> [Vec<Stepped>; 2] {
+    let Wired {
+        layout,
+        mut opened,
+        fixed,
+        clock: host_clock,
+        entropy,
+        ..
+    } = support::wired(case, clock);
+    let at = CompartmentId::of(support::registered(&*opened.records));
+    let file = blob_file(&layout, at);
+    let own = Connection::open(&file).expect("a connection for the store's handle");
+    own.busy_timeout(Duration::ZERO).expect("a busy timeout");
+    let blobs = FsBlobStore::open(&layout.data().join("blobs")).expect("a second handle");
+    blobs.adopt(at, own).expect("the adopted connection");
+    opened.blobs = Arc::new(blobs);
+    let (begin, end) = lock(&file);
+    let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+    let mut workers = [
+        Stepper::new(ports.clone(), fixed.runner.clone()).expect("a worker"),
+        Stepper::new(ports, fixed.runner.clone()).expect("a second worker"),
+    ];
+    let mut seen = [Vec::new(), Vec::new()];
+    let mut begun = false;
+    for round in 0..rounds + calm {
+        for turn in 0..2 {
+            let at = (round + turn) % 2;
+            for spun in 0.. {
+                assert!(spun < SPIN, "a worker took {SPIN} steps with no idle step");
+                let stepped = workers[at].step();
+                let claimed =
+                    matches!(&stepped, Stepped::Passed(pass) if pass.did == PassKind::Claimed);
+                if claimed && rounds > 0 && !std::mem::replace(&mut begun, true) {
+                    begin();
+                }
+                let idle = stepped.idle();
+                seen[at].push(stepped);
+                if idle {
+                    break;
+                }
+            }
+        }
+        if round + 1 == rounds {
+            end();
+        }
+        clock.advance(TERM);
+    }
+    seen
+}
+
+fn two_workers_under_a_blob_lock(
+    name: &str,
+    rounds: usize,
+    calm: usize,
+) -> ([Vec<usize>; 2], Held) {
+    let (case, clock) = set_up(name, &ARRIVALS[..1]);
+    let [first, second] = two_workers(&case, &clock, rounds, calm);
+    let claims = [
+        waits_before(&first, PassKind::Claimed),
+        waits_before(&second, PassKind::Claimed),
+    ];
+    let held = Held::read(&case.layout(), &clock);
+    let lines = status(&case, &clock);
+    eprintln!(
+        "stand: two workers, a blob lock of {rounds} rounds and {calm} rounds more: the first worker \
+         claims in its rounds {:?}, the second in its rounds {:?}; at the bound {}, done {}, the count {}, \
+         token {}, checkpoint entries {}; status alerts: restarts {}",
+        claims[0],
+        claims[1],
+        held.at_bound(),
+        held.done(),
+        held.tasks[0].grants_since_step,
+        held.tasks[0].fencing_token.get(),
+        held.entries(),
+        alerts(&lines, "restarts"),
+    );
+    case.finish();
+    (claims, held)
+}
+
+#[test]
+fn two_workers_under_a_blob_lock_take_one_grant_a_lease_term_between_them() {
+    let bound = RESTART_BOUND as usize;
+    let (claims, held) = two_workers_under_a_blob_lock("serve-stand-two", bound - 1, CALM);
+    assert_eq!(claims[0].len() + claims[1].len(), bound, "{claims:?}");
+    assert_eq!((held.at_bound(), held.done()), (0, 1));
+
+    let (claims, held) = two_workers_under_a_blob_lock("serve-stand-two", bound, 3 * CALM);
+    assert_eq!(claims, [vec![0, 2, 4, 6], vec![1, 3, 5, 7]]);
+    assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
+    assert_eq!(held.tasks[0].fencing_token.get(), u64::from(RESTART_BOUND));
+}
