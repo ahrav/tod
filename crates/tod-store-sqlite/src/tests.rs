@@ -5815,7 +5815,7 @@ mod directory_sync {
 
         use rusqlite::Connection;
         use rusqlite::ffi::{SQLITE_AUTH, SQLITE_INTERRUPT, SQLITE_IOERR_WRITE};
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
         use tod_core::ports::record_store::{
             CommitError, Expect, Record, RecordStore, Transaction, Versioned,
         };
@@ -6606,6 +6606,50 @@ mod directory_sync {
                 "the reading, the write lock, the written log's sync, the rollback, the pass and its sync, then the directory: {found:?}"
             );
             drop(store);
+            remove(&dir);
+
+            let dir = logged_store("second-write-ignored-begin");
+            let mut connection = connect(&dir);
+            let mut begins = 0;
+            let hook = move |context: AuthContext<'_>| match context.action {
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Begin,
+                } => {
+                    begins += 1;
+                    if begins == 2 {
+                        Authorization::Ignore
+                    } else {
+                        Authorization::Allow
+                    }
+                }
+                _ => Authorization::Allow,
+            };
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let (before, synced) = (bytes(&dir), std::cell::Cell::new(0));
+            let sync = |handle: &File| {
+                synced.set(synced.get() + 1);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let answer = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
+            let left = OpenError::Failed {
+                step: "empty the store's log",
+                class: ErrorClass::Other,
+                code: 0,
+            };
+            assert_eq!(
+                answer.map(drop),
+                Err(left),
+                "an ignored BEGIN refuses the step"
+            );
+            assert_eq!(
+                synced.get(),
+                0,
+                "no sync of the log and none of the directory"
+            );
+            assert_eq!(bytes(&dir), before, "the file and the log keep their bytes");
             remove(&dir);
         }
     }
