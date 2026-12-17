@@ -778,7 +778,6 @@ mod tests {
 
         use crate::engine::witness::FAILED_SOURCE_READ;
         use crate::ports::{Method, Outcome};
-        use crate::report::Word;
         use crate::roles::intake::PROBE_FAILURE_STORED;
 
         const SEARCH_BOUND: u64 = 4096;
@@ -788,14 +787,10 @@ mod tests {
             let [outer, top] = stack.as_slice() else {
                 return None;
             };
-            let mut commits = log.iter().enumerate().skip(stored + 1);
-            let mut next_commit = || {
-                let at = commits.find(|(_, entry)| entry.0 == *outer && entry.1 == Method::Commit);
-                at.map(|(at, _)| at)
-            };
-            let (Some(conflict), Some(cleared)) = (next_commit(), next_commit()) else {
-                return None;
-            };
+            let mut commits = (stored + 1..log.len())
+                .filter(|at| log[*at].0 == *outer && log[*at].1 == Method::Commit);
+            let conflict = commits.next()?;
+            let cleared = commits.next()?;
             let pumps = outer != nested && outer.0 < 2 && nested.0 < 2;
             let recorded =
                 pumps && (top, method, outcome) == (nested, &Method::Commit, &Outcome::Done);
