@@ -103,35 +103,28 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
     assert!(!at.exists(), "the vanished name stays absent");
 
     File::create_new(&at).expect("make an empty index");
-    set_mode(&at, 0o400);
     let found = fs::symlink_metadata(&at).expect("the first read");
-    set_mode(&at, 0o600);
     fs::write(&at, b"index").expect("give the index bytes");
-    set_mode(&at, 0o400);
-    assert_eq!(owner_only(&at, &found), Err(REFUSED), "bytes at 0400");
-    assert_eq!(mode(&at), 0o400, "the index with bytes keeps its mode");
-    assert_eq!(
-        fs::read(&at).expect("read the index"),
-        b"index",
-        "and its bytes"
-    );
+    for (bits, answer) in [(0o600, Ok(())), (0o400, Err(REFUSED))] {
+        set_mode(&at, bits);
+        assert_eq!(owner_only(&at, &found), answer, "bytes at {bits:03o}");
+        assert_eq!(mode(&at), bits, "bytes at {bits:03o}: the mode stays");
+        let held = fs::read(&at).expect("read the index");
+        assert_eq!(held, b"index", "bytes at {bits:03o}: the bytes stay");
+    }
 
-    set_mode(&at, 0o600);
-    fs::remove_file(&at).expect("remove the index");
-    File::create_new(&at).expect("make an empty index");
-    set_mode(&at, 0o400);
-    let found = fs::symlink_metadata(&at).expect("the first read");
     let other = dir.with_file_name("other");
     File::create_new(&other).expect("make another file");
     set_mode(&other, 0o400);
     fs::rename(&other, &at).expect("replace the index");
     let replaced = fs::symlink_metadata(&at).expect("read the replaced index");
-    assert_ne!(
-        replaced.ino(),
-        found.ino(),
-        "another file stands at the name"
-    );
+    assert_ne!(replaced.ino(), found.ino(), "another file at the name");
     assert_eq!(owner_only(&at, &found), Err(REFUSED), "a replaced file");
     assert_eq!(mode(&at), 0o400, "the replaced file keeps its mode");
+
+    fs::hard_link(&at, dir.with_file_name("second")).expect("link the index");
+    plant(&dir, "second");
+    assert_eq!(owner_only(&at, &replaced), Err(REFUSED), "a second link");
+    assert_eq!(mode(&at), 0o400, "the linked index keeps its mode");
     remove(&dir);
 }

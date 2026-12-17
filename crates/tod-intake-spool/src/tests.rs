@@ -10180,6 +10180,7 @@ fn a_first_open_sets_0600_on_an_empty_index_and_keeps_an_index_with_bytes() {
         }
         let found = std::fs::symlink_metadata(index_of(&dir)).expect("read the index");
         assert_eq!(found.len() == 0, empty, "{row}");
+        settled(&dir);
         let (file, mode) = reopened(&dir, row);
         assert_eq!(
             file,
@@ -10199,6 +10200,7 @@ fn an_open_under_the_shared_lock_leaves_an_empty_index_at_a_masked_mode() {
     let (dir, _) = two_commits(&mut case, true);
     emptied(&dir, 0o200);
     let log = files(&dir).1;
+    settled(&dir);
     let held = File::open(&dir).expect("open the spool directory");
     held.lock_shared()
         .expect("hold the directory's lock shared");
@@ -10233,54 +10235,84 @@ fn open_refuses_an_index_that_is_no_regular_file() {
     std::fs::remove_file(&index).expect("remove the index that the writer kept");
     let target = case.file(case.path().join("target"));
     File::create_new(&target).expect("make the link's target");
+    let absent = case.path().join("absent");
     let log = files(&dir).1;
+    let fifo = |bits: u32| {
+        mkfifo(&index);
+        let both = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&index);
+        let ends = both.expect("hold both ends of the FIFO");
+        set_index_mode(&dir, bits);
+        Some(ends)
+    };
+    let directory = || {
+        std::fs::create_dir(&index).expect("make a directory");
+        None
+    };
+    let link = |to: &Path| {
+        symlink(to, &index).expect("link the index's name");
+        None
+    };
+    let rows: [(&str, &dyn Fn() -> Option<File>); 5] = [
+        ("a FIFO at 0600", &|| fifo(0o600)),
+        ("a FIFO at 0400", &|| fifo(0o400)),
+        ("a directory", &directory),
+        ("a link", &|| link(&target)),
+        ("a dangling link", &|| link(&absent)),
+    ];
+    let entry = || {
+        let found = std::fs::symlink_metadata(&index).expect("read the entry");
+        (found.file_type(), found.permissions().mode() & 0o7777)
+    };
     let refused = Err(OpenError::Failed {
         step: super::LOG,
         code: 0,
     });
-    for row in [
-        "a FIFO at 0600",
-        "a FIFO at 0400",
-        "a directory",
-        "a link",
-        "a dangling link",
-    ] {
-        let mut ends = None;
-        match row {
-            "a FIFO at 0600" | "a FIFO at 0400" => {
-                mkfifo(&index);
-                let both = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&index);
-                ends = Some(both.expect("hold both ends of the FIFO"));
-                let bits = if row == "a FIFO at 0400" {
-                    0o400
-                } else {
-                    0o600
-                };
-                set_index_mode(&dir, bits);
-            }
-            "a directory" => std::fs::create_dir(&index).expect("make a directory"),
-            "a link" => symlink(&target, &index).expect("link the index's name"),
-            _ => symlink(case.path().join("absent"), &index).expect("link to no entry"),
-        }
-        let kind = std::fs::symlink_metadata(&index)
-            .expect("read the entry")
-            .file_type();
+    for (row, plant) in rows {
+        let ends = plant();
+        let before = entry();
         assert_eq!(IntakeSpool::open(&dir).map(drop), refused, "{row}");
-        let found = std::fs::symlink_metadata(&index).expect("read the entry again");
-        assert_eq!(found.file_type(), kind, "{row}: the entry stands");
-        if row == "a FIFO at 0400" {
-            assert_eq!(found.permissions().mode() & 0o777, 0o400, "{row}: its mode");
-        }
+        assert_eq!(entry(), before, "{row}: the entry stands with its mode");
         assert_eq!(files(&dir).1, log, "{row}: the log keeps its bytes");
         drop(ends);
-        if row == "a directory" {
+        if before.0.is_dir() {
             std::fs::remove_dir(&index).expect("remove the directory");
         } else {
             std::fs::remove_file(&index).expect("remove the entry");
         }
     }
+    case.remove();
+}
+
+#[test]
+fn a_first_open_whose_second_read_of_an_empty_index_fails_leaves_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("index-second-read");
+    let (dir, _) = two_commits(&mut case, true);
+    emptied(&dir, 0o400);
+    settled(&dir);
+    let index = index_of(&dir.canonicalize().expect("the spool path"));
+    PASS_METADATA.set(3);
+    FAIL_METADATA.set(Some(index.clone()));
+    let answer = IntakeSpool::open(&dir).map(drop);
+    let failed = OpenError::Failed {
+        step: "read the spool's metadata",
+        code: 5,
+    };
+    assert_eq!(answer, Err(failed), "the repair's second read fails");
+    let spent = FAIL_METADATA.with_borrow(Option::is_none) && PASS_METADATA.get() == 0;
+    assert!(
+        spent,
+        "two reads of the entries and the repair's first read passed"
+    );
+    let found = std::fs::symlink_metadata(&index).expect("read the index");
+    let mode = found.permissions().mode() & 0o777;
+    assert_eq!(
+        (found.len(), mode),
+        (0, 0o400),
+        "the index stays empty at 0400"
+    );
     case.remove();
 }

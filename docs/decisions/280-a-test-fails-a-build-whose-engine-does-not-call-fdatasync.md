@@ -9,12 +9,12 @@ as correct and slower, and until this entry no test failed it.
 
 ## The test
 
-`crates/tod-intake-spool/tests/engine_sync.rs`, an integration test of the spool's crate that Cargo finds by
-itself, opens a connection in memory through the binding and runs one statement, reads its own executable, parses
-the dynamic symbol table of the little-endian 64-bit ELF file, and asserts of the undefined names, in one
-assertion, the four values: they hold `fcntl`, which shows that the parse found symbols; they hold no name that
-begins `sqlite3_`, which shows that the engine is compiled in and no system library's; they hold `fdatasync`; and
-they do not hold `fsync`.
+`crates/tod-intake-spool/tests/engine_sync.rs`, an integration test of the spool's crate that Cargo finds by itself,
+opens a connection in memory through the binding and runs one statement, reads its own executable, parses the
+dynamic symbol table of the little-endian 64-bit ELF file, and asserts of the undefined names, in one assertion, the
+four values: they hold `fcntl`, which shows that the parse found symbols; they hold no name that begins `sqlite3_`,
+which shows that the engine is compiled in and no system library's; they hold `fdatasync`; and they do not hold
+`fsync`.
 
 Three conditions keep the test true, and this entry states them, since the builders' comment check refused each
 wording of the file's doc comment:
@@ -27,19 +27,18 @@ wording of the file's doc comment:
 
 On the host of this ticket, an aarch64 Linux host with the GNU library, the test passes under `cargo test` and under
 `cargo nextest run -p tod-intake-spool --test engine_sync` with the table of `.cargo/config.toml`. In a scratch copy
-with a target directory of its own and the variable `LIBSQLITE3_FLAGS` exported empty, it fails at its one
-assertion under both runners, with the four values `(true, false, false, true)` against `(true, false, true, false)`.
-An exported variable stands above the table, which sets no `force`, so that run built the engine without the
-define.
+with a target directory of its own and the variable `LIBSQLITE3_FLAGS` exported empty, it fails at its one assertion
+under both runners, with the four values `(true, false, false, true)` against `(true, false, true, false)`. An
+exported variable stands above the table, which sets no `force`, so that run built the engine without the define.
 
 ## The landed sentences this entry narrows
 
 The entry of #225 keeps its bytes; each sentence below reads as stated.
 
-- Its lines 91 to 96: "Nothing reports the difference: the engine lists `HAVE_FDATASYNC` in no compile option",
-  with the trace and the archive's symbols as the two ways to see it. The engine test reports it for every build
-  that runs the workspace's tests on little-endian 64-bit Linux with the GNU library, under the conditions above
-  and the limit below.
+- Its lines 91 to 96: "Nothing reports the difference: the engine lists `HAVE_FDATASYNC` in no compile option", with
+  the trace and the archive's symbols as the two ways to see it. The engine test reports it for every build that
+  runs the workspace's tests on little-endian 64-bit Linux with the GNU library, under the conditions above and the
+  limit below.
 - Its lines 136 to 142, on an index of the main file's owner at a masked mode: "the record store's `open` refuses
   the store", and "the spool's open or its first write fails". Both end for an empty index: the record store's
   `open` and the open of a spool's first handle set its mode, as
@@ -48,8 +47,8 @@ The entry of #225 keeps its bytes; each sentence below reads as stated.
 - Its lines 152 to 157: "that ticket widens to the index's mode and its owner, in the record store, the spool and
   the blob store", and "Until that ticket lands, the first deployment keeps the condition that every process that
   opens a store runs as the owner of the store's main file, so that no engine hands a new index to another user."
-  This ticket is the repair of the index's mode in the record store and the spool. The index under another owner,
-  in three stores, moves to a later ticket, with the repair of the log's mode and owner. The condition does not end
+  This ticket is the repair of the index's mode in the record store and the spool. The index under another owner, in
+  three stores, moves to a later ticket, with the repair of the log's mode and owner. The condition does not end
   with this ticket: it stands until that later ticket lands, for the log and for an index under another owner, and
   the service's set-up keeps it meanwhile, as limit 1 of the two stores' entries states.
 

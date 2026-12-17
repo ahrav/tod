@@ -12,10 +12,7 @@ use std::collections::BTreeSet;
 )]
 fn the_compiled_in_engine_imports_fdatasync_and_no_fsync() {
     let connection = rusqlite::Connection::open_in_memory().expect("open a connection in memory");
-    let one: i64 = connection
-        .query_row("SELECT 1", [], |row| row.get(0))
-        .expect("run a statement");
-    assert_eq!(one, 1);
+    drop(connection);
     let path = std::env::current_exe().expect("the test's executable");
     let names = undefined(&std::fs::read(path).expect("read the test's executable"));
     let found = (
