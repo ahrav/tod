@@ -129,7 +129,7 @@ impl Kernel {
         hash: &ContentHash,
     ) -> Result<Manifest, TraceError> {
         let bound = MAX_MANIFEST_LEN as u64;
-        match self.ports.blob_store.get_within(compartment, hash, bound)? {
+        match self.read_within(compartment, hash, bound)? {
             BoundedBlob::Absent => Err(TraceError::MissingManifest),
             BoundedBlob::Within(bytes) => {
                 Manifest::from_blob(&bytes, hash).map_err(TraceError::MalformedManifest)
@@ -158,22 +158,29 @@ impl Kernel {
                 _ => return Err(TraceError::ForeignPart(index)),
             },
         };
-        match self
-            .ports
-            .blob_store
-            .get_within(compartment, &hash, bound)?
-        {
+        match self.read_within(compartment, &hash, bound)? {
             BoundedBlob::Absent => Err(TraceError::MissingPart(index)),
             BoundedBlob::Within(bytes) if ContentHash::of(&bytes) == hash => {
                 let len = bytes.len() as u64;
                 Ok((bytes, len))
             }
             BoundedBlob::Within(_) => Err(TraceError::PartMismatch(index)),
-            BoundedBlob::Longer(len) if len > bound => Ok((Vec::new(), len)),
-            BoundedBlob::Longer(_) => Err(TraceError::Port(PortError::new(
+            BoundedBlob::Longer(len) => Ok((Vec::new(), len)),
+        }
+    }
+
+    fn read_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, TraceError> {
+        match self.ports.blob_store.get_within(compartment, hash, bound)? {
+            BoundedBlob::Longer(len) if len <= bound => Err(TraceError::Port(PortError::new(
                 PortErrorKind::OutcomeUnknown,
                 "the blob store answered a length within the bound as longer",
             ))),
+            answer => Ok(answer),
         }
     }
 
@@ -1555,6 +1562,7 @@ mod tests {
     struct Understating {
         inner: InMemoryBlobStore,
         understated: ContentHash,
+        reported: Option<u64>,
     }
 
     impl BlobStore for Understating {
@@ -1577,44 +1585,63 @@ mod tests {
             bound: u64,
         ) -> Result<BoundedBlob, PortError> {
             if *hash == self.understated {
-                return Ok(BoundedBlob::Longer(bound));
+                return Ok(BoundedBlob::Longer(self.reported.unwrap_or(bound)));
             }
             self.inner.get_within(compartment, hash, bound)
         }
     }
 
-    #[test]
-    fn a_longer_answer_within_the_bound_is_refused_and_counts_no_part() {
-        let understated = ContentHash::of(b"xy");
+    fn understating(
+        understated: ContentHash,
+        reported: Option<u64>,
+    ) -> (Arc<Understating>, InMemoryPorts, Kernel) {
         let store = Arc::new(Understating {
             inner: InMemoryBlobStore::new(),
             understated,
+            reported,
         });
         let memory = InMemoryPorts::new(3);
         let ports = Ports {
             blob_store: store.clone(),
             ..memory.ports()
         };
-        let kernel = kernel(ports);
+        let home = context(1).compartment;
+        for bytes in [&b"abc"[..], b"xy"] {
+            store
+                .put(home, bytes)
+                .expect("the blob store takes the blob");
+        }
+        (store, memory, kernel(ports))
+    }
+
+    #[test]
+    fn a_longer_answer_within_the_bound_is_refused_and_counts_no_part() {
+        let (abc, xy) = (ContentHash::of(b"abc"), ContentHash::of(b"xy"));
         let home = context(1);
-        let head = store
-            .put(home.compartment, b"abc")
-            .expect("the blob store takes the blob");
-        assert_eq!(store.put(home.compartment, b"xy"), Ok(understated));
-        let parts = vec![EvidenceRef::Blob(head), EvidenceRef::Blob(understated)];
+        let manifest = |parts: [ContentHash; 2], stated: u64, prompt: &[u8]| {
+            let parts = parts.map(EvidenceRef::Blob).to_vec();
+            Manifest::new(parts, vec![], stated, ContentHash::of(prompt)).expect("no breakpoints")
+        };
         let refused = TraceError::Port(PortError::new(
             PortErrorKind::OutcomeUnknown,
             "the blob store answered a length within the bound as longer",
         ));
-        for (stated, prompt) in [(5, &b"abcxy"[..]), (3, b"abc")] {
-            let manifest = Manifest::new(parts.clone(), vec![], stated, ContentHash::of(prompt))
-                .expect("no breakpoints");
+        for (row, manifest, reported) in [
+            ("the bound 2", manifest([abc, xy], 5, b"abcxy"), None),
+            ("the bound 0", manifest([abc, xy], 3, b"abc"), None),
+            (
+                "0 below the bound 3",
+                manifest([xy, abc], 3, b"abc"),
+                Some(0),
+            ),
+        ] {
+            let (store, memory, kernel) = understating(xy, reported);
             let bytes = bytes_of(&manifest);
             let commits = memory.record_store().commits();
             assert_eq!(
                 refusal(kernel.record_model_request(&home, &manifest)),
                 refused,
-                "the recording, stated {stated}"
+                "{row}: the recording"
             );
             assert_eq!(
                 (
@@ -1622,7 +1649,7 @@ mod tests {
                     store.inner.get(home.compartment, &ContentHash::of(&bytes))
                 ),
                 (commits, Ok(None)),
-                "stated {stated}: the refused recording writes no entry and no manifest"
+                "{row}: the refused recording writes no entry and no manifest"
             );
             let payload = TracePayload::Bytes(bytes);
             let id = kernel
@@ -1631,9 +1658,21 @@ mod tests {
             assert_eq!(
                 refusal(kernel.rebuild_prompt(id)),
                 refused,
-                "the rebuild, stated {stated}"
+                "{row}: the rebuild"
             );
         }
+
+        let bytes = bytes_of(&manifest([abc, xy], 5, b"abcxy"));
+        let (_store, _memory, kernel) = understating(ContentHash::of(&bytes), None);
+        let payload = TracePayload::Bytes(bytes);
+        let id = kernel
+            .record_trace(&home, TraceLabel::Request.kind(), payload)
+            .expect("the entry is recorded");
+        assert_eq!(
+            refusal(kernel.rebuild_prompt(id)),
+            refused,
+            "a stored manifest answered by a length within its bound"
+        );
     }
 
     #[test]

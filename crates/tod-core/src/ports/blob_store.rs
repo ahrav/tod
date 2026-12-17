@@ -206,8 +206,13 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         None,
         "a blob of the other compartment is absent from the first"
     );
-    for bound in [0, len, u64::MAX] {
-        for (compartment, key) in [(home, &own_hash), (other, &hash)] {
+    let own_len = own.len() as u64;
+    for (compartment, key, key_len) in [
+        (home, &own_hash, own_len),
+        (other, &hash, len),
+        (other, &empty, 0),
+    ] {
+        for bound in [0, key_len, u64::MAX] {
             assert_eq!(
                 within(compartment, key, bound),
                 BoundedBlob::Absent,

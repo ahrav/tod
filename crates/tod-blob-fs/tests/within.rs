@@ -194,7 +194,7 @@ mod within {
     }
 
     #[test]
-    fn a_read_within_a_bound_reads_the_length_and_the_bytes_in_one_select() {
+    fn a_read_within_a_bound_prepares_one_select() {
         let at = compartment(6);
         let payload = vec![0x5b_u8; 2000];
         let hash = ContentHash::of(&payload);
@@ -216,16 +216,18 @@ mod within {
             }))
             .expect("install the authorizer");
         store.adopt(at, connection).expect("adopt the connection");
-        for (bound, expected) in [
-            (2000, BoundedBlob::Within(payload.clone())),
-            (1999, BoundedBlob::Longer(2000)),
+        let missing = ContentHash::of(b"never put");
+        for (key, bound, expected) in [
+            (&hash, 2000, BoundedBlob::Within(payload.clone())),
+            (&hash, 1999, BoundedBlob::Longer(2000)),
+            (&missing, 2000, BoundedBlob::Absent),
         ] {
             selects.store(0, Ordering::SeqCst);
-            assert_eq!(answer(&store, at, &hash, bound), Ok(expected));
+            assert_eq!(answer(&store, at, key, bound), Ok(expected));
             assert_eq!(
                 selects.load(Ordering::SeqCst),
                 1,
-                "a read within {bound} runs one SELECT"
+                "a read within {bound} prepares one SELECT"
             );
         }
         drop(store);

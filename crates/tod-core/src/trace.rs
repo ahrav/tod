@@ -525,6 +525,7 @@ pub enum TraceError {
     /// `PortError` the kernel builds, its detail the commit's result: `Conflict`, `Fenced` and `Invalid`, which
     /// commit nothing, are `Refused`; `Unavailable` and any later result, which may have applied, are
     /// `OutcomeUnknown`.
+    /// When a read returns `BoundedBlob::Longer(len)` with `len <= bound`, the kernel builds an `OutcomeUnknown`.
     Port(PortError),
     /// A rebuild: every part read and the summed length and the whole hash matched, but reserving room for the
     /// prompt's bytes or its breakpoint offsets failed, so no prompt is held. Recording holds one part at a time,
