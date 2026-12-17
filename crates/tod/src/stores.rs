@@ -258,8 +258,8 @@ pub enum Unlocked {
 
 /// `lock` takes an exclusive advisory lock on `dir` and answers `Unlocked::Held` at once where another open of
 /// the directory holds it. The trailing `.` of the opened path requires `dir` to resolve to a directory. The
-/// lock follows the directory's inode across a rename and lasts until the last descriptor for that open file
-/// description closes. A `dir` that is a link to a directory locks the link's target.
+/// lock follows the directory's inode across a rename and lasts until the system releases that open file
+/// description. A `dir` that is a link to a directory locks the link's target.
 ///
 /// # Errors
 ///

@@ -55,7 +55,8 @@ last field of `Opened`, the service's lock the last field of `Wired`, and in `ma
 arm of a command, so it drops behind the command's ports. The entry keeps the wired value until it returns, and the
 process ends there. The order rests on the fields' order and on the binding's name: a `let` whose pattern ignores
 the field, or binds it by `_`, releases the lock at the end of that statement, and a reorder of the fields compiles.
-In `main` the lease stays in the matched value to the end of the match, whatever the arm's pattern names. Three
+In `main` the running arm binds the lease as `_lease`, which holds it to the end of the arm, and on a failed store
+open `leased` drops the lease before `main` writes its line. Three
 groups of cases (a second start, two first starts and a command held inside its run) see from outside that each lock
 stands for its holder's life; the order of the last drops rests on the declaration order and on the rustdoc of both
 values, which states it. The loads, the drills and the cases that set a root up twice in one process drop the first
@@ -69,7 +70,7 @@ which for an ending process runs behind the close of all its descriptors (read i
 `__fput` for this lock, which an ending task runs as task work; and `exit_files` ahead of `exit_task_work` in
 `do_exit`). So a successor that takes the lease finds no record lock of the dead process on an engine file, and its
 first connection rebuilds the engine's index. The lease rests on the system for this order, which holds where the
-ending process drops the last reference to the lease's open file, as the service and the binary's commands do. A
+ending process drops the last reference to the lease's open file. A
 child that the holder forked and that has not yet reached its exec, or another process that holds a reference to
 that open file for an instant, as a read of the holder's `/proc/<pid>/fdinfo` entry does, can drop the last
 reference ahead of the ending process's close of an engine file, and the lock is then released while a record lock

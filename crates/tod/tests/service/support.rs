@@ -778,7 +778,10 @@ pub fn fill(pipe: impl std::os::fd::AsFd) -> usize {
     loop {
         match pipe.write(b"\n") {
             Ok(count) => filled += count,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return filled,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(filled > 0, "descriptor {descriptor} takes a byte");
+                return filled;
+            }
             Err(error) => panic!("the pipe fills: {error}"),
         }
     }

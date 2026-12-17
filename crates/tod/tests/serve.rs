@@ -3715,6 +3715,29 @@ mod the_guard_of_a_test_child {
         assert!(filled.is_err(), "the fill refuses a regular file");
         assert_eq!(std::fs::read(&path).expect("the file reads"), b"kept\n");
         drop(file);
+        let null = std::fs::OpenOptions::new().write(true).open("/dev/null");
+        let null = null.expect("the null device opens");
+        let filled = std::panic::catch_unwind(|| support::fill(&null));
+        assert!(filled.is_err(), "the fill refuses a character device");
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_started_inside_a_watch_holds_no_descriptor_of_its_queue() {
+        let case = Case::new("guard-watch-queue");
+        let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
+        let shell = shells.into_iter().find(|shell| shell.is_file());
+        let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
+        command
+            .args(["-c", "for fd in /proc/$$/fd/*; do readlink \"$fd\"; done"])
+            .stdin(Stdio::null());
+        let end = case.root().join("watch-end");
+        let (ran, _) = support::watch::during(&end, &[], support::watch::OPEN, || {
+            support::ran(command, "listing")
+        });
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(!out.is_empty() && !out.contains("inotify"), "{ran:?}");
         case.finish();
     }
 }

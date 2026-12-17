@@ -68,7 +68,9 @@ pub fn during<T>(
     assert!(queue >= 0, "an inotify instance");
     // SAFETY: `queue` is an open descriptor created above, and `file` is its only owner.
     let file = unsafe { File::from_raw_fd(queue) };
-    let mut file = file.try_clone().expect("a close-on-exec copy of the queue");
+    let copy = file.try_clone().expect("a close-on-exec copy of the queue");
+    drop(file);
+    let mut file = copy;
     let queue = file.as_raw_fd();
     let watch = |path: &Path, mask: u32| {
         let name = CString::new(path.as_os_str().as_bytes()).expect("a path");
