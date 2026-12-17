@@ -471,9 +471,9 @@ fn row(tools: &Tools, setting: &Setting, fault: Fault) -> (usize, String) {
     let probed: Vec<&str> = acks
         .lines()
         .map(|line| line.split('\t').collect::<Vec<_>>())
-        .filter(|fields| fields.get(2).is_some_and(|id| id.ends_with("900")))
+        .filter(|fields| fields.get(1) == Some(&"probe"))
         .map(|fields| {
-            if fields[3] == "OK" {
+            if fields[3] == "ACKED" {
                 "ACKNOWLEDGED"
             } else {
                 "refused"

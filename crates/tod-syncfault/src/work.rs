@@ -1476,7 +1476,10 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                         if let Some(held) = &handle {
                             log.step("put on the faulted handle");
                             match held.put(S::PROBE) {
-                                Ok(detail) => log.line("put", S::PROBE, "OK", &detail),
+                                Ok(detail) => {
+                                    log.line("put", S::PROBE, "OK", &detail);
+                                    log.line("probe", S::PROBE, "ACKED", &detail);
+                                }
                                 Err(text) => log.line("probe", S::PROBE, "REFUSED", &text),
                             }
                         }
@@ -1498,7 +1501,10 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                         if let Some(held) = &handle {
                             log.step("put on the faulted handle");
                             match held.put(S::PROBE) {
-                                Ok(detail) => log.line("put", S::PROBE, "OK", &detail),
+                                Ok(detail) => {
+                                    log.line("put", S::PROBE, "OK", &detail);
+                                    log.line("probe", S::PROBE, "ACKED", &detail);
+                                }
                                 Err(text) => log.line("probe", S::PROBE, "REFUSED", &text),
                             }
                         }
