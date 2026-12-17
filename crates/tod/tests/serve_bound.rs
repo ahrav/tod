@@ -446,16 +446,33 @@ fn a_blob_lock_through_eight_grants_leaves_each_task_at_the_bound_with_the_lock_
     }
 }
 
+fn blob_rows(case: &Case, clock: &StoreClock) -> i64 {
+    let layout = case.layout();
+    let file = blob_file(&layout, compartment(&layout, clock));
+    let own = Connection::open(file).expect("a connection on the blob file");
+    own.query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
+        .expect("the blob file's row count")
+}
+
 #[test]
 fn a_submit_refused_through_eight_grants_leaves_eight_entries_of_one_hash() {
     for answer in [Answer::Unavailable, Answer::Refused, Answer::Duplicate] {
         let shape = format!("submit {answer:?}");
-        let (case, clock) = set_up("serve-bound-submit", &ARRIVALS[..1]);
-        let count = passes(&looped(&case, &clock, Shape::Submit(answer), 2));
-        let held = Held::read(&case.layout(), &clock);
-        ended_done(&shape, 2, count, &held, &status(&case, &clock));
-        assert_eq!((held.entries(), held.hashes()), (3, 1), "{shape}");
-        case.finish();
+        let mut rows = Vec::new();
+        for rounds in [2, 7] {
+            let (case, clock) = set_up("serve-bound-submit", &ARRIVALS[..1]);
+            let count = passes(&looped(&case, &clock, Shape::Submit(answer), rounds));
+            let held = Held::read(&case.layout(), &clock);
+            ended_done(&shape, rounds, count, &held, &status(&case, &clock));
+            assert_eq!((held.entries(), held.hashes()), (rounds + 1, 1), "{shape}");
+            rows.push(blob_rows(&case, &clock));
+            case.finish();
+        }
+        eprintln!(
+            "bound: {shape}: the blob file holds {} rows behind 3 checkpoint entries and {} behind 8",
+            rows[0], rows[1]
+        );
+        assert_eq!(rows[0], rows[1], "{shape}: the entries share one blob");
 
         let rounds = RESTART_BOUND as usize;
         let (case, clock) = set_up("serve-bound-submit", &ARRIVALS[..1]);
