@@ -230,6 +230,15 @@ error of the store file can fail one pass of each open handle, and each such han
    behind a truncation that failed, as on a realtime inode of XFS at a full device, reads as an empty log to the
    step's read of one byte, which no case of this host can make. The first deployment's data directory stands on
    no realtime device of XFS.
+9. **A writer killed inside a restart of the log.** At a restart the engine publishes the new header, with a frame
+   count of 0, by `walIndexWriteHdr` before it clears the copied count by `AtomicStore(&pInfo->nBackfill, 0)`
+   (`walRestartHdr`, `sqlite3.c` 69106 to 69117). A writer of this binary that is killed between the two leaves a
+   peer that lives on, and so keeps the index, trusting a copied count that is stale, with no foreign writer of
+   the index; once the peer's commits have grown the log again, a truncating pass of that peer, at the bound or at
+   the step, trusts the count and can truncate frames it never copied, as the base's close checkpoint trusts it
+   too. The first deployment keeps one process a store, which rules the peer out, and issue #295 writes the entry
+   on that window for the three stores; its body records a measurement outside this repository, 540 of 1,111
+   acknowledged puts missing in a crash probe of the restart beside a live peer.
 
 ## An empty entry that did not stand
 
