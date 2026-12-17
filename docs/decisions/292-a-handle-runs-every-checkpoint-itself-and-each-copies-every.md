@@ -308,7 +308,7 @@ Nine limits stay.
    payload only where the same connection closes the file last, and beside a peer whose step runs first the
    payload is lost all the same.
 
-**The cases.** Fifteen unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
+**The cases.** Eighteen unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
 behind the log's end holds back, behind a put past the threshold on a connection of the lazy open, leaves the mark at
 0, the file's bytes as they were and the busy timeout at 5,000 ms, and runs again and whole once the reader has
 left; an image of the saved file with the pages of the saved log's frames above the saved mark written over it, and
@@ -333,7 +333,7 @@ handle's drop keeps the file's and the log's bytes. The three cases of a pass th
 holds back, behind a commit, at the step and at the bound, read no pending interrupt on the handle's connection
 behind it. The case of the bound refuses the first put that starts beside a log at or above the bound, refuses a
 put at a bound set to the log's length, and lets a repeat through with the bound restored and the reader standing.
-The probe stage added six of the fifteen. A full pass that reads a log cut to its header answers its put
+The probe stage added six of the eighteen. A full pass that reads a log cut to its header answers its put
 `OutcomeUnknown` with the detail `copy the compartment's log failed: I/O error, code 522`, quarantines at that step
 with the class I/O and holds the close checkpoint. At a bound of 1 byte and a busy timeout of 25 ms a pass beside a
 reader behind the log's end answers held back no sooner than that timeout, which is the one case that waits on a
@@ -345,6 +345,14 @@ the cached pages, so the handle reads a changed frame as the log holds it. The p
 the case of a denied statement fails the read of the busy timeout behind a denied pass at the bound and still
 reads the denial's code 23, and the case of the bound reads a handle's starting threshold of 1,000 frames and bound
 of 256 MiB, and the checkpoint on close as it stood behind the refusal.
+The mutation stage added three of the eighteen. A reading whose mark stands at the frame count, behind a peer's
+checkpoint that copied every frame, runs no pass, and a reading of more frames than the mark runs one. A read of
+the busy timeout that an authorizer denies behind the restore quarantines at `copy the compartment's log` with code
+23: behind a whole pass after a commit the put answers `OutcomeUnknown` with the payload standing and every frame
+copied, and behind a held-back pass at the bound it answers `Unavailable` with nothing written and the mark at 0.
+At a bound of 1 byte and a busy timeout of zero a pass beside a reader at the log's end copies every frame, answers
+busy at the log's restart with no fault and with no payload written, and lets the same put through once the reader
+has left.
 Three more cases hold the image's replay to its bound and to the frames its log holds. Five cases of the first-use step read the step through the function, by the lead's ruling of 17
 December: a step reads the busy timeout twice, a busy step beside an older reader leaves the mark at 0, and an
 interrupt behind the checkpoint statement's row holds the step back.
