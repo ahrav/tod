@@ -41,10 +41,11 @@ so the bytes written again read as zeros after a power loss. The outside seat's 
 `tod/tod-1/outside/explore-store-sync-faults/bet-6` at commit `8fec4542` (its finding 14) read 136 of 414
 power-loss images inside the first-use step as a record store that does not open, in the ruled form of the second
 write and in the comparing form alike, and 0 of 189 on XFS. Under the mount option `nodelalloc` the outside rows
-read no loss in any image that mounts (382,885 images, two of which ext4 does not mount; the seat's finding 19),
-and the service's start check does not admit that option: the first deployment stands on XFS alone, by its check
-at every start. A repair on ext4 needs the bytes in blocks that no failed write-back touched, or a mount without
-delayed allocation, which the start check does not admit. No code of the stores reads a mount option.
+read no loss in any image that mounts (382,885 images, two of which ext4 does not mount; the seat's finding 19).
+The first deployment stands on XFS alone, by the service's start check at every start, which a ticket under the
+service's specification builds and which admits no ext4 mount, `nodelalloc` among them. A repair on ext4 needs
+the bytes in blocks that no failed write-back touched, or a mount without delayed allocation, which that check
+does not admit. No code of the stores reads a mount option.
 
 ## The sentences this narrows
 
