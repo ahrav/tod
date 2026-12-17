@@ -8,6 +8,11 @@
 //! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
 
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rusqlite::ffi::{SQLITE_BUSY, SQLITE_INTERRUPT};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -19,8 +24,8 @@ use tod_core::records::{
     CorrelationId, DeliveryId, EventId, FormError, Key, SourceId, TaskId, Timestamp, decode, encode,
 };
 
-use crate::error::{ErrorClass, Fault, Phase};
-use crate::{Inner, META, Meta, SqliteStore, layout};
+use crate::error::{ErrorClass, Fault, Phase, extended_code};
+use crate::{Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, sidecar};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
@@ -87,6 +92,14 @@ const SOURCES: [&str; 2] = [
 ];
 const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1";
 const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
+pub(crate) const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+pub(crate) const THRESHOLD: u64 = 1_000;
+pub(crate) const BOUND: u64 = 256 << 20;
+const LONG: u64 = 1_000 * (24 + 512);
+const PAUSE: Duration = Duration::from_millis(1);
+const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 
 /// The thirteen index columns of a row, each set or null: the twelve entry columns in `ENTRY_PARAMS` order and
 /// `pending_since`.
@@ -217,6 +230,58 @@ pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
     found.class() == ErrorClass::Busy && idle
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass {
+    Whole(i64, i64),
+    Held,
+}
+
+pub(crate) fn checkpoint(
+    connection: &mut Connection,
+    sql: &str,
+    patient: bool,
+) -> rusqlite::Result<Pass> {
+    let began = Instant::now();
+    let wait = timeout(connection)?;
+    let interrupt = connection.get_interrupt_handle();
+    let handler = move |_| {
+        if patient && began.elapsed() < wait {
+            std::thread::sleep(PAUSE);
+            return true;
+        }
+        interrupt.interrupt();
+        false
+    };
+    let answer = connection.busy_handler(Some(handler)).and_then(|()| {
+        loop {
+            match row(connection, sql) {
+                Ok(UNCOUNTED) if patient && began.elapsed() < wait => std::thread::sleep(PAUSE),
+                Ok((0, log, copied)) => break Ok(Pass::Whole(log, copied)),
+                Ok(_) => break Ok(Pass::Held),
+                Err(error)
+                    if matches!(extended_code(&error) & 0xff, SQLITE_BUSY | SQLITE_INTERRUPT) =>
+                {
+                    break Ok(Pass::Held);
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    });
+    let restored = connection
+        .busy_timeout(wait)
+        .and_then(|()| timeout(connection));
+    answer.and_then(|pass| restored.map(|_| pass))
+}
+
+fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
+    connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+}
+
+fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
+    let millis: i64 = connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    Ok(Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
+}
+
 enum Bad {
     Refused(PortError),
     Damaged,
@@ -236,6 +301,48 @@ impl SqliteStore {
 impl Inner {
     fn quarantine(&mut self, fault: Fault) {
         self.fault.get_or_insert(fault);
+    }
+
+    fn log_length(&self) -> u64 {
+        let main = self.connection.as_ref().and_then(Connection::path);
+        let main = main.filter(|main| !main.is_empty());
+        let found = main.map(|main| fs::symlink_metadata(sidecar(Path::new(main), "-wal")));
+        found.and_then(Result::ok).map_or(0, |found| found.len())
+    }
+
+    fn room(&mut self) -> Result<(), CommitError> {
+        let Some(connection) = self.connection.as_mut() else {
+            return Err(CommitError::Unavailable);
+        };
+        match checkpoint(connection, TRUNCATE, true) {
+            Ok(Pass::Whole(..)) => Ok(()),
+            Ok(Pass::Held) => Err(CommitError::Unavailable),
+            Err(error) => Err(self.failed(&error)),
+        }
+    }
+
+    fn copy(&mut self) -> Result<(), CommitError> {
+        let Some(connection) = self.connection.as_mut() else {
+            return Ok(());
+        };
+        let answer = match row(connection, NOOP) {
+            Ok((0, log, copied))
+                if u64::try_from(log).is_ok_and(|log| log >= self.threshold) && log > copied =>
+            {
+                checkpoint(connection, FULL, false).map(drop)
+            }
+            Err(error) if extended_code(&error) & 0xff == SQLITE_BUSY => Ok(()),
+            reading => reading.map(drop),
+        };
+        answer.map_err(|error| self.failed(&error))
+    }
+
+    fn failed(&mut self, error: &rusqlite::Error) -> CommitError {
+        self.quarantine(Fault::engine(Phase::Checkpoint, error));
+        if let Some(connection) = &self.connection {
+            let _ = connection.set_db_config(NO_CHECKPOINT, true);
+        }
+        CommitError::Unavailable
     }
 
     /// Each read and each commit on an unquarantined handle calls `settle` to roll back a transaction left open
@@ -771,6 +878,14 @@ impl RecordStore for SqliteStore {
         let encoded = transaction.puts().iter().map(Encoded::of);
         let encoded = encoded.collect::<Result<Vec<_>, _>>()?;
         let mark = i64::try_from(inner.last).map_err(|_| CommitError::Unavailable)?;
-        inner.apply(&transaction, &encoded, mark)
+        let length = inner.log_length();
+        if length >= inner.bound {
+            inner.room()?;
+        }
+        inner.apply(&transaction, &encoded, mark)?;
+        if length >= LONG {
+            inner.copy()?;
+        }
+        Ok(())
     }
 }

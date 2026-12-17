@@ -234,6 +234,7 @@ pub enum Phase {
     Read,
     /// `open` or `from_connection` could not open the store directory's handle, or its sync failed.
     DirectorySync,
+    Checkpoint,
 }
 
 impl fmt::Display for Phase {
@@ -248,6 +249,7 @@ impl fmt::Display for Phase {
             Self::Rollback => "rollback",
             Self::Read => "read",
             Self::DirectorySync => "directory sync",
+            Self::Checkpoint => "checkpoint",
         })
     }
 }

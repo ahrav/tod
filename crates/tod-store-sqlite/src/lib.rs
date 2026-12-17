@@ -27,10 +27,10 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
@@ -64,6 +64,7 @@ const OWNER_DIR: u32 = 0o700;
 const OWNER_FILE: u32 = 0o600;
 const FULL: i64 = 2;
 const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
+const AUTOCHECKPOINT: &str = "turn the automatic checkpoint off";
 const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
 const PENDING_STEPS: &str = "run the pending layout steps";
@@ -73,9 +74,6 @@ const HOLD_LOG: &str = "set the close checkpoint";
 const CHUNK: &str = "clear the store file's chunk size";
 const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
-const PAUSE: Duration = Duration::from_millis(1);
-/// When another connection holds the checkpoint lock, the engine reports busy with `-1` for both frame counts.
-const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
@@ -102,6 +100,8 @@ struct Inner {
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
+    threshold: u64,
+    bound: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +203,7 @@ impl SqliteStore {
         drop(file);
         let connection = open_file(&path)?;
         set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT)?;
         // `query_one` steps the statement to its end, so an error from committing the header reaches `create`.
         let mode: String = connection
             .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -358,11 +359,12 @@ impl SqliteStore {
         compared?;
         let stood = stands(&path);
         let held = open(dir);
-        let connection = open_file(&path)?;
+        let mut connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
+            .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, stood, sync))
             .and_then(|filled| {
-                validate_and_empty_log(&connection, layout::STEPS, &path, filled, sync)
+                validate_and_empty_log(&mut connection, layout::STEPS, &path, filled, sync)
             });
         Self::settle(connection, clock, false, true, Some(&path), checked)
             .map(|store| store.synced(held, sync))
@@ -459,7 +461,7 @@ impl SqliteStore {
     /// `adopt` runs `with_steps` with the functions that open the store directory's handle and sync it as
     /// arguments, so the unit tests reach the open and the sync.
     fn adopt(
-        connection: Connection,
+        mut connection: Connection,
         clock: HostClock,
         steps: &[&str],
         open: OpenDir<'_>,
@@ -480,7 +482,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate_and_empty_log(&connection, steps, &main, filled, sync)
+            validate_and_empty_log(&mut connection, steps, &main, filled, sync)
         });
         Self::settle(connection, clock, keep, full, None, checked)
             .map(|store| store.synced(held, sync))
@@ -552,6 +554,8 @@ impl SqliteStore {
                 last: 0,
                 meta,
                 fault: None,
+                threshold: store::THRESHOLD,
+                bound: store::BOUND,
             }),
             clock,
         }
@@ -879,12 +883,14 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
     let wal = sidecar(main, "-wal");
     match regular(&wal)? {
         Some(found) if shared(main, &found) => Err(OpenError::NotRegularFile),
-        Some(found) if found.len() > 0 => Ok(true),
-        Some(_) if stood => File::open(&wal)
-            .and_then(|log| sync(&log))
-            .map_err(OpenError::io(SYNC_LOG))
-            .map(|()| false),
-        _ => Ok(false),
+        Some(_) => {
+            let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
+            if stood && !holds {
+                sync(&log).map_err(OpenError::io(SYNC_LOG))?;
+            }
+            Ok(holds)
+        }
+        None => Ok(false),
     }
 }
 
@@ -895,7 +901,7 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
 }
 
 fn validate_and_empty_log(
-    connection: &Connection,
+    connection: &mut Connection,
     steps: &[&str],
     main: &Path,
     filled: bool,
@@ -908,50 +914,37 @@ fn validate_and_empty_log(
     Ok(checked)
 }
 
-fn empty_log(connection: &Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
+fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
-    let holds = match fs::symlink_metadata(&wal) {
-        Ok(found) if found.is_file() && !shared(main, &found) => found.len() > 0,
+    match fs::symlink_metadata(&wal) {
+        Ok(found) if found.is_file() && !shared(main, &found) => {}
         Ok(_) => return Err(OpenError::NotRegularFile),
         Err(error) if absent(&error) => return Ok(()),
         Err(error) => return Err(OpenError::io(EMPTY_LOG)(error)),
-    };
-    let log = File::open(&wal).map_err(OpenError::io(SYNC_LOG))?;
-    let emptied = if holds {
-        checkpoint(connection)
-    } else {
-        Ok(())
-    };
+    }
+    let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
+    let emptied = if holds { truncate(connection) } else { Ok(()) };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
     emptied.and(synced)
 }
 
-fn checkpoint(connection: &Connection) -> Result<(), OpenError> {
-    let busy = OpenError::Failed {
-        step: EMPTY_LOG,
-        class: ErrorClass::Busy,
-        code: rusqlite::ffi::SQLITE_BUSY,
-    };
-    let began = Instant::now();
-    loop {
-        let answer: (i64, i64, i64) = connection
-            .query_one("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(OpenError::engine(EMPTY_LOG))?;
-        match answer {
-            (0, 0, 0) => return Ok(()),
-            UNCOUNTED => {}
-            (1, _, _) => return Err(busy),
-            _ => return Err(OpenError::setting(EMPTY_LOG)),
-        }
-        let timeout: u32 = scalar(connection, "PRAGMA busy_timeout", EMPTY_LOG)?;
-        let timeout = Duration::from_millis(timeout.into());
-        std::thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));
-        if began.elapsed() >= timeout {
-            return Err(busy);
-        }
+fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
+    match store::checkpoint(connection, store::TRUNCATE, true) {
+        Ok(store::Pass::Whole(0, 0)) => Ok(()),
+        Ok(store::Pass::Whole(..)) => Err(OpenError::setting(EMPTY_LOG)),
+        Ok(store::Pass::Held) => Err(OpenError::Failed {
+            step: EMPTY_LOG,
+            class: ErrorClass::Busy,
+            code: rusqlite::ffi::SQLITE_BUSY,
+        }),
+        Err(error) => Err(OpenError::engine(EMPTY_LOG)(error)),
     }
+}
+
+fn first_byte(wal: &Path) -> std::io::Result<(File, bool)> {
+    let log = File::open(wal)?;
+    let read = log.read_at(&mut [0], 0)?;
+    Ok((log, read > 0))
 }
 
 fn clean_empty_log(main: &Path) {
