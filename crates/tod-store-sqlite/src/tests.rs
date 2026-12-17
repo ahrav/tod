@@ -4343,6 +4343,37 @@ mod directory_sync {
             remove(&dir);
         }
 
+        #[test]
+        fn a_checkpoint_statement_run_again_behind_a_reset_is_compiled_again() {
+            let dir = logged_store("compiled-at-each-run");
+            let mut connection = connect(&dir);
+            let count = counting(&mut connection, Authorization::Allow, |_| {});
+            let statements = [
+                "PRAGMA main.wal_checkpoint(NOOP)",
+                "PRAGMA main.wal_checkpoint(FULL)",
+                "PRAGMA main.wal_checkpoint(TRUNCATE)",
+                "PRAGMA busy_timeout",
+            ];
+            for sql in statements {
+                let before = count.order().len();
+                let mut statement = connection.prepare(sql).expect("prepare the statement");
+                let mut compiled = vec![count.order().len() - before];
+                for _ in 0..3 {
+                    let rows = statement.query_map([], |_| Ok(()));
+                    let rows = rows.expect("run the statement").count();
+                    assert_eq!(rows, 1, "one row a run; {sql}");
+                    compiled.push(count.order().len() - before);
+                }
+                assert_eq!(
+                    compiled,
+                    [1, 1, 2, 3],
+                    "one compilation at the preparation, one more at each run behind a reset; {sql}"
+                );
+            }
+            drop(connection);
+            remove(&dir);
+        }
+
         fn peer_checkpoint(dir: &Path) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
             let (waits, waiting) = mpsc::channel();
             let (release, released) = mpsc::channel::<()>();
