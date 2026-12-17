@@ -1432,6 +1432,36 @@ mod tests {
         }
     }
 
+    /// With `bulk` set the slot's first step for a row names `BULK` intents. The kernel answers `TooLarge`
+    /// and the store holds the row's event `Pending` and no operation of the task. The slot's next step is
+    /// the row's own, which stores its intent.
+    #[test]
+    fn a_step_over_the_bound_is_refused_once_and_the_row_s_own_step_follows() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let mut bulky = (*plan(expected.clone(), None)).clone();
+        bulky.bulk = true;
+        let mut run = Run::new(Arc::new(bulky), Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+        let pending = |world: &World| {
+            let held = world.snapshot();
+            held.event(event).map(|event| event.status) == Some(EventStatus::Pending)
+        };
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        let counted = slot.counters().get(witness::STEP_TOO_LARGE).copied();
+        assert_eq!(counted, Some(1), "the step over the bound answers TooLarge");
+        assert!(world.task_operations(task).is_empty() && pending(&world));
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        assert_eq!(world.task_operations(task).len(), 1, "the row's own intent");
+        let counted = slot.counters().get(witness::STEP_TOO_LARGE).copied();
+        assert_eq!(counted, Some(1), "one step over the bound for a slot");
+        rig.engine.release();
+    }
+
     #[test]
     fn the_host_binds_a_first_row_s_event_that_is_not_bound() {
         let rig = rig();
