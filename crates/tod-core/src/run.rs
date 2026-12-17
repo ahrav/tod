@@ -857,8 +857,17 @@ mod tests {
             let versions = vec![GoalVersion::INITIAL; len];
             RunReply::WakeContext(WakeContext::new(task(), versions, vec![], vec![], vec![]))
         };
-        let replies: [(&str, &dyn Fn(usize) -> RunReply); 2] =
-            [("a model reply", &model), ("a wake context", &context)];
+        let pending = |len: usize| {
+            let versions = vec![GoalVersion::INITIAL; len];
+            let event = |draw| EventId::mint(at(5), draw).expect("a time inside the id range");
+            let events = (0..64).map(event).collect();
+            RunReply::WakeContext(WakeContext::new(task(), versions, vec![], vec![], events))
+        };
+        let replies: [(&str, &dyn Fn(usize) -> RunReply); 3] = [
+            ("a model reply", &model),
+            ("a wake context", &context),
+            ("a wake context with pending events", &pending),
+        ];
         for (name, reply_of) in replies {
             let encoded = |len: usize| {
                 let reply = reply_of(len);
