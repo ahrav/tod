@@ -220,7 +220,7 @@ shared cache, since the first use stays owed.
 What changes for a caller:
 
 - A put through a handle's own connection runs no checkpoint inside `COMMIT`. Behind a commit whose byte gate opens
-  and whose reading shows at least 1,000 frames above the mark, which can be one put that writes after the commit
+  and whose reading shows at least 1,000 frames in total and at least one frame above the mark, which can be one put that writes after the commit
   that reaches 1,000 frames, the handle's own pass holds the checkpoint lock and the write lock while it copies, and
   where a peer reads behind the log's end or writes, its lock stops that pass before its first page write.
 - A put can answer `OutcomeUnknown` although its payload is stored, where the pass behind its commit failed; the

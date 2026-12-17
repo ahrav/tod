@@ -78,7 +78,9 @@
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that
 //! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers.
-//! A failed sync of the file inside `pass`, which `copy` and `empty` run, is the error of the put that ran it and quarantines the handle.
+//! A checkpoint that reports a failed file sync fails the put and quarantines the handle. On an adopted
+//! connection, the caller's progress handler can mask that failure with `SQLITE_INTERRUPT`. The handle then
+//! stays usable: the put returns `Ok` after a commit, or `Unavailable` at first use or at the log bound.
 //! The engine discards the result of the checkpoint at a connection's last close; a failed sync of the file there keeps the log.
 //! On ext4's default mount, a second write of the same cached pages behind a failed sync can pass its sync and leave them off the disk.
 //! A later handle's `empty` is such a write: it can then truncate the log, the only durable copy of a payload whose `put` returned `Ok`.
