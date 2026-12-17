@@ -4045,4 +4045,35 @@ mod cq_17_a_root_has_one_owning_process {
         assert!(absent.stdout.is_empty(), "{absent:?}");
         case.finish();
     }
+
+    #[test]
+    fn a_command_whose_stores_do_not_open_releases_the_lease_ahead_of_its_line() {
+        let case = Case::new("serve-own-failed-open");
+        let root = case.root().join("no-stores");
+        std::fs::create_dir(&root).expect("a directory with no stores");
+        let err = case.root().join("err");
+        let file = std::fs::File::create(&err).expect("the command's standard error");
+        let mut status = Command::new(env!("CARGO_BIN_EXE_tod"));
+        status.arg("status").arg(&root).stdin(Stdio::null());
+        status.stdout(Stdio::piped()).stderr(file);
+        let paths = [root.clone(), err.clone()];
+        let end = case.root().join("watch-end");
+        let (ran, events) = watch::during(&end, &paths, watch::USES, || {
+            Child::start(status, "status").ended()
+        });
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let line = std::fs::read_to_string(&err).expect("the command's line");
+        assert_eq!(line, "tod status: the stores did not open\n");
+        let close = watch::looked(&root).pop().expect("the lease's close");
+        let released = events.iter().position(|event| *event == close);
+        let written = events
+            .iter()
+            .position(|(path, mask, _)| *path == err && mask & watch::MODIFY != 0);
+        assert!(
+            matches!((released, written), (Some(released), Some(written)) if released < written),
+            "the lease's close comes ahead of the line's write: {events:?}"
+        );
+        case.finish();
+    }
 }

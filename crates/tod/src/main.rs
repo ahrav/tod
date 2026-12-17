@@ -35,15 +35,15 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Operator(command)) => match leased(command.root()) {
-            Err(Unlocked::Held) => {
+            Err(Exit::Held) => {
                 let _ = writeln!(err, "tod {}: the service holds the root", command.word());
                 Exit::Held
             }
-            Err(Unlocked::Failed(_)) | Ok((Err(_), _)) => {
+            Err(failed) => {
                 let _ = writeln!(err, "tod {}: the stores did not open", command.word());
-                Exit::Failed
+                failed
             }
-            Ok((Ok(stores), _lease)) => {
+            Ok((stores, _lease)) => {
                 // The four commands read the store's clock and no worker clock, draw no entropy, read no
                 // source and send nothing; `no_command_calls_an_unused_port` counts zero calls on each of
                 // these four ports for the four commands. A command that mints ids from the worker's clock or
@@ -69,6 +69,11 @@ fn main() -> ExitCode {
     ExitCode::from(exit as u8)
 }
 
-fn leased(root: &Path) -> Result<(Result<Stores, stores::Error>, Lock), Unlocked> {
-    stores::lock(root).map(|lease| (stores::open(root), lease))
+fn leased(root: &Path) -> Result<(Stores, Lock), Exit> {
+    let lease = stores::lock(root).map_err(|unlocked| match unlocked {
+        Unlocked::Held => Exit::Held,
+        Unlocked::Failed(_) => Exit::Failed,
+    })?;
+    let stores = stores::open(root).map_err(|_| Exit::Failed)?;
+    Ok((stores, lease))
 }

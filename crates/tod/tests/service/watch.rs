@@ -6,10 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
+pub const MODIFY: u32 = 0x2;
 pub const CLOSE_NOWRITE: u32 = 0x10;
 pub const OPEN: u32 = 0x20;
 /// `USES` covers reads, writes, opens, and closes of files opened for writing or read-only.
-pub const USES: u32 = 0x1 | 0x2 | 0x8 | CLOSE_NOWRITE | OPEN;
+pub const USES: u32 = 0x1 | MODIFY | 0x8 | CLOSE_NOWRITE | OPEN;
 pub const MOVED_FROM: u32 = 0x40;
 pub const MOVED_TO: u32 = 0x80;
 pub const CREATE: u32 = 0x100;
