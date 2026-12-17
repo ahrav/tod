@@ -75,7 +75,9 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
-fn kernel(ports: &Ports) -> Kernel {
+/// Callers must use this kernel only to read rows and raise alerts. Every instance shares a worker id, so `claim`
+/// can take another instance's live lease.
+pub(crate) fn kernel(ports: &Ports) -> Kernel {
     let worker =
         WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
     Kernel::new(ports.clone(), worker)
