@@ -252,6 +252,54 @@ impl Kernel {
         Ok(reports)
     }
 
+    /// A prototype for a measured comparison. For each report whose probe reads `Gone`, `submit_again` loads
+    /// the call's wait and submits the call's stored command under the call's own id to the task's live
+    /// instance whose limit is the wait's deadline. It returns the count of submits answered `New`. The sandbox
+    /// accepts an id once, so a call whose job was accepted before answers `Duplicate` and runs nothing.
+    ///
+    /// # Errors
+    ///
+    /// `submit_again` returns the lease check's errors, and `Unavailable` for a failed read of the instances,
+    /// of a wait or of a command.
+    pub(crate) fn submit_again(
+        &self,
+        lease: &Lease,
+        jobs: &[JobReport],
+    ) -> Result<usize, KernelError> {
+        let gone = jobs
+            .iter()
+            .filter(|report| report.presence == Presence::Gone);
+        let mut accepted = 0;
+        for report in gone {
+            let (task, _) = self.lease_held(lease)?;
+            let Some((wait, _)) = self.load::<Wait>(&Key::Wait(report.job))? else {
+                continue;
+            };
+            if wait.task != task.id || wait.state != WaitState::Open {
+                continue;
+            }
+            let now = self.now()?;
+            let held = self.ports.compute.held(task.id).map_err(unavailable)?;
+            let live = held
+                .into_iter()
+                .find(|live| live.until == wait.deadline && live.until > now);
+            let Some(live) = live else {
+                continue;
+            };
+            let blobs = &self.ports.blob_store;
+            let command = blobs.get(wait.compartment, &report.command);
+            let Some(command) = command.map_err(unavailable)? else {
+                continue;
+            };
+            let submitted = self
+                .ports
+                .sandbox
+                .submit(live.instance, report.job, &command);
+            accepted += usize::from(matches!(submitted, Ok(Submitted::New)));
+        }
+        Ok(accepted)
+    }
+
     pub fn job_log(
         &self,
         lease: &Lease,

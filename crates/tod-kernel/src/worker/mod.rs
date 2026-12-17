@@ -13,7 +13,7 @@ use tod_core::ports::record_store::{DueIndex, PageLimit, Record};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, Key, RunId, SourceId, Task, TaskId, Timestamp, Wait, WorkerId,
+    CorrelationId, Cost, Key, RunId, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WorkerId,
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
@@ -158,6 +158,12 @@ pub struct Worker {
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
     held: Cell<Option<(CorrelationId, TaskId)>>,
+    /// `Some` once `claiming_woken` is called: the tasks whose runs this worker ended with a committed park,
+    /// oldest first, at most `limits.page` of them. A seeking pass claims the first of them that a settlement
+    /// stored `Pending`.
+    parked: Option<Vec<TaskId>>,
+    /// True once `submitting_again` is called.
+    resubmits: bool,
 }
 
 impl fmt::Debug for Worker {
@@ -205,6 +211,8 @@ impl Worker {
             model: None,
             phase: Phase::Seeking,
             held: Cell::new(None),
+            parked: None,
+            resubmits: false,
         })
     }
 
@@ -213,6 +221,26 @@ impl Worker {
     #[must_use]
     pub fn with_model(mut self, policy: ModelPolicy, wait_budget: Cost) -> Self {
         self.model = Some(Arc::new((policy, wait_budget)));
+        self
+    }
+
+    /// A prototype for a measured comparison. From this call on, a seeking pass first claims a task whose run
+    /// this worker parked and that a settlement has stored `Pending` since, while this worker's stored lease
+    /// on it stands. By default, a seeking pass claims such a task once the work queue lists it, one
+    /// millisecond past that lease's expiry.
+    #[must_use]
+    pub fn claiming_woken(mut self) -> Self {
+        self.parked = Some(Vec::new());
+        self
+    }
+
+    /// A prototype for a measured comparison. From this call on, a waking pass submits again, under its own
+    /// id, each tool call of the task whose wait is `Open` and whose job the sandbox reads `Gone`, through
+    /// `Kernel::submit_again`. By default, a waking pass records each job's presence in the run's checkpoint
+    /// and submits nothing.
+    #[must_use]
+    pub fn submitting_again(mut self) -> Self {
+        self.resubmits = true;
         self
     }
 
@@ -267,7 +295,15 @@ impl Worker {
                 ref mut rule,
                 ..
             } => {
-                let did = self.run(lease, run, rule)?;
+                let did = match self.run(lease, run, rule) {
+                    Ok(did) => did,
+                    Err(cause) => {
+                        if cause == EndCause::Parked {
+                            self.keep_parked(lease.task);
+                        }
+                        return Err(cause);
+                    }
+                };
                 (phase, did)
             }
         };
@@ -275,9 +311,64 @@ impl Worker {
         Ok(did)
     }
 
+    fn keep_parked(&mut self, task: TaskId) {
+        let page = self.limits.page.get();
+        let Some(parked) = &mut self.parked else {
+            return;
+        };
+        parked.retain(|held| *held != task);
+        if parked.len() == page {
+            parked.remove(0);
+        }
+        parked.push(task);
+    }
+
+    /// Claims the first task this worker parked that stands `Pending` under this worker's stored lease. The
+    /// work queue lists such a task one millisecond past its stored expiry, and `claim` grants the holder's
+    /// claim before that. A task stays in the list while it stands `Waiting` under this worker's lease and the
+    /// store's clock has not passed that lease's expiry.
+    fn claim_woken(&mut self) -> Option<Lease> {
+        let listed = self.parked.as_mut().map(std::mem::take)?;
+        let Ok(now) = self.kernel.now() else {
+            self.parked = Some(listed);
+            return None;
+        };
+        let (mut kept, mut granted) = (Vec::new(), None);
+        for task in listed {
+            if granted.is_some() {
+                kept.push(task);
+                continue;
+            }
+            let row = match self.kernel.load::<Task>(&Key::Task(task)) {
+                Ok(Some((row, _))) => row,
+                Ok(None) => continue,
+                Err(_) => {
+                    kept.push(task);
+                    continue;
+                }
+            };
+            let own = row.lease_holder == Some(self.kernel.worker)
+                && row.lease_expires_at.is_some_and(|expiry| now <= expiry);
+            match row.state {
+                TaskState::Waiting if own => kept.push(task),
+                TaskState::Pending if own => match self.kernel.claim(task) {
+                    Ok(lease) => granted = Some(lease),
+                    Err(KernelError::Contended | KernelError::Unavailable) => kept.push(task),
+                    Err(_) => {}
+                },
+                _ => {}
+            }
+        }
+        self.parked = Some(kept);
+        granted
+    }
+
     fn seek(&mut self) -> (Phase, PassKind) {
         self.stop();
         self.take_in();
+        if let Some(lease) = self.claim_woken() {
+            return (Phase::Waking { lease, retry: None }, PassKind::Claimed);
+        }
         let page = self.limits.page;
         let after = self.claim_after.take();
         let Ok(listed) = self.claimable_page(after.as_ref()) else {
@@ -357,7 +448,10 @@ impl Worker {
         self.kernel.wake_context(lease.task)?;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
-        let jobs = self.kernel.jobs(lease.task)?;
+        let mut jobs = self.kernel.jobs(lease.task)?;
+        if self.resubmits && self.kernel.submit_again(lease, &jobs)? > 0 {
+            jobs = self.kernel.jobs(lease.task)?;
+        }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.kernel.begin_run(lease, run_id, &pairs)?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))
