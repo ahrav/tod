@@ -361,9 +361,7 @@ impl SqliteStore {
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| gate(&path, stood, sync))
-            .and_then(|filled| {
-                validate_and_empty_log(&connection, layout::STEPS, &path, filled, sync)
-            });
+            .and_then(|filled| validate(&connection, layout::STEPS, &path, filled, sync));
         Self::settle(connection, clock, false, true, Some(&path), checked, sync)
             .map(|store| store.synced(held, sync))
     }
@@ -480,7 +478,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate_and_empty_log(&connection, steps, &main, filled, sync)
+            validate(&connection, steps, &main, filled, sync)
         });
         Self::settle(connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync))
@@ -591,6 +589,8 @@ fn validate(
     connection: &Connection,
     steps: &[&str],
     main: &Path,
+    filled: bool,
+    sync: SyncDir<'_>,
 ) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
     const TEMPORARY: &str = "check the temporary schema";
     const TEMPORARY_OBJECTS: &str = "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)";
@@ -614,6 +614,9 @@ fn validate(
     writable(connection, "check that the store file writes")?;
     if !up_to_date(current, steps, meta) {
         (meta, schema) = migrate(connection, steps, main)?;
+    }
+    if filled {
+        empty_log(connection, main, sync)?;
     }
     Ok((meta, schema))
 }
@@ -895,20 +898,6 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
         Err(error) => !absent(&error),
     };
     has_second_link(log) || at(main) || at(&sidecar(main, "-shm"))
-}
-
-fn validate_and_empty_log(
-    connection: &Connection,
-    steps: &[&str],
-    main: &Path,
-    filled: bool,
-    sync: SyncDir<'_>,
-) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
-    let checked = validate(connection, steps, main)?;
-    if filled {
-        empty_log(connection, main, sync)?;
-    }
-    Ok(checked)
 }
 
 fn empty_log(connection: &Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
