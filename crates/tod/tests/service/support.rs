@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -15,12 +15,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tod::operator;
-use tod::serve::Tls;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Wired};
 use tod::serve::{Host, Stops};
+use tod::serve::{Reads, References};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
@@ -37,6 +37,7 @@ use tod_core::records::{
     Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
+use tod_reference_reader::Ended;
 use tod_store_sqlite::{HostClock, SqliteStore};
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -176,15 +177,6 @@ pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
         woke
     });
     (reset, guarded)
-}
-
-pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
-    let (wait, stops) = guarded(wait, stops);
-    Host {
-        store_clock: clock.host(),
-        wait,
-        stops,
-    }
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -413,8 +405,24 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
 
 pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops(), tls());
+    let stand_in = StandIn::serving(&keys());
+    let wired = wire::wire(
+        &args,
+        case.root(),
+        &clock.host(),
+        &no_stops(),
+        reads(&stand_in),
+    );
     wired.expect("the root wires")
+}
+
+pub fn reads(stand_in: &StandIn) -> Reads {
+    Reads {
+        references: references(),
+        client: stand_in.program().to_path_buf(),
+        deadline: tod::serve::READ_DEADLINE,
+        wait: Box::new(Ended::within),
+    }
 }
 
 const ROLE: &str = "TOD_SERVE_ROLE";
@@ -507,8 +515,10 @@ pub fn command(test: &str, role: &str, words: &[&str]) -> Command {
     command
 }
 
-pub fn ran(command: Command, role: &str) -> Ran {
-    ran_with(command, role, &keys().text())
+pub fn ran(mut command: Command, role: &str) -> Ran {
+    let stand_in = StandIn::serving(&keys());
+    give(&mut command, &stand_in, &references());
+    ran_with(command, role, "")
 }
 
 pub fn ran_with(mut command: Command, role: &str, input: &str) -> Ran {
@@ -881,26 +891,15 @@ pub fn idle(stepped: &Stepped) -> bool {
     }
 }
 
-/// `keys()` generates the listener credentials in memory. `chain_pem` holds the leaf and the intermediate that
-/// signs it, and `authority` is the root that signs the intermediate.
+/// `keys()` generates the listener credentials and the front's certificate in memory. `chain_pem` holds the leaf
+/// and the intermediate that signs it, and `authority` is the root that signs the intermediate. `front_pem` holds
+/// the front's self-signed certificate, the trust anchor, and `front_key_pem` its private key.
 pub struct Keys {
     pub key_pem: String,
     pub chain_pem: String,
     pub authority: CertificateDer<'static>,
-}
-
-impl Keys {
-    pub fn tls(&self) -> Tls {
-        Tls {
-            key_pem: self.key_pem.clone(),
-            chain_pem: self.chain_pem.clone(),
-        }
-    }
-
-    /// `text` adds a newline after each PEM to form the empty-line delimiters for `read_tls`.
-    pub fn text(&self) -> String {
-        format!("{}\n{}\n", self.key_pem, self.chain_pem)
-    }
+    pub front_key_pem: String,
+    pub front_pem: String,
 }
 
 pub fn keys() -> Keys {
@@ -923,116 +922,196 @@ pub fn keys() -> Keys {
     let leaf = leaf
         .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
         .expect("the leaf");
+    let (front_pem, front_key_pem) = front("case front");
     Keys {
         key_pem: leaf_key.serialize_pem(),
         chain_pem: leaf.pem() + &middle_cert.pem(),
         authority: root_cert.der().clone(),
+        front_key_pem,
+        front_pem,
     }
 }
 
-pub fn tls() -> Tls {
-    keys().tls()
+/// `front` returns a self-signed certificate made from default parameters and a common name, and its key, each
+/// in PEM text.
+pub fn front(name: &str) -> (String, String) {
+    let key = KeyPair::generate().expect("a key");
+    let mut params = CertificateParams::new(Vec::new()).expect("parameters");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    let certificate = params.self_signed(&key).expect("the front's certificate");
+    (certificate.pem(), key.serialize_pem())
 }
 
-/// A section of a test child's input holds at most `SECTION` bytes, its closing empty line among them.
-pub const SECTION: usize = 16 * 1024;
+/// `O_NONBLOCK` of Linux: an open of a named pipe for writing with this flag returns at once, and where a reader
+/// waits in its open, that open returns too.
+const NONBLOCK: i32 = 0o4000;
 
-/// # Panics
-///
-/// `read_tls` panics with the error message if `tls_from` returns `Err` while reading standard input.
-pub fn read_tls() -> Tls {
-    let read = tls_from(&mut std::io::stdin().lock());
-    read.unwrap_or_else(|refused| panic!("{refused}"))
+pub const KEY: &str = "tod-tls-key";
+pub const CHAIN: &str = "tod-tls-cert";
+pub const ANCHOR: &str = "tod-front-cert";
+
+pub fn references() -> References {
+    References {
+        key: Some(KEY.to_owned()),
+        chain: Some(CHAIN.to_owned()),
+        anchor: Some(ANCHOR.to_owned()),
+    }
 }
 
-/// `tls_from` reads the key's section and then the chain's section, each up to its empty line.
-///
-/// # Errors
-///
-/// `tls_from` returns `Err` if `input` ends before a section's empty line or a section reaches `SECTION`
-/// bytes before its empty line. Each error names the section being read: `key` or `chain`.
-pub fn tls_from(input: &mut impl BufRead) -> Result<Tls, String> {
-    let mut section = |name: &str| {
-        let mut text = String::new();
-        loop {
-            let left = SECTION - text.len();
-            let mut line = String::new();
-            let read = input.by_ref().take(left as u64).read_line(&mut line);
-            let read = read.map_err(|error| format!("the {name}'s section: {error}"))?;
-            if line == "\n" {
-                return Ok(text);
-            }
-            if !line.ends_with('\n') {
-                return Err(if read < left {
-                    format!("the input ends inside the {name}'s section, before its empty line")
-                } else {
-                    format!("the {name}'s section passes the bound of {SECTION} bytes")
-                });
-            }
-            text.push_str(&line);
+pub fn unwired() -> References {
+    References {
+        anchor: None,
+        ..references()
+    }
+}
+
+pub fn answer(kind: &str, value: &str) -> String {
+    let parameter = serde_json::json!({"Name": "case", "Type": kind, "Value": value, "Version": 1});
+    serde_json::json!({ "Parameter": parameter }).to_string()
+}
+
+pub struct StandIn {
+    case: Option<Case>,
+    program: PathBuf,
+    writers: Vec<std::process::Child>,
+}
+
+impl StandIn {
+    pub fn new() -> Self {
+        let case = Case::new("stand-in");
+        let dir = case.root().to_path_buf();
+        let text = dir.to_str().expect("a UTF-8 scratch path");
+        assert!(
+            !text.contains(['"', '$', '`', '\\']),
+            "the scratch path quotes plainly: {text}"
+        );
+        fs::create_dir(dir.join("pipes")).expect("the pipes' directory");
+        let program = dir.join("client");
+        let script =
+            format!("#!/bin/sh\nfor name; do :; done\nexec /bin/cat \"{text}/pipes/$name\"\n");
+        fs::write(&program, script).expect("the stand-in program");
+        fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("the stand-in runs");
+        Self {
+            case: Some(case),
+            program,
+            writers: Vec::new(),
         }
-    };
-    let key_pem = section("key")?;
-    let chain_pem = section("chain")?;
-    Ok(Tls { key_pem, chain_pem })
-}
+    }
 
-const READER: &str = "support::reader";
-/// The parent tests use `READ` as the child's signal that `read_tls` completed.
-const READ: &str = "@read";
+    pub fn serving(keys: &Keys) -> Self {
+        let mut stand_in = Self::new();
+        stand_in.serve(keys);
+        stand_in
+    }
 
-#[test]
-fn reader() {
-    if matches!(role(), Some((role, _)) if role == "reader") {
-        let tls = read_tls();
-        let certificates = tls.chain_pem.matches("BEGIN CERTIFICATE").count();
-        println!("{READ} {certificates}");
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    pub fn pipe(&self, reference: &str) -> PathBuf {
+        let case = self.case.as_ref().expect("the stand-in's directory");
+        case.root().join("pipes").join(reference)
+    }
+
+    pub fn serve(&mut self, keys: &Keys) {
+        self.answer(KEY, &answer("SecureString", &keys.key_pem));
+        self.answer(CHAIN, &answer("String", &keys.chain_pem));
+        self.answer(ANCHOR, &answer("String", &keys.front_pem));
+    }
+
+    pub fn hold(&mut self, reference: &str) {
+        let made = Command::new("mkfifo").arg(self.pipe(reference)).status();
+        assert!(made.expect("mkfifo runs").success(), "a named pipe");
+    }
+
+    /// The writer child waits for a reader to open the FIFO for `reference` before writing `text`.
+    pub fn answer(&mut self, reference: &str, text: &str) {
+        let pipe = self.pipe(reference);
+        if !pipe.exists() {
+            let made = Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.expect("mkfifo runs").success(), "a named pipe");
+        }
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "exec /bin/cat > \"$0\""])
+            .arg(&pipe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the pipe's writer starts");
+        let mut input = writer.stdin.take().expect("the writer's input");
+        input
+            .write_all(text.as_bytes())
+            .expect("the answer reaches the writer");
+        drop(input);
+        self.writers.push(writer);
     }
 }
 
-fn read_by_a_child(name: &str, input: &str) -> (Option<i32>, String, String) {
-    let case = Case::new(name);
-    let ran = spawn_with(READER, "reader", case.root(), &[], input);
-    case.finish();
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    (ran.status.code(), text(&ran.stdout), text(&ran.stderr))
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        for mut writer in self.writers.drain(..) {
+            let _ = writer.kill();
+            let _ = writer.wait();
+        }
+        let pipes = self.case.as_ref().map(|case| case.root().join("pipes"));
+        for pipe in pipes
+            .and_then(|pipes| fs::read_dir(pipes).ok())
+            .into_iter()
+            .flatten()
+        {
+            let Ok(pipe) = pipe else { continue };
+            let mut release = fs::OpenOptions::new();
+            std::os::unix::fs::OpenOptionsExt::custom_flags(release.write(true), NONBLOCK);
+            drop(release.open(pipe.path()));
+        }
+        if let Some(case) = self.case.take() {
+            case.finish();
+        }
+    }
 }
 
-#[test]
-fn an_input_cut_between_the_two_certificates_fails_the_childs_start() {
-    let text = keys().text();
-    let (status, out, _) = read_by_a_child("reader-whole", &text);
-    assert_eq!(status, Some(0), "the control: the whole input reads");
-    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
-    let end = "-----END CERTIFICATE-----";
-    let leaf = text.find(end).expect("the leaf's last line") + end.len();
-    let cut = leaf + text[leaf..].find('\n').expect("the line's end") + 1;
-    assert!(
-        text[cut..].contains(end),
-        "the cut precedes the second certificate"
-    );
-    let (status, out, err) = read_by_a_child("reader-cut", &text[..cut]);
-    assert_eq!(status, Some(101), "{err}");
-    let ended = "the input ends inside the chain's section, before its empty line";
-    assert!(err.contains(ended), "{err}");
-    assert!(!out.contains(READ), "{out}");
+pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
+    let (wait, stops) = guarded(wait, stops);
+    Host {
+        store_clock: clock.host(),
+        wait,
+        stops,
+        read_deadline: tod::serve::READ_DEADLINE,
+        read_wait: Box::new(Ended::within),
+    }
 }
 
-#[test]
-fn a_section_past_its_bound_fails_the_childs_start() {
-    let chain = keys().chain_pem;
-    let line = format!("{}\n", "A".repeat(63));
-    let long = line.repeat(SECTION / line.len());
-    assert_eq!(long.len(), SECTION);
-    let (status, out, err) = read_by_a_child("reader-bound", &format!("{long}\n{chain}\n"));
-    assert_eq!(status, Some(101), "{err}");
-    let passed = format!("the key's section passes the bound of {SECTION} bytes");
-    assert!(err.contains(&passed), "{err}");
-    assert!(!out.contains(READ), "{out}");
-    let fits = &long[line.len()..];
-    let (status, out, _) = read_by_a_child("reader-fits", &format!("{fits}\n{chain}\n"));
-    assert_eq!(status, Some(0), "the control: a shorter section reads");
-    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
+pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
+    let stand_in = StandIn::serving(&keys());
+    tod::serve::entry(words, root, host, references(), stand_in.program())
+}
+
+const CLIENT: &str = "TOD_SERVE_CLIENT";
+const REFERENCES: &str = "TOD_SERVE_REFERENCES";
+
+/// The parent calls `give` before spawning `command` so the child can retrieve the stand-in path and references
+/// with `given`.
+pub fn give(command: &mut Command, stand_in: &StandIn, references: &References) {
+    let names = [&references.key, &references.chain, &references.anchor];
+    let names = serde_json::to_string(&names).expect("the references encode");
+    command
+        .env(CLIENT, stand_in.program())
+        .env(REFERENCES, names);
+}
+
+pub fn given() -> (References, PathBuf) {
+    let client = std::env::var_os(CLIENT).expect("the parent names the stand-in");
+    let names = std::env::var(REFERENCES).expect("the parent names the references");
+    let [key, chain, anchor]: [Option<String>; 3] =
+        serde_json::from_str(&names).expect("three references");
+    (References { key, chain, anchor }, PathBuf::from(client))
 }
 
 pub fn unhealthy(reason: &str) -> (String, serde_json::Value) {
@@ -1041,6 +1120,20 @@ pub fn unhealthy(reason: &str) -> (String, serde_json::Value) {
 
 pub fn gate() -> (String, serde_json::Value) {
     unhealthy("gate")
+}
+
+pub const UNAVAILABLE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+pub fn healthy() -> (String, serde_json::Value) {
+    ("healthy".to_owned(), serde_json::Value::Null)
+}
+
+/// `admitted` is a request that the wired gate admits: an exact pair, one principal and no body.
+pub fn admitted() -> Vec<u8> {
+    let principal = "case-front-caller";
+    format!("GET /v1/health HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {principal}\r\n\r\n")
+        .into_bytes()
 }
 
 pub const PATHS: [&str; 4] = ["/v1/intake", "/v1/health", "/v1/reports", "/v1/operator"];
@@ -1071,9 +1164,8 @@ pub fn client(keys: &Keys, certified: bool) -> Arc<rustls::ClientConfig> {
         .expect("the versions")
         .with_root_certificates(roots);
     let config = if certified {
-        let own = self::keys();
-        let chain = rustls::pki_types::CertificateDer::from_pem_slice(own.chain_pem.as_bytes());
-        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(own.key_pem.as_bytes());
+        let chain = rustls::pki_types::CertificateDer::from_pem_slice(keys.front_pem.as_bytes());
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(keys.front_key_pem.as_bytes());
         config
             .with_client_auth_cert(vec![chain.expect("a certificate")], key.expect("a key"))
             .expect("the client's certificate")
@@ -1123,6 +1215,31 @@ pub fn exchange(
     answer
 }
 
+/// `answer_of` returns the plaintext of one exchange, or `None` where the handshake, the write or a read fails.
+pub fn answer_of(
+    at: std::net::SocketAddr,
+    config: &Arc<rustls::ClientConfig>,
+    request: &[u8],
+) -> Option<Vec<u8>> {
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+    let tls = rustls::ClientConnection::new(Arc::clone(config), name).expect("a client");
+    let socket = std::net::TcpStream::connect(at).expect("a connection");
+    socket
+        .set_read_timeout(Some(DEADLINE))
+        .expect("the probe's hang guard");
+    let mut stream = rustls::StreamOwned::new(tls, socket);
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock).ok()?;
+    }
+    stream
+        .write_all(request)
+        .and_then(|()| stream.flush())
+        .ok()?;
+    let mut answer = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut answer).ok()?;
+    Some(answer)
+}
+
 pub fn refused(answer: &[u8]) -> bool {
     let Some(end) = answer.windows(4).position(|window| window == b"\r\n\r\n") else {
         return false;
@@ -1147,8 +1264,20 @@ pub fn started(line: &str) -> Option<std::net::SocketAddr> {
 pub struct Up(Child);
 
 impl Up {
-    pub fn start(test: &str, dir: &Path, words: &[&str], input: &str) -> Self {
-        Self::guard(rerun(test, "up", dir, words), "up", input)
+    pub fn start(test: &str, dir: &Path, words: &[&str], stand_in: &StandIn) -> Self {
+        Self::given(test, dir, words, stand_in, &references())
+    }
+
+    pub fn given(
+        test: &str,
+        dir: &Path,
+        words: &[&str],
+        stand_in: &StandIn,
+        references: &References,
+    ) -> Self {
+        let mut command = rerun(test, "up", dir, words);
+        give(&mut command, stand_in, references);
+        Self::guard(command, "up", "")
     }
 
     pub fn guard(mut command: Command, role: &str, input: &str) -> Self {

@@ -154,15 +154,13 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     drop(table);
 
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let wired = || {
-        tod::serve::wire::wire(
-            &args,
-            &root,
-            &clock.host(),
-            &support::no_stops(),
-            support::tls(),
-        )
-        .expect("the service root wires")
+    let keys = support::keys();
+    let mut stand_in = support::StandIn::new();
+    let mut wired = || {
+        stand_in.serve(&keys);
+        let reads = support::reads(&stand_in);
+        tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops(), reads)
+            .expect("the service root wires")
     };
     let fresh = wired();
     let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
@@ -186,6 +184,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
             },
         clock: host_clock,
         entropy,
+        reader,
         listener,
     } = wired();
     let mut live = live;
@@ -204,9 +203,30 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     }
     assert_eq!(layout.tod(), tod);
     assert_eq!(listener.address().ip(), std::net::Ipv4Addr::LOCALHOST);
-    assert!(!listener.wired(), "the gate holds no trust anchor");
+    assert!(
+        listener.wired(),
+        "the gate holds the trust anchor that the reader read"
+    );
+    let mut names: Vec<_> = fs::read_dir(&tod)
+        .expect("var/tod lists")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["client", "data", "health.json"],
+        "var/tod after a start"
+    );
     drop((health, records, blobs, spool, sink));
-    drop((runner, model_access, sandbox, compute, host_clock, entropy));
+    drop((
+        runner,
+        model_access,
+        sandbox,
+        compute,
+        host_clock,
+        entropy,
+        reader,
+    ));
     drop(listener);
     assert_eq!(
         outside(&before, &tod),
@@ -232,8 +252,10 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         Woke::Done
     });
     let host = support::host(&clock, wait, support::no_stops());
+    stand_in.serve(&keys);
+    let (references, program) = (support::references(), stand_in.program());
     assert_eq!(
-        tod::serve::entry(support::line(), &root, host, support::tls()),
+        tod::serve::entry(support::line(), &root, host, references, program),
         0
     );
     assert_eq!(

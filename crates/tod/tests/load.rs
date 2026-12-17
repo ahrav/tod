@@ -186,13 +186,14 @@ impl Fixture {
     }
 
     /// Records the names that the service's set-up, the service and a load make under `root`: the layout's
-    /// directories, the health file, the sink, the spool's files, the record store's files and the blob files
+    /// directories with the client's home, the health file, the sink, the spool's files, the record store's files and the blob files
     /// of the scope that `records` registers and of the store's scope.
     fn stores(&self, root: &Path, records: &dyn RecordStore) {
         let layout = Layout::new(root).expect("the case root resolves");
         let data = layout.data();
         let (blobs, rows, spool) = (data.join(BLOBS), data.join(RECORDS), data.join(SPOOL));
-        for dir in [&root.join("var"), layout.tod(), data, &blobs, &rows, &spool] {
+        let dirs = [&root.join("var"), layout.tod(), data, &blobs, &rows, &spool];
+        for dir in dirs.into_iter().chain([layout.client()]) {
             self.keep(dir, true);
         }
         let blob = |scope: ScopeId| {
@@ -1639,7 +1640,7 @@ mod ld_5_concurrent_ends_300_runs {
             let serve = || {
                 let wait = done_behind_the_start_line();
                 let host = support::host(&clock, wait, support::no_stops());
-                tod::serve::entry(support::line(), case.root(), host, support::tls())
+                support::entry(support::line(), case.root(), host)
             };
             assert_eq!(serve(), 0, "the service sets the root up and steps");
             if !ids.is_empty() {
@@ -1781,7 +1782,7 @@ mod ld_5_concurrent_ends_300_runs {
         let serve = || {
             let wait = done_behind_the_start_line();
             let host = support::host(&clock, wait, support::no_stops());
-            tod::serve::entry(support::line(), donor.root(), host, support::tls())
+            support::entry(support::line(), donor.root(), host)
         };
         assert_eq!(serve(), 0, "the service sets the donor's root up");
         support::append(&donor.layout(), &["a"]);

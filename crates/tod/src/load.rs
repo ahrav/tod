@@ -507,9 +507,15 @@ mod workloads {
         let compartments = [compartment, CompartmentId::of(ScopeId::STORE)];
         run.remove_stores(layout.data(), &compartments)?;
         let var = run.path().join("var");
+        let client = layout.client().to_path_buf();
         run.remove(
             &[],
-            &[layout.tod().to_path_buf(), var, run.path().to_path_buf()],
+            &[
+                client,
+                layout.tod().to_path_buf(),
+                var,
+                run.path().to_path_buf(),
+            ],
         )
     }
 
