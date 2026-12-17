@@ -206,27 +206,44 @@ fn every_delivery_is_read_behind_a_write_that_the_volume_takes_in_part() {
     sweep("fit", &[41, 43, 90, 250, 500]);
 }
 
-#[test]
-fn a_first_use_step_that_the_volume_refuses_keeps_the_spools_log() {
+fn a_refused_first_use_step_keeps_the_log(file: &'static str, step: &str, log_file: &str) {
     for call in [1, 3, 5] {
         let fill = Fill {
             call,
             shape: "once",
-            file: Some("spool.db"),
+            file: Some(file),
         };
         let case = a_second_start_meets(fill);
         let log = case.text("log");
         assert!(
-            log.contains("empty the spool's log") && log.contains("code: 13"),
+            log.contains(step) && log.contains("code: 13"),
             "the open names its step and the engine's code at refused call {call}: {log}"
         );
-        let kept = fs::metadata(case.dir.join("world/spool-0/spool.db-wal"));
+        let kept = fs::metadata(case.dir.join("world").join(log_file));
         assert!(
             kept.is_ok_and(|kept| kept.len() > 0),
-            "the spool's log keeps its bytes behind refused call {call}"
+            "the log keeps its bytes behind refused call {call}"
         );
         every_delivery_is_read(&case, call);
     }
+}
+
+#[test]
+fn a_first_use_step_that_the_volume_refuses_keeps_the_spools_log() {
+    a_refused_first_use_step_keeps_the_log(
+        "spool.db",
+        "empty the spool's log",
+        "spool-0/spool.db-wal",
+    );
+}
+
+#[test]
+fn a_first_use_step_that_the_volume_refuses_keeps_the_record_stores_log() {
+    a_refused_first_use_step_keeps_the_log(
+        "store.db",
+        "empty the store's log",
+        "stores/records/store.db-wal",
+    );
 }
 
 #[test]
@@ -358,9 +375,9 @@ fn every_put_is_read(store: &str, calls: &[usize]) {
 }
 
 #[test]
-#[ignore = "fails on main at 0d4e5127: a commit answers Ok behind a refused write of the engine's automatic checkpoint"]
+#[ignore = "fails on main at 965a5b39: a commit answers Ok behind a refused write of the engine's automatic checkpoint"]
 fn the_record_store_answers_a_refused_write_of_its_file_with_an_error() {
-    the_call_answers_an_error("records", &[1, 9, 17, 25, 33]);
+    the_call_answers_an_error("records", &[17, 25, 33, 41, 49]);
 }
 
 #[test]
@@ -369,7 +386,7 @@ fn every_commit_is_read_behind_a_refused_write_of_the_record_stores_file() {
 }
 
 #[test]
-#[ignore = "fails on main at 0d4e5127: a put answers Ok behind a refused write of the engine's automatic checkpoint"]
+#[ignore = "fails on main at 965a5b39: a put answers Ok behind a refused write of the engine's automatic checkpoint"]
 fn the_blob_store_answers_a_refused_write_of_a_compartments_file_with_an_error() {
     the_call_answers_an_error("blobs", &[40, 80, 120, 149]);
 }
@@ -382,4 +399,9 @@ fn the_blob_stores_first_use_step_answers_a_refused_write_with_an_error() {
 #[test]
 fn every_payload_is_read_behind_a_refused_write_of_a_compartments_file() {
     every_put_is_read("blobs", &[5, 40, 120]);
+}
+
+#[test]
+fn the_record_stores_first_use_step_answers_a_refused_write_with_an_error() {
+    the_call_answers_an_error("records", &[1, 8, 16]);
 }
