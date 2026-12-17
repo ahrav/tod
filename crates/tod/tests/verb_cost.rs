@@ -23,9 +23,11 @@ use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
     DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key, Operation,
     OperationId, OperationState, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId,
-    Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    Statement, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
-use tod_core::verbs::{SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
+use tod_core::verbs::{
+    EffectRequest, Question, SettleOutcome, Settlement, Step, StepEnd, WaitRequest,
+};
 use tod_kernel::{Kernel, RunLimits, Worker};
 use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 
@@ -313,12 +315,20 @@ fn arrival(key: &str) -> Arrival {
     Arrival::new(key, kind, Vec::new(), b"payload".to_vec())
 }
 
-fn fill(dir: &Path, clock: &HostClock, family: &InMemoryPorts, grown: Option<Kind>) -> [TaskId; 2] {
+fn fill(
+    dir: &Path,
+    clock: &HostClock,
+    family: &InMemoryPorts,
+    grown: Option<Kind>,
+    base: usize,
+) -> [TaskId; 2] {
     let (own, other) = (source("own"), source("other"));
-    let scope = ScopeId::mint(at(AT), 1).expect("an id time inside the id range");
+    let scope = scope_id();
     let compartment = CompartmentId::of(scope);
     let made = Arc::new(SqliteStore::create(dir, Arc::clone(clock)).expect("create the store"));
-    let authority = Authority::empty().with_read(compartment);
+    let authority = Authority::empty()
+        .with_read(compartment)
+        .with_publish(tracker());
     let budget = Budget::capped_at(Cost::from_billionths(1));
     let cursor = |source: &SourceId| {
         let cursor = SourceCursor::new(source.clone(), 60_000, scope, compartment, at(AT));
@@ -354,13 +364,57 @@ fn fill(dir: &Path, clock: &HostClock, family: &InMemoryPorts, grown: Option<Kin
         rows: Vec::new(),
     };
     for kind in KINDS {
-        let items = if grown == Some(kind) { 10 * N } else { N };
+        let items = if grown == Some(kind) { 10 * base } else { base };
         for _ in 0..items {
             mint.item(kind, tasks);
         }
     }
     mint.land(&*made);
     tasks
+}
+
+fn scope_id() -> ScopeId {
+    ScopeId::mint(at(AT), 1).expect("an id time inside the id range")
+}
+
+fn tracker() -> DestinationId {
+    DestinationId::new("tracker").expect("a valid name")
+}
+
+fn wait_at(draw: u128, deadline: u64) -> WaitRequest {
+    let id = CorrelationId::mint(at(LATE), draw).expect("an id time inside the id range");
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    WaitRequest::new(id, trigger, at(deadline), rule)
+}
+
+fn counted(dir: &Path, clock: &HostClock, family: &InMemoryPorts) -> (Meter, Arc<Counted>, Ports) {
+    let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+    let meter = Meter::default();
+    let steps = Arc::clone(&meter.steps);
+    let count = move || {
+        steps.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    connection
+        .progress_handler(1, Some(count))
+        .expect("install the progress handler");
+    let inner =
+        SqliteStore::from_connection(connection, Arc::clone(clock)).expect("open the store");
+    let store = Arc::new(Counted {
+        inner,
+        calls: Arc::clone(&meter.calls),
+    });
+    let held = family.ports();
+    let blob_store = Arc::new(Weighed {
+        inner: Arc::clone(&held.blob_store),
+        bytes: Arc::clone(&meter.bytes),
+    });
+    let ports = Ports {
+        record_store: store.clone(),
+        blob_store,
+        ..held
+    };
+    (meter, store, ports)
 }
 
 /// Read timings use a separate connection to keep SQLite step-counting overhead out of the medians.
@@ -401,50 +455,20 @@ fn run(case: &mut Scratch, name: &str, grown: Option<Kind>) -> Measured {
     let clock: HostClock = Arc::new(move || at(reading.load(Ordering::Relaxed)));
     let family = InMemoryPorts::new(0);
     family.clock().set(at(LATE));
-    let [task, other_task] = fill(&dir, &clock, &family, grown);
+    let [task, other_task] = fill(&dir, &clock, &family, grown, N);
     let own = source("own");
     for n in 0..8 {
         family.intake().push(&own, arrival(&format!("new-{n}")));
     }
     let mut timed = time_reads(&dir, &clock, &family, task);
 
-    let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
-    let meter = Meter::default();
-    let steps = Arc::clone(&meter.steps);
-    let count = move || {
-        steps.fetch_add(1, Ordering::Relaxed);
-        false
-    };
-    connection
-        .progress_handler(1, Some(count))
-        .expect("install the progress handler");
-    let inner =
-        SqliteStore::from_connection(connection, Arc::clone(&clock)).expect("open the store");
-    let store = Arc::new(Counted {
-        inner,
-        calls: Arc::clone(&meter.calls),
-    });
-    let held = family.ports();
-    let blob_store = Arc::new(Weighed {
-        inner: Arc::clone(&held.blob_store),
-        bytes: Arc::clone(&meter.bytes),
-    });
-    let ports = Ports {
-        record_store: store.clone(),
-        blob_store,
-        ..held
-    };
+    let (meter, store, ports) = counted(&dir, &clock, &family);
     let worker = WorkerId::mint(at(LATE), 2).expect("an id time inside the id range");
     let kernel = Kernel::new(ports.clone(), worker);
     meter.take();
 
     let mut rows = Vec::new();
     let mut note = |name: &'static str| rows.push((name, meter.take()));
-    let wait_at = |draw: u128, deadline: u64| {
-        let id = CorrelationId::mint(at(LATE), draw).expect("an id time inside the id range");
-        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
-        WaitRequest::new(id, trigger, at(deadline), rule)
-    };
 
     let taken = kernel.intake(&own, 8).expect("intake");
     assert_eq!(taken.stored.len(), 8, "the chunk's eight events are stored");
@@ -471,6 +495,27 @@ fn run(case: &mut Scratch, name: &str, grown: Option<Kind>) -> Measured {
 
     let lease = kernel.renew(&lease).expect("renew");
     note("renew");
+    let kind = EffectKind::new("send").expect("a valid label");
+    let effect = EffectRequest::new(kind, tracker(), b"payload".to_vec());
+    let operation = kernel
+        .request_effect(&lease, effect)
+        .expect("request_effect");
+    note("request_effect");
+    let sent = kernel.dispatch(&lease, operation);
+    assert_eq!(sent, Ok(OperationState::Confirmed), "dispatch");
+    note("dispatch");
+    kernel.read(task, &Key::Event(event)).expect("read");
+    note("read");
+    let hold = CorrelationId::mint(at(LATE), 21).expect("an id time inside the id range");
+    let amount = Cost::from_billionths(1);
+    kernel
+        .reserve_spend(&lease, hold, amount)
+        .expect("reserve_spend");
+    note("reserve_spend");
+    kernel
+        .settle_spend(scope_id(), hold, amount)
+        .expect("settle_spend");
+    note("settle_spend");
     let (first, second) = (wait_at(11, LATE + 1_000), wait_at(12, LATE + 1_000));
     let (first_id, second_id) = (first.correlation_id, second.correlation_id);
     let registered = kernel.register_wait(&lease, first);
@@ -492,6 +537,18 @@ fn run(case: &mut Scratch, name: &str, grown: Option<Kind>) -> Measured {
     note("claim after the park");
     kernel.jobs(task).expect("jobs");
     note("jobs");
+    let question = Question::new(Statement::new("proceed").expect("a valid statement"));
+    let asked = kernel.ask_person(&lease, question).expect("ask_person");
+    note("ask_person");
+    let answer = arrival("answer").with_correlation_id(asked);
+    family.intake().push(&own, answer);
+    let answered = kernel.intake(&own, 1).expect("the answer's intake");
+    assert_eq!(answered.stored.len(), 1, "the answer is stored");
+    note("intake of a completion");
+    let completion = Settlement::Completion(answered.stored[0]);
+    let settled = kernel.settle_wait(asked, completion);
+    assert_eq!(settled, Ok(SettleOutcome::Settled), "the completion");
+    note("settle_wait, completion");
     let finish = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Finish);
     kernel
         .commit_step(&lease, finish)
@@ -607,5 +664,84 @@ fn a_verb_costs_alike_after_ten_times_the_rows_outside_its_answer() {
         }
     }
     assert_eq!(grows, GROWS, "the cells that grow with the rows");
+    case.remove();
+}
+
+const WAKES: usize = 257;
+/// A checkpoint line of a wait that timed out holds 47 bytes: the kind word, the id's 32 digits, the state's
+/// name, two spaces and a line feed.
+const LINE: u64 = 4 + 32 + 8 + 3;
+
+#[test]
+fn each_wake_lists_every_wait_its_task_settled() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "verb-cost-life");
+    let dir = case.store("life");
+    let now = Arc::new(AtomicU64::new(LATE));
+    let reading = Arc::clone(&now);
+    let clock: HostClock = Arc::new(move || at(reading.load(Ordering::Relaxed)));
+    let family = InMemoryPorts::new(0);
+    family.clock().set(at(LATE));
+    let [task, _] = fill(&dir, &clock, &family, None, 0);
+    let (meter, _store, ports) = counted(&dir, &clock, &family);
+    let worker = WorkerId::mint(at(LATE), 2).expect("an id time inside the id range");
+    let kernel = Kernel::new(ports, worker);
+    meter.take();
+
+    let mut wakes = Vec::with_capacity(WAKES);
+    for wake in 0..WAKES {
+        let lease = kernel.claim(task).expect("claim");
+        kernel.reconcile_task(task).expect("reconcile_task");
+        let context = kernel.wake_context(task).expect("wake_context");
+        assert_eq!(
+            context.waits.len(),
+            wake,
+            "wake {wake} lists each settled wait"
+        );
+        let draw = 1_000 + wake as u128;
+        let run = RunId::mint(at(LATE), draw).expect("an id time inside the id range");
+        kernel.begin_run(&lease, run, &[]).expect("begin_run");
+        wakes.push(meter.take());
+        let deadline = now.load(Ordering::Relaxed) + 1_000;
+        let wait = wait_at(draw, deadline);
+        let id = wait.correlation_id;
+        let park = Step::new(
+            context.pending_events,
+            vec![wait],
+            Vec::new(),
+            StepEnd::Park,
+        );
+        kernel.commit_step(&lease, park).expect("the parking step");
+        now.fetch_add(2_000, Ordering::Relaxed);
+        let settled = kernel.settle_wait(id, Settlement::Timeout);
+        assert_eq!(settled, Ok(SettleOutcome::Settled), "wake {wake}");
+        meter.take();
+    }
+
+    let first = wakes[0];
+    for (wake, cost) in wakes.iter().enumerate() {
+        if wake % 64 == 0 {
+            println!(
+                "verb_cost: wake {wake}: calls {}, steps {}, checkpoint bytes {}",
+                cost.calls, cost.steps, cost.bytes
+            );
+        }
+        let lines = wake.max(1) as u64;
+        assert_eq!(cost.bytes, LINE * lines, "the checkpoint of wake {wake}");
+    }
+    let last = wakes[WAKES - 1];
+    assert!(last.steps > first.steps + SLACK, "the last wake reads more");
+    let total = |part: fn(&Cost3) -> u64| wakes.iter().map(part).sum::<u64>();
+    println!(
+        "verb_cost: {WAKES} wakes: calls {}, steps {}, checkpoint bytes {}",
+        total(|cost| cost.calls),
+        total(|cost| cost.steps),
+        total(|cost| cost.bytes)
+    );
+    println!(
+        "verb_cost: {WAKES} wakes at the first wake's cost: calls {}, steps {}, checkpoint bytes {}",
+        first.calls * WAKES as u64,
+        first.steps * WAKES as u64,
+        first.bytes * WAKES as u64
+    );
     case.remove();
 }
