@@ -126,7 +126,9 @@
 //! after a put's. An error that an adopted connection's log hook returns behind the commit also answers
 //! `OutcomeUnknown` and quarantines the handle; the batch then stands committed, a read that starts afterwards sees
 //! it, and the rollback has no transaction left to end. A row that another
-//! connection removes between a batch's probe and its write lock stays absent behind the batch's `Ok`, as behind a
+//! connection removes after a batch probes it can be missing behind the last `UPSERT`; a row of `rows` that `PROBE`
+//! finds missing or unequal there fails the batch at `CHECK` and quarantines the handle. An all-hit batch returns
+//! `Ok` before acquiring a write lock and can leave such a row absent at return, as can `put_bytes` in a
 //! put's repeat. For a batch that holds a payload, the order for callers, the first-use syncs and the repeat stated
 //! above, and the errors and the quarantine stated below, apply to the batch as a whole. The caller determines the
 //! batch size. The batch holds the handle's lock through the log hook and `copy`, and
