@@ -5224,7 +5224,7 @@ mod directory_sync {
                 }
                 let found = fs::symlink_metadata(&wal).expect("read the log");
                 assert!(found.is_file() && found.nlink() == 1, "one name; {on}");
-                let gate = crate::gate(&main, true, &sync).map(drop);
+                let gate = crate::gate(&main, &sync).map(drop);
                 assert_eq!(gate, Err(OpenError::NotRegularFile), "the gate; {on}");
                 let step = crate::empty_log(&mut connection, &main, &sync);
                 assert_eq!(step, Err(OpenError::NotRegularFile), "the step; {on}");

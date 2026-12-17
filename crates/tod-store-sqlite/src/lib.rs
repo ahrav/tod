@@ -377,12 +377,11 @@ impl SqliteStore {
             return Err(OpenError::setting(OPEN_FILE));
         }
         compared?;
-        let stood = stands(&path);
         let held = open(dir);
         let mut connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
-            .and_then(|()| gate(&path, stood, sync))
+            .and_then(|()| gate(&path, sync))
             .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
         Self::settle(connection, clock, false, true, Some(&path), checked, sync)
             .map(|store| store.synced(held, sync))
@@ -498,14 +497,13 @@ impl SqliteStore {
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
         let named = connection.path().map(Path::new);
-        let stood = named.is_some_and(stands);
         let held = match named.and_then(Path::parent) {
             Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
             _ => Err(ErrorKind::NotFound.into()),
         };
         let mut full = false;
         let checked = admit(&connection, &mut full).and_then(|main| {
-            let filled = gate(&main, stood, sync)?;
+            let filled = gate(&main, sync)?;
             if !main.as_os_str().is_empty() {
                 connection
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
@@ -910,15 +908,9 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// A metadata error other than an absent entry counts as a log that stands.
-fn stands(main: &Path) -> bool {
-    !main.as_os_str().is_empty()
-        && !matches!(fs::symlink_metadata(sidecar(main, "-wal")), Err(error) if absent(&error))
-}
-
-/// `Ok(true)` means `first_byte` read a byte from the WAL. Where `first_byte` read none and `stood` holds, `gate`
-/// syncs the empty log through the descriptor that `first_byte` opened.
-fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> {
+/// `Ok(true)` means `first_byte` read a byte from the WAL. Where `first_byte` read none, `gate` syncs the empty log
+/// through the descriptor that `first_byte` opened.
+fn gate(main: &Path, sync: SyncDir<'_>) -> Result<bool, OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(false);
     }
@@ -927,7 +919,7 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
         Some(found) if shared(main, &found) => Err(OpenError::NotRegularFile),
         Some(_) => {
             let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
-            if stood && !holds {
+            if !holds {
                 sync(&log).map_err(OpenError::io(SYNC_LOG))?;
             }
             Ok(holds)
