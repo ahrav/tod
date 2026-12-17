@@ -2332,6 +2332,10 @@ mod acceptance {
                 assert_eq!(bound, count + 1, "the goal event and {count} bound events");
                 RunReply::WakeContext(wake).fits_one_frame()
             };
+            assert!(
+                link_and_fit(0),
+                "the context with its goal event alone fits"
+            );
             let ceiling = MAX_FRAME_BODY_LEN / 16 + 1;
             let mut high = 1;
             while link_and_fit(high) {
