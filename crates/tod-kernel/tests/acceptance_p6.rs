@@ -1544,6 +1544,11 @@ mod acceptance {
             );
 
             let cited = world.note_in(rig.scope, world.home(), vec![Key::Event(event)]);
+            let Record::Note(mut event_note) = rig.row(&cited).into_record() else {
+                unreachable!("a note key")
+            };
+            event_note.subjects.push(far);
+            rig.put(Record::Note(event_note));
             let second = world.event_in(&rig.source, EventStatus::Pending, None);
             let plain = world.subject_in(rig.scope, world.home());
             let mut untrusted = vec![
