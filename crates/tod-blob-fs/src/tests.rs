@@ -3860,13 +3860,13 @@ mod first_use {
                 .expect_err("the step meets the peer's lock");
             assert_eq!(
                 counts.read(),
-                (checkpoints + 1, timeouts),
-                "{leg}: a busy answer with frame counts runs one checkpoint and reads no timeout"
+                (checkpoints + 1, timeouts + 2),
+                "{leg}: a busy answer with frame counts runs one checkpoint and reads the timeout ahead of it and behind its restore"
             );
             assert_eq!(super::busy_timeout(&store, peer.at), 0);
             assert_eq!(
                 counts.read(),
-                (checkpoints + 1, timeouts + 1),
+                (checkpoints + 1, timeouts + 3),
                 "{leg}: the authorizer counts a timeout read"
             );
             assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
@@ -4053,16 +4053,14 @@ mod first_use {
                 .authorizer(Some(move |context: AuthContext<'_>| {
                     if checkpoint_statement(&context.action)
                         && counted.fetch_add(1, Ordering::SeqCst) == 2
+                        && armed.swap(false, Ordering::SeqCst)
                     {
                         let _ = sender.send(());
+                        let _ = ended.recv();
                     }
                     if matches!(context.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("busy_timeout"))
                     {
                         read.fetch_add(1, Ordering::SeqCst);
-                        if armed.swap(false, Ordering::SeqCst) {
-                            let _ = sender.send(());
-                            let _ = ended.recv();
-                        }
                     }
                     Authorization::Allow
                 }))
@@ -4122,8 +4120,8 @@ mod first_use {
         assert_eq!(first_fault, None, "a busy step quarantines nothing");
         assert_eq!(first_runs, 1, "a zero timeout runs the statement once");
         assert_eq!(
-            first_reads, 1,
-            "the answer with no frame count reads the timeout once"
+            first_reads, 2,
+            "the step reads the timeout ahead of its run and behind its restore"
         );
         assert_eq!(
             second,
@@ -4133,7 +4131,7 @@ mod first_use {
         assert!(runs.load(Ordering::SeqCst) > 2, "the statement ran again");
         assert!(
             !unsignalled,
-            "the second leg's first read of the timeout released the peer"
+            "the second leg's second run of the statement released the peer"
         );
         assert_eq!(
             runs.load(Ordering::SeqCst),
@@ -4142,8 +4140,8 @@ mod first_use {
         );
         assert_eq!(
             timeouts.load(Ordering::SeqCst),
-            runs.load(Ordering::SeqCst) - 1,
-            "each answer with no frame count reads the timeout once"
+            4,
+            "each of the two steps reads the timeout ahead of its first run and behind its restore"
         );
         assert_eq!(store.fault(), None);
         assert_eq!(log_len(&path), 0, "the log holds no byte");
@@ -4297,7 +4295,7 @@ mod first_use {
     }
 
     #[test]
-    fn a_busy_step_beside_an_older_reader_copies_part_of_the_log() {
+    fn a_busy_step_beside_an_older_reader_copies_nothing() {
         let peer = peer("a_busy_step_beside_an_older_reader", 80, Durability::Full);
         let counts = Arc::new(Counts::default());
         let store = adopted(&peer, |connection| {
@@ -4327,14 +4325,14 @@ mod first_use {
         assert_eq!(store.fault(), None, "a busy step quarantines nothing");
         assert_eq!(
             counts.read(),
-            (checkpoints + 1, timeouts),
-            "the step runs one checkpoint and reads no timeout"
+            (checkpoints + 1, timeouts + 2),
+            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
         );
         let (after, mark) = marks();
         assert_eq!(after, frames, "the log keeps its frames");
-        assert!(
-            0 < mark && mark < frames,
-            "the step advanced the backfill mark to {mark} of {frames} frames"
+        assert_eq!(
+            mark, 0,
+            "the step beside the reader marks no frame of {frames}"
         );
         reader
             .execute_batch("COMMIT")
@@ -4621,8 +4619,8 @@ mod first_use {
             "a busy timeout of 3 ms and a pause of 1 ms start at most 3 runs: {runs}"
         );
         assert_eq!(
-            reads, runs,
-            "each answer with no frame count reads the timeout once"
+            reads, 2,
+            "the step reads the timeout ahead of its first run and behind its restore"
         );
         reader
             .execute_batch("COMMIT")
@@ -4759,7 +4757,8 @@ mod first_use {
     #[test]
     fn an_engine_error_behind_a_statements_row_quarantines() {
         const INTERRUPTED: &str = "empty the compartment's log failed: other error, code 9";
-        for (leg, draw) in [("checkpoint", 89), ("timeout", 90)] {
+        {
+            let (leg, draw) = ("timeout", 90);
             let mut peer = peer(
                 &format!("an_engine_error_behind_the_{leg}s_row"),
                 draw,
@@ -4768,7 +4767,7 @@ mod first_use {
             let counts = Arc::new(Counts::default());
             let armed = Arc::new(AtomicBool::new(false));
             let steps = Arc::new(AtomicUsize::new(0));
-            let (seen, due, path) = (Arc::clone(&counts), Arc::clone(&armed), peer.path.clone());
+            let (seen, due) = (Arc::clone(&counts), Arc::clone(&armed));
             let stepped = Arc::clone(&steps);
             let store = adopted(&peer, |connection| {
                 no_wait(connection);
@@ -4780,12 +4779,7 @@ mod first_use {
                         1,
                         Some(move || {
                             stepped.fetch_add(1, Ordering::SeqCst);
-                            let answered = if leg == "checkpoint" {
-                                log_len(&path) == 0
-                            } else {
-                                seen.read().1 > 0
-                            };
-                            if answered && due.swap(false, Ordering::SeqCst) {
+                            if seen.read().1 > 0 && due.swap(false, Ordering::SeqCst) {
                                 interrupt.interrupt();
                             }
                             false
@@ -4807,9 +4801,7 @@ mod first_use {
             let (checkpoints, timeouts) = counts.read();
             assert_eq!(timeouts, 0, "{leg}: admission reads no timeout");
             armed.store(true, Ordering::SeqCst);
-            let answer = if leg == "checkpoint" {
-                store.put(peer.at, B)
-            } else {
+            let answer = {
                 let reader = open_file(&peer.path).expect("open the peer's reader");
                 reader
                     .execute_batch("BEGIN; SELECT count(*) FROM blob;")
@@ -4845,12 +4837,15 @@ mod first_use {
                 ("empty the compartment's log", ErrorClass::Other, 9),
                 "{leg}"
             );
-            let ran = (checkpoints + 1, usize::from(leg == "timeout"));
-            assert_eq!(counts.read(), ran, "{leg}: each statement ran once");
+            let ran = (checkpoints, 1);
             assert_eq!(
-                log_len(&peer.path) == 0,
-                leg == "checkpoint",
-                "{leg}: the checkpoint's row stands behind the truncation, and the timeout's read copies nothing"
+                counts.read(),
+                ran,
+                "{leg}: the read of the timeout ahead of the checkpoint statement fails, and no checkpoint statement runs"
+            );
+            assert!(
+                log_len(&peer.path) > 0,
+                "{leg}: the timeout's read copies nothing"
             );
             assert!(
                 !store.lock().open[&peer.at].synced,
@@ -4918,6 +4913,80 @@ mod first_use {
             drop((store, peer.connection));
             peer.dir.finish();
         }
+    }
+
+    #[test]
+    fn an_interrupt_behind_the_checkpoint_statements_row_holds_the_step_back() {
+        let peer = peer(
+            "an_interrupt_behind_the_checkpoint_statements_row",
+            89,
+            Durability::Full,
+        );
+        let counts = Arc::new(Counts::default());
+        let armed = Arc::new(AtomicBool::new(false));
+        let (due, path) = (Arc::clone(&armed), peer.path.clone());
+        let store = adopted(&peer, |connection| {
+            no_wait(connection);
+            threshold(connection);
+            counting(connection, &counts);
+            let interrupt = connection.get_interrupt_handle();
+            connection
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        if log_len(&path) == 0 && due.swap(false, Ordering::SeqCst) {
+                            interrupt.interrupt();
+                        }
+                        false
+                    }),
+                )
+                .expect("install the progress handler");
+        });
+        let (checkpoints, timeouts) = counts.read();
+        armed.store(true, Ordering::SeqCst);
+        let error = store
+            .put(peer.at, B)
+            .expect_err("the statement's last step reports the interrupt");
+        assert!(
+            !armed.load(Ordering::SeqCst),
+            "the handler raised the interrupt"
+        );
+        assert_eq!(
+            (error.kind(), error.detail()),
+            (PortErrorKind::Unavailable, BUSY)
+        );
+        assert_eq!(
+            store.fault(),
+            None,
+            "an interrupt of the checkpoint statement holds the step back and quarantines nothing"
+        );
+        assert_eq!(
+            counts.read(),
+            (checkpoints + 1, timeouts + 2),
+            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
+        );
+        assert_eq!(
+            log_len(&peer.path),
+            0,
+            "the checkpoint's row stands behind the truncation"
+        );
+        assert!(
+            !store.lock().open[&peer.at].synced,
+            "the mark of the first use stays unset"
+        );
+        assert_eq!(
+            settings(&store, peer.at),
+            (77, false),
+            "a held-back step sets no setting"
+        );
+        assert_eq!(
+            store.put(peer.at, B),
+            Ok(ContentHash::of(B)),
+            "the handle stays usable"
+        );
+        assert_eq!(store.fault(), None);
+        drop((store, peer.connection));
+        peer.dir.finish();
     }
 
     #[test]
