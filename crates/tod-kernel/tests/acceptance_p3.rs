@@ -2703,6 +2703,7 @@ mod acceptance {
                 "{run}: the first settlement"
             );
             assert!(fx.task().woken, "{run}: the first settlement set the bit");
+            let before = fx.rig.task(fx.lease.task);
             let late = if new_wait {
                 let late = fx.rig.correlation();
                 let request = wait_on(late, fx.claimed + LEASE_TERM_MS);
@@ -2714,6 +2715,8 @@ mod acceptance {
             };
             // Registration writes the task row, so the test reads the row after that write.
             let set = fx.rig.task(fx.lease.task);
+            let carried = (before.0, before.1 + u64::from(new_wait));
+            assert_eq!(set, carried, "{run}: the registration puts the row it read");
             let completion = fx.rig.take_in(arrival("late").with_correlation_id(late));
             let offer = Settlement::Completion(completion);
             let (ports, _) = fx.rig.worker_ports();
