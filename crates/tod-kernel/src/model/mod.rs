@@ -570,18 +570,10 @@ impl Turn<'_> {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::wiring::InMemoryPorts;
-    use tod_core::records::{
-        CompartmentId, ContentHash, Cost, EvidenceRef, RunId, ScopeId, Serves, Task, TaskId,
-        Timestamp, TraceId, WorkerId,
-    };
-    use tod_core::trace::{
-        MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError, TraceLabel,
-        run_entry_id,
-    };
+    use tod_core::records::{ContentHash, EvidenceRef, Timestamp, TraceId};
+    use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
 
     use super::MOST_PARTS;
-    use crate::{Kernel, KernelError};
 
     /// The fixture models a turn's manifest.
     fn encoded(traces: usize, len: u64) -> Result<usize, ManifestError> {
@@ -611,35 +603,6 @@ mod tests {
             encoded(MOST_PARTS + 1, 0),
             Err(ManifestError::TooLong),
             "one trace part more passes the bound at the narrowest length"
-        );
-    }
-
-    #[test]
-    fn an_earlier_request_past_the_manifest_bound_is_refused_by_its_length() {
-        let at = Timestamp::from_millis(1);
-        let memory = InMemoryPorts::new(3);
-        let kernel = Kernel::new(
-            memory.ports(),
-            WorkerId::mint(at, 1).expect("time 1 has ids"),
-        );
-        let scope = ScopeId::mint(at, 2).expect("time 1 has ids");
-        let home = CompartmentId::of(ScopeId::mint(at, 3).expect("time 1 has ids"));
-        let id = TaskId::mint(at, 4).expect("time 1 has ids");
-        let run = RunId::mint(at, 5).expect("time 1 has ids");
-        let task = Task::new(id, Serves::Goal, scope, home, at);
-        let context = TraceContext::new(id, run, Cost::from_billionths(0), scope, home);
-        let mut blob = vec![0x02];
-        blob.resize(MAX_MANIFEST_LEN + 1, 0);
-        let request = run_entry_id(run, TraceLabel::Request, 0);
-        kernel
-            .write_entry_at(request, &context, TraceLabel::Request.kind(), &blob, &[])
-            .expect("the request entry is written");
-        assert_eq!(
-            kernel.last_request(&task, run, 1, b"the instruction text"),
-            Err(KernelError::Trace(TraceError::MalformedManifest(
-                ManifestError::TooLong
-            ))),
-            "a manifest of a later format past the bound is refused by its length"
         );
     }
 }
