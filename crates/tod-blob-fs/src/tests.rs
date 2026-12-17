@@ -8146,4 +8146,164 @@ mod batch {
             }
         }
     }
+
+    fn listed(connection: &rusqlite::Connection) -> Vec<(Vec<u8>, Vec<u8>)> {
+        connection
+            .prepare("SELECT hash, data FROM blob NOT INDEXED ORDER BY id")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .expect("read the file's rows")
+    }
+
+    /// The peer creates the trigger after `store.get` passes the schema check.
+    #[test]
+    fn a_batch_whose_write_removes_or_rewrites_a_row_its_first_probe_found_stored_fails_and_stores_none_of_it()
+     {
+        let new = numbered(1, 64);
+        let kept = (
+            ContentHash::of(b"stored").as_bytes().to_vec(),
+            b"stored".to_vec(),
+        );
+        let legs = [
+            ("removes", "DELETE FROM blob"),
+            ("rewrites", "UPDATE blob SET data = x'00'"),
+        ];
+        let orders: [(&str, [&[u8]; 2]); 2] = [
+            ("behind", [&new, b"stored"]),
+            ("ahead of", [b"stored", &new]),
+        ];
+        for (verb, change) in legs {
+            for (side, batch) in orders {
+                let at = compartment(72);
+                let what = format!(
+                    "a trigger {verb} the stored row, {side} the new row in the batch, as the new row is written"
+                );
+                let name = format!(
+                    "a_batch_whose_write_{verb}_the_stored_row_{}_its_new_row",
+                    side.replace(' ', "_")
+                );
+                let (dir, root) = stored(&name, at, b"stored");
+                let store = open(&root);
+                assert_eq!(store.get(at, &ContentHash::of(&new)), Ok(None));
+                let peer = open_file(&store.path(at)).expect("open the file");
+                peer.execute_batch(&format!(
+                    "CREATE TRIGGER later AFTER INSERT ON blob WHEN NEW.hash = {} \
+                     BEGIN {change} WHERE hash = {}; END;",
+                    literal(&ContentHash::of(&new)),
+                    literal(&ContentHash::of(b"stored"))
+                ))
+                .expect("create the trigger");
+                let (before, _) = changes(&store, at);
+                let answer = store.put_batch(at, &batch);
+                let held = listed(&peer);
+                let error = match answer {
+                    Err(error) => error,
+                    Ok(answered) => panic!(
+                        "{what}: the batch answers {} hashes and the file holds {} rows, the stored payload in {} \
+                         of them",
+                        answered.len(),
+                        held.len(),
+                        held.iter().filter(|row| **row == kept).count()
+                    ),
+                };
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{what}: {error}");
+                let fault = store
+                    .fault()
+                    .expect("the failed check quarantines the handle");
+                assert_eq!(fault.step, "check the written payload", "{what}: {fault}");
+                let (after, outside) = changes(&store, at);
+                assert_eq!(
+                    after - before,
+                    2,
+                    "{what}: the check fails behind the new row's write and the trigger's change"
+                );
+                assert!(outside, "{what}: the failed batch ends its transaction");
+                assert_eq!(
+                    held,
+                    std::slice::from_ref(&kept),
+                    "{what}: the peer reads the stored row as it stood and no row of the batch"
+                );
+                drop((store, peer));
+                dir.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_fails_where_a_peer_removes_a_stored_row_between_its_first_probes_and_its_write_lock()
+    {
+        use rusqlite::hooks::TransactionOperation;
+        use std::sync::atomic::AtomicBool;
+
+        let at = compartment(74);
+        let name = "a_peer_removes_a_stored_row_ahead_of_a_batchs_write_lock";
+        let (dir, root) = stored(name, at, b"stored");
+        let store = open(&root);
+        let path = store.path(at);
+        let new = numbered(1, 64);
+        let hash = ContentHash::of(b"stored");
+        let peer = open_file(&path).expect("open the file for the peer");
+        let armed = Arc::new(AtomicBool::new(false));
+        let begins = Arc::clone(&armed);
+        let removed = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&removed);
+        let mut connection = open_file(&path).expect("open the file");
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                let begin = TransactionOperation::Begin;
+                if matches!(context.action, AuthAction::Transaction { operation } if operation == begin)
+                    && begins.swap(false, Ordering::SeqCst)
+                {
+                    let rows = peer
+                        .execute("DELETE FROM blob WHERE hash = ?1", [&hash.as_bytes()[..]])
+                        .expect("the peer removes the stored row behind the batch's first probes");
+                    counted.fetch_add(rows, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        store.adopt(at, connection).expect("adopt the connection");
+        let (before, _) = changes(&store, at);
+        armed.store(true, Ordering::SeqCst);
+        let answer = store.put_batch(at, &[&new, b"stored"]);
+        assert_eq!(
+            (armed.load(Ordering::SeqCst), removed.load(Ordering::SeqCst)),
+            (false, 1),
+            "the peer removed the stored row as the batch prepared its BEGIN"
+        );
+        let held = listed(&open_file(&path).expect("open the file for the read"));
+        let error = match answer {
+            Err(error) => error,
+            Ok(answered) => panic!(
+                "the batch answers {} hashes and the file holds {} rows, the stored payload in {} of them",
+                answered.len(),
+                held.len(),
+                held.iter()
+                    .filter(|(_, data)| data.as_slice() == b"stored")
+                    .count()
+            ),
+        };
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        let fault = store
+            .fault()
+            .expect("the failed check quarantines the handle");
+        assert_eq!(fault.step, "check the written payload", "{fault}");
+        let (after, outside) = changes(&store, at);
+        assert_eq!(
+            after - before,
+            1,
+            "the check fails behind the new row's write"
+        );
+        assert!(outside, "the failed batch ends its transaction");
+        assert_eq!(
+            held,
+            Vec::new(),
+            "the peer's delete stands and the failed batch stores no row"
+        );
+        drop(store);
+        dir.finish();
+    }
 }

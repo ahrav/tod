@@ -162,13 +162,15 @@ impl FsBlobStore {
                 .map_err(|error| write_failure("write the payload", &error, false))?;
             check(holds(connection, hash, bytes))?;
         }
-        // A later row's write can change an earlier row through a trigger.
-        if let Some((_, earlier @ [_, ..])) = unstored.split_last() {
+        // A row's write can change another row of the call through a trigger.
+        if let ([_, _, ..], Some(last)) = (rows, unstored.last()) {
             let mut probe = connection
                 .prepare(PROBE)
                 .map_err(|error| write_failure(CHECK, &error, false))?;
-            for (hash, bytes) in earlier {
-                check(probed(&mut probe, hash, bytes))?;
+            for row @ (hash, bytes) in rows {
+                if !std::ptr::eq(row, *last) {
+                    check(probed(&mut probe, hash, bytes))?;
+                }
             }
         }
         connection.execute_batch("COMMIT").map_err(|error| {
