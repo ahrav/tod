@@ -389,7 +389,6 @@ fn every_put_is_read(store: &str, calls: &[usize]) {
 }
 
 #[test]
-#[ignore = "fails on main at 965a5b39: a commit answers Ok behind a refused write of the engine's automatic checkpoint"]
 fn the_record_store_answers_a_refused_write_of_its_file_with_an_error() {
     the_call_answers_an_error("records", &[17, 25, 33, 41, 49]);
 }

@@ -249,25 +249,15 @@ macro_rules! schedule {
     };
 }
 
-macro_rules! losing {
-    ($name:ident, $store:literal) => {
-        schedule!(
-            $name,
-            $store,
-            #[ignore = "fails on main at 1b656ea3: a checkpoint that copied a prefix synced nothing"]
-        );
-    };
-}
-
 schedule!(record_store_beside_a_stopped_reader, "records-reader");
-losing!(record_store_beside_a_peer_that_commits, "records-writer");
-losing!(
+schedule!(record_store_beside_a_peer_that_commits, "records-writer");
+schedule!(
     record_store_beside_a_peer_past_its_first_put,
     "records-warm"
 );
 schedule!(record_store_beside_a_reading_process, "records-process");
-losing!(record_store_beside_a_committing_process, "records-pwriter");
-losing!(
+schedule!(record_store_beside_a_committing_process, "records-pwriter");
+schedule!(
     record_store_rewrites_beside_a_peer_that_commits,
     "records-inplace"
 );
