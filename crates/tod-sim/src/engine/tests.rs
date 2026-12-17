@@ -925,6 +925,94 @@ fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
     assert_ne!(failed, Some(FailureId::Clause("admitted.mark".to_owned())));
 }
 
+fn finishing() -> Verb {
+    Verb::CommitStep {
+        then: StepEnd::Finish,
+        handled: Vec::new(),
+        waits: Vec::new(),
+        destinations: Vec::new(),
+    }
+}
+
+fn finding_arrival() -> Vec<Push> {
+    use tod_core::ports::intake::Arrival;
+    use tod_core::records::{DeliveryKey, EventKind};
+    vec![Push {
+        source: 0,
+        ready: Box::new(|_| true),
+        content: Box::new(|view| {
+            let kind = EventKind::new("request").expect("a valid label");
+            let key = DeliveryKey::new("k0").expect("a valid key");
+            Arrival::new(key, kind, vec![view.world.subject(0)], b"payload".to_vec())
+        }),
+    }]
+}
+
+#[test]
+fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{ClaimState, Key};
+
+    use crate::ports::Window;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut calls = 0;
+    let role = holder(move |ctx, _, lease| {
+        calls += 1;
+        if calls > 3 {
+            return None;
+        }
+        let judged = ctx.world().judged().expect("a fixture with links");
+        let key = Key::Claim(judged.last[0]);
+        let store = Arc::clone(ctx.store());
+        let disputes = calls == 2;
+        let answer = ctx.call(finishing(), Some(&lease), |_| {
+            if disputes {
+                let read = store.get(&key).expect("a read").expect("the result");
+                let Record::Claim(mut held) = read.record().clone() else {
+                    panic!("a claim row");
+                };
+                held.state = ClaimState::Disputed;
+                let expect = Expect::Version(read.version());
+                let put = Transaction::new().put(Record::Claim(held), expect);
+                store.commit(put).expect("the dispute");
+            }
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        hold(&sink, "the windows").push(ctx.window());
+        Some(taken(answer))
+    });
+    let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
+    linked.profile.drawn_crashes = false;
+    linked.fixture.links = 1;
+    let report = run(linked, CASE, 0, Oracle::On);
+    let window = |passed, refused| Some(Window { passed, refused });
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(
+        windows,
+        [window(true, false), window(true, true), window(false, true)],
+        "{text}"
+    );
+    let unlinked = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&unlinked);
+    let mut asked = false;
+    let role = holder(move |ctx, _, lease| {
+        if std::mem::replace(&mut asked, true) {
+            return None;
+        }
+        let answer = ctx.call(finishing(), Some(&lease), |_| {
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        *hold(&sink, "the window") = Some(ctx.window());
+        Some(taken(answer))
+    });
+    let mut bare = scenario(vec![vec![pump(), role]], finding_arrival());
+    bare.profile.drawn_crashes = false;
+    let _ = run(bare, CASE, 0, Oracle::On);
+    assert_eq!(*hold(&unlinked, "the window"), Some(None));
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.

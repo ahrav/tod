@@ -148,6 +148,8 @@ fn every_dev_seed_of_the_two_finish_cases_passes_and_puts_each_moved_row_back() 
                 count(FINISH_FULL) > 0,
                 name == I4_ROOM && count(FINISH_COUNTED) > 0
             );
+            let judged = report.premises.get("finished").copied().unwrap_or(0);
+            assert!(judged >= count(FINISH_COUNTED), "{name}, seed {seed}");
         }
     }
 }
