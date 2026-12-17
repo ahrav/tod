@@ -3910,8 +3910,8 @@ mod first_use {
             );
             assert_eq!(
                 settings(&store, peer.at),
-                (77, false),
-                "{leg}: a busy step sets no setting"
+                (77, true),
+                "{leg}: behind a busy step the close checkpoint stays held"
             );
             peer.connection
                 .execute_batch(end)
@@ -4084,7 +4084,7 @@ mod first_use {
             connection
                 .authorizer(Some(move |context: AuthContext<'_>| {
                     if checkpoint_statement(&context.action)
-                        && counted.fetch_add(1, Ordering::SeqCst) == 2
+                        && counted.fetch_add(1, Ordering::SeqCst) == 1
                     {
                         let _ = sender.send(());
                         if armed.swap(false, Ordering::SeqCst) {
@@ -4767,6 +4767,7 @@ mod first_use {
             threshold(connection);
         });
         let log = sidecar(&peer.path, "-wal");
+        let held = log_len(&peer.path);
         let aside = peer.dir.made_file(peer.dir.join("aside"));
         fs::rename(&log, &aside).expect("move the log's name aside");
         std::os::unix::fs::symlink("/dev/zero", &log)
@@ -4787,7 +4788,10 @@ mod first_use {
             ("sync the compartment's log", ErrorClass::Io, 22),
             "{fault}"
         );
-        assert_eq!(left, 0, "the checkpoint ran ahead of the sync");
+        assert_eq!(
+            left, held,
+            "the second write's sync fails ahead of the pass, and the log keeps its bytes"
+        );
         assert_eq!(
             settings(&store, peer.at),
             (77, true),

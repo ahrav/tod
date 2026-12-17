@@ -14,7 +14,7 @@ use rusqlite::{
 use tod_core::records::CompartmentId;
 
 use crate::root::OWNER_FILE;
-use crate::{Compartment, FsBlobStore, OpenError, State};
+use crate::{Compartment, Durability, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
 
@@ -234,14 +234,20 @@ impl FsBlobStore {
             release(&connection);
         }
         checked?;
-        connection
-            .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved.unwrap_or(false))
-            .map_err(OpenError::engine(GUARD))?;
+        let close = saved.unwrap_or(false);
+        let log = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"));
+        let held = self.durability == Durability::Full && log.is_ok_and(|log| log.len() > 0);
+        if !held {
+            connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, close)
+                .map_err(OpenError::engine(GUARD))?;
+        }
         state.open.insert(
             compartment,
             Compartment {
                 connection,
                 synced: false,
+                close: held.then_some(close),
             },
         );
         Ok(())

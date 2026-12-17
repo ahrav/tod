@@ -239,6 +239,7 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
+    close: Option<bool>,
 }
 
 impl std::fmt::Debug for FsBlobStore {
