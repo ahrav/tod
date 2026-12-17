@@ -57,8 +57,9 @@ on the spool's file and on the index, so the close of the step's descriptor drop
 ## What the step answers
 
 A busy `BEGIN IMMEDIATE` is the step's busy answer, `Failed` at "empty the spool's log" with code 5, with the
-spool usable and no byte written, and so is a reading that answers busy or gives no frame count, which the
-engine's reading does where it cannot read the index's header. An engine error of the reading, of the page size, of a `BEGIN IMMEDIATE` that
+spool usable and no byte written, and so is a reading that answers busy, as the engine's reading does where it
+cannot read the index's header (the row 1, -1, -1); no case of the crate makes that reading. An engine error of
+the reading, of the page size, of a `BEGIN IMMEDIATE` that
 is not busy or of the `ROLLBACK` is `Failed` at "empty the spool's log" with the engine's code. A failed open,
 read, write or sync of the log is `Failed` at "sync the spool's log" with the system's code, as a failed sync of
 the emptied log is. Each returns no handle and closes the kept connection with the close checkpoint held, as entry
@@ -87,7 +88,7 @@ plants a log longer than one piece and records, through an authorizer on the kep
 function, the reading, `BEGIN`, the log's sync at its full length with the write lock held, as a second
 connection's `BEGIN IMMEDIATE` answers busy there, `ROLLBACK`, the truncating statement and the emptied log's
 sync, in that order; between the reading and the log's first sync the thread's count of written bytes grows by
-the log's length.
+the log's length, and at that sync the log holds the bytes it held ahead of the open.
 Case 7 of issue 278, `the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_the_emptied_log`,
 sets the log's modification time to a fixed instant in the past ahead of the open and records at the log's sync
 at its full length whether that time has moved; its failing leg fails that first sync and reads a refused open

@@ -9484,6 +9484,8 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         .expect("keep the log at the peer's close");
     drop(peer);
     let found = log_length(&dir);
+    let planted =
+        std::fs::read(super::sidecar(&dir.join(FILE_NAME), "-wal")).expect("read the log");
     assert!(found > 1 << 20, "the log holds more than one piece");
     let written = || {
         let io = std::fs::read_to_string("/proc/thread-self/io").expect("read the thread's counts");
@@ -9528,9 +9530,12 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
             "log" if length == found => {
                 marks.lock().expect("the marks' lock").push(written());
                 let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
-                match probe {
-                    Err(error) if super::busy(&error) => "log under the write lock",
-                    _ => "log beside a free write lock",
+                let log = std::fs::read(super::sidecar(&dir.join(FILE_NAME), "-wal"));
+                match (probe, log.expect("read the log") == planted) {
+                    (_, false) => "log with other bytes",
+                    (Err(error), true) if super::busy(&error) => "log under the write lock",
+                    (Ok(()), true) => "log beside a free write lock",
+                    (Err(_), true) => "log beside a failed probe",
                 }
             }
             name => name,
