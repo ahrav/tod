@@ -414,6 +414,7 @@ mod acceptance {
                 assert_eq!(recovered.len(), 20);
                 for line in [
                     "recovered case=alder-01 expected=repeat current= candidate=repeat",
+                    "recovered case=alder-11 expected=new current= candidate=new",
                     "recovered case=alder-17 expected=quiet current= candidate=quiet",
                 ] {
                     assert!(recovered.contains(&line), "{line}");
@@ -539,6 +540,46 @@ mod acceptance {
                 let paired = "paired split=dev wins=14 losses=0 pairs=24";
                 assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
                 assert!(!named(&rendered) && !named(&format!("{reversed:?}")));
+            }
+
+            #[test]
+            fn a_dev_case_with_an_id_of_address_length_that_names_no_input_stands_on_its_list() {
+                let long = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+                let spec = Spec {
+                    id: long.to_owned(),
+                    split: Split::Dev,
+                    label: Label::Duplicate,
+                    project: "alder",
+                };
+                let finding = b"cedar finding 01".to_vec();
+                let inputs = [finding.clone(), finding]
+                    .into_iter()
+                    .map(|bytes| (address(&bytes), Some(bytes)))
+                    .collect();
+                let mut cases = built(as_recorded, kept);
+                cases.push(case(&spec, inputs, None));
+                let set = set(cases);
+                let mut addresses = set.cases().iter().flat_map(Case::addresses);
+                assert!(addresses.all(|address| address != long));
+                let forward = read(&set, 0, [None; 3], &Scripted::IgnoreKnown);
+                let regressed = starting(&forward, "regressed ");
+                assert_eq!(regressed[..10], REGRESSED);
+                let line =
+                    format!("regressed case={long} expected=repeat current=repeat candidate=new");
+                assert_eq!(regressed[10..], [line.as_str()]);
+                let paired = "paired split=dev wins=0 losses=11 pairs=21";
+                assert_eq!(starting(&forward, "paired split=dev"), [paired]);
+                let reversed = report(&set, 0, [None; 3], &Scripted::IgnoreKnown, &CURRENT);
+                let reversed = text(&reversed.expect("a report"));
+                let recovered = starting(&reversed, "recovered ");
+                let line =
+                    format!("recovered case={long} expected=repeat current=new candidate=repeat");
+                assert_eq!(
+                    (recovered.len(), recovered.last()),
+                    (11, Some(&line.as_str()))
+                );
+                let paired = "paired split=dev wins=11 losses=0 pairs=21";
+                assert_eq!(starting(&reversed, "paired split=dev"), [paired]);
             }
 
             #[test]
@@ -757,7 +798,8 @@ mod acceptance {
             use tod_sim::eval::version::{Condition, Scripted};
 
             use crate::fixture::{
-                Spec, as_recorded, built, case, digest, inputs, kept, recorded, set, specs,
+                Spec, as_recorded, as_the_candidate_said, built, case, digest, inputs, kept,
+                recorded, set, specs,
             };
             use crate::t9::{CURRENT, DEV_THRESHOLD, REGRESSED, read, starting, whole};
             use crate::versions::WrongOnAlder11;
@@ -770,6 +812,37 @@ mod acceptance {
             fn the_whole_report_at_seed_0_reads_31_literal_lines() {
                 let expected = whole(&digest(&built(as_recorded, kept)));
                 assert_eq!(t9(0, DEV_THRESHOLD), expected);
+            }
+
+            #[test]
+            fn the_summary_names_the_one_change_and_the_ten_regressions_of_dev() {
+                let rendered = t9(0, [None; 3]);
+                let summary: Vec<&str> = rendered.lines().take(19).collect();
+                assert_eq!(summary[0], "report valid=yes usable=yes change=controlled");
+                assert_eq!(
+                    summary[4],
+                    "change field=rule from=match-known to=ignore-known"
+                );
+                assert_eq!(summary[6], "paired split=dev wins=0 losses=10 pairs=20");
+                assert_eq!(summary[7..17], REGRESSED);
+                assert_eq!(
+                    summary[17],
+                    "paired split=holdout wins=0 losses=10 pairs=20"
+                );
+                assert!(
+                    summary[18].starts_with("split name=dev "),
+                    "{}",
+                    summary[18]
+                );
+                assert!(starting(&rendered, "recovered ").is_empty());
+                assert_eq!(
+                    starting(&rendered, "split "),
+                    [
+                        "split name=dev cases=20 unreplayable=0 reading=differs",
+                        "split name=holdout cases=20 unreplayable=0 reading=differs"
+                    ]
+                );
+                assert_eq!(starting(&rendered, "row ").len(), 10);
             }
 
             #[test]
@@ -872,6 +945,28 @@ mod acceptance {
                     starting(&rendered, "row split=dev arm=candidate"),
                     ["row split=dev arm=candidate passes=10/20 interval=0.299294..0.700706"]
                 );
+            }
+
+            #[test]
+            fn at_seed_7_the_current_s_and_the_replay_s_dev_rows_move() {
+                let said = set(built(as_the_candidate_said, kept));
+                for (seed, interval) in [(0, "0.250000..0.750000"), (7, "0.299294..0.700706")] {
+                    let reversed = report(
+                        &recorded(),
+                        seed,
+                        [None; 3],
+                        &Scripted::IgnoreKnown,
+                        &CURRENT,
+                    );
+                    let rendered = text(&reversed.expect("a report"));
+                    let current = "row split=dev arm=current passes=10/20 ";
+                    let row = format!("{current}interval={interval}");
+                    assert_eq!(starting(&rendered, current), [row.as_str()], "{seed}");
+                    let rendered = read(&said, seed, [None; 3], &Scripted::IgnoreKnown);
+                    let replay = "row split=dev arm=replay passes=10/20 ";
+                    let row = format!("{replay}interval={interval}");
+                    assert_eq!(starting(&rendered, replay), [row.as_str()], "{seed}");
+                }
             }
 
             #[test]
@@ -1105,6 +1200,12 @@ mod acceptance {
                 let edited = rows.iter().position(|line| arm(line) == arm(row));
                 rows[edited.expect("a row of a baseline")] = row;
                 assert_eq!(rendered.lines().skip(8).collect::<Vec<_>>(), rows);
+                let bytes: String = kept[..8]
+                    .iter()
+                    .chain(&rows)
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                assert_eq!(rendered, bytes);
                 for case in set.cases() {
                     assert!(!rendered.contains(case.id().as_str()), "{:?}", case.id());
                 }
@@ -1180,11 +1281,16 @@ mod acceptance {
                     ("alder-30", Arm::DoNothing, Some(Verdict::Quiet)),
                 ]);
                 let invalid = [
-                    "invalid kind=do-nothing-passed split=dev count=1",
-                    "invalid kind=do-nothing-passed split=holdout count=2",
-                    "invalid kind=reference-failed split=dev count=1",
+                    "invalid kind=do-nothing-passed split=dev count=1\n",
+                    "invalid kind=do-nothing-passed split=holdout count=2\n",
+                    "invalid kind=reference-failed split=dev count=1\n",
                 ];
-                assert_eq!(starting(&text(&made), "invalid "), invalid);
+                let rendered = text(&made);
+                let records: Vec<&str> = rendered
+                    .split_inclusive('\n')
+                    .filter(|line| line.starts_with("invalid "))
+                    .collect();
+                assert_eq!(records, invalid);
             }
         }
 
@@ -1222,6 +1328,20 @@ mod acceptance {
             const MARKED: &str = "report valid=yes usable=no change=controlled";
             const DIFFERS: &str = "cases=20 unreplayable=0 reading=differs";
             const NOT_USABLE: &str = "cases=20 unreplayable=0 reading=not-usable";
+            const RIGHT_DEV: [&str; 5] = [
+                "row split=dev arm=current passes=20/20 interval=0.838869..1.000000",
+                "row split=dev arm=candidate passes=10/20 interval=0.250000..0.750000",
+                "row split=dev arm=do-nothing passes=0/20 interval=0.000000..0.161131",
+                "row split=dev arm=reference passes=20/20 interval=0.838869..1.000000",
+                "row split=dev arm=replay passes=20/20 interval=0.838869..1.000000",
+            ];
+            const RIGHT_HOLDOUT: [&str; 5] = [
+                "row split=holdout arm=current passes=20/20 interval=0.838869..1.000000",
+                "row split=holdout arm=candidate passes=10/20 interval=0.299294..0.700706",
+                "row split=holdout arm=do-nothing passes=0/20 interval=0.000000..0.161131",
+                "row split=holdout arm=reference passes=20/20 interval=0.838869..1.000000",
+                "row split=holdout arm=replay passes=20/20 interval=0.838869..1.000000",
+            ];
 
             #[test]
             fn the_fixture_as_recorded_differs_on_both_splits() {
@@ -1255,6 +1375,10 @@ mod acceptance {
                     assert_eq!(starting(&rendered, &replay), [replay.as_str()]);
                     assert_eq!(starting(&rendered, &format!("row split={split} ")).len(), 5);
                 }
+                assert_eq!(
+                    starting(&rendered, "row "),
+                    [RIGHT_DEV, RIGHT_HOLDOUT].concat()
+                );
                 let paired = [
                     "paired split=dev wins=0 losses=10 pairs=20",
                     "paired split=holdout wins=0 losses=10 pairs=20",
@@ -1319,6 +1443,7 @@ mod acceptance {
                     holdout.len() == 5 && holdout.iter().all(|row| !row.contains("threshold=")),
                     "{holdout:?}"
                 );
+                assert_eq!(holdout, RIGHT_HOLDOUT);
             }
 
             #[test]
@@ -1348,6 +1473,7 @@ mod acceptance {
                     dev.len() == 5 && dev.iter().all(|row| !row.contains("threshold=")),
                     "{dev:?}"
                 );
+                assert_eq!(dev, RIGHT_DEV);
             }
 
             #[test]
