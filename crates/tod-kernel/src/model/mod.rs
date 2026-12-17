@@ -211,13 +211,9 @@ impl Kernel {
                 PayloadRef::Stored(hash) if entry.compartment == task.compartment => hash,
                 _ => return Err(KernelError::Contended),
             };
-            let blobs = &self.ports.blob_store;
-            let bytes = blobs
-                .get(task.compartment, &hash)
-                .map_err(|error| kind_only(TraceError::Port(error)))?
-                .ok_or(KernelError::Trace(TraceError::MissingManifest))?;
-            let manifest = Manifest::from_blob(&bytes, &hash)
-                .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
+            let manifest = self
+                .stored_manifest(task.compartment, &hash)
+                .map_err(kind_only)?;
             let instructions = EvidenceRef::Blob(ContentHash::of(text));
             if manifest.parts().first() != Some(&instructions) {
                 return Err(KernelError::Contended);

@@ -7,6 +7,10 @@ use crate::port_error::PortError;
 use crate::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
 /// Each compartment exposes only the blobs stored in it.
+///
+/// The default `get_within` loads the full payload even when it returns `BoundedBlob::Longer`. An adapter with
+/// access to the stored length can override `get_within` to return `BoundedBlob::Longer` before copying a payload
+/// that exceeds `bound`.
 pub trait BlobStore: Send + Sync {
     /// `put` stores `bytes` in `compartment` and returns [`ContentHash::of`] the bytes. A second put of the same
     /// bytes in the same compartment returns the same hash and keeps one blob.
@@ -18,6 +22,30 @@ pub trait BlobStore: Send + Sync {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError>;
+
+    fn get_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, PortError> {
+        Ok(match self.get(compartment, hash)? {
+            None => BoundedBlob::Absent,
+            Some(bytes) if bytes.len() as u64 > bound => BoundedBlob::Longer(bytes.len() as u64),
+            Some(bytes) => BoundedBlob::Within(bytes),
+        })
+    }
+}
+
+/// Callers can sum exact payload sizes using `bytes.len()` for `Within(bytes)` and the stored length for `Longer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedBlob {
+    /// The `(compartment, hash)` key is missing.
+    Absent,
+    /// The blob's bytes, at most the bound.
+    Within(Vec<u8>),
+    /// The blob is longer than the bound; the value is its length in bytes.
+    Longer(u64),
 }
 
 type Blobs = BTreeMap<(CompartmentId, ContentHash), Vec<u8>>;
@@ -53,6 +81,19 @@ impl BlobStore for InMemoryBlobStore {
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
         Ok(self.lock().get(&(compartment, *hash)).cloned())
+    }
+
+    fn get_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, PortError> {
+        Ok(match self.lock().get(&(compartment, *hash)) {
+            None => BoundedBlob::Absent,
+            Some(bytes) if bytes.len() as u64 > bound => BoundedBlob::Longer(bytes.len() as u64),
+            Some(bytes) => BoundedBlob::Within(bytes.clone()),
+        })
     }
 }
 
@@ -110,6 +151,47 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         get(home, &hash),
         Some(bytes.clone()),
         "a second blob leaves the first"
+    );
+
+    let within = |compartment: CompartmentId, hash: &ContentHash, bound: u64| {
+        store
+            .get_within(compartment, hash, bound)
+            .expect("get_within answers")
+    };
+    let len = bytes.len() as u64;
+    for bound in [len, len + 1, u64::MAX] {
+        assert_eq!(
+            within(home, &hash, bound),
+            BoundedBlob::Within(bytes.clone()),
+            "a read within the blob's length or more answers its bytes"
+        );
+    }
+    for bound in [len - 1, 0] {
+        assert_eq!(
+            within(home, &hash, bound),
+            BoundedBlob::Longer(len),
+            "a read within less than the blob's length answers that length"
+        );
+    }
+    assert_eq!(
+        within(home, &empty, 0),
+        BoundedBlob::Within(Vec::new()),
+        "the empty blob read within 0 answers no bytes"
+    );
+    let missing = ContentHash::of(format!("conformance blob {run:x} never put").as_bytes());
+    for bound in [0, len, u64::MAX] {
+        for (compartment, key) in [(home, &missing), (other, &hash)] {
+            assert_eq!(
+                within(compartment, key, bound),
+                BoundedBlob::Absent,
+                "a read within a bound of a missing key or of a hash of the other compartment is absent"
+            );
+        }
+    }
+    assert_eq!(
+        get(home, &hash),
+        Some(bytes.clone()),
+        "get answers the bytes after reads within a bound"
     );
 
     let own = format!("conformance blob {run:x} of the other compartment").into_bytes();

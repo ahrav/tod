@@ -9,7 +9,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 
-use tod_core::records::{ContentHash, EvidenceRef};
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
+use tod_core::records::{CompartmentId, ContentHash, EvidenceRef, ScopeId, Timestamp};
 use tod_core::trace::{Manifest, TraceError};
 
 /// The largest single allocation the armed allocator grants.
@@ -417,4 +418,29 @@ fn the_offsets_are_live_while_the_first_buffer_grows() {
     assert_eq!(prompt.bytes(), &whole[..]);
     let offsets = [PART, 2 * PART].map(|at| u64::try_from(at).expect("a test offset fits u64"));
     assert_eq!(prompt.breakpoint_offsets(), &offsets);
+}
+
+/// During `get_within`, the armed allocation ceiling rules out a full-blob copy: the copy would require
+/// `4 * CEILING` bytes.
+#[test]
+fn a_read_within_less_than_the_blobs_length_copies_no_blob() {
+    let store = InMemoryBlobStore::new();
+    let compartment = CompartmentId::of(
+        ScopeId::mint(Timestamp::from_millis(3), 1).expect("time 3 lies inside the id range"),
+    );
+    let blob = vec![0x5a_u8; 4 * CEILING];
+    let len = blob.len() as u64;
+    let hash = store
+        .put(compartment, &blob)
+        .expect("the store takes the blob");
+    assert_eq!(
+        armed(|| store.get_within(compartment, &hash, len - 1)),
+        Ok(BoundedBlob::Longer(len)),
+        "the armed read within less answers the length"
+    );
+    assert_eq!(
+        store.get_within(compartment, &hash, len),
+        Ok(BoundedBlob::Within(blob)),
+        "unarmed, the read within the length answers the bytes"
+    );
 }

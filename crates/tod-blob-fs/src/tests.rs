@@ -3,7 +3,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
 use crate::file::open_file;
@@ -944,6 +944,43 @@ fn a_put_over_a_hash_index_that_names_a_row_past_the_length_limit_fails_and_keep
         false,
         Err(MISMATCH),
     );
+}
+
+#[test]
+fn a_read_within_a_bound_checks_the_bytes_it_returns_against_the_key() {
+    let at = compartment(72);
+    let (dir, root) = stored("a_read_within_a_bound_checks_the_bytes", at, NAMED);
+    let other = b"the other bytes of the misindexed row";
+    misindex(&open(&root).path(at), NAMED, &ContentHash::of(other), other);
+    let store = open(&root);
+    let named = ContentHash::of(NAMED);
+    let len = other.len() as u64;
+    assert_eq!(
+        store
+            .get(at, &named)
+            .map_err(|error| (error.kind(), error.detail().to_owned())),
+        Err((MISMATCH.0, MISMATCH.1.to_owned())),
+        "get checks the bytes against the key"
+    );
+    for bound in [len, len + 1, u64::MAX] {
+        assert_eq!(
+            store
+                .get_within(at, &named, bound)
+                .map_err(|error| (error.kind(), error.detail().to_owned())),
+            Err((MISMATCH.0, MISMATCH.1.to_owned())),
+            "a read within {bound} checks the bytes it returns against the key"
+        );
+    }
+    for bound in [len - 1, 0] {
+        assert_eq!(
+            store.get_within(at, &named, bound),
+            Ok(BoundedBlob::Longer(len)),
+            "a read within {bound} answers the row's length"
+        );
+    }
+    assert_eq!(store.fault(), None, "no read quarantines the handle");
+    drop(store);
+    dir.finish();
 }
 
 const TEXT_LIMIT: Option<(rusqlite::limits::Limit, i32)> =
