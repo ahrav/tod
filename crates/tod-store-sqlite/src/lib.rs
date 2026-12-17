@@ -233,6 +233,7 @@ impl SqliteStore {
             true,
             Some(&path),
             schema.map(|schema| (meta, schema)),
+            sync,
         )
     }
 
@@ -363,7 +364,7 @@ impl SqliteStore {
             .and_then(|filled| {
                 validate_and_empty_log(&connection, layout::STEPS, &path, filled, sync)
             });
-        Self::settle(connection, clock, false, true, Some(&path), checked)
+        Self::settle(connection, clock, false, true, Some(&path), checked, sync)
             .map(|store| store.synced(held, sync))
     }
 
@@ -481,7 +482,7 @@ impl SqliteStore {
             }
             validate_and_empty_log(&connection, steps, &main, filled, sync)
         });
-        Self::settle(connection, clock, keep, full, None, checked)
+        Self::settle(connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync))
     }
 
@@ -492,6 +493,7 @@ impl SqliteStore {
         full: bool,
         main: Option<&Path>,
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
+        sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let (meta, schema) = match checked {
             Ok(value) => value,
@@ -515,7 +517,7 @@ impl SqliteStore {
                     if let Some(main) = main
                         && connection.close().is_ok()
                     {
-                        clean_empty_log(&main);
+                        clean_empty_log(&main, sync);
                     }
                 }
                 return Err(error);
@@ -955,7 +957,7 @@ fn checkpoint(connection: &Connection) -> Result<(), OpenError> {
     }
 }
 
-fn clean_empty_log(main: &Path) {
+fn clean_empty_log(main: &Path, sync: SyncDir<'_>) {
     let wal = sidecar(main, "-wal");
     let empty = || {
         fs::symlink_metadata(&wal)
@@ -981,7 +983,10 @@ fn clean_empty_log(main: &Path) {
     let mode = cleanup.query_row("PRAGMA main.locking_mode = NORMAL", [], |row| {
         row.get::<_, String>(0)
     });
-    if mode.as_deref() == Ok("exclusive") && empty() {
+    if mode.as_deref() == Ok("exclusive")
+        && empty()
+        && File::open(&wal).and_then(|log| sync(&log)).is_ok()
+    {
         let _ = fs::remove_file(sidecar(main, "-shm"));
         let _ = cleanup.set_db_config(NO_CHECKPOINT, false);
     }

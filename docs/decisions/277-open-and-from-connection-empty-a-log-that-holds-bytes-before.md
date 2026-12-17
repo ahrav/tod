@@ -7,7 +7,7 @@ completes the order that `37-the-admission-order-as-the-merged-code-runs-it.md` 
 step stands behind the last check of that order and ahead of the handle's return. The landed entries keep their
 bytes; the table below quotes the landed sentences that this entry narrows most directly and says how each reads
 now. The cleanup of a refused store's empty log, whose current form
-`36-a-refusal-before-full-reads-back-keeps-the-close-checkpoint.md` states, gains the two exceptions that the
+`36-a-refusal-before-full-reads-back-keeps-the-close-checkpoint.md` states, gains the three exceptions that the
 section on the step's other failures names.
 
 `SqliteStore::open` and `SqliteStore::from_connection` could answer a read, and acknowledge a commit, on rows
@@ -162,11 +162,13 @@ checkpoint's own writes or syncs puts the storage in doubt. A refused call
 closes its connection as every refusal does, with the close checkpoint held, so the log keeps what it holds.
 Behind a refusal at `sync the store's log` the landed cleanup of a refusal beside an empty log does not run, so
 the emptied entry keeps its name and a later call finds an entry of 0 bytes that stood and syncs it before it
-returns a handle; behind every other refusal that cleanup runs as landed, and it leaves an empty log that has a
-second link where it stands. A later `from_connection` refused behind its `synchronous` readback and ahead of its
-gate, as the store's last connection, runs that cleanup too, which removes a kept entry of 0 bytes. Where the
-cleanup removed the log, the next call finds no log and syncs the store directory before it returns a handle,
-which makes the removal durable; until then the window is the one that limit 1 states for the kept entry.
+returns a handle; behind every other refusal that cleanup runs, it leaves an empty log that has a second link
+where it stands, and it removes an empty log only behind a passed sync of it through the function that `enter`
+and `adopt` take for their syncs, and leaves the entry where that sync fails. A later `from_connection` refused
+behind its `synchronous` readback and ahead of its gate, as the store's last connection, runs that cleanup too,
+which syncs a kept entry of 0 bytes and then removes it, or keeps it where the sync fails, with the refusal the
+call had. Where the cleanup removed the log, its truncation was durable before its name went, and the next call
+finds no log and syncs the store directory before it returns a handle, which makes the removal durable.
 
 ## The log's descriptor and the engine's locks
 
@@ -362,8 +364,10 @@ same way.
    syncs it again before it returns, or refuses again at the same step where that sync fails; that this sync then
    tells the truth rests on the file system and on no act of the adapter. Where the checkpoint and the sync both
    fail, the sync's error answers and the entry keeps its name. A later `from_connection` refused behind its
-   `synchronous` readback and ahead of its gate, as the store's last connection, removes a kept entry through the
-   landed cleanup; the next call then syncs the store directory before it returns a handle. The unit case of the
+   `synchronous` readback and ahead of its gate, as the store's last connection, runs the refusal's cleanup, which
+   syncs a kept entry and then removes it, or keeps it with the call's refusal where that sync fails; the next call
+   then finds the kept entry and syncs it, or finds no log and syncs the store directory, before it returns a
+   handle. The unit case of the
    log's sync reads both refusals through both bodies, the kept entry of 0 bytes, and the later call that syncs it
    ahead of the directory and reads the copied record; the late-interrupt case reads the same with a failing sync.
 
