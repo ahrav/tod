@@ -3106,6 +3106,7 @@ mod directory_sync {
     use std::fs::{self, File};
     use std::io::{Error, Result};
     use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
 
@@ -3353,13 +3354,10 @@ mod directory_sync {
             Ok(handle)
         };
         let sync = |handle: &File| {
-            let directory = handle.metadata()?.is_dir();
-            let at = (
-                handle.as_raw_fd(),
-                log(&dir).exists(),
-                locked(&dir),
-                directory,
-            );
+            let found = handle.metadata()?;
+            let on_log = fs::metadata(log(&dir))
+                .is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino()));
+            let at = (handle.as_raw_fd(), log(&dir).exists(), locked(&dir), on_log);
             syncs.borrow_mut().push(at);
             handle.sync_all()
         };
@@ -3376,7 +3374,7 @@ mod directory_sync {
         let entry = synced.first().map_or(-1, |at| at.0);
         assert_eq!(
             synced,
-            [(entry, true, true, false), (fd, true, true, true)],
+            [(entry, true, true, true), (fd, true, true, false)],
             "the log's empty entry, then that handle, still open, is synced beside the log"
         );
         assert_eq!(store.fault(), None);
