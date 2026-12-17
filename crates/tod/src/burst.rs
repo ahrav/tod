@@ -535,7 +535,7 @@ pub fn line(measure: &str, reading: &Reading) -> Option<String> {
 }
 
 #[cfg(feature = "intake-spool")]
-pub use disk::{Filled, bench, bench_into, on_disk, remove};
+pub use disk::{Filled, bench, bench_into, on_disk, reading, remove};
 
 #[cfg(feature = "intake-spool")]
 mod disk {
@@ -682,12 +682,24 @@ mod disk {
         if !MEASURES.contains(&measure) {
             return Err(Failure::Measure);
         }
+        let (dir, workload) = made(measure, scratch)?;
+        finish(measure, on_disk(dir, &workload), out, remove)
+    }
+
+    pub fn reading(scratch: &Path) -> Result<Reading, String> {
+        let (dir, workload) = made("burst", scratch).map_err(|failure| failure.to_string())?;
+        let (reading, filled) = on_disk(dir, &workload).map_err(|error| error.to_string())?;
+        remove(&filled).map_err(|error| error.to_string())?;
+        Ok(reading)
+    }
+
+    fn made(name: &str, scratch: &Path) -> Result<(Scratch, Workload), Failure> {
         let refused = |error: io::Error| Failure::Root(error.kind());
         let scratch = stores::resolve(scratch).map_err(refused)?;
         let root = stores::check_private_root(&scratch).map_err(refused)?;
         let workload = Workload::new(SEED)?;
         let failure = |error: io::Error| Failure::Dir(error.kind());
-        let dir = Scratch::new(&scratch, &format!("{measure}-{SEED}")).map_err(failure)?;
+        let dir = Scratch::new(&scratch, &format!("{name}-{SEED}")).map_err(failure)?;
         if stores::check_private_root(dir.path())
             .map_err(failure)?
             .uid()
@@ -695,7 +707,7 @@ mod disk {
         {
             return Err(Failure::Owner);
         }
-        finish(measure, on_disk(dir, &workload), out, remove)
+        Ok((dir, workload))
     }
 
     /// `finish` writes the line, then calls `remove` whether or not the write succeeded.

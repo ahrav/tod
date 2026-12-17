@@ -4,10 +4,10 @@
 //! records keep one plain form, frozen at the seal": the words on a struct's fields stand in the doc above its
 //! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
 //! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
-//! write, and `schema_version` is the version of its form. `Task`'s two facts, `exposed` and `read_private`,
-//! and its bit `woken` stand before the common fields at level 1, which "The rules that keep stored bytes
-//! stable" in `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose
-//! `Task` layout predates those fields: the decoder reads the first `scope` bytes as the missing flags and
+//! write, and `schema_version` is the version of its form. `Task` stores `exposed`, `read_private`, `woken`
+//! and `grants_since_step` before the common fields, which "The rules that keep stored bytes stable" in
+//! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose
+//! `Task` layout predates those fields: the decoder reads the first `scope` bytes as the missing fields and
 //! shifts the remaining fields, so an older body reads back as another task or fails to decode. A field added
 //! at a later level stands after `schema_version`, as "The rules that keep stored bytes stable" in
 //! `docs/decisions/` has it; the four fields of `Scope` behind `budget` joined its level 1 shape before the
@@ -103,6 +103,8 @@ pub struct Event {
 /// continuing step that stores a new wait `Completed` beside a completion it does not list. The next park that
 /// commits stores the task `Pending` and clears it. It starts false, every other commit keeps it as read, and it
 /// names no wait.
+/// `grants_since_step` counts lease grants since the task's last committed step: a granted claim stores the
+/// count it read plus one, a committed step stores 0, and every other commit keeps the count it read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -115,6 +117,7 @@ pub struct Task {
     pub exposed: bool,
     pub read_private: bool,
     pub woken: bool,
+    pub grants_since_step: u32,
     pub scope: ScopeId,
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
@@ -383,6 +386,7 @@ impl Task {
             exposed: false,
             read_private: false,
             woken: false,
+            grants_since_step: 0,
             scope,
             compartment,
             created_at,

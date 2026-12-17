@@ -57,7 +57,8 @@ pub struct Header {
 /// can follow committed effects, among them alert notes that `status` recorded before a later raise or its
 /// second read failed, a cancel walk that stopped part way or whose read after it failed, a commit whose outcome
 /// is unknown, and an output write that failed after the command's work. The fixed worker id is enough because
-/// no command claims a lease.
+/// `run` uses the kernel only to read rows, raise alerts and cancel a task.
+/// `Load::Recovery` claims leases in `recovery::drain_after_stop` under worker ids that `worker_id` mints.
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
     let print_header = |head: Header| print(out, render::header(head.at, head.paused_at, None));
     let result = match command {
@@ -75,7 +76,9 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
-fn kernel(ports: &Ports) -> Kernel {
+/// Callers must use this kernel only to read rows and raise alerts. Every instance shares a worker id, so `claim`
+/// can take another instance's live lease.
+pub(crate) fn kernel(ports: &Ports) -> Kernel {
     let worker =
         WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
     Kernel::new(ports.clone(), worker)
@@ -124,9 +127,9 @@ pub fn pause(ports: &Ports) -> Result<Header, Failure> {
 }
 
 /// For a paused scope, `resume` clears `paused_at` with `Expect::Version`, so a concurrent update triggers a
-/// retry. It reads the store's scope through the kernel's loader, as `status`, `bind` and the dispatch mark do,
-/// so it lifts every pause the kernel honours at the store's scope and keeps every other field of the record as
-/// stored. The kernel honours no pause on a row out of `Scope::store`'s shape. A pause on a scope of a cursor's
+/// retry. It reads the store's scope through the kernel's loader, as `status`, `claim`, `bind` and the dispatch
+/// mark do, so it lifts every pause the kernel honours at the store's scope and keeps every other field of the
+/// record as stored. The kernel honours no pause on a row out of `Scope::store`'s shape. A pause on a scope of a cursor's
 /// chain is outside the command.
 ///
 /// # Errors

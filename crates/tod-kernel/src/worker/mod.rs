@@ -4,20 +4,21 @@
 //! clock at its top.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{DueIndex, PageLimit, Record};
+use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, Key, RunId, SourceId, Task, TaskId, Timestamp, Wait, WorkerId,
+    CorrelationId, Cost, Key, RunId, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WorkerId,
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
-use crate::{Kernel, KernelError, unpack};
+use crate::{Kernel, KernelError, Plan, unpack};
 
 mod inbox;
 mod relay;
@@ -154,6 +155,8 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
+    /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
+    kept: VecDeque<TaskId>,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
@@ -201,6 +204,7 @@ impl Worker {
             due_after: None,
             completion_after: None,
             claim_after: None,
+            kept: VecDeque::new(),
             limits,
             model: None,
             phase: Phase::Seeking,
@@ -259,7 +263,7 @@ impl Worker {
             _ => {}
         }
         let (next, did) = match phase {
-            Phase::Seeking => self.seek(),
+            Phase::Seeking => self.seek(now),
             Phase::Waking { lease, retry } => self.wake(now, lease, retry)?,
             Phase::Running {
                 ref lease,
@@ -267,23 +271,37 @@ impl Worker {
                 ref mut rule,
                 ..
             } => {
-                let did = self.run(lease, run, rule)?;
-                (phase, did)
+                let did = self.run(lease, run, rule);
+                if did == Err(EndCause::Parked) {
+                    self.keep(lease.task);
+                }
+                (phase, did?)
             }
         };
         self.phase = next;
         Ok(did)
     }
 
-    fn seek(&mut self) -> (Phase, PassKind) {
+    fn keep(&mut self, task: TaskId) {
+        if self.kept.len() == self.limits.page.get() {
+            self.kept.pop_front();
+        }
+        self.kept.push_back(task);
+    }
+
+    fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
         self.take_in();
         let page = self.limits.page;
+        // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let after = self.claim_after.take();
+        if let Some(ended) = self.claim_kept(now) {
+            return ended;
+        }
         let Ok(listed) = self.claimable_page(after.as_ref()) else {
             return (Phase::Seeking, PassKind::Idle);
         };
-        for &task in &listed {
+        for &(task, _) in &listed {
             match self.kernel.claim(task) {
                 Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
                 Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
@@ -291,22 +309,52 @@ impl Worker {
             }
         }
         let last = listed.last().filter(|_| listed.len() == page.get());
-        self.claim_after = last.and_then(|&task| self.listed_at(task));
+        self.claim_after = last.map(|&(task, at)| (at, Key::Task(task)));
         (Phase::Seeking, PassKind::Idle)
     }
 
-    fn claimable_page(&self, after: Option<&(Timestamp, Key)>) -> Result<Vec<TaskId>, KernelError> {
-        let index = DueIndex::ClaimableFrom;
-        let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
-        let ids = rows.into_iter().map(|row| Ok(unpack::<Task>(row)?.0.id));
-        ids.collect()
+    fn claim_kept(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
+        let mut at = 0;
+        while let Some(&task) = self.kept.get(at) {
+            let Ok(row) = self.kernel.load::<Task>(&Key::Task(task)) else {
+                return Some((Phase::Seeking, PassKind::Idle));
+            };
+            let held = row.map(|(row, _)| row).filter(|row| {
+                row.lease_holder == Some(self.kernel.worker)
+                    && row.lease_expires_at.is_some_and(|expiry| now <= expiry)
+            });
+            match held.map(|row| row.state) {
+                Some(TaskState::Waiting) => at += 1,
+                Some(TaskState::Pending) => match self.kernel.claim(task) {
+                    Ok(lease) => {
+                        self.kept.remove(at);
+                        return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
+                    }
+                    Err(KernelError::Unavailable) => return Some((Phase::Seeking, PassKind::Idle)),
+                    Err(_) => at += 1,
+                },
+                None | Some(TaskState::Running | TaskState::Done | TaskState::Cancelled) => {
+                    self.kept.remove(at);
+                }
+            }
+        }
+        None
     }
 
-    fn listed_at(&self, task: TaskId) -> Option<(Timestamp, Key)> {
-        let key = Key::Task(task);
-        let (row, _) = self.kernel.load::<Task>(&key).ok()??;
-        let at = DueIndex::ClaimableFrom.time_of(&Record::Task(row))?;
-        Some((at, key))
+    /// `seek` takes its cursor from the `ClaimableFrom` time listed here, so a renewal of the page's last task
+    /// that commits inside the pass leaves the cursor at the page's end.
+    fn claimable_page(
+        &self,
+        after: Option<&(Timestamp, Key)>,
+    ) -> Result<Vec<(TaskId, Timestamp)>, KernelError> {
+        let index = DueIndex::ClaimableFrom;
+        let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
+        let listed = rows.into_iter().map(|row| {
+            let at = index.time_of(row.record());
+            let (task, _) = unpack::<Task>(row)?;
+            Ok((task.id, at.ok_or(KernelError::Unavailable)?))
+        });
+        listed.collect()
     }
 
     fn wake(
@@ -354,13 +402,23 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        self.kernel.wake_context(lease.task)?;
+        self.repeated(|| self.kernel.wake_context(lease.task))?;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let jobs = self.kernel.jobs(lease.task)?;
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
-        self.kernel.begin_run(lease, run_id, &pairs)?;
+        self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))
+    }
+
+    fn repeated<T>(
+        &self,
+        mut call: impl FnMut() -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        self.kernel.attempt(|| match call() {
+            Err(KernelError::Contended) => Ok(Plan::Retry),
+            answer => answer.map(Plan::Done),
+        })
     }
 
     fn run(

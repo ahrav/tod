@@ -279,9 +279,11 @@ dependencies = [
  "tod-blob-fs",
  "tod-core",
  "tod-destination-file",
+ "tod-host-os",
  "tod-intake-spool",
  "tod-kernel",
  "tod-runner-child",
+ "tod-sim",
  "tod-store-sqlite",
 ]
 
@@ -310,6 +312,13 @@ name = "tod-destination-file"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tod-core",
+]
+
+[[package]]
+name = "tod-host-os"
+version = "0.1.0"
+dependencies = [
  "tod-core",
 ]
 

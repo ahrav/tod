@@ -35,7 +35,7 @@ pub const I2_SHAPE: Shape = Shape {
 /// The scenario of `plan`: each slot holds one role, which at each step draws the order of its pump, host and
 /// run steps over one source and two destinations. Where `shape.probe` holds, one more slot behind the plan's
 /// slots probes the source's intake health, as the `burst` scenario's probe slot does.
-fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
+pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     let plan = Arc::new(plan.clone());
     let slot = |slot: Slot| -> Vec<Box<dyn Role>> { vec![Box::new(slot)] };
     let source = FixtureSource {
@@ -67,6 +67,21 @@ pub fn run_shape(shape: &Shape, case: &'static str, seed: u64, oracle: Oracle) -
     captured(case, seed, || {
         let plan = TaskPlan::new(shape, case, seed);
         run(scenario(&plan, shape), case, seed, oracle)
+    })
+}
+
+/// `run_shape` with a unit test's hooks on the engine.
+#[cfg(test)]
+pub(crate) fn run_shape_with(
+    shape: &Shape,
+    case: &'static str,
+    seed: u64,
+    oracle: Oracle,
+    hooks: crate::engine::Hooks,
+) -> Report {
+    captured(case, seed, || {
+        let plan = TaskPlan::new(shape, case, seed);
+        crate::engine::execute(scenario(&plan, shape), case, seed, oracle, hooks).0
     })
 }
 

@@ -1,6 +1,9 @@
 //! Each onset of a watched condition is one `Note`, whose id derives from the facts that fix the onset.
 
-use super::{CompartmentId, ContentHash, Key, Note, NoteId, ScopeId, SourceId, Timestamp};
+use super::{
+    CompartmentId, ContentHash, FencingToken, Key, Note, NoteId, ScopeId, SourceId, TaskId,
+    Timestamp,
+};
 
 /// The version of the encoding that an alert id's draw hashes. A change of the encoding takes a new version.
 const ENCODING_VERSION: u8 = 1;
@@ -16,6 +19,8 @@ pub enum AlertKind {
     Pause,
     /// The scope denies a reservation that would exceed its cap.
     Budget,
+    /// `claim` refuses a task at or above `RESTART_BOUND` grants since its last committed step.
+    RestartBound,
 }
 
 impl AlertKind {
@@ -27,6 +32,7 @@ impl AlertKind {
             Self::OldWork => 2,
             Self::Pause => 3,
             Self::Budget => 4,
+            Self::RestartBound => 5,
         }
     }
 
@@ -38,6 +44,7 @@ impl AlertKind {
             Self::OldWork => "tod alert v1: old work",
             Self::Pause => "tod alert v1: pause",
             Self::Budget => "tod alert v1: budget",
+            Self::RestartBound => "tod alert v1: restart bound",
         }
     }
 }
@@ -45,7 +52,8 @@ impl AlertKind {
 /// One onset of an alert's condition. A stale-intake and an old-work alert are about a source's cursor; a pause
 /// is about the store's scope, and `expected` is the store version that the pause's commit expects of that
 /// scope's record, 0 where the record is absent. For a budget alert, `version` is the store version of the scope
-/// row that the refusing plan read.
+/// row that the refusing plan read. A restart alert is about a task, and `token` is the fencing token of the
+/// task's last grant, so each stand of a task at the bound has its own alert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Alert {
     StaleIntake {
@@ -66,6 +74,11 @@ pub enum Alert {
         onset: Timestamp,
         version: u64,
     },
+    RestartBound {
+        task: TaskId,
+        onset: Timestamp,
+        token: FencingToken,
+    },
 }
 
 impl Alert {
@@ -76,10 +89,11 @@ impl Alert {
             Self::OldWork { .. } => AlertKind::OldWork,
             Self::Pause { .. } => AlertKind::Pause,
             Self::Budget { .. } => AlertKind::Budget,
+            Self::RestartBound { .. } => AlertKind::RestartBound,
         }
     }
 
-    /// The key of the record the alert is about: the source's cursor, or the scope.
+    /// The key of the record the alert is about: the source's cursor, the scope, or the task.
     #[must_use]
     pub fn subject(&self) -> Key {
         match self {
@@ -87,17 +101,20 @@ impl Alert {
                 Key::SourceCursor(source.clone())
             }
             Self::Pause { scope, .. } | Self::Budget { scope, .. } => Key::Scope(*scope),
+            Self::RestartBound { task, .. } => Key::Task(*task),
         }
     }
 
-    /// The scope's creation time for a budget alert, or the start of the condition for other kinds.
+    /// The scope's creation time for a budget alert, the task's creation time for a restart alert, or the start
+    /// of the condition for other kinds.
     #[must_use]
     pub const fn onset(&self) -> Timestamp {
         match self {
             Self::StaleIntake { onset, .. }
             | Self::OldWork { onset, .. }
             | Self::Pause { onset, .. }
-            | Self::Budget { onset, .. } => *onset,
+            | Self::Budget { onset, .. }
+            | Self::RestartBound { onset, .. } => *onset,
         }
     }
 
@@ -111,7 +128,7 @@ impl Alert {
     /// the first 16 bytes, as a big-endian number, of the BLAKE3 digest of the version byte and then each field
     /// as its length in 8 little-endian bytes and its bytes: the kind's code; the subject's record kind code
     /// followed by its key bytes; and for a pause the expected store version, for a budget alert the observed
-    /// store version, in 8 little-endian bytes. The onset
+    /// store version, for a restart alert the fencing token, in 8 little-endian bytes. The onset
     /// stands in the id's time and stays out of the digest, so every evaluation of one episode gives one id.
     #[must_use]
     pub fn id(&self) -> Option<NoteId> {
@@ -129,6 +146,7 @@ impl Alert {
         match self {
             Self::Pause { expected, .. } => field(&expected.to_le_bytes()),
             Self::Budget { version, .. } => field(&version.to_le_bytes()),
+            Self::RestartBound { token, .. } => field(&token.get().to_le_bytes()),
             Self::StaleIntake { .. } | Self::OldWork { .. } => {}
         }
         let digest = hasher.finalize();

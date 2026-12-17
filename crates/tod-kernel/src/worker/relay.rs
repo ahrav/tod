@@ -289,12 +289,13 @@ fn owned(
     Ok(())
 }
 
-/// A context whose stored rows would pass one frame is refused. The run pages the keys of those rows by
-/// `RunRequest::RowKeys` and reads each row by `read`.
+/// `context` returns `RunRefusal::TooLarge` if the wake context's stored rows exceed `MAX_FRAME_BODY_LEN` bytes
+/// or the reply exceeds one frame.
 fn context(kernel: &Kernel, task: TaskId) -> Result<RunReply, Refused> {
-    match verb(kernel.wake_context_within(task, MAX_FRAME_BODY_LEN))? {
-        Some(wake) => Ok(RunReply::WakeContext(wake)),
-        None => Err(Refused::ByRelay(RunRefusal::TooLarge)),
+    let wake = verb(kernel.wake_context_within(task, MAX_FRAME_BODY_LEN))?;
+    match wake.map(RunReply::WakeContext) {
+        Some(reply) if reply.fits_one_frame() => Ok(reply),
+        _ => Err(Refused::ByRelay(RunRefusal::TooLarge)),
     }
 }
 
@@ -457,6 +458,8 @@ const fn map(
         KernelError::NotBuilt
         | KernelError::Refused
         | KernelError::LeaseHeld
+        | KernelError::Paused
+        | KernelError::RestartBound
         | KernelError::SourceUnreadable
         | KernelError::NotFound(_)
         | KernelError::NotDue
@@ -467,5 +470,35 @@ const fn map(
         | KernelError::OutOfRange
         | KernelError::Unproven(_)
         | KernelError::Trace(_) => Ok(RunRefusal::Invalid),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::run::RunRefusal;
+
+    use super::map;
+    use crate::KernelError;
+
+    /// `Paused` and `RestartBound` are answers of `claim`, which no relayed verb calls. `map` sorts both with
+    /// `LeaseHeld`, as `RunRefusal::Invalid`, whatever the turn settles or dispatched.
+    #[test]
+    fn map_sorts_the_two_refusals_of_claim_with_lease_held() {
+        let claims = [
+            KernelError::LeaseHeld,
+            KernelError::Paused,
+            KernelError::RestartBound,
+        ];
+        for error in claims {
+            for settling in [false, true] {
+                for dispatched in [false, true] {
+                    assert_eq!(
+                        map(&error, settling, dispatched),
+                        Ok(RunRefusal::Invalid),
+                        "{error:?}, settling {settling}, dispatched {dispatched}"
+                    );
+                }
+            }
+        }
     }
 }

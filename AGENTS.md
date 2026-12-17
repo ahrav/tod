@@ -16,6 +16,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 - `cargo fmt --all --check`
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - `cargo nextest run --workspace`
+- `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
+  descriptor check, whose feature no default build of `tod` holds
 - `cargo test --doc --workspace`
 - the deterministic simulation's seed run, `cargo run --release --locked --bin tod-sim -- --seeds sim/seeds.txt`
 

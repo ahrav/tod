@@ -104,6 +104,13 @@ mod sim {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
     }
+    mod i11 {
+        graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
+        graded!(
+            a_writer_that_records_no_cause_is_rejected,
+            tod_sim::replay_cases::CASES
+        );
+    }
 }
 
 use tod_sim::replay_cases::{ALL_WORDS, ALL_WORDS_SHAPE};
@@ -148,6 +155,7 @@ mod plan {
             (waits::I3_SHAPE, waits::I3, 0, 0),
             (waits::I6_CRASH_SHAPE, waits::I6_CRASH, 0, 0),
             (waits::I6_STALE_SHAPE, waits::I6_STALE, 0, 1),
+            (waits::I11_SHAPE, waits::I11, 0, 0),
         ];
         for (shape, case, goal_tasks, cancel_set) in shapes {
             let mut forced_rows = BTreeSet::new();
@@ -313,48 +321,63 @@ mod plan {
     }
 
     /// Each `Profile` describes one wait-row case.
-    type Profile = (
-        &'static str,
-        Shape,
-        bool,
-        bool,
-        usize,
-        &'static [u8],
-        bool,
-        (usize, usize),
-    );
+    struct Profile {
+        name: &'static str,
+        shape: Shape,
+        mixed: bool,
+        ahead: bool,
+        cancels: usize,
+        episodes: &'static [u8],
+        crashes: bool,
+        slots: (usize, usize),
+        tasks: (usize, usize),
+    }
 
-    const PROFILES: [Profile; 3] = [
-        (
-            waits::I3,
-            waits::I3_SHAPE,
-            false,
-            false,
-            0,
-            &[],
-            true,
-            (2, 3),
-        ),
-        (
-            waits::I6_CRASH,
-            waits::I6_CRASH_SHAPE,
-            true,
-            false,
-            0,
-            &[3],
-            true,
-            (2, 2),
-        ),
-        (
-            waits::I6_STALE,
-            waits::I6_STALE_SHAPE,
-            true,
-            true,
-            1,
-            &[2],
-            false,
-            (2, 2),
-        ),
+    const PROFILES: [Profile; 4] = [
+        Profile {
+            name: waits::I3,
+            shape: waits::I3_SHAPE,
+            mixed: false,
+            ahead: false,
+            cancels: 0,
+            episodes: &[],
+            crashes: true,
+            slots: (2, 3),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I6_CRASH,
+            shape: waits::I6_CRASH_SHAPE,
+            mixed: true,
+            ahead: false,
+            cancels: 0,
+            episodes: &[3],
+            crashes: true,
+            slots: (2, 2),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I6_STALE,
+            shape: waits::I6_STALE_SHAPE,
+            mixed: true,
+            ahead: true,
+            cancels: 1,
+            episodes: &[2],
+            crashes: false,
+            slots: (2, 2),
+            tasks: (1, 4),
+        },
+        Profile {
+            name: waits::I11,
+            shape: waits::I11_SHAPE,
+            mixed: true,
+            ahead: false,
+            cancels: 0,
+            episodes: &[3],
+            crashes: true,
+            slots: (2, 2),
+            tasks: (2, 4),
+        },
     ];
 
     #[test]
@@ -364,7 +387,18 @@ mod plan {
         use tod_sim::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE, KIND_PLAN_ROW, KIND_PLAN_TASK};
         let codes = [Class::Early, Class::Racing, Class::Late, Class::Never];
         let registered = waits::cases();
-        for (name, shape, mixed, ahead, cancels, episodes, crashes, slots) in PROFILES {
+        for profile in PROFILES {
+            let Profile {
+                name,
+                shape,
+                mixed,
+                ahead,
+                cancels,
+                episodes,
+                crashes,
+                slots,
+                tasks,
+            } = profile;
             let case = registered.iter().find(|case| case.name == name);
             let case = case.unwrap_or_else(|| panic!("{name} is registered"));
             assert_eq!(shape.profile.episodes, episodes, "{name}");
@@ -374,6 +408,12 @@ mod plan {
             for seed in 0..64 {
                 let at = format!("{name} seed {seed}");
                 let report = (case.run)(seed, Oracle::Off);
+                let cohort_words = COHORTS[usize::from(cohort(seed))].iter().copied();
+                assert_eq!(
+                    report.enabled_words,
+                    cohort_words.collect(),
+                    "{at}: enabled words"
+                );
                 let digit = (seed / 8) % 8;
                 let number: u8 = match digit {
                     1 => 1,
@@ -465,7 +505,7 @@ mod plan {
                 assert_eq!(cancelled, cancels, "{at}");
             }
             assert_eq!(slot_counts, (slots.0..=slots.1).collect(), "{name}: slots");
-            assert_eq!(task_counts, (1..=4).collect(), "{name}: tasks");
+            assert_eq!(task_counts, (tasks.0..=tasks.1).collect(), "{name}: tasks");
             assert_eq!(
                 selected,
                 episodes.iter().copied().collect(),
@@ -673,7 +713,7 @@ mod plan {
             };
             assert_eq!(count(other), 0, "seed {seed}");
         }
-        for case in [waits::I3, waits::I6_CRASH, waits::I6_STALE] {
+        for case in [waits::I3, waits::I6_CRASH, waits::I6_STALE, waits::I11] {
             let run = registered(case).run;
             let mut repeated = false;
             for seed in 0..64 {
@@ -689,7 +729,7 @@ mod plan {
 
     #[test]
     fn a_run_without_reorder_reports_no_reorder() {
-        for case in [waits::I3, waits::I6_CRASH] {
+        for case in [waits::I3, waits::I6_CRASH, waits::I11] {
             let run = registered(case).run;
             let mut reported = false;
             for seed in 0..64 {
@@ -720,12 +760,11 @@ mod plan {
     }
 
     /// When the store clock equals a stored lease expiry, the liveness phase advances the clock one millisecond
-    /// past the expiry. Where `next_move` skips an instant equal to the store's time, seeds 75 and 93 report
-    /// `end_operations(I2.m)` and seeds 253 and 602 report `end_work(I6.i)`. Seeds 45, 10, 15, 31 and 199 pass
-    /// under the same `next_move` comparison.
+    /// past the expiry. `next_move` targets one millisecond past an instant equal to `now` and below `u64::MAX`, and
+    /// `sim/seeds.txt` names each seed of this case with its failure id, `end_operations(I2.m)` or `end_work(I6.i)`.
     #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
-        for seed in [45, 10, 15, 31, 199, 75, 93, 253, 602] {
+        for seed in [45, 10, 15, 31, 199, 75, 93, 253, 602, 2] {
             let report = run_shape(&I2_SHAPE, I2, seed, Oracle::On);
             assert_eq!(
                 report.failure,
@@ -750,7 +789,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 36] = [
+    const WITNESSES: [(&str, Option<&str>); 39] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -787,6 +826,9 @@ mod witness {
         (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I3)),
         (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_CRASH)),
         (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_STALE)),
+        (engine::ROW_9, Some(wait_cases::I11)),
+        (engine::FACT_AFTER_TAKEOVER, Some(wait_cases::I11)),
+        (engine::WAIT_RESUMED_ELSEWHERE, Some(wait_cases::I11)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
@@ -807,7 +849,11 @@ mod witness {
 
     #[test]
     fn dev_seeds_reach_every_witness() {
-        let premises = [("end_work", "sim::i2::"), ("i6_c", "sim::i6::")];
+        let premises = [
+            ("end_work", "sim::i2::"),
+            ("i6_c", "sim::i6::"),
+            ("fact_paths", "sim::i11::"),
+        ];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
         assert!(found.is_empty(), "{}", found.join("\n"));
         for seed in [ORACLE_SEED, FAULT_SEED] {
@@ -909,7 +955,7 @@ mod witness {
 
     /// Each tuple names a wait case. The first list identifies oracle functions that must record a premise for
     /// every seed in `0..64`; the second list identifies those that must record one for one seed at least.
-    const JUDGED: [(&str, &[&str], &[&str]); 3] = [
+    const JUDGED: [(&str, &[&str], &[&str]); 4] = [
         (
             wait_cases::I3,
             &["i3_c", "end_waits", "commit_step", "end_work"],
@@ -924,6 +970,11 @@ mod witness {
             wait_cases::I6_STALE,
             &["i6_c", "commit_step", "end_work"],
             &["i6_h"],
+        ),
+        (
+            wait_cases::I11,
+            &["fact_paths", "i6_c", "commit_step", "end_work"],
+            &[],
         ),
     ];
 
