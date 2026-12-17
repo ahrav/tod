@@ -4631,6 +4631,43 @@ mod directory_sync {
         }
 
         #[test]
+        fn a_refused_adoption_removes_a_kept_entry_only_behind_its_sync() {
+            for fails in [false, true] {
+                let dir = logged_store("kept-entry-cleanup");
+                let syncs = Syncs::new(&dir, Some("log"));
+                let answer = body(&dir, Some(connect(&dir)), &syncs).map(drop);
+                let kept = OpenError::Failed {
+                    step: SYNC,
+                    class: ErrorClass::Io,
+                    code: 5,
+                };
+                assert_eq!(answer, Err(kept), "the first call keeps the emptied entry");
+                assert_eq!(len(&dir), Some(0), "the emptied entry stands");
+                let connection = connect(&dir);
+                connection
+                    .execute_batch("PRAGMA query_only = 1")
+                    .expect("make the connection read only");
+                let syncs = Syncs::new(&dir, fails.then_some("log"));
+                let answer = body(&dir, Some(connection), &syncs).map(drop);
+                let leg = format!("the cleanup's sync fails: {fails}");
+                let refused = OpenError::Failed {
+                    step: "check that the connection writes",
+                    class: ErrorClass::Other,
+                    code: 0,
+                };
+                assert_eq!(answer, Err(refused), "the call's refusal; {leg}");
+                assert_eq!(
+                    syncs.calls(),
+                    [("log", Some(0))],
+                    "the cleanup syncs the kept entry ahead of its removal; {leg}"
+                );
+                let left = fails.then_some(0);
+                assert_eq!(len(&dir), left, "what the cleanup leaves; {leg}");
+                remove(&dir);
+            }
+        }
+
+        #[test]
         fn the_step_refuses_a_second_link_planted_behind_the_gate() {
             let dir = logged_store("linked-behind-gate");
             let mut connection = connect(&dir);
