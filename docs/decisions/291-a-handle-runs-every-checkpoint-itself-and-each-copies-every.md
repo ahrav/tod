@@ -45,7 +45,9 @@ and the copied count; a row whose first column is not 0, and an engine error of 
 is busy or interrupt, are *held back*; every other engine error of the statement, and every error of either read
 of the busy timeout, of the handler's installation and of the restore, is the function's error. A peer's running
 checkpoint holds the checkpoint lock, for which the engine calls no busy handler and answers at once with the row
-1, -1 and -1. Where the function is patient and the answer is exactly that row, it waits `PAUSE` and runs the
+1, -1 and -1; the engine gives the same row where it held that lock and could not read the index's header beside a
+writer or a peer's recovery, and in both it read no frame count, copied no frame and tried no sync (`sqlite3.c`
+71299 to 71352). Where the function is patient and the answer is exactly that row, it waits `PAUSE` and runs the
 statement again until the busy timeout has passed; where it is not patient that row is held back at once. This is
 the spool's function with two additions and one change: it returns the two counts of a whole pass, its patient
 form waits at a peer's checkpoint, and a failed installation of the handler is its error.
@@ -57,7 +59,10 @@ tests the interrupt ahead of each frame of the copy loop, so that pass writes no
 held at slot 0 enters no copy loop. A pass that meets no busy lock holds the write lock, reaches the log's end,
 syncs the file, and only then stores the mark. A truncating pass that a reader at the log's end holds at the log's
 restart has copied and synced every frame by then. So the mark moves only behind a sync of the file that covers
-every frame up to it.
+every frame up to it. The copy loop's interrupt test stands behind the log's sync and the engine's size hint for the
+file (69231 to 69250): on an adopted connection with `mmap_size` above 0 and no chunk size, that hint can lengthen
+`store.db` before the interrupt is seen; no page is written there and no mark moves. The connections of `open` and
+`create` keep this build's `mmap_size` of 0.
 
 **Behind a commit.** `commit` reads the log's length once, by the log's name with no link followed, behind the
 landed answers for a quarantined handle and for an invalid transaction and ahead of the write transaction; a
@@ -94,9 +99,12 @@ cases red (issue #291), the case of a failed directory sync in five legs and the
 
 **The bound.** Where the length that `commit` read ahead of its write is at least `bound` bytes, 268,435,456
 (256 MiB), the handle first runs the function with the truncating statement, patient. Whole: the log is empty and
-the commit goes on. Held back: the commit answers `Unavailable` with no fault and nothing written, and the handle
-stays usable, as behind a busy `BEGIN IMMEDIATE`; the next commit tries again. An engine error: the quarantine
-above, with nothing written. So a commit starts its write only beside a log shorter than the bound, and the log's
+the commit goes on. Held back: the commit answers `Unavailable` with no fault and none of its records written, and
+the handle stays usable, as behind a busy `BEGIN IMMEDIATE`; the next commit tries again. Beside a reader behind the
+log's end the held-back pass has copied no frame; beside a reader at the log's end it has copied every frame and
+synced the file before the log's restart held it back. The pass holds the write lock and the checkpoint lock
+through its wait, so other handles' commits wait behind it under their own busy timeout. An engine error: the
+quarantine above, with none of the commit's records written. So a commit starts its write only beside a log shorter than the bound, and the log's
 file holds at most the bound and one transaction's frames for each handle that writes, since each reads the
 length ahead of its own write. The figure is four times the largest transaction the port admits, 64 puts of
 1 MiB, so one transaction always fits behind a whole pass; bytes of the file are what the disk holds, and they
@@ -118,7 +126,8 @@ through a descriptor on the log (`first_byte`), opened read-only by name behind 
 links, in place of the entry's length: no byte is an empty log. An empty entry that stood is synced through that
 descriptor behind the read; a failed open or read of it answers as a failed sync of the log. On XFS a length read
 by metadata can show 0 ahead of the journal record of a peer's truncation, which a sync through a second
-descriptor then leaves out; a buffered read waits for a truncation in flight, so the sync behind it covers it. No
+descriptor then leaves out. On XFS a buffered read takes the inode's I/O lock shared, so it waits for a truncation
+in flight and the sync behind it covers it; other file systems are unmeasured. No
 lock and no statement is added. This rests on a reading of the kernel's source and on one measurement that issue
 #291 reports: on XFS at kernel 6.18.65, on one host, the old log stood behind the second handle's sync in 20 of 20
 trials with the length's read and in 0 of 20 with the read of one byte. This session did not repeat it.
@@ -132,8 +141,11 @@ log's end it has copied every frame and synced the file, with the log kept.
 `synchronous=FULL`; an engine at 3.51.0 or later, the first with the NOOP mode; and four behaviors of the engine
 pinned at 3.54.1, as read there, that its pages do not promise: the copy loop tests the interrupt before its first
 write (case `a_pass_that_a_reader_holds_back_marks_no_frame`); a whole pass stores the mark behind the file's sync
-(read from the source; the power-loss image of that case holds the recovery alone); the interrupt stays set until
-the next statement (the restore's read of `PRAGMA busy_timeout` clears it, and the same case reads the timeout);
+(read from the source; the power-loss image of that case is M0 with every saved frame above the saved mark, and it
+turns red only on a build that moves the mark); the interrupt stays set until the next statement starts while the
+connection has no other active statement (`sqlite3.c` 94109 to 94111; read from the source, since no case observes a
+pending interrupt, and the handle's statements are each finalized by `query_row`, as `from_connection`'s duties ask
+of an adopted connection);
 and a busy handler may interrupt its own connection, as the spool's entry reads the engine's page.
 
 ## The costs
@@ -186,7 +198,8 @@ error of the store file can fail one pass of each open handle, and each such han
    `unix` file layer, which leaves the tests no seam for it. The unit case of a failed pass plants the engine error
    that the crate's tests can reach, a denied statement, and the function answers every engine error that is
    neither busy nor an interrupt in one arm. The power-loss images of the cases are models: they observe no sync,
-   no page the kernel marked clean and no power loss. The sync-fault harness of issue #291 fails the real call.
+   no page the kernel marked clean and no power loss. The probe stage's sync-fault harness (`tod-syncfault` of the
+   branch `tod/tod-1/outside/explore-store-sync-faults/bet-2` at commit `eaddead1`) fails the real call.
 6. **Costs on the serving path,** as stated above, are not tuned here.
 7. **No order among handles.** Peers' transactions that span each commit can hold every pass back until the
    bound, which then refuses commits until a pass is whole. No case measures how often a pass is held back under
@@ -202,7 +215,9 @@ The step syncs an empty entry only where one stood ahead of the connection's fir
 it. An entry that was absent at the gate's first reading and empty at its second, beside a peer that filled the
 log and truncated it with no sync between, is not synced, and no acknowledged row rests on it, in SQLite 3.54.1.
 The engine empties a log by `sqlite3OsTruncate(pWal->pWalFd, 0)` (`sqlite3.c` 69338) only behind a truncating
-checkpoint that copied every frame and synced the store file before it stored the mark (69282 to 69291), so a
+checkpoint that copied every frame and synced the store file before it stored the mark (69282 to 69291), and by
+`walLimitSize(pWal, 0)` (69508) only at a last close whose checkpoint copied and synced every frame under the
+file's exclusive lock (69482 to 69496); so a
 log that a power loss puts back holds frames that the file already holds behind a sync. A newer page reaches the
 file only from a newer log, and a newer log starts with a header that the engine syncs ahead of its first frame
 (`if( pWal->syncHeader )`, 71079), which carries the truncation. A read of the new handle answers from the file
@@ -238,7 +253,8 @@ never retries; a guard refusal or a busy start does not quarantine" (#19:250), r
 Four unit cases in the module `a_handle_runs_every_checkpoint_itself` of `src/tests.rs` hold the rule: a pass
 that a reader holds back marks no frame, and its power-loss image holds every record; a failed pass answers its
 commit `Unavailable`, quarantines at `checkpoint` and keeps the log across the drop; a step beside a reader behind
-the log's end copies nothing; and at the lowered bound a held-back pass refuses the commit with nothing written,
-and a whole one lets it through. Three cases of the `277` entry's step read the order of the reads of
+the log's end copies nothing; and at the lowered bound a held-back pass refuses the commit with none of its records
+written, and a whole one lets it through, and a denied truncating pass at the bound quarantines with the file and
+the log as they were. Case 2 runs twice, with the full pass denied and with the NOOP reading denied. Three cases of the `277` entry's step read the order of the reads of
 `busy_timeout` around the checkpoint statement; they now read the function's order, one read ahead of the runs
 and one behind the restore, and the busy step's case reads the file's bytes kept beside a writer.
