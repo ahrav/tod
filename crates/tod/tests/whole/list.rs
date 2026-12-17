@@ -145,8 +145,11 @@ pub fn read_whole(root: &Path) -> Listed {
 }
 
 pub fn names(root: &Path) -> Vec<String> {
-    let kept = read(root).kept.into_iter().map(|(name, _)| name);
-    std::iter::once(SPOOL.to_owned()).chain(kept).collect()
+    let listed = read(root);
+    let first = !listed.retired.iter().any(|(gone, _)| gone == SPOOL);
+    let kept = listed.kept.into_iter().map(|(name, _)| name);
+    let first = first.then(|| SPOOL.to_owned());
+    first.into_iter().chain(kept).collect()
 }
 
 #[derive(Default)]

@@ -12,7 +12,13 @@ use tod_store_sqlite::system_clock;
 use crate::fixture::goal_arrival;
 use crate::replace::{FEED_LOGS, cursor_at, lock_file, named};
 use crate::sites::Sites;
-use crate::{source, sources};
+use crate::{SPOOL, source, sources};
+
+pub const FIRST: &str = "TOD_WHOLE_RETIRE_FIRST";
+
+pub fn first() -> bool {
+    std::env::var_os(FIRST).is_some()
+}
 
 pub const RETIRE: &str = "TOD_WHOLE_RETIRE";
 const RANGE: u64 = 1 << 20;
@@ -72,7 +78,9 @@ fn drained(spool: &IntakeSpool) -> bool {
 fn stands(root: &Path, name: &str) -> bool {
     let listed = crate::list::read(root);
     let kept = listed.kept.iter().any(|(kept, _)| kept == name);
-    kept && listed.kept.last().is_some_and(|(last, _)| last != name)
+    let later = listed.kept.last().is_some_and(|(last, _)| last != name);
+    let gone = listed.retired.iter().any(|(gone, _)| gone == name);
+    later && (kept || (name == SPOOL && first() && !gone))
 }
 
 fn remove(root: &Path, name: &str, sites: &Sites) -> bool {
@@ -257,7 +265,8 @@ pub fn attempt(
     let Some(form) = form() else {
         return Attempt::Idle;
     };
-    for at in 1..kernel.min(names.len().saturating_sub(1)) {
+    let from = usize::from(!first());
+    for at in from..kernel.min(names.len().saturating_sub(1)) {
         let (name, spool) = (&names[at], &handles[at]);
         let Some(base) = crate::scan::base_of(spool) else {
             continue;
@@ -367,7 +376,10 @@ pub fn told(root: &Path) -> Option<(String, Vec<String>)> {
             twins.push(name.clone());
         }
         let mut logged = Vec::new();
-        for log in FEED_LOGS.iter().take(sources().len()) {
+        for (nth, log) in FEED_LOGS.iter().take(sources().len()).enumerate() {
+            let laid = (1..=crate::goals() - crate::fed())
+                .filter(|goal| name == SPOOL && crate::source_of(*goal) == sources()[nth])
+                .count();
             let text = fs::read_to_string(root.join(log)).unwrap_or_default();
             let mut at = std::collections::BTreeSet::new();
             for line in text.lines() {
@@ -376,7 +388,7 @@ pub fn told(root: &Path) -> Option<(String, Vec<String>)> {
                     at.extend(fields.next().map(str::to_owned));
                 }
             }
-            logged.push(at.len() as u64);
+            logged.push((at.len() + laid) as u64);
         }
         if !crate::waits() && counts != logged {
             differing.push(format!(

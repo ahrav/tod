@@ -99,8 +99,11 @@ fn produce(
     memory: Option<&InMemorySandbox>,
     stop: &AtomicBool,
 ) {
-    let spool = IntakeSpool::open(&root.join(SPOOL)).expect("the producer's spool handle opens");
     let mut pointed = crate::replace::after().map(|_| crate::replace::Producer::new(root));
+    let spool = match pointed {
+        Some(_) => None,
+        None => Some(IntakeSpool::open(&root.join(SPOOL)).expect("the producer's spool handle opens")),
+    };
     let kind = EventKind::new("answer").expect("a label");
     let mut served = BTreeSet::new();
     let once = std::env::var_os(PRODUCE_ONCE).is_some();
@@ -158,7 +161,10 @@ fn produce(
                 .with_correlation_id(correlation);
             let appended = match &mut pointed {
                 Some(producer) => producer.append(&source(), &arrival).map(|_| ()),
-                None => spool.append(&source(), &arrival).map(|_| ()),
+                None => {
+                    let spool = spool.as_ref().expect("the producer's spool handle");
+                    spool.append(&source(), &arrival).map(|_| ())
+                }
             };
             if appended.is_err() {
                 served.remove(&correlation);
@@ -359,7 +365,11 @@ pub fn run(root: &Path) -> i32 {
             let (records, stop) = (&records, &stop);
             scope.spawn(move || produce(root, records, memory, stop));
         }
-        let watch = IntakeSpool::open(&root.join(SPOOL)).expect("the watcher's spool handle opens");
+        let watch = match steps.as_ref() {
+            Some(steps) if crate::retire::first() => steps.kernel_spool(),
+            _ => IntakeSpool::open(&root.join(SPOOL)),
+        };
+        let watch = watch.expect("the watcher's spool handle opens");
         let tally = &sites.tally;
         let status = step(
             worker,
