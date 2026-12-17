@@ -8,6 +8,10 @@
 //! When `config.around` is `None`, `SYNCFAULT_SHAPE` is `rest` and `SYNCFAULT_FAIL` is positive, each sync
 //! call numbered above `SYNCFAULT_FAIL` fails if the `healed` marker is absent from the shadow directory.
 //!
+//! With a positive `SYNCFAULT_FAIL` and a nonempty `SYNCFAULT_FAIL_FILE`, the first sync call numbered
+//! `SYNCFAULT_FAIL` or above whose file name ends with that suffix takes the fault, and `rest` counts from
+//! that call's number.
+//!
 //! The shadow directory named by `SYNCFAULT_SHADOW` holds the image a power loss leaves. The driver enrolls
 //! the root, and the library tracks each file created inside a tracked directory.
 //!
@@ -85,6 +89,9 @@ struct Config {
     shadow: PathBuf,
     /// The number of the sync call that fails; 0 fails none.
     fail: usize,
+    /// When `fail_file` is set and `fail` is positive, the first sync call numbered `fail` or above whose
+    /// file name ends with the suffix takes the fault.
+    fail_file: Option<String>,
     /// When `drop` is true, a failed file sync clears the file's dirty marks.
     drop: bool,
     /// When `journal` is true, any passed sync makes every waiting name durable.
@@ -129,6 +136,8 @@ struct Config {
 static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+/// The number of the sync call that took the fault of `SYNCFAULT_FAIL_FILE`; 0 while no call has taken it.
+static AIMED: AtomicUsize = AtomicUsize::new(0);
 /// The descriptors this process opened with `O_DIRECT` on tracked files, each with its file's identity.
 static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
@@ -148,6 +157,7 @@ fn load() -> Option<Config> {
     Some(Config {
         shadow,
         fail: text("SYNCFAULT_FAIL").parse().unwrap_or(0),
+        fail_file: Some(text("SYNCFAULT_FAIL_FILE")).filter(|suffix| !suffix.is_empty()),
         drop: text("SYNCFAULT_DATA") != "keep",
         journal: text("SYNCFAULT_NAMES") == "journal",
         step: std::env::var_os("SYNCFAULT_STEP").map(PathBuf::from),
@@ -441,13 +451,28 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
             record("CUT ahead");
             unsafe { libc::_exit(0) };
         }
+        let fault = match &config.fail_file {
+            None => hit(config.fail),
+            Some(suffix) => {
+                config.fail > 0
+                    && number >= config.fail
+                    && descriptor_name(fd).ends_with(suffix.as_str())
+                    && AIMED
+                        .compare_exchange(0, number, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+            }
+        };
+        let from = match &config.fail_file {
+            None => config.fail,
+            Some(_) => AIMED.load(Ordering::SeqCst),
+        };
         let around = config.around.as_ref();
-        let around = around.filter(|_| hit(config.fail) && !config.truncation);
+        let around = around.filter(|_| fault && !config.truncation);
         let failed = config.around.is_none()
-            && (hit(config.fail)
+            && (fault
                 || (config.rest
-                    && config.fail > 0
-                    && number > config.fail
+                    && from > 0
+                    && number > from
                     && !config.shadow.join("healed").exists()));
         let skipped = !failed && hit(config.skip);
         if let Some((before, _)) = around {
