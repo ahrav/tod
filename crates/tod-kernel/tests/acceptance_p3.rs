@@ -2685,8 +2685,14 @@ mod acceptance {
         /// wakes the second park.
         #[test]
         fn a_park_and_a_claim_inside_a_settlement_of_a_woken_task_wake_it() {
+            for new_wait in [false, true] {
+                parks_inside_a_settlement(new_wait);
+            }
+        }
+
+        fn parks_inside_a_settlement(new_wait: bool) {
             let seed = tod_seed();
-            let run = format!("{PARKED_INSIDE} at TOD_SEED={seed}");
+            let run = format!("{PARKED_INSIDE} at TOD_SEED={seed}, a new wait: {new_wait}");
             let offset = Stream::new(seed, PARKED_INSIDE).between(1, LEASE_TERM_MS / 2);
             let fx = Parker::new(offset);
             let offer = fx.offer(Settles::ByCompletion);
@@ -2697,8 +2703,16 @@ mod acceptance {
                 "{run}: the first settlement"
             );
             assert!(fx.task().woken, "{run}: the first settlement set the bit");
+            let late = if new_wait {
+                let late = fx.rig.correlation();
+                let request = wait_on(late, fx.claimed + LEASE_TERM_MS);
+                let registered = fx.rig.kernel.register_wait(&fx.lease, request);
+                assert_eq!(registered, Ok(WaitState::Open), "{run}");
+                late
+            } else {
+                fx.witness
+            };
             let set = fx.rig.task(fx.lease.task);
-            let late = fx.witness;
             let completion = fx.rig.take_in(arrival("late").with_correlation_id(late));
             let offer = Settlement::Completion(completion);
             let (ports, _) = fx.rig.worker_ports();

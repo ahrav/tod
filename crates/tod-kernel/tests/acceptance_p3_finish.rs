@@ -1134,6 +1134,7 @@ mod acceptance {
             let first = *walked.lock().unwrap();
             let walks = probe.reads_of(&owner);
             assert!(walks > first, "{rule}: the second plan walked the links");
+            assert_eq!(walks, 4, "{rule}: two plans, each walking the links twice");
         }
 
         /// A peer rewrites the last counted result, its value unchanged, just before each of seven plans reads it by
@@ -4166,7 +4167,13 @@ mod acceptance {
             let taker = Kernel::new(wired, WorkerId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
             let source = fx.rig.source.clone();
             let taken = Arc::new(Mutex::new(vec![]));
-            let (woken, _) = watch_commits(&fx, &hooked, &taken);
+            let (mut watch, woken, _) = commit_watch(&fx, &taken);
+            let guard_log = Arc::new(Mutex::new(vec![]));
+            let kept = guard_log.clone();
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                kept.lock().unwrap().push(transaction.guards().to_vec());
+            });
             let stored = taken.clone();
             let take = move || {
                 let outcome = taker.intake(&source, 8).unwrap();
@@ -4193,6 +4200,12 @@ mod acceptance {
                 "the registration's commits"
             );
             assert!(hooked.ran().recorded > 0, "the commit observer ran");
+            let guards = guard_log.lock().unwrap().clone();
+            assert_eq!(
+                guards.first(),
+                Some(&vec![Guard::Fence(lease.task, lease.token)]),
+                "the registering commit's one guard is the fence"
+            );
             let [(id, _)] = taken.lock().unwrap()[..] else {
                 panic!("the hook stored one completion")
             };
@@ -5637,6 +5650,7 @@ mod acceptance {
         /// `commit_step` replaces an `Intended` operation's payload with the matching step effect's payload.
         /// For a sent operation, `commit_step` commits the step's mark and leaves the operation row and the
         /// blob store unchanged.
+        /// `commit_step` keeps the event's `delivered_by` value when it marks the event `Handled`.
         fn reworded_ahead(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -5659,10 +5673,15 @@ mod acceptance {
             assert_eq!(sent, Ok(OperationState::Confirmed));
             let confirmed = fx.rig.row(&Key::Operation(operation));
             let second = fx.event("second", Some(lease.task), None);
+            let mut unrecorded = fx.rig.event(second);
+            unrecorded.delivered_by = DeliveredBy::Unrecorded;
+            fx.rig.put(Record::Event(unrecorded));
             let later = fx.effect("comment", "a wording after the send");
             let step = proceed(vec![second], vec![later.clone()]);
             assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
             assert_eq!(fx.rig.event_status(second), EventStatus::Handled);
+            let kept = fx.rig.event(second).delivered_by;
+            assert_eq!(kept, DeliveredBy::Unrecorded, "the step keeps what it read");
             assert_eq!(
                 fx.rig.row(&Key::Operation(operation)),
                 confirmed,

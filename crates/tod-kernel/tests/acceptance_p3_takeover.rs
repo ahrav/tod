@@ -692,6 +692,14 @@ impl Fx {
         let table = (0..script.len())
             .map(|n| (ContentHash::of(format!("event-{n}").as_bytes()), n))
             .collect();
+        for (n, &event) in events.iter().enumerate() {
+            let hash = rig.event(event).payload_hash;
+            assert_eq!(
+                hash,
+                ContentHash::of(format!("event-{n}").as_bytes()),
+                "{run}: event {n}'s payload hash"
+            );
+        }
         let serves = Serves::Finding(subject);
         let mut steps = Vec::new();
         for (n, &planned) in script.iter().enumerate() {
