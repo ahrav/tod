@@ -1,0 +1,57 @@
+# What kill-after-accept claims and what it leaves to the sealed cases
+Area: Drills and loads
+
+`kill-after-accept` is the third drill of `tod drill NAME --destination test --json` (invariant 2, faults `crash`
+and `duplicate`). Its line holds `"invariants":["I2"]` and `"faults":["crash","duplicate"]`, its named predicates
+are `i2_a` and `end_operations`, and its end condition is `end_operations` with no planned task rows. It plays in
+the world of `221-a-drill-s-directory-and-its-world.md`, whose kernel sends through the hooked form of
+`222-the-file-destination-s-hooked-form-what-it-records-and-where.md`.
+
+Its schedule, drawn from the seed before the first step, holds `held_ms`, 0 to 30,000 ms, and `past_ms`, 1 to
+30,000 ms. The script: one arrival is appended, taken in and bound, which makes one task. The drill writes the
+marker file and starts the holder of `222-the-holder-the-hidden-word-its-three-arguments-and-the-marke.md` with the
+store clock's reading. The holder claims the task, requests one effect to `test` and dispatches it; the hook's
+closure reports the accepted and synced write on the holder's standard output and blocks. The drill reads that
+line, kills the holder with `SIGKILL` and waits for it. The next snapshot must hold one operation, `Dispatched`
+with no receipt, and the sink's line under its id. The drill then moves the store's clock to `held_ms` past the
+holder's claim, at most the lease's expiry, where the successor's `claim`, the world's kernel with another worker
+id, must answer `LeaseHeld`; then to `past_ms` past the expiry, where its `claim` takes the lease and its `dispatch`
+must answer `Confirmed`, and the hook's record from that claim through the dispatch must hold a lookup and no
+`deliver`. The lost answer follows under the successor's lease: a second effect is requested, the hook is armed,
+and the first `dispatch` must answer `Unknown`, the second the error `OutcomeUnknown`, and `reconcile` must answer
+`Confirmed`; the hook's record from the arming must be one `deliver`, its `Synced` and one `lookup`. After each step
+a snapshot goes to the judge. The snapshot's destination log takes its sends from the holder's reported write and
+the hook's `deliver` calls, in that order.
+
+The facts as the script reads them: *unseen* stands until the holder reported its write, signal 9 ended it, and
+the snapshot after the kill held one operation, `Dispatched` with no receipt, with its line in the sink; a holder
+that returned from its dispatch prints its own line and exits 0, which leaves the fault unseen and prints
+`invalid`, and so does a holder that could not start or reported nothing. *missed* holds where the successor's
+first claim did not answer `LeaseHeld`, its dispatch did not answer `Confirmed`, its record holds no lookup or a
+`deliver`, or an answer of the lost write departs from the list above. The control, `Recovery::Left`, plays the
+kill and leaves the successor and the lost answer out: the operation stays `Dispatched` and its line is held with
+no confirmation, so the control reads `fail` with `I2.m` and `I2.i`. The case
+`kill_after_accept_without_its_successor_reads_fail_with_i2_m_and_i2_i_at_four_seeds` holds it at the seeds 0 to 3.
+
+What it claims: over the record store, the blob store and the file on disk, a write that a destination accepted
+and synced before a kill of its sender is confirmed by one lookup of the successor, which takes the task only past
+the dead lease by the store's clock and sends nothing; and a write whose answer was lost reads `Unknown`, takes no
+second send from a repeated `dispatch`, and is confirmed by a reconcile. Each accepted write stands as one line of
+the sink and is sent once. The case `at_seeds_0_to_11_a_killed_holders_write_is_confirmed_by_lookup_and_sent_once`
+holds it at the seeds 0 to 11.
+
+What it leaves to the sealed cases of `crates/tod-core/tests/invariants.rs` and to other cases:
+
+- The late receipt after a cancel of invariant 2. The drill cancels no task; the sealed case
+  `late_receipt_settles_after_cancel` holds the receipt that lands after a cancel.
+- A power cut. `SIGKILL` ends the holder and leaves the file and the stores in the kernel's page cache, so a line
+  that was written and not synced still stands after the kill. The drill claims nothing for a power cut, under
+  which such a line may be lost; the hook's record of each sync, which DR-9's cases read, is the observer that the
+  closure runs after the sync.
+- A kill while an effect that a run requested through the service's loop stands `Dispatched`. The holder requests
+  its effect through the kernel's verbs directly; the loop's path returns with the first scope that is granted a
+  destination.
+- The implemented claims under the drill stay as they stand: a first send commits the operation `Dispatched`
+  before the one `deliver` call, and a later `dispatch` looks the write up before any resend (the case
+  `publisher::uncertain_write`, which kills no process); one held write is one line, synced before its receipt
+  returns (the destination's suites and unit cases).

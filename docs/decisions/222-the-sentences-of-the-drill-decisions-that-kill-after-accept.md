@@ -1,0 +1,59 @@
+# The sentences of the drill decisions that kill-after-accept ends
+Area: Drills and loads
+
+These landed passages turn false with the drill `kill-after-accept`, its holder and the hooked form; each is
+quoted and ends here, and the landed files keep their bytes.
+
+From `221-the-command-drill-its-words-its-statuses-and-its-line.md`:
+
+- "The binary takes `tod drill NAME --destination test --json`, where `NAME` is `stop-intake` or `cancel-wait`."
+  In its place: `NAME` is `stop-intake`, `cancel-wait` or `kill-after-accept`.
+- "the usage line of `drill` on standard error, `usage: tod drill stop-intake|cancel-wait --destination test
+  --json`". In its place: the usage line of `drill` is
+  `usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json`.
+- "A missing `--json`, a destination other than `test`, a name outside UTF-8 and the name `kill-after-accept` are
+  such lines." In its place: a missing `--json`, a destination other than `test` and a name outside UTF-8 are such
+  lines, and `kill-after-accept` is a drill's name. The case `every_other_line_of_drill_reads_status_2_and_the_usage_line_of_drill`
+  no longer reads `kill-after-accept` as usage, and reads `Kill-After-Accept` and `kill_after_accept` as usage in
+  its place.
+- "`invariants` holds the drill's invariant, `I5` for `stop-intake` and `I3` for `cancel-wait`; `faults` holds the
+  deployment's fault word of the drill, `delay` and `reorder`". In its place: `invariants` holds `I5`, `I3` or `I2`
+  for `stop-intake`, `cancel-wait` or `kill-after-accept`; `faults` holds the deployment's fault words of the drill,
+  `delay`, `reorder`, or `crash` and `duplicate`.
+- "every line whose first word is neither `load` nor `drill` goes to `cli::parse`" and "`cli::line` routes the line
+  to one of three arms". In their place: a line whose first word is the hidden word `drill-holder` takes exactly
+  its three arguments, as `222-the-holder-the-hidden-word-its-three-arguments-and-the-marke.md` states, and reads
+  the existing usage line in every other form; every line whose first word is none of `load`, `drill` and
+  `drill-holder` goes to `cli::parse`. `cli::line` routes the line to one of four arms, and a line of the hidden
+  word calls `drill::kill::hold`.
+
+From `221-a-drill-s-directory-and-its-world.md`:
+
+- "The kernel is `Kernel` over `serve::wire::service_ports` of the opened root and the fixed peer's in-memory parts,
+  the ports the service builds." In its place: the kernel is `Kernel` over `serve::wire::service_ports` with its
+  destination replaced by a hooked form opened on the sink, `HookedDestination` with a closure that does nothing;
+  the set-up's plain handle of the sink stays open beside it.
+- "and whose sends are empty". In its place: the log's sends are the holder's reported write, where the drill
+  started a holder, followed by each operation id of a `deliver` in the hook's record, in call order; for
+  `stop-intake` and `cancel-wait`, which send nothing, they stay empty.
+- "A drill whose verdict is `pass` drops its handles, removes the run directory's files and directories by name
+  with `load::removed`". In its place: a drill whose verdict is `pass` drops its handles, removes the marker file
+  `drill` by name where it stands, and then removes the run directory's files and directories by name with
+  `load::removed`.
+
+From `221-the-verdict-s-order-and-why-a-pass-needs-a-premise.md`:
+
+- "The named predicates are `i5_e` and `end_intake` for `stop-intake`, and `i3_c` and `end_waits` for
+  `cancel-wait`." In its place: those, and `i2_a` and `end_operations` for `kill-after-accept`. `i2_a` counts a
+  premise for each operation of the earlier snapshot of each step, and `end_operations` one for each operation of
+  the last snapshot, so theirs show that the stores held the operations invariant 2 speaks of.
+- "The facts as `drill::verdict::Judge` and the two scripts read them". In its place: the three scripts; the facts
+  of `kill-after-accept` stand in `222-what-kill-after-accept-claims-and-what-it-leaves-to-the-seal.md`, and its
+  *unbuilt* also holds where the world's hooked form of the sink did not open.
+
+From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
+
+- "`end_intake` for `stop-intake` and `end_waits` for `cancel-wait`". In its place: and `end_operations` for
+  `kill-after-accept`.
+- "A step is one act of the script: an append to the spool, a call of a kernel verb or a health reading." In its
+  place: a step is one of those acts, or the holder's start, report and kill, which the drill observes as one step.
