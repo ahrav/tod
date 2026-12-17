@@ -846,22 +846,105 @@ pub fn tls() -> Tls {
     keys().tls()
 }
 
+/// A section of a test child's input holds at most `SECTION` bytes, its closing empty line among them.
+pub const SECTION: usize = 16 * 1024;
+
+/// # Panics
+///
+/// `read_tls` panics with the error message if `tls_from` returns `Err` while reading standard input.
 pub fn read_tls() -> Tls {
-    let mut stdin = std::io::stdin().lock();
-    let mut section = || {
+    let read = tls_from(&mut std::io::stdin().lock());
+    read.unwrap_or_else(|refused| panic!("{refused}"))
+}
+
+/// `tls_from` reads the key's section and then the chain's section, each up to its empty line.
+///
+/// # Errors
+///
+/// `tls_from` returns `Err` if `input` ends before a section's empty line or a section reaches `SECTION`
+/// bytes before its empty line. Each error names the section being read: `key` or `chain`.
+pub fn tls_from(input: &mut impl BufRead) -> Result<Tls, String> {
+    let mut section = |name: &str| {
         let mut text = String::new();
         loop {
+            let left = SECTION - text.len();
             let mut line = String::new();
-            let read = stdin.read_line(&mut line).expect("a line of the input");
-            if read == 0 || line == "\n" {
-                return text;
+            let read = input.by_ref().take(left as u64).read_line(&mut line);
+            let read = read.map_err(|error| format!("the {name}'s section: {error}"))?;
+            if line == "\n" {
+                return Ok(text);
+            }
+            if !line.ends_with('\n') {
+                return Err(if read < left {
+                    format!("the input ends inside the {name}'s section, before its empty line")
+                } else {
+                    format!("the {name}'s section passes the bound of {SECTION} bytes")
+                });
             }
             text.push_str(&line);
         }
     };
-    let key_pem = section();
-    let chain_pem = section();
-    Tls { key_pem, chain_pem }
+    let key_pem = section("key")?;
+    let chain_pem = section("chain")?;
+    Ok(Tls { key_pem, chain_pem })
+}
+
+const READER: &str = "support::reader";
+/// The parent tests use `READ` as the child's signal that `read_tls` completed.
+const READ: &str = "@read";
+
+#[test]
+fn reader() {
+    if matches!(role(), Some((role, _)) if role == "reader") {
+        let tls = read_tls();
+        let certificates = tls.chain_pem.matches("BEGIN CERTIFICATE").count();
+        println!("{READ} {certificates}");
+    }
+}
+
+fn read_by_a_child(name: &str, input: &str) -> (Option<i32>, String, String) {
+    let case = Case::new(name);
+    let ran = spawn_with(READER, "reader", case.root(), &[], input);
+    case.finish();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (ran.status.code(), text(&ran.stdout), text(&ran.stderr))
+}
+
+#[test]
+fn an_input_cut_between_the_two_certificates_fails_the_childs_start() {
+    let text = keys().text();
+    let (status, out, _) = read_by_a_child("reader-whole", &text);
+    assert_eq!(status, Some(0), "the control: the whole input reads");
+    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
+    let end = "-----END CERTIFICATE-----";
+    let leaf = text.find(end).expect("the leaf's last line") + end.len();
+    let cut = leaf + text[leaf..].find('\n').expect("the line's end") + 1;
+    assert!(
+        text[cut..].contains(end),
+        "the cut precedes the second certificate"
+    );
+    let (status, out, err) = read_by_a_child("reader-cut", &text[..cut]);
+    assert_eq!(status, Some(101), "{err}");
+    let ended = "the input ends inside the chain's section, before its empty line";
+    assert!(err.contains(ended), "{err}");
+    assert!(!out.contains(READ), "{out}");
+}
+
+#[test]
+fn a_section_past_its_bound_fails_the_childs_start() {
+    let chain = keys().chain_pem;
+    let line = format!("{}\n", "A".repeat(63));
+    let long = line.repeat(SECTION / line.len());
+    assert_eq!(long.len(), SECTION);
+    let (status, out, err) = read_by_a_child("reader-bound", &format!("{long}\n{chain}\n"));
+    assert_eq!(status, Some(101), "{err}");
+    let passed = format!("the key's section passes the bound of {SECTION} bytes");
+    assert!(err.contains(&passed), "{err}");
+    assert!(!out.contains(READ), "{out}");
+    let fits = &long[line.len()..];
+    let (status, out, _) = read_by_a_child("reader-fits", &format!("{fits}\n{chain}\n"));
+    assert_eq!(status, Some(0), "the control: a shorter section reads");
+    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
 }
 
 pub fn unhealthy(reason: &str) -> (String, serde_json::Value) {
