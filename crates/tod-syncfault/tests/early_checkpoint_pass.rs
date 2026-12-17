@@ -262,6 +262,14 @@ losing!(
     "records-inplace"
 );
 schedule!(record_store_rewrites_straight_through, "records-inplain");
+losing!(
+    record_store_rewrites_beside_a_stopped_reader,
+    "records-inreader"
+);
+losing!(
+    record_store_rewrites_beside_a_reading_process,
+    "records-inprocess"
+);
 schedule!(record_store_with_no_stop, "records-plain");
 
 losing!(blob_store_beside_a_stopped_reader, "blobs-reader");

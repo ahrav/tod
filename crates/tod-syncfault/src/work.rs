@@ -159,6 +159,7 @@ enum Op {
     /// Puts this many ids of the form `u<n>` with n from 1 to 600 in turn. The record store reads such an id
     /// as a second put of record n at its stored version, which rewrites the row in place.
     Updates(u32),
+    Narrow(u32),
     /// Opens a second handle on the store and reads once through it.
     Peer,
     /// A thread reads through the second handle and stops ahead of its first read of a store file.
@@ -358,6 +359,17 @@ impl Store for Records {
             let early = [Create, Op::Fill(1000), Op::Updates(1400), Op::Peer];
             let late = [Op::Updates(600), Op::PeerPut("u650"), Op::Updates(6)];
             return early.into_iter().chain(late).collect();
+        }
+        if matches!(variant(), "inreader" | "inprocess") && phase == "first" {
+            // The reader remains paused while the writer cycles through `u1` to `u50` 14 times.
+            let hold = if variant() == "inreader" {
+                vec![Op::Peer, Op::Updates(1), Op::Hold]
+            } else {
+                vec![Op::HoldProcess("u650")]
+            };
+            let early = [Create, Op::Fill(1000), Op::Updates(1400)];
+            let late = [Op::Narrow(700), Op::Release, Op::Narrow(6)];
+            return early.into_iter().chain(hold).chain(late).collect();
         }
         if variant() == "rewrite" && phase == "first" {
             // One handle. The first automatic checkpoint grows the store file and syncs it; the second
@@ -1218,7 +1230,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::Close => ("close", ""),
             Op::Put(id) => ("put", id),
             Op::Fill(_) | Op::Puts(_) => ("fill", ""),
-            Op::Updates(_) => ("rewrite", ""),
+            Op::Updates(_) | Op::Narrow(_) => ("rewrite", ""),
             Op::Peer => ("peer", ""),
             Op::Hold => ("hold", ""),
             Op::Busy(id) => ("busy", id.unwrap_or("")),
@@ -1263,12 +1275,13 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 }
                 answer
             }
-            Op::Updates(count) => {
+            Op::Updates(count) | Op::Narrow(count) => {
+                let span = if matches!(op, Op::Narrow(_)) { 50 } else { 600 };
                 let mut answer = Ok(String::new());
                 for at in 0..count {
                     if answer.is_ok() {
                         let id: &'static str =
-                            Box::leak(format!("u{}", at % 600 + 1).into_boxed_str());
+                            Box::leak(format!("u{}", at % span + 1).into_boxed_str());
                         answer = put(handle.as_ref(), log, id).map(|()| String::new());
                     }
                 }
@@ -1430,7 +1443,12 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Ok(_)
                 if matches!(
                     op,
-                    Op::Put(_) | Op::PeerPut(_) | Op::Fill(_) | Op::Puts(_) | Op::Updates(_)
+                    Op::Put(_)
+                        | Op::PeerPut(_)
+                        | Op::Fill(_)
+                        | Op::Puts(_)
+                        | Op::Updates(_)
+                        | Op::Narrow(_)
                 ) => {}
             Ok(detail)
                 if matches!(
@@ -1576,6 +1594,8 @@ fn base(store: &str) -> &str {
         "warm",
         "inplace",
         "inplain",
+        "inreader",
+        "inprocess",
         "plain",
         "opener",
         "process",
