@@ -5188,14 +5188,14 @@ mod first_use {
     }
 
     mod passes {
-        use std::fs::{File, OpenOptions};
-        use std::io::{Read, Write};
+        use std::fs::{self, File, OpenOptions};
+        use std::io::{ErrorKind, Read, Write};
         use std::os::unix::fs::{FileExt, OpenOptionsExt};
         use std::path::Path;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, mpsc};
+        use std::sync::{Arc, Mutex, mpsc};
         use std::thread;
-        use std::time::{Duration, Instant};
+        use std::time::{Duration, Instant, SystemTime};
 
         use rusqlite::config::DbConfig;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -6958,6 +6958,91 @@ mod first_use {
                 .execute_batch("COMMIT")
                 .expect("the sibling ends its read");
             drop((log, store, sibling, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn the_first_use_writes_the_log_again_ahead_of_its_pass() {
+            let peer = peer("the_first_use_writes_the_log_again", 130, Durability::Full);
+            let log = sidecar(&peer.path, "-wal");
+            let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            File::open(&log)
+                .and_then(|file| file.set_modified(past))
+                .expect("set the log's modification time to a fixed instant");
+            let record = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&record);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        let moved = !fs::metadata(&log)
+                            .and_then(|found| found.modified())
+                            .is_ok_and(|at| at == past);
+                        let entry = match context.action {
+                            AuthAction::Pragma {
+                                pragma_name,
+                                pragma_value,
+                            } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
+                                Some(format!("{} {moved}", pragma_value.unwrap_or_default()))
+                            }
+                            AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
+                            _ => None,
+                        };
+                        seen.lock().expect("lock the record").extend(entry);
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            record.lock().expect("lock the record").clear();
+            assert_eq!(
+                store.put(peer.at, B),
+                Ok(ContentHash::of(B)),
+                "a repeat of the peer's second payload"
+            );
+            assert_eq!(
+                *record.lock().expect("lock the record"),
+                ["NOOP false", "Begin", "Rollback", "TRUNCATE true"],
+                "the first use reads the frame count, writes the log under the write lock, and then runs its pass"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the log holds no byte");
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn a_handle_admitted_beside_a_log_closes_with_no_checkpoint_until_its_first_use_is_done() {
+            let peer = peer(
+                "a_handle_admitted_beside_a_log_closes",
+                131,
+                Durability::Full,
+            );
+            peer.connection
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the peer's close checkpoint");
+            drop(peer.connection);
+            let before = snapshot(&peer.path);
+            assert!(
+                before[1].as_ref().is_some_and(|log| !log.is_empty()),
+                "the log holds bytes and no connection is on the file"
+            );
+            let reader = open(&peer.root);
+            assert_eq!(
+                reader.get(peer.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            drop(reader);
+            assert!(
+                snapshot(&peer.path) == before,
+                "a handle that only read closes with the file's and the log's bytes as they were"
+            );
+            let writer = open(&peer.root);
+            assert_eq!(writer.put(peer.at, B), Ok(ContentHash::of(B)));
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            drop(writer);
+            assert!(
+                fs::symlink_metadata(sidecar(&peer.path, "-wal"))
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound),
+                "behind its first use the handle's close runs the engine's checkpoint, which removes the log"
+            );
             peer.dir.finish();
         }
 
