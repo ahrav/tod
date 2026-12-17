@@ -37,7 +37,7 @@ fn child() {
     };
     let dir = std::env::current_dir().expect("the child's working directory");
     let clock = StoreClock::at(START);
-    let layout = tod::serve::layout::Layout::new(&dir);
+    let layout = tod::serve::layout::Layout::new(&dir).expect("the case root resolves");
     let mut wait = support::done_at_first_wait();
     let (root, stops) = match role.as_str() {
         "panic" => (

@@ -80,7 +80,7 @@ fn child() {
             kill::block();
         }
     });
-    let layout = Layout::new(&root);
+    let layout = Layout::new(&root).expect("the case root resolves");
     let mut appended = false;
     let wait = Box::new(move |_| {
         assert!(!appended, "the child waited again before its point");

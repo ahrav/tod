@@ -86,7 +86,7 @@ impl Case {
     }
 
     pub fn layout(&self) -> Layout {
-        Layout::new(&self.dir)
+        Layout::new(&self.dir).expect("the case root resolves")
     }
 
     pub fn finish(self) {

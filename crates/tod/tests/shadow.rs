@@ -117,7 +117,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     for path in &planted {
         fs::write(path, "a planted file").expect("a planted file");
     }
-    let service = Layout::new(&root);
+    let service = Layout::new(&root).expect("the case root resolves");
     let tod = service.tod().to_path_buf();
     let (before, listed) = (descriptors(), observed(case.root(), &tod));
 

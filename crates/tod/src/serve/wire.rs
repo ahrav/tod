@@ -76,7 +76,7 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     } else {
         root
     };
-    let layout = Layout::new(&std::path::absolute(root).ok()?);
+    let layout = Layout::new(root).ok()?;
     let clock = Arc::new(OsClock::system());
     layout.make().ok()?;
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
