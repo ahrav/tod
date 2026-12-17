@@ -18,21 +18,25 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tod::serve::Host;
+use tod::serve::health::{Reason, Status};
 use tod::serve::layout::Layout;
-use tod::serve::run::{IDLE, LIMITS, Stepped, Wait, Woke};
+use tod::serve::run::{Faults, IDLE, LIMITS, Stepped, Stepper, Wait, Woke};
 use tod::serve::setup::STALE_AFTER_MS;
 use tod::serve::wire::{self, Fixed};
 use tod::stores;
+use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{
-    Event, EventStatus, PENDING_AFTER_MS, Task, TaskState, Timestamp, WorkerId,
+    CancelRule, CorrelationId, Event, EventStatus, PENDING_AFTER_MS, Task, TaskState, Timestamp,
+    Trigger, WorkerId,
 };
-use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
+use tod_core::run::{RunReply, RunRequest};
+use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
 use tod_host_os::{OsClock, OsEntropy};
 use tod_kernel::{EndCause, Kernel, KernelError, PassKind, Worker};
 
@@ -135,6 +139,29 @@ struct Service {
 
 impl Service {
     fn start(root: &Path) -> Self {
+        let (root, tls) = (root.to_path_buf(), support::tls());
+        note("the entry starts over <root> with the line of the cases' support");
+        Self::over(move |host| tod::serve::entry(support::line(), &root, host, tls))
+    }
+
+    fn with_peer(root: &Path, runner: Arc<InMemoryRunner>) -> Self {
+        let (root, tls) = (root.to_path_buf(), support::tls());
+        note("the service's loop starts over <root> with a runner of the case");
+        Self::over(move |host| {
+            let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+            let wired = wire::wire(&args, &root, &host.store_clock, &host.stops, tls);
+            let wired = wired.expect("the root wires");
+            let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
+            let ports =
+                wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
+            let stepper = Stepper::new(ports, runner).expect("a stepper over the runner");
+            let gate = Status::Unhealthy(Reason::Gate);
+            health.write(gate).expect("the settled line is written");
+            tod::serve::run::run(stepper, &faults, host.wait, &host.stops, &mut health)
+        })
+    }
+
+    fn over(serve: impl FnOnce(Host) -> u8 + Send + 'static) -> Self {
         let (waiting, idle) = mpsc::channel();
         let (wake, woken) = mpsc::channel();
         let log = Log::default();
@@ -148,16 +175,13 @@ impl Service {
             wait,
             stops,
         };
-        let (root, tls) = (root.to_path_buf(), support::tls());
-        let entry = move || tod::serve::entry(support::line(), &root, host, tls);
         let mut service = Self {
             idle,
             wake,
-            ended: std::thread::spawn(entry),
+            ended: std::thread::spawn(move || serve(host)),
             log,
             shown: 0,
         };
-        note("the entry starts over <root> with the line of the cases' support");
         service.waits();
         service
     }
@@ -536,6 +560,74 @@ fn alerts<'a>(said: &'a Said, kind: &str) -> Vec<&'a str> {
 }
 
 const CHILD: &str = "child";
+
+const WAIT_MS: u64 = 2_000;
+
+struct ParkingPeer {
+    runs: Arc<AtomicUsize>,
+}
+
+impl ScriptedPeer for ParkingPeer {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let Some(reply) = reply else {
+            return PeerMove::Ask(RunRequest::WakeContext);
+        };
+        let RunReply::WakeContext(context) = reply else {
+            return PeerMove::Exit;
+        };
+        let step = if self.runs.fetch_add(1, Ordering::SeqCst) == 0 {
+            let now = tod::load::host_clock()();
+            let id = CorrelationId::mint(now, 1).expect("an id inside the range");
+            let deadline = Timestamp::from_millis(now.as_millis() + WAIT_MS);
+            let wait =
+                WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
+            let handled = context.pending_events.clone();
+            Step::new(handled, vec![wait], Vec::new(), StepEnd::Park)
+        } else {
+            Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Finish)
+        };
+        PeerMove::Ask(RunRequest::CommitStep(step))
+    }
+}
+
+#[test]
+fn a_task_that_waits_is_shown_by_no_word_and_finishes_behind_its_wait_s_deadline() {
+    let case = Case::new("walk-wait");
+    let layout = case.layout();
+    let data = layout.data().to_path_buf();
+    let (runner, runs) = (InMemoryRunner::default(), Arc::new(AtomicUsize::new(0)));
+    let counted = Arc::clone(&runs);
+    runner.on_submit(Box::new(move |_| {
+        let runs = Arc::clone(&counted);
+        Box::new(ParkingPeer { runs })
+    }));
+    let mut service = Service::with_peer(case.root(), Arc::new(runner));
+
+    note("one arrival; the peer of the case parks its task on one wait");
+    support::append(&layout, &["wait-1"]);
+    let steps = service.wake();
+    assert_eq!(ended(&steps, EndCause::Parked), 1, "{steps:?}");
+    let (events, tasks) = rows(&data);
+    assert_eq!((events.len(), tasks.len()), (1, 1));
+    assert_eq!(events[0].status, EventStatus::Handled);
+    assert_eq!(tasks[0].state, TaskState::Waiting);
+    let waiting = say(&data, &["status", DATA]);
+    assert_eq!((waiting.status, waiting.lines().len()), (0, 2));
+    assert_eq!(field(waiting.line("source="), "state"), "quiet");
+    assert_eq!(field(waiting.line("source="), "pending"), "0");
+
+    note("the case sleeps past the wait's deadline");
+    std::thread::sleep(Duration::from_millis(WAIT_MS + 500));
+    let steps = service.wake();
+    assert_eq!(ended(&steps, EndCause::Finished), 1, "{steps:?}");
+    let (_, tasks) = rows(&data);
+    assert_eq!(tasks[0].state, TaskState::Done);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    let done = say(&data, &["status", DATA]);
+    assert_eq!((done.status, done.lines().len()), (0, 2));
+    assert_eq!(service.stop(), 0);
+    case.finish();
+}
 
 const UP: &str = "up";
 
