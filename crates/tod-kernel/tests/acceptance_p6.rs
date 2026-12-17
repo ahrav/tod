@@ -1565,20 +1565,7 @@ mod acceptance {
                     }
                 }
             }
-            let events = untrusted.iter().filter(|key| matches!(key, Key::Event(_)));
-            for key in events.chain([&beside_goal]) {
-                let Record::Event(mut event_row) = rig.row(key).into_record() else {
-                    unreachable!("an event key")
-                };
-                event_row.subjects.push(far);
-                rig.put(Record::Event(event_row));
-            }
-            let last = untrusted.last().expect("the matrix's last event");
-            let Record::Event(mut event_row) = rig.row(last).into_record() else {
-                unreachable!("an event key")
-            };
-            event_row.subjects.extend([fenced, absent]);
-            rig.put(Record::Event(event_row));
+            let mut again = untrusted.clone();
             world.stream.borrow_mut().shuffle(&mut untrusted);
             for key in untrusted {
                 let task = world.clean_task();
@@ -1598,6 +1585,46 @@ mod acceptance {
                     all_but(after, &moved),
                     all_but(before, &moved),
                     "the read puts its task row alone"
+                );
+            }
+            let events: Vec<Key> = again
+                .iter()
+                .filter(|key| matches!(key, Key::Event(_)))
+                .cloned()
+                .collect();
+            let (last, seven) = events.split_last().expect("the matrix's events");
+            for key in seven.iter().chain([&beside_goal]) {
+                let Record::Event(mut event_row) = rig.row(key).into_record() else {
+                    unreachable!("an event key")
+                };
+                event_row.subjects.push(far);
+                rig.put(Record::Event(event_row));
+            }
+            let Record::Event(mut event_row) = rig.row(last).into_record() else {
+                unreachable!("an event key")
+            };
+            event_row.subjects.extend([fenced, absent]);
+            rig.put(Record::Event(event_row));
+            world.stream.borrow_mut().shuffle(&mut again);
+            for key in again {
+                let task = world.clean_task();
+                let before = snapshot(world.observer());
+                assert_eq!(
+                    world.kernel().read(task, &key),
+                    Ok(rig.row(&key).into_record()),
+                    "{key:?} is served as stored beside its subjects"
+                );
+                assert_eq!(
+                    world.facts(task),
+                    (true, false),
+                    "{key:?} exposes its reader beside its subjects"
+                );
+                let moved = Key::Task(task);
+                let after = snapshot(world.observer());
+                assert_eq!(
+                    all_but(after, &moved),
+                    all_but(before, &moved),
+                    "the read beside the subjects puts its task row alone"
                 );
             }
 
