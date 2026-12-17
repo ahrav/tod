@@ -361,7 +361,9 @@ impl SqliteStore {
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| gate(&path, stood, sync))
-            .and_then(|filled| validated(&connection, layout::STEPS, &path, filled, sync));
+            .and_then(|filled| {
+                validate_and_empty_log(&connection, layout::STEPS, &path, filled, sync)
+            });
         Self::settle(connection, clock, false, true, Some(&path), checked)
             .map(|store| store.synced(held, sync))
     }
@@ -478,7 +480,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validated(&connection, steps, &main, filled, sync)
+            validate_and_empty_log(&connection, steps, &main, filled, sync)
         });
         Self::settle(connection, clock, keep, full, None, checked)
             .map(|store| store.synced(held, sync))
@@ -498,6 +500,7 @@ impl SqliteStore {
                 let mut persist = -1;
                 if full
                     && !keep
+                    && !matches!(error, OpenError::Failed { step: SYNC_LOG, .. })
                     && connection
                         .file_control(
                             Some(rusqlite::MAIN_DB),
@@ -873,10 +876,11 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
     if main.as_os_str().is_empty() {
         return Ok(false);
     }
-    match regular(&sidecar(main, "-wal"))? {
-        Some(found) if has_second_link(&found) => Err(OpenError::NotRegularFile),
+    let wal = sidecar(main, "-wal");
+    match regular(&wal)? {
+        Some(found) if shared(main, &found) => Err(OpenError::NotRegularFile),
         Some(found) if found.len() > 0 => Ok(true),
-        Some(_) if stood => File::open(sidecar(main, "-wal"))
+        Some(_) if stood => File::open(&wal)
             .and_then(|log| sync(&log))
             .map_err(OpenError::io(SYNC_LOG))
             .map(|()| false),
@@ -884,7 +888,13 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
     }
 }
 
-fn validated(
+fn shared(main: &Path, log: &fs::Metadata) -> bool {
+    let at = |path: &Path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let here = Some((log.dev(), log.ino()));
+    has_second_link(log) || at(main) == here || at(&sidecar(main, "-shm")) == here
+}
+
+fn validate_and_empty_log(
     connection: &Connection,
     steps: &[&str],
     main: &Path,
@@ -899,16 +909,21 @@ fn validated(
 }
 
 fn empty_log(connection: &Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
-    let holds = match fs::symlink_metadata(sidecar(main, "-wal")) {
-        Ok(found) => found.len() > 0,
+    let wal = sidecar(main, "-wal");
+    let holds = match fs::symlink_metadata(&wal) {
+        Ok(found) if found.is_file() && !shared(main, &found) => found.len() > 0,
+        Ok(_) => return Err(OpenError::NotRegularFile),
         Err(error) if absent(&error) => return Ok(()),
         Err(error) => return Err(OpenError::io(EMPTY_LOG)(error)),
     };
-    let log = File::open(sidecar(main, "-wal")).map_err(OpenError::io(SYNC_LOG))?;
-    if holds {
-        checkpoint(connection)?;
-    }
-    sync(&log).map_err(OpenError::io(SYNC_LOG))
+    let log = File::open(&wal).map_err(OpenError::io(SYNC_LOG))?;
+    let emptied = if holds {
+        checkpoint(connection)
+    } else {
+        Ok(())
+    };
+    let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
+    emptied.and(synced)
 }
 
 fn checkpoint(connection: &Connection) -> Result<(), OpenError> {
@@ -941,7 +956,10 @@ fn checkpoint(connection: &Connection) -> Result<(), OpenError> {
 
 fn clean_empty_log(main: &Path) {
     let wal = sidecar(main, "-wal");
-    let empty = || fs::symlink_metadata(&wal).is_ok_and(|m| m.is_file() && m.len() == 0);
+    let empty = || {
+        fs::symlink_metadata(&wal)
+            .is_ok_and(|m| m.is_file() && !has_second_link(&m) && m.len() == 0)
+    };
     if !empty() {
         return;
     }

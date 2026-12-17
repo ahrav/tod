@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
@@ -32,12 +33,25 @@ fn put(record: Record) -> Transaction {
     Transaction::new().put(record, Expect::Absent)
 }
 
-fn log_len(dir: &Path) -> u64 {
-    match fs::metadata(dir.join(format!("{FILE_NAME}-wal"))) {
-        Ok(found) => found.len(),
-        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+fn log_len(dir: &Path) -> Option<u64> {
+    match fs::symlink_metadata(dir.join(format!("{FILE_NAME}-wal"))) {
+        Ok(found) => Some(found.len()),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => panic!("read the log's metadata: {error}"),
     }
+}
+
+fn read_live(path: &Path) -> Vec<u8> {
+    let child = Command::new("cat")
+        .arg(path)
+        .output()
+        .expect("read the live file in another process");
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    child.stdout
 }
 
 fn child(role: &str, seed: u64) -> ! {
@@ -62,30 +76,26 @@ pub fn case() {
         .commit(put(record(seed, 1)))
         .expect("commit one record");
     drop(store);
-    let cut = log_len(&dir);
+    let cut = log_len(&dir).unwrap_or(0);
     assert_eq!(cut, 0, "the clean close leaves no bytes in the log");
     let child = Child::spawn(TEST, ROLE, seed, scratch.path());
     assert_eq!(child.line(SITE), "committed true", "the child commits");
     assert_eq!(child.kill(SITE), 1, "the child is killed at {SITE}");
     assert!(
-        log_len(&dir) > cut,
+        log_len(&dir) > Some(cut),
         "the killed writer's commit stands in the log"
     );
     let store = SqliteStore::open(&dir, clock()).expect("open beside the killed writer's log");
-    let emptied =
-        fs::symlink_metadata(dir.join(format!("{FILE_NAME}-wal"))).map(|found| found.len());
     assert_eq!(
-        emptied.ok(),
+        log_len(&dir),
         Some(0),
         "the open emptied the killed writer's log"
     );
     let image = scratch.store("image");
     harness::owner_dir(&image);
-    let main = fs::read(dir.join(FILE_NAME)).expect("read the store file");
+    let main = read_live(&dir.join(FILE_NAME));
     harness::owner_file(&image.join(FILE_NAME), &main);
-    let mut tail = fs::read(dir.join(format!("{FILE_NAME}-wal"))).unwrap_or_default();
-    tail.truncate(usize::try_from(cut).expect("a length that fits usize"));
-    harness::owner_file(&image.join(format!("{FILE_NAME}-wal")), &tail);
+    harness::owner_file(&image.join(format!("{FILE_NAME}-wal")), &[]);
     let imaged = SqliteStore::open(&image, clock()).expect("the image opens");
     let key = record(seed, 2).key();
     for (name, handle) in [("the image", &imaged), ("the handle", &store)] {

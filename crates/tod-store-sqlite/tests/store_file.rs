@@ -2932,6 +2932,37 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
     remove(&parent);
 }
 
+#[test]
+fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call() {
+    let parent = fresh("rollback-log-emptied");
+    let base_dir = parent.join("base");
+    drop(SqliteStore::create(&base_dir, clock()).expect("create"));
+    Connection::open(base_dir.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.execute_batch("PRAGMA journal_mode = DELETE")?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("switch the copy to rollback mode");
+    let base = fs::read(base_dir.join(FILE_NAME)).expect("read the rollback-mode store");
+    assert_eq!(&base[18..20], &[1, 1], "a rollback-mode header");
+    let dir = parent.join("store");
+    owner_store(&dir, &base);
+    let log = dir.join(format!("{FILE_NAME}-wal"));
+    fs::write(&log, vec![7_u8; 4096]).expect("write a log with no valid frame");
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    let first =
+        SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode");
+    let emptied = fs::metadata(&log).map(|found| found.len());
+    assert_eq!(emptied.ok(), Some(0), "the first open emptied the log");
+    let opened = SqliteStore::open(&dir, clock()).map(drop);
+    assert_eq!(opened, Err(OpenError::JournalMode), "a second open");
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open a connection");
+    let adopted = SqliteStore::from_connection(connection, clock()).map(drop);
+    assert_eq!(adopted, Err(OpenError::JournalMode), "a second adoption");
+    drop(first);
+    remove(&parent);
+}
+
 /// The main file's bytes and the log's bytes, each `None` where no file stands at its name, so an absent file
 /// and an empty one compare unequal.
 fn store_and_log(dir: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
