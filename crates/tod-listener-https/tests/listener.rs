@@ -1140,6 +1140,79 @@ mod gt_5_no_bypass {
         );
     }
 
+    trait Unbuilt {
+        const BY_DEFAULT: bool = false;
+    }
+
+    impl<T> Unbuilt for T {}
+
+    struct Probe<T>(std::marker::PhantomData<T>);
+
+    impl<T: Default> Probe<T> {
+        const BY_DEFAULT: bool = true;
+    }
+
+    #[test]
+    fn the_sources_build_an_admission_in_one_expression_that_admit_alone_hands_out() {
+        let mut files = Vec::new();
+        sources(&crate_dir().join("src"), &mut files);
+        let texts: Vec<String> = files
+            .iter()
+            .map(|file| std::fs::read_to_string(file).expect("a source file reads"))
+            .collect();
+        let lines = |holds: &dyn Fn(&str) -> bool| {
+            let code = texts.iter().flat_map(|text| text.lines()).map(str::trim);
+            let mut found: Vec<&str> = code
+                .filter(|line| !line.starts_with("//") && holds(line))
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(
+            lines(&|line| line.contains("Admission {")),
+            [
+                "Ok(Admission { action, length })",
+                "impl Admission {",
+                "pub struct Admission {",
+            ],
+            "the lines that open or build an `Admission`"
+        );
+        assert_eq!(
+            lines(&|line| line.contains("-> Admission") || line.contains("<Admission")),
+            [
+                "fn judge(&self, head: &Head) -> Result<Admission, Cause> {",
+                "pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
+            ],
+            "the functions that return an `Admission`"
+        );
+        assert_eq!(
+            lines(&|line| line.contains("for Admission") || line.contains("macro_rules")),
+            Vec::<&str>::new(),
+            "no trait builds an `Admission` and no macro writes code"
+        );
+        let gate = texts.iter().find(|text| text.contains("impl Admission {"));
+        let (_, rest) = gate
+            .and_then(|text| text.split_once("impl Admission {"))
+            .expect("the gate's module");
+        let (methods, _) = rest.split_once("\n}\n").expect("the block's end");
+        assert_eq!(methods.matches("fn ").count(), 2, "{methods}");
+        assert!(!methods.contains("Self"), "{methods}");
+        let by_default = (
+            <Probe<tod_listener_https::Admission>>::BY_DEFAULT,
+            <Probe<u64>>::BY_DEFAULT,
+        );
+        assert_eq!(
+            by_default,
+            (false, true),
+            "`Admission` implements no `Default`, and the control, `u64`, does"
+        );
+        assert_eq!(
+            lines(&|line| line.contains("Answer {")),
+            ["impl Answer {", "pub struct Answer {"],
+            "the control: the search reads a type that the sources build nowhere"
+        );
+    }
+
     #[test]
     fn child() {
         let Ok(role) = std::env::var(ROLE) else {

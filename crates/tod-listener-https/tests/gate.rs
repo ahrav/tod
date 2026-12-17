@@ -127,6 +127,26 @@ mod gt_3_action_by_exact_pair {
             ("GET", "/v1/health "),
             ("GET", ""),
             ("", "/v1/health"),
+            ("GET", "/v1/%68ealth"),
+            ("GET", "/v1/healt%68"),
+            ("GET", "/%76%31/health"),
+            ("GET", "/v1%2Fhealth"),
+            ("GET", "/v1%2fhealth"),
+            ("GET", "/v1/health%00"),
+            ("GET", "/v1/health%20"),
+            ("GET", "/v1/./health"),
+            ("GET", "/./v1/health"),
+            ("GET", "/v1/health/."),
+            ("GET", "/v1/../v1/health"),
+            ("GET", "/v1/health;x=1"),
+            ("GET", "/v1;x/health"),
+            ("GET", "/v1/health&x=1"),
+            ("GET", " /v1/health"),
+            ("GET ", "/v1/health"),
+            (" GET", "/v1/health"),
+            ("GET", "v1/health"),
+            ("GET", "/v1/health\t"),
+            ("GET", "/v1\\health"),
         ];
         for (method, target) in misses {
             assert_eq!(
@@ -139,13 +159,31 @@ mod gt_3_action_by_exact_pair {
 
     #[test]
     fn a_parsed_near_miss_reaches_the_pair_step_unchanged() {
-        let parsed = head(b"GET /v1/h%65alth?x=1 HTTP/1.1\r\nHost: h\r\n\r\n");
-        assert_eq!(
-            (parsed.method(), parsed.target()),
-            ("GET", "/v1/h%65alth?x=1")
-        );
-        assert_eq!(framing(&parsed), Ok(0));
-        assert_eq!(Action::select(parsed.method(), parsed.target()), None);
+        let lines = [
+            ("GET", "/v1/h%65alth?x=1"),
+            ("get", "/v1/health"),
+            ("Get", "/v1/health"),
+            ("post", "/v1/intake"),
+            ("HEAD", "/v1/health"),
+            ("GET", "/V1/Health"),
+            ("GET", "/v1/health/"),
+            ("GET", "//v1/health"),
+            ("GET", "/v1/./health"),
+            ("GET", "/v1/../v1/health"),
+            ("GET", "/v1/health;x=1"),
+            ("GET", "/v1%2Fhealth"),
+            ("GET", "/v1/health?"),
+        ];
+        for (method, target) in lines {
+            let parsed = head(format!("{method} {target} HTTP/1.1\r\nHost: h\r\n\r\n").as_bytes());
+            assert_eq!((parsed.method(), parsed.target()), (method, target));
+            assert_eq!(framing(&parsed), Ok(0), "{method} {target}");
+            assert_eq!(
+                Action::select(parsed.method(), parsed.target()),
+                None,
+                "{method} {target}"
+            );
+        }
     }
 }
 
@@ -204,18 +242,79 @@ mod ls_3_head_bounds_and_framing {
 
     #[test]
     fn a_stream_whose_head_never_ends_gives_16_kib_and_no_more() {
-        struct Endless(usize);
+        struct Endless(usize, u8);
         impl Read for Endless {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 let given = buf.len().min(2 * HEAD_BYTES - self.0);
-                buf[..given].fill(b'a');
+                buf[..given].fill(self.1);
                 self.0 += given;
                 Ok(given)
             }
         }
-        let mut endless = Endless(0);
-        assert_eq!(read_head(&mut endless).err(), Some(HeadError::Long));
-        assert_eq!(endless.0, HEAD_BYTES);
+        for fill in [b'a', 0, b' ', b':'] {
+            let mut endless = Endless(0, fill);
+            let read = read_head(&mut endless).err();
+            assert_eq!(read, Some(HeadError::Long), "fill {fill}");
+            assert_eq!(endless.0, HEAD_BYTES, "fill {fill}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_no_head_holds_read_ended_at_the_streams_end_while_no_line_feed_came() {
+        for bytes in [&[0_u8, 1, 2][..], b" ", b"\x16\x03\x01\x00\xa5\x01"] {
+            assert_eq!(
+                read_head(&mut &bytes[..]).err(),
+                Some(HeadError::Ended),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_made_again_and_another_failed_read_ends_the_head_with_its_kind() {
+        struct Failing<'a> {
+            bytes: &'a [u8],
+            given: usize,
+            reads: usize,
+            kind: io::ErrorKind,
+        }
+        impl Read for Failing<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads.is_multiple_of(2) {
+                    return Err(self.kind.into());
+                }
+                let taken = buf.len().min(1).min(self.bytes.len() - self.given);
+                buf[..taken].copy_from_slice(&self.bytes[self.given..self.given + taken]);
+                self.given += taken;
+                Ok(taken)
+            }
+        }
+        let bytes = b"GET /v1/health HTTP/1.1\r\nHost: h\r\n\r\n";
+        let failing = |kind| Failing {
+            bytes,
+            given: 0,
+            reads: 0,
+            kind,
+        };
+        let mut interrupted = failing(io::ErrorKind::Interrupted);
+        let (parsed, rest) = read_head(&mut interrupted).expect("the head parses");
+        assert_eq!((parsed.method(), parsed.target()), ("GET", "/v1/health"));
+        assert_eq!((rest.len(), interrupted.given), (0, bytes.len()));
+        assert_eq!(interrupted.reads, 2 * bytes.len() - 1);
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+        ] {
+            let mut stream = failing(kind);
+            let read = read_head(&mut stream).err();
+            assert_eq!(read, Some(HeadError::Stream(kind)), "{kind:?}");
+            assert_eq!((stream.reads, stream.given), (2, 1), "{kind:?}");
+        }
+        let mut cut = failing(io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_head(&mut cut).err(), Some(HeadError::Ended));
+        assert_eq!((cut.reads, cut.given), (2, 1));
     }
 
     #[test]
@@ -349,6 +448,43 @@ mod ls_3_head_bounds_and_framing {
         ];
         for (bytes, expected) in table {
             assert_eq!(framing(&head(bytes.as_bytes())), expected, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_head_with_two_framing_faults_reads_the_fault_that_framing_judges_first() {
+        let table = [
+            (
+                "OPTIONS * HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                Framing::Target,
+            ),
+            (
+                "OPTIONS * HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+                Framing::Target,
+            ),
+            (
+                "OPTIONS * HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+                Framing::Target,
+            ),
+            (
+                "POST /v1/intake HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n",
+                Framing::TransferEncoding,
+            ),
+            (
+                "POST /v1/intake HTTP/1.1\r\nContent-Length: abc\r\nTransfer-Encoding: chunked\r\n\r\n",
+                Framing::TransferEncoding,
+            ),
+            (
+                "POST /v1/intake HTTP/1.1\r\nContent-Length: abc\r\nContent-Length: 1\r\n\r\n",
+                Framing::RepeatedLength,
+            ),
+            (
+                "POST /v1/intake HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: abc\r\n\r\n",
+                Framing::RepeatedLength,
+            ),
+        ];
+        for (bytes, expected) in table {
+            assert_eq!(framing(&head(bytes.as_bytes())), Err(expected), "{bytes:?}");
         }
     }
 

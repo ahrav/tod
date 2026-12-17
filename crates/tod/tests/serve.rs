@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tod::serve::health::Status;
 use tod::serve::run::{Stepped, Woke};
 use tod::serve::stop::Stop;
 use tod_kernel::{EndCause, PassKind};
@@ -136,6 +137,19 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
+        "stacks" => {
+            println!("@fit {}", fitting());
+            let stops = support::stops(|stop| {
+                if let Stop::Written(status) = stop {
+                    let reason = match status {
+                        Status::Unhealthy(reason) => reason.word(),
+                        Status::Starting | Status::Healthy => "none",
+                    };
+                    println!("@written {} {reason}", status.word());
+                }
+            });
+            (dir.clone(), stops)
+        }
         "up" => {
             wait = Box::new(|_| {
                 let mut rest = Vec::new();
@@ -154,6 +168,27 @@ fn child() {
 }
 
 const CHILD: &str = "child";
+
+/// `fitting` spawns threads that wait on one lock until the system refuses a thread or eight wait, and returns
+/// the count that started.
+fn fitting() -> usize {
+    let hold = Arc::new(Mutex::new(()));
+    let held = hold.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut probes = Vec::new();
+    while probes.len() < 8 {
+        let hold = Arc::clone(&hold);
+        let Ok(probe) = std::thread::Builder::new().spawn(move || drop(hold.lock())) else {
+            break;
+        };
+        probes.push(probe);
+    }
+    drop(held);
+    let fit = probes.len();
+    for probe in probes {
+        probe.join().expect("a probe ends");
+    }
+    fit
+}
 
 /// `flood out` writes `support::CAPTURE + 1` bytes to stdout; `flood err` writes the same number to stderr.
 #[test]
@@ -3061,8 +3096,78 @@ mod sv_27_the_listeners_rows {
                 ["starting", "unhealthy"],
                 "no version reads healthy"
             );
+            assert!(
+                case.layout().data().is_dir(),
+                "the listener is built behind the open of data"
+            );
             case.finish();
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn workers_that_the_system_refuses_end_unhealthy_with_listener_behind_the_settled_write() {
+        use std::process::{Command, Stdio};
+        const STACK: usize = 1 << 30;
+        const STACKS: usize = 5;
+        let marks = |out: &str| -> Vec<String> {
+            let marks = out.lines().filter_map(|line| line.split_once('@'));
+            marks.map(|(_, mark)| mark.to_owned()).collect()
+        };
+
+        let fits = Case::new("serve-row-workers-fit");
+        let output = support::spawn("child", "stacks", fits.root(), &LINE);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("UTF-8");
+        assert_eq!(
+            marks(&out),
+            ["fit 8", "written starting none", "written unhealthy gate"],
+            "{out}"
+        );
+        assert!(out.contains(tod::serve::STARTED), "{out}");
+        assert_eq!(support::status(&fits.layout()), support::gate());
+        fits.finish();
+
+        let case = Case::new("serve-row-workers");
+        let child = support::rerun("child", "stacks", case.root(), &LINE);
+        let limit = format!("ulimit -v {} && exec \"$0\" \"$@\"", STACKS * STACK / 1024);
+        let mut limited = Command::new("/bin/sh");
+        limited
+            .args(["-c", &limit])
+            .arg(child.get_program())
+            .args(child.get_args())
+            .envs(
+                child
+                    .get_envs()
+                    .filter_map(|(name, value)| Some((name, value?))),
+            )
+            .env("RUST_MIN_STACK", STACK.to_string())
+            .current_dir(case.root())
+            .stdin(Stdio::null());
+        let output = support::ran(limited, "stacks");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("UTF-8");
+        let marks = marks(&out);
+        let fit = marks.first().and_then(|mark| mark.strip_prefix("fit "));
+        let fit: usize = fit
+            .and_then(|fit| fit.parse().ok())
+            .expect("the child's count");
+        assert!(fit < 8, "{fit} stacks fit, so a worker is refused: {out}");
+        assert_eq!(
+            marks[1..],
+            [
+                "written starting none",
+                "written unhealthy gate",
+                "written unhealthy listener"
+            ],
+            "{out}"
+        );
+        assert!(!out.contains(tod::serve::STARTED), "{out}");
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
+        case.finish();
     }
 
     #[test]
