@@ -308,10 +308,9 @@ impl Inner {
     }
 
     fn log_length(&self) -> u64 {
-        let main = self.connection.as_ref().and_then(Connection::path);
-        let main = main.filter(|main| !main.is_empty());
-        main.and_then(|main| log_len(main.as_ref()).ok())
-            .unwrap_or(0)
+        let main = self.main.as_deref();
+        let main = main.filter(|main| !main.as_os_str().is_empty());
+        main.and_then(|main| log_len(main).ok()).unwrap_or(0)
     }
 
     fn room(&mut self) -> Result<(), CommitError> {

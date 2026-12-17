@@ -106,6 +106,7 @@ struct Inner {
     fault: Option<Fault>,
     threshold: i64,
     bound: u64,
+    main: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,10 +537,12 @@ impl SqliteStore {
                 return Err(error);
             }
         };
+        let named = connection.path().map(PathBuf::from);
+        let main = main.map(Path::to_owned).or(named);
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
-        Ok(Self::new(connection, clock, meta, schema))
+        Ok(Self::new(connection, clock, meta, schema, main))
     }
 
     /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
@@ -558,6 +561,7 @@ impl SqliteStore {
         clock: HostClock,
         meta: Meta,
         schema: Vec<layout::SchemaRow>,
+        main: Option<PathBuf>,
     ) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -568,6 +572,7 @@ impl SqliteStore {
                 fault: None,
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
+                main,
             }),
             clock,
         }

@@ -69,7 +69,10 @@ file (69231 to 69250): on an adopted connection with `mmap_size` above 0 and no 
 
 **Behind a commit.** `commit` reads the log's length once, by the log's name with no link followed, behind the
 landed answers for a quarantined handle and for an invalid transaction and ahead of the write transaction; a
-connection with no path, an absent entry, or one whose metadata cannot be read counts as 0. Behind a commit that
+connection with no path, an absent entry, or one whose metadata cannot be read counts as 0. The handle keeps the
+store file's path as `open` or `create` made it, bytes that need not be UTF-8, and the connection's path for an
+adopted connection (which `from_connection` admits only as text), since the binding answers no path for a name that
+is not UTF-8; a unit case runs the pass and the bound under such a path. Behind a commit that
 passed, where that length was at least `LONG`, 536,000 bytes, which 1,000 frames of the engine's smallest page
 fill, the handle reads the frame count and the mark with `PRAGMA main.wal_checkpoint(NOOP)`, which copies nothing
 and takes no checkpoint lock of its own; where the index's header needs recovery, the engine takes the write lock

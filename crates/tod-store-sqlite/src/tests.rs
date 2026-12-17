@@ -5256,6 +5256,47 @@ mod directory_sync {
             );
             remove(&dir);
         }
+
+        #[test]
+        fn a_store_under_a_path_that_is_no_utf_8_runs_its_own_passes() {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::PermissionsExt;
+            let name = OsStr::from_bytes(b"no-utf-8-\xff");
+            let mut case = super::super::scratch::Scratch::new(&super::super::unit_parent(), name);
+            let owner = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(case.path(), owner).expect("set 0700");
+            let dir = case.store("store");
+            assert_eq!(dir.to_str(), None, "the store's path is no UTF-8");
+            let store = SqliteStore::create(&dir, clock()).expect("create under the path");
+            assert_eq!(
+                live(&store.raw()).path(),
+                None,
+                "the engine's name reads as no text"
+            );
+            store.raw().threshold = 4;
+            store.commit(one(1)).expect("one large commit");
+            store.commit(put(2)).expect("a commit behind the length");
+            let (held, frames, copied) = reading(live(&store.raw()));
+            assert_eq!(
+                (held, copied),
+                (0, frames),
+                "the pass behind the commit was whole"
+            );
+            let bound = 64 << 10;
+            store.raw().bound = bound;
+            assert!(len(&dir) >= Some(bound), "the log reaches the bound");
+            store.commit(put(3)).expect("a commit at the bound");
+            assert!(
+                len(&dir) < Some(bound),
+                "the pass at the bound emptied the log"
+            );
+            for draw in [2, 3] {
+                assert!(holds(&store, draw), "the handle reads record {draw}");
+            }
+            drop(store);
+            case.remove();
+        }
     }
 }
 
