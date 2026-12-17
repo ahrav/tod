@@ -3353,9 +3353,14 @@ mod directory_sync {
             Ok(handle)
         };
         let sync = |handle: &File| {
-            syncs
-                .borrow_mut()
-                .push((handle.as_raw_fd(), log(&dir).exists(), locked(&dir)));
+            let directory = handle.metadata()?.is_dir();
+            let at = (
+                handle.as_raw_fd(),
+                log(&dir).exists(),
+                locked(&dir),
+                directory,
+            );
+            syncs.borrow_mut().push(at);
             handle.sync_all()
         };
         let store = opened(&dir, adopted, &open, &sync);
@@ -3367,10 +3372,12 @@ mod directory_sync {
             [(canonical, false, fd)],
             "the handle opens before the log"
         );
+        let synced = syncs.into_inner();
+        let entry = synced.first().map_or(-1, |at| at.0);
         assert_eq!(
-            syncs.into_inner(),
-            [(fd, true, true)],
-            "that handle, still open, is synced beside the log"
+            synced,
+            [(entry, true, true, false), (fd, true, true, true)],
+            "the log's empty entry, then that handle, still open, is synced beside the log"
         );
         assert_eq!(store.fault(), None);
         assert!(store.get(&subject(1).key()).expect("get").is_some());
