@@ -36,7 +36,8 @@ lease is the last field of the set-up's opened value, `Opened::lease`, and drops
 caller of the set-up gets it with no line of its own. A lease that another process holds ends the set-up with the
 reason `stores`, as a `data` that does not open does. Through the entry that is a start beside a running command,
 since a second service never reaches the set-up: it writes `starting` and then `unhealthy` with `stores`, ends at
-status 1, opens no store, and the unit's next start takes the root. The set-up never waits for the lease.
+status 1, opens no store, and a start of the unit behind the command's end takes the root. The set-up never waits
+for the lease.
 
 **The four commands.** Behind the parse and ahead of the open of the stores, `main` takes the lease on the command's
 `<root>`, the directory it is given and no directory above it. Held: the command opens no store, prints `tod <word>:
@@ -59,13 +60,20 @@ groups of cases (a second start, two first starts and a command held inside its 
 stands for its holder's life; the order of the last drops rests on the declaration order and on the rustdoc of both
 values, which states it. The loads, the drills and the cases that set a root up twice in one process drop the first
 value before the second set-up, which takes the lease again; one process holds one wired value of a root at a time.
+The cases take their locks in the test process and run one case to a process, as `cargo nextest` runs them; in a
+process that runs cases on threads, a sibling case's child holds a copy of a lock from its fork to its exec.
 At a kill the system closes every descriptor of the process. Linux drops a process's record locks on a file where
 the file's descriptor leaves the process's table, and a lock of this kind at the last release of the open file,
 which for an ending process runs behind the close of all its descriptors (read in the kernel's source at the tag
 `v6.18`: `close_files`, `filp_close` and `filp_flush` for the record locks; `fput_close`, `__fput_deferred` and
 `__fput` for this lock, which an ending task runs as task work; and `exit_files` ahead of `exit_task_work` in
 `do_exit`). So a successor that takes the lease finds no record lock of the dead process on an engine file, and its
-first connection rebuilds the engine's index. The lease rests on the system for this order. No case can hold the
+first connection rebuilds the engine's index. The lease rests on the system for this order, which holds where the
+ending process drops the last reference to the lease's open file, as the service and the binary's commands do. A
+child that the holder forked and that has not yet reached its exec, or another process that holds a reference to
+that open file for an instant, as a read of the holder's `/proc/<pid>/fdinfo` entry does, can drop the last
+reference ahead of the ending process's close of an engine file, and the lock is then released while a record lock
+of the ending process stands. No case can hold the
 order inside a dying process; the cases hold its two halves: a killed holder leaves a lease that the next command
 and the next start take, and a holder that a stop signal holds keeps it.
 
@@ -89,7 +97,8 @@ holds it, keeps the lease, and each start ends so until the command ends, with a
 a root whose stores are sound. A command locks the directory it is given, a root or not: given `var/tod` or a
 spool's directory it meets the lock that stands there, and on a stopped root it holds that lock for the time of its
 refused open. Each lock stands on the directory that its name named when the lock was asked for, and every open that
-follows goes by the name. A person or a program that renames, removes or replaces `var/tod` or the data directory
+follows goes by the name. A person or a program that renames, removes or replaces `var/tod`, the staging directory
+or the data directory
 under a live holder, or between a process's ask and its open, leaves the name on a directory that no process holds:
 a second start then builds beside the first and the first writes its health file by the name, and a command runs on
 stores that the service does not serve. The operator keeps `var`, `var/tod` and the data directory in place while a
@@ -111,7 +120,12 @@ searchable alone; the service's data directory is checked for the owner's three 
 root only. A root that is a link to a directory gives a lease on the target: where another process holds the target,
 a command ends at status 3, and otherwise the stores' open refuses the link as before. Locks of this kind hold on a
 local file system; the first deployment's stores stand on one. The locks say nothing of a process on another host:
-each region's host holds its own stores.
+each region's host holds its own stores. The lease stands on the data directory's inode, so a store directory
+below it that is a mount of another root's store directory shares that other root's stores under a second lease;
+the operator keeps each store directory a plain child of its own data directory. Any process that can open a
+directory for reading can hold its lock. A `var/tod` whose bits give read to a group or to others lets another
+account hold the service's lock, and each start then ends at status 1 with the held line; a command's `<root>`
+that a group or others can read is held so too, and each command there ends at status 3.
 
 **Why the directory, why there, and why two locks.** The lease stands on the data directory itself and on no file of
 its own. A lock file would be one more name that a command creates in every root it is given, `status` among them,

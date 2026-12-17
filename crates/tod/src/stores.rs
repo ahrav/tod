@@ -237,9 +237,12 @@ pub(crate) fn stands(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// `Lock` holds an exclusive advisory lock on one directory until the value drops.
+/// `Lock` holds an exclusive advisory lock on one directory through an open of it. Dropping the value closes this
+/// process's descriptor; the system releases the lock at the last close of that open. A forked child inherits a
+/// descriptor for the same open file description, and the child's descriptor keeps the lock alive until that
+/// descriptor closes.
 #[derive(Debug)]
-#[must_use = "the lock is released when the value drops"]
+#[must_use = "dropping the value closes the lock's descriptor"]
 pub struct Lock {
     _dir: File,
 }
@@ -255,8 +258,8 @@ pub enum Unlocked {
 
 /// `lock` takes an exclusive advisory lock on `dir` and answers `Unlocked::Held` at once where another open of
 /// the directory holds it. The trailing `.` of the opened path requires `dir` to resolve to a directory. The
-/// lock follows the directory's inode across a rename and holds until the `Lock` drops. A `dir` that is a link
-/// to a directory locks the link's target.
+/// lock follows the directory's inode across a rename and lasts until the last descriptor for that open file
+/// description closes. A `dir` that is a link to a directory locks the link's target.
 ///
 /// # Errors
 ///
