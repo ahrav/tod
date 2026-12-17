@@ -233,6 +233,7 @@ impl ScriptedPeer for Peer {
             Some(RunReply::Stepped) => {
                 self.say(Said::Stepped);
                 if std::mem::take(&mut self.stepping) {
+                    (self.answered)();
                     PeerMove::Ask(RunRequest::RequestEffect(effect()))
                 } else {
                     PeerMove::Exit
@@ -606,7 +607,8 @@ fn the_service_as_wired_sends_nothing_for_an_asked_effect() {
     support::append(&case.layout(), &["a"]);
     let wired = support::wired(&case, &clock);
     let plan = Plan::of(Bend::Straight, Then::Finish);
-    let (steps, said) = looped_over(&case.layout(), &clock, wired.opened, &plan, 2);
+    let rounds = RESTART_BOUND as usize + 4;
+    let (steps, said) = looped_over(&case.layout(), &clock, wired.opened, &plan, rounds);
     let (count, held) = (passes(&steps), Held::read(&case, &clock));
     let operation = one(&held);
     let intended = (OperationState::Intended, None, false);
@@ -620,15 +622,51 @@ fn the_service_as_wired_sends_nothing_for_an_asked_effect() {
     let first = [Said::Listed(vec![]), refused("Denied"), refused("Invalid")];
     assert_eq!(said[..3], first, "{said:?}");
     let task = &held.tasks[0];
+    let lines = status(&case, &clock);
     eprintln!(
-        "held: as wired: the run is answered {said:?}; operation rows 1, {:?}; the sink holds {} bytes; \
-         the task {:?} with {} grants and no step; claimed {}, started {}",
+        "held: as wired: the first run is answered {:?}; operation rows 1, {:?}; the sink holds {} bytes; \
+         behind {rounds} lease terms the task stands {:?} with {} grants and no step; claimed {}, \
+         started {}, ended with no step {}; refusals answered {}; status alerts: restarts {}",
+        &said[..3],
         held.operations[0].state,
         held.sink.len(),
         task.state,
         task.grants_since_step,
         count.claimed,
-        count.started
+        count.started,
+        count.gone,
+        said.iter()
+            .filter(|said| matches!(said, Said::Refused(_)))
+            .count(),
+        alerts(&lines, "restarts")
+    );
+    let stood = (task.state, task.grants_since_step);
+    assert_eq!(stood, (TaskState::Running, RESTART_BOUND), "{said:?}");
+    assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+    case.finish();
+}
+
+#[test]
+fn a_cancel_between_the_intent_and_the_send_leaves_the_operation_intended() {
+    let (case, clock) = publishing("serve-held-intended", &["a"]);
+    let plan = Plan {
+        bend: Bend::Straight,
+        then: Then::Stepped,
+        switched: idle(),
+        answered: cancels(&case, &clock),
+    };
+    let (steps, said) = looped(&case, &clock, &plan, 4);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    let operation = one(&held);
+    let intended = (OperationState::Intended, None, false);
+    assert_eq!(held.stands(operation), intended, "{said:?}");
+    assert_eq!(said, [Said::Listed(vec![]), Said::Stepped]);
+    let ended = (held.tasks[0].state, held.handled(), held.sink.len());
+    assert_eq!(ended, (TaskState::Cancelled, 1, 0), "{said:?}");
+    eprintln!(
+        "held: intended: a cancel between the step that stores the intent and the run's send leaves \
+         the operation Intended, the sink at 0 bytes, the event handled; claimed {}, started {}",
+        count.claimed, count.started
     );
     case.finish();
 }
