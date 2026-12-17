@@ -336,7 +336,7 @@ impl Kernel {
 
     /// The store's scope with its store version, `None` where no pause was ever written. A row at the key
     /// whose fields other than `created_at` and `paused_at` differ from [`Scope::store`]'s is `Unavailable`,
-    /// so bind, the mark and `publish_denial` judge the pause from the store's own record shape alone.
+    /// so `claim`, bind, the mark and `publish_denial` judge the pause from the store's own record shape alone.
     pub(crate) fn load_store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
         let loaded = self.load::<Scope>(&Key::Scope(ScopeId::STORE))?;
         if let Some((scope, _)) = &loaded

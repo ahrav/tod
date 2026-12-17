@@ -17,18 +17,19 @@ use tod_core::ports::runner::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, EventStatus,
-    IntakeFailure, Key, Note, NoteId, Operation, OperationId, OperationState, Receipt, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, WaitState,
-    WorkerId,
+    Alert, AlertKind, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId,
+    EffectKind, EventId, EventStatus, FencingToken, IntakeFailure, Key, Note, NoteId, Operation,
+    OperationId, OperationState, Receipt, Scope, ScopeId, Serves, SourceCursor, SourceId, Task,
+    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
-    EffectRequest, HealthState, LEASE_TERM_MS, Lease, SettleOutcome, Settlement, StepEnd,
+    EffectRequest, HealthState, LEASE_TERM_MS, Lease, RESTART_BOUND, SettleOutcome, Settlement,
+    StepEnd,
 };
 use tod_kernel::{
-    CheckStage, DenialKind, EndCause, KernelError, PassKind, RequestKind, RunLimits, Turn, Worker,
-    WorkerPass,
+    CheckStage, DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Turn,
+    Worker, WorkerPass,
 };
 
 #[path = "support/script.rs"]
@@ -611,6 +612,22 @@ fn bump_row(store: InMemoryRecordStore, key: Key) -> impl FnOnce() + Send + 'sta
         let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
         assert_eq!(store.commit(put), Ok(()));
     }
+}
+
+fn claimed_with_a_due_wait(seed: u64, page: u64) -> (Fixture, TaskId, CorrelationId) {
+    let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+    let task = fx.task("due");
+    fx.play(seed, move |_| reader(Key::Task(task)));
+    assert_eq!(fx.did(), PassKind::Claimed);
+    let (row, id, at) = (fx.rig.task(task).0, fx.rig.correlation(), fx.rig.at());
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let wait = Wait::new(id, task, trigger, at, rule, row.scope, row.compartment, at);
+    fx.rig.put(Record::Wait(wait));
+    (fx, task, id)
+}
+
+fn next_draw(fx: &Fixture) -> u128 {
+    fx.own.ports().entropy.next_u128()
 }
 
 mod acceptance {
@@ -2351,6 +2368,491 @@ mod acceptance {
                 (second.state, second.lease_holder.is_some()),
                 (TaskState::Running, true),
                 "the worker claims the second listed task past the half lease"
+            );
+        }
+
+        #[test]
+        fn seeking_passes_claim_behind_a_full_page_at_the_restart_bound() {
+            let name = "seeking_passes_claim_behind_a_full_page_at_the_restart_bound";
+            let mut stream = Stream::new(tod_seed(), name);
+            let page = 64;
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let (at, scope) = (fx.rig.at(), fx.rig.scope);
+            let other = WorkerId::mint(at, fx.rig.draw()).unwrap();
+            let expired = Timestamp::from_millis(START - stream.between(1, 1_000));
+            let task = |fx: &Fixture| {
+                let id = TaskId::mint(at, fx.rig.draw()).unwrap();
+                (
+                    id,
+                    Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at),
+                )
+            };
+            let mut bound = Vec::new();
+            for _ in 0..page {
+                let (id, mut row) = task(&fx);
+                row.state = TaskState::Running;
+                row.lease_holder = Some(other);
+                row.lease_expires_at = Some(expired);
+                row.fencing_token = FencingToken::new(u64::from(RESTART_BOUND)).unwrap();
+                row.grants_since_step = RESTART_BOUND;
+                fx.rig.put(Record::Task(row));
+                bound.push(id);
+            }
+            let (pending, row) = task(&fx);
+            fx.rig.put(Record::Task(row));
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            assert_eq!(
+                PageLimit::MAX.get(),
+                bound.len(),
+                "one page of the largest limit"
+            );
+            assert_eq!(listed, bound, "the tasks at the bound fill the first page");
+            let rows =
+                |fx: &Fixture| -> Vec<_> { bound.iter().map(|&id| fx.rig.task(id)).collect() };
+            let before = rows(&fx);
+            let ids: Vec<NoteId> = before
+                .iter()
+                .map(|(row, _)| {
+                    let alert = Alert::RestartBound {
+                        task: row.id,
+                        onset: row.created_at,
+                        token: row.fencing_token,
+                    };
+                    alert.id().unwrap()
+                })
+                .collect();
+            let mut keys: Vec<Key> = ids.iter().map(|id| Key::Note(*id)).collect();
+            keys.sort();
+            let notes = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Note).unwrap();
+            let text = AlertKind::RestartBound.text().as_bytes().to_vec();
+            let lookups = |fx: &Fixture, from: usize| -> Vec<Key> {
+                let gets = fx.store.gets();
+                let note = |key: &&Key| matches!(key, Key::Note(_));
+                gets[from..].iter().filter(note).cloned().collect()
+            };
+
+            let from = fx.store.gets().len();
+            assert_eq!(
+                fx.did(),
+                PassKind::Idle,
+                "every claim of the first page is refused"
+            );
+            let page_order: Vec<Key> = ids.iter().map(|id| Key::Note(*id)).collect();
+            assert_eq!(
+                lookups(&fx, from),
+                page_order,
+                "one lookup of each stand's note, in the page's order"
+            );
+            let written = notes(&fx);
+            let stored: Vec<Key> = written.iter().map(|row| row.record().key()).collect();
+            assert_eq!(stored, keys, "each refused claim writes its stand's note");
+            let texts = locked(&fx.blobs.puts).clone();
+            assert_eq!(
+                texts,
+                vec![text; bound.len()],
+                "and puts its text, and nothing else"
+            );
+            let from = fx.store.gets().len();
+            assert_eq!(
+                fx.did(),
+                PassKind::Claimed,
+                "the next pass reads behind the page"
+            );
+            assert_eq!(
+                lookups(&fx, from),
+                vec![],
+                "the next pass reads no stand's note"
+            );
+            let claimed = fx.rig.task(pending).0;
+            assert_eq!(
+                (
+                    claimed.state,
+                    claimed.lease_holder.is_some(),
+                    claimed.grants_since_step
+                ),
+                (TaskState::Running, true, 1),
+                "the worker claims the pending task behind the tasks at the bound"
+            );
+            assert_eq!(notes(&fx), written, "the second pass writes no note");
+            assert_eq!(*locked(&fx.blobs.puts), texts, "and puts no blob");
+            assert_eq!(
+                rows(&fx),
+                before,
+                "each row at the bound stands as stored, no cancel"
+            );
+        }
+
+        #[test]
+        fn seeking_passes_claim_behind_a_full_page_whose_last_task_renews_after_its_refusal() {
+            let name =
+                "seeking_passes_claim_behind_a_full_page_whose_last_task_renews_after_its_refusal";
+            claims_behind_a_full_page_whose_last_task_moves(name, Planted::RenewalAfterTheRefusal);
+        }
+
+        #[test]
+        fn seeking_passes_claim_behind_a_full_page_whose_last_task_renews_inside_its_claim() {
+            let name =
+                "seeking_passes_claim_behind_a_full_page_whose_last_task_renews_inside_its_claim";
+            claims_behind_a_full_page_whose_last_task_moves(name, Planted::RenewalInsideTheClaim);
+        }
+
+        #[test]
+        fn seeking_passes_claim_behind_a_full_page_whose_last_task_is_cancelled_in_the_pass() {
+            let name =
+                "seeking_passes_claim_behind_a_full_page_whose_last_task_is_cancelled_in_the_pass";
+            claims_behind_a_full_page_whose_last_task_moves(name, Planted::CancelAfterTheRefusal);
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Planted {
+            RenewalAfterTheRefusal,
+            RenewalInsideTheClaim,
+            CancelAfterTheRefusal,
+        }
+
+        fn claims_behind_a_full_page_whose_last_task_moves(name: &str, planted: Planted) {
+            let mut stream = Stream::new(tod_seed(), name);
+            let page = 64;
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let (at, scope) = (fx.rig.at(), fx.rig.scope);
+            let other = WorkerId::mint(at, fx.rig.draw()).unwrap();
+            let expired = Timestamp::from_millis(START - stream.between(1, 1_000));
+            let token = FencingToken::new(u64::from(RESTART_BOUND)).unwrap();
+            let task = |fx: &Fixture| {
+                let id = TaskId::mint(at, fx.rig.draw()).unwrap();
+                (
+                    id,
+                    Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at),
+                )
+            };
+            let mut bound = Vec::new();
+            for _ in 0..page {
+                let (id, mut row) = task(&fx);
+                row.state = TaskState::Running;
+                row.lease_holder = Some(other);
+                row.lease_expires_at = Some(expired);
+                row.fencing_token = token;
+                row.grants_since_step = RESTART_BOUND;
+                fx.rig.put(Record::Task(row));
+                bound.push(id);
+            }
+            let (pending, row) = task(&fx);
+            fx.rig.put(Record::Task(row));
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            assert_eq!(listed, bound, "the tasks at the bound fill the first page");
+            let last = bound[bound.len() - 1];
+            let stored = fx.rig.task(last).0;
+            let alert = Alert::RestartBound {
+                task: last,
+                onset: stored.created_at,
+                token,
+            };
+            let note = Key::Note(alert.id().unwrap());
+
+            let second = Kernel::new(fx.rig.worker_ports().0, other);
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let log = answers.clone();
+            let cancels = planted == Planted::CancelAfterTheRefusal;
+            let inside = planted == Planted::RenewalInsideTheClaim;
+            let commit = move || {
+                let answer = if cancels {
+                    second.cancel_task(last).map(|()| None)
+                } else {
+                    let lease = Lease::new(last, token, expired);
+                    second.renew(&lease).map(Some)
+                };
+                locked(&log).push(answer);
+            };
+            if inside {
+                fx.store.after_get(Key::Task(last), commit);
+            } else {
+                let (mut commit, refused) = (Some(commit), note.clone());
+                fx.store.record_commits(move |applied| {
+                    let noted = applied.puts().iter().any(|put| put.key() == refused);
+                    if let Some(commit) = commit.take_if(|_| noted) {
+                        commit();
+                    }
+                });
+            }
+            let due = |fx: &Fixture, task| {
+                DueIndex::ClaimableFrom.time_of(&Record::Task(fx.rig.task(task).0))
+            };
+            fx.at(1);
+            assert_eq!(
+                due(&fx, pending),
+                Some(Timestamp::from_millis(fx.now() - 1)),
+                "the store's clock stands one millisecond past the pending task's claimable time"
+            );
+            let read = fx.store.reads(&Key::Task(last));
+            assert_eq!(
+                fx.did(),
+                PassKind::Idle,
+                "every claim of the first page is refused"
+            );
+            assert_eq!(
+                fx.store.reads(&Key::Task(last)) - read,
+                1 + usize::from(inside),
+                "the first pass reads the last task in its claim alone: once, and once more where the renewal conflicts the note's commit"
+            );
+            let renewed = Timestamp::from_millis(fx.now() + LEASE_TERM_MS);
+            let mut moved = stored;
+            let (granted, later) = if cancels {
+                moved.state = TaskState::Cancelled;
+                moved.fencing_token = token.successor().unwrap();
+                (None, None)
+            } else {
+                moved.lease_expires_at = Some(renewed);
+                let lease = Lease::new(last, token, renewed);
+                (
+                    Some(lease),
+                    Some(Timestamp::from_millis(renewed.as_millis() + 1)),
+                )
+            };
+            assert_eq!(
+                *locked(&answers),
+                [Ok(granted)],
+                "the holder's one renewal under the last token, or the one cancel, is granted inside the first pass"
+            );
+            assert_eq!(
+                fx.rig.observer().get(&note).unwrap().is_some(),
+                !inside,
+                "it commits behind the last refusal's note, or ahead of it inside the claim"
+            );
+            assert_eq!(
+                fx.rig.task(last).0,
+                moved,
+                "the renewal moves the last task's expiry past the store's clock, the cancel its state and its token, and nothing else"
+            );
+            assert_eq!(
+                due(&fx, last),
+                later,
+                "the renewed task is claimable one millisecond past its expiry, and the cancelled task at no time"
+            );
+
+            let from = fx.store.gets().len();
+            assert_eq!(
+                fx.did(),
+                PassKind::Claimed,
+                "the next pass reads behind the page's last pair as the page listed it"
+            );
+            let gets = fx.store.gets();
+            let tasks: Vec<&Key> = gets[from..]
+                .iter()
+                .filter(|key| matches!(key, Key::Task(_)))
+                .collect();
+            assert_eq!(
+                tasks,
+                [&Key::Task(pending)],
+                "and claims no task of the first page again"
+            );
+            let claimed = fx.rig.task(pending).0;
+            assert_eq!(
+                (
+                    claimed.state,
+                    claimed.lease_holder.is_some(),
+                    claimed.grants_since_step
+                ),
+                (TaskState::Running, true, 1),
+                "the worker claims the pending task behind the tasks at the bound"
+            );
+        }
+
+        #[test]
+        fn seeking_passes_at_a_page_of_one_claim_behind_each_listing_of_a_task_at_the_bound() {
+            let name =
+                "seeking_passes_at_a_page_of_one_claim_behind_each_listing_of_a_task_at_the_bound";
+            let mut stream = Stream::new(tod_seed(), name);
+            let expired = START - stream.between(1, 1_000);
+            let gap = stream.between(1, 1_000);
+            claims_at_a_page_of_one_behind_a_task_at_the_bound(expired, gap, false);
+            claims_at_a_page_of_one_behind_a_task_at_the_bound(expired, gap, true);
+        }
+
+        /// `Seen` records task and note keys from one worker pass: `reads` tracks the worker's reads and `puts`
+        /// tracks writes from applied commits.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Seen {
+            did: PassKind,
+            reads: Vec<Key>,
+            puts: Vec<Key>,
+        }
+
+        fn pass_seen(fx: &mut Fixture, written: &Mutex<Vec<Key>>) -> Seen {
+            let (gets, commits) = (fx.store.gets().len(), locked(written).len());
+            let did = fx.did();
+            let read = fx.store.gets();
+            let reads = read[gets..]
+                .iter()
+                .filter(|key| matches!(key, Key::Task(_) | Key::Note(_)));
+            Seen {
+                did,
+                reads: reads.cloned().collect(),
+                puts: locked(written)[commits..].to_vec(),
+            }
+        }
+
+        fn claims_at_a_page_of_one_behind_a_task_at_the_bound(
+            expired: u64,
+            gap: u64,
+            late_renewal: bool,
+        ) {
+            let leg = if late_renewal {
+                "behind a late renewal"
+            } else {
+                "with no renewal"
+            };
+            let fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let (at, scope) = (fx.rig.at(), fx.rig.scope);
+            let compartment = CompartmentId::of(scope);
+            let other = WorkerId::mint(at, fx.rig.draw()).unwrap();
+            let token = FencingToken::new(u64::from(RESTART_BOUND)).unwrap();
+            let expired = Timestamp::from_millis(expired);
+            let renewed = Timestamp::from_millis(START + LEASE_TERM_MS);
+            let relisted = Timestamp::from_millis(renewed.as_millis() + 1);
+            let eligible = Timestamp::from_millis(relisted.as_millis() + gap);
+
+            let bound = TaskId::mint(at, fx.rig.draw()).unwrap();
+            let mut row = Task::new(bound, Serves::Goal, scope, compartment, at);
+            row.state = TaskState::Running;
+            row.lease_holder = Some(other);
+            row.lease_expires_at = Some(expired);
+            row.fencing_token = token;
+            row.grants_since_step = RESTART_BOUND;
+            fx.rig.put(Record::Task(row));
+            let pending = TaskId::mint(eligible, fx.rig.draw()).unwrap();
+            let row = Task::new(pending, Serves::Goal, scope, compartment, eligible);
+            fx.rig.put(Record::Task(row));
+            let (stored, unclaimed) = (fx.rig.task(bound), fx.rig.task(pending));
+            let alert = Alert::RestartBound {
+                task: bound,
+                onset: stored.0.created_at,
+                token,
+            };
+            let note = Key::Note(alert.id().unwrap());
+            let due = |fx: &Fixture, task| {
+                DueIndex::ClaimableFrom.time_of(&Record::Task(fx.rig.task(task).0))
+            };
+            assert_eq!(
+                (fx.now(), due(&fx, bound), due(&fx, pending)),
+                (
+                    START,
+                    Some(Timestamp::from_millis(expired.as_millis() + 1)),
+                    Some(eligible)
+                ),
+                "{leg}: at the start the task at the bound is due, and the pending task falls due more than a lease term later"
+            );
+
+            let renewer = Hooked::over(fx.rig.worker_store());
+            let mut ports = fx.rig.worker_ports().0;
+            ports.record_store = renewer.clone();
+            let holder = Kernel::new(ports, other);
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let log = written.clone();
+            fx.store.record_commits(move |applied| {
+                let keys = applied.puts().iter().map(Put::key);
+                locked(&log).extend(keys.filter(|key| matches!(key, Key::Task(_) | Key::Note(_))));
+            });
+            let shared = Arc::new(Mutex::new(fx));
+            let first = {
+                let (shared, written) = (shared.clone(), written.clone());
+                move || {
+                    let mut fx = locked(&shared);
+                    fx.at(eligible.as_millis() + 1 - START);
+                    let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+                    let seen = pass_seen(&mut fx, &written);
+                    (listed, seen, fx.rig.task(bound))
+                }
+            };
+            let (listed, first, refused) = if late_renewal {
+                let slot = Arc::new(Mutex::new(None));
+                let filled = slot.clone();
+                renewer.before_commit(move || *locked(&filled) = Some(first()));
+                let answer = holder.renew(&Lease::new(bound, token, expired));
+                assert_eq!(
+                    (answer, renewer.commit_attempts()),
+                    (Ok(Lease::new(bound, token, renewed)), vec![Ok(())]),
+                    "the holder's one renewal under the last token is granted at its first commit, until one lease term past the clock it read"
+                );
+                let ran = locked(&slot).take();
+                ran.expect("the first pass ran inside the renewal's commit")
+            } else {
+                first()
+            };
+            let mut fx = locked(&shared);
+            assert_eq!(
+                (fx.now(), listed),
+                (eligible.as_millis() + 1, vec![bound, pending]),
+                "{leg}: one millisecond past the pending task's claimable time, the task at the bound is listed ahead of the pending task"
+            );
+            let idle = |puts: Vec<Key>| Seen {
+                did: PassKind::Idle,
+                reads: vec![Key::Task(bound), note.clone()],
+                puts,
+            };
+            assert_eq!(
+                first,
+                idle(vec![note.clone()]),
+                "{leg}: the first pass claims the task at the bound alone, is refused at the stand's note and commits that note and no task row"
+            );
+            assert_eq!(
+                refused, stored,
+                "{leg}: the first refused claim leaves the task's row at its stored version"
+            );
+
+            let mut standing = stored;
+            if late_renewal {
+                standing.0.lease_expires_at = Some(renewed);
+                standing.1 += 1;
+                assert_eq!(
+                    fx.rig.task(bound),
+                    standing,
+                    "the renewal's commit moves the task's expiry, one version on, and nothing else"
+                );
+                assert!(
+                    renewed.as_millis() < fx.now(),
+                    "the store's clock has passed the renewed expiry"
+                );
+                let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+                assert_eq!(
+                    (due(&fx, bound), listed),
+                    (Some(relisted), vec![bound, pending]),
+                    "the renewed task is due again, one millisecond past its expiry and ahead of the pending task"
+                );
+                assert_eq!(
+                    pass_seen(&mut fx, &written),
+                    idle(vec![]),
+                    "the second pass lists the renewed task again: its one claim is refused at the stand's note and commits no task row and no note"
+                );
+            }
+            assert_eq!(
+                (fx.rig.task(bound), fx.rig.task(pending)),
+                (standing.clone(), unclaimed),
+                "{leg}: no refused claim writes a task row, and no pass ahead of the last grants the pending task"
+            );
+            assert_eq!(
+                pass_seen(&mut fx, &written),
+                Seen {
+                    did: PassKind::Claimed,
+                    reads: vec![Key::Task(pending)],
+                    puts: vec![Key::Task(pending)],
+                },
+                "{leg}: the pass behind the last page that lists the task at the bound claims the pending task alone"
+            );
+            let claimed = fx.rig.task(pending).0;
+            assert_eq!(
+                (
+                    claimed.state,
+                    claimed.lease_holder.is_some(),
+                    claimed.grants_since_step
+                ),
+                (TaskState::Running, true, 1),
+                "{leg}: the worker holds the pending task at a count of 1"
+            );
+            let text = AlertKind::RestartBound.text().as_bytes().to_vec();
+            assert_eq!(
+                (fx.rig.task(bound), locked(&fx.blobs.puts).clone()),
+                (standing, vec![text]),
+                "{leg}: the task at the bound stands ungranted, and the walk puts the alert's text once"
             );
         }
 
@@ -4362,6 +4864,197 @@ mod acceptance {
                 "the receipt takes the last version"
             );
             assert_eq!(fx.rig.operation(intent.id).receipt, Some(receipt));
+        }
+
+        #[test]
+        fn settlement_inside_a_waking_read_starts_the_run() {
+            let seed = tod_seed();
+            let name = "settlement_inside_a_waking_read_starts_the_run";
+            let page = Stream::new(seed, name).between(4, 16);
+            fn counted_pass(fx: &mut Fixture) -> (PassKind, [usize; 4]) {
+                let calls = |fx: &Fixture| {
+                    let (gets, pages) = (fx.store.gets().len(), fx.store.page_reads().len());
+                    let puts = locked(&fx.blobs.puts).len();
+                    [gets, pages, fx.store.commit_attempts().len(), puts]
+                };
+                let before = calls(fx);
+                let did = fx.did();
+                let after = calls(fx);
+                (did, std::array::from_fn(|n| after[n] - before[n]))
+            }
+            // Each twin provides baseline call counts for a pass with a fixed wait state.
+            for (task_read, twin_settled, repeat_gets) in [(1, true, 3), (4, false, 5)] {
+                let (mut twin, _, wait) = claimed_with_a_due_wait(seed, page);
+                if twin_settled {
+                    let timed_out = twin.rig.kernel.settle_wait(wait, Settlement::Timeout);
+                    assert_eq!(timed_out, Ok(SettleOutcome::Settled));
+                }
+                let (did, [gets, pages, commits, puts]) = counted_pass(&mut twin);
+                assert_eq!(
+                    did,
+                    PassKind::Started,
+                    "the twin's pass, with no settlement inside it"
+                );
+
+                let (mut fx, task, wait) = claimed_with_a_due_wait(seed, page);
+                let key = Key::Task(task);
+                for _ in 1..task_read {
+                    fx.store.after_get(key.clone(), || {});
+                }
+                let settling = fx.rig.other_worker();
+                fx.store.after_get(key.clone(), move || {
+                    let timed_out = settling.settle_wait(wait, Settlement::Timeout);
+                    assert_eq!(timed_out, Ok(SettleOutcome::Settled));
+                });
+                let (claimed, _) = fx.rig.task(task);
+                let (did, made) = counted_pass(&mut fx);
+                assert_eq!(did, PassKind::Started, "behind read {task_read}");
+                assert_eq!(fx.store.ran().after_get, task_read, "the hook ran");
+                let (row, _) = fx.rig.task(task);
+                assert_eq!((row.state, row.woken), (TaskState::Running, true));
+                assert_eq!(
+                    (row.fencing_token, row.lease_expires_at),
+                    (claimed.fencing_token, claimed.lease_expires_at),
+                    "the task stays under the claim's token and expiry"
+                );
+                assert_eq!(fx.rig.wait(wait).state, WaitState::TimedOut);
+                assert_eq!(fx.submits().len(), 1, "one run is submitted");
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                assert_eq!(
+                    made,
+                    [gets + repeat_gets, pages + 3, commits, puts],
+                    "the twin's port calls and those of one repeat behind read {task_read}"
+                );
+                assert_eq!(
+                    next_draw(&fx),
+                    next_draw(&twin),
+                    "the pass drew its two ids as its twin did, and none for the repeat"
+                );
+            }
+        }
+
+        #[test]
+        fn waking_read_contended_eight_times_ends_the_wake() {
+            let seed = tod_seed();
+            let name = "waking_read_contended_eight_times_ends_the_wake";
+            let page = Stream::new(seed, name).between(4, 16);
+            for (call, reads_ahead, reads_a_call, hooks, ids) in
+                [("wake_context", 0, 2, 16, 0), ("begin_run", 2, 3, 26, 2)]
+            {
+                let claimed = || {
+                    let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                    let task = fx.task("contended");
+                    fx.play(seed, move |_| reader(Key::Task(task)));
+                    assert_eq!(fx.did(), PassKind::Claimed);
+                    (fx, task)
+                };
+                let ((mut fx, task), (twin, _)) = (claimed(), claimed());
+                let key = Key::Task(task);
+                for _ in 0..reads_ahead {
+                    fx.store.after_get(key.clone(), || {});
+                }
+                for _ in 0..8 {
+                    for _ in 2..reads_a_call {
+                        fx.store.after_get(key.clone(), || {});
+                    }
+                    let bump = bump_row(fx.rig.worker_store(), key.clone());
+                    fx.store.after_get(key.clone(), bump);
+                    fx.store.after_get(key.clone(), || {});
+                }
+                let (row, reads) = (fx.rig.row(&key), fx.store.reads(&key));
+                let (attempts, expiry) = (fx.store.commit_attempts().len(), fx.expiry(task));
+                let puts = locked(&fx.blobs.puts).len();
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted), "{call}");
+                assert_eq!(
+                    (fx.store.ran().after_get, fx.store.reads(&key) - reads),
+                    (hooks, hooks),
+                    "each of eight calls of {call} reads the task's row {reads_a_call} times behind \
+                     {reads_ahead} earlier reads, and a hook runs behind each read"
+                );
+                let after = fx.rig.row(&key);
+                assert_eq!(after.record(), row.record(), "the task's row is equal");
+                assert_eq!(after.version(), row.version() + 8, "eight puts moved it");
+                assert_eq!(
+                    fx.store.commit_attempts().len(),
+                    attempts,
+                    "the worker's store saw no commit attempt"
+                );
+                assert_eq!(locked(&fx.blobs.puts).len(), puts, "no blob is put");
+                assert_eq!(fx.submits(), [], "the ended wake submits no run");
+                assert_eq!(*locked(&fx.logged.stops), [], "no stop is called");
+                assert_eq!(fx.expiry(task), expiry, "the end keeps the expiry");
+                for _ in 0..ids {
+                    next_draw(&twin);
+                }
+                assert_eq!(
+                    next_draw(&fx),
+                    next_draw(&twin),
+                    "the ended wake drew {ids} ids behind its claim: the two mints stand between the \
+                     calls of wake_context and begin_run, outside both repeats"
+                );
+                fx.listed_past_expiry(task);
+                fx.start();
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+            }
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("unread");
+            fx.play(seed, move |_| reader(Key::Task(task)));
+            assert_eq!(fx.did(), PassKind::Claimed);
+            let key = Key::Task(task);
+            fx.store.after_get(key.clone(), || {});
+            let (store, lease_read) = (fx.store.clone(), key.clone());
+            fx.store.after_get(key.clone(), move || {
+                store.fail_get_of(lease_read, PortErrorKind::Unavailable);
+            });
+            let (before, reads) = (snapshot(fx.rig.observer()), fx.store.reads(&key));
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted));
+            assert_eq!(
+                (fx.store.ran().read_faults, fx.store.reads(&key) - reads),
+                (1, 3),
+                "begin_run's failed lease read, its first read of the task's row, ends the wake at that call"
+            );
+            assert_eq!(fx.submits(), [], "the ended wake submits no run");
+            assert_eq!(
+                snapshot(fx.rig.observer()),
+                before,
+                "the end writes nothing"
+            );
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("held");
+            let killed = Hooked::over(fx.rig.worker_store());
+            let handle = fx.rig.destination.sharing("earlier", vec![]);
+            let earlier = kernel_of(&fx.rig, killed.clone(), handle);
+            let lease = earlier.claim(task).unwrap();
+            let kind = EffectKind::new("held").unwrap();
+            let request = EffectRequest::new(kind, tracker(), b"held".to_vec());
+            let held = earlier.request_effect(&lease, request).unwrap();
+            let records = killed.records();
+            records.kill_after(records.commits() + 1);
+            assert_eq!(
+                earlier.dispatch(&lease, held),
+                Err(KernelError::Unavailable)
+            );
+            fx.play(seed, move |_| reader(Key::Task(task)));
+            fx.at(lease.expires_at.as_millis() + 1 - START);
+            assert_eq!(fx.did(), PassKind::Claimed);
+            for _ in 0..8 {
+                fx.store
+                    .before_commit(bump_operations(fx.rig.worker_store()));
+            }
+            let attempts = fx.store.commit_attempts().len();
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted));
+            assert_eq!(
+                (
+                    fx.store.ran().before_commit,
+                    fx.store.commit_attempts().len() - attempts
+                ),
+                (8, 8),
+                "reconcile_task's outcome commit conflicts eight times, and the pass calls it once"
+            );
+            assert_eq!(fx.rig.operation(held).state, OperationState::Dispatched);
+            assert_eq!(fx.submits(), [], "the ended wake submits no run");
         }
 
         /// The store's clock moves by `step` ms ahead of the pass.

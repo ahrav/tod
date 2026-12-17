@@ -745,12 +745,12 @@ fn nested_dispatch(seed: u64, refuse: bool) -> Nested {
     }
 }
 
-/// At seed 35 a failed read ends slot 1's dispatch of the marked operation inside slot 0's dispatch. At seed 6
+/// At seed 35 a failed read ends slot 1's dispatch of the marked operation inside slot 0's dispatch. At seed 17
 /// slot 1's dispatch reaches its own mark of that operation inside slot 0's dispatch, and the mark's commit
 /// fails before it applies.
 #[test]
 fn a_dispatch_that_commits_nothing_inside_the_marking_dispatch_leaves_no_attempt_open() {
-    for (seed, refuse) in [(35, false), (6, true)] {
+    for (seed, refuse) in [(35, false), (17, true)] {
         let run = nested_dispatch(seed, refuse);
         let line = run.report.line();
         assert!(run.inside, "seed {seed}: slot 1 nested: {line}");
@@ -856,7 +856,7 @@ fn a_completion_pushed_inside_a_registration_counts_a_racing_push_while_its_wait
 fn a_lost_registration_reply_still_counts_the_durable_wait() {
     use crate::roles::waits::witness::ROW_5_REGISTER;
     use crate::scenarios::waits::{I3, I3_SHAPE};
-    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 362, oracle);
+    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 278, oracle);
     let (on, off) = (run(Oracle::On), run(Oracle::Off));
     passed(&on);
     passed(&off);
