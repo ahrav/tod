@@ -10,6 +10,9 @@ mod model_path;
 #[path = "verb_cost/waking_reads.rs"]
 mod waking_reads;
 
+#[path = "verb_cost/sweep_reads.rs"]
+mod sweep_reads;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
