@@ -66,7 +66,7 @@ fn unit_parent() -> PathBuf {
 }
 
 /// Each case's own directory holds one store directory, `store`, which `remove` takes.
-fn fresh(name: &str) -> PathBuf {
+fn fresh(name: &(impl AsRef<std::ffi::OsStr> + ?Sized)) -> PathBuf {
     let mut case = scratch::Scratch::new(&unit_parent(), name);
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let store = case.store("store");
@@ -3723,7 +3723,7 @@ mod directory_sync {
             }
         }
 
-        fn read_live(path: &Path) -> Vec<u8> {
+        pub(super) fn read_live(path: &Path) -> Vec<u8> {
             let child = Command::new("cat")
                 .arg(path)
                 .output()
@@ -3736,7 +3736,7 @@ mod directory_sync {
             child.stdout
         }
 
-        fn read_log(dir: &Path, cut: u64) -> Vec<u8> {
+        pub(super) fn read_log(dir: &Path, cut: u64) -> Vec<u8> {
             let mut tail = Vec::new();
             match File::open(log(dir)) {
                 Ok(file) => file
@@ -3790,26 +3790,32 @@ mod directory_sync {
             dir
         }
 
-        pub(super) fn image(dir: &Path, cut: u64) -> (PathBuf, Result<SqliteStore, OpenError>) {
-            let copy = fresh("image");
+        pub(super) fn write_image(name: &str, files: &[(String, Vec<u8>)]) -> PathBuf {
+            let copy = fresh(name);
             DirBuilder::new()
                 .mode(0o700)
                 .create(&copy)
                 .expect("make the image's directory");
-            let tail = read_log(dir, cut);
-            let main = read_live(&dir.join(FILE_NAME));
-            for (name, bytes) in [
-                (FILE_NAME.to_owned(), main),
-                (format!("{FILE_NAME}-wal"), tail),
-            ] {
+            for (file, bytes) in files {
                 OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(copy.join(name))
-                    .and_then(|mut file| file.write_all(&bytes))
+                    .open(copy.join(file))
+                    .and_then(|mut written| written.write_all(bytes))
                     .expect("write the image's file");
             }
+            copy
+        }
+
+        pub(super) fn image(dir: &Path, cut: u64) -> (PathBuf, Result<SqliteStore, OpenError>) {
+            let tail = read_log(dir, cut);
+            let main = read_live(&dir.join(FILE_NAME));
+            let files = [
+                (FILE_NAME.to_owned(), main),
+                (format!("{FILE_NAME}-wal"), tail),
+            ];
+            let copy = write_image("image", &files);
             let opened = SqliteStore::open(&copy, clock());
             (copy, opened)
         }
@@ -4565,12 +4571,22 @@ mod directory_sync {
             let dir = logged_store("late-interrupt-sync");
             let mut connection = connect(&dir);
             let wal = log(&dir);
-            let emptied = move || fs::metadata(&wal).is_ok_and(|found| found.len() == 0);
+            let fired = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&fired);
+            let emptied = move || {
+                let interrupt = fs::metadata(&wal).is_ok_and(|found| found.len() == 0);
+                counted.fetch_add(usize::from(interrupt), Ordering::SeqCst);
+                interrupt
+            };
             connection
                 .progress_handler(1, Some(emptied))
                 .expect("install the progress handler");
             let syncs = Syncs::new(&dir, true);
             let answer = body(&dir, Some(connection), &syncs).map(drop);
+            assert!(
+                fired.load(Ordering::SeqCst) > 0,
+                "the handler interrupted the call behind the truncation"
+            );
             let failed = OpenError::Failed {
                 step: SYNC,
                 class: ErrorClass::Io,
@@ -4649,7 +4665,7 @@ mod directory_sync {
             })
         }
 
-        fn behind_the_end(dir: &Path) -> Connection {
+        pub(super) fn behind_the_end(dir: &Path) -> Connection {
             let behind = connect(dir);
             behind.execute_batch("BEGIN").expect("begin the reader");
             first_read(&behind);
@@ -4710,6 +4726,66 @@ mod directory_sync {
             );
             drop(store);
             remove(&dir);
+        }
+
+        /// `refusing` denies the first compilation matching `name`: either a `busy_timeout` read or a
+        /// `wal_checkpoint`. It records every `busy_timeout` and `wal_checkpoint` compilation in order.
+        pub(super) fn refusing(
+            connection: &mut Connection,
+            name: &'static str,
+        ) -> Arc<Mutex<Vec<String>>> {
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&order);
+            let mut denied = false;
+            let hook = move |context: AuthContext<'_>| match context.action {
+                AuthAction::Pragma {
+                    pragma_name: found @ ("busy_timeout" | "wal_checkpoint"),
+                    pragma_value,
+                } => {
+                    seen.lock().expect("the order").push(found.to_owned());
+                    let read = found == "wal_checkpoint" || pragma_value.is_none();
+                    let refuse = found == name && read && !denied;
+                    denied |= refuse;
+                    if refuse {
+                        Authorization::Deny
+                    } else {
+                        Authorization::Allow
+                    }
+                }
+                _ => Authorization::Allow,
+            };
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            order
+        }
+
+        #[test]
+        fn a_refused_read_of_the_timeout_or_statement_refuses_the_step_and_keeps_the_bytes() {
+            let legs: [(&str, &[&str]); 2] = [
+                ("busy_timeout", &["busy_timeout"]),
+                (
+                    "wal_checkpoint",
+                    &["busy_timeout", "wal_checkpoint", "busy_timeout"],
+                ),
+            ];
+            for (name, runs) in legs {
+                let dir = logged_store("refused-step");
+                let mut connection = connect(&dir);
+                let order = refusing(&mut connection, name);
+                let before = bytes(&dir);
+                let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+                let refused = OpenError::Failed {
+                    step: EMPTY,
+                    class: ErrorClass::Other,
+                    code: SQLITE_AUTH,
+                };
+                assert_eq!(answer, Err(refused), "the refusal; denied: {name}");
+                let order = order.lock().expect("the order").clone();
+                assert_eq!(order, runs, "the reads and the runs; denied: {name}");
+                assert_eq!(bytes(&dir), before, "the file and the log; denied: {name}");
+                remove(&dir);
+            }
         }
 
         #[test]
@@ -4854,16 +4930,13 @@ mod directory_sync {
     }
 
     mod a_handle_runs_every_checkpoint_itself {
-        use std::fs::{DirBuilder, OpenOptions};
-        use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         use std::path::{Path, PathBuf};
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::Duration;
 
         use rusqlite::Connection;
-        use rusqlite::ffi::SQLITE_AUTH;
+        use rusqlite::ffi::{SQLITE_AUTH, SQLITE_INTERRUPT};
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use tod_core::ports::record_store::{
             CommitError, Expect, Record, RecordStore, Transaction, Versioned,
@@ -4874,8 +4947,11 @@ mod directory_sync {
 
         use super::super::{clock, connect, fresh, live, remove};
         use super::closed_store;
-        use super::open_empties_the_log::{busy, bytes, first_read, holds, image, len, put, zero};
-        use crate::{ErrorClass, FILE_NAME, Phase, SqliteStore};
+        use super::open_empties_the_log::{
+            behind_the_end, busy, bytes, holds, image, len, put, read_live, read_log, refusing,
+            write_image, zero,
+        };
+        use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
 
         fn large(draw: u128) -> Record {
             let at = Timestamp::from_millis(1_700_000_000_000);
@@ -4899,13 +4975,6 @@ mod directory_sync {
             let read =
                 connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
             read.expect("the NOOP reading")
-        }
-
-        fn reader(dir: &Path) -> Connection {
-            let reader = connect(dir);
-            reader.execute_batch("BEGIN").expect("begin the reader");
-            first_read(&reader);
-            reader
         }
 
         /// `power_loss` creates a standalone store image by replaying `log` onto `main` from frame index `mark`
@@ -4932,19 +5001,7 @@ mod directory_sync {
                 file[at..at + page].copy_from_slice(&frame[24..]);
             }
             file.resize(word(&frames[last][4..8]).expect("a page count") * page, 0);
-            let copy = fresh("power-loss");
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&copy)
-                .expect("make the image's directory");
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(copy.join(FILE_NAME))
-                .and_then(|mut written| written.write_all(&file))
-                .expect("write the image's store file");
-            copy
+            write_image("power-loss", &[(FILE_NAME.to_owned(), file)])
         }
 
         fn one(draw: u128) -> Transaction {
@@ -4985,7 +5042,7 @@ mod directory_sync {
             );
             drop(created);
             assert_eq!(len(&dir), None, "a clean close removes the log");
-            let (clean, _) = bytes(&dir);
+            let clean = read_live(&dir.join(FILE_NAME));
             let store = SqliteStore::open(&dir, clock()).expect("open");
             assert_eq!(setting(&store, "wal_autocheckpoint"), 0, "open's handle");
             store.commit(one(1)).expect("commit record 1");
@@ -5003,11 +5060,11 @@ mod directory_sync {
             );
             assert_eq!(copied, 0, "below the threshold no pass ran");
             assert_eq!(
-                bytes(&dir).0,
+                read_live(&dir.join(FILE_NAME)),
                 clean,
                 "below the threshold the file keeps its bytes"
             );
-            let peer = reader(&dir);
+            let peer = behind_the_end(&dir);
             let mut draws: Vec<u128> = vec![1, 2, 3];
             while reading(&third).1 < 1_000 {
                 let draw = draws.len() as u128 + 1;
@@ -5020,7 +5077,11 @@ mod directory_sync {
                 "no interrupt stands behind the held-back pass"
             );
             assert_eq!(reading(&third).2, 0, "the held-back pass marked no frame");
-            assert_eq!(bytes(&dir).0, clean, "the store file keeps its bytes");
+            assert_eq!(
+                read_live(&dir.join(FILE_NAME)),
+                clean,
+                "the store file keeps its bytes"
+            );
             assert_eq!(
                 setting(&store, "busy_timeout"),
                 5_000,
@@ -5029,7 +5090,7 @@ mod directory_sync {
             let draw = draws.len() as u128 + 1;
             assert_eq!(store.commit(one(draw)), Ok(()), "the next commit");
             draws.push(draw);
-            let (_, saved) = bytes(&dir);
+            let saved = read_log(&dir, u64::MAX);
             let (_, count, mark) = reading(&third);
             peer.execute_batch("COMMIT").expect("end the reader");
             store.commit(put(99)).expect("commit once more");
@@ -5050,11 +5111,22 @@ mod directory_sync {
             }
             let early = usize::try_from(early).expect("the reader's mark");
             let control = power_loss(&clean, &saved, early, count);
-            let stored = Ok(Some(Versioned::new(large(1), 1)));
-            let lost = SqliteStore::open(&control, clock()).map_or(true, |image| {
-                image.get(&large(1).key()).map_err(|e| e.kind()) != stored
-            });
-            assert!(lost, "an image behind the reader's mark loses record 1");
+            let stored = Some(Versioned::new(large(1), 1));
+            match SqliteStore::open(&control, clock()) {
+                Err(OpenError::Damaged { .. }) => {}
+                Ok(opened) => {
+                    assert_eq!(opened.fault(), None, "the control opens with no fault");
+                    match opened.get(&large(1).key()) {
+                        Ok(read) => assert_ne!(read, stored, "the control loses record 1"),
+                        Err(error) => {
+                            let class = opened.fault().map(|fault| fault.class());
+                            let damage = Some(ErrorClass::Corrupt);
+                            assert_eq!(class, damage, "the control's read meets damage: {error}");
+                        }
+                    }
+                }
+                Err(error) => panic!("the control refuses with no damage: {error}"),
+            }
             drop((image, store, peer, third));
             remove(&control);
             remove(&copy);
@@ -5096,6 +5168,12 @@ mod directory_sync {
                     Err(CommitError::Unavailable),
                     "the next commit; {leg}"
                 );
+                let faulted = (now_main, now_logged);
+                assert_eq!(
+                    bytes(&dir),
+                    faulted,
+                    "the refused commit wrote nothing; {leg}"
+                );
                 assert_eq!(refusals.load(Ordering::SeqCst), 1, "one denied run; {leg}");
                 let kept = |handle: &SqliteStore, read: &str| {
                     let first = handle.get(&large(1).key()).map_err(|error| error.kind());
@@ -5110,10 +5188,9 @@ mod directory_sync {
                 let (copy, opened) = image(&dir, u64::MAX);
                 kept(&opened.expect("the image opens"), "the image");
                 remove(&copy);
-                let before = bytes(&dir);
                 drop(store);
                 let after = bytes(&dir);
-                assert_eq!(after, before, "the drop keeps the file and the log; {leg}");
+                assert_eq!(after, faulted, "the drop keeps the file and the log; {leg}");
                 assert_eq!(
                     refusals.load(Ordering::SeqCst),
                     1,
@@ -5132,7 +5209,7 @@ mod directory_sync {
             let dir = closed_store("held-step");
             let peer = SqliteStore::open(&dir, clock()).expect("the peer opens");
             peer.commit(put(2)).expect("the peer's first commit");
-            let behind = reader(&dir);
+            let behind = behind_the_end(&dir);
             peer.commit(put(3)).expect("the peer's second commit");
             let peer_reading = || reading(live(&peer.raw()));
             let (held, frames, copied) = peer_reading();
@@ -5163,7 +5240,7 @@ mod directory_sync {
             let zeroed = live(&store.raw()).busy_timeout(Duration::ZERO);
             zeroed.expect("a zero busy timeout");
             store.commit(put(2)).expect("the first commit into the log");
-            let behind = reader(&dir);
+            let behind = behind_the_end(&dir);
             let peer = connect(&dir);
             let mut acknowledged = vec![1, 2];
             let mut draw = 3;
@@ -5248,7 +5325,9 @@ mod directory_sync {
                 Err(CommitError::Unavailable),
                 "the next commit"
             );
+            assert_eq!(bytes(&dir), before, "the next commit wrote nothing");
             drop(store);
+            assert_eq!(bytes(&dir), before, "the drop keeps the file and the log");
             assert_eq!(
                 refusals.load(Ordering::SeqCst),
                 1,
@@ -5257,16 +5336,31 @@ mod directory_sync {
             remove(&dir);
         }
 
+        fn passes(store: &SqliteStore, dir: &Path, draw: u128, leg: &str) {
+            store.raw().threshold = 4;
+            store.commit(one(draw)).expect("one large commit");
+            store
+                .commit(put(draw + 1))
+                .expect("a commit behind the length");
+            let (held, frames, copied) = reading(live(&store.raw()));
+            let whole = (held, copied) == (0, frames) && frames > 0;
+            assert!(whole, "the pass behind the commit was whole; {leg}");
+            let bound = 64 << 10;
+            store.raw().bound = bound;
+            assert!(len(dir) >= Some(bound), "the log reaches the bound; {leg}");
+            store.commit(put(draw + 2)).expect("a commit at the bound");
+            let shorter = len(dir) < Some(bound);
+            assert!(shorter, "the pass at the bound emptied the log; {leg}");
+            for draw in [draw + 1, draw + 2] {
+                assert!(holds(store, draw), "the handle reads record {draw}; {leg}");
+            }
+        }
+
         #[test]
         fn a_store_under_a_path_that_is_no_utf_8_runs_its_own_passes() {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
-            use std::os::unix::fs::PermissionsExt;
-            let name = OsStr::from_bytes(b"no-utf-8-\xff");
-            let mut case = super::super::scratch::Scratch::new(&super::super::unit_parent(), name);
-            let owner = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(case.path(), owner).expect("set 0700");
-            let dir = case.store("store");
+            let dir = fresh(OsStr::from_bytes(b"no-utf-8-\xff"));
             assert_eq!(dir.to_str(), None, "the store's path is no UTF-8");
             let store = SqliteStore::create(&dir, clock()).expect("create under the path");
             assert_eq!(
@@ -5274,28 +5368,114 @@ mod directory_sync {
                 None,
                 "the engine's name reads as no text"
             );
-            store.raw().threshold = 4;
-            store.commit(one(1)).expect("one large commit");
-            store.commit(put(2)).expect("a commit behind the length");
-            let (held, frames, copied) = reading(live(&store.raw()));
-            assert_eq!(
-                (held, copied),
-                (0, frames),
-                "the pass behind the commit was whole"
-            );
-            let bound = 64 << 10;
-            store.raw().bound = bound;
-            assert!(len(&dir) >= Some(bound), "the log reaches the bound");
-            store.commit(put(3)).expect("a commit at the bound");
-            assert!(
-                len(&dir) < Some(bound),
-                "the pass at the bound emptied the log"
-            );
-            for draw in [2, 3] {
-                assert!(holds(&store, draw), "the handle reads record {draw}");
-            }
+            passes(&store, &dir, 1, "create");
             drop(store);
-            case.remove();
+            let store = SqliteStore::open(&dir, clock()).expect("open under the path");
+            assert_eq!(live(&store.raw()).path(), None, "open's engine name");
+            passes(&store, &dir, 4, "open");
+            drop(store);
+            remove(&dir);
+
+            let dir = closed_store("adopted-passes");
+            let connection = connect(&dir);
+            let off = connection.pragma_update(None, "wal_autocheckpoint", 0);
+            off.expect("turn the caller's automatic checkpoint off");
+            let store = SqliteStore::from_connection(connection, clock()).expect("adopt");
+            passes(&store, &dir, 10, "adopted");
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
+        fn the_pass_behind_a_commit_runs_at_the_threshold_on_frames_that_no_pass_copied() {
+            let dir = closed_store("gate");
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            store.commit(one(1)).expect("one large commit");
+            assert!(len(&dir) >= Some(536_000), "the log reaches the length");
+            let (_, frames, copied) = reading(live(&store.raw()));
+            assert_eq!(copied, 0, "below the threshold no pass ran");
+            let empty = || store.commit(Transaction::new());
+            store.raw().threshold = frames + 1;
+            assert_eq!(empty(), Ok(()), "an empty commit below the threshold");
+            let below = reading(live(&store.raw()));
+            assert_eq!(below, (0, frames, 0), "below the threshold no pass ran");
+            store.raw().threshold = frames;
+            assert_eq!(empty(), Ok(()), "an empty commit at the threshold");
+            let at = reading(live(&store.raw()));
+            assert_eq!(
+                at,
+                (0, frames, frames),
+                "at the threshold the pass is whole"
+            );
+            let refusals = deny(&store, "FULL");
+            assert_eq!(empty(), Ok(()), "an empty commit beside a copied log");
+            let ran = refusals.load(Ordering::SeqCst);
+            assert_eq!(ran, 0, "no pass runs on a log that a pass copied");
+            assert_eq!(store.fault(), None, "the gate quarantines nothing");
+            drop(store);
+            remove(&dir);
+        }
+
+        fn interrupting(store: &SqliteStore, mode: &'static str) {
+            let armed = Arc::new(AtomicBool::new(false));
+            let arm = Arc::clone(&armed);
+            let hook = move |context: AuthContext<'_>| {
+                if let AuthAction::Pragma {
+                    pragma_name: "wal_checkpoint",
+                    pragma_value: Some(value),
+                } = context.action
+                    && value == mode
+                {
+                    arm.store(true, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            };
+            let mut inner = store.raw();
+            let connection = inner.connection.as_mut().expect("a live connection");
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let fire = move || armed.swap(false, Ordering::SeqCst);
+            connection
+                .progress_handler(1, Some(fire))
+                .expect("install the progress handler");
+        }
+
+        #[test]
+        fn a_failed_read_behind_a_commit_quarantines_and_an_interrupted_pass_is_held() {
+            let quarantined = |code| Some((Phase::Checkpoint, ErrorClass::Other, code));
+            let legs = [
+                ("busy_timeout", quarantined(SQLITE_AUTH)),
+                ("NOOP", quarantined(SQLITE_INTERRUPT)),
+                ("FULL", None),
+            ];
+            for (leg, fault) in legs {
+                let dir = closed_store("failed-read");
+                let store = SqliteStore::open(&dir, clock()).expect("open");
+                store.raw().threshold = 4;
+                store.commit(one(1)).expect("one large commit");
+                assert!(
+                    len(&dir) >= Some(536_000),
+                    "the log reaches the length; {leg}"
+                );
+                if leg == "busy_timeout" {
+                    let mut inner = store.raw();
+                    let connection = inner.connection.as_mut().expect("a live connection");
+                    refusing(connection, "busy_timeout");
+                } else {
+                    interrupting(&store, leg);
+                }
+                let answer = store.commit(put(2));
+                let expected = fault.map_or(Ok(()), |_| Err(CommitError::Unavailable));
+                assert_eq!(answer, expected, "the commit; {leg}");
+                let found = store
+                    .fault()
+                    .map(|fault| (fault.phase(), fault.class(), fault.code()));
+                assert_eq!(found, fault, "the fault; {leg}");
+                assert!(holds(&store, 2), "the commit's record reads; {leg}");
+                drop(store);
+                remove(&dir);
+            }
         }
     }
 }
