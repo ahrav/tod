@@ -682,6 +682,14 @@ fn a_verb_costs_alike_after_ten_times_the_rows_outside_its_answer() {
 }
 
 const WAKES: usize = 257;
+/// `PASS[i]` labels the kernel operation measured by `wakes[wake][i]`.
+const PASS: [&str; 5] = [
+    "claim",
+    "reconcile_task",
+    "wake_context",
+    "jobs",
+    "begin_run",
+];
 /// A checkpoint line of a wait that timed out holds 47 bytes: the kind word, the id's 32 digits, the state's
 /// name, two spaces and a line feed.
 const LINE: u64 = 4 + 32 + 8 + 3;
@@ -704,17 +712,23 @@ fn each_wake_lists_every_wait_its_task_settled() {
     let mut wakes = Vec::with_capacity(WAKES);
     for wake in 0..WAKES {
         let lease = kernel.claim(task).expect("claim");
+        let claimed = meter.take();
         kernel.reconcile_task(task).expect("reconcile_task");
+        let reconciled = meter.take();
         let context = kernel.wake_context(task).expect("wake_context");
+        let read = meter.take();
         assert_eq!(
             context.waits.len(),
             wake,
             "wake {wake} lists each settled wait"
         );
+        let jobs = kernel.jobs(task).expect("jobs");
+        assert!(jobs.is_empty(), "wake {wake} finds each job settled");
+        let listed = meter.take();
         let draw = 1_000 + wake as u128;
         let run = RunId::mint(at(LATE), draw).expect("an id time inside the id range");
         kernel.begin_run(&lease, run, &[]).expect("begin_run");
-        wakes.push(meter.take());
+        wakes.push([claimed, reconciled, read, listed, meter.take()]);
         let deadline = now.load(Ordering::Relaxed) + 1_000;
         let wait = wait_at(draw, deadline);
         let id = wait.correlation_id;
@@ -731,26 +745,43 @@ fn each_wake_lists_every_wait_its_task_settled() {
         meter.take();
     }
 
-    let first = wakes[0];
-    for (wake, cost) in wakes.iter().enumerate() {
+    let sum = |costs: &[Cost3]| Cost3 {
+        calls: costs.iter().map(|cost| cost.calls).sum(),
+        steps: costs.iter().map(|cost| cost.steps).sum(),
+        bytes: costs.iter().map(|cost| cost.bytes).sum(),
+    };
+    let passes: Vec<Cost3> = wakes.iter().map(|wake| sum(wake)).collect();
+    for (wake, (pass, verbs)) in passes.iter().zip(&wakes).enumerate() {
         if wake % 64 == 0 {
             println!(
                 "verb_cost: wake {wake}: calls {}, steps {}, checkpoint bytes {}",
-                cost.calls, cost.steps, cost.bytes
+                pass.calls, pass.steps, pass.bytes
             );
+            for (verb, cost) in PASS.iter().zip(verbs) {
+                println!(
+                    "verb_cost: wake {wake}: {verb}: calls {}, steps {}",
+                    cost.calls, cost.steps
+                );
+            }
         }
         let lines = wake.max(1) as u64;
-        assert_eq!(cost.bytes, LINE * lines, "the checkpoint of wake {wake}");
+        assert_eq!(pass.bytes, LINE * lines, "the checkpoint of wake {wake}");
     }
-    let last = wakes[WAKES - 1];
+    let (first, last) = (passes[0], passes[WAKES - 1]);
     assert!(last.steps > first.steps + SLACK, "the last wake reads more");
-    let total = |part: fn(&Cost3) -> u64| wakes.iter().map(part).sum::<u64>();
+    let whole = sum(&passes);
     println!(
         "verb_cost: {WAKES} wakes: calls {}, steps {}, checkpoint bytes {}",
-        total(|cost| cost.calls),
-        total(|cost| cost.steps),
-        total(|cost| cost.bytes)
+        whole.calls, whole.steps, whole.bytes
     );
+    for (nth, verb) in PASS.iter().enumerate() {
+        let of_verb: Vec<Cost3> = wakes.iter().map(|wake| wake[nth]).collect();
+        let cost = sum(&of_verb);
+        println!(
+            "verb_cost: {WAKES} wakes: {verb}: calls {}, steps {}",
+            cost.calls, cost.steps
+        );
+    }
     println!(
         "verb_cost: {WAKES} wakes at the first wake's cost: calls {}, steps {}, checkpoint bytes {}",
         first.calls * WAKES as u64,
