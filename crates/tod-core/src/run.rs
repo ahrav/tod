@@ -5,6 +5,7 @@
 //! its enum. The host binds the lease, the token, the task and the run from the run it supervises, so a request
 //! carries the call's own values alone.
 
+use postcard::ser_flavors::Flavor;
 use serde::{Deserialize, Serialize};
 
 use crate::ports::model_access::ModelRecovery;
@@ -125,6 +126,37 @@ pub enum RunReply {
     },
 }
 
+impl RunReply {
+    /// `true` where the reply's `postcard` form, the body of its frame, is at most `MAX_FRAME_BODY_LEN` bytes.
+    /// `fits_one_frame` returns `false` if serialization fails.
+    #[must_use]
+    pub fn fits_one_frame(&self) -> bool {
+        postcard::serialize_with_flavor(self, FrameRoom(MAX_FRAME_BODY_LEN)).is_ok()
+    }
+}
+
+/// `FrameRoom` tracks the remaining frame-body capacity and rejects an entire write if its length exceeds that
+/// capacity.
+struct FrameRoom(usize);
+
+impl Flavor for FrameRoom {
+    type Output = ();
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        let left = self.0.checked_sub(bytes.len());
+        self.0 = left.ok_or(postcard::Error::SerializeBufferFull)?;
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<()> {
+        Ok(())
+    }
+}
+
 /// Why the host refused a request. A refusal is a tag that holds no text, so a run learns the class of the
 /// refusal and its retry rule from the tag; `Recover` adds the recovery that the model path named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +175,9 @@ pub enum RunRefusal {
     Quiet,
     /// The wake context's rows would pass `MAX_FRAME_BODY_LEN` bytes. Only a wake context takes this tag. The
     /// run pages the keys of those rows by `RunRequest::RowKeys`.
+    /// The relay's `context` also answers this tag where the wake context's rows fit and
+    /// `RunReply::fits_one_frame` returns `false`: the encoded reply exceeds `MAX_FRAME_BODY_LEN` bytes or
+    /// serialization fails.
     TooLarge,
     /// Every refusal that no other tag names.
     Invalid,
@@ -186,8 +221,8 @@ mod record_form {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS, RECORD_REPLY_ENVELOPE_LEN,
-        RunRefusal, RunReply, RunRequest, kind_of, render_tool_result,
+        Flavor, FrameRoom, MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS,
+        RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply, RunRequest, kind_of, render_tool_result,
     };
     use crate::ports::model_access::ModelRecovery;
     use crate::ports::record_store::{Record, RecordKind};
@@ -813,5 +848,59 @@ mod tests {
         let bytes = postcard::to_allocvec(&longest).expect("a string encodes");
         let question = postcard::from_bytes::<Question>(&bytes).expect("the longest text decodes");
         assert_eq!(question.text.as_str().len(), Statement::MAX_LEN);
+    }
+
+    #[test]
+    fn a_reply_fits_one_frame_up_to_the_encoded_bound() {
+        let model = |len: usize| RunReply::Model(vec![0; len]);
+        let context = |len: usize| {
+            let versions = vec![GoalVersion::INITIAL; len];
+            RunReply::WakeContext(WakeContext::new(task(), versions, vec![], vec![], vec![]))
+        };
+        let pending = |len: usize| {
+            let versions = vec![GoalVersion::INITIAL; len];
+            let event = |draw| EventId::mint(at(5), draw).expect("a time inside the id range");
+            let events = (0..64).map(event).collect();
+            RunReply::WakeContext(WakeContext::new(task(), versions, vec![], vec![], events))
+        };
+        let replies: [(&str, &dyn Fn(usize) -> RunReply); 3] = [
+            ("a model reply", &model),
+            ("a wake context", &context),
+            ("a wake context with pending events", &pending),
+        ];
+        for (name, reply_of) in replies {
+            let encoded = |len: usize| {
+                let reply = reply_of(len);
+                let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+                (reply, bytes.len())
+            };
+            let envelope = encoded(MAX_FRAME_BODY_LEN).1 - MAX_FRAME_BODY_LEN;
+            let payload = MAX_FRAME_BODY_LEN - envelope;
+            let ends = [
+                (payload, MAX_FRAME_BODY_LEN, true),
+                (payload + 1, MAX_FRAME_BODY_LEN + 1, false),
+            ];
+            for (len, want, fits) in ends {
+                let (reply, bytes) = encoded(len);
+                assert_eq!(bytes, want, "the encoder's bytes of {name} of {len}");
+                assert_eq!(
+                    reply.fits_one_frame(),
+                    fits,
+                    "{bytes} encoded bytes of {name}"
+                );
+            }
+        }
+        let mut later = task();
+        later.schema_version = SchemaVersion::new(2).expect("a version");
+        let refused = RunReply::Record(Record::Task(later));
+        assert!(
+            !refused.fits_one_frame(),
+            "a reply that fails to encode fits no frame"
+        );
+        let mut room = FrameRoom(3);
+        assert_eq!(room.try_extend(&[0; 2]), Ok(()));
+        assert!(room.try_extend(&[0; 2]).is_err(), "a write past the room");
+        assert_eq!(room.try_push(0), Ok(()));
+        assert!(room.try_push(0).is_err(), "a byte past the room");
     }
 }
