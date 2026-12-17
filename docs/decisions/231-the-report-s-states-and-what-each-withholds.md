@@ -62,7 +62,8 @@ outcomes of the five arms; no state is kept on a case, on a set or from one repo
   passes lies inside that version's interval at every seed. An absent interval counts as inside under D11, and
   at one attempt a case a split's intervals exist for 1 to 1,000,000 replayable cases (`interval::MOST_RUNS`),
   so a split with more replayable cases is marked and has no row; the count is over replayable cases, and the
-  set stays valid.
+  set stays valid. The report bounds each split's interval and holds no budget for the whole set, and the
+  admission of a set by a whole-set budget is the first ticket of the package's next cycle.
 - **The reading by precedence (F4).** A split's reading is the first that applies: `no-controlled-comparison`
   where the change is none or several; `not-usable` where the split is marked; `differs` where the two
   versions' intervals share no point, by `interval::differ`; `not-different` otherwise. The reading is never
