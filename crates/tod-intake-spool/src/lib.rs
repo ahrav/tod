@@ -73,6 +73,8 @@ const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
+const EMPTY: &str = "empty the spool's log";
+const LOG_SYNC: &str = "sync the spool's log";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -437,13 +439,17 @@ impl IntakeSpool {
                     return Err(answer);
                 }
                 match check_quiescent(&path) {
-                    Ok(base) if exclusive => {
+                    Ok((base, _)) if exclusive => {
+                        let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
+                        let owed = if stood { Owed::Stood } else { Owed::Made };
                         let kept = kept(&connect, &path)?;
-                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated);
+                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);
                     }
-                    Ok(base) => {
+                    Ok((base, log)) => {
                         if let Some(kept) = joined(&connect, &path)? {
-                            return Self::adopt(kept, &path, Some(live), Some(base), sync);
+                            let owed = if log == 0 { Owed::Nothing } else { Owed::Bytes };
+                            let live = Some(live);
+                            return Self::admit(kept, &path, live, Some(base), sync, true, owed);
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
                     }
@@ -481,7 +487,7 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
-        Self::admit(connection, path, live, expected, sync, true)
+        Self::admit(connection, path, live, expected, sync, true, Owed::Nothing)
     }
 
     fn admit(
@@ -491,9 +497,10 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         share: bool,
+        owed: Owed,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
-        let connection = LiveConnection {
+        let mut connection = LiveConnection {
             db: connection,
             live,
         };
@@ -539,10 +546,16 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
+            empty_log(&mut connection.db, path, owed, sync)?;
             if share {
                 let started = std::time::Instant::now();
                 until(|| started.elapsed(), || live.try_lock_shared())?;
             }
+        } else if !matches!(owed, Owed::Nothing) {
+            return Err(OpenError::Failed {
+                step: LIVE,
+                code: 0,
+            });
         }
         connection
             .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
@@ -1019,6 +1032,13 @@ enum Checkpoint {
     Failed(rusqlite::Error),
 }
 
+enum Owed {
+    Nothing,
+    Made,
+    Bytes,
+    Stood,
+}
+
 fn checkpoint(
     connection: &mut Connection,
     sql: &str,
@@ -1052,6 +1072,44 @@ fn checkpoint(
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
     let millis: i64 = connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
     Ok(Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
+}
+
+fn empty_log(
+    connection: &mut Connection,
+    path: &Path,
+    owed: Owed,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+) -> Result<(), OpenError> {
+    use std::os::unix::fs::FileExt;
+    let (absent, stood) = match owed {
+        Owed::Nothing => return Ok(()),
+        Owed::Made => (true, false),
+        Owed::Bytes => (false, false),
+        Owed::Stood => (false, true),
+    };
+    let name = sidecar(path, "-wal");
+    match (optional_metadata(&name)?, absent) {
+        (Some(log), _) if log.is_file() && !has_second_link(&log) => {}
+        (None, true) => return Ok(()),
+        _ => return Err(OpenError::Failed { step: LOG, code: 0 }),
+    }
+    let log = File::open(&name).map_err(OpenError::io(LOG_SYNC))?;
+    if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
+        match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
+            Ok(Checkpoint::Complete) => {}
+            Ok(Checkpoint::Held) => {
+                return Err(OpenError::Failed {
+                    step: EMPTY,
+                    code: 5,
+                });
+            }
+            Ok(Checkpoint::Failed(error)) => return Err(OpenError::engine(EMPTY)(error)),
+            Err(error) => return Err(OpenError::engine(TIMEOUT)(error)),
+        }
+    } else if !stood {
+        return Ok(());
+    }
+    sync(&log).map_err(OpenError::io(LOG_SYNC))
 }
 
 fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {
@@ -1303,7 +1361,7 @@ fn joined(
 
 /// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
 /// lock that another SQLite client holds on the file answers the engine's busy code at once.
-fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
+fn check_quiescent(path: &Path) -> Result<(i64, u64), OpenError> {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
 
@@ -1349,7 +1407,7 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         fits(&connection, path, length, log)?;
         connection
     };
-    check(&connection)
+    check(&connection).map(|base| (base, log))
 }
 
 /// `fits` enforces the size limits before the connection's first read. It returns `Failed` at `CHECK` with

@@ -7,6 +7,8 @@ mod level_1;
 mod quarantine;
 #[path = "acceptance/raise.rs"]
 mod raise;
+#[path = "acceptance/recovered.rs"]
+mod recovered;
 #[path = "acceptance/restart.rs"]
 mod restart;
 mod scratch;
@@ -446,6 +448,13 @@ mod acceptance {
             #[test]
             fn kills_at_three_sites() {
                 crate::raise::case();
+            }
+        }
+
+        mod open_rests_on_a_killed_writer_s_log {
+            #[test]
+            fn kills_the_writer() {
+                crate::recovered::case();
             }
         }
     }
