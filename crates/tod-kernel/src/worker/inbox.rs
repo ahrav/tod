@@ -65,14 +65,20 @@ impl Worker {
         let Ok(now) = self.kernel.now() else {
             return;
         };
-        if self.walk_after.is_none() && now < self.walk_from {
-            return;
+        let rest =
+            |end: Timestamp| now.as_millis().saturating_sub(end.as_millis()) < WALK_PERIOD_MS;
+        let resting = self.walk_ended.is_some_and(rest);
+        if self.walk_after.is_none() {
+            if resting {
+                return;
+            }
+            let through = now.as_millis().saturating_add(SANDBOX_TERM_MS);
+            self.walk_through = Timestamp::from_millis(through);
         }
         let page = self.limits.page;
-        let through = Timestamp::from_millis(now.as_millis().saturating_add(SANDBOX_TERM_MS));
         let index = DueIndex::OpenWaitDeadline;
         let after = self.walk_after.as_ref();
-        let Ok(rows) = rows_due(&self.kernel, index, through, after, page) else {
+        let Ok(rows) = rows_due(&self.kernel, index, self.walk_through, after, page) else {
             return;
         };
         let last = rows.len() < page.get();
@@ -85,8 +91,7 @@ impl Worker {
         }
         if last {
             self.walk_after = None;
-            let next = now.as_millis().saturating_add(WALK_PERIOD_MS);
-            self.walk_from = Timestamp::from_millis(next);
+            self.walk_ended = Some(now);
         }
     }
 

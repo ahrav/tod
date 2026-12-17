@@ -191,51 +191,62 @@ impl Kernel {
         })
     }
 
-    pub(crate) fn serve_gone(&self, lease: &Lease, jobs: &[JobReport]) -> Result<(), KernelError> {
-        let gone = jobs.iter().filter(|job| job.presence == Presence::Gone);
-        for report in gone {
-            self.serve_call(report, || self.cancel_call(lease, report.job))?;
+    pub(crate) fn serve_gone(
+        &self,
+        lease: &Lease,
+        owner: &Task,
+        jobs: &[JobReport],
+    ) -> Result<bool, KernelError> {
+        let mut gone = false;
+        for report in jobs {
+            gone |= self.serve_call(owner, report, || self.cancel_call(lease, report.job))?;
         }
-        Ok(())
+        Ok(gone)
     }
 
     pub(crate) fn serve_parked(&self, wait: &Wait) -> Result<(), KernelError> {
         let parked = self.load::<Task>(&Key::Task(wait.task))?;
-        if !parked.is_some_and(|(task, _)| task.state == TaskState::Waiting) {
+        let Some((owner, _)) = parked.filter(|(task, _)| task.state == TaskState::Waiting) else {
             return Ok(());
-        }
-        match self.job_report(wait)? {
-            Some(report) if report.presence == Presence::Gone => {
-                self.serve_call(&report, || self.cancel_parked(report.job))
-            }
-            _ => Ok(()),
-        }
+        };
+        let Some(report) = self.job_report(wait)? else {
+            return Ok(());
+        };
+        self.serve_call(&owner, &report, || self.cancel_parked(report.job))
+            .map(drop)
     }
 
     fn serve_call(
         &self,
+        owner: &Task,
         report: &JobReport,
         cancel: impl FnOnce() -> Result<(), KernelError>,
-    ) -> Result<(), KernelError> {
+    ) -> Result<bool, KernelError> {
+        if report.presence != Presence::Gone {
+            return Ok(false);
+        }
         let open = self.load::<Wait>(&Key::Wait(report.job))?;
-        let Some((wait, _)) = open.filter(|(wait, _)| wait.state == WaitState::Open) else {
-            return Ok(());
+        let stands = (WaitState::Open, owner.id, owner.compartment);
+        let placed = |(wait, _): &(Wait, u64)| (wait.state, wait.task, wait.compartment) == stands;
+        let Some((wait, _)) = open.filter(placed) else {
+            return Ok(true);
         };
         let held = self.ports.compute.held(wait.task).map_err(unavailable)?;
-        let Some(live) = held.into_iter().find(|live| live.until == wait.deadline) else {
+        let limit = held.into_iter().filter(|live| live.until == wait.deadline);
+        let Some(live) = limit.max_by_key(|live| live.instance) else {
             if self.completion_of(&wait, Reach::ToEnd)?.is_none() {
                 cancel()?;
             }
-            return Ok(());
+            return Ok(true);
         };
-        if live.until <= self.now()? {
-            return Ok(());
-        }
         let stored = self.ports.blob_store.get(wait.compartment, &report.command);
-        if let Some(bytes) = stored.map_err(unavailable)? {
+        let Some(bytes) = stored.map_err(unavailable)? else {
+            return Ok(true);
+        };
+        if live.until > self.now()? {
             let _ = self.ports.sandbox.submit(live.instance, report.job, &bytes);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
@@ -319,7 +330,8 @@ impl Kernel {
         let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
             return Ok(None);
         };
-        let Some((note, _)) = self.load::<Note>(&Key::Note(id))? else {
+        let note = self.load::<Note>(&Key::Note(id))?;
+        let Some((note, _)) = note.filter(|(note, _)| note.compartment == wait.compartment) else {
             return Ok(None);
         };
         let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));

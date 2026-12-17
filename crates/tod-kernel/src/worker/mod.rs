@@ -12,7 +12,6 @@ use std::sync::Arc;
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
-use tod_core::ports::sandbox::Presence;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CorrelationId, Cost, Key, RunId, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WorkerId,
@@ -161,7 +160,8 @@ pub struct Worker {
     /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
     kept: VecDeque<TaskId>,
     walk_after: Option<(Timestamp, Key)>,
-    walk_from: Timestamp,
+    walk_through: Timestamp,
+    walk_ended: Option<Timestamp>,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
@@ -211,7 +211,8 @@ impl Worker {
             claim_after: None,
             kept: VecDeque::new(),
             walk_after: None,
-            walk_from: Timestamp::from_millis(0),
+            walk_through: Timestamp::from_millis(0),
+            walk_ended: None,
             limits,
             model: None,
             phase: Phase::Seeking,
@@ -409,12 +410,11 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        self.repeated(|| self.kernel.wake_context(lease.task))?;
+        let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
-        if jobs.iter().any(|job| job.presence == Presence::Gone) {
-            self.kernel.serve_gone(lease, &jobs)?;
+        if self.kernel.serve_gone(lease, &wake.task, &jobs)? {
             jobs = self.kernel.jobs(lease.task)?;
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
