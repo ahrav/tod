@@ -234,13 +234,6 @@ impl Child {
         self.join(site);
     }
 
-    /// `feed` writes `input` to the child's standard input and keeps the pipe open.
-    pub fn feed(&mut self, input: &[u8]) {
-        let stdin = self.process.stdin.as_mut().expect("the child's input");
-        stdin.write_all(input).expect("write the child's input");
-        stdin.flush().expect("flush the child's input");
-    }
-
     /// `finish` closes the child's standard input and requires that the child then exits with status 0.
     pub fn finish(mut self, site: &str) {
         drop(self.process.stdin.take());
