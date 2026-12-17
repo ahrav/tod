@@ -1,7 +1,7 @@
 # The service's entry takes the listener's key and settles on the gate while unwired
 Area: Service
 
-This entry ends seven sentences of two files of the area, each on the point it names; every other line of those
+This entry ends ten sentences of three files of the area, each on the point it names; every other line of those
 files stands.
 
 `216-the-service-s-entry-is-library-code-of-the-package-tod.md` reads "Its entry and its wiring,
@@ -23,6 +23,16 @@ thread of its own". From this change the thread takes the line behind the settle
 listener's workers, and the line reads `tod serve: started on <address>:<port>`, the listener's bound address.
 If the system refuses the announcement thread, the entry records `unhealthy` with reason `listener`, joins
 the workers, and returns status 1 without entering the service loop.
+
+`216-a-clean-service-exit-confirms-the-start-line.md` reads "The service starts the output thread before publishing
+`healthy`", "A thread creation error therefore cannot leave a healthy service with no writer" and "Only a successful
+health-file write releases the output thread". From this change the entry spawns that thread behind the settled write
+and the start of the listener's workers, and a refused thread ends the start `unhealthy` with the reason `listener` at
+status 1 before the loop runs, so the loop runs only beside a writer thread that the system started. A wired start
+publishes `healthy` ahead of the spawn, and a refused spawn then replaces it with `unhealthy` and `listener`; no head
+builds a wired gate before PR4. The file's exit rule holds for every start that reaches the loop, the `gate` start
+among them: when the loop returns 0, the entry waits up to 100 milliseconds for the writer's flush receipt and
+returns 1 if the receipt is absent.
 
 `216-the-limits-of-the-service-and-its-loop.md` reads "a failed spool handle after the start leaves the file
 `healthy` until a restart", "so the file stays `healthy` while nothing commits" and "the loop commits nothing and

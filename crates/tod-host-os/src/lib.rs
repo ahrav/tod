@@ -55,9 +55,11 @@ impl fmt::Debug for OsClock {
 /// Milliseconds since the Unix epoch: 0 before the epoch, `u64::MAX` past its range.
 #[must_use]
 pub fn system_millis() -> Timestamp {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    epoch_millis(SystemTime::now())
+}
+
+fn epoch_millis(time: SystemTime) -> Timestamp {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     Timestamp::from_millis(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -117,11 +119,28 @@ impl Entropy for OsEntropy {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Weak};
+    use std::time::{Duration, UNIX_EPOCH};
 
     use tod_core::ports::clock::Clock;
     use tod_core::records::Timestamp;
 
-    use super::OsClock;
+    use super::{OsClock, epoch_millis};
+
+    #[test]
+    fn epoch_readings_convert_to_whole_milliseconds() {
+        for (time, millis) in [
+            (UNIX_EPOCH + Duration::from_micros(10_999), 10),
+            (UNIX_EPOCH + Duration::from_millis(9), 9),
+            (UNIX_EPOCH, 0),
+            (UNIX_EPOCH - Duration::from_millis(1), 0),
+        ] {
+            assert_eq!(epoch_millis(time).as_millis(), millis);
+        }
+        let overflow = Duration::from_millis(u64::MAX) + Duration::from_millis(1);
+        if let Some(time) = UNIX_EPOCH.checked_add(overflow) {
+            assert_eq!(epoch_millis(time).as_millis(), u64::MAX);
+        }
+    }
 
     #[test]
     fn the_source_runs_outside_the_lock_and_the_greatest_reading_wins() {

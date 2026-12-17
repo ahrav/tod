@@ -616,6 +616,7 @@ dependencies = [
  "tod-kernel",
  "tod-listener-https",
  "tod-runner-child",
+ "tod-sim",
  "tod-store-sqlite",
 ]
 

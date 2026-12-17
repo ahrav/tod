@@ -52,9 +52,6 @@ pub struct Stepper {
 }
 
 impl Stepper {
-    /// The caller supplies `worker` in its initial seeking state, built over `ports`. `Stepper` must read the
-    /// scope row from the same record store that `worker` claims from.
-    ///
     /// # Errors
     ///
     /// The error of `Worker::new`.

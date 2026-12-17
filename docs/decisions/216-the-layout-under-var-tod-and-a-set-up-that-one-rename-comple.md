@@ -3,8 +3,9 @@ Area: Service
 
 Every path the service writes stands under `var/tod` of the root: `var/tod/health.json`, a file of mode 0600, its
 temporary name `var/tod/health.json.new`, and `var/tod/data/`, a directory of mode 0700 that holds `records/`,
-`blobs/`, `spool/` and `sink.jsonl`. `Layout::new` is the one constructor of the layout, so each path is a child of
-one `var/tod`. `Layout::make` makes `var` and then `var/tod` one at a time, each spelled as an absolute path from
+`blobs/`, `spool/` and `sink.jsonl`. `Layout::new` resolves the root to an absolute path once and returns an I/O
+error if it cannot. Later changes to the working directory leave every path in the layout unchanged.
+`Layout::make` makes `var` and then `var/tod` one at a time, each spelled as an absolute path from
 the working directory without following a link, each with mode 0700 where it is absent, and reads each with no
 link followed: a link, an entry that is no directory, a directory of another user and a directory that a group or
 others can write are refused, so a link at `var` that moves the tree elsewhere is refused too. A directory of the

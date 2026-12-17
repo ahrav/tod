@@ -19,7 +19,6 @@ use tod_core::records::{
 /// other keys for the same task and operation.
 const ENCODING: u8 = 1;
 
-/// The role text of a task's host run, the `run` of every entry the verbs write for that task.
 const HOST_RUN: &str = "host-run";
 
 /// Verbs store at most one entry per role for each pair of a task and an operation. A role's text is an input

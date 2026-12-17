@@ -5642,6 +5642,46 @@ fn a_first_entry_holds_the_scope_and_the_compartment_of_its_event() {
     assert_eq!(first.cause, Cause::By(Key::Event(event)));
 }
 
+/// With the same seed and arrival, `control` reproduces the task id and the first trace-entry key that
+/// `rig.kernel.bind(event)` tries first. Planting only the trace entry isolates the conflict to that key.
+#[test]
+fn a_creating_bind_over_a_filled_first_entry_key_conflicts_once_and_commits_under_a_new_task_id() {
+    let control = Rig::new();
+    let event = control.take_in(arrival("filled"));
+    let candidate = control.kernel.bind(event).unwrap().expect("a new task");
+    let filled = control.entry(candidate, "bind", &[]);
+    let key = Key::TraceEntry(filled.id);
+
+    let (rig, store) = Rig::over(NoScan::over);
+    let taken = rig.take_in(arrival("filled"));
+    assert_eq!(taken, event, "both rigs mint one event id");
+    rig.put(Record::TraceEntry(filled.clone()));
+    let planted = rig.row(&key);
+    let absent = rig.observer().get(&Key::Task(candidate));
+    assert_eq!(absent, Ok(None), "the candidate task is not stored");
+    let before = store.commit_attempts().len();
+    let bound = rig.kernel.bind(event);
+    let attempts = store.commit_attempts().split_off(before);
+    let rule = "one conflict on the filled key, then one applied commit";
+    let conflict = Err(CommitError::Conflict(key.clone()));
+    assert_eq!(attempts, [conflict, Ok(())], "{rule}");
+    let task = bound.unwrap().expect("a new task");
+    assert_ne!(task, candidate, "the second pass mints another task id");
+    let absent = rig.observer().get(&Key::Task(candidate));
+    assert_eq!(absent, Ok(None), "the conflicting pass stores no task");
+    assert_eq!(rig.row(&key), planted, "the filled key keeps its row");
+    assert_eq!(rig.event(event).task, Some(task), "the event's binding");
+    let first = rig.entry(task, "bind", &[]);
+    assert_ne!(first.id, filled.id, "the new task's first entry key");
+    let cause = Cause::By(Key::Event(event));
+    assert_eq!(first.cause, cause, "the first entry cites the event");
+    let stored = rig.trace_entries().len();
+    assert_eq!(
+        stored, 2,
+        "the planted entry and the new task's first entry"
+    );
+}
+
 #[test]
 fn a_model_request_over_a_verb_s_entries_needs_the_blob_of_no_bytes() {
     let rig = Rig::new();

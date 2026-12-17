@@ -38,7 +38,7 @@ fn child() {
     };
     let dir = std::env::current_dir().expect("the child's working directory");
     let clock = StoreClock::at(START);
-    let layout = tod::serve::layout::Layout::new(&dir);
+    let layout = tod::serve::layout::Layout::new(&dir).expect("the case root resolves");
     let mut wait = support::done_at_first_wait();
     let (root, stops) = match role.as_str() {
         "panic" => (
@@ -94,6 +94,21 @@ fn child() {
                 Stop::Stepped(_) if !stepped.swap(true, std::sync::atomic::Ordering::SeqCst) => {
                     println!("@stepped {}", support::status(&read).0);
                 }
+                _ => {}
+            });
+            (dir.clone(), stops)
+        }
+        "unpublished" => {
+            let live = layout.health().to_path_buf();
+            let stops = support::stops(move |stop| match stop {
+                Stop::Written(status) => {
+                    println!("@written {}", status.word());
+                    if status == Status::Unhealthy(tod::serve::health::Reason::Gate) {
+                        std::fs::remove_file(&live).expect("the live file is removed");
+                        std::fs::create_dir(&live).expect("a directory at the live name");
+                    }
+                }
+                Stop::Stepped(_) => println!("@stepped"),
                 _ => {}
             });
             (dir.clone(), stops)
@@ -163,6 +178,28 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
+        "blob fault" => {
+            let at = clock.clone();
+            let mut armed = false;
+            wait = Box::new(move |_| {
+                if armed {
+                    return Woke::Done;
+                }
+                assert_eq!(support::status(&layout), support::gate());
+                let records = support::open_records(&layout, &at);
+                let scope = support::registered(&records);
+                let file = layout.data().join("blobs").join(format!("{scope}.db"));
+                let connection = rusqlite::Connection::open(file).expect("the compartment opens");
+                connection.execute_batch(
+                    "CREATE TRIGGER refuse_put BEFORE INSERT ON blob BEGIN SELECT RAISE(ABORT, 'refused test put'); END;",
+                ).expect("the next blob write is refused inside its transaction");
+                support::append(&layout, &["fault"]);
+                armed = true;
+                eprintln!("@blob write armed");
+                Woke::Again
+            });
+            (dir.clone(), support::no_stops())
+        }
         _ => (dir.clone(), support::no_stops()),
     };
     let tls = support::read_tls();
@@ -171,7 +208,6 @@ fn child() {
     if role == "stacks" {
         println!("@released {}", fitting());
     }
-    drop(std::io::stdout().lock());
     std::process::exit(i32::from(status));
 }
 
@@ -216,9 +252,11 @@ fn guarded() {
         _ => Ok(()),
     }
     .expect("the stream takes the flood");
-    loop {
-        std::thread::park();
+    if role == "park" {
+        eprintln!("@park");
     }
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
+        .expect("the parent closes its input");
 }
 
 mod sv_02_args_refused_line {
@@ -365,8 +403,14 @@ mod sv_02_args_refused_line {
             "the bind defaults to loopback"
         );
         assert_eq!((parsed.port(), parsed.region().as_str()), (8, "r"));
-        for bind in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.2"] {
-            let words = [&reordered[..], &["--bind", bind]].concat();
+        let admitted = [
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+            std::net::Ipv4Addr::new(172, 16, 0, 1),
+            std::net::Ipv4Addr::new(192, 168, 1, 1),
+            std::net::Ipv4Addr::new(127, 0, 0, 2),
+        ];
+        for bind in admitted.map(|address| address.to_string()) {
+            let words = [&reordered[..], &["--bind", bind.as_str()]].concat();
             let parsed = tod::serve::args::parse(support::words(&words)).expect("a private bind");
             assert_eq!(parsed.bind().to_string(), bind);
         }
@@ -400,6 +444,9 @@ mod sv_02_args_refused_line {
         let address = support::started(started[0]).expect("the start line's address");
         let line = format!("{} {address}\n", tod::serve::STARTED);
         assert_eq!(out.matches(&line).count(), 1, "the line's exact end: {out}");
+        let announced: Vec<&str> = out.lines().filter(|line| line.contains("serve")).collect();
+        let whole = format!("test child ... {} {address}", tod::serve::STARTED);
+        assert_eq!(announced, [whole.as_str()], "the start line alone: {out}");
         let streams = [output.stdout, output.stderr].concat();
         let found = |bytes: &[u8]| {
             bytes
@@ -490,7 +537,7 @@ mod sv_02_args_refused_line {
     }
 
     fn secret_reads(text: &str) -> Vec<&str> {
-        let calls = [".secret()", "::secret("];
+        let calls = [".secret()", "::secret"];
         let read = |line: &&str| calls.iter().any(|call| line.contains(call));
         text.lines().filter(read).collect()
     }
@@ -523,6 +570,8 @@ mod sv_02_args_refused_line {
         let planted = "fn f(args: &Args) { read(args.secret()); }\n#[cfg(test)]\nmod tests {\n    fn g(args: &Args) { args.secret(); }\n}\nfn h(args: &Args) { Args::secret(args); }\n";
         let kept = outside_tests(planted);
         assert_eq!(secret_reads(&kept).len(), 2, "{kept}");
+        let valued = "fn f(args: Option<&Args>) { let _ = args.and_then(Args::secret); }\nfn g() { let read = Args::secret; }\n";
+        assert_eq!(secret_reads(valued).len(), 2, "{valued}");
     }
 }
 
@@ -785,6 +834,12 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let out = String::from_utf8_lossy(&output.stdout);
         assert!(!out.contains(tod::serve::STARTED), "{out}");
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores")),
+            "the child's last line"
+        );
         case.finish();
     }
 }
@@ -859,7 +914,38 @@ mod sv_10_one_scope_one_cursor_one_commit {
             registration(&support::open_records(&case.layout(), &clock)),
             support::listing(&blobs),
         );
-        wire();
+        let scope = support::registered(&support::open_records(&case.layout(), &clock));
+        let (log, end) = (format!("{scope}.db-wal"), case.root().join("watch-end"));
+        let opens = |events: &[support::watch::Event]| {
+            let of_log = events
+                .iter()
+                .filter(|(_, bits, name)| bits & support::watch::OPEN != 0 && *name == log);
+            of_log.count()
+        };
+        let read = || {
+            let store = tod_blob_fs::FsBlobStore::open(&blobs).expect("the blob store opens");
+            let empty = tod_core::records::ContentHash::of(&[]);
+            let found = tod_core::ports::blob_store::BlobStore::get(
+                &store,
+                CompartmentId::of(scope),
+                &empty,
+            );
+            assert_eq!(found, Ok(Some(Vec::new())), "the control reads the blob");
+        };
+        let watched = [blobs.clone()];
+        let (_, one_read) = support::watch::during(&end, &watched, support::watch::OPEN, read);
+        let (_, reopen) = support::watch::during(&end, &watched, support::watch::OPEN, wire);
+        if cfg!(target_os = "linux") {
+            assert!(
+                opens(&one_read) > 0,
+                "the control opens the log: {one_read:?}"
+            );
+        }
+        assert_eq!(
+            opens(&reopen),
+            opens(&one_read),
+            "a start over a standing data opens the compartment's log as one read does: {reopen:?}"
+        );
         let second = (
             registration(&support::open_records(&case.layout(), &clock)),
             support::listing(&blobs),
@@ -1073,8 +1159,74 @@ mod sv_16_the_peer_asks_twice {
         ] {
             assert_eq!(records.scan(kind).expect("a scan").len(), 0, "{kind:?}");
         }
+        let held: Vec<usize> = support::versioned(&records).iter().map(Vec::len).collect();
+        let expected = RecordKind::ALL.map(|kind| match kind {
+            RecordKind::Scope | RecordKind::SourceCursor => 1,
+            RecordKind::Event | RecordKind::Task => 3,
+            RecordKind::TraceEntry => 6,
+            _ => 0,
+        });
+        assert_eq!(
+            held, expected,
+            "the rows of each kind, two trace rows a run"
+        );
         drop(records);
         case.finish();
+    }
+
+    #[test]
+    fn one_finishing_step_handles_zero_one_or_many_events_bound_to_one_task() {
+        use tod_core::ports::record_store::{Expect, Record, Transaction};
+        use tod_core::records::{EventStatus, TaskState};
+
+        for names in [&[][..], &["a"][..], &["a", "b", "c"][..]] {
+            let case = Case::new("serve-one-task");
+            let clock = StoreClock::at(START);
+            let layout = case.layout();
+            assert_eq!(start(&case), 0);
+            let records = support::open_records(&layout, &clock);
+            let scope = support::registered(&records);
+            let at = Timestamp::from_millis(START);
+            let id = TaskId::mint(at, 9).expect("a task id");
+            let task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+            records
+                .commit(Transaction::new().put(Record::Task(task), Expect::Absent))
+                .expect("one pending task");
+            support::pause(&layout, &clock);
+            let spool =
+                tod_intake_spool::IntakeSpool::open(&layout.data().join(tod::serve::layout::SPOOL))
+                    .expect("the case's spool");
+            for name in names {
+                spool
+                    .append(&support::source(), &support::arrival(name).with_task(id))
+                    .expect("an arrival bound to the task");
+            }
+            drop(spool);
+            assert_eq!(start(&case), 0);
+            let mut expected = support::events(&records);
+            assert_eq!(expected.len(), names.len());
+            for event in &mut expected {
+                assert_eq!((event.task, event.status), (Some(id), EventStatus::Pending));
+                event.status = EventStatus::Handled;
+            }
+
+            support::resume(&layout, &clock);
+            let log = Log::default();
+            let host = support::host(&clock, support::done_at_first_wait(), log.stops());
+            assert_eq!(
+                tod::serve::entry(support::line(), case.root(), host, support::tls()),
+                0
+            );
+            assert_eq!(log.steps().iter().filter(|s| finished(s)).count(), 1);
+            let tasks = support::tasks(&records);
+            assert!(
+                matches!(&tasks[..], [task] if task.id == id && task.state == TaskState::Done),
+                "{tasks:?}"
+            );
+            assert_eq!(support::events(&records), expected);
+            drop(records);
+            case.finish();
+        }
     }
 }
 
@@ -1249,6 +1401,21 @@ mod sv_19_the_step_reads_the_pause_first {
         assert_eq!(status, 0);
         let steps = log.steps();
         assert_eq!(steps[..2], [Stepped::Unread, Stepped::Unread], "{steps:?}");
+        let reports = steps.iter().filter(|stepped| **stepped == Stepped::Unread);
+        assert_eq!(reports.count(), 2, "two unread steps in all: {steps:?}");
+        let seen = log.seen();
+        assert!(
+            matches!(
+                seen[..4],
+                [
+                    Seen::Stepped(Stepped::Unread),
+                    Seen::Waited(_),
+                    Seen::Stepped(Stepped::Unread),
+                    Seen::Waited(_)
+                ]
+            ),
+            "one wait behind each unread step: {seen:?}"
+        );
         assert_eq!(
             *unread.lock().unwrap_or_else(PoisonError::into_inner),
             Some((0, 0)),
@@ -1291,6 +1458,51 @@ mod sv_19_the_step_reads_the_pause_first {
             "{steps:?}"
         );
         assert!(matches!(steps[end + 1], Stepped::Paused(_)), "{steps:?}");
+        support::delivered(&case.layout(), &clock, &["a"]);
+        case.finish();
+    }
+
+    #[test]
+    fn a_held_run_passes_over_a_misshapen_store_row_that_the_step_behind_its_end_reads() {
+        let case = Case::new("serve-held-unread");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        support::append(&case.layout(), &["a"]);
+        let (layout, at) = (case.layout(), clock.clone());
+        let log = Log::default();
+        let logged = log.stops();
+        let stops = support::stops(move |stop| {
+            logged(stop);
+            if let Stop::Stepped(stepped) = stop
+                && claimed(stepped)
+            {
+                let records = support::open_records(&layout, &at);
+                let mut row = Scope::store(Timestamp::from_millis(START));
+                row.budget = Budget::capped_at(Cost::from_billionths(1));
+                records
+                    .commit(Transaction::new().put(Record::Scope(row), Expect::Absent))
+                    .expect("the planted row");
+            }
+        });
+        let host = support::host(&clock, log.wait(|_| Woke::Done), stops);
+        assert_eq!(
+            tod::serve::entry(support::line(), case.root(), host, support::tls()),
+            0
+        );
+        let steps = log.steps();
+        let claim = steps.iter().position(claimed).expect("a claim");
+        let end = steps.iter().position(finished).expect("the run finishes");
+        assert!(
+            steps[claim..=end]
+                .iter()
+                .all(|stepped| matches!(stepped, Stepped::Passed(_))),
+            "the held run's steps read no store row: {steps:?}"
+        );
+        assert_eq!(
+            steps[end + 1..],
+            [Stepped::Unread],
+            "the step behind the run's end reads the row: {steps:?}"
+        );
         support::delivered(&case.layout(), &clock, &["a"]);
         case.finish();
     }
@@ -1572,6 +1784,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         RecordsAtWait,
         RecordsAtDone,
         Blobs,
+        BlobsAtWait,
+        BlobsAtDone,
         Intake(Arc<AtomicUsize>),
     }
 
@@ -1615,7 +1829,11 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         if matches!(plant, Plant::Records) {
             quarantine(&store, &armed);
         }
-        if matches!(plant, Plant::Blobs) {
+        let blob_plant = matches!(
+            plant,
+            Plant::Blobs | Plant::BlobsAtWait | Plant::BlobsAtDone
+        );
+        let blob_fault: Option<Box<dyn Fn() + Send>> = blob_plant.then(|| {
             let compartment =
                 tod_core::records::CompartmentId::of(support::registered(&*opened.records));
             let hex: String = compartment
@@ -1632,9 +1850,16 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
                 .blobs
                 .adopt(compartment, connection)
                 .expect("the adopted connection");
-            armed.store(true, Ordering::SeqCst);
-            assert!(opened.blobs.put(compartment, b"x").is_err());
-            assert!(opened.blobs.fault().is_some(), "the handle is quarantined");
+            let handle = Arc::clone(&opened.blobs);
+            let fault: Box<dyn Fn() + Send> = Box::new(move || {
+                armed.store(true, Ordering::SeqCst);
+                assert!(handle.put(compartment, b"x").is_err());
+                assert!(handle.fault().is_some(), "the handle is quarantined");
+            });
+            fault
+        });
+        if let (Plant::Blobs, Some(fault)) = (&plant, &blob_fault) {
+            fault();
         }
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         if let Plant::Intake(reads) = &plant {
@@ -1653,11 +1878,19 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             support::append(&layout, &["a"]);
         }
         let (busy_store, busy_armed) = (store.clone(), Arc::clone(&armed));
+        let (blobs_at_wait, blobs_at_done) = (
+            matches!(plant, Plant::BlobsAtWait),
+            matches!(plant, Plant::BlobsAtDone),
+        );
         let wait = Box::new(move |_| {
             if at_wait || at_done {
                 quarantine(&store, &armed);
             }
-            if counted.fetch_add(1, Ordering::SeqCst) < 3 && !at_done {
+            if blobs_at_wait || blobs_at_done {
+                blob_fault.as_ref().expect("the blob plant")();
+            }
+            let done = at_done || blobs_at_done;
+            if counted.fetch_add(1, Ordering::SeqCst) < 3 && !done {
                 Woke::Again
             } else {
                 Woke::Done
@@ -1742,6 +1975,21 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     #[test]
+    fn a_blob_fault_named_inside_a_wait_ends_the_loop_before_another_step_and_ahead_of_done() {
+        for (plant, leg) in [(Plant::BlobsAtWait, "again"), (Plant::BlobsAtDone, "done")] {
+            let case = Case::new("serve-blob-fault-at-wait");
+            assert_eq!(looped(&case, plant), (1, 1, 1), "{leg}");
+            let (status, reason) = support::status(&case.layout());
+            assert_eq!(
+                (status.as_str(), reason.as_str()),
+                ("unhealthy", Some("stores")),
+                "{leg}"
+            );
+            case.finish();
+        }
+    }
+
+    #[test]
     fn an_unavailable_intake_keeps_the_loop_stepping() {
         let case = Case::new("serve-fault-intake");
         let reads = Arc::new(AtomicUsize::new(0));
@@ -1781,6 +2029,25 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     #[test]
+    fn a_refused_blob_write_in_the_entry_ends_the_child_at_status_1() {
+        let case = Case::new("serve-blob-fault-entry");
+        let output = support::spawn("child", "blob fault", case.root(), &LINE);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line == "@blob write armed"),
+            "{output:?}"
+        );
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
     fn a_planted_panic_ends_the_child_with_a_status_above_zero() {
         let case = Case::new("serve-fault-panic");
         let output = support::spawn("child", "panic", case.root(), &LINE);
@@ -1800,6 +2067,40 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
     use tod::serve::layout::{HEALTH, HEALTH_NEW};
+
+    #[test]
+    fn a_backward_clock_step_preserves_the_health_timestamps() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tod::serve::{
+            args,
+            health::{HealthFile, Status},
+        };
+        use tod_core::records::Timestamp;
+        use tod_host_os::OsClock;
+
+        let case = Case::new("serve-health-backward");
+        let before = START + 17;
+        let after = before - 1;
+        let source = Arc::new(AtomicU64::new(before));
+        let read = Arc::clone(&source);
+        let clock = OsClock::new(move || Timestamp::from_millis(read.load(Ordering::Relaxed)));
+        let args = args::parse(support::line()).expect("valid service arguments");
+        let mut health = HealthFile::new(
+            &case.layout(),
+            args.region().clone(),
+            Arc::new(clock),
+            support::no_stops(),
+        );
+        health.write(Status::Starting).expect("starting");
+        source.store(after, Ordering::Relaxed);
+        health.write(Status::Healthy).expect("healthy");
+        let file = support::health(&case.layout());
+        assert_eq!(
+            (file["started_at_ms"].as_u64(), file["at_ms"].as_u64()),
+            (Some(before), Some(before))
+        );
+        case.finish();
+    }
 
     #[test]
     fn the_file_holds_one_line_with_exactly_the_listed_keys() {
@@ -1844,10 +2145,9 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             (Some("shadow"), Some("test-1"))
         );
         assert_eq!(file["pid"], std::process::id());
-        let (at, started) = (
-            file["at_ms"].as_u64().expect("a time"),
-            file["started_at_ms"].as_u64().expect("a time"),
-        );
+        let started = file["started_at_ms"].as_u64().expect("a time");
+        assert!(started <= file["at_ms"].as_u64().expect("a time"));
+        let at = file["at_ms"].as_u64().expect("a time");
         assert!(
             before <= started && started <= at && at <= after,
             "{before} to {after}: {file}"
@@ -1875,12 +2175,8 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             (&"unhealthy".into(), &"gate".into())
         );
         let line = std::fs::read_to_string(case.layout().health()).expect("the file reads");
-        let two = format!("{line}{line}");
-        let pasted = two.lines().collect::<Vec<_>>().join(" ");
-        assert!(
-            serde_json::from_str::<serde_json::Value>(&pasted).is_err(),
-            "the control fails the paste"
-        );
+        std::fs::write(case.layout().health(), format!("{line}{line}")).expect("the control file");
+        assert!(support::read_health(&case.layout()).is_err());
         case.finish();
     }
 
@@ -2035,6 +2331,44 @@ mod sv_27_a_start_settles_in_one_of_these_states {
     }
 
     #[test]
+    fn a_refused_line_over_a_standing_root_leaves_the_health_file_and_data_as_they_stand() {
+        let case = Case::new("serve-row-refused-standing");
+        assert_eq!(start(&case), 0);
+        let layout = case.layout();
+        let stood = || {
+            (
+                support::listing(layout.tod()),
+                support::listing(layout.data()),
+                std::fs::read(layout.health()).expect("the health file reads"),
+            )
+        };
+        let before = stood();
+        let publish = [
+            "--mode",
+            "shadow",
+            "--port",
+            "1",
+            "--destination",
+            "publish",
+            "--region",
+            "r",
+        ];
+        for words in [&publish[..], &["--mode=shadow"], &[]] {
+            let clock = StoreClock::at(START);
+            let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+            let status =
+                tod::serve::entry(support::words(words), case.root(), host, support::tls());
+            assert_eq!(status, 2, "{words:?}");
+            assert_eq!(stood(), before, "{words:?}: the entry in this process");
+            let output = support::spawn("child", CHILD, case.root(), words);
+            assert_eq!(output.status.code(), Some(2), "{words:?}");
+            assert_eq!(stood(), before, "{words:?}: the entry in a child");
+        }
+        assert_eq!(support::status(&layout), support::gate());
+        case.finish();
+    }
+
+    #[test]
     fn a_data_that_does_not_open_ends_unhealthy_at_status_1_and_all_parts_open_settle_on_the_gate()
     {
         let case = Case::new("serve-row-parts");
@@ -2071,6 +2405,8 @@ mod sv_27_a_start_settles_in_one_of_these_states {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (cleared, words) = (AtomicUsize::new(0), Arc::new(Mutex::new(Vec::new())));
         let (seen, new) = (Arc::clone(&words), case.layout().health_new().to_path_buf());
+        let log = Log::default();
+        let logged = log.stops();
         let stops = support::stops(move |stop| match stop {
             Stop::Cleared if cleared.fetch_add(1, Ordering::SeqCst) + 1 == at => {
                 std::fs::write(&new, "x").expect("a file at the temporary name");
@@ -2079,11 +2415,18 @@ mod sv_27_a_start_settles_in_one_of_these_states {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(status.word()),
+            Stop::Stepped(_) => logged(stop),
             _ => {}
         });
         let clock = StoreClock::at(START);
-        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        let host = support::host(&clock, log.wait(|_| Woke::Done), stops);
         let status = tod::serve::entry(support::line(), case.root(), host, support::tls());
+        let seen = log.seen();
+        assert_eq!(
+            seen.len(),
+            0,
+            "a failed write is followed by no step and no wait: {seen:?}"
+        );
         (status, support::words_of(&words))
     }
 
@@ -2215,8 +2558,11 @@ mod sv_05_the_start_reads_what_it_set_up {
         let mode = |bits| std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(bits));
         mode(0o300).expect("the blob root at mode 0300");
         if std::fs::read_dir(&blobs).is_ok() {
-            println!("this process lists a directory of mode 0300, so the case holds nothing here");
             mode(0o700).expect("the blob root at mode 0700");
+            support::waived(
+                "blob-root-open",
+                "a_blob_root_that_does_not_open_ends_the_start_unhealthy_with_stores: this process lists a directory of mode 0300",
+            );
             case.finish();
             return;
         }
@@ -2546,6 +2892,38 @@ mod sv_22_the_period_counts_from_the_last_call {
         support::delivered(&case.layout(), &clock, &["a"]);
         case.finish();
     }
+
+    #[test]
+    fn a_busy_step_behind_the_first_raises_the_alerts_once_the_period_has_passed() {
+        let case = Case::new("serve-alerts-later-busy");
+        let clock = StoreClock::at(START);
+        taken_in_under_the_pause(&case, &clock);
+        support::resume(&case.layout(), &clock);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, layout, read) = (Arc::clone(&seen), case.layout(), clock.clone());
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(stepped) = stop {
+                let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                log.push((support::idle(stepped), alert_at(&layout, &read)));
+                if log.len() == 1 {
+                    read.advance(60_001);
+                }
+            }
+        });
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(
+            tod::serve::entry(support::line(), case.root(), host, support::tls()),
+            0
+        );
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(
+            seen[..2],
+            [(false, false), (false, true)],
+            "two busy steps, and the old-work alert stands at the second: {seen:?}"
+        );
+        support::delivered(&case.layout(), &clock, &["a"]);
+        case.finish();
+    }
 }
 
 mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
@@ -2616,6 +2994,26 @@ mod sv_25_one_writer_replaces_the_file_on_a_change_of_reason {
 mod sv_27_the_start_line_follows_the_settled_start {
     use super::*;
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_start_that_cannot_spawn_the_writer_returns_failure() {
+        let case = Case::new("serve-writer-stack");
+        let mut command = support::rerun("child", "ready", case.root(), &LINE);
+        command.env("RUST_MIN_STACK", (1_u64 << 62).to_string());
+        let ran = support::ran(command, "ready");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("listener"))
+        );
+        let out = String::from_utf8(ran.stdout).expect("UTF-8");
+        for absent in ["@written healthy", "@stepped", tod::serve::STARTED] {
+            assert!(!out.contains(absent), "{out}");
+        }
+        case.finish();
+    }
+
     #[test]
     fn the_start_line_follows_the_settled_write_and_precedes_the_first_step() {
         let case = Case::new("serve-start-line");
@@ -2648,6 +3046,30 @@ mod sv_27_the_start_line_follows_the_settled_start {
             ],
             "{out}"
         );
+        let (ahead, behind) = out.split_once('@').expect("a first mark");
+        assert!(!ahead.contains("serve"), "ahead of the first mark: {out}");
+        let address = out.lines().find_map(support::started);
+        let address = address.expect("the start line's address");
+        let whole = format!(
+            "written starting\n@written unhealthy\n{} {address}\n@stepped unhealthy\n",
+            tod::serve::STARTED
+        );
+        assert_eq!(behind, whole, "the four lines and no other: {out}");
+        case.finish();
+    }
+
+    #[test]
+    fn a_settled_line_that_is_written_and_then_fails_its_rename_prints_no_start_line() {
+        let case = Case::new("serve-start-unpublished");
+        let output = support::spawn("child", "unpublished", case.root(), &LINE);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("UTF-8");
+        let (_, behind) = out.split_once('@').expect("a first mark");
+        assert_eq!(
+            behind, "written starting\n@written unhealthy\n",
+            "no start line and no step: {out}"
+        );
+        assert!(case.layout().health().is_dir(), "the planted directory");
         case.finish();
     }
 
@@ -2669,11 +3091,9 @@ mod sv_27_the_start_line_follows_the_settled_start {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_standard_output_that_blocks_holds_the_start_line_and_not_the_worker() {
+    fn stalled(case: &Case) -> (support::Child, std::io::PipeReader, usize) {
         use std::process::Stdio;
-        use support::{ERR, OUT};
-        let case = Case::new("serve-stalled-out");
+        use support::ERR;
         let (reader, writer) = std::io::pipe().expect("a pipe");
         let mut command = support::rerun("child", "stalled", case.root(), &LINE);
         command
@@ -2687,6 +3107,27 @@ mod sv_27_the_start_line_follows_the_settled_start {
         assert!(filled > 0, "the child filled its standard output");
         assert_eq!(child.line(ERR, "@waited "), "@waited 2");
         support::delivered(&case.layout(), &StoreClock::at(START), &["a"]);
+        (child, reader, filled)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pending_start_line_at_exit_returns_failure() {
+        let case = Case::new("serve-stalled-exit");
+        let (mut child, reader, _) = stalled(&case);
+        child.close_input();
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        drop(reader);
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standard_output_that_blocks_holds_the_start_line_and_not_the_worker() {
+        use support::OUT;
+        let case = Case::new("serve-stalled-out");
+        let (mut child, reader, filled) = stalled(&case);
         child.attach(OUT, reader, filled + support::CAPTURE);
         let started = child.line(OUT, tod::serve::STARTED);
         let address = support::started(&started).expect("the start line's address");
@@ -2716,6 +3157,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let before = support::listing(case.layout().data());
         let (stops, written) = support::written();
         let clock = StoreClock::at(START);
+        let rows = support::versioned(&support::open_records(&case.layout(), &clock));
         let host = support::host(&clock, support::done_at_first_wait(), stops);
         assert_eq!(
             tod::serve::entry(support::line(), case.root(), host, support::tls()),
@@ -2731,6 +3173,11 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             support::listing(case.layout().data()),
             before,
             "data is not rebuilt"
+        );
+        assert_eq!(
+            support::versioned(&support::open_records(&case.layout(), &clock)),
+            rows,
+            "the refused start leaves each record at its version"
         );
     }
 
@@ -2770,6 +3217,40 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         std::fs::rename(&file, case.root().join("compartment.db")).expect("the file moves away");
         refused(&case);
         assert!(!file.exists(), "the start puts no blob of its own");
+        case.finish();
+    }
+
+    #[test]
+    fn a_registered_compartment_whose_file_holds_no_empty_blob_ends_the_start_unhealthy() {
+        let case = Case::new("serve-compartment-payload");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let file = compartment_file(&case, &clock);
+        let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
+        let removed = connection.execute("DELETE FROM blob", []);
+        assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
+        drop(connection);
+        refused(&case);
+        let opened = tod::stores::open_on(case.layout().data(), clock.host());
+        let opened = opened.expect("the stores open");
+        let compartment = CompartmentId::of(support::registered(&opened.records));
+        let empty = tod_core::records::ContentHash::of(&[]);
+        assert_eq!(
+            opened.blobs.get(compartment, &empty),
+            Ok(None),
+            "the refused start puts no blob of its own"
+        );
+        opened
+            .blobs
+            .put(compartment, &[])
+            .expect("the blob of no bytes");
+        drop(opened);
+        assert_eq!(
+            start(&case),
+            0,
+            "the control: with the blob the start opens"
+        );
+        assert_eq!(support::status(&case.layout()), support::gate());
         case.finish();
     }
 
@@ -2846,6 +3327,43 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         assert_eq!(start(&case), 0);
         replanted(&case, &clock, |scope| scope.authority = Authority::empty());
         refused(&case);
+        case.finish();
+    }
+
+    #[test]
+    fn shadow_reopen_refuses_a_registered_publish_grant() {
+        let case = Case::new("serve-scope-publish");
+        let clock = StoreClock::at(START);
+        drop(support::wired(&case, &clock));
+        replanted(&case, &clock, |scope| {
+            let destination =
+                tod_core::records::DestinationId::new("other").expect("a destination");
+            scope.authority = scope.authority.clone().with_publish(destination);
+        });
+        refused(&case);
+        case.finish();
+    }
+
+    #[test]
+    fn shadow_reopen_refuses_a_missing_producer_lock() {
+        let case = Case::new("serve-spool-lock");
+        drop(support::wired(&case, &StoreClock::at(START)));
+        let lock = case
+            .layout()
+            .data()
+            .join(tod::serve::layout::SPOOL)
+            .join(tod_intake_spool::LOCK_FILE);
+        let saved = case.root().join("saved.lock");
+        std::fs::rename(&lock, &saved).expect("move the lock while the spool is closed");
+        assert_eq!(start(&case), 1);
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("spool"))
+        );
+        assert!(!lock.exists());
+        std::fs::rename(saved, lock).expect("restore the lock");
+        assert_eq!(start(&case), 0);
         case.finish();
     }
 
@@ -2952,8 +3470,82 @@ mod the_guard_of_a_test_child {
 
     fn role(case: &Case, role: &str) -> Command {
         let mut command = support::rerun("guarded", role, case.root(), &[]);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn the_case_name_has_the_scratch_timestamp_and_counter() {
+        assert!(support::case_name("child-role-42-120-0", "42"));
+        for (time, count) in [
+            ("", "0"),
+            ("12", ""),
+            ("x", "0"),
+            ("12", "a"),
+            ("+12", "0"),
+            ("012", "0"),
+            ("12", "18446744073709551616"),
+        ] {
+            let name = format!("child-role-42-{time}-{count}");
+            assert!(!support::case_name(&name, "42"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_parked_fixture_exits_when_its_parents_input_closes() {
+        let case = Case::new("guard-parent-end");
+        let mut child = Child::start(role(&case, "park"), "park");
+        assert_eq!(child.line(support::ERR, "@park"), "@park");
+        child.close_input();
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn a_buffered_line_is_refused_at_expiry() {
+        let case = Case::new("guard-buffered");
+        let mut command = role(&case, "park");
+        command.stdout(Stdio::null());
+        let mut child = Child::start(command, "park");
+        child.attach(OUT, &b"@one\n@two\n"[..], support::CAPTURE);
+        assert_eq!(child.line(OUT, "@one"), "@one");
+        child.expire();
+        let stopped = child
+            .read_line(OUT, "@two")
+            .expect_err("the deadline passed");
+        assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn a_queued_line_is_refused_at_expiry() {
+        use std::io::Read;
+        struct End(std::sync::mpsc::Sender<()>);
+        impl Read for End {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.send(()).expect("the test receives the fence");
+                Ok(0)
+            }
+        }
+        let case = Case::new("guard-queued");
+        let mut command = role(&case, "park");
+        command.stdout(Stdio::null());
+        let mut child = Child::start(command, "park");
+        let (send, queued) = std::sync::mpsc::channel();
+        child.attach(OUT, (&b"@queued\n"[..]).chain(End(send)), support::CAPTURE);
+        queued
+            .recv_timeout(support::DEADLINE)
+            .expect("the line is queued");
+        child.expire();
+        let stopped = child
+            .read_line(OUT, "@queued")
+            .expect_err("the deadline passed");
+        assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+        case.finish();
     }
 
     #[test]
@@ -3007,7 +3599,7 @@ mod the_guard_of_a_test_child {
     #[test]
     fn a_pipe_past_its_bound_stays_open_until_the_child_is_reaped() {
         let case = Case::new("guard-held");
-        let mut command = support::rerun("guarded", "park", case.root(), &[]);
+        let mut command = role(&case, "park");
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = Child::start(command, "park");
         let alive_at_drop = Arc::new(Mutex::new(None));
@@ -3033,7 +3625,7 @@ mod the_guard_of_a_test_child {
         let case = Case::new("guard-deadline");
         let (reader, writer) = std::io::pipe().expect("a pipe");
         let kept = writer.try_clone().expect("a second writer");
-        let mut command = support::rerun("guarded", "park", case.root(), &[]);
+        let mut command = role(&case, "park");
         command.stdout(writer).stderr(Stdio::piped());
         let mut child = Child::within(command, "park", Duration::ZERO);
         child.attach(OUT, reader, support::CAPTURE);
@@ -3045,18 +3637,37 @@ mod the_guard_of_a_test_child {
     }
 
     #[test]
-    fn a_child_that_outlives_its_pipes_is_killed_at_their_end() {
+    fn a_child_that_outlives_its_pipes_returns_its_exit_code() {
         let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
         let shell = shells.into_iter().find(|shell| shell.is_file());
         let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
         command
-            .args(["-c", "exec >&- 2>&-; read hold"])
+            .args(["-c", "exec >&- 2>&-; read hold; exit 23"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let ran = Child::start(command, "mute").ended();
-        assert_eq!(ran.status.signal(), Some(9), "{ran:?}");
+        assert_eq!(ran.status.code(), Some(23), "{ran:?}");
         assert_eq!((ran.stdout.len(), ran.stderr.len()), (0, 0), "{ran:?}");
+    }
+
+    #[test]
+    fn a_child_alive_behind_its_pipes_at_its_deadline_is_stopped() {
+        let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
+        let shell = shells.into_iter().find(|shell| shell.is_file());
+        let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
+        command
+            .args(["-c", "exec >&- 2>&-; read hold; exit 23"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = Child::start(command, "mute");
+        child.drained().expect("both pipes end");
+        child.expire();
+        let stopped = child
+            .settled()
+            .expect_err("the deadline passed behind the pipes' end");
+        assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
     }
 
     #[test]

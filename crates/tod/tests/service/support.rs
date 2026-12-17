@@ -90,7 +90,7 @@ impl Case {
     }
 
     pub fn layout(&self) -> Layout {
-        Layout::new(&self.dir)
+        Layout::new(&self.dir).expect("the case root resolves")
     }
 
     pub fn finish(self) {
@@ -132,6 +132,18 @@ pub fn stops(hook: impl Fn(Stop<'_>) + Send + Sync + 'static) -> Stops {
 
 pub fn no_stops() -> Stops {
     stops(|_| {})
+}
+
+/// `waived` reports `arm` as passed over on stderr when `key` matches a trimmed, comma-separated entry in
+/// `TOD_SERVE_WAIVED_ARMS`. Otherwise it panics with a message that names the variable, the key and the arm.
+pub fn waived(key: &str, arm: &str) {
+    let keys = std::env::var("TOD_SERVE_WAIVED_ARMS").unwrap_or_default();
+    let listed = keys.split(',').any(|field| field.trim() == key);
+    assert!(
+        listed,
+        "TOD_SERVE_WAIVED_ARMS does not list the key {key}: {arm}"
+    );
+    eprintln!("passed over: {arm}");
 }
 
 /// Steps between two waits past this count fail the case, so a loop that spins ends red.
@@ -263,6 +275,14 @@ pub fn rows(records: &dyn RecordStore, kind: RecordKind) -> Vec<Record> {
     rows.into_iter().map(|row| row.into_record()).collect()
 }
 
+/// `versioned` returns the rows of every record kind in `RecordKind::ALL` order, each with its version.
+pub fn versioned(records: &dyn RecordStore) -> Vec<Vec<tod_core::ports::record_store::Versioned>> {
+    let kinds = RecordKind::ALL.into_iter();
+    kinds
+        .map(|kind| records.scan(kind).expect("a scan"))
+        .collect()
+}
+
 pub fn events(records: &dyn RecordStore) -> Vec<Event> {
     let rows = rows(records, RecordKind::Event).into_iter();
     rows.map(|row| match row {
@@ -331,9 +351,13 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
 }
 
 pub fn health(layout: &Layout) -> serde_json::Value {
+    read_health(layout).expect("the pasted line parses as JSON")
+}
+
+pub fn read_health(layout: &Layout) -> serde_json::Result<serde_json::Value> {
     let text = fs::read_to_string(layout.health()).expect("the health file reads");
     let pasted = text.lines().collect::<Vec<_>>().join(" ");
-    serde_json::from_str(&pasted).expect("the pasted line parses as JSON")
+    serde_json::from_str(&pasted)
 }
 
 pub fn status(layout: &Layout) -> (String, serde_json::Value) {
@@ -429,9 +453,20 @@ fn case_dir(dir: &Path, parent: &str) -> bool {
     let [Component::Normal(name)] = parts[..] else {
         return false;
     };
-    let mut fields = name.to_str().unwrap_or("").rsplitn(4, '-');
-    let (_, _, process) = (fields.next(), fields.next(), fields.next());
-    process == Some(parent) && fields.next().is_some_and(|name| !name.is_empty())
+    case_name(name.to_str().unwrap_or(""), parent)
+}
+
+pub(super) fn case_name(name: &str, parent: &str) -> bool {
+    let mut fields = name.rsplitn(4, '-');
+    let (Some(count), Some(nanos), Some(process), Some(name)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    process == parent
+        && !name.is_empty()
+        && nanos.parse::<u128>().is_ok_and(|n| n.to_string() == nanos)
+        && count.parse::<u64>().is_ok_and(|n| n.to_string() == count)
 }
 
 #[derive(Debug)]
@@ -590,11 +625,19 @@ impl Child {
         Stopped { why, status }
     }
 
-    fn next(&mut self) -> Result<(), Stopped> {
-        let Some(left) = self.end.checked_duration_since(Instant::now()) else {
+    fn remaining(&mut self) -> Result<Duration, Stopped> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Err(self.stop("ran past its deadline"));
-        };
-        match self.events.recv_timeout(left) {
+        }
+        Ok(left)
+    }
+
+    fn next(&mut self) -> Result<(), Stopped> {
+        let left = self.remaining()?;
+        let event = self.events.recv_timeout(left);
+        self.remaining()?;
+        match event {
             Ok(Piped::Fed(stdin, result)) => {
                 if let Err(error) = result
                     && error.kind() != ErrorKind::BrokenPipe
@@ -622,6 +665,7 @@ impl Child {
 
     pub fn read_line(&mut self, at: usize, token: &str) -> Result<String, Stopped> {
         loop {
+            self.remaining()?;
             let pipe = &mut self.pipes[at];
             while let Some(len) = pipe.bytes[pipe.taken..]
                 .iter()
@@ -631,6 +675,7 @@ impl Child {
                 let line = line.into_owned();
                 pipe.taken += len + 1;
                 if line.starts_with(token) {
+                    self.remaining()?;
                     return Ok(line);
                 }
             }
@@ -691,12 +736,28 @@ impl Child {
             .is_none()
     }
 
-    pub fn settled(mut self) -> Result<Ran, Stopped> {
+    pub(super) fn expire(&mut self) {
+        self.end = Instant::now();
+    }
+
+    pub fn drained(&mut self) -> Result<(), Stopped> {
         while self.pipes.iter().any(|pipe| pipe.open) {
             self.next()?;
         }
-        let _ = self.process.kill();
-        let status = self.process.wait().expect("the child is reaped");
+        Ok(())
+    }
+
+    pub fn settled(mut self) -> Result<Ran, Stopped> {
+        self.drained()?;
+        self.close_input();
+        let status = loop {
+            let left = self.remaining()?;
+            if let Some(status) = self.process.try_wait().expect("the child status reads") {
+                self.remaining()?;
+                break status;
+            }
+            std::thread::park_timeout(left.min(Duration::from_millis(1)));
+        };
         let [out, err] = std::mem::take(&mut self.pipes);
         Ok(Ran {
             status,
@@ -1125,3 +1186,6 @@ impl Up {
         self.0.ended()
     }
 }
+
+#[path = "watch.rs"]
+pub mod watch;
