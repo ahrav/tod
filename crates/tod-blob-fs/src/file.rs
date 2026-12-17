@@ -40,6 +40,7 @@ const ORPHANS: &str = "refuse engine files beside no file";
 const WRITES: &str = "check that the files write";
 const CAP: &str = "bound the file's pages";
 const CHUNK: &str = "clear the chunk size";
+const AUTOMATIC: &str = "turn the automatic checkpoint off";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -54,7 +55,10 @@ impl FsBlobStore {
     /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and
     /// the next call on the compartment opens the file through the lazy open.
     ///
-    /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint
+    /// A busy handler the caller set lasts until the handle's first `pass`, which installs its own and then restores the busy timeout.
+    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` holds the handle's lock.
+    /// A closure whose `Drop` waits on the same handle therefore deadlocks that handle.
+    /// While installed, the connection keeps its busy timeout, remaining hooks, limits, cache size and checkpoint
     /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back,
     /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to
     /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so
@@ -280,6 +284,9 @@ impl FsBlobStore {
             self.durability.synchronous(),
             "set the synchronous level",
         )?;
+        if !adopted {
+            set(connection, "wal_autocheckpoint", 0, AUTOMATIC)?;
+        }
         set(
             connection,
             "read_uncommitted",
