@@ -774,16 +774,55 @@ fn tool_wait_leg(seed: u64) {
     assert_eq!(answers, [(job, unavailable), (again, Ok(Submitted::New))]);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
 
+    let kept = world.rig.task(task).0;
+    let pages = |hand: &Hand| {
+        let reads = hand.store.due_read_indexes();
+        let claimable = |index: &&DueIndex| **index == DueIndex::ClaimableFrom;
+        reads.iter().filter(claimable).count()
+    };
+    let (paged, rows) = (pages(&fresh), Arc::new(Mutex::new(Vec::new())));
+    let stored = rows.clone();
+    fresh.store.record_commits(move |commit| {
+        for put in commit.puts() {
+            if let Record::Task(row) = put.record() {
+                locked(&stored).push(row.clone());
+            }
+        }
+    });
     world.push(world.rig.ports.sandbox().finish(again, b"the job's result"));
     assert_eq!(
         fresh.did(),
-        PassKind::Idle,
-        "the parked run's lease still stands"
+        PassKind::Claimed,
+        "the parker claims its task under the lease its park kept"
+    );
+    let rows = locked(&rows).clone();
+    let [settled, granted] = &rows[..] else {
+        panic!("the settlement and the grant each store the task: {rows:?}");
+    };
+    let lease = |row: &Task| (row.lease_holder, row.lease_expires_at, row.fencing_token);
+    assert_eq!(settled.state, TaskState::Pending);
+    assert_eq!(
+        lease(settled),
+        lease(&kept),
+        "the row ahead of the claim holds the park's lease"
+    );
+    let now = world.rig.observer().now().unwrap();
+    let live = kept.lease_expires_at.is_some_and(|expiry| now <= expiry);
+    assert!(live, "the claim falls inside the kept term");
+    assert_eq!(granted.state, TaskState::Running);
+    assert_eq!(granted.lease_holder, kept.lease_holder, "the same holder");
+    assert_eq!(
+        granted.fencing_token.get(),
+        kept.fencing_token.get() + 1,
+        "one grant"
+    );
+    assert_eq!(
+        pages(&fresh),
+        paged,
+        "no page read stands between the settlement and the grant"
     );
     assert_eq!(world.rig.wait(again).state, WaitState::Completed);
-    assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
-    world.at(world.expiry(task) + 1);
-    assert_eq!(fresh.did(), PassKind::Claimed);
+    assert_eq!(world.rig.task(task).0.state, TaskState::Running);
     assert_eq!(fresh.did(), PassKind::Started);
     assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
