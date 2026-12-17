@@ -752,6 +752,8 @@ mod acceptance {
                 &first[..],
                 "the write holds the first bytes"
             );
+            // An effect ask's bytes are `script::payload(seed, n)`, with `n` the count of replies the script
+            // has received: two before the first effect ask and three before the second.
             let (first, second) = (script::payload(seed, 2), script::payload(seed, 3));
             assert_ne!(first, second, "the second ask carries other bytes");
             assert_eq!(
@@ -962,6 +964,7 @@ mod acceptance {
             );
             assert_eq!(fx.log(), log, "no request of the run is handed over again");
             assert_eq!(fx.rig.task(task), stepped, "no verb repeats");
+            // A wait put again in an idle pass keeps the task's row and adds one to `wrote`.
             assert_eq!(wrote.load(Ordering::SeqCst) - written, 1, "no verb repeats");
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
