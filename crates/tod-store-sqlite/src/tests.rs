@@ -5049,6 +5049,11 @@ mod directory_sync {
                 } else {
                     dir.clone()
                 };
+                let restore = Mode(entry.clone(), back);
+                let set = |mode| fs::set_permissions(&entry, fs::Permissions::from_mode(mode));
+                set(mode).expect("close the entry for the probe");
+                let privileged = File::open(log(&dir)).is_ok();
+                set(back).expect("open the entry behind the probe");
                 let mut connection = connect(&dir);
                 let shut = entry.clone();
                 let (changed, change) = mpsc::channel();
@@ -5058,15 +5063,16 @@ mod directory_sync {
                         .expect("record the mode change");
                 });
                 let syncs = Syncs::new(&dir, None);
-                let restore = Mode(entry.clone(), back);
                 let answer = body(&dir, Some(connection), &syncs);
                 change
                     .try_recv()
                     .expect("the setup hook ran")
                     .expect("restrict access for the test");
-                let privileged = File::open(log(&dir)).is_ok();
-                let answer = answer.map(drop);
                 drop(restore);
+                let (answer, store) = match answer {
+                    Ok(store) => (Ok(()), Some(store)),
+                    Err(error) => (Err(error), None),
+                };
                 let refused = OpenError::Failed {
                     step,
                     class: ErrorClass::Io,
@@ -5080,6 +5086,14 @@ mod directory_sync {
                     (!privileged, !privileged),
                     "a refused call syncs nothing, runs no checkpoint and keeps the bytes; closed: {closed}"
                 );
+                if let Some(store) = store {
+                    let emptied = vec![("log", Some(0)), ("directory", Some(0))];
+                    assert_eq!(
+                        (syncs.calls(), ran.1, len(&dir), holds(&store, 2)),
+                        (emptied, 1, Some(0), true),
+                        "past mode bits: the emptied log's sync, the directory's, one checkpoint, a log of 0 bytes, record 2; closed: {closed}"
+                    );
+                }
                 remove(&dir);
             }
         }
