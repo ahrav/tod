@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod frames;
 mod order;
 mod pass;
 mod price;
@@ -71,6 +72,11 @@ fn main() -> ExitCode {
             writes::apply(&log, &image, entry(from), entry(to), part, &skip);
             ExitCode::SUCCESS
         }
+        ["frames", log] => ExitCode::from(u8::from(!frames::print(&PathBuf::from(log), None))),
+        ["frames", log, shm] => {
+            let read = frames::print(&PathBuf::from(log), Some(&PathBuf::from(shm)));
+            ExitCode::from(u8::from(!read))
+        }
         ["sweep", rest @ ..] => sweep::run(rest),
         ["order", rest @ ..] => order::run(rest),
         ["pass", rest @ ..] => pass::run(rest),
@@ -78,7 +84,7 @@ fn main() -> ExitCode {
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | fill DIR GROUPS EVERY | price DIR open|quick|integrity|counts | writes list LOG | writes apply LOG IMAGE FROM TO PART [SKIP ..] | writes subsets LOG START END | probe DIR TASK work|claim|settle|cancel|reconcile | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
+                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | fill DIR GROUPS EVERY | price DIR open|quick|integrity|counts | writes list LOG | writes apply LOG IMAGE FROM TO PART [SKIP ..] | writes subsets LOG START END | frames LOG [INDEX] | probe DIR TASK work|claim|settle|cancel|reconcile | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
             );
             ExitCode::from(2)
         }
