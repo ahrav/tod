@@ -64,7 +64,7 @@
 //! The crate's tests kill processes, and a process kill leaves the operating system's page cache in
 //! place, so they observe neither condition.
 //! The promise holds for an adopted connection on a private cache and the engine's default file system,
-//! and, beyond those conditions, with three limits. Where an earlier sync of a compartment's log failed,
+//! and, beyond those conditions, with four limits. Where an earlier sync of a compartment's log failed,
 //! the kernel can have marked the log's pages clean, and the sync before a handle's first put then covers
 //! nothing. A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
 //! or because another connection committed while it ran, advances the log's backfill mark with no sync of
