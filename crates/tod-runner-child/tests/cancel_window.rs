@@ -308,8 +308,8 @@ mod start {
     use tod_core::ports::record_store::{Record, RecordKind};
     use tod_core::ports::runner::{RunPoll, Runner, Submitted};
     use tod_core::records::{
-        ContentHash, CorrelationId, Key, OperationState, PayloadRef, TaskId, TaskState, Timestamp,
-        WorkerId,
+        AlertKind, ContentHash, CorrelationId, Key, OperationState, PayloadRef, TaskId, TaskState,
+        Timestamp, WorkerId,
     };
     use tod_core::run::RunReply;
     use tod_core::trace::TraceLabel;
@@ -478,6 +478,12 @@ mod start {
         );
         assert_eq!((state, receipt), (OperationState::Unknown, false));
         assert!(held(&wired.world), "the destination still holds the write");
+        let status = kernel.status().expect("a status");
+        let kinds: Vec<AlertKind> = status.alerts.iter().map(|row| row.alert.kind()).collect();
+        eprintln!("held_write: status lists the alerts {kinds:?}");
+        let of_intake =
+            |kind: &AlertKind| matches!(kind, AlertKind::StaleIntake | AlertKind::OldWork);
+        assert!(kinds.iter().all(of_intake), "status names the source alone");
         assert_eq!(kernel.reconcile(operation), Ok(OperationState::Confirmed));
         assert_eq!(stored(&wired.world), (OperationState::Confirmed, true));
     }
