@@ -467,7 +467,12 @@ fn step(
             drop(worker);
             steps.sites().pass("replace.move:dropped");
             steps.moved();
-            let next = steps.kernel_spool().map_err(|error| format!("{error:?}"));
+            let mut next = steps.kernel_spool();
+            if next.is_err() && matches!(steps.scan(records), Ok(Some(_))) {
+                eprintln!("host: the spool behind the move went, and the host took its place anew");
+                next = steps.kernel_spool();
+            }
+            let next = next.map_err(|error| format!("{error:?}"));
             worker = match next.and_then(|spool| build(Some(spool))) {
                 Ok(worker) => worker,
                 Err(error) => {

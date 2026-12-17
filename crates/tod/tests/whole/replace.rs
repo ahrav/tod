@@ -767,6 +767,16 @@ impl Steps {
         let mut names = self.names.clone();
         names.push(name.clone());
         if self.appends {
+            if crate::list::read(&self.root).ever.contains(&name) {
+                lock.unlock().expect("the host frees the producers' lock");
+                drop(handle);
+                let removed = fs::remove_dir_all(self.root.join(&name)).is_ok();
+                eprintln!(
+                    "host: list: the name {name} was listed after the host picked it, and the host's new \
+                     directory of that name is removed={removed}"
+                );
+                return;
+            }
             let Some(base) = crate::scan::base_of(&handle) else {
                 lock.unlock().expect("the host frees the producers' lock");
                 eprintln!("host: the base of {name} did not read, and it stays unused");

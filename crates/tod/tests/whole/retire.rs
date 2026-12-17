@@ -320,13 +320,20 @@ fn finish_sealed(
     remove(root, name, sites)
 }
 
+fn holds_retired(root: &Path, name: &str, base: u64) -> bool {
+    match IntakeSpool::open(&root.join(name)) {
+        Ok(spool) => crate::scan::base_of(&spool) == Some(base),
+        Err(_) => root.join(name).exists(),
+    }
+}
+
 pub fn finish(root: &Path, records: &dyn RecordStore, sites: &Sites) -> usize {
     let Some(form) = form() else {
         return 0;
     };
     let mut removed = 0;
     for (name, base) in crate::list::read(root).retired {
-        if !root.join(&name).exists() {
+        if !root.join(&name).exists() || !holds_retired(root, &name, base) {
             continue;
         }
         let gone = match form {
@@ -351,10 +358,13 @@ pub fn told(root: &Path) -> Option<(String, Vec<String>)> {
     let listed = crate::list::read(root);
     let mut differing = Vec::new();
     let mut counted = Vec::new();
-    for (name, _) in &listed.retired {
+    let mut twins = Vec::new();
+    for (name, base) in &listed.retired {
         let counts = listed.counts.get(name).cloned().unwrap_or_default();
-        if root.join(name).exists() {
+        if holds_retired(root, name, *base) {
             differing.push(format!("the retired {name} stands"));
+        } else if root.join(name).exists() {
+            twins.push(name.clone());
         }
         let mut logged = Vec::new();
         for log in FEED_LOGS.iter().take(sources().len()) {
@@ -394,8 +404,8 @@ pub fn told(root: &Path) -> Option<(String, Vec<String>)> {
         }
     }
     let note = format!(
-        "~ retire: retired={counted:?} by hosts={} finished={} held={} recounted={} longest hold \
-         us={:?}",
+        "~ retire: retired={counted:?} by hosts={} finished={} held={} recounted={} twins={twins:?} \
+         longest hold us={:?}",
         lines[0],
         lines[1],
         lines[2],
