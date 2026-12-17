@@ -268,6 +268,10 @@ impl Sandbox for WatchedSandbox {
     }
 
     fn probe(&self, handle: ResourceHandle) -> Presence {
+        assert!(
+            matches!(handle, ResourceHandle::Job(_)),
+            "the tool path probes jobs alone, not {handle:?}"
+        );
         if locked(&self.unknown).map(ResourceHandle::Job) == Some(handle) {
             return Presence::Unknown;
         }
