@@ -13,9 +13,9 @@ later decision file.
 - The deadline of the body, `BODY`: 30 s from the worker's accept.
 - The deadline of the answer's write, `ANSWER`: 40 s from the worker's accept, 10 s past the body's deadline.
 - The workers' pause, `PAUSE`: 100 ms. It is the receive timeout of the listening socket, so an idle accept
-  ends after it with no connection and the worker reads the stop flag: an idle worker wakes 10 times a second,
-  the eight 80 times. It is also the worker's wait after an accept that fails for another cause, so a lasting
-  failure such as a full descriptor table leaves the eight workers idle between tries.
+  ends after it with no connection and the worker reads the stop flag: an idle worker wakes at most 10 times a
+  second, the eight at most 80 times. It is also the worker's wait after an accept that fails for another cause,
+  so a lasting failure such as a full descriptor table leaves the eight workers idle between tries.
 
 Each deadline is total: before each read, each write and each flush the listener reads its clock and, where the
 deadline has passed, ends the connection; otherwise it bounds the one call by the time left. No read or write
@@ -37,7 +37,7 @@ conversions between the listener, its owned descriptor and a stream, and on Linu
 `WouldBlock` at the timeout; the stop's two cases hold this in a child whose descriptor table is full, with each
 idle worker seen in `accept` before the stop. Under it a connection that arrives is accepted at once, and a
 worker that goes from one connection to the next makes no added wakeup. The other form, a nonblocking listener
-whose workers sleep `PAUSE` between tries, makes the same 10 idle wakeups a second for each worker, and a worker
+whose workers sleep `PAUSE` between tries, makes the same idle wakeups for each worker, and a worker
 that finds no connection behind the one it served sleeps one `PAUSE`, so a connection that arrives meanwhile
 waits up to one `PAUSE` for its accept. An accepted socket inherits the receive timeout on Linux; the listener
 sets a connection's timeouts before each read, write and flush, so the inherited value bounds no call. The start

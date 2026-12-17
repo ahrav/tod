@@ -1462,6 +1462,7 @@ mod a_start_that_the_system_refuses {
 /// Each child exhausts its descriptors before the stop, so a wake connection fails with `EMFILE`.
 #[cfg(all(
     target_os = "linux",
+    target_pointer_width = "64",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 mod a_stop_of_a_running_listener {
