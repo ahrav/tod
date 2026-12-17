@@ -11,9 +11,10 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event, Key,
-    Position, Scope, ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task,
-    TaskId, Timestamp, WorkerId,
+    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
+    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, Origin, Position,
+    RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
+    Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -34,6 +35,22 @@ pub struct Fixture {
     /// The length of each ladder: a line of scopes that hold the fixture's grant, each the child of the next
     /// and the last the child of the root. No source's scope stands under a ladder at the start.
     pub ladders: Vec<usize>,
+    /// Each finding has `links` owner `judges` links. Each link cites one blob, and one `Verified` claim on
+    /// the finding cites that blob first. Every link stands in one compartment, which the fixture's grant
+    /// reads.
+    pub links: usize,
+}
+
+/// `Judged` groups the compartment of the fixture's links, the two grants and one claim id for each finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judged {
+    /// The compartment of every link.
+    pub compartment: CompartmentId,
+    /// The fixture's `grant` extends `narrowed` with read access to `compartment`.
+    pub grant: Authority,
+    pub narrowed: Authority,
+    /// For each finding, the result of its last link in key order.
+    pub last: Vec<ClaimId>,
 }
 
 pub struct Filled {
@@ -107,6 +124,7 @@ pub struct World {
     fixture: Fixture,
     subjects: Vec<SubjectId>,
     ladders: Vec<Vec<ScopeId>>,
+    judged: Option<Judged>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
@@ -156,12 +174,16 @@ impl World {
         host.record_store().set(start);
         let entropy = host.ports().entropy;
         let scope = || ScopeId::mint(start, entropy.next_u128());
+        let judges = (fixture.links > 0).then(|| CompartmentId::of(checked(scope())));
         let root = scope().ok_or(CommitError::Invalid)?;
         let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| checked(scope())).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
         let authority = compartments.fold(Authority::empty(), Authority::with_read);
         let publish = fixture.destinations.iter().cloned();
-        let authority = publish.fold(authority, Authority::with_publish);
+        let narrowed = publish.fold(authority, Authority::with_publish);
+        let authority = judges
+            .into_iter()
+            .fold(narrowed.clone(), Authority::with_read);
         let budget = Budget::capped_at(Cost::from_billionths(0));
         let grant =
             |id: ScopeId| Scope::new(id, authority.clone(), budget, CompartmentId::of(id), start);
@@ -192,6 +214,51 @@ impl World {
             }
             ladders.push(rungs);
         }
+        let judged = judges.map(|compartment| {
+            let kind = LinkKind::new("judges").expect("a valid label");
+            let statement = Statement::new("the verifier ran the copy this result cites");
+            let statement = statement.expect("a valid statement");
+            let mut last = Vec::new();
+            for (at, &finding) in subjects.iter().enumerate() {
+                let mut links: Vec<LinkId> = (0..fixture.links)
+                    .map(|_| checked(LinkId::mint(start, entropy.next_u128())))
+                    .collect();
+                links.sort_unstable();
+                for (n, id) in links.into_iter().enumerate() {
+                    let copy = EvidenceRef::Blob(ContentHash::of(format!("{at}/{n}").as_bytes()));
+                    let from = checked(SubjectId::mint(start, entropy.next_u128()));
+                    let owner = Origin::Owner;
+                    let mut link = Link::new(
+                        id,
+                        from,
+                        finding,
+                        kind.clone(),
+                        owner,
+                        root,
+                        compartment,
+                        start,
+                    );
+                    link.evidence = vec![copy];
+                    let result = checked(ClaimId::mint(start, entropy.next_u128()));
+                    let run = checked(RunId::mint(start, entropy.next_u128()));
+                    let said = statement.clone();
+                    let mut claim =
+                        Claim::new(result, finding, said, run, false, root, compartment, start);
+                    claim.state = ClaimState::Verified;
+                    claim.evidence = vec![copy];
+                    records.extend([Record::Link(link), Record::Claim(claim)]);
+                    if n + 1 == fixture.links {
+                        last.push(result);
+                    }
+                }
+            }
+            Judged {
+                compartment,
+                grant: authority.clone(),
+                narrowed: narrowed.clone(),
+                last,
+            }
+        });
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
@@ -213,6 +280,7 @@ impl World {
             fixture,
             subjects,
             ladders,
+            judged,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
@@ -304,6 +372,11 @@ impl World {
     /// The rungs of each ladder of the fixture, from the rung farthest from the root to the root's child.
     pub fn ladders(&self) -> &[Vec<ScopeId>] {
         &self.ladders
+    }
+
+    /// `judged` is `Some` exactly when `fixture.links > 0`.
+    pub const fn judged(&self) -> Option<&Judged> {
+        self.judged.as_ref()
     }
 
     /// Pushes `arrival` to the fixture's source at ordinal `source` through the host handle, logs its key for
@@ -526,6 +599,7 @@ pub(crate) mod testing {
             destinations: vec![to(0), to(1)],
             subjects: 2,
             ladders: Vec::new(),
+            links: 0,
         }
     }
 
@@ -952,6 +1026,7 @@ mod tests {
             sources: vec![],
             subjects: 0,
             ladders: Vec::new(),
+            links: 0,
         };
         assert!(matches!(
             World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),

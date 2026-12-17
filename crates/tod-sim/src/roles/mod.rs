@@ -2,6 +2,7 @@
 
 pub mod intake;
 pub mod operator;
+pub mod reviewer;
 pub mod tasks;
 pub mod waits;
 
@@ -12,7 +13,7 @@ use tod_core::records::{
     TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
-use tod_kernel::{DenialKind, Kernel, KernelError};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId};
@@ -21,6 +22,8 @@ use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
 pub const CLAIM: u16 = 0x0200;
+
+pub const FINISH_UNPROVEN: &str = "finish.unproven";
 
 /// `Acted`: the step took an action, whatever its verb answered. `Idle`: nothing was enabled, or the only
 /// enabled attempt is held on unchanged state.
@@ -372,6 +375,12 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
             ctx.drop_lease();
             return Ok(None);
         };
+        let unproven = error == KernelError::Unproven(CheckStage::ProtectedCheck);
+        let refused = ctx.window().is_none_or(|window| window.refused);
+        if unproven && refused && ctx.world().judged().is_some() {
+            ctx.count(FINISH_UNPROVEN);
+            return Ok(Some(Class::Refused));
+        }
         classify(&error, false).map(Some)
     })
 }

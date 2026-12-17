@@ -360,6 +360,16 @@ pub trait Engine: Send + Sync {
     /// call. If `local` returns `true`, the wrapper calls the adapter; if it returns `false`, the wrapper panics
     /// with `LOCAL_BOUND_PANIC`.
     fn local(&self, slot: SlotId) -> bool;
+
+    fn window(&self, _slot: SlotId) -> Option<Window> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Window {
+    pub passed: bool,
+    pub refused: bool,
 }
 
 /// Takes `lock` with `try_lock` and recovers a poisoned lock.

@@ -153,7 +153,7 @@ fn hangers(ctx: &SlotContext, snapshot: &Snapshot) -> Option<(ScopeId, Vec<Scope
     Some((root.id, [first].into_iter().chain(ends).collect()))
 }
 
-fn open_work(snapshot: &Snapshot) -> bool {
+pub(super) fn open_work(snapshot: &Snapshot) -> bool {
     let unbound = |event: &Event| {
         event.status == EventStatus::Pending
             && event.task.is_none()
@@ -478,6 +478,7 @@ mod tests {
     fn laddered(ladders: &[usize]) -> Fixture {
         Fixture {
             ladders: ladders.to_vec(),
+            links: 0,
             ..fixture()
         }
     }

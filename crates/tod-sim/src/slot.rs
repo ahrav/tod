@@ -5,16 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    CompartmentId, CorrelationId, EventStatus, Key, Scope, ScopeId, SourceId, Timestamp, WaitState,
-    WorkerId,
+    ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, Origin, Scope,
+    ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Verb, hold};
+use crate::ports::{Engine, Probe, SlotId, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
@@ -319,6 +319,10 @@ impl SlotContext {
     pub fn drop_lease(&mut self) {
         self.lease = None;
     }
+
+    pub fn window(&self) -> Option<Window> {
+        self.shared.engine.window(self.slot)
+    }
 }
 
 /// A verb's start mark as the engine records it.
@@ -451,6 +455,68 @@ fn store_paused(snapshot: &Snapshot) -> bool {
     store.is_some_and(
         |held| matches!(held.record(), Record::Scope(scope) if scope.paused_at.is_some()),
     )
+}
+
+pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
+    let Some(task) = snapshot.task(task) else {
+        return false;
+    };
+    let Serves::Finding(finding) = task.serves else {
+        return true;
+    };
+    let Some(chain) = chain(snapshot, task.scope) else {
+        return false;
+    };
+    let rows = || snapshot.records().values().map(Versioned::record);
+    let counts = |link: &Link| {
+        link.to == finding
+            && link.origin == Origin::Owner
+            && link.kind.as_str() == "judges"
+            && chain
+                .iter()
+                .all(|scope| scope.authority.can_read(link.compartment))
+    };
+    let mut links = rows().filter_map(|row| match row {
+        Record::Link(link) if counts(link) => Some(link),
+        _ => None,
+    });
+    links.all(|link| {
+        let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
+        let mut blobs = link.evidence.iter().filter(blob);
+        let (Some(copy), None) = (blobs.next(), blobs.next()) else {
+            return false;
+        };
+        let states: Vec<ClaimState> = rows()
+            .filter_map(|row| match row {
+                Record::Claim(claim)
+                    if claim.subject == finding && claim.evidence.first() == Some(copy) =>
+                {
+                    Some(claim.state)
+                }
+                _ => None,
+            })
+            .collect();
+        states.contains(&ClaimState::Verified) && !states.contains(&ClaimState::Disputed)
+    })
+}
+
+pub fn finished(mark: &Mark, after: &Snapshot, elsewhere: bool) -> Tally {
+    const NAME: &str = "finished";
+    let finish = matches!(
+        mark.verb,
+        Verb::CommitStep {
+            then: StepEnd::Finish,
+            ..
+        }
+    );
+    let Some(lease) = mark.lease.as_ref().filter(|_| finish) else {
+        return rule(NAME, false);
+    };
+    let mut tally = rule(NAME, true);
+    if !elsewhere && !protected(after, lease.task) {
+        fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
+    }
+    tally
 }
 
 /// `admitted` checks `Dispatch` and `Bind` marks against the post-commit snapshot `after`.
