@@ -1,5 +1,5 @@
 //! The harness models clean WAL page eviction during store startup by restoring WAL bytes from the synced
-//! image.
+//! image. One case models a device that holds WAL frames from a refused transaction.
 
 use std::fs;
 use std::os::unix::fs::FileExt;
@@ -70,7 +70,7 @@ impl Case {
         Self { dir }
     }
 
-    fn puts(&self, store: &str, count: &str) -> Command {
+    fn under_the_library(&self) -> Command {
         let mut command = Command::new(EXE);
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy().into_owned();
@@ -79,10 +79,6 @@ impl Case {
             }
         }
         command
-            .args(["pass", "puts", store])
-            .arg(self.dir.join("world"))
-            .arg(self.dir.join("log"))
-            .arg(count)
             .env("LD_PRELOAD", library())
             .env("SYNCFAULT_SHADOW", self.dir.join("shadow"))
             .env("SYNCFAULT_STEP", self.dir.join("step"))
@@ -90,6 +86,16 @@ impl Case {
             .env("SYNCFAULT_NAMES", "journal")
             .env("SYNCFAULT_DATA", "drop")
             .env("SYNCFAULT_FAIL", "0");
+        command
+    }
+
+    fn puts(&self, store: &str, count: &str) -> Command {
+        let mut command = self.under_the_library();
+        command
+            .args(["pass", "puts", store])
+            .arg(self.dir.join("world"))
+            .arg(self.dir.join("log"))
+            .arg(count);
         command
     }
 
@@ -222,4 +228,106 @@ fn blob_store_reads_every_payload_behind_a_handle_that_reads_ahead_of_its_first_
 #[ignore = "fails on main at fd20ce3c: the first-use step copies frames that the device never held"]
 fn blob_store_reads_every_payload_where_the_logs_pages_leave_between_a_read_and_the_first_put() {
     reads_every_put(&behind_a_later_start("blobs", "7", Window::Reads, true));
+}
+
+impl Case {
+    fn spill(&self) -> Command {
+        let mut command = self.under_the_library();
+        command
+            .args(["pass", "spill"])
+            .arg(self.dir.join("world"))
+            .arg(self.dir.join("log"))
+            .args(["5", "3"]);
+        command
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.join("world/records/store.db-wal")
+    }
+
+    fn judged(&self) -> String {
+        let index = self.dir.join("world/records/store.db-shm");
+        let mut command = Command::new(EXE);
+        let text = output(command.arg("frames").arg(self.log()).arg(index));
+        text.lines().last().unwrap_or_default().to_owned()
+    }
+}
+
+/// `stand_behind_recovery` returns just before the first store-file read that follows a WAL read.
+fn stand_behind_recovery(shadow: &Path) {
+    let (arm, reached) = (shadow.join("hold.arm"), shadow.join("hold.reached"));
+    let mut log_read = false;
+    loop {
+        wait_for(&reached, "the later start reaches a read of a store file");
+        let name = fs::read_to_string(&reached).expect("read the gate's mark");
+        if log_read && name.ends_with("store.db") {
+            return;
+        }
+        log_read |= name.ends_with("-wal");
+        fs::remove_file(&reached).expect("clear the gate's mark");
+        fs::write(&arm, "any read").expect("arm the gate");
+        fs::write(shadow.join("hold.release"), "").expect("release the later start");
+    }
+}
+
+fn behind_a_turned_back_transaction(evict: bool) -> String {
+    let case = Case::new();
+    let started = case
+        .puts("records", "30")
+        .status()
+        .expect("start the set-up");
+    assert!(started.success(), "the set-up start puts 30 times");
+    let gate = case.dir.join("written-back");
+    let mut faulted = case.spill();
+    faulted
+        .env("SYNCFAULT_QUIET", "ahead")
+        .env("SYNCFAULT_FAIL", "1")
+        .env("SYNCFAULT_FAIL_FILE", "store.db-wal")
+        .env("PASS_WAIT", &gate);
+    let mut faulted = faulted.spawn().expect("start the faulted process");
+    wait_for(
+        &case.dir.join("written-back.reached"),
+        "the refused transaction ends",
+    );
+    let device = fs::read(case.log()).expect("read the log behind the refused transaction");
+    fs::write(&gate, "").expect("release the faulted process");
+    let ended = faulted.wait().expect("wait for the faulted process");
+    assert!(!ended.success(), "a put of the faulted process fails");
+    let shadow = case.dir.join("shadow");
+    fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
+    let mut later = case.puts("records", "20");
+    let mut later = later
+        .env("PASS_ON", "3")
+        .spawn()
+        .expect("start the later process");
+    stand_behind_recovery(&shadow);
+    let judged = case.judged();
+    assert_eq!(
+        judged, "JUDGE\tchain=holds\tsum=same\tsalts=same",
+        "the page cache holds the frames the engine admitted"
+    );
+    if evict {
+        let live = fs::OpenOptions::new().write(true).open(case.log());
+        let live = live.expect("open the live log");
+        live.write_all_at(&device, 0).expect("write the log");
+        assert_eq!(
+            case.judged(),
+            "JUDGE\tchain=holds\tsum=differs\tsalts=same",
+            "the device's frames chain up to the admitted count and are other frames"
+        );
+    }
+    fs::write(shadow.join("hold.release"), "").expect("release the later start");
+    later.wait().expect("wait for the later process");
+    case.check("records")
+}
+
+#[test]
+fn record_store_reads_every_commit_behind_a_refused_transaction_that_spilled() {
+    reads_every_put(&behind_a_turned_back_transaction(false));
+}
+
+#[test]
+#[ignore = "fails on main at 14644ba9: the first-use step copies a refused transaction's frames, whose chain holds"]
+fn record_store_reads_every_commit_where_the_device_holds_a_refused_transactions_frames() {
+    reads_every_put(&behind_a_turned_back_transaction(true));
 }

@@ -309,8 +309,13 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             };
             let puts = acknowledged(&log);
-            let absent = puts.iter().filter(|&&n| !store.present(n)).count();
-            println!("SUM\tacked={}\tabsent={absent}", puts.len());
+            let absent: Vec<String> = puts
+                .iter()
+                .filter(|&&n| !store.present(n))
+                .map(u64::to_string)
+                .collect();
+            println!("SUM\tacked={}\tabsent={}", puts.len(), absent.len());
+            println!("ABSENT\t{}", absent.join(","));
             ExitCode::SUCCESS
         }
         _ => {
