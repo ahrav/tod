@@ -10,6 +10,7 @@ mod within {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::limits::Limit;
     use rusqlite::{Connection, OpenFlags};
     use tod_blob_fs::{Durability, ErrorClass, FsBlobStore};
@@ -190,6 +191,45 @@ mod within {
             counted[0], counted[1],
             "a Within, a Longer and an Absent read take the same steps beside 20 and beside 200 payloads"
         );
+    }
+
+    #[test]
+    fn a_read_within_a_bound_reads_the_length_and_the_bytes_in_one_select() {
+        let at = compartment(6);
+        let payload = vec![0x5b_u8; 2000];
+        let hash = ContentHash::of(&payload);
+        let (dir, root) = stored(
+            "a_read_within_one_select",
+            at,
+            std::slice::from_ref(&payload),
+        );
+        let store = open(&root);
+        let mut connection = engine_open(&file_of(&root, at));
+        let selects = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&selects);
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(context.action, AuthAction::Select) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        store.adopt(at, connection).expect("adopt the connection");
+        for (bound, expected) in [
+            (2000, BoundedBlob::Within(payload.clone())),
+            (1999, BoundedBlob::Longer(2000)),
+        ] {
+            selects.store(0, Ordering::SeqCst);
+            assert_eq!(answer(&store, at, &hash, bound), Ok(expected));
+            assert_eq!(
+                selects.load(Ordering::SeqCst),
+                1,
+                "a read within {bound} runs one SELECT"
+            );
+        }
+        drop(store);
+        dir.finish();
     }
 
     fn page_size(file: &[u8]) -> usize {

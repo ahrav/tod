@@ -7,7 +7,7 @@ use crate::FsBlobStore;
 use crate::error::{Failure, read_failure, settle};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
-const READ_WITHIN: &str =
+pub(crate) const READ_WITHIN: &str =
     "SELECT length(data), CASE WHEN length(data) <= ?2 THEN data END FROM blob WHERE hash = ?1;";
 
 impl FsBlobStore {

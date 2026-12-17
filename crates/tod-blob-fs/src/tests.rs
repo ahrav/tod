@@ -983,6 +983,44 @@ fn a_read_within_a_bound_checks_the_bytes_it_returns_against_the_key() {
     dir.finish();
 }
 
+#[test]
+fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
+    let at = compartment(75);
+    let short = [0x3e_u8; 500];
+    let (dir, root) = stored("a_read_within_less_projects_no_byte", at, &short);
+    let connection = open_file(&open(&root).path(at)).expect("open the compartment's file");
+    let page: i64 = connection
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .expect("read the page size");
+    assert_eq!(
+        page, 1024,
+        "the payload of 500 bytes lies on its row's page"
+    );
+    let hash = ContentHash::of(&short);
+    let key = &hash.as_bytes()[..];
+    let projected = |bound: i64| {
+        connection
+            .query_row(
+                crate::read::READ_WITHIN,
+                rusqlite::params![key, bound],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .expect("the statement reads the row")
+    };
+    assert_eq!(
+        projected(499),
+        (500, None),
+        "a read within 499 projects no byte of the payload"
+    );
+    assert_eq!(
+        projected(500),
+        (500, Some(short.to_vec())),
+        "a read within 500 projects the payload"
+    );
+    drop(connection);
+    dir.finish();
+}
+
 const TEXT_LIMIT: Option<(rusqlite::limits::Limit, i32)> =
     Some((rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH, 85));
 const REFUSED_AT_THE_WRITE: (PortErrorKind, &str) = (
