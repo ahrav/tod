@@ -829,7 +829,11 @@ impl Steps {
         let tried =
             crate::retire::attempt(&self.root, records, &self.sites, names, handles, self.kernel);
         match tried {
-            crate::retire::Attempt::Idle | crate::retire::Attempt::Held => finished == 0,
+            crate::retire::Attempt::Idle => finished == 0,
+            crate::retire::Attempt::Held => {
+                let behind = crate::retire::finish(&self.root, records, &self.sites);
+                finished + behind == 0
+            }
             crate::retire::Attempt::Retired(name) => {
                 if let Some(at) = self.names.iter().position(|listed| *listed == name) {
                     self.names.remove(at);
