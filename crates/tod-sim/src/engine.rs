@@ -24,8 +24,9 @@ use tod_core::records::{
     CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
     TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease};
+use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 
+use crate::facts::{Paths, fact_paths};
 use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
@@ -71,6 +72,8 @@ struct Flight {
     split: bool,
     /// For an `intake`, the deliveries its source held past the stored cursor at its last source read.
     backlog: u64,
+    /// `marked` identifies the operation that the `dispatch`'s own applied commit set to `Dispatched`.
+    marked: Option<OperationId>,
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
@@ -190,6 +193,11 @@ struct Core {
     first_claims: BTreeMap<TaskId, (FencingToken, WorkerId)>,
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
+    /// `behind_crash` holds every task that `taken_over` gained in this run.
+    behind_crash: BTreeSet<TaskId>,
+    /// `parked` retains each task's parker until `shown.grant` next names that task.
+    parked: BTreeMap<TaskId, WorkerId>,
+    paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
     /// The first rung of the fixture's last ladder, where the fixture holds two ladders or more.
     far_rung: Option<ScopeId>,
@@ -405,12 +413,28 @@ pub fn run(scenario: Scenario, case: &'static str, seed: u64, oracle: Oracle) ->
     execute(scenario, case, seed, oracle, Hooks::default()).0
 }
 
+/// `planted` runs `scenario` with the oracle enabled and `no_cause` set on every slot's gate.
+pub(crate) fn planted(scenario: Scenario, case: &'static str, seed: u64) -> Report {
+    launch(scenario, case, seed, Oracle::On, Hooks::default(), true).0
+}
+
 pub(crate) fn execute(
     scenario: Scenario,
     case: &'static str,
     seed: u64,
     oracle: Oracle,
     hooks: Hooks,
+) -> (Report, Weak<Run>) {
+    launch(scenario, case, seed, oracle, hooks, false)
+}
+
+fn launch(
+    scenario: Scenario,
+    case: &'static str,
+    seed: u64,
+    oracle: Oracle,
+    hooks: Hooks,
+    no_cause: bool,
 ) -> (Report, Weak<Run>) {
     let Scenario {
         slots,
@@ -422,13 +446,12 @@ pub(crate) fn execute(
     } = scenario;
     let count = u16::try_from(slots.len()).expect("a scenario holds at most u16::MAX slots");
     let streams = Streams::new(case, seed, count);
-    let world = World::new(streams.ports, STORE_START, fixture);
+    let mut world = World::new(streams.ports, STORE_START, fixture);
+    world.no_cause = no_cause;
     #[cfg(test)]
-    let world = {
-        let mut world = world;
+    {
         world.snapshot_builds = hooks.built.clone();
-        world
-    };
+    }
     let world = Arc::new(world);
     let far_rung = match world.ladders() {
         [_, .., last] => last.first().copied(),
@@ -458,6 +481,9 @@ pub(crate) fn execute(
         first_claims: BTreeMap::new(),
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
+        behind_crash: BTreeSet::new(),
+        parked: BTreeMap::new(),
+        paths: Paths::default(),
         lost_send: None,
         far_rung,
         granted: None,
@@ -1156,10 +1182,11 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
-        let (before, ordinal) = {
+        let (before, ordinal, paths) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
-            (core.last.replace(Arc::clone(&after)), core.snapshots)
+            let before = core.last.replace(Arc::clone(&after));
+            (before, core.snapshots, core.paths.clone())
         };
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
@@ -1180,6 +1207,7 @@ impl Run {
             fence,
             step: rules.step.as_ref(),
             registration: registration.map(|(mark, start)| (mark, &**start)),
+            paths: Some(&paths),
         };
         let mut scratch = Report::new("", 0);
         evaluate(&mut scratch, ordinal, &point);
@@ -1640,6 +1668,13 @@ impl Engine for Run {
             if shown.lone {
                 core.count(witness::ROW_7);
             }
+            let mut outcomes = call
+                .operations
+                .iter()
+                .filter(|put| witness::stores_an_outcome(put));
+            if applied && outcomes.any(|put| core.behind_crash.contains(&put.task)) {
+                core.count(witness::FACT_AFTER_TAKEOVER);
+            }
             if let Some((task, claimant, predecessor)) = &shown.grant {
                 core.granted = Some((slot, task.id));
                 let first = (task.fencing_token, *claimant);
@@ -1647,6 +1682,13 @@ impl Engine for Run {
                 let crashed = core.crashed.contains(&first_worker);
                 if *predecessor == Some(first_worker) && *claimant != first_worker && crashed {
                     core.taken_over.insert(task.id);
+                    core.behind_crash.insert(task.id);
+                }
+                let parker = core.parked.remove(&task.id);
+                if shown.pending
+                    && parker.is_some_and(|by| *predecessor == Some(by) && *claimant != by)
+                {
+                    core.count(witness::WAIT_RESUMED_ELSEWHERE);
                 }
             }
             if let Some(task) = shown.done
@@ -1670,12 +1712,35 @@ impl Engine for Run {
                 return;
             };
             flight.has_applied |= applied;
+            let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
+            if applied
+                && let Verb::Dispatch(id) = &flight.mark.verb
+                && call
+                    .operations
+                    .iter()
+                    .any(|put| put.id == *id && dispatched(put))
+            {
+                flight.marked = Some(*id);
+            }
             let stale = flight.stale;
             let mark = flight.mark.clone();
             let start = flight.start.clone();
             let mut rules = Rules::default();
             match &mark.verb {
-                Verb::CommitStep { waits, .. } => {
+                Verb::Bind(event) if applied => {
+                    for key in puts {
+                        if let Key::Task(task) = key {
+                            core.paths.starts.entry(*task).or_insert(*event);
+                        }
+                    }
+                }
+                Verb::CommitStep { then, waits, .. } => {
+                    if let (StepEnd::Park, Some(lease), Some(worker)) = (then, &mark.lease, worker)
+                        && applied
+                        && puts.contains(&Key::Task(lease.task))
+                    {
+                        core.parked.insert(lease.task, worker);
+                    }
                     if first {
                         if shown.step_work {
                             core.count(witness::ROW_2);
@@ -1778,6 +1843,7 @@ impl Engine for Run {
             full: false,
             split: false,
             backlog: 0,
+            marked: None,
             completion_pending,
         };
         core.flights.insert(slot, flight);
@@ -1805,13 +1871,13 @@ impl Engine for Run {
         // A role's hold may wait for the probe of a failed source, so that probe's end counts as a change: the
         // fault phase asks the slots that idled once more.
         let probed_failure = matches!(verb, Verb::IntakeHealth(source) if failed(source));
-        let last = {
+        let (last, marked) = {
             let mut core = self.core();
             if probed_failure {
                 core.changed();
                 core.probed_failures = core.probed_failures.wrapping_add(1);
             }
-            core.flights.remove(&slot);
+            let flight = core.flights.remove(&slot);
             core.acks.ended(slot);
             if core
                 .stale
@@ -1820,8 +1886,14 @@ impl Engine for Run {
             {
                 core.stale = None;
             }
-            core.last.clone()
+            (core.last.clone(), flight.and_then(|flight| flight.marked))
         };
+        if let Some(id) = marked
+            && matches!(self.world.read(&Key::Operation(id)),
+                Some(Record::Operation(held)) if held.state == OperationState::Dispatched)
+        {
+            self.core().paths.open.insert(id);
+        }
         if self.failed() || self.oracle == Oracle::Off {
             return;
         }
@@ -1886,6 +1958,8 @@ pub enum Point<'a> {
         /// The `register_wait` or `commit_step` mark whose applied commit created a wait the mark names in this
         /// change, with the run's last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
+        /// When `paths` is `Some(paths)`, the oracle evaluates `fact_paths(after, paths)`, even if `paths` is empty.
+        paths: Option<&'a Paths>,
     },
     Probe {
         at: &'a Snapshot,
@@ -1900,9 +1974,10 @@ pub enum Point<'a> {
 
 /// The oracle's one evaluation entry. A change runs the four state functions on `after`; where a stored record
 /// or its version differs from `before`, the four step functions and, under a fenced verb, `i6_c`; then the
-/// call rules it carries. A probe runs `i5_e`, and the end the four end conditions. The counts join `report`,
-/// and the first violation, where `report` holds no failure yet, becomes its failure, whose detail names every
-/// violation with the state the snapshot holds at its concern. Returns whether the point held a violation.
+/// call rules it carries and, with its `paths`, `fact_paths`. A probe runs `i5_e`, and the end the four end
+/// conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the
+/// report's failure. The failure detail lists each violation at that point alongside the corresponding snapshot
+/// state. Returns whether the point held a violation.
 pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
     let (at, tally) = match point {
         Point::Change {
@@ -1911,6 +1986,7 @@ pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
             fence,
             step,
             registration: rule,
+            paths,
         } => {
             let mut tally = check_state(after);
             if let Some(before) = before
@@ -1926,6 +2002,9 @@ pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
             }
             if let Some((mark, start)) = rule {
                 tally = tally.join(registration(mark, start, after));
+            }
+            if let Some(paths) = paths {
+                tally = tally.join(fact_paths(after, paths));
             }
             (*after, tally)
         }

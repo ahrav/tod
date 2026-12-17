@@ -9,6 +9,7 @@ use crate::scenarios::tasks::run_shape;
 pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
 pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
 pub const I6_STALE: &str = "sim::i6::stale_holder_is_fenced_inside_a_verb";
+pub const I11: &str = "sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task";
 
 /// I3 exercises wait rows with two to three slots and drawn crashes.
 pub const I3_SHAPE: Shape = Shape {
@@ -57,6 +58,11 @@ pub const I6_STALE_SHAPE: Shape = Shape {
     ..I6_CRASH_SHAPE
 };
 
+pub const I11_SHAPE: Shape = Shape {
+    tasks: (2, 4),
+    ..I6_CRASH_SHAPE
+};
+
 #[must_use]
 pub fn cases() -> Vec<Case> {
     vec![
@@ -74,6 +80,11 @@ pub fn cases() -> Vec<Case> {
             name: I6_STALE,
             invariant: 6,
             run: |seed, oracle| run_shape(&I6_STALE_SHAPE, I6_STALE, seed, oracle),
+        },
+        Case {
+            name: I11,
+            invariant: 11,
+            run: |seed, oracle| run_shape(&I11_SHAPE, I11, seed, oracle),
         },
     ]
 }
