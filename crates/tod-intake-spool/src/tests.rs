@@ -8872,14 +8872,56 @@ fn lock_seen(dir: &Path) -> &'static str {
 
 fn gate_seen(dir: &Path) -> &'static str {
     let probe = File::open(dir.join(super::LOCK_FILE)).expect("open the opening lock's file");
+    match probe.try_lock_shared() {
+        Ok(()) => {
+            probe.unlock().expect("release the probe's lock");
+        }
+        Err(std::fs::TryLockError::WouldBlock) => return "under the opening lock",
+        Err(std::fs::TryLockError::Error(_)) => return "beside a failed gate probe",
+    }
     match probe.try_lock() {
         Ok(()) => {
             probe.unlock().expect("release the probe's lock");
             "beside no opening lock"
         }
-        Err(std::fs::TryLockError::WouldBlock) => "under the opening lock",
+        Err(std::fs::TryLockError::WouldBlock) => "beside a shared opening lock",
         Err(std::fs::TryLockError::Error(_)) => "beside a failed gate probe",
     }
+}
+
+const OWN_SHARED: &str = "under the opener's shared lock";
+
+/// `holder` is the case's one other lock on the spool directory. While it is released, a refused exclusive
+/// probe beside an admitted shared probe shows a shared lock that the opener holds.
+fn opener_seen(dir: &Path, holder: &File) -> &'static str {
+    use std::fs::TryLockError;
+    let refused = |exclusive: bool| {
+        let probe = File::open(dir).expect("open the spool directory");
+        let tried = if exclusive {
+            probe.try_lock()
+        } else {
+            probe.try_lock_shared()
+        };
+        match tried {
+            Ok(()) => {
+                probe.unlock().expect("release the probe's lock");
+                Some(false)
+            }
+            Err(TryLockError::WouldBlock) => Some(true),
+            Err(TryLockError::Error(_)) => None,
+        }
+    };
+    holder.unlock().expect("release the fixture's lock");
+    let seen = match (refused(false), refused(true)) {
+        (Some(false), Some(true)) => OWN_SHARED,
+        (Some(true), Some(true)) => "under the opener's exclusive lock",
+        (Some(false), Some(false)) => "beside no lock of the opener",
+        _ => "beside a failed lock probe",
+    };
+    holder
+        .try_lock_shared()
+        .expect("hold the directory's lock shared again");
+    seen
 }
 
 #[derive(Debug, PartialEq)]
@@ -8979,6 +9021,55 @@ fn an_open_under_the_exclusive_lock_leaves_the_logs_commits_in_the_image() {
 #[test]
 fn an_open_under_the_shared_lock_whose_check_passed_leaves_the_logs_commits_in_the_image() {
     opened_image(false, ImageLock::Shared);
+}
+
+#[test]
+fn an_open_under_the_shared_lock_holds_its_own_lock_through_the_step() {
+    use std::sync::Mutex;
+    let mut case = case("shared-own-lock");
+    let (dir, _) = two_commits(&mut case, false);
+    let found = log_length(&dir);
+    let holder = Arc::new(File::open(&dir).expect("open the spool directory"));
+    holder
+        .try_lock_shared()
+        .expect("hold the directory's lock shared");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (seen, at_dir, fixture) = (Arc::clone(&events), dir.clone(), Arc::clone(&holder));
+    let hooked = move |at: &Path| {
+        let (seen, dir, holder) = (Arc::clone(&seen), at_dir.clone(), Arc::clone(&fixture));
+        watched(at, move |pragma| {
+            if checkpoint_pragma(pragma) {
+                let event = ("checkpoint", opener_seen(&dir, &holder), log_length(&dir));
+                seen.lock().expect("the events' lock").push(event);
+            }
+            Authorization::Allow
+        })
+    };
+    let sync = |handle: &File| {
+        let (name, length) = synced(handle, &dir);
+        let event = (name, opener_seen(&dir, &holder), length);
+        events.lock().expect("the events' lock").push(event);
+        handle.sync_all()
+    };
+    let handle = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync)
+        .expect("open under the shared lock");
+    let record = std::mem::take(&mut *events.lock().expect("the events' lock"));
+    assert_eq!(
+        record,
+        [
+            ("directory", OWN_SHARED, found),
+            ("checkpoint", OWN_SHARED, found),
+            ("log", OWN_SHARED, 0),
+        ],
+        "with the fixture's lock released, the opener's shared lock refuses an exclusive probe at each point"
+    );
+    assert_eq!(
+        account(&handle),
+        second_commit(false),
+        "the deliveries read back"
+    );
+    drop((handle, holder));
+    case.remove();
 }
 
 #[test]
