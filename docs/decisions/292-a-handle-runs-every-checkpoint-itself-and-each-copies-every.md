@@ -349,7 +349,7 @@ The mutation stage added three of the eighteen. A reading whose mark stands at t
 checkpoint that copied every frame, runs no pass, and a reading of more frames than the mark runs one. A read of
 the busy timeout that an authorizer denies behind the restore quarantines at `copy the compartment's log` with code
 23: behind a whole pass after a commit the put answers `OutcomeUnknown` with the payload standing and every frame
-copied, and behind a held-back pass at the bound it answers `Unavailable` with nothing written and the mark at 0.
+copied, and behind a held-back pass at the bound it answers `Unavailable` with the payload absent and the mark at 0.
 At a bound of 1 byte and a busy timeout of zero a pass beside a reader at the log's end copies every frame, answers
 busy at the log's restart with no fault and with no payload written, and lets the same put through once the reader
 has left.
