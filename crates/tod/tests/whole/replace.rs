@@ -1035,18 +1035,18 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             let sampled = &sampled;
             scope.spawn(move || sample(root, every, sampled));
         }
-        let peer = pair.then(|| {
-            scope.spawn(move || {
-                let mut none = (None, Vec::new());
-                crate::run_host(root, shape, &Cut::None, "peer", &mut none)
-            })
-        });
         let mut reader = None;
         if let (true, Some(halt)) = (first_alone, halt) {
             let (tries, held) = halt_spool(scope, root, shape, halt);
             stops = Some(tries);
             reader = Some(held);
         }
+        let peer = pair.then(|| {
+            scope.spawn(move || {
+                let mut none = (None, Vec::new());
+                crate::run_host(root, shape, &Cut::None, "peer", &mut none)
+            })
+        });
         for (nth, cut) in planned.iter().copied().chain(&last).enumerate() {
             let tag = format!("{nth}");
             let mut beside = (None, Vec::new());
