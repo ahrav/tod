@@ -122,23 +122,32 @@ fn failed_log(case: &Case, log_name: &str) -> bool {
 }
 
 fn behind_a_failed_log_sync(pages: Pages, guard: bool, log_name: &str) {
-    let plan = ["120", "40", "0"];
+    let runs = if pages == Pages::Clean { 6 } else { 1 };
+    let mut from = 50;
+    for _ in 0..runs {
+        from = one_run(pages, guard, log_name, from) + 1;
+    }
+}
+
+fn one_run(pages: Pages, guard: bool, log_name: &str, from: usize) -> usize {
+    let plan = ["60", "20", "0"];
     let data = if pages == Pages::Dirty {
         "keep"
     } else {
         "drop"
     };
     let mut found = None;
-    for call in 60..140 {
+    for call in from..from + 80 {
         let case = Case::new();
         let fail = if pages == Pages::Synced { 0 } else { call };
         let ended = !case.host(fail, data, plan, false);
         if pages == Pages::Synced || (ended && failed_log(&case, log_name)) {
-            found = Some((case, ended));
+            found = Some((case, ended, call));
             break;
         }
     }
-    let (case, ended) = found.expect("a run whose failed sync call is a sync of the named log");
+    let (case, ended, call) =
+        found.expect("a run whose failed sync call is a sync of the named log");
     if ended {
         assert!(
             case.host(0, data, plan, false),
@@ -153,7 +162,7 @@ fn behind_a_failed_log_sync(pages: Pages, guard: bool, log_name: &str) {
         .args(["order", "host"])
         .arg(&image)
         .arg(case.dir.join("after"))
-        .args(["220", "90", "0", "64", "run"]);
+        .args(["160", "70", "0", "64", "run"]);
     if guard {
         command.env("ORDER_GUARD", "1");
     }
@@ -169,14 +178,15 @@ fn behind_a_failed_log_sync(pages: Pages, guard: bool, log_name: &str) {
     let steps: Vec<&str> = steps.lines().filter(|line| line.starts_with('H')).collect();
     assert!(
         whole(&first),
-        "the image a power loss leaves: {}",
+        "the image a power loss leaves, behind failed call {call}: {}",
         brief(&first)
     );
     assert!(
         whole(&after),
-        "appends acknowledged behind the power loss: {}\n{steps:#?}",
+        "appends acknowledged behind the power loss, behind failed call {call}: {}\n{steps:#?}",
         brief(&after)
     );
+    call
 }
 
 #[test]
