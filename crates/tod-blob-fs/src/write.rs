@@ -247,6 +247,12 @@ fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i6
     })
 }
 
+/// At `status == 0`, `counted` treats `frames == -1` as a missing count; masking that sentinel would yield
+/// `u32::MAX`.
+pub(crate) fn counted((status, frames, _): (i64, i64, i64)) -> Option<u64> {
+    (status == 0 && frames != -1).then_some(frames.cast_unsigned() & u64::from(u32::MAX))
+}
+
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
     let millis: u32 = connection.query_one("PRAGMA busy_timeout", [], |row| row.get(0))?;
     Ok(Duration::from_millis(millis.into()))
@@ -267,7 +273,9 @@ const fn busy(step: &'static str) -> Fault {
 
 /// A write of the same bytes marks the log's pages dirty, so the sync writes the pages that an earlier failed
 /// sync left clean. The write lock keeps a writer or a peer's checkpoint from starting the log again under the
-/// write.
+/// write. `end` covers the log's 32-byte header and `frames` frames of a 24-byte header and one page each.
+/// A peer's truncating checkpoint can shorten the log after `rewrite` reads `frames` and before it acquires
+/// the write lock, so the write clamps `end` to `found.len()`, the log's length under the lock.
 fn rewrite(
     connection: &Connection,
     log: &File,
@@ -279,17 +287,14 @@ fn rewrite(
         }
         write_failure(EMPTY, &error, true)
     };
-    let (0, frames @ 0.., _) = answer(connection, NOOP).map_err(engine)? else {
+    let Some(frames) = counted(answer(connection, NOOP).map_err(engine)?) else {
         return Err(busy(EMPTY).usable());
     };
     let page: u32 = connection
         .query_one("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(engine)?;
     let frame = u64::from(page) + 24;
-    let end = frames
-        .cast_unsigned()
-        .saturating_mul(frame)
-        .saturating_add(32);
+    let end = frames.saturating_mul(frame).saturating_add(32);
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(engine)?;
