@@ -38,6 +38,10 @@ name = "serve_kill"
 required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
+name = "serve_failed_write"
+required-features = ["intake-spool", "host-os", "destination-file"]
+
+[[test]]
 name = "shadow"
 required-features = ["intake-spool", "host-os", "destination-file"]
 

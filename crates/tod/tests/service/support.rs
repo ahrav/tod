@@ -315,12 +315,17 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
 }
 
 pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
+    let arrivals: Vec<Arrival> = ids.iter().map(|id| arrival(id)).collect();
+    delivered_arrivals(layout, clock, &arrivals);
+}
+
+pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arrival]) {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
-    ended(&opened.records, ids.len());
+    ended(&opened.records, arrivals.len());
     let (events, tasks) = (events(&opened.records), tasks(&opened.records));
-    for id in ids {
-        let expected = arrival(id);
-        let key = DeliveryKey::new(id).expect("a delivery key");
+    for expected in arrivals {
+        let id = expected.key().as_str();
+        let key = expected.key().clone();
         let delivery = DeliveryId::new(SourceId::new("intake").expect("a source"), key);
         let found: Vec<&Event> = events
             .iter()
@@ -408,8 +413,12 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
 }
 
 pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
+    wired_at(case.root(), clock)
+}
+
+pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops());
+    let wired = wire::wire(&args, root, &clock.host(), &no_stops());
     wired.expect("the root wires")
 }
 
