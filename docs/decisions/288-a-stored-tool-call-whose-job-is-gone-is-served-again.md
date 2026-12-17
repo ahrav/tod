@@ -224,26 +224,28 @@ takeover.
 
 **The cases.** Thirteen cases under `acceptance::p5::` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` hold
 the change, over that file's fixture with the store's clock set by each case. Six start from a call whose commit
-landed and whose submit failed behind a dead holder, and step a fresh worker through its claim and its waking
-pass: `waking_pass_submits_a_stored_tool_call_whose_job_is_gone`, `repeat_answered_duplicate_starts_no_second_job`,
+landed and whose submit failed behind a dead holder, and step a fresh worker through its claim and its waking pass:
+`waking_pass_submits_a_stored_tool_call_whose_job_is_gone`, `repeat_answered_duplicate_starts_no_second_job`,
 `repeat_that_the_sandbox_did_not_take_leaves_the_wait_open`,
 `stored_call_with_no_live_instance_of_its_limit_is_cancelled`,
 `failed_instance_read_ends_the_wake_with_no_submit_and_no_cancel` and
 `wait_settled_behind_the_probe_is_not_submitted`. Seven start from a run that called its tool and parked, and step a
 worker's take-in: `restarted_host_cancels_a_parked_call_and_the_task_finishes`,
-`next_walk_submits_a_parked_call_whose_first_submit_was_lost`, `walk_leaves_running_tasks_other_waits_and_live_jobs`,
+`next_walk_submits_a_parked_call_whose_first_submit_was_lost`,
+`walk_leaves_running_tasks_other_waits_and_live_jobs`,
 `walk_serves_nothing_for_a_task_or_a_wait_that_moved_behind_the_probe`,
 `walk_reads_a_page_a_take_in_and_reaches_a_call_behind_the_first`, `failed_instance_read_in_a_walk_cancels_nothing`
-and `walk_leaves_a_lost_call_whose_completion_stands_stored`. Beside the legs of the ticket's table, the cases hold a
-task with three calls whose two gone calls each get one repeat, a failed clock read behind the instances that
-ends the wake, a late submit of a stalled holder behind each cancel that the sandbox refuses, a task that woke by
-the settlement of its other wait inside the walk's probe, a claim that commits at the walk's cancel and wins, and
-a failed read of the stored completions that cancels nothing. Four landed cases hold rewritten expectations: the leg
-of a tool wait with no job in `acceptance::p5::fresh_session_finishes_after_a_worker_kill`, whose fresh run's
-checkpoint lists the job `Live` behind one repeat answered `New` and whose sandbox saw three submits in all; the leg
-of a failed claim page in `acceptance::p5::poll_and_claim_faults_keep_or_end_the_work`, whose fault is armed for the
-third read of a due index in the worker's first seeking pass, since the walk's page read stands between the due
-walk's and the claim page's; and the store wrapper of `crates/tod-kernel/tests/worker_inbox.rs` that
+and `walk_leaves_a_lost_call_whose_completion_stands_stored`. Beside the legs of the ticket's table, the cases hold
+a task with three calls whose two gone calls each get one repeat, a failed clock read and a failed read of the
+command behind the instances, each of which ends the wake, a late submit of a stalled holder behind each cancel that
+the sandbox refuses, a task that woke by the settlement of its other wait inside the walk's probe, a claim that
+commits at the walk's cancel and wins, and a failed read of the stored completions that cancels nothing. Four landed
+cases hold rewritten expectations: the leg of a tool wait with no job in
+`acceptance::p5::fresh_session_finishes_after_a_worker_kill`, whose fresh run's checkpoint lists the job `Live`
+behind one repeat answered `New` and whose sandbox saw three submits in all; the leg of a failed claim page in
+`acceptance::p5::poll_and_claim_faults_keep_or_end_the_work`, whose fault is armed for the third read of a due index
+in the worker's first seeking pass, since the walk's page read stands between the due walk's and the claim page's;
+and the store wrapper of `crates/tod-kernel/tests/worker_inbox.rs` that
 `a_due_page_outside_the_ports_contract_settles_nothing_and_keeps_the_cursor` and
-`a_failed_due_walk_keeps_the_observed_completion` share, which bends and logs the reads of the open waits' due
-index whose bound is the store's clock, the due walk's, and passes the walk's reads on.
+`a_failed_due_walk_keeps_the_observed_completion` share, which bends and logs the reads of the open waits' due index
+whose bound is the store's clock, the due walk's, and passes the walk's reads on.

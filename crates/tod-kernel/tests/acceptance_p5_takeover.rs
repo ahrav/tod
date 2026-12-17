@@ -100,6 +100,7 @@ impl World {
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
             puts: Mutex::new(Vec::new()),
+            fail_get: AtomicBool::new(false),
         });
         ports.blob_store = puts.clone();
         let runner = Arc::new(InMemoryRunner::default());
@@ -174,6 +175,7 @@ impl World {
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
             puts: Mutex::new(Vec::new()),
+            fail_get: AtomicBool::new(false),
         });
         ports.blob_store = puts.clone();
         let id = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
@@ -317,6 +319,7 @@ fn turn(did: PassKind, request: RequestKind) -> tod_kernel::Turn {
 struct PutLog {
     inner: Arc<dyn BlobStore>,
     puts: Mutex<Vec<Vec<u8>>>,
+    fail_get: AtomicBool,
 }
 
 impl BlobStore for PutLog {
@@ -330,6 +333,10 @@ impl BlobStore for PutLog {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
+        if self.fail_get.swap(false, Ordering::SeqCst) {
+            let kind = PortErrorKind::Unavailable;
+            return Err(PortError::new(kind, "an armed failure of get"));
+        }
         self.inner.get(compartment, hash)
     }
 }
@@ -4711,6 +4718,29 @@ mod acceptance {
                 "a failed clock read behind the instances ends the wake"
             );
             assert_eq!(fresh.store.ran().clock_faults, 1, "the clock read failed");
+            assert_eq!(world.submitted().len(), 1, "no submit");
+            assert_eq!(world.rig.wait(job).state, WaitState::Open, "no cancel");
+            assert!(fresh.runner.runs().is_empty(), "no run");
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
+            let job = stored.job;
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            let puts = fresh.puts.clone();
+            probed.arm(job, move || puts.fail_get.store(true, Ordering::SeqCst));
+            assert_eq!(fresh.did(), PassKind::Claimed);
+            assert_eq!(
+                fresh.did(),
+                PassKind::Ended(EndCause::NotStarted),
+                "a failed read of the command ends the wake"
+            );
+            assert!(
+                !fresh.puts.fail_get.load(Ordering::SeqCst),
+                "the command's read failed"
+            );
             assert_eq!(world.submitted().len(), 1, "no submit");
             assert_eq!(world.rig.wait(job).state, WaitState::Open, "no cancel");
             assert!(fresh.runner.runs().is_empty(), "no run");
