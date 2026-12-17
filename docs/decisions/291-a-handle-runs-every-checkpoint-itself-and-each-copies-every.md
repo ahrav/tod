@@ -9,7 +9,13 @@ nothing. The pass that next reaches the log's end copies the frames above the ma
 one sync fails, the automatic checkpoint reports nothing, every call answers `Ok`, and a later pass copies only
 the frames above the mark behind a sync that passes; the log then starts again, and the pages of the first pass
 stand in no log and on no disk. A model that fails one sync call at a time bore this out, and so did runs on XFS
-over a failing device (issue #291). The first-use step of
+over a failing device (issue #291). The loss shows at a power loss, or the kernel dropping the file's cached
+pages: the harness branch `tod/tod-1/outside/explore-store-sync-faults/bet-9` at `1d532fe3` records, on the default
+branch at `1b656ea3`, a record store that does not open in 4,370 of 48,476 power-loss images on XFS over both
+stores, and on the live files with no power loss once the kernel dropped the file's cached pages. Where the early
+pass copied into blocks the device already holds, one failed `fdatasync` of `store.db` left a store that opens,
+passes the engine's quick check and integrity check, and answers older versions of 856 acknowledged rewrites of
+525 records on XFS. The first-use step of
 `277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md` could make such an early pass itself, at an
 open beside a reader. The ground is decision 6 of the specification: a failed writer is quarantined, and "The
 adapter never retries a commit or a sync". The rule is the intake spool's, landed as
@@ -227,8 +233,10 @@ error of the store file can fail one pass of each open handle, and each such han
    the frame, so a frame that the page cache dropped behind a failed sync and that a later read returns is copied
    unchecked; a failed read of a frame ends the pass.
 5. **The evidence.** No case fails the engine's sync of the store file: the connection stands on the engine's
-   `unix` file layer, which leaves the tests no seam for it. The unit case of a failed pass plants the engine error
-   that the crate's tests can reach, a denied statement, and the function answers every engine error that is
+   `unix` file layer, which leaves the tests no seam for it. The unit case of a failed pass plants a denied
+   statement. The case `a_pass_whose_write_the_kernel_refuses_is_the_commit_s_answer` runs a commit in a child
+   process under `ulimit -f`, where the pass's write to `store.db` answers `SQLITE_IOERR_WRITE`. The function
+   answers every engine error that is
    neither busy nor an interrupt in one arm. The power-loss images of the cases are models: they observe no sync,
    no page the kernel marked clean and no power loss. The probe stage's sync-fault harness (`tod-syncfault` of the
    branch `tod/tod-1/outside/explore-store-sync-faults/bet-2` at commit `eaddead1`) fails the real call.
@@ -312,17 +320,20 @@ never retries; a guard refusal or a busy start does not quarantine" (#19:250), r
 
 ## The cases
 
-Seven unit cases in the module `a_handle_runs_every_checkpoint_itself` of `src/tests.rs` hold the rule. Four of
+Eight unit cases in the module `a_handle_runs_every_checkpoint_itself` of `src/tests.rs` hold the rule. Four of
 them hold the core of it: a pass
 that a reader holds back marks no frame, and its power-loss image holds every record; a failed pass answers its
 commit `Unavailable`, quarantines at `checkpoint` and keeps the log across the drop; a step beside a reader behind
 the log's end copies nothing; and at the lowered bound a held-back pass refuses the commit with none of its records
 written, and a whole one lets it through, and a denied truncating pass at the bound quarantines with the file and
-the log as they were. Case 2 runs twice, with the full pass denied and with the NOOP reading denied. The other three
-hold a store under a path that is not UTF-8, whose handles of `create` and `open`, and an adopted one, each read a
-whole pass behind a commit and a log shorter than the lowered bound behind a commit at it; the gate of the pass
-behind a commit at its threshold and on a log that a pass copied; and a failed read of the busy timeout or an
-interrupted reading behind a commit, which quarantine, beside an interrupted full pass, which is held back. Three cases of the `277` entry's step read the order of the reads of
+the log as they were. Case 2 runs twice, with the full pass denied and with the NOOP reading denied. The other four
+hold a store under a path that is not UTF-8, whose handles of `create` and `open`, and an adopted one, each read
+`threshold` 1,000 and `bound` 256 MiB, a
+whole pass behind a commit and a log shorter than the bound behind a commit beside a log of exactly the bound; the gate of the pass
+behind a commit at its threshold, behind a commit that a guard refuses, on a log that a pass copied and beside frames above the mark; a failed read of the busy timeout or an
+interrupted reading behind a commit, which quarantine, beside an interrupted full pass, which is held back; and a
+commit in a child process under `ulimit -f`, whose pass meets `SQLITE_IOERR_WRITE`, answers `Unavailable` and
+quarantines at `checkpoint` with the mark at 0 and the commit's record in the image and behind a second `open`. Three cases of the `277` entry's step read the order of the reads of
 `busy_timeout` around the checkpoint statement; they now read the function's order, one read ahead of the runs
 and one behind the restore, and the busy step's case reads the file's bytes kept beside a writer. Three cases
 beside the step's cases hold a failed sync of the log behind an interrupt of the read behind the restore, an
