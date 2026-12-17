@@ -10,11 +10,10 @@ as correct and slower, and until this entry no test failed it.
 ## The test
 
 `crates/tod-intake-spool/tests/engine_sync.rs`, an integration test of the spool's crate that Cargo finds by itself,
-opens a connection in memory through the binding and runs one statement, reads its own executable, parses the
-dynamic symbol table of the little-endian 64-bit ELF file, and asserts of the undefined names, in one assertion, the
-four values: they hold `fcntl`, which shows that the parse found symbols; they hold no name that begins `sqlite3_`,
-which shows that the engine is compiled in and no system library's; they hold `fdatasync`; and they do not hold
-`fsync`.
+opens a connection in memory through the binding and drops it, reads its own executable, parses the dynamic symbol
+table of the little-endian 64-bit ELF file, and asserts of the undefined names, in one assertion, the four values:
+they hold `fcntl`, which shows that the parse found symbols; they hold no name that begins `sqlite3_`, which shows
+that the engine is compiled in and no system library's; they hold `fdatasync`; and they do not hold `fsync`.
 
 Three conditions keep the test true, and this entry states them, since the builders' comment check refused each
 wording of the file's doc comment:

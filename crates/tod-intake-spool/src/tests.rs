@@ -10289,30 +10289,32 @@ fn open_refuses_an_index_that_is_no_regular_file() {
 #[test]
 fn a_first_open_whose_second_read_of_an_empty_index_fails_leaves_its_mode() {
     use std::os::unix::fs::PermissionsExt;
-    let mut case = case("index-second-read");
-    let (dir, _) = two_commits(&mut case, true);
-    emptied(&dir, 0o400);
-    settled(&dir);
-    let index = index_of(&dir.canonicalize().expect("the spool path"));
-    PASS_METADATA.set(3);
-    FAIL_METADATA.set(Some(index.clone()));
-    let answer = IntakeSpool::open(&dir).map(drop);
-    let failed = OpenError::Failed {
-        step: "read the spool's metadata",
-        code: 5,
-    };
-    assert_eq!(answer, Err(failed), "the repair's second read fails");
-    let spent = FAIL_METADATA.with_borrow(Option::is_none) && PASS_METADATA.get() == 0;
-    assert!(
-        spent,
-        "two reads of the entries and the repair's first read passed"
-    );
-    let found = std::fs::symlink_metadata(&index).expect("read the index");
-    let mode = found.permissions().mode() & 0o777;
-    assert_eq!(
-        (found.len(), mode),
-        (0, 0o400),
-        "the index stays empty at 0400"
-    );
-    case.remove();
+    for (passed, bits, row) in [
+        (3, 0o400, "the repair's second read fails"),
+        (
+            4,
+            0o600,
+            "the kept connection's first read of the entries fails",
+        ),
+    ] {
+        let mut case = case("index-second-read");
+        let (dir, _) = two_commits(&mut case, true);
+        emptied(&dir, 0o400);
+        settled(&dir);
+        let index = index_of(&dir.canonicalize().expect("the spool path"));
+        PASS_METADATA.set(passed);
+        FAIL_METADATA.set(Some(index.clone()));
+        let answer = IntakeSpool::open(&dir).map(drop);
+        let failed = OpenError::Failed {
+            step: "read the spool's metadata",
+            code: 5,
+        };
+        assert_eq!(answer, Err(failed), "{row}");
+        let fired = FAIL_METADATA.with_borrow(Option::is_none) && PASS_METADATA.get() == 0;
+        assert!(fired, "{row}: the read after {passed} passed reads failed");
+        let found = std::fs::symlink_metadata(&index).expect("read the index");
+        let mode = found.permissions().mode() & 0o777;
+        assert_eq!((found.len(), mode), (0, bits), "{row}: the index's mode");
+        case.remove();
+    }
 }

@@ -78,9 +78,9 @@ The landed entries keep their bytes; each sentence below reads as stated.
 
 The cases stand on the fixture `two_commits` of #278, a spool closed with its close checkpoint held whose log holds
 the delivery `a` and the acknowledgement of the delivery before it, and add the plant of the index: the index that
-the writer kept, emptied and set to a mode. Each case that reopens the spool first waits, through the landed helper
-`settled`, until no lock of the fixture's handle stands on the directory, since a child that another case forks can
-hold that lock for a moment after the handle's close.
+the writer kept, emptied and set to a mode. Each case whose open reaches the directory's lock first waits, through
+the landed helper `settled`, until no lock of the fixture's handle stands on the directory, since a child that
+another case forks can hold that lock for a moment after the handle's close.
 
 One landed case is edited, since it pinned the clause that this entry replaces.
 `sound_passes_an_index_of_another_kind_with_two_names` in `src/tests.rs` asserted that the entries' read passes a
