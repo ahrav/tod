@@ -1,10 +1,15 @@
-use tod_sim::engine::witness::{BIND_REFUSED, MARK_REFUSED, WALK_BIND, WALK_MARK};
-use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
+use tod_sim::engine::witness::{
+    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, FINISH_REFUSED, MARK_REFUSED, STEP_REFUSED,
+    WALK_BIND, WALK_MARK,
+};
+use tod_sim::report::{FailureId, Oracle, Report, SWEEP_SEEDS, sweep};
+use tod_sim::roles::FINISH_UNPROVEN;
 use tod_sim::roles::operator::witness::{HUNG, NARROWED, PAUSED, RESTORED, UNHUNG};
+use tod_sim::roles::reviewer::witness as review;
 use tod_sim::roles::tasks::witness::{BIND_HELD, SEND_DENIED};
-use tod_sim::scenarios::authority::{I4, I4_LADDER, cases};
+use tod_sim::scenarios::authority::{I4, I4_LADDER, I4_RESULTS, I4_ROOM, cases};
 
-const WITNESSES: [(&str, Option<&str>); 8] = [
+const WITNESSES: [(&str, Option<&str>); 19] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
@@ -13,6 +18,17 @@ const WITNESSES: [(&str, Option<&str>); 8] = [
     (HUNG[0], Some(I4_LADDER)),
     (HUNG[1], Some(I4_LADDER)),
     (UNHUNG, Some(I4_LADDER)),
+    (review::DISPUTED, Some(I4_RESULTS)),
+    (review::VERIFIED, Some(I4_RESULTS)),
+    (review::NARROWED[0], Some(I4_RESULTS)),
+    (review::NARROWED[1], Some(I4_RESULTS)),
+    (review::WIDENED[0], Some(I4_RESULTS)),
+    (review::WIDENED[1], Some(I4_RESULTS)),
+    (review::TURNED, Some(I4_RESULTS)),
+    (FINISH_COUNTED, Some(I4_RESULTS)),
+    (FINISH_UNPROVEN, Some(I4_RESULTS)),
+    (FINISH_FULL, Some(I4_ROOM)),
+    (FINISH_UNPROVEN, Some(I4_ROOM)),
 ];
 
 const ORACLE_SEED: u64 = 7;
@@ -108,4 +124,53 @@ fn the_first_bind_and_the_first_mark_that_walk_across_two_moved_rows_pass() {
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
     }
+}
+
+#[test]
+fn every_dev_seed_of_the_two_finish_cases_passes_and_puts_each_moved_row_back() {
+    for name in [I4_RESULTS, I4_ROOM] {
+        for seed in SWEEP_SEEDS {
+            let report = run_case(name, seed);
+            let text = report.failure_text().unwrap_or_default();
+            assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
+            let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+            let (disputed, turned) = (count(review::DISPUTED), count(review::TURNED));
+            assert_eq!(
+                disputed + turned,
+                count(review::VERIFIED),
+                "{name}, seed {seed}"
+            );
+            let narrowed = count(review::NARROWED[0]) + turned;
+            assert_eq!(narrowed, count(review::WIDENED[0]), "{name}, seed {seed}");
+            let narrowed = count(review::NARROWED[1]);
+            assert_eq!(narrowed, count(review::WIDENED[1]), "{name}, seed {seed}");
+            assert_eq!(
+                count(FINISH_FULL) > 0,
+                name == I4_ROOM && count(FINISH_COUNTED) > 0
+            );
+        }
+    }
+}
+
+#[test]
+fn the_first_finish_that_the_store_refuses_on_a_scope_key_and_on_a_result_key_passes() {
+    for witness in [STEP_REFUSED, FINISH_REFUSED] {
+        let (seed, report) = first_run_counting_in(I4_RESULTS, witness);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
+    }
+}
+
+#[test]
+fn a_refused_finish_is_an_error_where_the_run_holds_no_window() {
+    let (seed, report) = first_run_counting_in(I4_RESULTS, FINISH_UNPROVEN);
+    assert_eq!(report.failure, None, "seed {seed}");
+    let unlinked = run_case(I4, seed);
+    let unproven = |report: &Report| report.witnesses.get(FINISH_UNPROVEN).copied();
+    assert_eq!(unproven(&unlinked), None, "seed {seed}");
+    assert_ne!(
+        unlinked.failure.map(|failure| failure.id),
+        Some(FailureId::UnclassifiedError),
+        "seed {seed}"
+    );
 }

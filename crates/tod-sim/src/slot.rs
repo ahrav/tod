@@ -1262,14 +1262,16 @@ mod tests {
         use tod_core::ports::record_store::{Record, Versioned};
         use tod_core::predicates::{Concern, Snapshot, Tally};
         use tod_core::records::{
-            Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
-            DeliveryId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key, Operation,
-            OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId, Trigger, Wait, WaitState,
+            Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
+            CorrelationId, Cost, DeliveryId, DeliveryKey, EventId, EventKind, EventStatus,
+            EvidenceRef, FencingToken, Key, Link, LinkId, LinkKind, Operation, OperationId, Origin,
+            RunId, Scope, ScopeId, Serves, SourceId, Statement, SubjectId, Task, TaskId, Trigger,
+            Wait, WaitState,
         };
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Mark, admitted, commit_step, registration};
+        use super::super::{Mark, admitted, commit_step, finished, registration};
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -1461,6 +1463,115 @@ mod tests {
                 let failed = concerns(&admitted(&mark, &held));
                 assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
                 assert_eq!(concerns(&admitted(&bind, &held)), []);
+            }
+        }
+
+        type Judged = Box<dyn FnOnce(&mut Vec<Scope>, &mut Link, &mut Claim)>;
+
+        fn finding() -> SubjectId {
+            SubjectId::mint(START, 20).expect("a time inside the id range")
+        }
+
+        fn judging(serves: Serves, edit: Judged) -> Snapshot {
+            let judges = CompartmentId::of(ScopeId::mint(START, 21).expect("a time in range"));
+            let reading = |id| {
+                let mut held = granting(id);
+                held.authority = held.authority.with_read(judges);
+                held
+            };
+            let mut scopes = vec![reading(scope()), reading(root())];
+            let copy = EvidenceRef::Blob(ContentHash::of(b"copy"));
+            let id = LinkId::mint(START, 22).expect("a time inside the id range");
+            let from = SubjectId::mint(START, 23).expect("a time inside the id range");
+            let kind = LinkKind::new("judges").expect("a valid label");
+            let owner = Origin::Owner;
+            let mut link = Link::new(id, from, finding(), kind, owner, root(), judges, START);
+            link.evidence = vec![copy];
+            let id = ClaimId::mint(START, 24).expect("a time inside the id range");
+            let run = RunId::mint(START, 25).expect("a time inside the id range");
+            let said = Statement::new("the verifier ran the copy").expect("a valid statement");
+            let mut claim = Claim::new(id, finding(), said, run, false, root(), judges, START);
+            claim.state = ClaimState::Verified;
+            claim.evidence = vec![copy];
+            edit(&mut scopes, &mut link, &mut claim);
+            let held = Task::new(task(), serves, scope(), home(), START);
+            let rows = [Record::Task(held), Record::Link(link), Record::Claim(claim)];
+            let scopes = scopes.into_iter().map(Record::Scope);
+            snapshot(rows.into_iter().chain(scopes).collect())
+        }
+
+        fn finish_mark() -> Mark {
+            let verb = Verb::CommitStep {
+                then: super::StepEnd::Finish,
+                handled: Vec::new(),
+                waits: Vec::new(),
+                destinations: Vec::new(),
+            };
+            Mark {
+                verb,
+                ..step_mark(&[])
+            }
+        }
+
+        fn unread(scope: &mut Scope) {
+            scope.authority = Authority::empty();
+        }
+
+        #[test]
+        fn finished_passes_a_counted_link_with_its_verified_result_and_a_link_no_scope_reads() {
+            let passing: [Judged; 5] = [
+                Box::new(|_, _, _| ()),
+                Box::new(|scopes, _, claim| {
+                    unread(&mut scopes[0]);
+                    claim.state = ClaimState::Disputed;
+                }),
+                Box::new(|scopes, link, _| {
+                    unread(&mut scopes[1]);
+                    link.evidence.clear();
+                }),
+                Box::new(|_, link, claim| {
+                    link.origin = Origin::Agent;
+                    claim.state = ClaimState::Claimed;
+                }),
+                Box::new(|_, link, claim| {
+                    link.kind = LinkKind::new("cites").expect("a valid label");
+                    claim.state = ClaimState::Disputed;
+                }),
+            ];
+            for edit in passing {
+                let held = judging(Serves::Finding(finding()), edit);
+                let tally = finished(&finish_mark(), &held, false);
+                assert_eq!((concerns(&tally), tally.premises["finished"]), (vec![], 1));
+            }
+            let disputed: Judged = Box::new(|_, _, claim| claim.state = ClaimState::Disputed);
+            let goal = judging(Serves::Goal, disputed);
+            assert_eq!(concerns(&finished(&finish_mark(), &goal, false)), []);
+        }
+
+        #[test]
+        fn finished_fails_a_counted_link_by_its_result_its_blobs_and_a_broken_chain() {
+            let other = EvidenceRef::Blob(ContentHash::of(b"another copy"));
+            let second = other;
+            let failing: [Judged; 6] = [
+                Box::new(|_, _, claim| claim.state = ClaimState::Disputed),
+                Box::new(|_, _, claim| claim.state = ClaimState::Claimed),
+                Box::new(move |_, _, claim| claim.evidence.insert(0, other)),
+                Box::new(move |_, link, _| link.evidence.push(second)),
+                Box::new(|_, link, _| link.evidence.clear()),
+                Box::new(|scopes, _, _| scopes.truncate(1)),
+            ];
+            let done = Key::Task(task());
+            for edit in failing {
+                let held = judging(Serves::Finding(finding()), edit);
+                let failed = concerns(&finished(&finish_mark(), &held, false));
+                assert_eq!(failed, [("admitted.finish", Concern::Key(done.clone()))]);
+                let elsewhere = finished(&finish_mark(), &held, true);
+                assert_eq!(
+                    (concerns(&elsewhere), elsewhere.premises["finished"]),
+                    (vec![], 1)
+                );
+                let other = finished(&step_mark(&[]), &held, false);
+                assert_eq!((concerns(&other), other.premises["finished"]), (vec![], 0));
             }
         }
 
