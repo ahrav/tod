@@ -412,13 +412,11 @@ impl Worker {
         self.repeated(|| self.kernel.wake_context(lease.task))?;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
-        let jobs = self.kernel.jobs(lease.task)?;
-        let jobs = if jobs.iter().any(|job| job.presence == Presence::Gone) {
+        let mut jobs = self.kernel.jobs(lease.task)?;
+        if jobs.iter().any(|job| job.presence == Presence::Gone) {
             self.kernel.serve_gone(lease, &jobs)?;
-            self.kernel.jobs(lease.task)?
-        } else {
-            jobs
-        };
+            jobs = self.kernel.jobs(lease.task)?;
+        }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))

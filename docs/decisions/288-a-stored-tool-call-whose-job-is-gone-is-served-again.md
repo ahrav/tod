@@ -30,7 +30,9 @@ limit of the call's own instance, since `run_tool` stores that limit as the dead
   pass serves the call again where its job still reads `Gone`.
 - The repeat keeps the stored id and the stored command, and names the task's instance of the wait's limit. The
   sandbox accepts an id once across instances, so a repeat starts no second job, and a job that an earlier submit
-  started answers `Duplicate`.
+  started answers `Duplicate`. That holds where every worker submits and probes through one sandbox authority with
+  one history of accepted ids, and reads one compute authority's `held`, as limit 10 states; the port's repeat rule
+  holds within the acceptance history of one adapter value.
 - The rule cancels in one state only, the one in which the sandbox can accept no later submit of the call. With
   no instance of the wait's limit, the call's instance was released or has ended, and the sandbox refuses a submit
   to such an instance where its id was never accepted. So a cancel cannot race a first submit that a stalled
@@ -73,7 +75,9 @@ ends a walk, and the next walk starts once one period has passed since that page
   submit belongs to a task that is `Running` under the calling holder's lease, so the walk meets such a call only
   where that holder stalled past its lease and a later holder parked the task. There the rule's repeat makes the
   stalled submit a duplicate, and its cancel is made only where that submit is refused. A task that woke behind the
-  walk's probe may still get the walk's repeat, which keeps the call's id; it never gets the walk's cancel. A wait
+  walk's probe may still get the walk's repeat, which keeps the call's id. It gets the walk's cancel only where it
+  stands `Waiting` again when the cancel plans, as behind a run that parked once more, and there the call's
+  instance stays lost, since an ended or released instance does not come back. A wait
   that leaves `Open` behind the walk's second read, as by its task's cancel, may still get the repeat: the job runs
   under the call's id and its result settles nothing, as behind `run_tool`'s own submit.
 - The walk holds no lease. Its cancel is the crate-private `Kernel::cancel_parked` beside `run_tool`'s: one commit
@@ -187,7 +191,10 @@ with no job in the states of limits 1, 2, 4 and 5 below.
     change guards the condition.
 11. While the read of the instances keeps failing in a waking pass, a task with a gone call starts no run: one wake
     ends `NotStarted` for each lease term, until the read succeeds or the wait leaves `Open`. Before this change the
-    run started and read the job `Gone`.
+    run started and read the job `Gone`. Each such wake's claim counts toward the restart bound, since no step
+    commits between the grants: after `RESTART_BOUND` grants `claim` answers `RestartBound`, as for a task whose
+    wakes end `NotStarted` by any other cause, and the task then stands at the bound as
+    `215-claim-refuses-a-task-at-the-restart-bound.md` states.
 12. The kernel still releases no instance, and a call made again behind a cancel provisions anew where `held` lists
     none.
 
@@ -227,7 +234,11 @@ worker's take-in: `restarted_host_cancels_a_parked_call_and_the_task_finishes`,
 `next_walk_submits_a_parked_call_whose_first_submit_was_lost`, `walk_leaves_running_tasks_other_waits_and_live_jobs`,
 `walk_serves_nothing_for_a_task_or_a_wait_that_moved_behind_the_probe`,
 `walk_reads_a_page_a_take_in_and_reaches_a_call_behind_the_first`, `failed_instance_read_in_a_walk_cancels_nothing`
-and `walk_leaves_a_lost_call_whose_completion_stands_stored`. Four landed cases hold rewritten expectations: the leg
+and `walk_leaves_a_lost_call_whose_completion_stands_stored`. Beside the legs of the ticket's table, the cases hold a
+task with three calls whose two gone calls each get one repeat, a failed clock read behind the instances that
+ends the wake, a late submit of a stalled holder behind each cancel that the sandbox refuses, a task that woke by
+the settlement of its other wait inside the walk's probe, a claim that commits at the walk's cancel and wins, and
+a failed read of the stored completions that cancels nothing. Four landed cases hold rewritten expectations: the leg
 of a tool wait with no job in `acceptance::p5::fresh_session_finishes_after_a_worker_kill`, whose fresh run's
 checkpoint lists the job `Live` behind one repeat answered `New` and whose sandbox saw three submits in all; the leg
 of a failed claim page in `acceptance::p5::poll_and_claim_faults_keep_or_end_the_work`, whose fault is armed for the
