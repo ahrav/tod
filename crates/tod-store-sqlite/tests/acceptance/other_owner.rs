@@ -18,7 +18,7 @@ const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
 const OTHER: &str = "/etc/passwd";
 const STORES: [&str; 4] = ["main", "adopted", "log", "sound"];
 
-type Listing = Vec<(OsString, u32, u64, Option<Vec<u8>>)>;
+type Listing = Vec<(OsString, u64, u32, u64, Option<Vec<u8>>)>;
 
 fn refused() -> OpenError {
     OpenError::Failed {
@@ -34,7 +34,7 @@ fn listing(dir: &Path) -> Listing {
         let bytes = found
             .is_file()
             .then(|| fs::read(path).expect("read a file"));
-        (name, found.mode(), found.nlink(), bytes)
+        (name, found.ino(), found.mode(), found.nlink(), bytes)
     };
     let mut all: Listing = fs::read_dir(dir)
         .expect("read a store directory")
@@ -102,13 +102,11 @@ fn child(case: &Path) {
         adopted.join(FILE_NAME),
         log.join(format!("{FILE_NAME}-wal")),
     ];
-    for target in &targets {
-        bind(target);
-    }
     let own = fs::symlink_metadata(case)
         .expect("read the case directory")
         .uid();
     for target in &targets {
+        bind(target);
         let found = fs::symlink_metadata(target).expect("read the bound file");
         assert!(
             found.is_file()

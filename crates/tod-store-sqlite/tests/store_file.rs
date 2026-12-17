@@ -892,7 +892,6 @@ fn from_connection_refuses_a_store_file_with_a_second_link_and_keeps_the_log() {
         before,
         "both directories as found: the log keeps its bytes and no index stands"
     );
-    assert!(!dir.join(format!("{FILE_NAME}-shm")).exists());
     fs::remove_file(outside.join(FILE_NAME)).expect("remove the second name");
     let connection = Connection::open(&file).expect("open the caller's connection");
     let adopted = SqliteStore::from_connection(connection, lagging()).expect("the store adopts");

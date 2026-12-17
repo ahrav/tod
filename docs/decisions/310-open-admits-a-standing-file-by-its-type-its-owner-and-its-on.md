@@ -74,9 +74,10 @@ exclusion of the store, and a lock taken for the repair alone would be a second 
 honors. The repair is safe by what it does. A change of mode by path changes nothing for a descriptor that is open, so
 a live connection of another process goes on, and it opens and closes no descriptor, so no lock of this process falls.
 0600 is the mode that `create` gives every store file, a mode that every check admits, and the mode that the engine
-gives an empty log it has opened. Both reads find one name and 0 bytes on one device and inode, so the file holds no
-frame at either read; a frame written between the second read and the change of mode leaves a log with frames at 0600,
-which is the sound state. A log that holds bytes is never changed, whatever its mode. The blob store's
+gives an empty log it has opened beside a main file at 0600. Both reads find one name and 0 bytes on one device and
+inode, so the file holds no frame at either read; a frame written between the second read and the change of mode
+leaves a log with frames at 0600, which is the sound state. A log that the second read finds with bytes is never
+changed, whatever its mode. The blob store's
 `38-the-engine-files-stand-at-0600-whatever-the-umask.md` gives the same ground for its repair. A second connection
 under the engine's exclusive lock, which the record store uses to remove an empty log behind a refused handle, was
 weighed for the repair: it adds a busy answer and opens the engine on a store that the checks have not yet admitted.
@@ -86,7 +87,7 @@ file with code 0, and against the blob store's string "set an engine file's mode
 **A log past the frame bound.** The engine counts a log's frames in 32 bits and the regions of its index in 16 bits,
 and `67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md` sets the frame bound where those limits stand:
 268,402,654 frames, the last frame of region 65,527 that the engine's Unix index maps where a system page holds eight
-regions, below the 2^32 - 33 frames where the 32-bit sum wraps. A review finding on the pull request of #277 states
+regions. A review finding on the pull request of #277 states
 that a sparse log past those counts wraps the engine's frame count at recovery, and that the step which empties a
 found log then discards a committed prefix. No writer of this store makes such a log. `open` and `from_connection`
 refuse a log that is a regular file and whose length holds more whole frames than the bound behind its header of 32
@@ -151,8 +152,9 @@ store made that log.
    mount that maps owners, the check judges the owner as that view shows it.
 8. The change of mode goes by path. The standard library has no change of mode that refuses a link without a
    descriptor, so a symbolic link planted at the log's name between the repair's second read and its change of mode
-   moves the change to the link's target, and a name that vanishes in that span answers `Failed` at "set the log's mode"
-   with the system's code for a missing entry. The caller's landed duty bounds both: processes of this binary alone
+   moves the change to the link's target, an entry that takes the log's name in that span takes the mode 0600, a file
+   with bytes among them, and a name that vanishes in that span answers `Failed` at "set the log's mode" with the
+   system's code for a missing entry. The caller's landed duty bounds all three: processes of this binary alone
    create or replace entries in the store's directory, whose mode is 0700. A second call opens.
 9. The length is counted at the smallest frame. A log whose page is larger than 512 bytes is refused from the same
    length on, although the engine would count fewer frames in it; the check reads no page size, since that needs a

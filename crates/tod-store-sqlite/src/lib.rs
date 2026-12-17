@@ -76,8 +76,7 @@ const OWNER: &str = "check a store file's owner";
 const LOG_LENGTH: &str = "check the log's length";
 const LOG_MODE: &str = "set the log's mode";
 /// The engine counts a log's frames in 32 bits and its index's mapped 32 KiB regions in the 16-bit `nRegion`
-/// field. `MAX_FRAMES` ends at the last frame of region 65,527. For frame number `f`, the 32-bit sum `f + 33` in
-/// `walFramePage` first wraps at `f = 2^32 - 33`.
+/// field. `MAX_FRAMES` ends at the last frame of region 65,527.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
@@ -285,7 +284,9 @@ impl SqliteStore {
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
     /// When the `-wal` file is empty and its low nine mode bits differ from 0600, `open` calls `owner_only` to set
-    /// its mode to 0600 by path.
+    /// its mode to 0600 by path. `open` then returns `OpenError::setting(OPEN_FILE)` where `owner_only`'s second
+    /// read finds another file, a second hard link or a nonempty file whose low nine mode bits differ from 0600,
+    /// and `OpenError::io(LOG_MODE)` where `fs::set_permissions` fails.
     ///
     /// If resolving the canonical path of `dir` fails for a cause other than an absent entry, `open` returns
     /// `Failed` at "resolve the store directory" at once. If a metadata read of the directory comparison fails
@@ -370,23 +371,25 @@ impl SqliteStore {
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
         };
-        owned(&file, Some(user))?;
+        owned(&file, user)?;
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         let mut masked = None;
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 let log = suffix == "-wal";
-                owned(&found, log.then_some(user))?;
                 if log {
+                    owned(&found, user)?;
                     bounded(&found)?;
+                } else if has_second_link(&found) {
+                    return Err(OpenError::NotRegularFile);
                 }
                 let bits = found.permissions().mode();
-                let needed = if log { OWNER_FILE } else { 0o200 };
                 mode |= bits;
                 if log && found.len() == 0 && bits & 0o777 != OWNER_FILE {
                     masked = Some(found);
                 } else {
+                    let needed = if log { OWNER_FILE } else { 0o200 };
                     protected |= bits & needed != needed;
                 }
                 journal |= suffix == "-journal";
@@ -1070,7 +1073,9 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
     if !found.is_file() {
         return Err(OpenError::NotRegularFile);
     }
-    owned(&found, Some(user))?;
+    owned(&found, user)?;
+    // `gate` checks the `-wal` entry's type. `log_len` treats `NotFound` as length zero and propagates other
+    // metadata errors.
     if let Ok(log) = fs::symlink_metadata(sidecar(main, "-wal"))
         && log.is_file()
     {
@@ -1180,11 +1185,11 @@ fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
 }
 
-fn owned(found: &fs::Metadata, user: Option<u32>) -> Result<(), OpenError> {
+fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
     if has_second_link(found) {
         return Err(OpenError::NotRegularFile);
     }
-    if user.is_some_and(|user| found.uid() != user) {
+    if found.uid() != user {
         return Err(OpenError::setting(OWNER));
     }
     Ok(())

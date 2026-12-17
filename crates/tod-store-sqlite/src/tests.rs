@@ -6410,6 +6410,18 @@ mod directory_sync {
             fs::read(path).expect("read a file")
         }
 
+        fn contents(dir: &Path, skipped: &str) -> Vec<(OsString, Vec<u8>)> {
+            let mut all: Vec<_> = fs::read_dir(dir)
+                .expect("read the directory")
+                .map(|found| found.expect("read an entry"))
+                .filter(|found| found.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|found| found.file_name() != skipped)
+                .map(|found| (found.file_name(), read(&found.path())))
+                .collect();
+            all.sort();
+            all
+        }
+
         #[test]
         fn an_empty_masked_log_stands_at_0600_ahead_of_the_directory_handle_and_the_record_reads() {
             for masked in [0o000, 0o400, 0o200] {
@@ -6447,7 +6459,7 @@ mod directory_sync {
             for masked in [0o200, 0o400, 0o000] {
                 let dir = logged_store("masked-log-with-frames");
                 let path = log(&dir);
-                let (frames, main) = (read(&path), read(&dir.join(FILE_NAME)));
+                let files = contents(&dir, "");
                 set_mode(&path, masked);
                 let before = entries(&dir);
                 let (answer, opens) = counted(&dir);
@@ -6459,8 +6471,8 @@ mod directory_sync {
                 assert_eq!(entries(&dir), before, "{masked:o}: the listing as found");
                 set_mode(&path, 0o600);
                 assert!(
-                    read(&path) == frames && read(&dir.join(FILE_NAME)) == main,
-                    "{masked:o}: the log keeps its frames and the store file its bytes"
+                    contents(&dir, "") == files,
+                    "{masked:o}: the log keeps its frames and every other file its bytes"
                 );
                 let store = SqliteStore::open(&dir, clock())
                     .unwrap_or_else(|error| panic!("{masked:o}: the store opens: {error}"));
@@ -6498,6 +6510,18 @@ mod directory_sync {
                 (Ok(true), 1),
                 "with one name the store opens and reads its record"
             );
+            let path = log(&dir);
+            File::create_new(&path).expect("make an empty log");
+            set_mode(&path, 0o400);
+            fs::hard_link(&path, outside.join(format!("{FILE_NAME}-wal"))).expect("a second name");
+            let before = [&dir, &outside].map(|at| entries(at));
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::NotRegularFile), 0),
+                "an empty masked log with a second name keeps its landed answer"
+            );
+            assert_eq!([&dir, &outside].map(|at| entries(at)), before);
             remove(&outside);
             remove(&dir);
         }
@@ -6509,8 +6533,7 @@ mod directory_sync {
             set_mode(&dir, 0o700);
             let path = log(&dir);
             let made = |at: &Path, mode: u32| {
-                let file = OpenOptions::new().write(true).create_new(true).open(at);
-                drop(file.expect("make an empty file"));
+                drop(File::create_new(at).expect("make an empty file"));
                 set_mode(at, mode);
                 fs::symlink_metadata(at).expect("read the file")
             };
@@ -6573,7 +6596,8 @@ mod directory_sync {
             const AT_THE_BOUND: u64 = 32 + 268_402_654 * 536;
             let dir = logged_store("log-past-the-frame-bound");
             let (path, main) = (log(&dir), dir.join(FILE_NAME));
-            let (frames, bytes) = (read(&path), read(&main));
+            let skipped = format!("{FILE_NAME}-wal");
+            let (frames, files) = (read(&path), contents(&dir, &skipped));
             let sized = |length: u64| {
                 let file = OpenOptions::new().write(true).open(&path);
                 let file = file.expect("open the log to set its length");
@@ -6593,7 +6617,18 @@ mod directory_sync {
                 "the adopted route's preflight"
             );
             assert_eq!(entries(&dir), before, "the listing as found");
-            assert!(read(&main) == bytes, "the store file keeps its bytes");
+            assert!(
+                contents(&dir, &skipped) == files,
+                "every file but the log keeps its bytes"
+            );
+            set_mode(&path, 0o640);
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(refused(LOG_LENGTH)), 0),
+                "the length answers ahead of a group bit"
+            );
+            set_mode(&path, 0o600);
             sized(AT_THE_BOUND);
             assert_eq!(preflight(&main), Ok(()), "the bound's own length passes");
             sized(u64::try_from(frames.len()).expect("a length"));
