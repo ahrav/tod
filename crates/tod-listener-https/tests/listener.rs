@@ -45,20 +45,46 @@ fn keys() -> Keys {
     }
 }
 
-fn client(keys: &Keys, version: &'static SupportedProtocolVersion) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(keys.authority.clone()).expect("the authority");
+fn ring() -> Arc<rustls::crypto::CryptoProvider> {
     #[expect(
         deprecated,
         reason = "the cases' client runs on the listener's one provider"
     )]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn versioned(
+    keys: &Keys,
+    version: &'static SupportedProtocolVersion,
+) -> rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert> {
+    let mut roots = RootCertStore::empty();
+    roots.add(keys.authority.clone()).expect("the authority");
+    ClientConfig::builder_with_provider(ring())
         .with_protocol_versions(&[version])
         .expect("the version")
         .with_root_certificates(roots)
-        .with_no_client_auth();
-    Arc::new(config)
+}
+
+fn client(keys: &Keys, version: &'static SupportedProtocolVersion) -> Arc<ClientConfig> {
+    Arc::new(versioned(keys, version).with_no_client_auth())
+}
+
+#[derive(Debug, Default)]
+struct Asked(AtomicUsize);
+
+impl rustls::client::ResolvesClientCert for Asked {
+    fn resolve(
+        &self,
+        _: &[&[u8]],
+        _: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
 }
 
 fn counting() -> (Handler, Arc<AtomicUsize>) {
@@ -392,7 +418,7 @@ mod ls_1_bind_loopback_or_private {
     #[test]
     fn the_bind_site_refuses_an_address_outside_loopback_and_the_private_ranges() {
         let keys = keys();
-        let refused: [IpAddr; 9] = [
+        let refused: [IpAddr; 17] = [
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -402,6 +428,14 @@ mod ls_1_bind_loopback_or_private {
             "100.64.0.1".parse().expect("an address"),
             "11.0.0.1".parse().expect("an address"),
             "255.255.255.255".parse().expect("an address"),
+            IpAddr::V4(Ipv4Addr::new(9, 255, 255, 255)),
+            IpAddr::V4(Ipv4Addr::new(126, 255, 255, 255)),
+            IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(172, 15, 255, 255)),
+            IpAddr::V4(Ipv4Addr::new(192, 167, 255, 255)),
+            IpAddr::V4(Ipv4Addr::new(192, 169, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 255, 255, 255)),
         ];
         for address in refused {
             let bound = listener(&keys).bind(address, 0);
@@ -503,6 +537,8 @@ mod ls_7_closed_outcome_set {
         let _ = plain.read_to_end(&mut answer);
         let http = |bytes: &[u8]| bytes.windows(5).any(|window| window == b"HTTP/");
         assert!(!http(&answer), "{answer:?}");
+        assert!(!answer.starts_with(b"HTTP"), "{answer:?}");
+        assert!(!unframed(&answer), "{answer:?}");
         let config = client(&keys, &TLS13);
         for request in [
             &b"GET /v1/health HTTP/9.9\r\n\r\n"[..],
@@ -518,6 +554,95 @@ mod ls_7_closed_outcome_set {
 
 fn listener(keys: &Keys) -> Listener {
     Listener::new(&keys.key, &keys.chain, Gate::unwired()).expect("the listener")
+}
+
+mod ls_9_no_certificate_request_while_unwired {
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::{ServerConfig, ServerConnection};
+
+    use super::*;
+
+    fn asking(keys: &Keys) -> Arc<ServerConfig> {
+        let mut roots = RootCertStore::empty();
+        roots.add(keys.authority.clone()).expect("the authority");
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), ring())
+            .allow_unauthenticated()
+            .build()
+            .expect("a verifier that asks");
+        let chain = CertificateDer::pem_slice_iter(keys.chain.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the chain");
+        let key = PrivateKeyDer::from_pem_slice(keys.key.as_bytes()).expect("the key");
+        let config = ServerConfig::builder_with_provider(ring())
+            .with_safe_default_protocol_versions()
+            .expect("the versions")
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, key)
+            .expect("the server");
+        Arc::new(config)
+    }
+
+    fn shake(client: &mut ClientConnection, server: &mut ServerConnection) {
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut flight = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut flight).expect("the client's flight");
+            }
+            let mut rest = &flight[..];
+            while !rest.is_empty() {
+                server.read_tls(&mut rest).expect("the server reads");
+                server.process_new_packets().expect("the client's flight");
+            }
+            let mut flight = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut flight).expect("the server's flight");
+            }
+            let mut rest = &flight[..];
+            while !rest.is_empty() {
+                client.read_tls(&mut rest).expect("the client reads");
+                client.process_new_packets().expect("the server's flight");
+            }
+        }
+    }
+
+    #[test]
+    fn the_unwired_listener_asks_its_client_for_no_certificate_over_tls_1_2_and_1_3() {
+        let keys = keys();
+        let serving = serve(&keys);
+        for version in VERSIONS {
+            let asked = Arc::new(Asked::default());
+            let resolver = Arc::clone(&asked);
+            let config = Arc::new(versioned(&keys, version).with_client_cert_resolver(resolver));
+            let mut stream = handshaken(serving.address, &config);
+            let spoken = stream.conn.protocol_version();
+            assert_eq!(spoken, Some(version.version), "{version:?}");
+            stream
+                .write_all(b"GET /v1/health HTTP/1.1\r\n\r\n")
+                .expect("the probe");
+            let mut answer = Vec::new();
+            let read = stream.read_to_end(&mut answer);
+            read.expect("the refusal ends with the close alert");
+            assert_eq!(answer, REFUSAL, "{version:?}");
+            assert_eq!(
+                asked.0.load(Ordering::SeqCst),
+                0,
+                "{version:?}: the listener asked its client for a certificate"
+            );
+
+            let name = ServerName::try_from("localhost").expect("a name");
+            let mut client = ClientConnection::new(config, name).expect("a client");
+            let mut server = ServerConnection::new(asking(&keys)).expect("a server");
+            shake(&mut client, &mut server);
+            assert_eq!(client.protocol_version(), Some(version.version));
+            assert_eq!(
+                asked.0.load(Ordering::SeqCst),
+                1,
+                "{version:?}: the control, a server that asks, reaches the client's resolver"
+            );
+        }
+    }
 }
 
 mod ls_6_one_deadline_of_handshake_and_head {
@@ -698,6 +823,32 @@ mod ls_3_bounds_through_the_listener {
             assert_eq!(past, b"", "{version:?}: 65 headers");
         }
         assert_eq!(serving.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_head_one_byte_past_the_bound_leaves_its_last_record_unread_in_the_transport() {
+        let keys = keys();
+        for version in VERSIONS {
+            let config = client(&keys, version);
+            let duplex = Duplex::new(&config, &sized(16_385), 1, Duration::ZERO);
+            let outcome = duplex.served(&listener(&keys));
+            let long = Outcome::Closed(Closed::Head(HeadError::Long));
+            assert_eq!(outcome, long, "{version:?}");
+            let script = duplex.script();
+            let unread = &script.out[script.at..];
+            let [23, 3, _, high, low, body @ ..] = unread else {
+                panic!(
+                    "{version:?}: {} bytes of the head's last record stay unread",
+                    unread.len()
+                );
+            };
+            assert_eq!(
+                body.len(),
+                usize::from(u16::from_be_bytes([*high, *low])),
+                "{version:?}: the record of the byte past 16 KiB stays whole in the transport"
+            );
+            assert_eq!(script.late, 0, "{version:?}");
+        }
     }
 
     #[test]
@@ -889,11 +1040,38 @@ mod ep_14_no_request_text_and_no_key {
         }
     }
 
+    fn base64(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let digit = |word: u32, at: u32| char::from(DIGITS[(word >> (18 - 6 * at) & 63) as usize]);
+        let (groups, _) = bytes.as_chunks::<3>();
+        let words = groups
+            .iter()
+            .map(|[a, b, c]| u32::from_be_bytes([0, *a, *b, *c]));
+        words
+            .flat_map(|word| (0..4).map(move |at| digit(word, at)))
+            .collect()
+    }
+
+    fn spellings(marker: &[u8]) -> Vec<Vec<u8>> {
+        let mut spellings = vec![
+            marker.to_vec(),
+            hex(marker, false).into_bytes(),
+            hex(marker, true).into_bytes(),
+        ];
+        for lead in 0..3 {
+            let led = [&[0_u8; 2][..lead], marker].concat();
+            let text = base64(&led[..led.len() / 3 * 3]);
+            spellings.push(text.as_bytes()[4 * lead.min(1)..].to_vec());
+        }
+        spellings
+    }
+
     fn needles(key_pem: &str) -> Vec<Vec<u8>> {
         let der = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
             .map(|key| key.secret_der().to_vec())
             .unwrap_or_default();
-        let mut needles = vec![MARKER.as_bytes().to_vec()];
+        let mut needles = spellings(MARKER.as_bytes());
         if !der.is_empty() {
             needles.push(der.clone());
             needles.push(hex(&der, false).into_bytes());
@@ -925,9 +1103,16 @@ mod ep_14_no_request_text_and_no_key {
         let (key, chain) = (keys.key.clone(), keys.chain.clone());
         let end = "-----END CERTIFICATE-----\n";
         let (leaf, issuer) = chain.split_once(end).expect("a leaf and its issuer");
+        let block = |body: &str| {
+            format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n")
+        };
+        let decoded = base64(format!("{MARKER}\r\n").as_bytes());
         vec![
             (other.to_owned(), chain.clone(), ListenerError::Key),
             (planted.to_owned(), chain.clone(), ListenerError::Key),
+            (String::new(), chain.clone(), ListenerError::Key),
+            (block(MARKER), chain.clone(), ListenerError::Key),
+            (block(&decoded), chain.clone(), ListenerError::Key),
             ("not a key".to_owned(), chain.clone(), ListenerError::Key),
             (key.clone(), format!("{JUNK}{chain}"), ListenerError::Key),
             (key.clone(), MARKER.to_owned(), ListenerError::Chain),
@@ -1020,6 +1205,20 @@ mod ep_14_no_request_text_and_no_key {
             holds(&shown, &searched),
             "the control: the key's hexadecimal digits are found"
         );
+        for lead in 0..3 {
+            let note = format!("{}{MARKER}\r\n\r\n", "x".repeat(lead));
+            for upper in [false, true] {
+                assert!(
+                    holds(&hex(note.as_bytes(), upper), &searched),
+                    "the control: the marker's hexadecimal digits are found"
+                );
+            }
+            let encoded = base64(&note.as_bytes()[..note.len() / 3 * 3]);
+            assert!(
+                holds(&encoded, &searched),
+                "the control: the marker's base64 is found behind {lead} bytes"
+            );
+        }
     }
 
     fn refused(keys: &Keys) -> Outcome {
@@ -1217,6 +1416,15 @@ mod gt_5_no_bypass {
         const BY_DEFAULT: bool = true;
     }
 
+    fn code_lines<'a>(texts: &'a [String], holds: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+        let code = texts.iter().flat_map(|text| text.lines()).map(str::trim);
+        let mut found: Vec<&str> = code
+            .filter(|line| !line.starts_with("//") && holds(line))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
     #[test]
     fn the_sources_build_an_admission_in_one_expression_that_admit_alone_hands_out() {
         let mut files = Vec::new();
@@ -1225,14 +1433,39 @@ mod gt_5_no_bypass {
             .iter()
             .map(|file| std::fs::read_to_string(file).expect("a source file reads"))
             .collect();
-        let lines = |holds: &dyn Fn(&str) -> bool| {
-            let code = texts.iter().flat_map(|text| text.lines()).map(str::trim);
-            let mut found: Vec<&str> = code
-                .filter(|line| !line.starts_with("//") && holds(line))
-                .collect();
-            found.sort_unstable();
-            found
-        };
+        let lines = |holds: &dyn Fn(&str) -> bool| code_lines(&texts, holds);
+        assert_eq!(
+            lines(&|line| line.contains("Admission")),
+            [
+                "Action, Admission, Cause, Connection, Framing, Gate, Refusals, Refused, framing, refusal,",
+                "Ok(Admission { action, length })",
+                "fn judge(&self, head: &Head) -> Result<Admission, Cause> {",
+                "impl Admission {",
+                "pub struct Admission {",
+                "pub type Handler = Box<dyn Fn(&Admission, &mut dyn Read) -> Answer + Send + Sync>;",
+                "pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
+                "use crate::gate::{Admission, Connection, Gate, Refusals, refusal};",
+            ],
+            "each line of code that names the type"
+        );
+        let aliased = [concat!(
+            "type Pass = Admission;\n",
+            "fn pass() -> Pass {\n",
+            "    Pass { action: Action::Health, length: 0 }\n",
+            "}\n"
+        )
+        .to_owned()];
+        assert_eq!(
+            code_lines(&aliased, &|line| line.contains("Admission")),
+            ["type Pass = Admission;"],
+            "the control: an alias names the type on one more line"
+        );
+        let built = |line: &str| line.contains("Admission {") || line.contains("-> Admission");
+        assert_eq!(
+            code_lines(&aliased, &built),
+            Vec::<&str>::new(),
+            "the control: the searches below read the type's own name"
+        );
         assert_eq!(
             lines(&|line| line.contains("Admission {")),
             [
@@ -1391,6 +1624,37 @@ mod ls_1_one_bind_site {
         let text =
             std::fs::read_to_string(crates.join(&expected[0].0)).expect("the server's source");
         assert_eq!(text.matches("TcpListener::bind").count(), 1);
+        let sockets = ["TcpListener", "UdpSocket", "UnixListener", "UnixDatagram"];
+        let naming = relative(&crates, hits(&files, &sockets));
+        let server = (expected[0].0.clone(), sockets[0].to_owned());
+        assert_eq!(naming, [server], "the files that name a type that binds");
+        let named = |text: &str| -> Vec<String> {
+            let code = text.lines().map(str::trim);
+            let named = code.filter(|line| {
+                !line.starts_with("//") && sockets.iter().any(|socket| line.contains(socket))
+            });
+            named.map(str::to_owned).collect()
+        };
+        let lines = [
+            "use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};",
+            "let socket = TcpListener::bind((host, port)).map_err(failed)?;",
+            "let socket = TcpListener::from(OwnedFd::from(socket));",
+            "socket: TcpListener,",
+        ];
+        assert_eq!(named(&text), lines, "each line of code that names the type");
+        let alias = "use std::net::TcpListener as Quiet;";
+        let aliased =
+            format!("{text}{alias}\nfn second() {{\n    let _ = Quiet::bind(\"[::1]:0\");\n}}\n");
+        assert_eq!(
+            aliased.matches("TcpListener::bind").count(),
+            1,
+            "the control: a bind through an alias adds no spelling of the first census"
+        );
+        assert_eq!(
+            named(&aliased),
+            [&lines[..], &[alias]].concat(),
+            "the control: the alias names the type on one more line"
+        );
     }
 
     #[test]
@@ -1442,6 +1706,83 @@ mod ls_1_one_bind_site {
     }
 }
 
+mod one_tls_provider {
+    use super::gt_5_no_bypass::crate_dir;
+    use super::*;
+
+    const FEATURES: [&str; 3] = ["ring", "std", "tls12"];
+
+    fn features(line: &str) -> Vec<&str> {
+        let list = line.split_once("features = [");
+        let list = list.and_then(|(_, list)| list.split_once(']'));
+        let (list, _) = list.unwrap_or_default();
+        let features = list
+            .split(',')
+            .map(|feature| feature.trim().trim_matches('"'));
+        features.filter(|feature| !feature.is_empty()).collect()
+    }
+
+    fn names_the_library(line: &str) -> bool {
+        let rest = line.strip_prefix("rustls");
+        rest.is_some_and(|rest| rest.starts_with([' ', '=', '.']))
+    }
+
+    fn faults(manifest: &str) -> Vec<&str> {
+        let lines = manifest.lines().map(str::trim);
+        let faulty = lines.filter(|line| {
+            let other = line.contains("aws-lc") || line.contains("aws_lc");
+            let set = line.contains("default-features = false") && features(line) == FEATURES;
+            other || (names_the_library(line) && !set)
+        });
+        faulty.collect()
+    }
+
+    #[test]
+    fn each_manifest_names_ring_alone_and_the_built_listener_installs_it() {
+        let crates = crate_dir().join("..");
+        let mut manifests = vec![crates.join("..").join("Cargo.toml")];
+        for entry in std::fs::read_dir(&crates).expect("a listing") {
+            let manifest = entry.expect("an entry").path().join("Cargo.toml");
+            if manifest.is_file() {
+                manifests.push(manifest);
+            }
+        }
+        assert!(manifests.len() > 10, "the workspace's manifests");
+        let mut naming = 0;
+        for manifest in &manifests {
+            let text = std::fs::read_to_string(manifest).expect("a manifest reads");
+            assert_eq!(faults(&text), Vec::<&str>::new(), "{}", manifest.display());
+            naming += usize::from(text.lines().any(names_the_library));
+        }
+        assert_eq!(naming, 2, "the listener's crate and the package `tod`");
+        let own = std::fs::read_to_string(crate_dir().join("Cargo.toml")).expect("the manifest");
+        let line = own.lines().find(|line| names_the_library(line));
+        let line = line.expect("the listener's line for the TLS library");
+        assert_eq!(features(line), FEATURES);
+        for planted in [
+            line.replace("\"ring\"", "\"aws_lc_rs\", \"ring\""),
+            line.replace("\"ring\", ", ""),
+            line.replace("default-features = false, ", ""),
+            "rustls = \"0.23\"".to_owned(),
+            "aws-lc-rs = \"1\"".to_owned(),
+        ] {
+            assert_ne!(
+                planted, line,
+                "the control differs from the manifest's line"
+            );
+            assert_eq!(faults(&planted), [planted.as_str()], "the control");
+        }
+        let _ = listener(&keys());
+        let installed = rustls::crypto::CryptoProvider::get_default();
+        let installed = installed.expect("the listener's build installs the process's provider");
+        assert_eq!(
+            format!("{installed:?}"),
+            format!("{:?}", ring()),
+            "the process's provider reads as ring's"
+        );
+    }
+}
+
 #[test]
 fn the_working_figures_stand_at_their_values() {
     let figures = (WORKERS, HEAD, BODY, ANSWER, PAUSE);
@@ -1459,7 +1800,7 @@ fn the_working_figures_stand_at_their_values() {
 fn a_tcp_stream_takes_the_time_left_as_its_read_and_write_timeouts() {
     let peer = std::net::TcpListener::bind("127.0.0.1:0").expect("a peer on loopback");
     let mut stream = TcpStream::connect(peer.local_addr().expect("the peer")).expect("a stream");
-    let left = Duration::from_secs(7);
+    let left = Duration::from_millis(3_500);
     stream.limit(left).expect("the limit");
     assert_eq!(stream.read_timeout().expect("a read timeout"), Some(left));
     assert_eq!(stream.write_timeout().expect("a write timeout"), Some(left));
@@ -1640,6 +1981,11 @@ mod a_stop_of_a_running_listener {
         }
     }
 
+    fn tasks() -> usize {
+        let tasks = std::fs::read_dir("/proc/self/task").expect("the process's tasks");
+        tasks.count()
+    }
+
     fn full(address: SocketAddr) -> Vec<File> {
         let held = descriptors();
         let wake = TcpStream::connect(address).map_err(|error| error.raw_os_error());
@@ -1666,8 +2012,14 @@ mod a_stop_of_a_running_listener {
             .expect("a bind on loopback");
         let address = bound.address();
         let (handler, calls) = counting();
+        let before = tasks();
         let serving = bound.serve(handler).expect("the workers start");
         accepting(WORKERS);
+        assert_eq!(
+            tasks(),
+            before + WORKERS,
+            "the start adds eight tasks to the {before} of the test binary"
+        );
         let held = full(address);
         println!("\n@idle full");
         drop(serving);
@@ -1705,12 +2057,18 @@ mod a_stop_of_a_running_listener {
             .expect("a bind on loopback");
         let address = bound.address();
         let (handler, calls) = counting();
+        let before = tasks();
         let serving = bound.serve_on(handler, clock).expect("the workers start");
         let mut peer = TcpStream::connect(address).expect("a connection");
         reaches
             .recv()
             .expect("the worker reads the clock before its first read");
         let idle = accepting(WORKERS - 1);
+        assert_eq!(
+            tasks(),
+            before + WORKERS,
+            "seven idle workers and the one that serves, beside the {before} of the test binary"
+        );
         let held = full(address);
         println!("\n@serving full");
         release.send(idle).expect("identify the idle workers");
@@ -1833,10 +2191,18 @@ fn the_workers_read_their_accept_time_and_deadlines_from_the_clock_they_are_give
     offset.store(110_000, Ordering::SeqCst);
     let _ = stream.write_all(probe).and_then(|()| stream.flush());
     let mut answer = Vec::new();
-    let _ = stream.read_to_end(&mut answer);
+    let read = stream.read_to_end(&mut answer);
     assert_eq!(
         answer, b"",
         "a head sent at the head's deadline reads no HTTP byte"
+    );
+    let ended = read.map_err(|error| error.kind());
+    assert!(
+        matches!(
+            ended,
+            Err(io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)
+        ),
+        "the listener ends the connection at the deadline, where the probe read {ended:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -1915,9 +2281,36 @@ fn a_close_alert_that_fails_after_the_whole_refusal_reads_refused() {
     }
 }
 
-/// The tests use `HTTP/` in `wire` as a marker for plaintext HTTP in listener output.
+/// `unframed` reads `wire` as TLS records: each opens with a content type from 20 to 23, the major version 3 and
+/// its length. `unframed` flags bytes outside complete TLS records as possible plaintext.
 fn unframed(wire: &[u8]) -> bool {
-    wire.windows(5).any(|window| window == b"HTTP/")
+    let mut rest = wire;
+    while let [kind, 3, _, high, low, after @ ..] = rest {
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        if !(20..=23).contains(kind) || after.len() < length {
+            return true;
+        }
+        rest = &after[length..];
+    }
+    !rest.is_empty() || wire.windows(5).any(|window| window == b"HTTP/")
+}
+
+#[test]
+fn the_wire_check_reads_whole_tls_records_and_finds_each_byte_outside_one() {
+    let alert = [21, 3, 3, 0, 2, 2, 50];
+    let data = [&[23, 3, 3, 0, 5][..], b"HTTP/"].concat();
+    assert!(!unframed(b"") && !unframed(&alert));
+    assert!(!unframed(&[alert, alert].concat()));
+    for plain in [&b"HTTP"[..], b"H", b"HTTP/1.1 403 Forbidden\r\n\r\n"] {
+        assert!(unframed(plain), "{plain:?}");
+        assert!(unframed(&[&alert[..], plain].concat()), "{plain:?}");
+        assert!(unframed(&[plain, &alert[..]].concat()), "{plain:?}");
+    }
+    assert!(unframed(&alert[..6]), "a record cut inside its body");
+    assert!(unframed(&alert[..3]), "a record cut inside its header");
+    assert!(unframed(&[24, 3, 3, 0, 0]), "a content type past 23");
+    assert!(unframed(&[21, 2, 0, 0, 0]), "a major version other than 3");
+    assert!(unframed(&data), "a whole record that holds the marker");
 }
 
 #[test]
