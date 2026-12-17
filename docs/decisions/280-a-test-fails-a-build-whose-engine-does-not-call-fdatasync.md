@@ -10,10 +10,12 @@ as correct and slower, and until this entry no test failed it.
 ## The test
 
 `crates/tod-intake-spool/tests/engine_sync.rs`, an integration test of the spool's crate that Cargo finds by itself,
-opens a connection in memory through the binding and drops it, reads its own executable, parses the dynamic symbol
-table of the little-endian 64-bit ELF file, and asserts of the undefined names, in one assertion, the four values:
-they hold `fcntl`, which shows that the parse found symbols; they hold no name that begins `sqlite3_`, which shows
-that the engine is compiled in and no system library's; they hold `fdatasync`; and they do not hold `fsync`.
+opens a connection in memory through the binding and drops it, reads the running executable through
+`/proc/self/exe`, parses the dynamic symbol table of the little-endian 64-bit ELF file, and asserts of the undefined
+names, in one assertion, the four values: they hold `fcntl` or `fcntl64`, the two names under which the GNU library
+gives that call, which shows that the parse found symbols; they hold no name that begins `sqlite3_`, which shows
+that no shared library supplies the engine; they hold `fdatasync`; and they do not hold `fsync`. The second value
+leaves open which archive the link took.
 
 Three conditions keep the test true, and this entry states them, since the builders' comment check refused each
 wording of the file's doc comment:
@@ -49,13 +51,14 @@ The entry of #225 keeps its bytes; each sentence below reads as stated.
   This ticket is the repair of the index's mode in the record store and the spool. The index under another owner, in
   three stores, moves to a later ticket, with the repair of the log's mode and owner. The condition does not end
   with this ticket: it stands until that later ticket lands, for the log and for an index under another owner, and
-  the service's set-up keeps it meanwhile, as limit 1 of the two stores' entries states.
+  the ticket that limit 1 of the two stores' entries names makes the service's set-up keep it.
 
 ## What stays
 
 The engine test reads what is linked into its own executable, on little-endian 64-bit Linux with the GNU library
-alone. A deploy build made under another environment is not judged. A build that keeps dead code at link time, or
-that links the GNU library statically, fails the test without a fault of the engine's: the first can keep a caller
-of `fsync` from the standard library, and the second leaves no undefined name of the library. The test reads the
-symbols that the link selected, and leaves open which define selected `fdatasync`, as the entry of #225 says of the
+alone. A deploy build made under another environment is not judged. A build that keeps dead code at link time, a
+linker that keeps the import of a call whose callers its collection of unused sections removed, and a build that
+links the GNU library statically fail the test without a fault of the engine's: the first two can keep the import of
+`fsync` from the standard library, and the third leaves no undefined name of the library. The test reads the symbols
+that the link selected, and leaves open which define selected `fdatasync`, as the entry of #225 says of the
 archive's symbols.

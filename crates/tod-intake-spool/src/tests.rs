@@ -6096,6 +6096,7 @@ thread_local! {
 }
 
 pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    before_read(path);
     let armed = FAIL_METADATA.with_borrow(|fail| fail.as_deref() == Some(path));
     if armed && PASS_METADATA.get() > 0 {
         PASS_METADATA.set(PASS_METADATA.get() - 1);
@@ -10131,11 +10132,7 @@ fn set_index_mode(dir: &Path, bits: u32) {
 }
 
 fn emptied(dir: &Path, bits: u32) {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(index_of(dir))
-        .and_then(|index| index.set_len(0))
-        .expect("empty the index that the writer kept");
+    set_len(&index_of(dir), 0);
     set_index_mode(dir, bits);
 }
 
@@ -10164,6 +10161,19 @@ fn reopened(dir: &Path, row: &str) -> ((u64, u64), u32) {
 #[test]
 fn a_first_open_sets_0600_on_an_empty_index_and_keeps_an_index_with_bytes() {
     use std::os::unix::fs::MetadataExt;
+    let rerun = std::env::var_os(UNPRIVILEGED).is_some();
+    if rerun {
+        println!("{STARTED}");
+    }
+    if modes_bypassed() {
+        assert!(!rerun, "the rerun opens a file at mode 0000");
+        let test = "tests::a_first_open_sets_0600_on_an_empty_index_and_keeps_an_index_with_bytes";
+        assert!(
+            held_without_bypass(test),
+            "a run that the modes bind passes"
+        );
+        return;
+    }
     for (row, bits, empty) in [
         ("a sound index", 0o600, false),
         ("the engine's index at 0644", 0o644, false),
@@ -10191,11 +10201,27 @@ fn a_first_open_sets_0600_on_an_empty_index_and_keeps_an_index_with_bytes() {
         assert_eq!(mode, expected, "{row}: the index's mode behind the open");
         case.remove();
     }
+    if rerun {
+        println!("{MODES_HELD}");
+    }
 }
 
 #[test]
 fn an_open_under_the_shared_lock_leaves_an_empty_index_at_a_masked_mode() {
     use std::os::unix::fs::PermissionsExt;
+    let rerun = std::env::var_os(UNPRIVILEGED).is_some();
+    if rerun {
+        println!("{STARTED}");
+    }
+    if modes_bypassed() {
+        assert!(!rerun, "the rerun opens a file at mode 0000");
+        let test = "tests::an_open_under_the_shared_lock_leaves_an_empty_index_at_a_masked_mode";
+        assert!(
+            held_without_bypass(test),
+            "a run that the modes bind passes"
+        );
+        return;
+    }
     let mut case = case("shared-masked-index");
     let (dir, _) = two_commits(&mut case, true);
     emptied(&dir, 0o200);
@@ -10224,6 +10250,9 @@ fn an_open_under_the_shared_lock_leaves_an_empty_index_at_a_masked_mode() {
     assert_eq!(files(&dir).1, log, "the log keeps its bytes");
     drop(held);
     case.remove();
+    if rerun {
+        println!("{MODES_HELD}");
+    }
 }
 
 #[test]
@@ -10239,6 +10268,7 @@ fn open_refuses_an_index_that_is_no_regular_file() {
     let log = files(&dir).1;
     let fifo = |bits: u32| {
         mkfifo(&index);
+        set_index_mode(&dir, 0o600);
         let both = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -10286,35 +10316,160 @@ fn open_refuses_an_index_that_is_no_regular_file() {
     case.remove();
 }
 
-#[test]
-fn a_first_open_whose_second_read_of_an_empty_index_fails_leaves_its_mode() {
+const MODES_HELD: &str = "the planted modes held";
+
+fn modes_bypassed() -> bool {
     use std::os::unix::fs::PermissionsExt;
-    for (passed, bits, row) in [
-        (3, 0o400, "the repair's second read fails"),
-        (
-            4,
-            0o600,
-            "the kept connection's first read of the entries fails",
-        ),
+    let mut case = case("mode-probe");
+    let probe = case.file(case.path().join("probe"));
+    File::create_new(&probe).expect("make the probe");
+    let mode = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(&probe, mode).expect("set the probe's mode");
+    let bypassed = File::open(&probe).is_ok();
+    case.remove();
+    bypassed
+}
+
+fn held_without_bypass(test: &str) -> bool {
+    unprivileged(test).is_some_and(|output| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains(&format!("{MODES_HELD}\n"))
+    })
+}
+
+type Armed = Option<(PathBuf, u32, Box<dyn FnOnce()>)>;
+
+thread_local! {
+    static BEFORE_READ: std::cell::RefCell<Armed> = const { std::cell::RefCell::new(None) };
+}
+
+fn before_read(path: &Path) {
+    let due = BEFORE_READ.with_borrow_mut(|armed| {
+        let (at, passed, _) = armed.as_mut()?;
+        if at.as_path() != path {
+            return None;
+        }
+        if *passed > 0 {
+            *passed -= 1;
+            return None;
+        }
+        armed.take().map(|(_, _, change)| change)
+    });
+    if let Some(change) = due {
+        change();
+    }
+}
+
+#[test]
+fn the_repair_s_second_read_sets_the_mode_of_the_same_empty_file_alone() {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut case = case("index-second-read");
+    let index = case.file(case.path().join("spool.db-shm"));
+    let other = case.file(case.path().join("other"));
+    let second = case.file(case.path().join("second"));
+    let masked = |at: &Path| {
+        let mode = std::fs::Permissions::from_mode(0o400);
+        std::fs::set_permissions(at, mode).expect("set the mode");
+    };
+    for (row, expected) in [
+        ("the same file", Some((true, 1, 0, 0o600))),
+        ("another file", Some((false, 1, 0, 0o400))),
+        ("bytes", Some((true, 1, 5, 0o400))),
+        ("a second link", Some((true, 2, 0, 0o400))),
+        ("a vanished name", None),
     ] {
-        let mut case = case("index-second-read");
-        let (dir, _) = two_commits(&mut case, true);
-        emptied(&dir, 0o400);
-        settled(&dir);
-        let index = index_of(&dir.canonicalize().expect("the spool path"));
+        let mut made = File::create_new(&index).expect("make an empty index");
+        masked(&index);
+        let first = std::fs::symlink_metadata(&index).expect("the first read");
+        let (at, aside, link) = (index.clone(), other.clone(), second.clone());
+        let change: Box<dyn FnOnce()> = match row {
+            "another file" => Box::new(move || {
+                File::create_new(&aside).expect("make another file");
+                masked(&aside);
+                std::fs::rename(&aside, &at).expect("replace the index");
+            }),
+            "bytes" => Box::new(move || made.write_all(b"index").expect("give the index bytes")),
+            "a second link" => Box::new(move || std::fs::hard_link(&at, &link).expect("link")),
+            "a vanished name" => Box::new(move || std::fs::remove_file(&at).expect("remove")),
+            _ => Box::new(|| {}),
+        };
+        BEFORE_READ.set(Some((index.clone(), 1, change)));
+        assert_eq!(super::owner_only(&index), Ok(()), "{row}");
+        let ran = BEFORE_READ.with_borrow(Option::is_none);
+        assert!(ran, "{row}: the change ran ahead of the second read");
+        let found = std::fs::symlink_metadata(&index).ok().map(|found| {
+            let same = (found.dev(), found.ino()) == (first.dev(), first.ino());
+            let mode = found.permissions().mode() & 0o777;
+            (same, found.nlink(), found.len(), mode)
+        });
+        assert_eq!(found, expected, "{row}: the entry at the index's name");
+        for name in [&index, &second] {
+            if std::fs::symlink_metadata(name).is_ok() {
+                std::fs::remove_file(name).expect("remove the row's file");
+            }
+        }
+    }
+    case.remove();
+}
+
+#[test]
+fn a_failed_read_of_the_repair_leaves_the_index_s_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    for passed in [0, 1] {
+        let mut case = case("index-read-fails");
+        let index = case.file(case.path().join("spool.db-shm"));
+        File::create_new(&index).expect("make an empty index");
+        let mode = std::fs::Permissions::from_mode(0o400);
+        std::fs::set_permissions(&index, mode).expect("set the index's mode");
         PASS_METADATA.set(passed);
         FAIL_METADATA.set(Some(index.clone()));
-        let answer = IntakeSpool::open(&dir).map(drop);
         let failed = OpenError::Failed {
             step: "read the spool's metadata",
             code: 5,
         };
-        assert_eq!(answer, Err(failed), "{row}");
+        let row = format!("the read behind {passed} passed reads fails");
+        assert_eq!(super::owner_only(&index), Err(failed), "{row}");
         let fired = FAIL_METADATA.with_borrow(Option::is_none) && PASS_METADATA.get() == 0;
-        assert!(fired, "{row}: the read after {passed} passed reads failed");
+        assert!(fired, "{row}: the failure fired");
         let found = std::fs::symlink_metadata(&index).expect("read the index");
         let mode = found.permissions().mode() & 0o777;
-        assert_eq!((found.len(), mode), (0, bits), "{row}: the index's mode");
+        assert_eq!((found.len(), mode), (0, 0o400), "{row}: the index's mode");
         case.remove();
     }
+}
+
+#[test]
+fn a_first_open_sets_the_index_s_mode_ahead_of_the_kept_connection() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("index-ahead-of-kept");
+    let (dir, _) = two_commits(&mut case, true);
+    emptied(&dir, 0o400);
+    settled(&dir);
+    let index = index_of(&dir);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let entered = IntakeSpool::enter(
+        &dir,
+        |at: &Path| {
+            let found = std::fs::symlink_metadata(&index).expect("read the index");
+            let mode = found.permissions().mode() & 0o777;
+            seen.borrow_mut().push((found.len(), mode));
+            connect(at)
+        },
+        |at: &Path| File::open(at),
+        &File::sync_all,
+    );
+    let handle = entered.expect("open beside the masked index");
+    assert_eq!(
+        account(&handle),
+        second_commit(true),
+        "every delivery reads"
+    );
+    drop(handle);
+    assert_eq!(
+        seen.into_inner(),
+        [(0, 0o600)],
+        "the kept connection opens beside the index empty at 0600"
+    );
+    case.remove();
 }
