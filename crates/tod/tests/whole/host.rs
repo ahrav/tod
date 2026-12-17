@@ -453,13 +453,15 @@ fn step(
             };
             steps.sites().pass("replace.move:after");
         }
-        let rested = !moved && steps.as_deref().is_none_or(|steps| steps.at_rest(records));
         if tidies
             && seeking
             && let Some(steps) = steps.as_deref_mut()
         {
             steps.tidy(records);
         }
+        // The host checks `rested` after the carry so an unread copy appended during the pass keeps the
+        // host stepping.
+        let rested = !moved && steps.as_deref().is_none_or(|steps| steps.at_rest(records));
         if settled_at.is_none() && seeking && rested && settled(root, records, spool) {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             settled_at = Some(started.elapsed());
