@@ -2657,6 +2657,7 @@ fn open_beside_a_lock_held_on_the_parent_asks_for_no_further_try() {
     let mut case = case("parent-lock-tries");
     let (dir, created) = spool(&mut case);
     drop(created);
+    settled(&dir);
     let held = File::open(case.path()).expect("open the parent");
     held.lock()
         .expect("hold the parent's lock from another descriptor");
