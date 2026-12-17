@@ -243,7 +243,11 @@ impl Kernel {
         let Some(bytes) = stored.map_err(unavailable)? else {
             return Ok(true);
         };
-        if live.until > self.now()? {
+        if live.until <= self.now()? {
+            return Ok(true);
+        }
+        let current = self.load::<Task>(&Key::Task(owner.id))?;
+        if current.is_some_and(|(task, _)| task.state != TaskState::Cancelled) {
             let _ = self.ports.sandbox.submit(live.instance, report.job, &bytes);
         }
         Ok(true)

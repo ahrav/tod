@@ -4983,6 +4983,45 @@ mod acceptance {
             world.sandbox = Some(probed.clone());
             let stored = dead_call(&world, &input, None);
             let (task, job) = (stored.task, stored.job);
+            let (peer, store, _) = world.second();
+            let cancel = move || {
+                let records = store.records();
+                records.kill_after(records.commits() + 1);
+                let _ = peer.cancel_task(task);
+            };
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            let puts = fresh.puts.clone();
+            probed.arm(job, move || {
+                *locked(&puts.before_get) = Some(Box::new(cancel))
+            });
+            assert_eq!(fresh.did(), PassKind::Claimed);
+            let ended = fresh.did();
+            assert!(
+                matches!(ended, PassKind::Ended(_)),
+                "a task cancelled behind the probe starts no run: {ended:?}"
+            );
+            assert_eq!(
+                world.rig.task(task).0.state,
+                TaskState::Cancelled,
+                "the task's cancel committed inside the command's read"
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "the cancel's sweep of the waits did not land"
+            );
+            assert!(
+                probed.sent().is_empty(),
+                "a task cancelled behind the probe and ahead of the submit gets no job"
+            );
+            assert_eq!(world.submitted().len(), 1);
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
+            let (task, job) = (stored.task, stored.job);
             let other = world.task("foreign");
             let (holder, _, _) = world.second();
             let lease = holder.claim(other).unwrap();

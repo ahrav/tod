@@ -26,7 +26,7 @@ was provisioned behind the call.
 
 | What the rule finds | What it does |
 |---|---|
-| such an instance stands, the blob store of the wait's compartment holds the call's command under the hash its call note holds, and the instance's limit lies after the store's clock, read behind the blob read | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
+| such an instance stands, the blob store of the wait's compartment holds the call's command under the hash its call note holds, the instance's limit lies after the store's clock, read behind the blob read, and the task does not read `Cancelled` at a read ahead of the submit | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
 | such an instance stands at or past its limit by the store's clock, or the blob store holds no command | nothing: no submit, and the wait stays `Open` for the timeout at its deadline |
 | the task holds no instance whose limit is the wait's deadline, and the search finds no pending completion of the wait | the wait is cancelled; nothing is submitted |
 | the task holds no such instance, and the search finds a pending completion of the wait | nothing: the take-in settles the wait with that completion |
@@ -123,8 +123,8 @@ call. A walk makes one page read of the due index for each page of open waits in
 waits one point read of its task's row; for each wait of a parked task one point read of a note; and for each
 parked tool call whose note stands in its wait's compartment one probe of the sandbox. A call that reads `Gone`
 costs one point read of its wait and one read of the instances. Where an instance of its limit stands it then costs
-one blob read, where the blob store holds the command one clock read, and where the limit lies after the clock one
-submit. Where none stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
+one blob read, where the blob store holds the command one clock read, where the limit lies after the clock one
+point read of the task, and where the task does not read `Cancelled` one submit. Where none stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
 two point reads and one commit. Walks start at least one period apart and read one page a take-in, so each worker
 probes each parked tool call once a walk, and the gap between two probes of one call is one period and the
 take-ins of the walk that reaches it; a repeat costs one submit. A call that the sandbox does not take is submitted
@@ -246,8 +246,11 @@ and a run that calls again gets a second job beside the first call's repeat; a r
 the same call hold no order on the wait row; and the walk reads no pause, as `run_tool` reads none under a held
 lease (`82-either-worker-entry-point-requires-pause-enforcement.md`, `215-claim-refuses-under-the-store-s-pause.md`),
 so under the store's pause it still submits a stored call again and cancels a lost call's wait, and `claim` refuses
-the task that cancel stores `Pending`. A repeat for a task whose cancel committed ahead of its waits' cancel runs
-under the call's id, and its result settles nothing.
+the task that cancel stores `Pending`. The repeat reads its task again ahead of the submit
+and makes none where the task reads `Cancelled`. A cancel that commits between that read and the submit still races
+it, as behind `run_tool`'s own submit: the job runs under the call's id, and its result completes the wait where the
+wait still reads `Open` when the result arrives, and settles nothing where the cancel's sweep of the waits came
+first.
 
 **The forms weighed.** A run's own second call beside an open first wait cannot finish, and the sandbox port
 already makes a repeat under one id safe, so the kernel repeats the stored call and every worker makes the repeat.
