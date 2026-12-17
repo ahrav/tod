@@ -301,23 +301,95 @@ mod window {
 }
 
 mod start {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::record_store::{Record, RecordKind};
-    use tod_core::records::{Key, OperationState, TaskId, TaskState, Timestamp, WorkerId};
+    use tod_core::ports::runner::{RunPoll, Runner, Submitted};
+    use tod_core::records::{
+        ContentHash, CorrelationId, Key, OperationState, PayloadRef, TaskId, TaskState, Timestamp,
+        WorkerId,
+    };
+    use tod_core::run::RunReply;
     use tod_core::trace::TraceLabel;
     use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
-    use tod_kernel::{EndCause, Kernel, PassKind};
+    use tod_kernel::{EndCause, Kernel, PassKind, Worker};
     use tod_runner_child::Launch;
 
     use crate::peer;
     use crate::world::{self, START, Wired, World};
 
-    fn checkpoints(wired: &Wired, task: TaskId) -> usize {
+    fn checkpoints(world: &World, task: TaskId) -> Vec<ContentHash> {
         let kind = TraceLabel::Checkpoint.kind();
-        let rows = wired.world.rows(RecordKind::TraceEntry).into_iter();
-        let own = rows.filter(|row| {
-            matches!(row, Record::TraceEntry(entry) if entry.task == task && entry.kind == kind)
+        let rows = world.rows(RecordKind::TraceEntry).into_iter();
+        let own = rows.filter_map(|row| match row {
+            Record::TraceEntry(entry) if entry.task == task && entry.kind == kind => {
+                match entry.payload_ref {
+                    PayloadRef::Stored(hash) => Some(hash),
+                    PayloadRef::Fetchable { .. } => None,
+                }
+            }
+            _ => None,
         });
-        own.count()
+        own.collect()
+    }
+
+    struct Fixed(Result<Submitted, PortErrorKind>);
+
+    fn none<T>() -> Result<T, PortError> {
+        Err(PortError::new(PortErrorKind::Refused, "no run"))
+    }
+
+    impl Runner for Fixed {
+        fn submit(&self, _: CorrelationId, _: TaskId) -> Result<Submitted, PortError> {
+            self.0
+                .map_err(|kind| PortError::new(kind, "the fixed answer"))
+        }
+
+        fn poll(&self, _: CorrelationId, _: TaskId) -> Result<RunPoll, PortError> {
+            none()
+        }
+
+        fn answer(
+            &self,
+            _: CorrelationId,
+            _: TaskId,
+            _: u64,
+            _: RunReply,
+        ) -> Result<(), PortError> {
+            none()
+        }
+
+        fn stop(&self, _: CorrelationId, _: TaskId) -> Result<(), PortError> {
+            none()
+        }
+    }
+
+    #[test]
+    fn a_first_submit_refused_or_answered_duplicate_leaves_a_checkpoint() {
+        let answers = [
+            Err(PortErrorKind::Unavailable),
+            Err(PortErrorKind::Refused),
+            Ok(Submitted::Duplicate),
+        ];
+        for answer in answers {
+            let world = World::new(peer::seed(), &["fixed".to_owned()]);
+            let task = world.tasks[0].1;
+            let sources = vec![world.source.clone()];
+            let runner = Arc::new(Fixed(answer));
+            let worker = Worker::new(world.host_ports(), runner, sources, world::limits());
+            let mut worker = worker.expect("a worker");
+            let claimed = (0..4).any(|_| worker.pass().did == PassKind::Claimed);
+            assert!(claimed, "a seeking pass claims the task");
+            let woke = worker.pass().did;
+            let stored = checkpoints(&world, task).len();
+            eprintln!(
+                "refused_start: a first submit answered {answer:?}: the wake answers {woke:?}; checkpoint entries {stored}"
+            );
+            assert_eq!(woke, PassKind::Ended(EndCause::NotStarted));
+            assert_eq!(stored, 1, "the ended wake stored one checkpoint entry");
+        }
     }
 
     #[test]
@@ -327,9 +399,9 @@ mod start {
         let mut wired = Wired::new(world, Launch::new("/nonexistent/tod-peer"));
         let mut wakes = 0;
         while (0..4).any(|_| wired.pass() == PassKind::Claimed) {
-            let before = checkpoints(&wired, task);
+            let before = checkpoints(&wired.world, task).len();
             let woke = wired.pass();
-            let after = checkpoints(&wired, task);
+            let after = checkpoints(&wired.world, task).len();
             wakes += 1;
             eprintln!("refused_start: wake {wakes} answers {woke:?}; checkpoint entries {after}");
             assert_eq!(woke, PassKind::Ended(EndCause::NotStarted));
@@ -347,7 +419,19 @@ mod start {
         );
         assert_eq!(held.grants_since_step, RESTART_BOUND);
         assert_eq!(held.state, TaskState::Running);
-        assert_eq!(checkpoints(&wired, task), wakes as usize);
+        let stored = checkpoints(&wired.world, task);
+        let blobs: BTreeSet<ContentHash> = stored.iter().copied().collect();
+        eprintln!(
+            "refused_start: {} checkpoint entries name {} distinct blobs",
+            stored.len(),
+            blobs.len()
+        );
+        assert_eq!(stored.len(), wakes as usize);
+        assert_eq!(
+            blobs.len(),
+            1,
+            "the entries of an unchanged task name one blob"
+        );
     }
 
     #[test]
