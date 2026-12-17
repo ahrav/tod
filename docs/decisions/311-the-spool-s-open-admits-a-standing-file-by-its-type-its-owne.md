@@ -148,8 +148,10 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
 
 **The cases.** Ten unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
 starts its own test binary again through `unshare --user --map-root-user --mount`; the child binds `/etc/passwd`
-over a `spool.db` and over a log that holds bytes, and `/proc/version`, which holds 0 bytes by its metadata, over
-an empty log. Where the host gives no such namespace or no such file of another owner, or the case runs as the
+over a `spool.db` and over a log that holds bytes, `/proc/version`, which holds 0 bytes by its metadata, over
+an empty log, and `/sys/devices/system/cpu/online`, which holds bytes by its metadata and lacks its owner's write
+bit, over a third log, so that the log's owner is judged ahead of the log's mode. Where the host gives no such
+namespace or no such file of another owner, or the case runs as the
 host's root, the case fails with `TOD_P2_WAIVED_ARMS does not list the key other-owner: <arm>` unless
 `TOD_P2_WAIVED_ARMS` lists `other-owner`; with the key it writes `passed over: <arm>` to standard error and runs
 its controls. Ten landed cases of `crates/tod-intake-spool/src/tests.rs` change: nine keep the forms that ticket 311
