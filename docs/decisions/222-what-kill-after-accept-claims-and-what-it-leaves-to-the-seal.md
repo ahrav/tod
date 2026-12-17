@@ -16,19 +16,23 @@ line, kills the holder with `SIGKILL` and waits for it. The next snapshot must h
 with no receipt, and the sink's line under its id. The drill then moves the store's clock to `held_ms` past the
 holder's claim, at most the lease's expiry, where the successor's `claim`, the world's kernel with another worker
 id, must answer `LeaseHeld`; then to `past_ms` past the expiry, where its `claim` takes the lease and its `dispatch`
-must answer `Confirmed`, and the hook's record from that claim through the dispatch must hold a lookup and no
-`deliver`. The lost answer follows under the successor's lease: a second effect is requested, the hook is armed,
+must answer `Confirmed`, and the hook's record from that claim through the dispatch must hold one lookup or more
+of that operation's id and nothing else. The lost answer follows under the successor's lease: a second effect is requested, the hook is armed,
 and the first `dispatch` must answer `Unknown`, the second the error `OutcomeUnknown`, and `reconcile` must answer
 `Confirmed`; the hook's record from the arming must be one `deliver`, its `Synced` and one `lookup`. After each step
-a snapshot goes to the judge. The snapshot's destination log takes its sends from the holder's reported write and
-the hook's `deliver` calls, in that order.
+a snapshot goes to the judge; the snapshot after the kill is the first that holds the holder's operation, and its
+destination log already holds the holder's reported send. The snapshot's destination log takes its sends from the
+holder's reported write and the hook's `deliver` calls, in that order.
 
 The facts as the script reads them: *unseen* stands until the holder reported its write, signal 9 ended it, and
-the snapshot after the kill held one operation, `Dispatched` with no receipt, with its line in the sink; a holder
-that returned from its dispatch prints its own line and exits 0, which leaves the fault unseen and prints
-`invalid`, and so does a holder that could not start or reported nothing. *missed* holds where the successor's
-first claim did not answer `LeaseHeld`, its dispatch did not answer `Confirmed`, its record holds no lookup or a
-`deliver`, or an answer of the lost write departs from the list above. The control, `Recovery::Left`, plays the
+the snapshot after the kill held one operation, `Dispatched` with no receipt, with one line under its id in the
+sink (`drill::kill::unseen`, whose table the case
+`the_fault_is_seen_only_for_a_reported_write_ended_by_signal_9_and_held_unanswered` holds); a holder that returned
+from its dispatch exits 0 with no report, which leaves the fault unseen and prints `invalid`, and so does a holder
+that could not start or reported nothing. The operation's `created_at` is the reading the drill gave the holder.
+*missed* holds where the successor's first claim did not answer `LeaseHeld`, its dispatch did not answer
+`Confirmed`, its record holds no lookup or anything other than a lookup of the operation, or an answer of the lost
+write departs from the list above. The control, `Recovery::Left`, plays the
 kill and leaves the successor and the lost answer out: the operation stays `Dispatched` and its line is held with
 no confirmation, so the control reads `fail` with `I2.m` and `I2.i`. The case
 `kill_after_accept_without_its_successor_reads_fail_with_i2_m_and_i2_i_at_four_seeds` holds it at the seeds 0 to 3.

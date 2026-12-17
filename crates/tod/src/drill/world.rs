@@ -101,9 +101,12 @@ impl World {
     }
 
     pub(super) fn mark(&self) -> Result<(), Missed> {
-        let mut made = OpenOptions::new();
-        let made = made.write(true).create_new(true).mode(0o600);
-        made.open(self.marker()).map(drop).map_err(|_| Missed)
+        let made = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.marker());
+        made.map(drop).map_err(|_| Missed)
     }
 
     pub(super) fn cursor(&self) -> Result<SourceCursor, Missed> {
@@ -219,9 +222,13 @@ pub fn play(
         }
         Drill::KillAfterAccept => {
             let schedule = kill::Schedule::draw(&draws);
-            let played = (recovery, holder, seed);
+            let run = kill::Run {
+                recovery,
+                holder,
+                seed,
+            };
             kill::script(
-                &mut world, &mut judge, &schedule, played, &mut facts, &mut seen,
+                &mut world, &mut judge, &schedule, &run, &mut facts, &mut seen,
             )
         }
     };

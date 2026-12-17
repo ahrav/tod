@@ -14,7 +14,7 @@ use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     DestinationId, EffectKind, Operation, OperationState, TaskId, Timestamp, WorkerId,
 };
-use tod_core::verbs::{EffectRequest, LEASE_TERM_MS};
+use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease};
 use tod_destination_file::{Accepted, Call, HookedDestination};
 use tod_kernel::{Kernel, KernelError};
 use tod_store_sqlite::HostClock;
@@ -22,17 +22,18 @@ use tod_store_sqlite::HostClock;
 use super::Recovery;
 use super::verdict::{Facts, Judge};
 use super::world::{DESTINATION, Missed, TAKE, World, arrival, draw};
+use crate::cli::HOLDER;
 use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup;
 use crate::serve::wire::Fixed;
 use crate::stores;
 
-pub use crate::cli::HOLDER;
 pub const MARKER: &str = "drill";
 pub const REPORT: &str = "accepted\n";
-pub const RETURNED: &str = "returned\n";
+pub const SIGKILL: i32 = 9;
 const UNBLOCKED: i32 = 3;
-const KINDS: [&str; 2] = ["drill-kill", "drill-lost"];
+const KILLED: &str = "drill-kill";
+const LOST: &str = "drill-lost";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
@@ -59,6 +60,20 @@ pub struct Seen {
     pub lost: Vec<Call>,
 }
 
+pub(super) struct Run<'a> {
+    pub recovery: Recovery,
+    pub holder: &'a Path,
+    pub seed: u64,
+}
+
+/// `false` confirms that `SIGKILL` ended the holder after the destination accepted and synced its one line and
+/// before the holder stored the outcome.
+#[must_use]
+pub fn unseen(seen: &Seen, operation: &Operation, lines: usize) -> bool {
+    let unanswered = operation.state == OperationState::Dispatched && operation.receipt.is_none();
+    !(seen.reported && seen.signal == Some(SIGKILL) && unanswered && lines == 1)
+}
+
 fn request(kind: &str) -> Result<EffectRequest, Missed> {
     let effect = EffectKind::new(kind).map_err(|_| Missed)?;
     let to = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
@@ -69,7 +84,7 @@ pub(super) fn script(
     world: &mut World,
     judge: &mut Judge,
     schedule: &Schedule,
-    (recovery, holder, seed): (Recovery, &Path, u64),
+    run: &Run<'_>,
     facts: &mut Facts,
     seen: &mut Seen,
 ) -> Result<(), Missed> {
@@ -83,29 +98,28 @@ pub(super) fn script(
     world.observe(judge)?;
     world.mark()?;
     let at = Clock::now(&*world.clock);
-    (seen.reported, seen.signal) = killed(holder, world.root(), at, seed);
-    world.observe(judge)?;
-    let last = judge.last().ok_or(Missed)?;
-    seen.killed = last.operations().next().cloned();
-    let expiry = last.task(task).and_then(|held| held.lease_expires_at);
-    let Some(operation) = seen
-        .killed
-        .clone()
-        .filter(|_| last.operations().count() == 1)
-    else {
-        return Ok(());
+    (seen.reported, seen.signal) = killed(run.holder, world.root(), at, run.seed);
+    let after = world.snapshot()?;
+    let operations: Vec<&Operation> = after.operations().collect();
+    let [operation] = operations[..] else {
+        return world.observe(judge);
     };
-    let writes = last.destinations().values().flat_map(|log| &log.writes);
-    let line = writes
-        .filter(|write| write.operation == operation.id)
-        .count()
-        == 1;
-    let unanswered = operation.state == OperationState::Dispatched && operation.receipt.is_none();
-    facts.unseen = !(seen.reported && seen.signal == Some(9) && unanswered && line);
-    world.held.push(operation.id);
-    if recovery == Recovery::Left {
+    let id = operation.id;
+    if seen.reported {
+        world.held.push(id);
+    }
+    world.observe(judge)?;
+    let writes = after.destinations().values().flat_map(|log| &log.writes);
+    facts.unseen = unseen(
+        seen,
+        operation,
+        writes.filter(|write| write.operation == id).count(),
+    );
+    seen.killed = Some(operation.clone());
+    if run.recovery == Recovery::Left {
         return Ok(());
     }
+    let expiry = after.task(task).and_then(|held| held.lease_expires_at);
     let expiry = expiry.ok_or(Missed)?.as_millis();
     world
         .clock
@@ -119,30 +133,22 @@ pub(super) fn script(
     let from = world.hook.calls().len();
     let lease = world.kernel.claim(task)?;
     world.observe(judge)?;
-    let confirmed = world.kernel.dispatch(&lease, operation.id)?;
-    facts.missed |= confirmed != OperationState::Confirmed;
+    facts.missed |= world.kernel.dispatch(&lease, id)? != OperationState::Confirmed;
     world.observe(judge)?;
     seen.successor = world.hook.calls().split_off(from);
-    let looked = seen
-        .successor
-        .iter()
-        .any(|call| matches!(call, Call::Lookup(_)));
-    let sent = seen
-        .successor
-        .iter()
-        .any(|call| matches!(call, Call::Deliver(_)));
-    facts.missed |= !looked || sent;
+    let looked = |call: &Call| *call == Call::Lookup(id);
+    facts.missed |= seen.successor.is_empty() || !seen.successor.iter().all(looked);
     lost(world, judge, &lease, facts, seen)
 }
 
 fn lost(
     world: &mut World,
     judge: &mut Judge,
-    lease: &tod_core::verbs::Lease,
+    lease: &Lease,
     facts: &mut Facts,
     seen: &mut Seen,
 ) -> Result<(), Missed> {
-    let id = world.kernel.request_effect(lease, request(KINDS[1])?)?;
+    let id = world.kernel.request_effect(lease, request(LOST)?)?;
     world.observe(judge)?;
     let from = world.hook.calls().len();
     world.hook.arm();
@@ -164,12 +170,13 @@ fn killed(holder: &Path, dir: &Path, at: Timestamp, seed: u64) -> (bool, Option<
         at.as_millis().to_string().into(),
         seed.to_string().into(),
     ];
-    let mut command = Command::new(holder);
-    let command = command
+    let started = Command::new(holder)
         .args(words)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let Ok(mut child) = command.stderr(Stdio::null()).spawn() else {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = started else {
         return (false, None);
     };
     let mut line = String::new();
@@ -189,17 +196,22 @@ pub enum Held {
     Failed,
 }
 
+fn failed<E>(_: E) -> Held {
+    Held::Failed
+}
+
 pub fn hold(dir: &Path, at: Timestamp, seed: u64) -> Result<(), Held> {
     let marked = fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|found| found.is_file());
     if !marked {
         return Err(Held::Usage);
     }
-    let layout = Layout::new(dir).map_err(|_| Held::Failed)?;
+    let layout = Layout::new(dir).map_err(failed)?;
     let clock: HostClock = Arc::new(move || at);
-    let opened = stores::open_on(layout.data(), clock).map_err(|_| Held::Failed)?;
-    let blocks: Accepted = Box::new(|_, _, _| block());
-    let sink = HookedDestination::open(&layout.data().join(SINK), blocks);
-    let sink = sink.map_err(|_| Held::Failed)?;
+    let opened = stores::open_on(layout.data(), clock).map_err(failed)?;
+    let blocks: Accepted = Box::new(|operation, _, calls| {
+        block(calls == [Call::Deliver(operation.id), Call::Synced(operation.id)])
+    });
+    let sink = HookedDestination::open(&layout.data().join(SINK), blocks).map_err(failed)?;
     let entropy = Arc::new(InMemoryEntropy::new(seed));
     let worker = WorkerId::mint(at, entropy.next_u128()).ok_or(Held::Failed)?;
     let records = Arc::new(opened.records);
@@ -217,33 +229,27 @@ pub fn hold(dir: &Path, at: Timestamp, seed: u64) -> Result<(), Held> {
         model_access: fixed.model_access,
     };
     let kernel = Kernel::new(ports, worker);
-    let lease = kernel.claim(task).map_err(|_| Held::Failed)?;
-    let effect = request(KINDS[0]).map_err(|_| Held::Failed)?;
-    let id = kernel
-        .request_effect(&lease, effect)
-        .map_err(|_| Held::Failed)?;
-    kernel.dispatch(&lease, id).map_err(|_| Held::Failed)?;
-    let mut out = io::stdout();
-    let returned = out
-        .write_all(RETURNED.as_bytes())
-        .and_then(|()| out.flush());
-    returned.map_err(|_| Held::Failed)
+    let lease = kernel.claim(task).map_err(failed)?;
+    let id = kernel.request_effect(&lease, request(KILLED).map_err(failed)?);
+    let id = id.map_err(failed)?;
+    kernel.dispatch(&lease, id).map(drop).map_err(failed)
 }
 
 fn one_task(records: &dyn RecordStore) -> Result<TaskId, Held> {
-    let rows = records.scan(RecordKind::Task).map_err(|_| Held::Failed)?;
+    let rows = records.scan(RecordKind::Task).map_err(failed)?;
     match rows.iter().map(|row| row.record()).collect::<Vec<_>>()[..] {
         [Record::Task(task)] => Ok(task.id),
         _ => Err(Held::Failed),
     }
 }
 
-fn block() -> ! {
+fn block(first: bool) -> ! {
     let mut out = io::stdout();
-    if out
-        .write_all(REPORT.as_bytes())
-        .and_then(|()| out.flush())
-        .is_ok()
+    if first
+        && out
+            .write_all(REPORT.as_bytes())
+            .and_then(|()| out.flush())
+            .is_ok()
     {
         let _ = io::stdin().read_to_end(&mut Vec::new());
     }

@@ -50,14 +50,17 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::Hold(hold)) => match drill::kill::hold(&hold.dir, hold.at, hold.seed) {
-            Ok(()) => Exit::Ran,
-            Err(drill::kill::Held::Usage) => {
-                let _ = writeln!(err, "{USAGE}");
-                Exit::Usage
+        Ok(Line::Hold(hold)) => {
+            drop(out);
+            match drill::kill::hold(&hold.dir, hold.at, hold.seed) {
+                Ok(()) => Exit::Ran,
+                Err(drill::kill::Held::Usage) => {
+                    let _ = writeln!(err, "{USAGE}");
+                    Exit::Usage
+                }
+                Err(drill::kill::Held::Failed) => Exit::Failed,
             }
-            Err(drill::kill::Held::Failed) => Exit::Failed,
-        },
+        }
         Ok(Line::Operator(command)) => match stores::open(command.root()) {
             Err(_) => {
                 let _ = writeln!(err, "tod {}: the stores did not open", command.word());

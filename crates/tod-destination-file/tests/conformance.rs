@@ -5,7 +5,31 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tod_core::records::OperationId;
+use tod_core::records::{
+    CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, OperationState,
+    ScopeId, Serves, TaskId, Timestamp,
+};
+
+const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
+
+fn file() -> DestinationId {
+    DestinationId::new("file").expect("a valid destination")
+}
+
+/// One operation of a fixed scope and task, under the effect kind `kind`, carrying `payload`'s hash.
+fn operation(kind: &str, payload: &[u8]) -> Operation {
+    let at = Timestamp::from_millis(0);
+    let mint = "time 0 lies inside the id range";
+    let scope = ScopeId::mint(at, 1).expect(mint);
+    let compartment = CompartmentId::of(scope);
+    let task = TaskId::mint(at, 2).expect(mint);
+    let kind = EffectKind::new(kind).expect("a valid label");
+    let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file());
+    let hash = ContentHash::of(payload);
+    let mut operation = Operation::new(id, task, hash, file(), scope, compartment, at);
+    operation.state = OperationState::Dispatched;
+    operation
+}
 
 static COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -147,37 +171,13 @@ mod conformance {
 
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::destination::{Destination, conformance, conformance_shared};
-        use tod_core::records::{
-            CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
-            OperationState, Receipt, ScopeId, Serves, TaskId, Timestamp,
-        };
+        use tod_core::records::{ContentHash, Operation, OperationId, Receipt};
         use tod_destination_file::{FileDestination, OpenError};
 
-        use crate::{Scratch, held, lines};
-
-        const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
-
-        fn file() -> DestinationId {
-            DestinationId::new("file").expect("a valid destination")
-        }
+        use crate::{PAYLOADS, Scratch, file, held, lines, operation};
 
         fn open(scratch: &Scratch) -> FileDestination {
             FileDestination::open(&scratch.file).expect("open the destination file")
-        }
-
-        /// One operation of a fixed scope and task, under the effect kind `kind`, carrying `payload`'s hash.
-        fn operation(kind: &str, payload: &[u8]) -> Operation {
-            let at = Timestamp::from_millis(0);
-            let mint = "time 0 lies inside the id range";
-            let scope = ScopeId::mint(at, 1).expect(mint);
-            let compartment = CompartmentId::of(scope);
-            let task = TaskId::mint(at, 2).expect(mint);
-            let kind = EffectKind::new(kind).expect("a valid label");
-            let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file());
-            let hash = ContentHash::of(payload);
-            let mut operation = Operation::new(id, task, hash, file(), scope, compartment, at);
-            operation.state = OperationState::Dispatched;
-            operation
         }
 
         #[test]
@@ -752,32 +752,13 @@ mod hooked {
 
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::destination::{Destination, conformance, conformance_shared};
-    use tod_core::records::{
-        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
-        OperationState, Receipt, ScopeId, Serves, TaskId, Timestamp,
-    };
+    use tod_core::records::{Operation, OperationId, Receipt};
     use tod_destination_file::{Accepted, Call, FileDestination, HookedDestination};
 
-    use crate::{Scratch, held, lines};
-
-    const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
-
-    fn file() -> DestinationId {
-        DestinationId::new("file").expect("a valid destination")
-    }
+    use crate::{PAYLOADS, Scratch, file, held, lines};
 
     fn operation(kind: &str) -> Operation {
-        let at = Timestamp::from_millis(0);
-        let mint = "time 0 lies inside the id range";
-        let scope = ScopeId::mint(at, 1).expect(mint);
-        let compartment = CompartmentId::of(scope);
-        let task = TaskId::mint(at, 2).expect(mint);
-        let kind = EffectKind::new(kind).expect("a valid label");
-        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file());
-        let hash = ContentHash::of(PAYLOADS[0]);
-        let mut operation = Operation::new(id, task, hash, file(), scope, compartment, at);
-        operation.state = OperationState::Dispatched;
-        operation
+        crate::operation(kind, PAYLOADS[0])
     }
 
     /// A hooked handle on the case's file whose closure counts its runs.

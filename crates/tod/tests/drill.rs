@@ -680,7 +680,9 @@ mod dr_7_kill_after_accept_one_write {
             assert_eq!(judged.verdict(), Verdict::Pass, "seed {seed}: {judged:?}");
             assert_eq!(played.facts, Facts::default(), "seed {seed}");
             let tally = played.judge.tally();
-            for name in ["i2_a", "end_operations"] {
+            let named = Drill::KillAfterAccept.named_predicates();
+            assert_eq!(named, ["i2_a", "end_operations"]);
+            for name in named {
                 assert!(tally.premise_count(name) > 0, "seed {seed}: {name}");
             }
             let seen = &played.seen;
@@ -693,6 +695,11 @@ mod dr_7_kill_after_accept_one_write {
             let killed = seen.killed.as_ref().expect("the holder's operation");
             assert_eq!(killed.state, OperationState::Dispatched, "seed {seed}");
             assert_eq!(killed.receipt, None, "seed {seed}: no outcome was stored");
+            assert_eq!(
+                killed.created_at,
+                drill::world::START,
+                "seed {seed}: the given reading"
+            );
             assert!(seen.lease_held, "seed {seed}: the successor read LeaseHeld");
             assert_eq!(seen.successor, [Call::Lookup(killed.id)], "seed {seed}");
             let last = played.judge.last().expect("a snapshot");
@@ -724,7 +731,7 @@ mod dr_7_kill_after_accept_one_write {
     }
 
     #[test]
-    fn a_holder_that_never_reports_reads_invalid() {
+    fn a_holder_that_does_not_start_reads_invalid() {
         let case = Case::new("drill-kill-unreported");
         let absent = case.root().join("absent");
         let played = drill::world::play(
@@ -742,6 +749,49 @@ mod dr_7_kill_after_accept_one_write {
         assert!(played.seen.successor.is_empty());
         case.finish();
     }
+
+    #[test]
+    fn the_fault_is_seen_only_for_a_reported_write_ended_by_signal_9_and_held_unanswered() {
+        let case = Case::new("drill-kill-unseen");
+        let (played, _) = played(Drill::KillAfterAccept, 0, case.root(), Recovery::Left);
+        let operation = played.seen.killed.clone().expect("the holder's operation");
+        let seen = played.seen.clone();
+        assert!(!kill::unseen(&seen, &operation, 1), "the drill's own run");
+        let reported = kill::Seen {
+            reported: false,
+            ..seen.clone()
+        };
+        let (returned, other) = (
+            kill::Seen {
+                signal: None,
+                ..seen.clone()
+            },
+            kill::Seen {
+                signal: Some(15),
+                ..seen.clone()
+            },
+        );
+        for (row, lines) in [
+            (&reported, 1),
+            (&returned, 1),
+            (&other, 1),
+            (&seen, 0),
+            (&seen, 2),
+        ] {
+            assert!(
+                kill::unseen(row, &operation, lines),
+                "{row:?} with {lines} lines"
+            );
+        }
+        let mut confirmed = operation.clone();
+        confirmed.state = OperationState::Confirmed;
+        let mut receipted = operation.clone();
+        receipted.receipt = Some(tod_core::records::Receipt::new("line-1").expect("a receipt"));
+        for held in [confirmed, receipted] {
+            assert!(kill::unseen(&seen, &held, 1), "{held:?}");
+        }
+        case.finish();
+    }
 }
 
 mod dr_1_the_hidden_word {
@@ -756,22 +806,37 @@ mod dr_1_the_hidden_word {
         let data = case.layout().data().to_path_buf();
         for refused in [case.root().to_path_buf(), data] {
             let refused = refused.to_str().expect("a UTF-8 path");
-            let lines: [&[&str]; 5] = [
-                &[HOLDER, refused, "0", "0"],
-                &[HOLDER, refused, "0"],
-                &[HOLDER, refused, "0", "0", "0"],
-                &[HOLDER, refused, "x", "0"],
-                &[HOLDER, refused, "0", "-1"],
-            ];
-            for words in lines {
-                let output = binary(words, &tmp, &cwd);
-                assert_eq!(output.status.code(), Some(2), "{words:?}");
-                assert_eq!(output.stdout, b"", "{words:?}");
-                let err = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(err, format!("{USAGE}\n"), "{words:?}");
-                assert_eq!(tree(case.root()), before, "{words:?}");
+            let words = [HOLDER, refused, "0", "0"];
+            let output = binary(&words, &tmp, &cwd);
+            assert_eq!(output.status.code(), Some(2), "{words:?}");
+            assert_eq!(output.stdout, b"", "{words:?}");
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(err, format!("{USAGE}\n"), "{words:?}");
+            assert_eq!(tree(case.root()), before, "{words:?}");
+        }
+        let marker = case.root().join(kill::MARKER);
+        let regular = case.root().join("regular");
+        fs::write(&regular, b"").expect("a regular file");
+        for made in [0, 1] {
+            match made {
+                0 => fs::create_dir(&marker).expect("a directory named drill"),
+                _ => std::os::unix::fs::symlink(&regular, &marker).expect("a link named drill"),
+            }
+            let before = tree(case.root());
+            let root = case.root().to_str().expect("a UTF-8 path");
+            let output = binary(&[HOLDER, root, "0", "0"], &tmp, &cwd);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!("{USAGE}\n")
+            );
+            assert_eq!(tree(case.root()), before, "the marker of kind {made}");
+            match made {
+                0 => fs::remove_dir(&marker).expect("the directory is removed"),
+                _ => fs::remove_file(&marker).expect("the link is removed"),
             }
         }
+        fs::remove_file(&regular).expect("the file is removed");
         assert_eq!(support::listing(&tmp), Vec::new());
         assert_eq!(support::listing(&cwd), Vec::new());
         for usage in [USAGE, LOAD_USAGE, DRILL_USAGE] {

@@ -22,12 +22,14 @@ name, size and inode of the root unchanged.
 
 With the marker in place the holder opens the stores of the drill's world under the directory alone, at
 `var/tod/data`: the record store and the blob store through `stores::open_on`, with the record store on a clock
-fixed at the reading it was given, and the sink through the hooked form, whose closure prints `accepted` and one
-line end on standard output and then reads standard input to its end, so the holder ends with its parent. The
-holder opens no spool and reads no source. Its ids draw from `InMemoryEntropy` seeded by the seed itself, where the
-world's draw from its complement, so the holder's worker id differs from the successor's. It claims the one task
-of the store, requests one effect to `test` and dispatches it. A holder whose dispatch returns prints `returned` and
-exits 0, and any failure of a step exits 1 with nothing on standard error.
+fixed at the reading it was given, and the sink through the hooked form. Its closure prints `accepted` and one
+line end on standard output where the record it is handed is that write's `Deliver` and `Synced` alone, so the
+report stands for one send of the holder; it then reads standard input to its end, so the holder ends with its
+parent, and exits with status 3. The holder opens no spool and reads no source. Its ids draw from `InMemoryEntropy`
+seeded by the seed itself, where the world's draw from its complement, so the holder's worker id differs from the
+successor's. It claims the one task of the store, requests one effect to `test` and dispatches it. A holder whose
+dispatch returns exits 0 having printed no report, and any failure of a step exits 1 with nothing on standard
+error; `main` releases its lock of standard output before it calls `drill::kill::hold`.
 
 `drill::world::run`, `judge` and `play` take the path of the binary that they start as the holder. `main` passes
 its own path, from `std::env::current_exe`, and a case passes the built binary's, `CARGO_BIN_EXE_tod`. The drill
