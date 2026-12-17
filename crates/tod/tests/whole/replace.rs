@@ -62,6 +62,7 @@ const STALL_FREE: &str = "TOD_WHOLE_STALL_FREE";
 /// `TOD_WHOLE_WIDTH` overrides the replace sweep's worker count, with a minimum of 1.
 const WIDTH: &str = "TOD_WHOLE_WIDTH";
 const FIRST_LIMIT_MS: &str = "TOD_WHOLE_FIRST_LIMIT_MS";
+const LATER_LIMIT_MS: &str = "TOD_WHOLE_LATER_LIMIT_MS";
 const SAMPLE_MS: &str = "TOD_WHOLE_SAMPLE_MS";
 const COPIES_TIMES: &str = "TOD_WHOLE_COPIES_TIMES";
 const LOOP: &str = "TOD_WHOLE_LOOP";
@@ -1026,12 +1027,14 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         let differing = crate::differences(&before, &shape.settled());
         stranded = Some((differing, crate::operator(&root, "status", None)));
         let mut none = (None, Vec::new());
-        hosts.push(crate::run_host(
+        let limit = crate::number(LATER_LIMIT_MS).map(|millis| millis as u64);
+        hosts.push(crate::run_host_with(
             &root,
             shape,
             &Cut::None,
             "later",
             &mut none,
+            limit,
         ));
     }
     let orphans = crate::standing_peers(&root, Duration::from_secs(5));
