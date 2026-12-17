@@ -668,10 +668,21 @@ impl Child {
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
     }
 
-    /// `reached` polls `done()` and answers `Ok` once it returns true inside the child's deadline. It answers `Err`
-    /// once the deadline has passed, or once the child has ended and `done()` still returns false. Each poll calls
-    /// `done()` before `try_wait()` can reap the child and release its PID for reuse.
-    pub fn reached(&mut self, mut done: impl FnMut() -> bool) -> Result<(), Stopped> {
+    /// `reached` returns `Ok(())` when `done()` returns true within the child's deadline, including on the final
+    /// call after `try_wait()` reports exit. It answers `Err` once the deadline has passed, or once the child has
+    /// ended and `done()` still returns false. Each poll calls `done()` before `try_wait()` can reap the child and
+    /// release its PID for reuse.
+    pub fn reached(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        self.polled(true, done)
+    }
+
+    /// `running` uses the same deadline as `reached` and calls `done()` only while the child retains its PID, so
+    /// PID-based checks precede PID reuse.
+    pub fn running(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        self.polled(false, done)
+    }
+
+    fn polled(&mut self, behind: bool, mut done: impl FnMut() -> bool) -> Result<(), Stopped> {
         loop {
             self.remaining()?;
             if done() {
@@ -683,6 +694,9 @@ impl Child {
                 .expect("the child status reads")
                 .is_some()
             {
+                if behind && done() {
+                    return self.remaining().map(drop);
+                }
                 self.drained()?;
                 return Err(self.stop("ended"));
             }

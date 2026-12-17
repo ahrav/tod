@@ -3698,10 +3698,39 @@ mod the_guard_of_a_test_child {
             "{stopped:?}"
         );
         assert_eq!(stopped.status.code(), Some(7), "{stopped:?}");
-        assert!(
-            !child.signal(0),
-            "the guard sends no signal behind the child's end"
-        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wait_for_a_state_takes_a_state_that_stands_behind_the_child_s_end() {
+        let case = Case::new("guard-behind");
+        let made = case.root().join("made");
+        let mut command = shell("touch \"$0\"");
+        command
+            .arg(&made)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = Child::start(command, "made");
+        let stat = format!("/proc/{}/stat", child.id());
+        let zombie = || {
+            let read = std::fs::read_to_string(&stat).unwrap_or_default();
+            let state = read.rsplit_once(')').map(|(_, rest)| rest.trim_start());
+            state.is_some_and(|state| state.starts_with('Z'))
+        };
+        let mut first = true;
+        let waited = child.reached(|| {
+            if std::mem::take(&mut first) {
+                while !zombie() {
+                    std::thread::yield_now();
+                }
+                return false;
+            }
+            made.exists()
+        });
+        waited.expect("a state that stands behind the child's end");
+        drop(child);
+        case.finish();
     }
 
     fn shell(script: &str) -> Command {
@@ -4045,7 +4074,9 @@ mod cq_17_a_root_has_one_owning_process {
         stopped.line(OUT, "@waiting");
         let id = stopped.id();
         assert!(stopped.signal(SIGSTOP), "the stop signal is sent");
-        stopped.until("the holder's stop", || state(id) == Some('T'));
+        stopped
+            .running(|| state(id) == Some('T'))
+            .unwrap_or_else(|failed| panic!("{} before the holder's stop", failed.why));
         refused(&command("status", &data), "status");
         assert_eq!(state(id), Some('T'), "the holder is still stopped");
         assert!(stopped.signal(SIGCONT), "the signal to go on is sent");
