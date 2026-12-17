@@ -81,11 +81,9 @@ impl FsBlobStore {
                     Fault::io("sync the compartment's log", &error)
                         .quarantine(PortErrorKind::Unavailable)
                 };
-                let log = File::options()
-                    .read(true)
-                    .write(true)
-                    .open(sidecar(&self.path(compartment), "-wal"))
-                    .map_err(failed)?;
+                let path = sidecar(&self.path(compartment), "-wal");
+                let log = File::options().read(true).write(true).open(path);
+                let log = log.map_err(failed)?;
                 let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
                 let step = if held {
                     rewrite(&entry.connection, &log, failed)
@@ -94,16 +92,13 @@ impl FsBlobStore {
                     Ok(())
                 };
                 let step = step.and_then(|()| log.sync_all().map_err(failed));
+                let connection = &entry.connection;
+                let restore = |close| connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
                 let step = step.and_then(|()| {
-                    let Some(close) = entry.close else {
-                        return Ok(());
-                    };
-                    let restored = entry
-                        .connection
-                        .set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
-                    restored.map(drop).map_err(|error| {
-                        Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable)
-                    })
+                    let restored = entry.close.map_or(Ok(false), restore);
+                    restored
+                        .map(drop)
+                        .map_err(|error| write_failure(EMPTY, &error, false))
                 });
                 if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
                     drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
@@ -296,9 +291,7 @@ fn rewrite(
     let (Ok(frames), Ok(page)) = (u64::try_from(frames), u64::try_from(page)) else {
         return Err(busy(EMPTY).usable());
     };
-    let end = frames
-        .saturating_mul(page.saturating_add(24))
-        .saturating_add(32);
+    let end = frames.saturating_mul(page + 24).saturating_add(32);
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(engine)?;
