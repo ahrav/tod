@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::ErrorCode;
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
 use rusqlite::types::{FromSql, ValueRef};
@@ -918,7 +919,7 @@ fn gate(main: &Path, sync: SyncDir<'_>) -> Result<bool, OpenError> {
     match regular(&wal)? {
         Some(found) if shared(main, &found) => Err(OpenError::NotRegularFile),
         Some(_) => {
-            let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
+            let (log, holds) = first_byte(&wal, false).map_err(OpenError::io(SYNC_LOG))?;
             if !holds {
                 sync(&log).map_err(OpenError::io(SYNC_LOG))?;
             }
@@ -948,10 +949,51 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
         Err(error) if absent(&error) => return Ok(()),
         Err(error) => return Err(OpenError::io(EMPTY_LOG)(error)),
     }
-    let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
+    let (log, holds) = first_byte(&wal, true).map_err(OpenError::io(SYNC_LOG))?;
+    if holds {
+        rewrite(connection, &log, sync)?;
+    }
     let emptied = if holds { truncate(connection) } else { Ok(()) };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
     synced.and(emptied)
+}
+
+fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(), OpenError> {
+    const PIECE: usize = 1 << 20;
+    const HELD: OpenError = OpenError::Failed {
+        step: EMPTY_LOG,
+        class: ErrorClass::Busy,
+        code: rusqlite::ffi::SQLITE_BUSY,
+    };
+    let (0, frames, _) =
+        store::row(connection, store::NOOP).map_err(OpenError::engine(EMPTY_LOG))?
+    else {
+        return Err(HELD);
+    };
+    let page: i64 = scalar(connection, "PRAGMA main.page_size", EMPTY_LOG)?;
+    let end = u64::try_from(frames.saturating_mul(24 + page).saturating_add(32)).unwrap_or(0);
+    match connection.execute_batch("BEGIN IMMEDIATE") {
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+            return Err(HELD);
+        }
+        begun => begun.map_err(OpenError::engine(EMPTY_LOG))?,
+    }
+    if connection.is_autocommit() {
+        return Err(OpenError::setting(EMPTY_LOG));
+    }
+    let written = log.metadata().and_then(|found| {
+        let (end, mut piece) = (end.min(found.len()), vec![0; PIECE]);
+        for at in (0..end).step_by(PIECE) {
+            piece.truncate(usize::try_from(end - at).unwrap_or(PIECE));
+            log.read_exact_at(&mut piece, at)?;
+            log.write_all_at(&piece, at)?;
+        }
+        sync(log)
+    });
+    let rolled = connection
+        .execute_batch("ROLLBACK")
+        .map_err(OpenError::engine(EMPTY_LOG));
+    written.map_err(OpenError::io(SYNC_LOG)).and(rolled)
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
@@ -970,8 +1012,8 @@ fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
 
 /// The boolean records whether the WAL held data at read time; the returned handle lets callers sync the same
 /// file.
-fn first_byte(wal: &Path) -> std::io::Result<(File, bool)> {
-    let log = File::open(wal)?;
+fn first_byte(wal: &Path, write: bool) -> std::io::Result<(File, bool)> {
+    let log = OpenOptions::new().read(true).write(write).open(wal)?;
     let read = log.read_at(&mut [0], 0)?;
     Ok((log, read > 0))
 }
