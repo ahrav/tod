@@ -1,13 +1,19 @@
 //! `commit` executes each `Transaction` as one SQL transaction. `get`, `scan` and the five indexed reads that
 //! return records decode each stored body, check its key and version and, for an indexed read, that the record
 //! holds the entry the read selected it by. The pending summary uses the index alone to count matching rows and
-//! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE` leaves the handle usable. Any other engine error
+//! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE`, a `Pass::Held` of `checkpoint` and a busy NOOP
+//! reading leave the handle usable. Any other engine error
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
 //! meets, makes the handle refuse every later commit, as does a failed directory sync at `open` or
 //! `from_connection`. A last clock reading above `i64::MAX` makes every later valid commit on the handle return
 //! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
+//!
+//! When `log_length` returns at least `bound` bytes before the write, `commit` requires a complete `TRUNCATE` checkpoint; on `Pass::Held` it returns `CommitError::Unavailable` before `apply` starts the write, and the handle stays usable.
 
+use std::time::{Duration, Instant};
+
+use rusqlite::ffi::{SQLITE_BUSY, SQLITE_INTERRUPT};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -19,8 +25,8 @@ use tod_core::records::{
     CorrelationId, DeliveryId, EventId, FormError, Key, SourceId, TaskId, Timestamp, decode, encode,
 };
 
-use crate::error::{ErrorClass, Fault, Phase};
-use crate::{Inner, META, Meta, SqliteStore, layout};
+use crate::error::{ErrorClass, Fault, Phase, extended_code};
+use crate::{Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, log_len};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
@@ -87,6 +93,18 @@ const SOURCES: [&str; 2] = [
 ];
 const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1";
 const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
+pub(crate) const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+pub(crate) const THRESHOLD: i64 = 1_000;
+pub(crate) const BOUND: u64 = 256 << 20;
+/// `LONG` counts WAL frame bytes at SQLite's default autocheckpoint threshold of 1,000 frames with 512-byte pages.
+/// Each frame includes a `WAL_FRAME_HDRSIZE`-byte header.
+const LONG: u64 = THRESHOLD.unsigned_abs() * (24 + 512);
+const PAUSE: Duration = Duration::from_millis(1);
+/// When another connection holds the checkpoint lock, the engine reports busy with `-1` for both frame counts.
+const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
+const HELD: [i32; 2] = [SQLITE_BUSY, SQLITE_INTERRUPT];
 
 /// The thirteen index columns of a row, each set or null: the twelve entry columns in `ENTRY_PARAMS` order and
 /// `pending_since`.
@@ -217,6 +235,59 @@ pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
     found.class() == ErrorClass::Busy && idle
 }
 
+pub(crate) enum Pass {
+    Whole(i64, i64),
+    Held,
+}
+
+/// `handler` interrupts the connection before returning `false`: in SQLite 3.54.1 the engine tests the interrupt ahead of each frame of the copy loop, so a pass behind that give-up copies zero frames.
+pub(crate) fn checkpoint(
+    connection: &mut Connection,
+    sql: &str,
+    patient: bool,
+) -> rusqlite::Result<Pass> {
+    let began = Instant::now();
+    let wait = timeout(connection)?;
+    let waiting = move || patient && began.elapsed() < wait;
+    let interrupt = connection.get_interrupt_handle();
+    let handler = move |_| {
+        if waiting() {
+            std::thread::sleep(PAUSE);
+            return true;
+        }
+        interrupt.interrupt();
+        false
+    };
+    let answer = connection.busy_handler(Some(handler)).and_then(|()| {
+        loop {
+            match row(connection, sql) {
+                Ok(UNCOUNTED) if waiting() => std::thread::sleep(PAUSE),
+                Ok((0, log, copied)) => break Ok(Pass::Whole(log, copied)),
+                Ok(_) => break Ok(Pass::Held),
+                Err(error) if HELD.contains(&primary(&error)) => break Ok(Pass::Held),
+                Err(error) => break Err(error),
+            }
+        }
+    });
+    // SQLite stores 0 in `isInterrupted` when `nVdbeActive` is 0, so the `PRAGMA busy_timeout` that `timeout` runs
+    // clears `isInterrupted` if the connection has zero active statements when the PRAGMA starts.
+    let restored = connection.busy_timeout(wait).and(timeout(connection));
+    answer.and_then(|pass| restored.map(|_| pass))
+}
+
+fn primary(error: &rusqlite::Error) -> i32 {
+    extended_code(error) & 0xff
+}
+
+fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
+    connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+}
+
+fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
+    let millis: i64 = connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    Ok(Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
+}
+
 enum Bad {
     Refused(PortError),
     Damaged,
@@ -224,8 +295,9 @@ enum Bad {
 
 impl SqliteStore {
     /// `fault()` returns the first fault that quarantined the handle. A busy `BEGIN IMMEDIATE` leaves the handle
-    /// usable only if SQLite remains in autocommit mode; any other engine error of a commit, damage a read
-    /// meets, or a failed directory sync at `open` or `from_connection` sets the fault for good. The crate's
+    /// usable only if SQLite remains in autocommit mode. Both `Pass::Held` from `checkpoint` and `SQLITE_BUSY` from
+    /// the NOOP read leave the handle usable. Any other commit engine error, corruption detected during a read, or a
+    /// failed directory sync at `open` or `from_connection` permanently sets the fault. The crate's
     /// documentation lists every cause and the reads a quarantined handle still answers.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
@@ -236,6 +308,42 @@ impl SqliteStore {
 impl Inner {
     fn quarantine(&mut self, fault: Fault) {
         self.fault.get_or_insert(fault);
+    }
+
+    fn log_length(&self) -> u64 {
+        let main = self.main.as_deref();
+        let main = main.filter(|main| !main.as_os_str().is_empty());
+        main.and_then(|main| log_len(main).ok()).unwrap_or(0)
+    }
+
+    fn room(&mut self) -> Result<(), CommitError> {
+        let connection = self.connection.as_mut().ok_or(CommitError::Unavailable)?;
+        match checkpoint(connection, TRUNCATE, true) {
+            Ok(Pass::Whole(..)) => Ok(()),
+            Ok(Pass::Held) => Err(CommitError::Unavailable),
+            Err(error) => Err(self.failed(&error)),
+        }
+    }
+
+    fn copy(&mut self) -> Result<(), CommitError> {
+        let connection = self.connection.as_mut().ok_or(CommitError::Unavailable)?;
+        let answer = match row(connection, NOOP) {
+            Ok((0, log, copied)) if log >= self.threshold && log > copied => {
+                checkpoint(connection, FULL, false).map(drop)
+            }
+            Err(error) if primary(&error) == SQLITE_BUSY => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Ok(()),
+        };
+        answer.map_err(|error| self.failed(&error))
+    }
+
+    fn failed(&mut self, error: &rusqlite::Error) -> CommitError {
+        self.quarantine(Fault::engine(Phase::Checkpoint, error));
+        if let Some(connection) = &self.connection {
+            let _ = connection.set_db_config(NO_CHECKPOINT, true);
+        }
+        CommitError::Unavailable
     }
 
     /// Each read and each commit on an unquarantined handle calls `settle` to roll back a transaction left open
@@ -781,6 +889,14 @@ impl RecordStore for SqliteStore {
         let encoded = transaction.puts().iter().map(Encoded::of);
         let encoded = encoded.collect::<Result<Vec<_>, _>>()?;
         let mark = i64::try_from(inner.last).map_err(|_| CommitError::Unavailable)?;
-        inner.apply(&transaction, &encoded, mark)
+        let length = inner.log_length();
+        if length >= inner.bound {
+            inner.room()?;
+        }
+        inner.apply(&transaction, &encoded, mark)?;
+        if length >= LONG {
+            inner.copy()?;
+        }
+        Ok(())
     }
 }
