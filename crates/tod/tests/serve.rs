@@ -3225,17 +3225,69 @@ mod ep_14_no_request_text_and_no_key {
         })
     }
 
+    /// The scan accepts files up to `SCANNED` bytes and reads one extra byte to detect an oversized file.
+    const SCANNED: u64 = 16 * 1024 * 1024;
+
+    fn kind(kind: std::fs::FileType) -> &'static str {
+        use std::os::unix::fs::FileTypeExt;
+        if kind.is_symlink() {
+            "a link"
+        } else if kind.is_fifo() {
+            "a FIFO"
+        } else if kind.is_socket() {
+            "a socket"
+        } else if kind.is_block_device() || kind.is_char_device() {
+            "a device"
+        } else {
+            "an entry of another kind"
+        }
+    }
+
+    /// `scanned` returns the files that `support::files_under` lists under `root` and that hold a needle.
+    ///
+    /// # Errors
+    ///
+    /// `scanned` returns the path and the kind of a listed entry that `symlink_metadata` reports as other than a
+    /// regular file, the path of a file whose open handle differs in device or inode from the listed entry, and
+    /// the path of a file longer than `SCANNED`.
+    fn scanned(root: &Path, needles: &[Vec<u8>]) -> Result<Vec<std::path::PathBuf>, String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut files = Vec::new();
+        support::files_under(root, &mut files);
+        let mut held = Vec::new();
+        for file in files {
+            let (at, listed) = (
+                file.display(),
+                std::fs::symlink_metadata(&file).expect("an entry under the root"),
+            );
+            if !listed.is_file() {
+                let kind = kind(listed.file_type());
+                return Err(format!(
+                    "{at}: {kind}, where the scan reads regular files alone"
+                ));
+            }
+            let opened = std::fs::File::open(&file).expect("a file under the root");
+            let read = opened.metadata().expect("the open file");
+            if (read.dev(), read.ino()) != (listed.dev(), listed.ino()) {
+                return Err(format!("{at}: another file than the listed one opened"));
+            }
+            let mut bytes = Vec::new();
+            let taken = opened.take(SCANNED + 1).read_to_end(&mut bytes);
+            if taken.expect("a file under the root") as u64 > SCANNED {
+                return Err(format!("{at}: longer than the scan's {SCANNED} bytes"));
+            }
+            if found(&bytes, needles) {
+                held.push(file);
+            }
+        }
+        Ok(held)
+    }
+
     fn files_holding(root: &Path, needles: &[Vec<u8>]) -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
         support::files_under(root, &mut files);
         assert!(files.len() > 5, "the start wrote its files: {files:?}");
-        let held = files.into_iter().filter(|file| {
-            found(
-                &std::fs::read(file).expect("a file under the root"),
-                needles,
-            )
-        });
-        held.collect()
+        scanned(root, needles).unwrap_or_else(|refused| panic!("{refused}"))
     }
 
     #[test]
@@ -3300,6 +3352,48 @@ mod ep_14_no_request_text_and_no_key {
             "the control: the key's base64 is found"
         );
         refused_key.finish();
+        case.finish();
+    }
+
+    const MKFIFO: [&str; 2] = ["/usr/bin/mkfifo", "/bin/mkfifo"];
+
+    #[test]
+    fn a_link_and_a_fifo_under_the_root_each_fail_the_scan_with_the_path_and_the_kind() {
+        let (case, outside) = (Case::new("serve-scan"), Case::new("serve-scan-outside"));
+        let needles = vec![MARKER.as_bytes().to_vec()];
+        let (kept, target) = (case.root().join("kept"), outside.root().join("target"));
+        std::fs::write(&kept, MARKER).expect("a file under the root");
+        std::fs::write(&target, MARKER).expect("a file outside the root");
+        let scan = |planted: &Path, kind: &str| {
+            let (root, needles) = (case.root().to_path_buf(), needles.clone());
+            let (done, scans) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(scanned(&root, &needles)));
+            let scan = scans.recv_timeout(support::DEADLINE);
+            let refused = format!(
+                "{}: {kind}, where the scan reads regular files alone",
+                planted.display()
+            );
+            assert_eq!(scan.expect("the scan returns"), Err(refused));
+            std::fs::remove_file(planted).expect("the planted entry is removed");
+        };
+        let held = std::slice::from_ref(&kept);
+        assert_eq!(scanned(case.root(), &needles).as_deref(), Ok(held));
+        let link = case.root().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("a link out of the root");
+        scan(&link, "a link");
+        let fifo = case.root().join("fifo");
+        let mkfifo = MKFIFO
+            .into_iter()
+            .find(|program| Path::new(program).is_file());
+        let mkfifo = mkfifo.expect("mkfifo stands at a fixed system path");
+        let made = std::process::Command::new(mkfifo).arg(&fifo).status();
+        assert!(
+            made.expect("mkfifo runs").success(),
+            "mkfifo makes the FIFO"
+        );
+        scan(&fifo, "a FIFO");
+        assert_eq!(scanned(case.root(), &needles).as_deref(), Ok(held));
+        outside.finish();
         case.finish();
     }
 }
