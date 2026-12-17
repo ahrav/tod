@@ -302,14 +302,14 @@ mod window {
 
 mod start {
     use tod_core::ports::record_store::{Record, RecordKind};
-    use tod_core::records::{TaskId, TaskState};
+    use tod_core::records::{Key, OperationState, TaskId, TaskState, Timestamp, WorkerId};
     use tod_core::trace::TraceLabel;
-    use tod_core::verbs::RESTART_BOUND;
-    use tod_kernel::{EndCause, PassKind};
+    use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
+    use tod_kernel::{EndCause, Kernel, PassKind};
     use tod_runner_child::Launch;
 
     use crate::peer;
-    use crate::world::{Wired, World};
+    use crate::world::{self, START, Wired, World};
 
     fn checkpoints(wired: &Wired, task: TaskId) -> usize {
         let kind = TraceLabel::Checkpoint.kind();
@@ -348,5 +348,53 @@ mod start {
         assert_eq!(held.grants_since_step, RESTART_BOUND);
         assert_eq!(held.state, TaskState::Running);
         assert_eq!(checkpoints(&wired, task), wakes as usize);
+    }
+
+    #[test]
+    fn a_held_write_of_a_cancelled_task_stays_unconfirmed() {
+        let seed = peer::seed();
+        let world = World::new(seed, &["held".to_owned()]);
+        let task = world.tasks[0].1;
+        let side = world.ports.worker();
+        let at = Timestamp::from_millis(START);
+        side.clock().set(at);
+        let id = WorkerId::mint(at, 3).expect("a time inside the id range");
+        let kernel = Kernel::new(side.ports(), id);
+        let lease = kernel.claim(task).expect("a grant");
+        let operation = kernel
+            .request_effect(&lease, world::effect(seed))
+            .expect("an intent");
+        world.ports.destination().lose_next_response();
+        let sent = kernel.dispatch(&lease, operation);
+        assert_eq!(sent, Ok(OperationState::Unknown));
+        assert_eq!(kernel.cancel_task(task), Ok(()));
+        let stored = |world: &World| match world.row(&Key::Operation(operation)) {
+            Some(Record::Operation(row)) => (row.state, row.receipt.is_some()),
+            other => panic!("the operation's row reads {other:?}"),
+        };
+        let held = |world: &World| {
+            let writes = world.ports.destination().writes(&world::tracker());
+            writes.iter().any(|write| write.operation_id() == operation)
+        };
+        assert_eq!(stored(&world), (OperationState::Unknown, false));
+        assert!(held(&world), "the destination holds the write");
+        let mut wired = Wired::new(world, Launch::new("/nonexistent/tod-peer"));
+        let from = wired.world.now();
+        for _ in 0..64 {
+            assert_eq!(wired.pass(), PassKind::Idle, "no pass claims the task");
+            let next = Timestamp::from_millis(wired.world.now() + LEASE_TERM_MS);
+            wired.world.observer().set(next);
+        }
+        let (state, receipt) = stored(&wired.world);
+        let waited = wired.world.now() - from;
+        eprintln!(
+            "held_write: behind 64 passes and {waited} ms the operation stands {state:?}, receipt \
+             stored: {receipt}, write held: {}",
+            held(&wired.world)
+        );
+        assert_eq!((state, receipt), (OperationState::Unknown, false));
+        assert!(held(&wired.world), "the destination still holds the write");
+        assert_eq!(kernel.reconcile(operation), Ok(OperationState::Confirmed));
+        assert_eq!(stored(&wired.world), (OperationState::Confirmed, true));
     }
 }
