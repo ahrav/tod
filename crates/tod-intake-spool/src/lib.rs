@@ -15,13 +15,15 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
+use rusqlite::types::ValueRef;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -71,6 +73,9 @@ const PARENT_SYNC: &str = "sync the spool directory's parent";
 const HOLD_STEP: &str = "hold the close checkpoint";
 const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
+const ONE_NAME: &str = "find the spool file under one name";
+const OWNER: &str = "find the spool's files under this process's user";
+const SCRATCH: &str = "build the scratch layout";
 const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
 const EMPTY: &str = "empty the spool's log";
@@ -415,12 +420,14 @@ impl IntakeSpool {
         if directory.permissions().mode() & 0o077 != 0 {
             return Err(OpenError::ModeBits);
         }
+        let user = run_user().map_err(OpenError::io(OWNER))?;
         let path = dir.join(FILE_NAME);
         let file = entry(&path, fs::Metadata::is_file)?;
+        owned(&file, user)?;
         if file.permissions().mode() & 0o077 != 0 {
             return Err(OpenError::ModeBits);
         }
-        sound(&path)?;
+        sound(&path, user)?;
         let gate = gate(dir);
         let live = hold(dir).map_err(OpenError::io("open the spool directory"))?;
         let started = now();
@@ -446,15 +453,23 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
-                match check_quiescent(&path) {
+                match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
-                        let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
-                        let owed = if stood { Owed::Stood } else { Owed::Made };
-                        let kept = kept(&connect, &path)?;
+                        let log = sidecar(&path, "-wal");
+                        let stood = optional_metadata(&log)?;
+                        if let Some(found) = &stood {
+                            repair(&log, found, user)?;
+                        }
+                        let owed = if stood.is_some() {
+                            Owed::Stood
+                        } else {
+                            Owed::Made
+                        };
+                        let kept = kept(&connect, &path, user)?;
                         return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);
                     }
                     Ok((base, log)) => {
-                        if let Some(kept) = joined(&connect, &path)? {
+                        if let Some(kept) = joined(&connect, &path, user)? {
                             let owed = if log == 0 { Owed::Nothing } else { Owed::Bytes };
                             let live = Some(live);
                             return Self::admit(kept, &path, live, Some(base), sync, true, owed);
@@ -465,7 +480,7 @@ impl IntakeSpool {
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive && code & 0xff == 5 =>
                     {
-                        if let Some(kept) = joined(&connect, &path)? {
+                        if let Some(kept) = joined(&connect, &path, user)? {
                             return Self::adopt(kept, &path, Some(live), None, sync);
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
@@ -1253,6 +1268,11 @@ fn check(connection: &Connection) -> Result<i64, OpenError> {
         let known = layout::LAYOUT;
         return Err(OpenError::Layout { found, known });
     }
+    let expected = layout_rows()?;
+    let limit = i64::try_from(expected.len() + 1).unwrap_or(i64::MAX);
+    if schema(&read, limit).map_err(OpenError::engine(CHECK))? != expected {
+        return Err(OpenError::Schema);
+    }
     let base =
         number("SELECT position FROM base WHERE id = 1").map_err(OpenError::engine(CHECK))?;
     // The pager raises its page limit to the page count that the log's last commit names when it reads.
@@ -1349,8 +1369,16 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 /// rollback journal, a log of irregular file type, and a log or its index that is a regular file with more than
 /// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
 /// the log and its index.
-fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
-    let length = entry(path, fs::Metadata::is_file)?.len();
+fn sound(path: &Path, user: u32) -> Result<(u64, u64), OpenError> {
+    let file = entry(path, fs::Metadata::is_file)?;
+    owned(&file, user)?;
+    if has_second_link(&file) {
+        return Err(OpenError::Failed {
+            step: ONE_NAME,
+            code: 0,
+        });
+    }
+    let length = file.len();
     if length <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
     }
@@ -1364,7 +1392,13 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
     }
     match optional_metadata(&sidecar(path, "-wal"))? {
         None => Ok((length, 0)),
-        Some(log) if log.is_file() && !has_second_link(&log) => Ok((length, log.len())),
+        Some(log) if log.is_file() && !has_second_link(&log) => {
+            owned(&log, user)?;
+            if log.len() != 0 && log.permissions().mode() & OWNER_FILE != OWNER_FILE {
+                return Err(OpenError::Failed { step: LOG, code: 0 });
+            }
+            Ok((length, log.len()))
+        }
         Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
     }
 }
@@ -1376,14 +1410,82 @@ fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
 }
 
+fn run_user() -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let (read, _) = std::io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
+    use std::os::unix::fs::MetadataExt;
+    if found.uid() != user {
+        return Err(OpenError::Failed {
+            step: OWNER,
+            code: 0,
+        });
+    }
+    Ok(())
+}
+
+fn repair(log: &Path, found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
+    use std::os::unix::fs::MetadataExt;
+    let masked = |seen: &fs::Metadata| {
+        let mode = seen.permissions().mode() & 0o777;
+        seen.is_file()
+            && seen.nlink() == 1
+            && seen.len() == 0
+            && seen.uid() == user
+            && mode != OWNER_FILE
+    };
+    if !masked(found) {
+        return Ok(());
+    }
+    match optional_metadata(log)? {
+        Some(now) if masked(&now) && (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
+            fs::set_permissions(log, Permissions::from_mode(OWNER_FILE)).map_err(OpenError::io(LOG))
+        }
+        _ => Ok(()),
+    }
+}
+
+const SCHEMA_ROWS: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+
+fn schema(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(SCHEMA_ROWS)?;
+    let rows = statement.query_map([limit], |row| {
+        let cells = [row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?, row.get_ref(3)?];
+        let long = cells.iter().any(|cell| {
+            matches!(cell, ValueRef::Text(bytes) | ValueRef::Blob(bytes) if bytes.len() > layout::CELL)
+        });
+        Ok(if long { String::new() } else { format!("{cells:?}") })
+    })?;
+    rows.collect()
+}
+
+fn layout_rows() -> Result<&'static [String], OpenError> {
+    static ROWS: OnceLock<Vec<String>> = OnceLock::new();
+    if let Some(rows) = ROWS.get() {
+        return Ok(rows);
+    }
+    let built = Connection::open_in_memory()
+        .and_then(|scratch| {
+            scratch.execute_batch(layout::STEP_1)?;
+            schema(&scratch, i64::MAX)
+        })
+        .map_err(OpenError::engine(SCRATCH))?;
+    Ok(ROWS.get_or_init(|| built))
+}
+
 /// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which
 /// would otherwise meet a file moved in after the check.
 fn kept(
     connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
     path: &Path,
+    user: u32,
 ) -> Result<Connection, OpenError> {
     let connection = connect(path)?;
-    let (length, log) = sound(path)?;
+    let (length, log) = sound(path, user)?;
     fits(&connection, path, length, log)?;
     Ok(connection)
 }
@@ -1395,6 +1497,7 @@ fn kept(
 fn joined(
     connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
     path: &Path,
+    user: u32,
 ) -> Result<Option<Connection>, OpenError> {
     use std::os::unix::fs::MetadataExt;
     let identity = || -> Result<_, OpenError> {
@@ -1405,7 +1508,7 @@ fn joined(
     if optional_metadata(&sidecar(path, "-wal"))?.is_none() {
         return Ok(None);
     }
-    let connection = kept(connect, path)?;
+    let connection = kept(connect, path, user)?;
     connection
         .set_db_config(HOLD, true)
         .map_err(OpenError::engine(HOLD_STEP))?;
@@ -1425,11 +1528,11 @@ fn joined(
 
 /// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
 /// lock that another SQLite client holds on the file answers the engine's busy code at once.
-fn check_quiescent(path: &Path) -> Result<(i64, u64), OpenError> {
+fn check_quiescent(path: &Path, user: u32) -> Result<(i64, u64), OpenError> {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
 
-    let (length, log) = sound(path)?;
+    let (length, log) = sound(path, user)?;
     let connection = if log != 0 {
         // The exclusive locking mode, set before the first read, makes the pager take the file's exclusive lock
         // through the process's shared lock records and rebuild the log's index in heap memory.
