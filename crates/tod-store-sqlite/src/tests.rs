@@ -4295,10 +4295,15 @@ mod directory_sync {
                     Err(busy()),
                     "the step answers busy; writes: {writes}"
                 );
+                let runs: &[&str] = if writes {
+                    &[]
+                } else {
+                    &["busy_timeout", "wal_checkpoint", "busy_timeout"]
+                };
                 assert_eq!(
                     prepared.runs(),
-                    ["busy_timeout", "wal_checkpoint", "busy_timeout"],
-                    "one run between two reads of the busy timeout; writes: {writes}"
+                    runs,
+                    "beside a writer the write lock answers busy ahead of the pass, beside a reader one run between two reads of the busy timeout; writes: {writes}"
                 );
                 let after = bytes(&dir);
                 assert_eq!(
