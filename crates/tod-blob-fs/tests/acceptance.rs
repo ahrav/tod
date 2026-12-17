@@ -2357,6 +2357,31 @@ mod acceptance {
                     names.sort();
                     names
                 };
+                let retried = open(&root);
+                let check_peer =
+                    |peer: &FsBlobStore,
+                     what: &str,
+                     reason: &str,
+                     before: &[Option<(usize, ContentHash)>]| {
+                        for refused in [
+                            peer.get(home, &hash).map(|_| ()),
+                            peer.put(home, &payload).map(|_| ()),
+                        ] {
+                            let refused = refused.expect_err("the peer refuses the fixture");
+                            assert_eq!(refused.kind(), PortErrorKind::Refused, "{what}: {refused}");
+                            assert!(refused.detail().contains(reason), "{what}: {refused}");
+                        }
+                        assert_eq!(
+                            snapshot(&names),
+                            before,
+                            "{what}: the peer leaves the files unchanged"
+                        );
+                    };
+                assert_eq!(
+                    retried.get(working, &hash),
+                    Ok(Some(payload.clone())),
+                    "the handle holds another compartment's connection ahead of the refusals"
+                );
                 for (what, bytes, reason) in fixtures {
                     owner_file(&path, &bytes);
                     let before = snapshot(&names);
@@ -2405,6 +2430,12 @@ mod acceptance {
                         "{what}: the file's bytes are unchanged"
                     );
                     assert_eq!(listing(), listed, "{what}: the root lists what it listed");
+                    check_peer(&retried, what, &format!("{reason:?}"), &before);
+                    assert_eq!(
+                        listing(),
+                        listed,
+                        "{what}: the peer leaves the root listing unchanged"
+                    );
                     let more = what.as_bytes();
                     assert_eq!(
                         store.put(working, more),
@@ -2642,9 +2673,33 @@ mod acceptance {
                         assert!(refused.detail().contains(reason), "{what}: {refused}");
                     }
                     assert_eq!(snapshot(&names), before, "{what}: the files are unchanged");
+                    check_peer(&retried, what, reason, &before);
                     for &(at, _, _) in files {
                         fs::set_permissions(at, Permissions::from_mode(0o600)).expect("set 0600");
                         fs::remove_file(at).expect("remove the fixture");
+                    }
+                }
+                owner_file(&path, &base);
+                assert_eq!(
+                    retried.get(home, &hash),
+                    Ok(Some(payload.clone())),
+                    "the handle reads the file behind the refusals of its lazy open"
+                );
+                let written: &[u8] = b"written behind the refusals";
+                assert_eq!(
+                    retried.put(home, written),
+                    Ok(hash_of(written)),
+                    "the handle writes into the file behind the refusals of its lazy open"
+                );
+                assert_eq!(
+                    open(&root).get(home, &hash_of(written)),
+                    Ok(Some(written.to_vec())),
+                    "a new handle reads what the handle wrote behind the refusals"
+                );
+                drop(retried);
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the fixture");
                     }
                 }
                 let mode = |at: &Path| {
@@ -2675,6 +2730,12 @@ mod acceptance {
                         }
                     }
                 }
+                let warm = open(&root);
+                assert_eq!(
+                    warm.get(working, &hash),
+                    Ok(Some(payload.clone())),
+                    "the handle holds another compartment's connection ahead of the refusals"
+                );
                 for bit in MODE_BITS {
                     for at in [&path, log, shm] {
                         owner_file(&path, &base);
@@ -2704,6 +2765,12 @@ mod acceptance {
                             before,
                             "bit {bit:03o} on {at:?}: the files are unchanged"
                         );
+                        check_peer(
+                            &warm,
+                            &format!("bit {bit:03o} on {at:?}"),
+                            "ModeBits",
+                            &before,
+                        );
                         for made in [&path, at] {
                             if made.exists() {
                                 fs::remove_file(made).expect("remove the fixture");
@@ -2720,9 +2787,14 @@ mod acceptance {
                         "acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
                     );
                 } else {
+                    let second = open(&root);
                     for failed in [
                         store.get(home, &hash).map(|_| ()),
                         store.put(home, &payload).map(|_| ()),
+                        second.get(home, &hash).map(|_| ()),
+                        second.put(home, &payload).map(|_| ()),
+                        warm.get(home, &hash).map(|_| ()),
+                        warm.put(home, &payload).map(|_| ()),
                     ] {
                         let failed = failed.expect_err("the engine cannot open the file");
                         assert_eq!(
@@ -2737,6 +2809,23 @@ mod acceptance {
                     }
                     assert_eq!(store.fault(), None, "a failed open quarantines nothing");
                     fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
+                    assert_eq!(
+                        second.get(home, &hash),
+                        Ok(Some(payload.clone())),
+                        "the handle reads the file once the engine can open it"
+                    );
+                    drop(second);
+                    assert!(
+                        !log.try_exists().expect("stat the log")
+                            && !shm.try_exists().expect("stat the index"),
+                        "the warm handle retries without an existing log or index"
+                    );
+                    assert_eq!(
+                        warm.get(home, &hash),
+                        Ok(Some(payload.clone())),
+                        "a handle that holds another compartment reads the file once the engine can open it"
+                    );
+                    drop(warm);
                 }
                 assert_eq!(
                     open(&root).get(home, &hash),

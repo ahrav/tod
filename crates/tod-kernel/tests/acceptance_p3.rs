@@ -2685,8 +2685,14 @@ mod acceptance {
         /// wakes the second park.
         #[test]
         fn a_park_and_a_claim_inside_a_settlement_of_a_woken_task_wake_it() {
+            for new_wait in [false, true] {
+                parks_inside_a_settlement(new_wait);
+            }
+        }
+
+        fn parks_inside_a_settlement(new_wait: bool) {
             let seed = tod_seed();
-            let run = format!("{PARKED_INSIDE} at TOD_SEED={seed}");
+            let run = format!("{PARKED_INSIDE} at TOD_SEED={seed}, a new wait: {new_wait}");
             let offset = Stream::new(seed, PARKED_INSIDE).between(1, LEASE_TERM_MS / 2);
             let fx = Parker::new(offset);
             let offer = fx.offer(Settles::ByCompletion);
@@ -2697,8 +2703,20 @@ mod acceptance {
                 "{run}: the first settlement"
             );
             assert!(fx.task().woken, "{run}: the first settlement set the bit");
+            let before = fx.rig.task(fx.lease.task);
+            let late = if new_wait {
+                let late = fx.rig.correlation();
+                let request = wait_on(late, fx.claimed + LEASE_TERM_MS);
+                let registered = fx.rig.kernel.register_wait(&fx.lease, request);
+                assert_eq!(registered, Ok(WaitState::Open), "{run}");
+                late
+            } else {
+                fx.witness
+            };
+            // Registration writes the task row, so the test reads the row after that write.
             let set = fx.rig.task(fx.lease.task);
-            let late = fx.witness;
+            let carried = (before.0, before.1 + u64::from(new_wait));
+            assert_eq!(set, carried, "{run}: the registration puts the row it read");
             let completion = fx.rig.take_in(arrival("late").with_correlation_id(late));
             let offer = Settlement::Completion(completion);
             let (ports, _) = fx.rig.worker_ports();
@@ -2708,6 +2726,7 @@ mod acceptance {
             let settler = kernel_on(&fx.rig, settling.clone());
             let stored = Arc::new(Mutex::new(Vec::new()));
             let (rows, observer) = (stored.clone(), fx.rig.worker_store());
+            let witness = fx.witness;
             settling.before_commit(move || {
                 let keep = |claim: Option<Lease>| {
                     let row = observer.get(&Key::Task(lease.task)).unwrap();
@@ -2723,6 +2742,14 @@ mod acceptance {
                     "the next park"
                 );
                 keep(None);
+                let row = observer
+                    .get(&Key::Wait(witness))
+                    .unwrap()
+                    .expect("the park's witness");
+                assert!(
+                    matches!(row.record(), Record::Wait(wait) if wait.state == WaitState::Open),
+                    "a new wait: {new_wait}: the witness is open before the settlement retries"
+                );
             });
             let committed = Arc::new(Mutex::new(Vec::new()));
             let record = committed.clone();

@@ -266,8 +266,17 @@ pub fn run(
     scratch: &Path,
     take: impl FnOnce(&Path) -> Result<Footprint, Error>,
 ) -> Result<String, String> {
+    let taken = reading(measure, scratch, take)?;
+    measured_line(measure, &taken).ok_or_else(|| failed("read a line from the footprint", &taken))
+}
+
+pub fn reading(
+    name: &str,
+    scratch: &Path,
+    take: impl FnOnce(&Path) -> Result<Footprint, Error>,
+) -> Result<Footprint, String> {
     let compartments = scopes().map_err(|error| failed("mint the scopes", &error))?;
-    let dir = Scratch::new(scratch, &format!("{measure}-{SEED}"))
+    let dir = Scratch::new(scratch, &format!("{name}-{SEED}"))
         .map_err(|error| failed("make the run's directory", &error.kind()))?;
     let taken = take(dir.path());
     let removed = match &taken {
@@ -278,7 +287,7 @@ pub fn run(
     };
     let taken = taken.map_err(|error| failed("take the mix in", &error))?;
     removed.map_err(|error| failed("remove the run's directory after the run", &error))?;
-    measured_line(measure, &taken).ok_or_else(|| failed("read a line from the footprint", &taken))
+    Ok(taken)
 }
 
 fn failed(step: &str, error: &dyn std::fmt::Debug) -> String {
