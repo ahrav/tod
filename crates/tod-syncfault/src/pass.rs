@@ -114,12 +114,42 @@ fn acknowledged(log: &Path) -> Vec<u64> {
     puts.collect()
 }
 
+fn mark(word: &str) {
+    let Some(program) = std::env::var_os("PASS_MARK") else {
+        return;
+    };
+    let ran = std::process::Command::new(program).arg(word).status();
+    assert!(ran.is_ok_and(|status| status.success()), "PASS_MARK ran");
+}
+
+fn puts(store: &Held, log: &Path, from: u64, count: u64) -> bool {
+    for n in from..from + count {
+        match store.put(n) {
+            Ok(()) => {
+                line(log, &format!("C\t{n}\tOK"));
+                mark(&format!("ack-{n}"));
+            }
+            Err(error) => {
+                line(log, &format!("C\t{n}\tERR\t{error}"));
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn next(log: &Path) -> u64 {
+    let base = std::env::var("PASS_BASE").ok();
+    let base = base.and_then(|text| text.parse().ok()).unwrap_or(0);
+    numbered(log).map_or(base, |last| (last + 1).max(base))
+}
+
 pub fn run(args: &[&str]) -> ExitCode {
     match args {
         ["puts", store, dir, log, count] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let count: u64 = count.parse().expect("a count");
-            let from = numbered(&log).map_or(0, |last| last + 1);
+            let from = next(&log);
             let store = match held(store, &dir) {
                 Ok(store) => store,
                 Err(error) => {
@@ -128,16 +158,45 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             };
             line(&log, "O\tOK");
-            for n in from..from + count {
-                match store.put(n) {
-                    Ok(()) => line(&log, &format!("C\t{n}\tOK")),
-                    Err(error) => {
-                        line(&log, &format!("C\t{n}\tERR\t{error}"));
-                        std::process::exit(1);
-                    }
+            mark("opened");
+            let gate = std::env::var_os("PASS_WAIT").map(PathBuf::from);
+            let ahead = u64::from(gate.is_some()).min(count);
+            let mut done = puts(&store, &log, from, ahead);
+            if let Some(gate) = gate.filter(|_| done) {
+                let mut reached = gate.clone().into_os_string();
+                reached.push(".reached");
+                std::fs::write(reached, b"").expect("write the gate's file");
+                while !gate.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
-            std::process::exit(0)
+            done = done && puts(&store, &log, from + ahead, count - ahead);
+            std::process::exit(i32::from(!done))
+        }
+        ["pair", store, dir, log, first, second] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let first: u64 = first.parse().expect("a count");
+            let second: u64 = second.parse().expect("a count");
+            let open = |label: &str| match held(store, &dir) {
+                Ok(found) => {
+                    line(&log, &format!("O\tOK\t{label}"));
+                    mark(&format!("opened-{label}"));
+                    found
+                }
+                Err(error) => {
+                    line(&log, &format!("O\tERR\t{label}\t{error}"));
+                    std::process::exit(1);
+                }
+            };
+            let (a, b) = (open("a"), open("b"));
+            let _ = puts(&b, &log, next(&log), 1);
+            let _ = puts(&a, &log, next(&log), first);
+            let mut done = puts(&b, &log, next(&log), second);
+            if !done && std::env::var_os("PASS_THIRD").is_some() {
+                let c = open("c");
+                done = puts(&c, &log, next(&log), second);
+            }
+            std::process::exit(i32::from(!done))
         }
         ["check", store, dir, log] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
@@ -155,7 +214,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs DIR LOG COUNT | pass check records|blobs DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs DIR LOG COUNT | pass pair records|blobs DIR LOG FIRST SECOND | pass check records|blobs DIR LOG"
             );
             ExitCode::from(2)
         }
