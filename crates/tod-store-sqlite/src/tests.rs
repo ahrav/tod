@@ -4984,6 +4984,14 @@ mod directory_sync {
             }
         }
 
+        struct Mode(PathBuf, u32);
+
+        impl Drop for Mode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
         #[test]
         fn a_log_that_the_step_cannot_read_or_open_refuses_the_call_and_copies_no_frame() {
             let legs = [
@@ -5011,9 +5019,10 @@ mod directory_sync {
                     let _ = fs::set_permissions(shut, fs::Permissions::from_mode(mode));
                 });
                 let syncs = Syncs::new(&dir, None);
+                let restore = Mode(entry.clone(), back);
                 let answer = body(&dir, Some(connection), &syncs).map(drop);
                 let privileged = File::open(log(&dir)).is_ok();
-                let restored = fs::set_permissions(&entry, fs::Permissions::from_mode(back));
+                drop(restore);
                 let refused = OpenError::Failed {
                     step,
                     class: ErrorClass::Io,
@@ -5021,7 +5030,6 @@ mod directory_sync {
                 };
                 let expected = if privileged { Ok(()) } else { Err(refused) };
                 assert_eq!(answer, expected, "the call's answer; closed: {closed}");
-                restored.expect("set the mode back");
                 let ran = (syncs.calls().len(), count.load(Ordering::SeqCst));
                 assert_eq!(
                     (ran == (0, 0), bytes(&dir) == before),
@@ -5038,6 +5046,7 @@ mod directory_sync {
             let connection = connect(&dir);
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o600))
                 .expect("close the directory to lookups");
+            let _restore = Mode(dir.clone(), 0o700);
             let privileged = fs::symlink_metadata(dir.join(FILE_NAME)).is_ok();
             let syncs = Syncs::new(&dir, None);
             let open = |path: &Path| {
