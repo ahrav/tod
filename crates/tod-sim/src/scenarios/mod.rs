@@ -3,6 +3,7 @@
 pub mod authority;
 pub mod bound;
 pub mod burst;
+pub mod repeats;
 pub mod tasks;
 pub mod waits;
 
