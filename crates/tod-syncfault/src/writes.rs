@@ -1,4 +1,5 @@
-//! `list` prints the entries of a dm-log-writes log, and `apply` writes entries into an image file.
+//! `list` prints the entries of a dm-log-writes log, `apply` writes entries into an image file, and
+//! `subsets` prints the subsets of each flush window.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -12,6 +13,8 @@ const FLAGS: [(u64, &str); 5] = [
     (8, "mark"),
     (16, "metadata"),
 ];
+const FLUSH: u64 = 1;
+const FUA: u64 = 2;
 const DISCARD: u64 = 4;
 const MARK: u64 = 8;
 
@@ -121,4 +124,44 @@ pub fn apply(log: &Path, image: &Path, from: usize, to: usize, part: u64, skip: 
         write(&log.entries[to], part.min(log.entries[to].sectors));
     }
     println!("applied\t{}\t{part}", to.saturating_sub(from));
+}
+
+/// `subsets` prints one line for each non-empty subset of each flush window between entries `start` and
+/// `end`: the window's first entry, `skip:`, the subset's entries, and the flush entry. A window holds the
+/// entries with sectors and without the FUA or mark flag since the previous flush. A window of more than
+/// `BOUND` entries prints each single entry and each complement of a single entry.
+pub fn subsets(log: &Path, start: usize, end: usize) {
+    const BOUND: usize = 10;
+    let log = read(log);
+    let mut window: Vec<usize> = Vec::new();
+    for (index, entry) in log.entries.iter().enumerate().take(end).skip(start + 1) {
+        if entry.flags & FLUSH != 0 {
+            let count = window.len();
+            let mut sets: Vec<Vec<usize>> = if count <= BOUND {
+                let masks = 1_usize..(1 << count);
+                let pick = |mask: usize| (0..count).filter(move |at| mask & (1 << at) != 0);
+                masks
+                    .map(|mask| pick(mask).map(|at| window[at]).collect())
+                    .collect()
+            } else {
+                eprintln!(
+                    "the window ahead of entry {index} holds {count} entries: single entries alone"
+                );
+                let single = window.iter().map(|one| vec![*one]);
+                let others = window.iter().map(|one| {
+                    let rest = window.iter().copied().filter(|other| other != one);
+                    rest.collect()
+                });
+                single.chain(others).collect()
+            };
+            sets.sort_by(|left, right| left.len().cmp(&right.len()).then(left.cmp(right)));
+            for set in sets {
+                let named: Vec<String> = set.iter().map(usize::to_string).collect();
+                println!("{} skip:{}:{index}", window[0], named.join(","));
+            }
+            window.clear();
+        } else if entry.sectors > 0 && entry.flags & (FUA | MARK) == 0 {
+            window.push(index);
+        }
+    }
 }

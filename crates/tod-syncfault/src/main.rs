@@ -55,6 +55,11 @@ fn main() -> ExitCode {
             writes::list(&PathBuf::from(log));
             ExitCode::SUCCESS
         }
+        ["writes", "subsets", log, start, end] => {
+            let entry = |text: &str| text.parse().expect("an entry's number");
+            writes::subsets(&PathBuf::from(log), entry(start), entry(end));
+            ExitCode::SUCCESS
+        }
         ["writes", "apply", log, image, from, to, part, skip @ ..] => {
             let (log, image) = (PathBuf::from(log), PathBuf::from(image));
             let entry = |text: &str| text.parse().expect("an entry's number");
@@ -67,7 +72,7 @@ fn main() -> ExitCode {
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | fill DIR GROUPS EVERY | price DIR open|quick|integrity|counts | writes list LOG | writes apply LOG IMAGE FROM TO PART [SKIP ..] | probe DIR TASK work|claim|settle|cancel|reconcile | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
+                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | fill DIR GROUPS EVERY | price DIR open|quick|integrity|counts | writes list LOG | writes apply LOG IMAGE FROM TO PART [SKIP ..] | writes subsets LOG START END | probe DIR TASK work|claim|settle|cancel|reconcile | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
             );
             ExitCode::from(2)
         }

@@ -107,3 +107,25 @@ fn apply_leaves_a_skipped_entry_out() {
         [0x55, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]
     );
 }
+
+#[test]
+fn subsets_prints_each_subset_of_each_flush_window() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("device-log-subsets");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("make the case's directory");
+    let mut bytes = sector([0x006a_7366_7773_6872, 1, 8, SECTOR as u64], b"");
+    bytes.extend(sector([0, 0, 8, 5], b"start"));
+    for (at, flags) in [(1, 0), (2, 0), (0, 1), (3, 2), (4, 0), (0, 1)] {
+        let sectors = u64::from(flags != 1);
+        bytes.extend(sector([at, sectors, flags, 0], b""));
+        bytes.extend(vec![0xaa_u8; SECTOR * usize::from(flags != 1)]);
+    }
+    bytes.extend(sector([0, 0, 8, 3], b"end"));
+    let log = dir.join("log.img");
+    fs::write(&log, bytes).expect("write the log");
+    let printed = harness(&["writes", "subsets"], &[&log], &["0", "7"]);
+    assert_eq!(
+        printed,
+        "1 skip:1:3\n1 skip:2:3\n1 skip:1,2:3\n5 skip:5:6\n"
+    );
+}
