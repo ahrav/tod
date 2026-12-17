@@ -6211,9 +6211,9 @@ mod batch {
         }
     }
 
-    /// `adopted` gives `store` a connection for `at` with a zero busy timeout. The hook counts each commit attempt
+    /// `hooked` gives `store` a connection for `at` with a zero busy timeout. The hook counts each commit attempt
     /// and forces a rollback when `refuse` is true. The authorizer records PRAGMAs at preparation time.
-    fn adopted(store: &FsBlobStore, at: CompartmentId, refuse: bool) -> Hooks {
+    fn hooked(store: &FsBlobStore, at: CompartmentId, refuse: bool) -> Hooks {
         let mut connection = open_file(&store.path(at)).expect("open the file");
         connection
             .busy_timeout(std::time::Duration::ZERO)
@@ -6293,7 +6293,7 @@ mod batch {
             let (dir, root) = holding(&name, durability, at, b"stored");
             let store = open(&root);
             let refuse = false;
-            let hooks = adopted(&store, at, refuse);
+            let hooks = hooked(&store, at, refuse);
             let commits = &hooks.commits;
             assert!(
                 !hooks.prepared().is_empty(),
@@ -6434,7 +6434,7 @@ mod batch {
         let (dir, root) = stored("a_refused_commit_of_a_batch", at, b"stored");
         let store = open(&root);
         let refuse = true;
-        let Hooks { commits, .. } = adopted(&store, at, refuse);
+        let Hooks { commits, .. } = hooked(&store, at, refuse);
         let (first, second) = (numbered(1, 64), numbered(2, 64));
         let batch: [&[u8]; 2] = [&first, &second];
         let error = store
@@ -6590,7 +6590,7 @@ mod batch {
         dir.finish();
     }
 
-    fn misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {
+    fn batch_misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {
         const INDEX: &str = "sqlite_autoindex_blob_1";
         let strict = crate::file::LAYOUT
             .lines()
@@ -6685,7 +6685,7 @@ mod batch {
                 );
                 let (dir, root) = stored(&name, at, named);
                 let path = open(&root).path(at);
-                let id = misindex(&path, named, &key, bytes);
+                let id = batch_misindex(&path, named, &key, bytes);
                 let store = open(&root);
                 let (first, second) = (numbered(1, 64), numbered(2, 64));
                 match limit {
