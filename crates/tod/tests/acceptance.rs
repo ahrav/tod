@@ -1572,6 +1572,11 @@ mod acceptance {
                                 .execute("UPDATE meta SET form_level = 1 WHERE id = 1", [])
                                 .expect("the meta row is lowered");
                             assert_eq!(changed, 1, "one meta row is lowered");
+                            assert_eq!(
+                                rows(&connection),
+                                lowered,
+                                "the rows hold the lowered bodies ahead of the adapter's open"
+                            );
                             connection.close().expect("the test's connection closes");
                             stores::open(&root).expect("both stores open again")
                         }

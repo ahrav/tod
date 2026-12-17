@@ -2307,6 +2307,8 @@ mod acceptance {
                         "ModeBits",
                     ),
                 ];
+                let retried = open(&root);
+                assert_eq!(retried.get(working, &hash), Ok(Some(payload.clone())));
                 for (what, files, reason) in planted {
                     for &(at, mode, bytes) in files {
                         owner_file(at, bytes);
@@ -2316,6 +2318,8 @@ mod acceptance {
                     for refused in [
                         store.get(home, &hash).map(|_| ()),
                         store.put(home, &payload).map(|_| ()),
+                        retried.get(home, &hash).map(|_| ()),
+                        retried.put(home, &payload).map(|_| ()),
                     ] {
                         let refused = refused.expect_err("the planted state is refused");
                         assert_eq!(refused.kind(), PortErrorKind::Refused, "{what}: {refused}");
@@ -2325,6 +2329,24 @@ mod acceptance {
                     for &(at, _, _) in files {
                         fs::set_permissions(at, Permissions::from_mode(0o600)).expect("set 0600");
                         fs::remove_file(at).expect("remove the fixture");
+                    }
+                }
+                owner_file(&path, &base);
+                assert_eq!(
+                    retried.get(home, &hash),
+                    Ok(Some(payload.clone())),
+                    "the handle reads the file behind the refusals of its lazy open"
+                );
+                let written: &[u8] = b"written behind the refusals";
+                assert_eq!(
+                    retried.put(home, written),
+                    Ok(hash_of(written)),
+                    "the handle writes into the file behind the refusals of its lazy open"
+                );
+                drop(retried);
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the fixture");
                     }
                 }
                 let mode = |at: &Path| {
