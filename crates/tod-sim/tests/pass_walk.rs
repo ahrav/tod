@@ -788,7 +788,9 @@ fn walk(seed: u64, plan: Vec<(u64, Act, u64)>) -> Seen {
             text.split('(').next().unwrap_or_default().to_owned()
         });
         let kinds: Vec<String> = kinds.collect();
-        let acts = fired.iter().map(|fired| (fired.at, fired.act, fired.method));
+        let acts = fired
+            .iter()
+            .map(|fired| (fired.at, fired.act, fired.method));
         let acts: Vec<_> = acts.collect();
         let cancelled = is_cancelled(&host, task);
         println!(
