@@ -97,6 +97,8 @@ const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: u64 = 1_000;
 pub(crate) const BOUND: u64 = 256 << 20;
+/// `LONG` counts WAL frame bytes at SQLite's default autocheckpoint threshold of 1,000 frames with 512-byte pages.
+/// Each frame includes a `WAL_FRAME_HDRSIZE`-byte header.
 const LONG: u64 = 1_000 * (24 + 512);
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);

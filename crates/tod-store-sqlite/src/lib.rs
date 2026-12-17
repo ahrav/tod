@@ -1,13 +1,16 @@
 //! `create` makes a new store directory containing `store.db`. `open` requires an existing store.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
+//! If `gate` finds a nonempty log, `open` and `from_connection` require a successful log sync before returning a
+//! handle.
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
 //! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
 //! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
-//! damage; when a call finds a transaction a panic left open; or when `open` or `from_connection` could not open
+//! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
+//! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
@@ -123,7 +126,8 @@ impl SqliteStore {
     /// Makes a new store at `dir`, whose parent must exist, and returns its handle.
     ///
     /// In order, `create` makes `dir` with mode 0700, creates `store.db` empty with mode 0600, syncs and closes
-    /// it, opens the existing file read-write, sets a 5-second busy timeout and `synchronous=FULL`, switches to
+    /// it, opens the existing file read-write, sets a 5-second busy timeout, `synchronous=FULL` and
+    /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
     /// `user_version`, and syncs `dir`, then its
@@ -275,10 +279,14 @@ impl SqliteStore {
     /// file-size limit or with a page larger than the kernel's write unit; such a store is repaired with the
     /// engine's tools and then opens.
     ///
+    /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
+    ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
     /// a peer commits during close. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
+    /// After `failed` quarantines the handle at `Phase::Checkpoint`, it requests `NO_CHECKPOINT` if the handle has
+    /// a connection.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
@@ -374,7 +382,9 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size.
+    /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size. After each
+    /// `checkpoint`, `busy_timeout` restores the caller's timeout and clears any handler the caller installed with
+    /// `busy_handler`.
     /// Validation disables the close checkpoint. Admission restores the caller's checkpoint setting.
     /// Before the first file read, validation checks the transaction and statement state, access mode and attachments.
     /// The main file must be a regular file at least two bytes long at its original UTF-8 path.
@@ -440,6 +450,7 @@ impl SqliteStore {
     /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
+    /// `Failed` at `EMPTY_LOG` with `ErrorClass::Busy` and `SQLITE_BUSY` where `truncate` reads `Pass::Held`.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -871,11 +882,14 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// A metadata error other than an absent entry counts as a log that stands.
 fn stands(main: &Path) -> bool {
     !main.as_os_str().is_empty()
         && !matches!(fs::symlink_metadata(sidecar(main, "-wal")), Err(error) if absent(&error))
 }
 
+/// `Ok(true)` means `first_byte` read a byte from the WAL. Where `first_byte` read none and `stood` holds, `gate`
+/// syncs the empty log through the descriptor that `first_byte` opened.
 fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(false);
@@ -894,12 +908,15 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
     }
 }
 
+/// `shared` flags possible log aliases: an entry with a second link, or one with the device and inode of the store
+/// file or the index.
 fn shared(main: &Path, log: &fs::Metadata) -> bool {
     let at = |path: &Path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
     let here = Some((log.dev(), log.ino()));
     has_second_link(log) || at(main) == here || at(&sidecar(main, "-shm")) == here
 }
 
+/// A validation error returns to the caller before `empty_log` begins.
 fn validate_and_empty_log(
     connection: &mut Connection,
     steps: &[&str],
@@ -914,6 +931,7 @@ fn validate_and_empty_log(
     Ok(checked)
 }
 
+/// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error.
 fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
     match fs::symlink_metadata(&wal) {
@@ -941,6 +959,8 @@ fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
     }
 }
 
+/// The boolean records whether the WAL held data at read time; the returned handle lets callers sync the same
+/// file.
 fn first_byte(wal: &Path) -> std::io::Result<(File, bool)> {
     let log = File::open(wal)?;
     let read = log.read_at(&mut [0], 0)?;
