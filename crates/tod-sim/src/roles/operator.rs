@@ -4,8 +4,8 @@
 //!
 //! An operator on the fixture's ladders moves a parent instead. Row 0 is the first source's scope and row
 //! `k` is the last rung of ladder `k - 1`; a hang puts row `k` under the first rung of ladder `k`, and its
-//! restore puts it under the root again. One row hangs at a time, so the longest chain that any one state
-//! of the store holds is the source's scope, the first ladder and the root.
+//! restore puts it under the root again. `on_ladders` hangs one row at a time, so the longest chain that any
+//! one state of the store holds is the source's scope, the first ladder and the root.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::predicates::Snapshot;
@@ -760,6 +760,81 @@ mod tests {
         let root = root.expect("the root").id;
         assert!(Operator::put(&mut slot, end, Form::Hang(root), &[]));
         assert!(matches!(bind(&mut slot), Ok(Some(_))));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_span_operator_reaches_a_chain_of_both_ladders_and_takes_each_row_back() {
+        let rig = rig_with(laddered(&[3, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_span();
+        open_bind(&world, &mut slot);
+        let before = granted(&world);
+        let mut deepest = 0;
+        let mut steps = 0;
+        while operator.step(&mut slot) == Ok(Did::Acted) {
+            deepest = deepest.max(depth(&world));
+            steps += 1;
+            assert!(steps <= 8 * MOVES, "the operator keeps moving");
+        }
+        assert_eq!(
+            deepest,
+            3 + 2 + 2,
+            "the source's scope, both ladders and the root"
+        );
+        assert_eq!(granted(&world), before);
+        let counts = slot.counters();
+        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+        let spans = count(witness::SPANNED);
+        assert!(spans > 0 && spans <= u64::from(MOVES), "{spans} spans");
+        let hangs = count(witness::HUNG[0]) + count(witness::HUNG[1]);
+        assert_eq!(hangs, u64::from(2 * MOVES));
+        assert_eq!(hangs + spans, count(witness::UNHUNG));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_detour_operator_shuts_the_side_scope_and_takes_each_trip_and_each_pause_back() {
+        let rig = rig_with(laddered(&[1]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_detour();
+        let side = world.ladders()[0][0];
+        let publishes = |world: &World| {
+            let rows = scopes(world);
+            let held = rows.iter().find(|scope| scope.id == side);
+            held.expect("the side scope").authority.can_publish(&to(0))
+        };
+        let pauses = |world: &World| {
+            let rows = scopes(world);
+            rows.iter()
+                .filter(|scope| scope.paused_at.is_some())
+                .count()
+        };
+        assert!(publishes(&world));
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "the shut");
+        assert!(!publishes(&world));
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "no open work");
+        open_bind(&world, &mut slot);
+        for n in 0..2 * MOVES {
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "move {n}");
+            let out = depth(&world) == 3;
+            assert_eq!(publishes(&world), out, "move {n}");
+            assert_eq!(pauses(&world), usize::from(!out), "move {n}");
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
+            let rest = (depth(&world), publishes(&world), pauses(&world));
+            assert_eq!(rest, (2, false, 0), "restore {n}");
+        }
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "past the bound");
+        let counts = slot.counters();
+        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+        let (out, paused) = (count(witness::OUT), count(witness::PAUSED));
+        assert!(out > 0 && paused > 0, "{out} trips and {paused} pauses");
+        assert_eq!(out + paused, u64::from(2 * MOVES));
+        assert_eq!(out, count(witness::BACK));
+        assert_eq!(paused, count(witness::RESTORED));
+        assert_eq!(count(witness::SHUT), 1);
         rig.engine.release();
     }
 }
