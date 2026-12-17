@@ -752,6 +752,13 @@ mod acceptance {
                 &first[..],
                 "the write holds the first bytes"
             );
+            let (first, second) = (script::payload(seed, 2), script::payload(seed, 3));
+            assert_ne!(first, second, "the second ask carries other bytes");
+            assert_eq!(
+                write.payload(),
+                &first[..],
+                "the write holds the first bytes"
+            );
             assert_eq!(fx.did(), PassKind::Ended(EndCause::Finished));
             assert_eq!(fx.stops(), 1, "the worker stops the finished run once");
             assert_eq!(fx.rig.task(task).0.state, TaskState::Done);
@@ -890,7 +897,18 @@ mod acceptance {
             assert_eq!(fx.rig.task(task).0.state, TaskState::Waiting);
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
-            let applied = fx.counted();
+            let (applied, wrote) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (counted, writes) = (applied.clone(), wrote.clone());
+            fx.store.record_commits(move |transaction| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if transaction
+                    .puts()
+                    .iter()
+                    .any(|put| matches!(put.record(), Record::Task(_) | Record::Wait(_)))
+                {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
+            });
             let steps = vec![
                 Step::Ask(RunRequest::WakeContext),
                 Step::Wait {
@@ -906,9 +924,15 @@ mod acceptance {
             fx.runner
                 .fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
             let before = applied.load(Ordering::SeqCst);
+            let written = wrote.load(Ordering::SeqCst);
             assert_eq!(fx.did(), PassKind::Ended(EndCause::AnswerFailed));
             assert_eq!(
                 applied.load(Ordering::SeqCst) - before,
+                1,
+                "the step committed once"
+            );
+            assert_eq!(
+                wrote.load(Ordering::SeqCst) - written,
                 1,
                 "the step committed once"
             );
@@ -938,6 +962,7 @@ mod acceptance {
             );
             assert_eq!(fx.log(), log, "no request of the run is handed over again");
             assert_eq!(fx.rig.task(task), stepped, "no verb repeats");
+            assert_eq!(wrote.load(Ordering::SeqCst) - written, 1, "no verb repeats");
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let applied = fx.counted();
