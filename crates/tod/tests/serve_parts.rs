@@ -1002,6 +1002,22 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn a_data_that_links_to_a_directory_is_refused_and_its_target_never_opens() {
+        let case = Case::new("setup-data-link");
+        make_tod(&case);
+        let target = case.dir().join("target");
+        fs::create_dir(&target).expect("a directory outside var/tod");
+        symlink(&target, case.data()).expect("a link at data");
+        let (refused, used) = uses(&case, &[target.clone()], || {
+            set_up(&case, &no_stops()).err()
+        });
+        assert_eq!(refused, Some(Reason::Stores));
+        assert_eq!(used, Vec::new(), "the set-up leaves the link's target unopened");
+        let data = case.data();
+        case.finish(&[data], &[target]);
+    }
+
+    #[test]
     fn a_sink_that_is_a_link_has_a_second_name_or_another_mode_is_refused() {
         let case = Case::new("setup-sink");
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));

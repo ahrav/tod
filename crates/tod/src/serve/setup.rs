@@ -50,14 +50,16 @@ pub fn set_up(
     stops: &Stops,
 ) -> Result<Opened, Reason> {
     layout.make().map_err(|_| Reason::Stores)?;
-    let lease = if stores::stands(layout.data()).map_err(|_| Reason::Stores)? {
-        stores::lock(layout.data()).map_err(|_| Reason::Stores)?
-    } else {
-        let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;
-        if leftovers >= LEFTOVERS {
-            return Err(Reason::Stores);
+    let lease = match fs::symlink_metadata(layout.data()) {
+        Ok(found) if found.is_dir() => stores::lock(layout.data()).map_err(|_| Reason::Stores)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;
+            if leftovers >= LEFTOVERS {
+                return Err(Reason::Stores);
+            }
+            build(layout, store_clock, publish, ids, stops)?
         }
-        build(layout, store_clock, publish, ids, stops)?
+        _ => return Err(Reason::Stores),
     };
     open(layout, store_clock, lease)
 }
