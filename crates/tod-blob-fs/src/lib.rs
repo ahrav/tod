@@ -78,6 +78,10 @@
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that
 //! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers.
+//! A failed sync of the file inside `pass`, which `copy` and `empty` run, is the error of the put that ran it and quarantines the handle.
+//! The engine discards the result of the checkpoint at a connection's last close; a failed sync of the file there keeps the log.
+//! On ext4's default mount, a second write of the same cached pages behind a failed sync can pass its sync and leave them off the disk.
+//! A later handle's `empty` is such a write: it can then truncate the log, the only durable copy of a payload whose `put` returned `Ok`.
 //! The length bound of the error section below rests on one rule and one duty. A connection is admitted
 //! only where the engine's committed page count for the file, the log's last commit or the file's length
 //! with a partial last page counted, is at or under the bound in whole pages, and no statement of a store
