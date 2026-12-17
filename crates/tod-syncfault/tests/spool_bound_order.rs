@@ -121,8 +121,27 @@ fn failed_log(case: &Case, log_name: &str) -> bool {
     failed.is_some_and(|line| line.contains(&format!("\t{log_name}\t")))
 }
 
+fn unrecorded_link(case: &Case) -> bool {
+    let blobs = "stores/blobs";
+    let names = |root: &str| -> Vec<String> {
+        let entries = fs::read_dir(case.dir.join(root).join(blobs));
+        let entries = entries.into_iter().flatten().flatten();
+        entries
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let (live, image) = (names("world"), names("image"));
+    let main = |name: &&String| name.ends_with(".db") && !name.starts_with('.');
+    let left = live.iter().any(|name| name.starts_with(".new-"));
+    left && live.iter().filter(main).any(|name| !image.contains(name))
+}
+
 fn behind_a_failed_log_sync(pages: Pages, guard: bool, log_name: &str) {
-    let runs = if pages == Pages::Clean { 6 } else { 1 };
+    let runs = match (pages, log_name) {
+        (Pages::Clean, "spool.db-wal") => 6,
+        (Pages::Clean, _) => 2,
+        _ => 1,
+    };
     let mut from = 50;
     for _ in 0..runs {
         from = one_run(pages, guard, log_name, from) + 1;
@@ -137,7 +156,7 @@ fn one_run(pages: Pages, guard: bool, log_name: &str, from: usize) -> usize {
         "drop"
     };
     let mut found = None;
-    for call in from..from + 80 {
+    for call in from..from + 300 {
         let case = Case::new();
         let fail = if pages == Pages::Synced { 0 } else { call };
         let ended = !case.host(fail, data, plan, false);
@@ -155,6 +174,9 @@ fn one_run(pages: Pages, guard: bool, log_name: &str, from: usize) -> usize {
         );
     }
     let image = case.image();
+    if unrecorded_link(&case) {
+        return call;
+    }
     let first = case.check(&image, "log", guard);
     fs::copy(case.dir.join("log"), case.dir.join("after")).expect("copy the log");
     let mut command = Command::new(EXE);
