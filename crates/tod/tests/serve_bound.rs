@@ -175,6 +175,16 @@ fn hooks(
 }
 
 fn looped(case: &Case, clock: &StoreClock, shape: Shape, rounds: usize) -> Vec<Stepped> {
+    looped_with(case, clock, shape, rounds, None)
+}
+
+fn looped_with(
+    case: &Case,
+    clock: &StoreClock,
+    shape: Shape,
+    rounds: usize,
+    late: Option<(usize, &'static str)>,
+) -> Vec<Stepped> {
     let Wired {
         layout,
         mut health,
@@ -212,7 +222,15 @@ fn looped(case: &Case, clock: &StoreClock, shape: Shape, rounds: usize) -> Vec<S
     let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
     let faults = Faults::of(&opened);
     let stepper = Stepper::new(ports, runner).expect("a worker");
-    let (wait, stops, steps) = hooks(clock, rounds, begin, end);
+    let (mut wait, stops, steps) = hooks(clock, rounds, begin, end);
+    let mut waited = 0;
+    let wait: Wait = Box::new(move |period| {
+        waited += 1;
+        if let Some((_, id)) = late.filter(|(at, _)| *at == waited) {
+            support::append(&layout, &[id]);
+        }
+        wait(period)
+    });
     let status = run::run(stepper, &faults, wait, &stops, &mut health);
     assert_eq!(status, 0, "the loop's status");
     taken(&steps)
@@ -496,6 +514,43 @@ fn a_cancel_of_a_task_at_the_bound_ends_its_event_with_no_run() {
     case.finish();
 }
 
+#[test]
+fn an_arrival_inside_a_blob_lock_waits_in_the_spool_and_one_under_a_refusing_runner_takes_grants() {
+    let bound = RESTART_BOUND as usize;
+    let late = Some((4, "late"));
+    let (case, clock) = set_up("serve-bound-late", &ARRIVALS[..1]);
+    let count = passes(&looped_with(&case, &clock, Shape::BlobLock, bound, late));
+    let held = Held::read(&case.layout(), &clock);
+    let lines = status(&case, &clock);
+    row(
+        "blob lock, an arrival in round 4",
+        bound,
+        count,
+        &held,
+        &lines,
+    );
+    assert_eq!((held.tasks.len(), held.at_bound(), held.done()), (2, 1, 1));
+    case.finish();
+
+    for (rounds, at_bound, done) in [(bound, 1, 1), (bound + 4, 2, 0)] {
+        let shape = Shape::Submit(Answer::Unavailable);
+        let (case, clock) = set_up("serve-bound-late", &ARRIVALS[..1]);
+        let count = passes(&looped_with(&case, &clock, shape, rounds, late));
+        let held = Held::read(&case.layout(), &clock);
+        let lines = status(&case, &clock);
+        row(
+            "submit Unavailable, an arrival in round 4",
+            rounds,
+            count,
+            &held,
+            &lines,
+        );
+        let found = (held.tasks.len(), held.at_bound(), held.done());
+        assert_eq!(found, (2, at_bound, done));
+        case.finish();
+    }
+}
+
 fn idle_switch() -> Switch {
     Arc::new(|| {})
 }
@@ -582,6 +637,17 @@ fn real_time(case: &Case, fault: Duration, total: Duration) -> Vec<(u128, String
         if pass.did == PassKind::Claimed && first.is_none() {
             *first = Some(Instant::now());
             begin();
+            let (end, log, layout) = (Arc::clone(&end), Arc::clone(&log), layout.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(fault);
+                end();
+                let held = Held::read(&layout, &StoreClock::at(wall()));
+                let grants: Vec<u32> = held.tasks.iter().map(|t| t.grants_since_step).collect();
+                let line = format!("the lock ends with the tasks' grants at {grants:?}");
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((fault.as_millis(), line));
+            });
         }
         let since = first.map_or(0, |first| first.elapsed().as_millis());
         if pass.did != PassKind::Idle {
@@ -591,21 +657,10 @@ fn real_time(case: &Case, fault: Duration, total: Duration) -> Vec<(u128, String
                 .push(line);
         }
     });
-    let (log, started, mut released) = (Arc::clone(&seen), Instant::now(), false);
+    let started = Instant::now();
     let wait: Wait = Box::new(move |period| {
         let first = *origin.lock().unwrap_or_else(PoisonError::into_inner);
         let since = first.map(|first| first.elapsed());
-        if !released && since.is_some_and(|since| since >= fault) {
-            end();
-            released = true;
-            let line = (
-                since.map_or(0, |since| since.as_millis()),
-                "the lock ends".to_owned(),
-            );
-            log.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(line);
-        }
         std::thread::sleep(period);
         let over = since.is_some_and(|since| since >= total);
         if over || started.elapsed() >= total + Duration::from_secs(60) {
@@ -642,6 +697,23 @@ fn in_real_time_a_blob_lock_of_five_minutes_leaves_the_task_at_the_bound() {
     assert_eq!(claims, RESTART_BOUND as usize, "{seen:?}");
     assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
     assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+    case.finish();
+}
+
+#[test]
+#[ignore = "runs 375 seconds on the system clock"]
+fn in_real_time_a_blob_lock_of_five_minutes_over_twelve_tasks_leaves_each_task_done() {
+    let ids: Vec<String> = (0..12).map(|n| format!("t{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (case, _) = set_up("serve-bound-real-many", &ids);
+    let seen = real_time(&case, Duration::from_secs(300), Duration::from_secs(375));
+    let clock = StoreClock::at(wall());
+    let held = Held::read(&case.layout(), &clock);
+    let lines = status(&case, &clock);
+    let claims = seen.iter().filter(|(_, line)| line == "Claimed").count();
+    eprintln!("bound: real time: twelve tasks under a lock of five minutes: {claims} claims");
+    assert_eq!((held.at_bound(), held.done(), held.handled()), (0, 12, 12));
+    assert_eq!(alerts(&lines, "restarts"), 0, "{lines:?}");
     case.finish();
 }
 
