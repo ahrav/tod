@@ -67,7 +67,7 @@ impl Case {
     }
 
     fn layout(&self) -> Layout {
-        Layout::new(self.dir())
+        Layout::new(self.dir()).expect("the case root resolves")
     }
 
     fn tod(&self) -> PathBuf {
@@ -193,7 +193,35 @@ fn names(listing: &[(String, u64)]) -> Vec<&str> {
 }
 
 fn mode(path: &Path) -> u32 {
-    fs::symlink_metadata(path).expect("metadata").mode() & 0o777
+    fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
+}
+
+/// `contents` pairs each descendant's path relative to `dir` with `Some(bytes)` for regular files and `None`
+/// for other entries.
+fn contents(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    for (name, _) in listing(dir) {
+        let path = dir.join(&name);
+        let kind = fs::symlink_metadata(&path).expect("metadata").file_type();
+        let bytes = kind
+            .is_file()
+            .then(|| fs::read(&path).expect("a file reads"));
+        found.push((PathBuf::from(&name), bytes));
+        if kind.is_dir() {
+            let inner = contents(&path).into_iter();
+            found.extend(inner.map(|(below, bytes)| (Path::new(&name).join(below), bytes)));
+        }
+    }
+    found
+}
+
+#[path = "service/watch.rs"]
+mod watch;
+
+/// `uses` returns the opens, reads, writes and closes of `paths` and of each watched directory's immediate
+/// entries while `run` runs.
+fn uses<T>(case: &Case, paths: &[PathBuf], run: impl FnOnce() -> T) -> (T, Vec<watch::Event>) {
+    watch::during(&case.dir().join("watch-end"), paths, watch::USES, run)
 }
 
 fn identity(path: &Path) -> (u64, u64) {
@@ -334,8 +362,19 @@ mod sv_02_args_refused_line {
             "r",
         ];
         lines.push(owned(&joined));
+        for (option, value) in [
+            ("--mode", "shadow"),
+            ("--destination", "private"),
+            ("--region", "r"),
+        ] {
+            let mut line = without(option);
+            line.push(format!("{option}={value}"));
+            lines.push(line);
+        }
         for extra in [
-            &["--bind", "8.8.8.8"][..],
+            &["--bind=127.0.0.1"][..],
+            &["--secret=name"],
+            &["--bind", "8.8.8.8"],
             &["--bind", "0.0.0.0"],
             &["--bind", "::1"],
             &["--bind", "169.254.0.1"],
@@ -422,8 +461,14 @@ mod sv_02_args_refused_line {
         let parsed = args::parse(words(&reordered)).expect("any order parses");
         assert_eq!(parsed.bind(), std::net::Ipv4Addr::LOCALHOST);
         assert_eq!((parsed.port(), parsed.region().as_str()), (8, "r"));
-        for bind in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.2"] {
-            let line = [&reordered[..], &["--bind", bind]].concat();
+        let admitted = [
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+            std::net::Ipv4Addr::new(172, 16, 0, 1),
+            std::net::Ipv4Addr::new(192, 168, 1, 1),
+            std::net::Ipv4Addr::new(127, 0, 0, 2),
+        ];
+        for bind in admitted.map(|address| address.to_string()) {
+            let line = [&reordered[..], &["--bind", bind.as_str()]].concat();
             let parsed = args::parse(words(&line)).expect("a private bind");
             assert_eq!(parsed.bind().to_string(), bind);
         }
@@ -479,10 +524,31 @@ mod sv_02_args_refused_line {
 
     const READERS: [&str; 4] = ["var", "var_os", "vars", "vars_os"];
 
-    /// `reads` reports each `env::var` path, and each `use` of `std::env` that names a reader, a glob or an
-    /// alias.
+    fn joined(text: &str) -> String {
+        let parts: Vec<&str> = text.split("::").map(str::trim).collect();
+        parts.join("::")
+    }
+
+    /// `spared` requires at least one word-boundary match for `alias::`. Every match must have a nonempty name
+    /// outside `READERS` immediately after `::`.
+    fn spared(text: &str, alias: &str) -> bool {
+        let through = format!("{alias}::");
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut paths = text
+            .match_indices(&through)
+            .filter(|(at, _)| !text[..*at].ends_with(word))
+            .map(|(at, _)| text[at + through.len()..].split(|c| !word(c)).next())
+            .peekable();
+        paths.peek().is_some()
+            && paths
+                .all(|name| name.is_some_and(|name| !name.is_empty() && !READERS.contains(&name)))
+    }
+
+    /// `reads` reports each normalized line containing `env::var` once. It also reports `use` statements with a
+    /// `READERS` name or `*` after the `env` token, and `use` statements that alias `env` unless the statement
+    /// starts its line and `spared` holds for the alias.
     fn reads(text: &str) -> Vec<String> {
-        let kept = outside_tests(text);
+        let kept = joined(&outside_tests(text)).replace("r#", "");
         let mut found: Vec<String> = kept
             .lines()
             .filter(|line| line.contains("env::var"))
@@ -503,8 +569,16 @@ mod sv_02_args_refused_line {
             let named = after
                 .iter()
                 .any(|token| READERS.contains(token) || *token == "*");
+            let own = after.windows(3).find(|trio| trio[..2] == ["self", "as"]);
             let alias = after.windows(2).any(|pair| pair == ["self", "as"]);
-            if named || alias || after.first() == Some(&"as") {
+            let alias = alias || after.first() == Some(&"as");
+            let name = own.map(|trio| trio[2]).or(match after {
+                ["as", name, ..] => Some(*name),
+                _ => None,
+            });
+            let before = kept[..at].rsplit('\n').next().unwrap_or_default();
+            let passed = before.trim().is_empty() && name.is_some_and(|name| spared(&kept, name));
+            if named || (alias && !passed) {
                 found.push(statement.trim().to_owned());
             }
         }
@@ -641,12 +715,16 @@ mod sv_02_args_refused_line {
             );
         }
         assert_eq!(all, Vec::<String>::new());
+        let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
+        let kept = outside_tests(planted);
+        assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
     }
 
     #[test]
     fn the_guard_reports_each_form_of_a_read_and_passes_the_rest() {
         let reported = [
             "fn f() { std::env::var(\"A\"); }",
+            "fn f() { std::env::r#var_os(\"A\"); }",
             "use std::env::{args_os, var_os};",
             "use std::env::var as get;",
             "use std::env as host;",
@@ -662,6 +740,14 @@ mod sv_02_args_refused_line {
             "use std::env::{self as host};",
             "#[cfg(test)]\nmod tests; // the cases\nfn h() { std::env::var_os(\"Y\"); }",
             "struct S {\n    #[cfg(test)]\n    field: u8,\n    other: u8,\n}\nfn h() { std::env::vars(); }",
+            "fn f() { std::env :: var_os(\"A\"); }",
+            "fn f() {\n    std::env::\n        var(\"A\");\n}",
+            "use std :: env :: {vars};",
+            "use std::env as host;\nfn f() { host::var_os(\"A\"); }",
+            "use std::env as host;\nfn f() { host::args_os(); host :: var(\"A\"); }",
+            "use std::env::{self as host};\nuse host::{var};",
+            "pub use std::env as host;\nfn f() { host::args_os(); }",
+            "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n",
         ];
         for text in reported {
             assert_eq!(reads(text).len(), 1, "{text}");
@@ -674,6 +760,8 @@ mod sv_02_args_refused_line {
             "fn reuse() {}\nfn f() { reuse(); }",
             "const X: &str = env!(\"CARGO_PKG_NAME\");",
             "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\n",
+            "use std::env as host;\nfn f() { host::args_os(); }",
+            "use std::env::{self as host};\nfn f() { host::args_os(); ghost::var(\"A\"); }",
         ];
         for text in passed {
             assert_eq!(reads(text), Vec::<String>::new(), "{text}");
@@ -711,7 +799,10 @@ mod sv_05_setup_acts_by_what_it_finds {
                 let case = Case::new("setup-umask");
                 let layout = if relative {
                     std::env::set_current_dir(case.dir()).expect("the case directory");
-                    Layout::new(Path::new("."))
+                    let layout = Layout::new(Path::new(".")).expect("the case root resolves");
+                    std::env::set_current_dir(case.dir().parent().unwrap()).expect("the parent");
+                    assert_eq!(layout.tod(), case.tod());
+                    layout
                 } else {
                     case.layout()
                 };
@@ -763,21 +854,44 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn leftovers_stay_and_a_build_beside_seven_of_them_and_both_health_names_opens() {
-        let case = Case::new("setup-seven");
-        let (files, dirs) = leftovers(&case, 4, 3);
-        fs::write(case.tod().join("health.json"), "{}\n").expect("a health file");
-        fs::write(case.tod().join("health.json.new"), "a stale line\n").expect("a stale file");
-        let before = listing(&case.tod());
-        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
-        let after = listing(&case.tod());
-        let kept: Vec<_> = after
-            .iter()
-            .filter(|(name, _)| name != "data")
-            .cloned()
-            .collect();
-        assert_eq!(kept, before, "each entry keeps its inode");
-        assert_eq!(after.len(), before.len() + 1, "{after:?}");
-        case.finish(&files, &dirs);
+        for (count, strays, health) in [(1, 0, false), (4, 3, true)] {
+            let case = Case::new("setup-seven");
+            let (files, dirs) = leftovers(&case, count, strays);
+            let cut = |listing: Vec<(String, u64)>| -> Vec<(String, u64)> {
+                let cut = listing.into_iter();
+                cut.filter(|(name, _)| name.starts_with("setup-cut-"))
+                    .collect()
+            };
+            let left = cut(listing(&case.tod()));
+            assert_eq!(left.len(), count, "{left:?}");
+            if health {
+                fs::write(case.tod().join("health.json"), "{}\n").expect("a health file");
+            }
+            fs::write(case.tod().join("health.json.new"), "a stale line\n").expect("a stale file");
+            let before = listing(&case.tod());
+            let stood = contents(&case.tod());
+            let planted = [&files[..], &dirs[..]].concat();
+            let (built, used) = uses(&case, &planted, || set_up(&case, &no_stops()));
+            drop(built.expect("the set-up builds"));
+            assert_eq!(used, Vec::new(), "the set-up opens no leftover");
+            let after = listing(&case.tod());
+            let kept: Vec<_> = after
+                .iter()
+                .filter(|(name, _)| name != "data")
+                .cloned()
+                .collect();
+            assert_eq!(kept, before, "each entry keeps its inode");
+            assert_eq!(after.len(), before.len() + 1, "{after:?}");
+            assert_eq!(cut(after.clone()), left, "each leftover keeps its inode");
+            let others = strays + usize::from(health);
+            assert_eq!(after.len(), count + 2 + others, "{after:?}");
+            let beside: Vec<_> = contents(&case.tod())
+                .into_iter()
+                .filter(|(path, _)| !path.starts_with("data"))
+                .collect();
+            assert_eq!(beside, stood, "each entry beside data keeps its bytes");
+            case.finish(&files, &dirs);
+        }
     }
 
     #[test]
@@ -787,8 +901,13 @@ mod sv_05_setup_acts_by_what_it_finds {
             let (planted, made) = leftovers(&case, dirs, files);
             fs::write(case.tod().join("health.json"), "{}\n").expect("a health file");
             let before = listing(&case.tod());
-            assert_eq!(set_up(&case, &no_stops()).err(), Some(Reason::Stores));
+            let stood = contents(&case.tod());
+            let left = [&planted[..], &made[..]].concat();
+            let (refused, used) = uses(&case, &left, || set_up(&case, &no_stops()).err());
+            assert_eq!(refused, Some(Reason::Stores));
+            assert_eq!(used, Vec::new(), "the refusal opens no leftover");
             assert_eq!(listing(&case.tod()), before, "no data and no new leftover");
+            assert_eq!(contents(&case.tod()), stood, "each entry keeps its bytes");
             case.finish(&planted, &made);
         }
     }
@@ -814,7 +933,9 @@ mod sv_05_setup_acts_by_what_it_finds {
         );
         let (files, dirs) = leftovers(&case, 8, 0);
         let before = listing(&case.tod());
-        let opened = set_up(&case, &no_stops()).expect("a standing data opens");
+        let (opened, used) = uses(&case, &dirs, || set_up(&case, &no_stops()));
+        let opened = opened.expect("a standing data opens");
+        assert_eq!(used, Vec::new(), "the open opens no leftover");
         let found = opened.sink.lookup(&operation).expect("a lookup");
         assert_eq!(
             found,
@@ -925,6 +1046,19 @@ mod sv_05_setup_acts_by_what_it_finds {
     const RECORDS_MAIN: Main = ("records", tod_store_sqlite::FILE_NAME, Reason::Stores);
     const SPOOL_MAIN: Main = ("spool", tod_intake_spool::FILE_NAME, Reason::Spool);
 
+    fn refusal(case: &Case, leg: &str) -> Option<Reason> {
+        let data = case.data();
+        let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
+        let watched = [&[data][..], &parts[..]].concat();
+        let (refused, used) = uses(case, &watched, || set_up(case, &no_stops()).err());
+        assert_eq!(
+            used,
+            Vec::new(),
+            "{leg}: the refusal opens no entry of data"
+        );
+        refused
+    }
+
     fn a_second_name_of_a_main_file_is_refused(name: &str, main: Main, later: Main) {
         let case = Case::new(name);
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
@@ -932,11 +1066,11 @@ mod sv_05_setup_acts_by_what_it_finds {
             [main, later].map(|(part, file, reason)| (case.data().join(part).join(file), reason));
         let second = case.dir().join("second.db");
         fs::hard_link(&main, &second).expect("a second name outside var/tod");
-        let refused = set_up(&case, &no_stops()).err();
-        assert_eq!(refused, Some(reason), "a second name");
+        let first = refusal(&case, "a second name");
+        assert_eq!(first, Some(reason), "a second name");
         fs::set_permissions(&later, Permissions::from_mode(0o400)).expect("a mode");
-        let refused = set_up(&case, &no_stops()).err();
-        assert_eq!(refused, Some(reason), "ahead of the other file's refusal");
+        let ahead = refusal(&case, "ahead of the other file's refusal");
+        assert_eq!(ahead, Some(reason), "ahead of the other file's refusal");
         fs::remove_file(&second).expect("the second name is removed");
         let refused = set_up(&case, &no_stops()).err();
         assert_eq!(refused, Some(behind), "the other file's refusal");
@@ -982,13 +1116,13 @@ mod sv_05_setup_acts_by_what_it_finds {
         let index = spool_index(&case);
         assert!(fs::symlink_metadata(&index).is_err(), "a closed spool");
         plant(&index);
-        let refused = set_up(&case, &no_stops()).err();
-        assert_eq!(refused, Some(Reason::Spool), "an index of another kind");
+        let first = refusal(&case, "an index of another kind");
+        assert_eq!(first, Some(Reason::Spool), "an index of another kind");
         let records = case.data().join("records");
         let records = records.join(tod_store_sqlite::FILE_NAME);
         fs::set_permissions(&records, Permissions::from_mode(0o400)).expect("a mode");
-        let refused = set_up(&case, &no_stops()).err();
-        assert_eq!(refused, Some(Reason::Spool), "ahead of the stores' open");
+        let ahead = refusal(&case, "ahead of the stores' open");
+        assert_eq!(ahead, Some(Reason::Spool), "ahead of the stores' open");
         remove(&index).expect("the planted entry is removed");
         let refused = set_up(&case, &no_stops()).err();
         assert_eq!(refused, Some(Reason::Stores), "the stores' own refusal");
@@ -1009,6 +1143,27 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn a_spool_index_that_is_a_named_pipe_is_refused_ahead_of_every_open() {
         a_spool_index_of_another_kind_is_refused("setup-index-pipe", make_pipe, |index| {
             fs::remove_file(index)
+        });
+    }
+
+    fn beside(index: &Path) -> PathBuf {
+        let case = index.ancestors().nth(5).expect("the case's directory");
+        case.join("index")
+    }
+
+    #[test]
+    fn a_spool_index_that_is_a_link_to_a_regular_file_is_refused_ahead_of_every_open() {
+        let plant = |index: &Path| {
+            let target = beside(index);
+            fs::write(&target, [0; 32_768]).expect("a regular file outside var/tod");
+            fs::set_permissions(&target, Permissions::from_mode(0o600)).expect("a mode");
+            symlink(&target, index).expect("a link at the index");
+            let found = fs::metadata(index).expect("the link's target");
+            assert!(found.is_file() && found.nlink() == 1, "a regular target");
+        };
+        a_spool_index_of_another_kind_is_refused("setup-index-link", plant, |index| {
+            fs::remove_file(index)?;
+            fs::remove_file(beside(index))
         });
     }
 
@@ -1225,7 +1380,9 @@ mod sv_05_setup_acts_by_what_it_finds {
         let (case, donor) = (Case::new("setup-rename"), Case::new("setup-donor"));
         drop(set_up(&donor, &no_stops()).expect("the donor's set-up builds"));
         let (data, given) = (case.data(), donor.data());
+        fs::write(given.join("planted"), "x").expect("a file in the donor's data");
         let installed = (identity(&given), listing(&given));
+        let held = contents(&given);
         let (renamed, staged) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(None)));
         let (reached, at) = (Arc::clone(&renamed), Arc::clone(&staged));
         let stops: Stops = Arc::new(move |stop| match stop {
@@ -1239,12 +1396,18 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert_eq!(set_up(&case, &stops).err(), Some(Reason::Stores));
         assert!(!*locked(&renamed));
         assert_eq!((identity(&case.data()), listing(&case.data())), installed);
+        assert_eq!(
+            fs::read(case.data().join("planted")).expect("the planted file"),
+            b"x"
+        );
+        assert_eq!(contents(&case.data()), held, "each file keeps its bytes");
         let staging = case.staging();
         let staged = locked(&staged).clone();
         assert_eq!(staged, Some((identity(&staging), listing(&staging))));
         fs::rename(case.data(), donor.data()).expect("the donor's data moves back");
         case.finish(&[], &[]);
-        donor.finish(&[], &[]);
+        let planted = donor.data().join("planted");
+        donor.finish(&[planted], &[]);
     }
 
     #[test]
@@ -1485,6 +1648,44 @@ mod sv_10_one_scope_one_cursor_one_commit {
         case.finish(&[], &[]);
     }
 
+    /// `commits` reads the record store's write-ahead log: its two salts, and the count of frames that carry
+    /// those salts and a database size, which the engine writes on the last frame of each commit.
+    fn commits(staging: &Path) -> (Vec<u8>, usize) {
+        let name = format!("{}-wal", tod_store_sqlite::FILE_NAME);
+        let log = fs::read(staging.join("records").join(name)).expect("the record store's log");
+        let page = u32::from_be_bytes(log[8..12].try_into().expect("four bytes"));
+        let salts = log[16..24].to_vec();
+        let frames = log[32..].chunks_exact(24 + page as usize);
+        let ours = frames.take_while(|frame| frame[8..16] == salts[..]);
+        let count = ours.filter(|frame| frame[4..8] != [0; 4]).count();
+        (salts, count)
+    }
+
+    #[test]
+    fn the_registration_is_one_commit_of_the_record_store() {
+        let case = Case::new("register-commit");
+        let staging = case.staging();
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&read);
+        let stops: Stops = Arc::new(move |stop| {
+            if let Stop::BlobPut | Stop::Registered = stop {
+                locked(&seen).push(commits(&staging));
+            }
+        });
+        drop(set_up(&case, &stops).expect("the set-up builds"));
+        let read = locked(&read).clone();
+        let [(at_put, before), (at_end, after)] = &read[..] else {
+            panic!("two stops: {read:?}")
+        };
+        assert_eq!(at_put, at_end, "one log across the registration");
+        assert_eq!(
+            *after,
+            before + 1,
+            "the scope and the cursor are one commit"
+        );
+        case.finish(&[], &[]);
+    }
+
     fn planted(case: &Case, now: Timestamp) -> (Scope, SourceCursor) {
         let (scope, compartment) = (case.scope(), CompartmentId::of(case.scope()));
         let authority = Authority::empty().with_read(compartment);
@@ -1630,7 +1831,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
             case.dir().join(&name),
         );
         fs::rename(&file, &aside).expect("the compartment's file moves aside");
-        drop(set_up(&case, &no_stops()));
+        drop(set_up(&case, &no_stops()).expect("the set-up opens"));
         let absent = fs::symlink_metadata(&file).map_err(|error| error.kind());
         assert_eq!(
             absent.err(),
@@ -1645,9 +1846,10 @@ mod sv_10_one_scope_one_cursor_one_commit {
     fn the_publish_set_comes_through_the_set_ups_argument() {
         let case = Case::new("register-publish");
         let destination = DestinationId::new("drill").expect("a name");
+        let second = DestinationId::new("audit").expect("a name");
         let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
         let entropy = case.entropy();
-        let publish = BTreeSet::from([destination.clone()]);
+        let publish = BTreeSet::from([destination.clone(), second]);
         let opened = setup::set_up(
             &case.layout(),
             &store_clock(START),
@@ -1661,6 +1863,8 @@ mod sv_10_one_scope_one_cursor_one_commit {
             panic!("a scope")
         };
         assert!(scope.authority.can_publish(&destination));
+        let granted: BTreeSet<DestinationId> = scope.authority.publish_set().cloned().collect();
+        assert_eq!(granted, publish, "the publish set is the argument's");
         case.finish(&[], &[]);
     }
 
@@ -1696,6 +1900,27 @@ mod sv_10_one_scope_one_cursor_one_commit {
                     .get(&Key::Scope(ScopeId::STORE))
                     .expect("a read");
                 assert!(row.is_none());
+                let (scopes, cursors) = registration(&records(&case));
+                let ids = scopes.iter().map(|row| match row.record() {
+                    Record::Scope(found) => found.id,
+                    _ => panic!("a scope"),
+                });
+                assert_eq!(ids.collect::<Vec<_>>(), [scope], "the scope is registered");
+                let owners = cursors.iter().map(|row| match row.record() {
+                    Record::SourceCursor(found) => (found.scope, found.compartment),
+                    _ => panic!("a cursor"),
+                });
+                assert_eq!(
+                    owners.collect::<Vec<_>>(),
+                    [(scope, compartment)],
+                    "the cursor is registered"
+                );
+                let blobs = FsBlobStore::open(&case.data().join("blobs")).expect("a blob handle");
+                assert_eq!(
+                    blobs.get(compartment, &ContentHash::of(&[])),
+                    Ok(Some(Vec::new())),
+                    "the blob of no bytes"
+                );
             } else {
                 assert_eq!(opened.err(), Some(Reason::Stores));
                 assert!(!case.data().exists());
@@ -1839,7 +2064,100 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             words,
             ["stores", "spool", "sink", "connections", "listener", "gate"]
         );
+        let reasons = [
+            (Reason::Stores, "stores"),
+            (Reason::Sink, "sink"),
+            (Reason::Connections, "connections"),
+            (Reason::Listener, "listener"),
+            (Reason::Gate, "gate"),
+            (Reason::Spool, "spool"),
+        ];
+        for (reason, word) in reasons {
+            file.write(Status::Unhealthy(reason)).expect("a write");
+            let value = read(&case);
+            assert_eq!(
+                (value["status"].as_str(), value["reason"].as_str()),
+                (Some("unhealthy"), Some(word)),
+                "{reason:?}"
+            );
+        }
         case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn the_line_holds_the_region_that_the_parse_read() {
+        let widest = format!("9{}b", "-a".repeat(15));
+        for region in ["r", "eu-9", widest.as_str()] {
+            let case = Case::new("health-region");
+            let mut line = LINE;
+            line[9] = region;
+            let parsed = args::parse(words(&line)).expect("the line parses");
+            let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
+            let layout = case.layout();
+            let mut file = HealthFile::new(&layout, parsed.region().clone(), clock, no_stops());
+            for status in [Status::Starting, Status::Healthy] {
+                file.write(status).expect("a write");
+                assert_eq!(read(&case)["region"], region, "{status:?}");
+            }
+            case.finish(&[], &[]);
+        }
+    }
+
+    #[test]
+    fn a_first_write_makes_var_and_var_tod_where_they_are_absent() {
+        let case = Case::new("health-absent");
+        let parsed = args::parse(words(&LINE)).expect("the deployment's line");
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
+        let mut file = HealthFile::new(&case.layout(), parsed.region().clone(), clock, no_stops());
+        assert_eq!(
+            listing(case.dir()),
+            Vec::new(),
+            "the control: no var stands"
+        );
+        file.write(Status::Starting)
+            .expect("a first write makes the directories");
+        assert_eq!(read(&case)["status"], "starting");
+        let dirs = [case.dir().join("var"), case.tod()];
+        assert_eq!(dirs.map(|dir| mode(&dir)), [0o700; 2]);
+        assert_eq!(mode(&path(&case)), 0o600);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_var_or_var_tod_opened_to_a_group_or_to_others_fails_each_write_and_leaves_the_line() {
+        let rows = [
+            ("var", 0o770),
+            ("var", 0o707),
+            ("var/tod", 0o770),
+            ("var/tod", 0o707),
+        ];
+        for (at, opened) in rows {
+            let case = Case::new("health-opened");
+            let (mut file, _) = health(&case, no_stops());
+            let dir = case.dir().join(at);
+            let set = |mode: u32| {
+                fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("a mode");
+            };
+            set(opened);
+            let first = file.write(Status::Starting);
+            assert!(first.is_err(), "{at} at {opened:o}: a first write");
+            assert_eq!(listing(&case.tod()), Vec::new(), "{at}: nothing is written");
+            set(0o700);
+            file.write(Status::Starting)
+                .expect("the control writes under a private tree");
+            let live = (inode(&case), fs::read(path(&case)).expect("the file"));
+            set(opened);
+            let later = file.write(Status::Healthy);
+            assert!(later.is_err(), "{at} at {opened:o}: a later write");
+            let now = (inode(&case), fs::read(path(&case)).expect("the file"));
+            assert_eq!(now, live, "{at}: the live line stands");
+            assert_eq!(names(&listing(&case.tod())), ["health.json"], "{at}");
+            set(0o700);
+            file.write(Status::Healthy)
+                .expect("the same status writes under a private tree");
+            assert_eq!(read(&case)["status"], "healthy");
+            case.finish(&[], &[]);
+        }
     }
 
     type Written = Vec<(Status, String, Option<String>, (u64, u64))>;
@@ -1870,6 +2188,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let mut last: Option<(u64, Vec<u8>)> = None;
         let rows = [
             (Status::Starting, true),
+            (Status::Starting, false),
             (Status::Healthy, true),
             (Status::Healthy, false),
             (Status::Unhealthy(Reason::Stores), true),
@@ -1878,7 +2197,13 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         ];
         for (status, changed) in rows {
             clock.advance(1_000);
-            file.write(status).expect("a write");
+            let (end, tod) = (case.dir().join("watch-end"), [case.tod()]);
+            let (written, moved) = watch::during(&end, &tod, watch::NAMES, || file.write(status));
+            written.expect("a write");
+            let moved: Vec<(u32, &str)> = moved
+                .iter()
+                .map(|(_, bits, name)| (bits & watch::NAMES, name.as_str()))
+                .collect();
             let now = (inode(&case), fs::read(path(&case)).expect("the file"));
             if changed {
                 assert_ne!(
@@ -1893,8 +2218,20 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
                     (staged, text.into_bytes()),
                     "{status:?}: the staged file"
                 );
+                let one_rename = [
+                    (watch::CREATE, "health.json.new"),
+                    (watch::MOVED_FROM, "health.json.new"),
+                    (watch::MOVED_TO, "health.json"),
+                ];
+                if cfg!(target_os = "linux") {
+                    assert_eq!(
+                        moved, one_rename,
+                        "{status:?}: one rename onto the live name"
+                    );
+                }
             } else {
                 assert_eq!(last.as_ref(), Some(&now), "{status:?} leaves the file");
+                assert_eq!(moved, Vec::new(), "{status:?} makes and moves no entry");
             }
             last = Some(now);
         }
@@ -1924,6 +2261,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         for (status, text, before, _) in written {
             assert!(text.ends_with('\n') && text.lines().count() == 1, "{text}");
             assert_eq!(paste(&text)["status"], status.word());
+            let reason = match status {
+                Status::Unhealthy(reason) => reason.word().into(),
+                Status::Starting | Status::Healthy => serde_json::Value::Null,
+            };
+            assert_eq!(paste(&text)["reason"], reason, "{status:?}");
             assert_eq!(
                 before, previous,
                 "{status:?}: the live file holds the line before"
@@ -1975,10 +2317,14 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     fn a_status_out_of_order_is_refused_and_leaves_the_file() {
         let case = Case::new("health-order");
         let stopped = Arc::new(Mutex::new(0));
-        let count = Arc::clone(&stopped);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (count, log) = (Arc::clone(&stopped), Arc::clone(&written));
         let stops: Stops = Arc::new(move |stop| {
             if let Stop::Written(_) | Stop::Cleared = stop {
                 *locked(&count) += 1;
+            }
+            if let Stop::Written(status) = stop {
+                locked(&log).push(status);
             }
         });
         let (mut file, _) = health(&case, stops.clone());
@@ -2022,9 +2368,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             live
         );
         assert_eq!(*locked(&stopped), writes, "a refusal reaches no stop");
+        let direct = locked(&written).len();
         file.write(Status::Starting).expect("a write");
         file.write(Status::Unhealthy(Reason::Sink))
             .expect("a write");
+        assert_eq!(read(&case)["reason"], "sink");
         writes = *locked(&stopped);
         fs::write(&marker, "marker\n").expect("a stale temporary file");
         let stale = (identity(&marker), fs::read(&marker).expect("the marker"));
@@ -2042,6 +2390,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             );
         }
         assert_eq!(*locked(&stopped), writes, "a refusal reaches no stop");
+        assert_eq!(locked(&written).len() - direct, 2);
+        assert_eq!(
+            locked(&written)[direct..],
+            [Status::Starting, Status::Unhealthy(Reason::Sink)]
+        );
         let (mut again, _) = health(&case, no_stops());
         again
             .write(Status::Starting)
@@ -2080,6 +2433,9 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
             assert_eq!(fs::read(&sentinel).expect("the sentinel"), b"kept\n");
             assert_eq!(fs::read_link(temporary(&case)).expect("the link"), sentinel);
+            if !published {
+                assert!(!path(&case).exists(), "no line is placed");
+            }
             let now = fs::read(path(&case))
                 .ok()
                 .map(|bytes| (inode(&case), bytes));

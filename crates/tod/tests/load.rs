@@ -151,7 +151,7 @@ impl Fixture {
     }
 
     fn layout(&self) -> Layout {
-        Layout::new(&self.dir)
+        Layout::new(&self.dir).expect("the case root resolves")
     }
 
     /// Records `path` once, as a directory where `dir` is set and as a file otherwise, and returns it.
@@ -189,7 +189,7 @@ impl Fixture {
     /// directories, the health file, the sink, the spool's files, the record store's files and the blob files
     /// of the scope that `records` registers and of the store's scope.
     fn stores(&self, root: &Path, records: &dyn RecordStore) {
-        let layout = Layout::new(root);
+        let layout = Layout::new(root).expect("the case root resolves");
         let data = layout.data();
         let (blobs, rows, spool) = (data.join(BLOBS), data.join(RECORDS), data.join(SPOOL));
         for dir in [&root.join("var"), layout.tod(), data, &blobs, &rows, &spool] {
@@ -1414,7 +1414,7 @@ mod ld_5_concurrent_ends_300_runs {
         let dir = parent.join(&left[0].0);
         assert_eq!(mode(&dir), 0o700, "{}", left[0].0);
         assert!(root.starts_with(&dir), "{root:?} under {dir:?}");
-        let layout = Layout::new(&root);
+        let layout = Layout::new(&root).expect("the case root resolves");
         let clock = support::StoreClock::at(START);
         support::ended(&support::open_records(&layout, &clock), load::ARRIVALS);
         let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the spool opens");

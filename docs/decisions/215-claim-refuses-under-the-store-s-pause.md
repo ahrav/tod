@@ -57,20 +57,29 @@ bound costs 64 refused claims and reads `Idle`.
 
 **The engine's cases that pinned a claim's three calls.** Five cases of the simulation rig's engine, from ticket
 28 on the default branch, rest on the claim's earlier calls, and each keeps every assertion at the new figures.
-The worker of one planned task with one effect row makes 30 port calls for its bind, claim, step, dispatch and
-finish, where it made 29, so `eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_term`
-reads `[57, 30, 0]` and 87 calls in the liveness phase, and in
-`a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound` five stray deliveries end at 122
-calls, `PLANNED + INTAKE - 4`, while the sixth still ends with `liveness-bound` at 126; the figures of
-`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md` are the kernel's before this change. The
-watch of `row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing` forges its put behind
+The worker of one planned task with one effect row makes 31 port calls for its bind, claim, step, dispatch and
+finish, where it made 29: one more get in `claim`, the store's row, and one clock read in the `dispatch` that
+stores an outcome, which ticket 205's entry on the receipt brings
+(`205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md`). So
+`eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_term` reads `[57, 31, 0]` and 88
+calls in the liveness phase, and in `a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound`
+five stray deliveries end at 123 calls, `PLANNED + INTAKE - 3`, while the sixth still ends with `liveness-bound`
+at 126; the figures of `28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md` are the kernel's
+before this change. The watch of
+`row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing` forges its put behind
 the claim's read of the task, its second get, where it read the first. Two cases hold a seed of the fault plan's
 schedule: `a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry` takes seed 2242,
 where it took 826, the first of cohort 2 among the seeds 0 to 7,999 at which the case holds on the merged tree
 (the others are 255 and 6447 of cohort 7 and 3042 of cohort 2), and
 `a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant` takes 146 and 186, where it took 165 and 335,
 the first two of the 21 seeds below 4,000 at which the fault plan answers the claim's commit with a clock move
-past the new expiry with the oracle on and off.
+past the new expiry with the oracle on and off. Ticket 194's landed entries name seed 6 for the second schedule
+of `a_dispatch_that_commits_nothing_inside_the_marking_dispatch_leaves_no_attempt_open`, in the sentence "At
+seed 6 every port call of the second slot proceeds except its commits" of
+`194-the-oracle-judges-invariant-11-by-the-rule-fact-paths.md` and the sentence "The scripted case of a nested
+`dispatch` runs a second schedule at seed 6" of
+`194-the-probe-s-checks-of-the-cases-of-invariant-11-and-the-limi.md`, and with this ticket's read of the store's
+row in `claim` the case holds seed 17 beside seed 35, where those sentences have seed 6.
 
 **The other half of #72's question.** #72 asked whether a pause stops a worker's claims and a run's model and tool
 calls. The claims half is this entry. For the calls half: a lease taken before the pause finishes its step, and the

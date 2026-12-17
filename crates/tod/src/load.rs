@@ -160,7 +160,7 @@ mod workloads {
     use crate::serve::setup::{self, Opened};
     use crate::serve::stop::Stop;
     use crate::serve::wire::{self, Fixed};
-    use crate::stores::{self, Scratch, Unremoved};
+    use crate::stores::{self, Place, Scratch, Unremoved};
     use crate::{Footprint, MEASURED, footprint, measured_line, mix};
 
     pub const ARRIVALS: usize = 300;
@@ -313,8 +313,8 @@ mod workloads {
         let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &entropy);
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let publish = BTreeSet::new();
-        setup::set_up(&Layout::new(root), store_clock, &publish, ids, &stops)
-            .map_err(|_| Word::Workload)
+        let layout = Layout::new(root).map_err(|_| Word::Workload)?;
+        setup::set_up(&layout, store_clock, &publish, ids, &stops).map_err(|_| Word::Workload)
     }
 
     pub fn concurrent(root: &Path, store_clock: &HostClock) -> Result<Vec<Figure>, Word> {
@@ -494,7 +494,8 @@ mod workloads {
     }
 
     fn removed(run: &Scratch, compartment: CompartmentId) -> Result<(), Unremoved> {
-        let layout = Layout::new(run.path());
+        let layout =
+            Layout::new(run.path()).map_err(|error| Unremoved(Place::Run, error.kind()))?;
         let spool = layout.data().join(SPOOL);
         let mut files: Vec<PathBuf> =
             stores::engine_files(&spool, tod_intake_spool::FILE_NAME).collect();

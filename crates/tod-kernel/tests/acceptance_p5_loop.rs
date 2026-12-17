@@ -2334,6 +2334,10 @@ mod acceptance {
             );
         }
 
+        fn claimable_pages(fx: &Fixture) -> usize {
+            fx.store.due_reads(DueIndex::ClaimableFrom)
+        }
+
         #[test]
         fn seeking_passes_claim_behind_a_full_page_at_the_restart_bound() {
             let name = "seeking_passes_claim_behind_a_full_page_at_the_restart_bound";
@@ -2395,10 +2399,16 @@ mod acceptance {
             };
 
             let from = fx.store.gets().len();
+            let pages = claimable_pages(&fx);
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
                 "every claim of the first page is refused"
+            );
+            assert_eq!(
+                claimable_pages(&fx) - pages,
+                1,
+                "the first pass reads one page of the claimable index"
             );
             let page_order: Vec<Key> = ids.iter().map(|id| Key::Note(*id)).collect();
             assert_eq!(
@@ -2416,10 +2426,16 @@ mod acceptance {
                 "and puts its text, and nothing else"
             );
             let from = fx.store.gets().len();
+            let pages = claimable_pages(&fx);
             assert_eq!(
                 fx.did(),
                 PassKind::Claimed,
                 "the next pass reads behind the page"
+            );
+            assert_eq!(
+                claimable_pages(&fx) - pages,
+                1,
+                "the next pass reads one page of the claimable index"
             );
             assert_eq!(
                 lookups(&fx, from),
@@ -2547,10 +2563,16 @@ mod acceptance {
                 "the store's clock stands one millisecond past the pending task's claimable time"
             );
             let read = fx.store.reads(&Key::Task(last));
+            let pages = claimable_pages(&fx);
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
                 "every claim of the first page is refused"
+            );
+            assert_eq!(
+                claimable_pages(&fx) - pages,
+                1,
+                "the first pass reads one page of the claimable index"
             );
             assert_eq!(
                 fx.store.reads(&Key::Task(last)) - read,
@@ -2593,10 +2615,16 @@ mod acceptance {
             );
 
             let from = fx.store.gets().len();
+            let pages = claimable_pages(&fx);
             assert_eq!(
                 fx.did(),
                 PassKind::Claimed,
                 "the next pass reads behind the page's last pair as the page listed it"
+            );
+            assert_eq!(
+                claimable_pages(&fx) - pages,
+                1,
+                "the next pass reads one page of the claimable index"
             );
             let gets = fx.store.gets();
             let tasks: Vec<&Key> = gets[from..]
@@ -2631,17 +2659,19 @@ mod acceptance {
             claims_at_a_page_of_one_behind_a_task_at_the_bound(expired, gap, true);
         }
 
-        /// `Seen` records task and note keys from one worker pass: `reads` tracks the worker's reads and `puts`
-        /// tracks writes from applied commits.
+        /// `Seen` records one worker pass: `pages` counts its reads of the claimable index, `reads` tracks the
+        /// task and note keys the worker reads, and `puts` tracks the task and note keys of its applied commits.
         #[derive(Debug, PartialEq, Eq)]
         struct Seen {
             did: PassKind,
+            pages: usize,
             reads: Vec<Key>,
             puts: Vec<Key>,
         }
 
         fn pass_seen(fx: &mut Fixture, written: &Mutex<Vec<Key>>) -> Seen {
             let (gets, commits) = (fx.store.gets().len(), locked(written).len());
+            let pages = claimable_pages(fx);
             let did = fx.did();
             let read = fx.store.gets();
             let reads = read[gets..]
@@ -2649,6 +2679,7 @@ mod acceptance {
                 .filter(|key| matches!(key, Key::Task(_) | Key::Note(_)));
             Seen {
                 did,
+                pages: claimable_pages(fx) - pages,
                 reads: reads.cloned().collect(),
                 puts: locked(written)[commits..].to_vec(),
             }
@@ -2749,13 +2780,14 @@ mod acceptance {
             );
             let idle = |puts: Vec<Key>| Seen {
                 did: PassKind::Idle,
+                pages: 1,
                 reads: vec![Key::Task(bound), note.clone()],
                 puts,
             };
             assert_eq!(
                 first,
                 idle(vec![note.clone()]),
-                "{leg}: the first pass claims the task at the bound alone, is refused at the stand's note and commits that note and no task row"
+                "{leg}: the first pass reads one page, claims the task at the bound alone, is refused at the stand's note and commits that note and no task row"
             );
             assert_eq!(
                 refused, stored,
@@ -2784,7 +2816,7 @@ mod acceptance {
                 assert_eq!(
                     pass_seen(&mut fx, &written),
                     idle(vec![]),
-                    "the second pass lists the renewed task again: its one claim is refused at the stand's note and commits no task row and no note"
+                    "the second pass reads one page, which lists the renewed task again: its one claim is refused at the stand's note and commits no task row and no note"
                 );
             }
             assert_eq!(
@@ -2796,10 +2828,11 @@ mod acceptance {
                 pass_seen(&mut fx, &written),
                 Seen {
                     did: PassKind::Claimed,
+                    pages: 1,
                     reads: vec![Key::Task(pending)],
                     puts: vec![Key::Task(pending)],
                 },
-                "{leg}: the pass behind the last page that lists the task at the bound claims the pending task alone"
+                "{leg}: the pass behind the last page that lists the task at the bound reads one page and claims the pending task alone"
             );
             let claimed = fx.rig.task(pending).0;
             assert_eq!(

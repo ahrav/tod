@@ -80,7 +80,7 @@ fn child() {
             kill::block();
         }
     });
-    let layout = Layout::new(&root);
+    let layout = Layout::new(&root).expect("the case root resolves");
     let mut appended = false;
     let wait = Box::new(move |_| {
         assert!(!appended, "the child waited again before its point");
@@ -148,7 +148,15 @@ fn recovered(case: &Case, clock: &StoreClock) {
     assert_eq!(support::status(&case.layout()).0, "healthy");
     support::delivered(&case.layout(), clock, &["a"]);
     let records = support::open_records(&case.layout(), clock);
-    for kind in [RecordKind::Operation, RecordKind::Wait, RecordKind::Spend] {
+    for kind in [
+        RecordKind::Operation,
+        RecordKind::Wait,
+        RecordKind::Spend,
+        RecordKind::Subject,
+        RecordKind::Link,
+        RecordKind::Claim,
+        RecordKind::Connection,
+    ] {
         assert_eq!(support::rows(&records, kind).len(), 0, "{kind:?}");
     }
     drop(records);
@@ -164,6 +172,65 @@ fn left(case: &Case) -> Option<String> {
     match std::fs::symlink_metadata(case.layout().health()) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         _ => Some(support::status(&case.layout()).0),
+    }
+}
+
+/// `Cut` holds the names under `var/tod` with the staging directory as `setup`, the names in the staging
+/// directory or in `data`, the compartment file count, and `Some(scope row count)` when `records` exists
+/// (`None` otherwise).
+type Cut = (Vec<String>, Vec<String>, usize, Option<usize>);
+
+fn cut(case: &Case, clock: &StoreClock) -> Cut {
+    let tod = case.layout().tod().to_path_buf();
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        let listed = support::listing(dir).into_iter();
+        listed.map(|(name, _)| name).collect()
+    };
+    let (mut inner, mut compartments, mut scopes) = (Vec::new(), 0, None);
+    let mut under = Vec::new();
+    for name in names(&tod) {
+        let built = name.starts_with("setup-") || name == "data";
+        if built {
+            let dir = tod.join(&name);
+            inner = names(&dir);
+            if inner.iter().any(|part| part == "blobs") {
+                let files = names(&dir.join("blobs")).into_iter();
+                compartments = files
+                    .filter(|file| file.len() == 35 && file.ends_with(".db"))
+                    .count();
+            }
+            if inner.iter().any(|part| part == "records") {
+                let records =
+                    tod_store_sqlite::SqliteStore::open(&dir.join("records"), clock.host());
+                let records = records.expect("the cut's record store opens");
+                scopes = Some(support::rows(&records, RecordKind::Scope).len());
+            }
+        }
+        let staged = name.starts_with("setup-");
+        under.push(if staged { "setup".to_owned() } else { name });
+    }
+    (under, inner, compartments, scopes)
+}
+
+fn cut_at(point: &str) -> Cut {
+    let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    let four = ["blobs", "records", "sink.jsonl", "spool"];
+    let staged = ["health.json", "setup"];
+    match point {
+        "health written" => (owned(&["health.json.new"]), owned(&[]), 0, None),
+        "starting" => (owned(&["health.json"]), owned(&[]), 0, None),
+        "staging" => (owned(&staged), owned(&[]), 0, None),
+        "sink" => (owned(&staged), owned(&["sink.jsonl"]), 0, None),
+        "stores" => (owned(&staged), owned(&four[..3]), 0, Some(0)),
+        "spool" => (owned(&staged), owned(&four), 0, Some(0)),
+        "blob put" => (owned(&staged), owned(&four), 1, Some(0)),
+        "registered" | "dropped" => (owned(&staged), owned(&four), 1, Some(1)),
+        "renamed" => (owned(&["data", "health.json"]), owned(&four), 1, Some(1)),
+        "healthy written" => {
+            let under = ["data", "health.json", "health.json.new"];
+            (owned(&under), owned(&four), 1, Some(1))
+        }
+        other => panic!("{other} is no stop point of the set-up"),
     }
 }
 
@@ -207,6 +274,11 @@ fn a_kill_at_each_stop_point_of_a_first_start_is_followed_by_a_start_that_reads_
         };
         assert_eq!(left(&case), expected, "the file a kill at {point} leaves");
         let clock = StoreClock::at(START);
+        assert_eq!(
+            cut(&case, &clock),
+            cut_at(point),
+            "the state a kill at {point} leaves"
+        );
         assert_eq!(successor(&case, &clock, true), 0, "{point}");
         recovered(&case, &clock);
         tally.checked += 1;
@@ -221,6 +293,23 @@ fn a_kill_behind_the_append_and_behind_the_finishing_pass_recovers() {
         let case = Case::new("serve-kill-loop");
         killed_at(&case, point);
         let clock = StoreClock::at(START);
+        let records = support::open_records(&case.layout(), &clock);
+        let (events, tasks) = (support::events(&records), support::tasks(&records));
+        drop(records);
+        if point == "appended" {
+            assert_eq!((events.len(), tasks.len()), (0, 0), "{point}: no work yet");
+        } else {
+            let handled = events.iter().map(|event| event.status).collect::<Vec<_>>();
+            let done = tasks.iter().map(|task| task.state).collect::<Vec<_>>();
+            assert_eq!(
+                (handled, done),
+                (
+                    vec![tod_core::records::EventStatus::Handled],
+                    vec![tod_core::records::TaskState::Done]
+                ),
+                "{point}: the killed child's own finished work"
+            );
+        }
         assert_eq!(successor(&case, &clock, false), 0, "{point}");
         recovered(&case, &clock);
         case.finish();
@@ -294,10 +383,20 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
     let mut child = started(&case, "term");
     let line = child.line(support::OUT, TOKEN);
     assert_eq!(line, "@tod-kill at appended");
+    assert_eq!(
+        support::status(&case.layout()).0,
+        "healthy",
+        "the child's own line ahead of the signal"
+    );
     assert!(child.signal(support::SIGTERM), "the signal is sent");
     child.close_input();
-    let status = child.ended().status;
+    let ran = child.ended();
+    let status = ran.status;
     assert_eq!(status.signal(), Some(support::SIGTERM), "{status}");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let announced: Vec<&str> = out.lines().filter(|line| line.contains("serve")).collect();
+    let whole = format!("test child ... {}", tod::serve::STARTED);
+    assert_eq!(announced, [whole.as_str()], "the child's start line: {out}");
     let clock = StoreClock::at(START);
     assert_eq!(successor(&case, &clock, false), 0);
     recovered(&case, &clock);

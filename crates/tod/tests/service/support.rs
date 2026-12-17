@@ -86,7 +86,7 @@ impl Case {
     }
 
     pub fn layout(&self) -> Layout {
-        Layout::new(&self.dir)
+        Layout::new(&self.dir).expect("the case root resolves")
     }
 
     pub fn finish(self) {
@@ -128,6 +128,18 @@ pub fn stops(hook: impl Fn(Stop<'_>) + Send + Sync + 'static) -> Stops {
 
 pub fn no_stops() -> Stops {
     stops(|_| {})
+}
+
+/// `waived` reports `arm` as passed over on stderr when `key` matches a trimmed, comma-separated entry in
+/// `TOD_SERVE_WAIVED_ARMS`. Otherwise it panics with a message that names the variable, the key and the arm.
+pub fn waived(key: &str, arm: &str) {
+    let keys = std::env::var("TOD_SERVE_WAIVED_ARMS").unwrap_or_default();
+    let listed = keys.split(',').any(|field| field.trim() == key);
+    assert!(
+        listed,
+        "TOD_SERVE_WAIVED_ARMS does not list the key {key}: {arm}"
+    );
+    eprintln!("passed over: {arm}");
 }
 
 /// Steps between two waits past this count fail the case, so a loop that spins ends red.
@@ -257,6 +269,14 @@ pub fn open_records(layout: &Layout, clock: &StoreClock) -> SqliteStore {
 pub fn rows(records: &dyn RecordStore, kind: RecordKind) -> Vec<Record> {
     let rows = records.scan(kind).expect("a scan");
     rows.into_iter().map(|row| row.into_record()).collect()
+}
+
+/// `versioned` returns the rows of every record kind in `RecordKind::ALL` order, each with its version.
+pub fn versioned(records: &dyn RecordStore) -> Vec<Vec<tod_core::ports::record_store::Versioned>> {
+    let kinds = RecordKind::ALL.into_iter();
+    kinds
+        .map(|kind| records.scan(kind).expect("a scan"))
+        .collect()
 }
 
 pub fn events(records: &dyn RecordStore) -> Vec<Event> {
@@ -664,10 +684,15 @@ impl Child {
         self.end = Instant::now();
     }
 
-    pub fn settled(mut self) -> Result<Ran, Stopped> {
+    pub fn drained(&mut self) -> Result<(), Stopped> {
         while self.pipes.iter().any(|pipe| pipe.open) {
             self.next()?;
         }
+        Ok(())
+    }
+
+    pub fn settled(mut self) -> Result<Ran, Stopped> {
+        self.drained()?;
         self.close_input();
         let status = loop {
             let left = self.remaining()?;
@@ -799,3 +824,6 @@ pub fn idle(stepped: &Stepped) -> bool {
         },
     }
 }
+
+#[path = "watch.rs"]
+pub mod watch;
