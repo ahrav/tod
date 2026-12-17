@@ -2934,8 +2934,12 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
 
 #[test]
 fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call() {
-    let parent = fresh("rollback-log-emptied");
-    let base_dir = parent.join("base");
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-rollback-log-emptied",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let base_dir = case.store("base");
     drop(SqliteStore::create(&base_dir, clock()).expect("create"));
     Connection::open(base_dir.join(FILE_NAME))
         .and_then(|connection| {
@@ -2944,12 +2948,14 @@ fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call(
         })
         .expect("switch the copy to rollback mode");
     let base = fs::read(base_dir.join(FILE_NAME)).expect("read the rollback-mode store");
-    assert_eq!(&base[18..20], &[1, 1], "a rollback-mode header");
-    let dir = parent.join("store");
-    owner_store(&dir, &base);
+    assert_eq!(
+        base.get(18..20),
+        Some(&[1, 1][..]),
+        "a rollback-mode header"
+    );
+    let dir = case.store("store");
+    store_beside_log(&dir, &base, 0, &[7_u8; 4096]);
     let log = dir.join(format!("{FILE_NAME}-wal"));
-    fs::write(&log, vec![7_u8; 4096]).expect("write a log with no valid frame");
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set 0600");
     let first =
         SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode");
     let emptied = fs::metadata(&log).map(|found| found.len());
@@ -2960,7 +2966,7 @@ fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call(
     let adopted = SqliteStore::from_connection(connection, clock()).map(drop);
     assert_eq!(adopted, Err(OpenError::JournalMode), "a second adoption");
     drop(first);
-    remove(&parent);
+    case.remove();
 }
 
 /// The main file's bytes and the log's bytes, each `None` where no file stands at its name, so an absent file

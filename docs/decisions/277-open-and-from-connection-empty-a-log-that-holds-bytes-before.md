@@ -5,7 +5,10 @@ This entry changes `36-a-refused-store-keeps-its-files-as-they-were.md` and its 
 `36-a-refusal-closes-without-the-checkpoint-from-the-first-check.md` for a call that its new step refuses, and
 completes the order that `37-the-admission-order-as-the-merged-code-runs-it.md` gives in its lines 9 to 20: the
 step stands behind the last check of that order and ahead of the handle's return. The landed entries keep their
-bytes; the table below quotes each landed sentence that this entry narrows and says how it reads now.
+bytes; the table below quotes the landed sentences that this entry narrows most directly and says how each reads
+now. The cleanup of a refused store's empty log, whose current form
+`36-a-refusal-before-full-reads-back-keeps-the-close-checkpoint.md` states, gains the three exceptions that the
+section on the step's other failures names.
 
 `SqliteStore::open` and `SqliteStore::from_connection` could answer a read, and acknowledge a commit, on rows
 that no completed sync covers. After a failed sync of the log inside `COMMIT`, or after any writer that died
@@ -17,7 +20,9 @@ reached the disk, and every commit behind it was gone. A model that fails one sy
 `tod-syncfault` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-1` at commit `f7457c1`, read an
 acknowledged write absent at 6 of the record store's 25 sync calls with one failed call and a kill (its rows
 `--store records --data drop --names journal`), and read none on the same rows with a build of this entry's step
-applied to that commit's tree; no run of the model read this branch's head.
+applied to that commit's tree; no run of the model read this branch's head. The model's fault index ranges over
+the sync calls of its first workload, and its second workload, the recovery open that runs the step, ran with no
+fault injected, so no row failed one of the step's own syncs; the unit cases of limit 8 cover that failure.
 
 ## The rule
 
@@ -31,7 +36,7 @@ with no link followed, and judges this second reading:
 
 - No entry ends the step: the call prepares no statement, takes no lock of the engine and syncs no log.
 - An entry that is no regular file, that has a second hard link, or that shares its device and inode with the
-  store file or the index (a file mount over the log's name), is refused with `NotRegularFile`, as `open`'s checks
+  store file or the index, is refused with `NotRegularFile`, as `open`'s checks
   by name refuse a linked engine file. `from_connection` read no engine file's kind or link count
   before; this is its one such read, and it keeps the standard library's open of the log, and the engine's
   truncation, off the store file and the index. A failed read answers `Failed` at `read a store file's metadata`,
@@ -50,11 +55,12 @@ the handle's making, the call reads the log's entry by its name again and judges
 file as the gate does. Where none stands by then, the step ends.
 Where it holds 0 bytes (a peer's complete checkpoint emptied the log meanwhile), the call syncs the entry as the
 gate does and ends the step. Else it opens the log by its name, read-only, through the standard library; runs one
-truncating checkpoint on the connection, the statement `PRAGMA main.wal_checkpoint(TRUNCATE)`; goes on only
-where the answer's one row reads 0, 0 and 0, no busy lock and a log of no frames; syncs the log through the
-descriptor it opened ahead of the checkpoint, which makes the truncation durable, and does so whatever the
-checkpoint answered, so a checkpoint that truncated the log and then answered an error leaves the emptied log
-synced; and closes that descriptor. The
+truncating checkpoint on the connection, the statement `PRAGMA main.wal_checkpoint(TRUNCATE)`; syncs the log
+through the descriptor it opened ahead of the checkpoint, whatever the checkpoint answered, which makes a
+truncation durable; closes that descriptor; and goes on to the handle only where the sync passed and the answer's
+one row reads 0, 0 and 0, no busy lock and a log of no frames. Where the sync fails, the call answers at
+`sync the store's log`, whatever the checkpoint answered; where the sync passes and the checkpoint failed, the
+call answers the checkpoint's error. The
 log's syncs run through the function that `enter` and `adopt` take for the directory's sync, so a unit case
 observes each of them. The store directory's sync, as landed, follows the step. The step sets no setting of the
 connection, and `create` runs no step: its layout's commit is synced by the engine.
@@ -63,7 +69,8 @@ The engine gives the answer 0, 0 and 0 to this statement only where the log hold
 log is truncated to no bytes. Where frames were left to copy, this statement synced the log, copied them and
 synced the file through the connection's own descriptor before the engine stored the copied count. The engine
 does not sync the log it truncated, so the step does. Every row visible at the call's first read then stands in
-the file behind a sync, with no older log in front of it, within the limits below; a row committed later stands
+the file behind a sync, with no older log in front of it, within the limits below; that statement holds for one
+process on a store, and limit 9 states what a second process can leave. A row committed later stands
 in the log behind its commit's sync, as before.
 
 The call cannot tell a recovered log from a live peer's, so a live peer's log that holds bytes is emptied too,
@@ -121,13 +128,17 @@ wait of the blob store's ticket (#263); adapters share no code, so the loop is t
 A step that is still busy answers `OpenError::Failed` at the step string `empty the store's log`, with the class
 `Busy` and the code 5; an engine error of the statement whose class is busy is the same answer with the engine's
 code. The call returns no handle. The store stays usable: every other handle goes on, nothing is quarantined, and
-the next `open` or `from_connection` finds the log's bytes and runs the step again. A busy step has acknowledged
-nothing.
+the next `open` or `from_connection` finds the log's bytes and runs the step again, except where the opening
+checkpoint's write ended short (limit 10). A busy step has acknowledged nothing.
 
 A busy step can have written the file. It leaves one of three states: nothing copied, where the checkpoint lock
 was busy or a reader of the file alone held the read lock that the copy needs; every frame copied and the file synced, with the log kept, beside an idle writer or a reader at the
 log's end; or a prefix copied with the file not synced, behind a reader's mark or a writer's commit during the
-pass, which the next complete checkpoint makes good, since it syncs the whole file before it stores its count.
+pass. No later checkpoint makes that prefix good: the engine marks the frames of the prefix as copied, and a later
+checkpoint skips frames that are marked copied, so a later sync of the file does not write again a page whose
+writeback failed. That state is a limit of this ticket (limit 3). Issue 291 closes it with a function that copies
+every frame of the log or none; its body records the measure on a build with this ticket alone, 576 of 700
+acknowledged commits absent in 2 of 32 fault runs of an opener.
 In both legs of the unit case of the busy step, beside a writer and beside a reader, the log keeps its bytes and
 the file's bytes change: the engine copied the frame before it answered. The first limit below says what such a
 state means under a power loss.
@@ -140,16 +151,29 @@ an authorizer denies), at `empty the store's log` with the error's class and cod
 reads the file as damaged; an answer that is not busy and does not read 0, 0 and 0, at the same step with the
 class `Other` and the code 0; a failed read of the log's entry behind the checks, at the same step; an entry that
 the step's own read judges as the gate does, `NotRegularFile`; and a failed
-open or sync of the log, the empty entry's among them, at the step string `sync the store's log`. A refusal ahead
-of the checkpoint leaves the store's files as it found them. An interrupt that comes before the checkpoint's copy
-copies nothing; one that the engine reports behind the truncation leaves the frames copied and the log emptied,
-and the step's sync of the log runs ahead of the refusal, which a unit case reads. A refused call
+open or sync of the log, the empty entry's among them, at the step string `sync the store's log`. Where the
+checkpoint and the sync of the log both fail, the sync's error answers. The step's own effects follow its phase.
+The gate runs ahead of the validation, so a refusal there follows no layout step and no statement that writes. A
+refusal behind the checks follows them, so a migration or raise that the call committed stands; ahead of the
+checkpoint statement it copies no frame and changes no byte itself. The checkpoint can write the main file before
+any error it answers: a busy pass, an error of its own writes, of a full disk or of its syncs, and an interrupt
+during the copy can leave a prefix written with the file not synced, and a short write at the file's end can
+leave part of a page, which the next call refuses as `Damaged` until the store is repaired with the engine's
+tools, as `open`'s rule on a cut page has it. An interrupt that the engine reports behind the truncation leaves
+the frames copied and the log emptied, and the step's sync of the log runs ahead of the refusal, which a unit case
+reads. A busy answer, and a refusal at `sync the store's log`, are retried as they stand, apart from a store whose
+last page a short write cut (limit 10); an error of the
+checkpoint's own writes or syncs puts the storage in doubt. A refused call
 closes its connection as every refusal does, with the close checkpoint held, so the log keeps what it holds.
 Behind a refusal at `sync the store's log` the landed cleanup of a refusal beside an empty log does not run, so
 the emptied entry keeps its name and a later call finds an entry of 0 bytes that stood and syncs it before it
-returns a handle; behind every other refusal that cleanup runs as landed, and it leaves an empty log that has a
-second link where it stands. Where the cleanup removed the log, a later call finds no log and syncs the store
-directory before it returns a handle.
+returns a handle; behind every other refusal that cleanup runs, it leaves an empty log that has a second link
+where it stands, and it removes an empty log only behind a passed sync of it through the function that `enter`
+and `adopt` take for their syncs, and leaves the entry where that sync fails. A later `from_connection` refused
+behind its `synchronous` readback and ahead of its gate, as the store's last connection, runs that cleanup too,
+which syncs a kept entry of 0 bytes and then removes it, or keeps it where the sync fails, with the refusal the
+call had. Where the cleanup removed the log, its truncation was durable before its name went, and the next call
+finds no log and syncs the store directory before it returns a handle, which makes the removal durable.
 
 ## The log's descriptor and the engine's locks
 
@@ -174,7 +198,8 @@ Line numbers move with a version, so this entry names the grounds and no lines.
 ## What changes for a caller
 
 - An `open` or `from_connection` beside a log that holds bytes takes the engine's checkpoint lock and write lock
-  once and waits for readers of the log. Where the step stays busy, the call answers `Failed` with the class `Busy`
+  once and waits for readers of the log and, where frames are left to copy, for a reader of the file alone that
+  holds the read lock that the copy needs. Where the step stays busy, the call answers `Failed` with the class `Busy`
   and returns no handle; the landed call returned a handle with no lock taken.
 - While the step's statement holds the write lock, a peer's commit waits for it through the engine's sync of the
   log, the copy, the sync of the file and the wait for readers; the wait for readers stands also where no frame is
@@ -187,11 +212,14 @@ Line numbers move with a version, so this entry names the grounds and no lines.
   the engine's syncs of the log, of the directory and of the file run only where frames are left to copy, and
   beside a log whose every frame a peer had copied the call makes the step's sync of the log and the directory's
   sync alone. Beside an entry of 0 bytes that stood before the call, a call makes one sync of that entry more than
-  the landed call; beside an absent log it makes two metadata reads more, and beside a log that stands, two more
-  again, of the store file and of the index, to judge the log's file.
-- A step that empties a live peer's log changes the log's header, so every peer connection drops its page cache
-  at its next transaction, as one commit of another connection makes it do, and the next commit on the store
-  writes and syncs a new log header: one sync more at that commit than beside a log left as it was.
+  the landed call; beside an absent log it makes four metadata reads more (the gate's two reads of the log's entry,
+  and two that judge the log's file against the store file and the index), and beside a log that holds bytes seven
+  (three more in the step: its read of the entry and the same two judgments).
+- A step that empties a live peer's log rewrites the index's header and cuts the log, so every peer connection
+  drops its page cache at its next transaction, as one commit of another connection makes it do. The next write of
+  frames on the store, by whichever connection, writes a new log header and syncs it at a sync level above OFF:
+  one sync more than where the landed writer would have appended to the old log. Beside a log whose every frame
+  was copied and that no reader uses, the landed writer restarts the log and pays the same sync.
 - This is an exception to the specification's catalog entry B3.3, "Opening does work that does not grow with
   history": beside a log that holds bytes, an open's work grows with the log's length. The engine's automatic
   checkpoint keeps that length near 1,000 frames, or the largest transaction. A log grows past it on two roads,
@@ -199,7 +227,10 @@ Line numbers move with a version, so this entry names the grounds and no lines.
   (`36-create-apart-from-open-the-check-order-one-reason-for-a-dama.md` 61 to 64;
   `37-the-record-store-s-adapter-after-its-first-review.md` 13 to 17): a reader whose snapshot holds the log's
   restart back while writers commit, and an adopted connection whose caller turned the automatic checkpoint off.
-  An open now copies that log whole under the write lock as well as reading it.
+  An open now copies the frames of that log that the file lacks under the write lock as well as reading it. The
+  write lock also covers the engine's walk of the log's index to order the frames left to copy, which runs also
+  where a reader limits the copy to a short prefix; the busy timeout bounds the waits for locks and none of that
+  work.
 - For an adoption beside a log that holds bytes this entry supersedes one sentence of the specification: "the
   constructor refuses a connection inside a transaction, sets no checkpoint pragma and leaves the caller's hooks,
   limits and cache size as it received them". The constructor now runs one checkpoint, which empties the caller's
@@ -258,14 +289,14 @@ Each landed sentence below stands in its file's bytes; this entry says how it re
 
 | Landed sentence | How it reads now |
 |---|---|
-| `36-a-refused-store-keeps-its-files-as-they-were.md` 12 to 13: "A refused handle or connection then closes without the checkpoint, so the main file keeps its bytes and the log keeps every frame it held.", and its successor `36-a-refusal-closes-without-the-checkpoint-from-the-first-check.md` 16 to 17: "A refused handle or connection now closes without the checkpoint, so the main file keeps its bytes and the log keeps every frame it holds, a peer's frames committed during the checks among them" | Both hold for a refusal by the checks, with the landed caveat on the cache spill of a refused pending step. A call refused at the step has passed the checks, so a migration or raise that it committed stands. A refusal at `empty the store's log` keeps the records, the layout and the log's bytes, with two exceptions: where a busy checkpoint copied frames, the main file's bytes moved, synced where the copy reached the log's end and not where it ended short; and where the engine reported an interrupt behind the truncation, the log is emptied and synced. A refusal at `sync the store's log` keeps the log's bytes where it came at the log's open ahead of the checkpoint or at the sync of an entry that stood empty; behind a complete checkpoint it leaves the records and the layout in the main file and the log emptied, with its name kept. Each such call is retried as it stands; an error is no evidence that the storage is sound. |
+| `36-a-refused-store-keeps-its-files-as-they-were.md` 12 to 13: "A refused handle or connection then closes without the checkpoint, so the main file keeps its bytes and the log keeps every frame it held.", and its successor `36-a-refusal-closes-without-the-checkpoint-from-the-first-check.md` 16 to 17: "A refused handle or connection now closes without the checkpoint, so the main file keeps its bytes and the log keeps every frame it holds, a peer's frames committed during the checks among them" | Both hold for a refusal by the checks, with the landed caveat on the cache spill of a refused pending step. A call refused at the gate has run no check behind its first read, no layout step and no statement that writes. A call refused behind the checks has passed them, so a migration or raise that it committed stands; ahead of the checkpoint statement it copies no frame. At `empty the store's log` the checkpoint can have written the main file before it answered, as the section on the step's other failures states: a busy pass or an error of its own writes or syncs can leave a prefix written with the file not synced, and an interrupt behind the truncation leaves the log emptied and synced. `sync the store's log` names a failed open of the log, a failed sync of an entry that stood empty and a failed sync behind a complete checkpoint; behind a complete checkpoint the records and the layout stand in the main file and the log is emptied, with its name kept. A busy answer and a refusal at `sync the store's log` are retried as they stand; an error is no evidence that the storage is sound. |
 | `36-what-a-refusal-leaves-unchanged.md` 4: "A refusal of `open` runs no SQL statement that writes.", and 12 to 13: "While a connection is open, the adapter opens no store file through the standard library, since closing such a descriptor drops the process's locks on that file." | The first holds for a refusal by the checks; a call refused at the step has run a checkpoint. The second holds for the files on which the engine holds a lock, the store file and the index; the step opens the log, on which the engine holds none, read-only, syncs it and closes it. |
 | `190-the-store-s-form-level-is-raised-at-open.md` 81 to 83: "a later open that recovers that frame finds the store settled, writes nothing and admits writers, and a power loss can then cut the log at that frame and drop the commits behind it. No procedure of this adapter proves those bytes durable." | A later open that recovers that frame copies it into the file behind a sync, empties the log and syncs it before it returns a handle, within the limits of this entry. The copy makes no frame that such an error left in doubt durable enough to resume on. The host's duty of the sentences behind it stands whole: after a `Failed` at "run the pending layout steps" of class I/O or of class full, the host keeps every writer and every opener off that store file, in every process and across a restart, keeps its files as they are, removes no log by hand, and takes the store back from the copy at level 1 that the upgrade took, on sound storage; a frame that the page cache dropped is copied unchecked. |
-| The same entry, 52 to 54: "so where the log already holds frames at the engine's threshold, the raise's `COMMIT` can also copy earlier pages into `store.db` and sync it before `open` returns" | Beside a log that holds bytes at the call's first read, the call's step copies every frame, the raise's own among them, before it returns. Beside an empty log the raise's one frame stays in the log, as that entry's figure of 4,152 bytes has it. |
+| The same entry, 52 to 54: "so where the log already holds frames at the engine's threshold, the raise's `COMMIT` can also copy earlier pages into `store.db` and sync it before `open` returns" | Beside a log that holds bytes at the call's first read, the call's step copies every frame that the file lacks, the raise's own among them, before it returns. Beside an empty log the raise's one frame stays in the log, as that entry's figure of 4,152 bytes has it. |
 | The same entry, 70 to 71: "An `open` of a store at both the binary's layout and its form level starts no `BEGIN IMMEDIATE`"; 73 to 74: "Where that policy gives up under a peer's held write lock, the call fails with that step text and the class `Busy` and writes nothing."; 127 to 128, that such a `from_connection` "takes no write lock" | The first stands, and the third holds beside an absent or empty log; beside a log that holds bytes the step takes the checkpoint lock and the write lock. The second speaks of the migration; the step's busy answer has its own step text and can have copied frames. |
-| `36-four-rules-from-the-second-delta-round-on-the-store-file.md` 42 to 47: a store whose log or index is read-only "opens ... and the engine refuses the handle's first write", and "`open` runs no probe write for the rest"; `190-the-store-s-form-level-is-raised-at-open.md` 74 to 76 has the same of a settled store | Beside a log that holds bytes the step's checkpoint is the call's first write, on a store that a caller may have opened only to read, and such a store fails the call at the step. |
-| `160-the-record-store-syncs-its-directory-at-open-and-quarantines.md` 43 to 47: "A connection that came to `from_connection` with its close checkpoint held, or with a persistent log, keeps the log at the quarantined handle's drop", and the caller "opens it with `open` and drops that handle as the last connection, which folds the log into the main file and removes it" | Where the gate found bytes in the log, the frames that stood at the adoption are in the file by the quarantined handle's return. At the handle's drop a held close checkpoint keeps the log's name and every frame that a peer committed behind the adoption; a persistent log keeps its name, and its contents can be copied and cut at the last close. Beside an absent or empty log the call runs no step, and a frame that its migration or raise committed stays in the log. The caller's way out stands as landed, with no log removed by hand and `open` again until the log's name is absent; the `open` now copies the log inside the call and its drop removes the emptied log. |
-| `36-from-connection-judges-the-file-before-its-first-read.md` 40 to 42: "a rollback-mode file beside a non-empty log opens in write-ahead-log mode, and the next open after a close removed the log refuses it as `JournalMode`" | The first open beside such a log still opens, and its step empties the log. The engine reads a log of 0 bytes as no log, so the next `open` or `from_connection` refuses the store as `JournalMode` while the first handle lives, ahead of any close; a test in `tests/store_file.rs` pins that answer through both constructors. |
+| `36-four-rules-from-the-second-delta-round-on-the-store-file.md` 42 to 47: a store whose log or index is read-only "opens ... and the engine refuses the handle's first write", and "`open` runs no probe write for the rest"; `190-the-store-s-form-level-is-raised-at-open.md` 74 to 76 has the same of a settled store | On a settled store beside a log that holds bytes the step's checkpoint is the call's first write, on a store that a caller may have opened only to read, and such a store fails the call at `empty the store's log`. Where a layout step or the raise is pending, the migration's write comes first and fails at `run the pending layout steps`, as that entry has it. |
+| `160-the-record-store-syncs-its-directory-at-open-and-quarantines.md` 43 to 47: "A connection that came to `from_connection` with its close checkpoint held, or with a persistent log, keeps the log at the quarantined handle's drop", and the caller "opens it with `open` and drops that handle as the last connection, which folds the log into the main file and removes it" | Where the gate found bytes in the log, the frames that stood at the adoption are in the file by the quarantined handle's return. At the handle's drop a held close checkpoint keeps the log's name and the frames that the log holds at that drop; a later call's step, or a peer's checkpoint and restart, can have copied a peer's frames into the file and cut the log before then, and their rows stand in the file; a persistent log keeps its name, and its contents can be copied and cut at the last close. Beside an absent or empty log the call runs no step, and a frame that its migration or raise committed stays in the log. The caller's way out stands as landed, with no log removed by hand and `open` again until the log's name is absent; the `open` now copies the log inside the call and its drop removes the emptied log. |
+| `36-from-connection-judges-the-file-before-its-first-read.md` 40 to 42: "a rollback-mode file beside a non-empty log opens in write-ahead-log mode, and the next open after a close removed the log refuses it as `JournalMode`" | The first open beside such a log still opens, and its step empties the log. Where the log held no valid frame of page 1 in write-ahead-log form, the main file's header still selects rollback mode behind the step, and the engine reads a log of 0 bytes as no log, so the next `open` or `from_connection` on a fresh connection refuses the store as `JournalMode` while the first handle lives, ahead of any close; a test in `tests/store_file.rs` pins that answer through both constructors beside a log with no valid frame. Where the copied frames give page 1 a write-ahead-log header, the next call opens the store in that mode. |
 | `37-the-admission-order-as-the-merged-code-runs-it.md` 20: "The rustdoc of `from_connection` gives the same order." | The rustdoc gives the order up to the last check; this entry holds the gate's two reads and the step behind that order. |
 
 The specification's sentences read with the step: the constructor's sentence on what it sets and leaves, which
@@ -302,7 +333,12 @@ same way.
 3. **A peer's checkpoint.** Where a peer's checkpoint had copied every frame, or had emptied the log between the
    gate and the step, the step copies nothing and the rows rest on that peer's sync of the file, and so on every
    connection that checkpoints the file running at a sync level above OFF, at which the engine syncs the file
-   before it records the copied count.
+   before it records the copied count. A busy pass of the step, or a peer's checkpoint that ends short behind a
+   reader's mark or a writer's commit, can leave a prefix copied with the file not synced. The engine marks those
+   frames as copied and no later checkpoint copies them again, so a page whose writeback failed stays lost behind a
+   later sync of the file, and the step's truncation then drops the log's copy of it. Issue 291 closes that state
+   with a function that copies every frame of the log or none; its body records 576 of 700 acknowledged commits
+   absent in 2 of 32 fault runs of an opener on a build with this ticket alone.
 4. **Other connections.** A handle of an older build and another program run no step. A connection handed to
    `from_connection` has answered its caller's own reads before the adoption, and a checkpoint that the caller ran
    through it copied at the caller's sync level.
@@ -330,24 +366,55 @@ same way.
 7. **The open by name.** The step reads the log's entry and then opens the log by its name, in two acts, and an
    entry replaced between them reaches the open. The landed precondition rules that out: processes of this binary
    alone create or replace entries in the store's directory. The blob store's open of its log by name is the same
-   limit, and the two are settled together.
+   limit, and the two are settled together. A file mount at the log's name that shows a file other than this store's
+   file or index passes the entry's checks: `shared` compares the entry's device and inode with the store file's and
+   the index's and reads its link count, and the mounted file has the directory's device, one link and a regular
+   type. The step then empties that file at the open, where the base's first commit writes over it. The landed
+   precondition of one host and the compiled-in engine alone on a live store
+   (`docs/decisions/36-one-host-and-the-compiled-in-engine-alone-on-a-live-store.md`) rules the mount out, and the
+   check of a mount is a condition of the first deployment.
 8. **A failed sync of the log.** The call answers `Failed` at `sync the store's log` and returns no handle, and the
    refusal's cleanup leaves the emptied entry where it stands. A later call finds an entry of 0 bytes that stood and
    syncs it again before it returns, or refuses again at the same step where that sync fails; that this sync then
-   tells the truth rests on the file system and on no act of the adapter. The unit case of the log's sync reads
-   both refusals through both bodies, the kept entry of 0 bytes, and the later call that syncs it ahead of the
-   directory and reads the copied record.
+   tells the truth rests on the file system and on no act of the adapter. Where the checkpoint and the sync both
+   fail, the sync's error answers and the entry keeps its name. A later `from_connection` refused behind its
+   `synchronous` readback and ahead of its gate, as the store's last connection, runs the refusal's cleanup, which
+   syncs a kept entry and then removes it, or keeps it with the call's refusal where that sync fails; the next call
+   then finds the kept entry and syncs it, or finds no log and syncs the store directory, before it returns a
+   handle. The unit case of the
+   log's sync reads both refusals through both bodies, the kept entry of 0 bytes, and the later call that syncs it
+   ahead of the directory and reads the copied record; the late-interrupt case reads the same with a failing sync.
+9. **More than one process.** What the step makes durable holds for one process on a store. A writer that is
+   killed inside the engine's restart of the log beside a live peer in another process leaves a count of copied
+   frames that the peer trusts, and commits acknowledged behind that count can be absent; an outside measurement
+   of the campaign read 507 of 2,448 acknowledged writes absent in each of two runs. The step trusts that count as
+   every connection of the engine does. The first deployment keeps the condition of one process a store, and
+   issue 295 writes the entry on that window for the three stores.
+10. **A short write at the open.** A write that ends short while the opening checkpoint extends the file, under a
+   file-size limit or on a full device, can leave part of a last page. `check_length` then answers `Damaged` for
+   every later `open` and `from_connection`, although the log still holds the whole page, so a failed or busy step
+   of that kind leaves no store that the next call opens; it is repaired with the engine's tools, as `open`'s rule
+   on a cut page has it. The base's close checkpoint and automatic checkpoint run the same engine write under the
+   same limit.
+11. **A log longer than the store's frames allow.** A sparse log whose length passes 2^32 frames wraps the engine's
+   frame count at its recovery: the landed build then loses the log's committed frames at its close, and this
+   ticket's step loses them at the open. No writer of this store makes such a log, since the frame bound stands
+   below 2^28 frames (`docs/decisions/67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md`). A later
+   ticket of the stores, on what the record store admits of a standing file, refuses a log longer than the frame
+   bound allows ahead of the engine's first read.
 
 ## Wrong builds that no case can tell from this one
 
 Five changes of the step turn no case red. The log's descriptor opened behind the checkpoint: the two orders
-differ only where the entry at the log's name is replaced between the checkpoint and the open, which limit 7 rules
-out; a failed open of the log then also answers behind the copy in place of ahead of it, with the same step text.
+differ where the entry at the log's name is replaced between the checkpoint and the open, which limit 7 rules
+out, and where the open itself fails, at a descriptor limit say, which no case builds: the open behind the
+checkpoint then answers after the copy in place of ahead of it, with the same step text.
 In `enter`, the gate's second read placed behind the store directory's handle and ahead of the first read: no seam
 reaches that interval without a production change, and the diff shows the read behind `synchronous`; in `adopt`
 the gate case's peer acts at the first `synchronous` pragma and tells the two apart. Three changes of the wait
-differ from this build only in how long a busy call waits under a nonzero timeout, which no case reads, since no
-case holds a wall-clock bound: a wait that honors the bound at a zero timeout alone, the timeout read as seconds
+differ from this build in how long a busy call waits under a nonzero timeout, and so in whether a call that a
+peer keeps busy past that timeout is admitted or refused, which no case reads, since no case holds a wall-clock
+bound: a wait that honors the bound at a zero timeout alone, the timeout read as seconds
 in place of milliseconds, and the step's start taken again inside the loop. The diff shows that the loop reads the
 timeout in milliseconds behind each answer of a peer's checkpoint and compares it with the one start of the step.
 The statement run again on every busy answer, the busy timeout read once ahead of the loop, and the sync level

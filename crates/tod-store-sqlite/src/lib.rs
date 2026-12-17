@@ -240,6 +240,7 @@ impl SqliteStore {
             true,
             Some(&path),
             schema.map(|schema| (meta, schema)),
+            sync,
         )
     }
 
@@ -284,8 +285,7 @@ impl SqliteStore {
     /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
     ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
-    /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
-    /// a peer commits during close. A separate connection removes the log and index only under an exclusive
+    /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
     /// A handle quarantined at `Phase::Checkpoint` requests `NO_CHECKPOINT` if it has a connection. On close, the log
     /// retains every frame; the next `open` empties it.
@@ -376,7 +376,7 @@ impl SqliteStore {
             .and_then(|filled| {
                 validate_and_empty_log(&mut connection, layout::STEPS, &path, filled, sync)
             });
-        Self::settle(connection, clock, false, true, Some(&path), checked)
+        Self::settle(connection, clock, false, true, Some(&path), checked, sync)
             .map(|store| store.synced(held, sync))
     }
 
@@ -497,7 +497,7 @@ impl SqliteStore {
             }
             validate_and_empty_log(&mut connection, steps, &main, filled, sync)
         });
-        Self::settle(connection, clock, keep, full, None, checked)
+        Self::settle(connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync))
     }
 
@@ -508,6 +508,7 @@ impl SqliteStore {
         full: bool,
         main: Option<&Path>,
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
+        sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let (meta, schema) = match checked {
             Ok(value) => value,
@@ -531,7 +532,7 @@ impl SqliteStore {
                     if let Some(main) = main
                         && connection.close().is_ok()
                     {
-                        clean_empty_log(&main);
+                        clean_empty_log(&main, sync);
                     }
                 }
                 return Err(error);
@@ -917,9 +918,11 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
 /// `shared` flags possible log aliases: an entry with a second link, or one with the device and inode of the store
 /// file or the index.
 fn shared(main: &Path, log: &fs::Metadata) -> bool {
-    let at = |path: &Path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
-    let here = Some((log.dev(), log.ino()));
-    has_second_link(log) || at(main) == here || at(&sidecar(main, "-shm")) == here
+    let at = |path: &Path| match fs::metadata(path) {
+        Ok(found) => (found.dev(), found.ino()) == (log.dev(), log.ino()),
+        Err(error) => !absent(&error),
+    };
+    has_second_link(log) || at(main) || at(&sidecar(main, "-shm"))
 }
 
 /// A validation error returns to the caller before `empty_log` begins.
@@ -974,7 +977,7 @@ fn first_byte(wal: &Path) -> std::io::Result<(File, bool)> {
     Ok((log, read > 0))
 }
 
-fn clean_empty_log(main: &Path) {
+fn clean_empty_log(main: &Path, sync: SyncDir<'_>) {
     let wal = sidecar(main, "-wal");
     let empty = || {
         fs::symlink_metadata(&wal)
@@ -1000,7 +1003,10 @@ fn clean_empty_log(main: &Path) {
     let mode = cleanup.query_row("PRAGMA main.locking_mode = NORMAL", [], |row| {
         row.get::<_, String>(0)
     });
-    if mode.as_deref() == Ok("exclusive") && empty() {
+    if mode.as_deref() == Ok("exclusive")
+        && empty()
+        && File::open(&wal).and_then(|log| sync(&log)).is_ok()
+    {
         let _ = fs::remove_file(sidecar(main, "-shm"));
         let _ = cleanup.set_db_config(NO_CHECKPOINT, false);
     }
