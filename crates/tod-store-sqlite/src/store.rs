@@ -240,6 +240,7 @@ pub(crate) enum Pass {
     Held,
 }
 
+/// `handler` interrupts the connection before returning `false`: in SQLite 3.54.1 the engine tests the interrupt ahead of each frame of the copy loop, so a pass behind that give-up copies zero frames.
 pub(crate) fn checkpoint(
     connection: &mut Connection,
     sql: &str,

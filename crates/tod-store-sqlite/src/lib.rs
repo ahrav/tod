@@ -964,6 +964,7 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     synced.and(emptied)
 }
 
+/// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
 fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
     match store::checkpoint(connection, store::TRUNCATE, true) {
         Ok(store::Pass::Whole(0, 0)) => Ok(()),
