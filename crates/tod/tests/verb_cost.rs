@@ -12,7 +12,7 @@ use std::time::Instant;
 use rusqlite::Connection;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::intake::Arrival;
+use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
     RecordStore, Transaction, Versioned,
@@ -23,8 +23,8 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
     DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key, Operation,
-    OperationId, OperationState, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId,
-    Statement, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    OperationId, OperationState, Position, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor,
+    SourceId, Statement, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     EffectRequest, Question, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest,
@@ -49,12 +49,28 @@ fn at(millis: u64) -> Timestamp {
 struct Counted {
     inner: SqliteStore,
     calls: Arc<AtomicU64>,
+    rows: Arc<AtomicU64>,
 }
+
+type Row = Result<Option<Versioned>, PortError>;
+type Page = Result<Vec<Versioned>, PortError>;
 
 impl Counted {
     fn call(&self) -> &SqliteStore {
         self.calls.fetch_add(1, Ordering::Relaxed);
         &self.inner
+    }
+
+    fn one(&self, row: Row) -> Row {
+        let found = row.as_ref().is_ok_and(Option::is_some);
+        self.rows.fetch_add(u64::from(found), Ordering::Relaxed);
+        row
+    }
+
+    fn page(&self, rows: Page) -> Page {
+        let len = rows.as_ref().map_or(0, Vec::len);
+        self.rows.fetch_add(len as u64, Ordering::Relaxed);
+        rows
     }
 }
 
@@ -65,14 +81,14 @@ impl RecordStore for Counted {
     fn now(&self) -> Result<Timestamp, PortError> {
         self.call().now()
     }
-    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.call().get(key)
+    fn get(&self, key: &Key) -> Row {
+        self.one(self.call().get(key))
     }
-    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-        self.call().scan(kind)
+    fn scan(&self, kind: RecordKind) -> Page {
+        self.page(self.call().scan(kind))
     }
-    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-        self.call().event_by_delivery(delivery)
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Row {
+        self.one(self.call().event_by_delivery(delivery))
     }
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
         self.call().pending_event_summary(source)
@@ -82,25 +98,20 @@ impl RecordStore for Counted {
         correlation: CorrelationId,
         after: Option<EventId>,
         limit: PageLimit,
-    ) -> Result<Vec<Versioned>, PortError> {
-        self.call()
-            .pending_events_by_correlation(correlation, after, limit)
+    ) -> Page {
+        let rows = self.call();
+        self.page(rows.pending_events_by_correlation(correlation, after, limit))
     }
     fn open_waits_of_task(
         &self,
         task: TaskId,
         after: Option<CorrelationId>,
         limit: PageLimit,
-    ) -> Result<Vec<Versioned>, PortError> {
-        self.call().open_waits_of_task(task, after, limit)
+    ) -> Page {
+        self.page(self.call().open_waits_of_task(task, after, limit))
     }
-    fn records_with(
-        &self,
-        entry: &IndexEntry,
-        after: Option<&Key>,
-        limit: PageLimit,
-    ) -> Result<Vec<Versioned>, PortError> {
-        self.call().records_with(entry, after, limit)
+    fn records_with(&self, entry: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Page {
+        self.page(self.call().records_with(entry, after, limit))
     }
     fn records_due(
         &self,
@@ -108,8 +119,8 @@ impl RecordStore for Counted {
         through: Timestamp,
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
-    ) -> Result<Vec<Versioned>, PortError> {
-        self.call().records_due(index, through, after, limit)
+    ) -> Page {
+        self.page(self.call().records_due(index, through, after, limit))
     }
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         self.call().commit(transaction)
@@ -120,10 +131,12 @@ impl RecordStore for Counted {
 struct Weighed {
     inner: Arc<dyn BlobStore>,
     bytes: Arc<AtomicU64>,
+    others: Arc<AtomicU64>,
 }
 
 impl BlobStore for Weighed {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.others.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         self.inner.put(compartment, bytes)
     }
@@ -132,22 +145,45 @@ impl BlobStore for Weighed {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
+        self.others.fetch_add(1, Ordering::Relaxed);
         self.inner.get(compartment, hash)
     }
 }
 
+struct Polled {
+    inner: Arc<dyn Intake>,
+    others: Arc<AtomicU64>,
+}
+
+impl Intake for Polled {
+    fn read(&self, source: &SourceId, from: Position, max: usize) -> Result<Batch, PortError> {
+        self.others.fetch_add(1, Ordering::Relaxed);
+        self.inner.read(source, from, max)
+    }
+    fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+        self.others.fetch_add(1, Ordering::Relaxed);
+        self.inner.ack(source, through)
+    }
+}
+
+/// `calls` counts `RecordStore` calls routed through `Counted::call()`. `rows` counts returned `Versioned`
+/// records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cost3 {
     calls: u64,
+    rows: u64,
     steps: u64,
     bytes: u64,
+    others: u64,
 }
 
 #[derive(Clone, Default)]
 struct Meter {
     calls: Arc<AtomicU64>,
+    rows: Arc<AtomicU64>,
     steps: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
+    others: Arc<AtomicU64>,
 }
 
 impl Meter {
@@ -155,8 +191,10 @@ impl Meter {
         let read = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
         Cost3 {
             calls: read(&self.calls),
+            rows: read(&self.rows),
             steps: read(&self.steps),
             bytes: read(&self.bytes),
+            others: read(&self.others),
         }
     }
 }
@@ -404,15 +442,22 @@ fn counted(dir: &Path, clock: &HostClock, family: &InMemoryPorts) -> (Meter, Arc
     let store = Arc::new(Counted {
         inner,
         calls: Arc::clone(&meter.calls),
+        rows: Arc::clone(&meter.rows),
     });
     let held = family.ports();
     let blob_store = Arc::new(Weighed {
         inner: Arc::clone(&held.blob_store),
         bytes: Arc::clone(&meter.bytes),
+        others: Arc::clone(&meter.others),
+    });
+    let intake = Arc::new(Polled {
+        inner: Arc::clone(&held.intake),
+        others: Arc::clone(&meter.others),
     });
     let ports = Ports {
         record_store: store.clone(),
         blob_store,
+        intake,
         ..held
     };
     (meter, store, ports)
@@ -666,11 +711,20 @@ fn a_verb_costs_alike_after_ten_times_the_rows_outside_its_answer() {
         );
         for ((verb, a), (_, b)) in base.rows.iter().zip(&grown.rows) {
             println!(
-                "verb_cost: {kind:?}: {verb}: calls {} -> {}, steps {} -> {}, blob bytes {} -> {}",
-                a.calls, b.calls, a.steps, b.steps, a.bytes, b.bytes
+                "verb_cost: {kind:?}: {verb}: calls {} -> {}, rows {} -> {}, steps {} -> {}, blob bytes {} -> {}, other port calls {} -> {}",
+                a.calls,
+                b.calls,
+                a.rows,
+                b.rows,
+                a.steps,
+                b.steps,
+                a.bytes,
+                b.bytes,
+                a.others,
+                b.others
             );
-            let alike =
-                a.calls == b.calls && a.steps.abs_diff(b.steps) <= SLACK && a.bytes == b.bytes;
+            let ports = a.calls == b.calls && a.rows == b.rows && a.others == b.others;
+            let alike = ports && a.steps.abs_diff(b.steps) <= SLACK && a.bytes == b.bytes;
             if !alike {
                 grows.push((*verb, kind));
             }
@@ -759,20 +813,22 @@ fn each_wake_lists_every_wait_its_task_settled() {
 
     let sum = |costs: &[Cost3]| Cost3 {
         calls: costs.iter().map(|cost| cost.calls).sum(),
+        rows: costs.iter().map(|cost| cost.rows).sum(),
         steps: costs.iter().map(|cost| cost.steps).sum(),
         bytes: costs.iter().map(|cost| cost.bytes).sum(),
+        others: costs.iter().map(|cost| cost.others).sum(),
     };
     let passes: Vec<Cost3> = wakes.iter().map(|wake| sum(wake)).collect();
     for (wake, (pass, verbs)) in passes.iter().zip(&wakes).enumerate() {
         if wake % 64 == 0 {
             println!(
-                "verb_cost: wake {wake}: calls {}, steps {}, checkpoint bytes {}",
-                pass.calls, pass.steps, pass.bytes
+                "verb_cost: wake {wake}: calls {}, rows {}, steps {}, checkpoint bytes {}",
+                pass.calls, pass.rows, pass.steps, pass.bytes
             );
             for (verb, cost) in PASS.iter().zip(verbs) {
                 println!(
-                    "verb_cost: wake {wake}: {verb}: calls {}, steps {}",
-                    cost.calls, cost.steps
+                    "verb_cost: wake {wake}: {verb}: calls {}, rows {}, steps {}",
+                    cost.calls, cost.rows, cost.steps
                 );
             }
         }
@@ -783,20 +839,21 @@ fn each_wake_lists_every_wait_its_task_settled() {
     assert!(last.steps > first.steps + SLACK, "the last wake reads more");
     let whole = sum(&passes);
     println!(
-        "verb_cost: {WAKES} wakes: calls {}, steps {}, checkpoint bytes {}",
-        whole.calls, whole.steps, whole.bytes
+        "verb_cost: {WAKES} wakes: calls {}, rows {}, steps {}, checkpoint bytes {}",
+        whole.calls, whole.rows, whole.steps, whole.bytes
     );
     for (nth, verb) in PASS.iter().enumerate() {
         let of_verb: Vec<Cost3> = wakes.iter().map(|wake| wake[nth]).collect();
         let cost = sum(&of_verb);
         println!(
-            "verb_cost: {WAKES} wakes: {verb}: calls {}, steps {}",
-            cost.calls, cost.steps
+            "verb_cost: {WAKES} wakes: {verb}: calls {}, rows {}, steps {}",
+            cost.calls, cost.rows, cost.steps
         );
     }
     println!(
-        "verb_cost: {WAKES} wakes at the first wake's cost: calls {}, steps {}, checkpoint bytes {}",
+        "verb_cost: {WAKES} wakes at the first wake's cost: calls {}, rows {}, steps {}, checkpoint bytes {}",
         first.calls * WAKES as u64,
+        first.rows * WAKES as u64,
         first.steps * WAKES as u64,
         first.bytes * WAKES as u64
     );
