@@ -201,6 +201,8 @@ pub struct Call {
     pub completions: Vec<Completion>,
     /// `handled` records correlation IDs from `Handled` events the commit puts, regardless of task association.
     pub handled: Vec<CorrelationId>,
+    /// The key a `Get` names.
+    pub read: Option<Key>,
 }
 
 impl Call {
@@ -287,7 +289,16 @@ impl Call {
             waits: Vec::new(),
             completions: Vec::new(),
             handled: Vec::new(),
+            read: None,
         }
+    }
+
+    /// A `Get` of `key`.
+    #[must_use]
+    pub fn get(key: &Key) -> Self {
+        let mut call = Self::plain(Method::Get);
+        call.read = Some(key.clone());
+        call
     }
 }
 
@@ -457,8 +468,7 @@ impl RecordStore for Wrapper<dyn RecordStore> {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.gate
-            .pass(&Call::plain(Method::Get), |_| self.inner.get(key))
+        self.gate.pass(&Call::get(key), |_| self.inner.get(key))
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -990,6 +1000,7 @@ mod tests {
             waits: Vec::new(),
             completions: Vec::new(),
             handled: Vec::new(),
+            read: None,
         }
     }
 
@@ -998,6 +1009,13 @@ mod tests {
             id: task.id,
             serves: task.serves,
             compartment: task.compartment,
+        }
+    }
+
+    fn get_call(task: &Task) -> Call {
+        Call {
+            read: Some(Key::Task(task.id)),
+            ..plain(Method::Get)
         }
     }
 
@@ -1119,7 +1137,7 @@ mod tests {
         );
         let expected = [
             before_after(A, &commit_call(&task), Outcome::Done),
-            before_after(A, &plain(Method::Get), Outcome::Done),
+            before_after(A, &get_call(&task), Outcome::Done),
         ]
         .concat();
         assert_eq!(rig.engine.seen(), expected);
@@ -1211,7 +1229,7 @@ mod tests {
         let unavailable = Outcome::Failed(PortErrorKind::Unavailable);
         let expected = [
             before_after(A, &plain(Method::Now), Outcome::Done),
-            before_after(A, &plain(Method::Get), Outcome::Done),
+            before_after(A, &get_call(&task), Outcome::Done),
             before_after(A, &plain(Method::Scan), Outcome::Done),
             before_after(A, &plain(Method::BlobPut), Outcome::Done),
             before_after(A, &plain(Method::BlobGet), Outcome::Done),
@@ -1468,7 +1486,7 @@ mod tests {
             "nothing acknowledged"
         );
         let expected = vec![
-            Seen::Before(A, plain(Method::Get)),
+            Seen::Before(A, get_call(&task)),
             Seen::Before(A, commit_call(&task)),
             Seen::Before(A, source_call(Method::Read)),
             Seen::Before(A, source_call(Method::Ack)),
@@ -1763,7 +1781,7 @@ mod tests {
             unavailable,
             "the armed read failure still waits"
         );
-        let seen = vec![Seen::Before(A, plain(Method::Get))];
+        let seen = vec![Seen::Before(A, get_call(&task))];
         assert_eq!(
             rig.engine.seen(),
             seen,
@@ -2204,10 +2222,10 @@ mod tests {
             "the nested commit lands before the read"
         );
         let expected = vec![
-            Seen::Before(A, plain(Method::Get)),
+            Seen::Before(A, get_call(&task)),
             Seen::Before(B, commit_call(&task)),
             Seen::After(B, commit_call(&task), Outcome::Done),
-            Seen::After(A, plain(Method::Get), Outcome::Done),
+            Seen::After(A, get_call(&task), Outcome::Done),
         ];
         assert_eq!(rig.engine.seen(), expected);
         assert_eq!(rig.engine.unused(), NONE);
@@ -2363,7 +2381,6 @@ mod tests {
     fn invoked(method: Method) -> Call {
         match method {
             Method::Now
-            | Method::Get
             | Method::Scan
             | Method::EventByDelivery
             | Method::PendingSummary
@@ -2373,6 +2390,7 @@ mod tests {
             | Method::RecordsDue
             | Method::BlobPut
             | Method::BlobGet => plain(method),
+            Method::Get => get_call(&task(2)),
             Method::Commit => commit_call(&task(2)),
             Method::Read | Method::Ack => source_call(method),
             Method::Deliver | Method::Lookup => operation_call(method, &operation(3, b"body")),

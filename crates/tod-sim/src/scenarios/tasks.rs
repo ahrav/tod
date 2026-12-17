@@ -37,7 +37,7 @@ pub const I2_SHAPE: Shape = Shape {
 /// The scenario of `plan`: each slot holds one role, which at each step draws the order of its pump, host and
 /// run steps over one source and two destinations. Where `shape.probe` holds, one more slot behind the plan's
 /// slots probes the source's intake health, as the `burst` scenario's probe slot does.
-fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
+pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     let plan = Arc::new(plan.clone());
     let slot = |slot: Slot| -> Vec<Box<dyn Role>> { vec![Box::new(slot)] };
     let source = FixtureSource {
@@ -58,6 +58,7 @@ fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
             sources: vec![source],
             destinations: (0..DESTINATIONS.len()).map(destination).collect(),
             subjects: plan.findings,
+            ladders: Vec::new(),
         },
         arrivals: plan.arrivals(),
         expected: plan.expected.clone(),

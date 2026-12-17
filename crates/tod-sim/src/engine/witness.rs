@@ -37,6 +37,11 @@ pub const ROW_14: &str = "row14";
 pub const MARK_REFUSED: &str = "authority.mark_refused";
 pub const BIND_REFUSED: &str = "authority.bind_refused";
 pub const STEP_REFUSED: &str = "authority.step_refused";
+/// A bind, a mark of a send or a step read the first rung of the fixture's last ladder. No one state of the
+/// store holds that rung in a chain, so the verb's walk read two rows that the operator moved in turn.
+pub const WALK_BIND: &str = "ladder.walk_bind";
+pub const WALK_MARK: &str = "ladder.walk_mark";
+pub const WALK_STEP: &str = "ladder.walk_step";
 pub const EPISODE_3: &str = "episode3";
 /// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
 /// destination.

@@ -21,8 +21,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
-    TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -191,6 +191,8 @@ struct Core {
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
+    /// The first rung of the fixture's last ladder, where the fixture holds two ladders or more.
+    far_rung: Option<ScopeId>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -428,6 +430,10 @@ pub(crate) fn execute(
         world
     };
     let world = Arc::new(world);
+    let far_rung = match world.ladders() {
+        [_, .., last] => last.first().copied(),
+        _ => None,
+    };
     let plan = FaultPlan::new(seed, count, &profile, streams.fault, streams.clock);
     let sources: BTreeSet<usize> = arrivals.iter().map(|push| push.source).collect();
     let planned_bound = crate::liveness::bound(&expected, arrivals.len(), sources.len());
@@ -453,6 +459,7 @@ pub(crate) fn execute(
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
         lost_send: None,
+        far_rung,
         granted: None,
         lost_answer: None,
         stale: None,
@@ -1703,6 +1710,17 @@ impl Engine for Run {
                 outcome,
                 Outcome::Refused(CommitError::Conflict(Key::Scope(_)))
             );
+            if let Some(Key::Scope(read)) = &call.read
+                && core.far_rung == Some(*read)
+                && *outcome == Outcome::Done
+            {
+                match &mark.verb {
+                    Verb::Bind(_) => core.count(witness::WALK_BIND),
+                    Verb::Dispatch(_) => core.count(witness::WALK_MARK),
+                    Verb::CommitStep { .. } => core.count(witness::WALK_STEP),
+                    _ => {}
+                }
+            }
             match &mark.verb {
                 Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
                 Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
