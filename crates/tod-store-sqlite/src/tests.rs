@@ -4047,8 +4047,8 @@ mod directory_sync {
             assert_eq!(settings(live(&store.raw())), set, "the step set no setting");
             assert_eq!(
                 runs,
-                ["wal_checkpoint"],
-                "one run and no read of the busy timeout"
+                ["busy_timeout", "wal_checkpoint", "busy_timeout"],
+                "one run between the read of the busy timeout and its read behind the restore"
             );
             let checkpoint = order.iter().position(|name| name == "wal_checkpoint");
             let sets: Vec<_> = order
@@ -4095,8 +4095,8 @@ mod directory_sync {
                 );
                 assert_eq!(
                     prepared.runs(),
-                    ["wal_checkpoint"],
-                    "one run and no read of the busy timeout; writes: {writes}"
+                    ["busy_timeout", "wal_checkpoint", "busy_timeout"],
+                    "one run between two reads of the busy timeout; writes: {writes}"
                 );
                 let after = bytes(&dir);
                 assert_eq!(
@@ -4247,8 +4247,8 @@ mod directory_sync {
             assert_eq!((answer, count.checkpoints()), (Err(busy()), 1));
             assert_eq!(
                 count.runs(),
-                ["wal_checkpoint", "busy_timeout"],
-                "the timeout is read behind the answer of a peer's checkpoint"
+                ["busy_timeout", "wal_checkpoint", "busy_timeout"],
+                "the timeout is read ahead of the one run and behind its restore"
             );
             remove(&dir);
 
@@ -4274,13 +4274,12 @@ mod directory_sync {
                 answer.map(drop)
             );
             assert!(count >= 3, "three runs or more: {count}");
-            let alternates = runs
-                .iter()
-                .enumerate()
-                .all(|(at, name)| name == ["wal_checkpoint", "busy_timeout"][at % 2]);
-            assert!(
-                alternates && runs.len() == 2 * count - 1,
-                "one read of the timeout behind each answer of a peer's checkpoint: {runs:?}"
+            let mut expected = vec!["busy_timeout"; 1];
+            expected.extend(vec!["wal_checkpoint"; count]);
+            expected.push("busy_timeout");
+            assert_eq!(
+                runs, expected,
+                "every run between the read of the timeout and its read behind the restore"
             );
             assert_eq!(len(&dir), Some(0), "the step emptied the log");
             drop(answer);
