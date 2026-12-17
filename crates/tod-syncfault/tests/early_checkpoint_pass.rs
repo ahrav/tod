@@ -1,6 +1,8 @@
 //! In the `Dirty` and `Clean` cases the harness fails one sync of a store's main file after a checkpoint
-//! copied only a prefix of the log. Every case asserts that the first handle's calls all answered `Ok`,
-//! that the power-loss image opens and that it holds every put that answered `Ok`.
+//! copied only a prefix of the log. Every case asserts that the power-loss image opens and that it holds
+//! every put that answered `Ok`. The `Synced` case also asserts that every call answered `Ok`. `Dirty` and
+//! `Clean` permit a call to report the sync error if the power-loss image opens and retains every put that
+//! answered `Ok`.
 //!
 //! `Synced` and `Dirty` serve as controls. `Clean` models the kernel behavior described in
 //! `docs/decisions/38-two-durability-modes.md`: a failed sync marks unwritten pages clean.
@@ -86,7 +88,7 @@ impl Case {
         fs::read_to_string(self.dir.join(name)).unwrap_or_default()
     }
 
-    fn process(&self, phase: &str, fail: usize, data: &str) {
+    fn process(&self, phase: &str, fail: usize, data: &str) -> Vec<String> {
         let mut command = Command::new(EXE);
         command
             .args(["work", self.store, phase])
@@ -105,15 +107,13 @@ impl Case {
             .env("SYNCFAULT_NAMES", "journal")
             .env("SYNCFAULT_EXIT", "kill")
             .env("SYNCFAULT_SHAPE", "once")
+            .env("SYNCFAULT_QUIET", "third")
             .env("SYNCFAULT_FAIL", fail.to_string())
             .env("SYNCFAULT_DATA", data);
         run(&mut command);
         let acks = self.text("acks");
-        let refused: Vec<&str> = acks
-            .lines()
-            .filter(|line| line.contains("\tERR\t"))
-            .collect();
-        assert!(refused.is_empty(), "a call answered an error: {refused:?}");
+        let refused = acks.lines().filter(|line| line.contains("\tERR\t"));
+        refused.map(str::to_owned).collect()
     }
 
     fn main_syncs(&self) -> Vec<(usize, String)> {
@@ -166,7 +166,11 @@ impl Drop for Case {
 
 fn last_main_sync(store: &'static str) -> usize {
     let probe = Case::new(store);
-    probe.process("first", 0, "drop");
+    let reported = probe.process("first", 0, "drop");
+    assert!(
+        reported.is_empty(),
+        "a call answered an error with every sync passed: {reported:?}"
+    );
     let syncs = probe.main_syncs();
     syncs.last().expect("a sync of the main file").0
 }
@@ -189,8 +193,14 @@ fn holds(store: &'static str, pages: Pages) {
     let expected = if fail == 0 { vec![] } else { vec![call] };
     assert_eq!(failed, expected, "the failed syncs of the main file");
     let mut readings = vec![case.read("after the first process")];
-    case.process("second", 0, data);
+    let reported = case.process("second", 0, data);
     readings.push(case.read("after the second process"));
+    if pages == Pages::Synced {
+        assert!(
+            reported.is_empty(),
+            "a call answered an error with every sync passed: {reported:?}"
+        );
+    }
     let lost: Vec<String> = readings
         .iter()
         .filter_map(|reading| match &reading.opened {
@@ -208,7 +218,7 @@ fn holds(store: &'static str, pages: Pages) {
         .collect();
     assert!(
         lost.is_empty(),
-        "{store}, sync call {call} of the main file: {lost:?}"
+        "{store}, sync call {call} of the main file, errors answered {reported:?}: {lost:?}"
     );
 }
 
