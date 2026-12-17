@@ -268,6 +268,7 @@ fn empty(connection: &mut Connection) -> Result<(), Failure> {
         Ok(Pass::Whole(0, 0)) => released(),
         Ok(Pass::Whole(..)) => Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
         Ok(Pass::Held) => released().and(Err(busy(EMPTY).usable())),
+        Err(error) if busy_class(&error) => released().and(Err(write_failure(EMPTY, &error, true))),
         Err(error) => Err(write_failure(EMPTY, &error, true)),
     }
 }

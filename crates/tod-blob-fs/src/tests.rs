@@ -5176,12 +5176,18 @@ mod first_use {
                 page.is_power_of_two() && (512..=65_536).contains(&page),
                 "the log's header names a page of {page} bytes"
             );
-            let mut image = file.to_vec();
-            let mut pages = image.len() / page;
             let (mark, frames) = (
                 usize::try_from(mark).expect("a mark fits usize"),
                 usize::try_from(frames).expect("a frame count fits usize"),
             );
+            assert!(
+                mark <= frames
+                    && frames <= log.len().saturating_sub(32) / (24 + page)
+                    && file.len() <= limit,
+                "the log holds frames {mark} to {frames} whole, and the file fits {LOG} bytes"
+            );
+            let mut image = file.to_vec();
+            let mut pages = image.len() / page;
             for frame in mark..frames {
                 let at = 32 + frame * (24 + page);
                 let number = word(at);
@@ -5251,6 +5257,10 @@ mod first_use {
         #[test]
         fn a_pass_that_a_reader_holds_back_marks_no_frame() {
             const LEN: usize = 260 << 10;
+            assert!(
+                rusqlite::version_number() >= 3_051_000,
+                "the engine has the NOOP mode"
+            );
             let at = compartment(95);
             let (dir, root) = stored("a_pass_that_a_reader_holds_back", at, STORED);
             let path = root.join(crate::hex(at) + ".db");
@@ -5275,10 +5285,6 @@ mod first_use {
                 pragma(&store, at, "wal_autocheckpoint"),
                 0,
                 "the lazy open turns the automatic checkpoint off"
-            );
-            assert!(
-                rusqlite::version_number() >= 3_051_000,
-                "the engine has the NOOP mode"
             );
             let reader = open_file(&path).expect("open the peer's reader");
             reader
@@ -5832,27 +5838,38 @@ mod first_use {
                 Connection::open_with_flags(&path, flags).expect("open the handle's connection");
             no_wait(&mut connection);
             let timeouts = Arc::new(AtomicUsize::new(0));
+            let checkpoints = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::new(AtomicUsize::new(usize::MAX));
             let target = Arc::new(AtomicUsize::new(usize::MAX));
             let due = Arc::new(AtomicBool::new(false));
+            let fired = Arc::new(AtomicBool::new(false));
             let (counted, aim, raised) =
                 (Arc::clone(&timeouts), Arc::clone(&target), Arc::clone(&due));
+            let (statements, aimed) = (Arc::clone(&checkpoints), Arc::clone(&seen));
             connection
                 .authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(context.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("wal_checkpoint"))
+                    {
+                        statements.fetch_add(1, Ordering::SeqCst);
+                    }
                     if matches!(context.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("busy_timeout"))
                         && counted.fetch_add(1, Ordering::SeqCst) + 1 == aim.load(Ordering::SeqCst)
                     {
+                        aimed.store(statements.load(Ordering::SeqCst), Ordering::SeqCst);
                         raised.store(true, Ordering::SeqCst);
                     }
                     Authorization::Allow
                 }))
                 .expect("install the authorizer");
             let (interrupt, pending) = (connection.get_interrupt_handle(), Arc::clone(&due));
+            let delivered = Arc::clone(&fired);
             connection
                 .progress_handler(
                     1,
                     Some(move || {
                         if pending.swap(false, Ordering::SeqCst) {
                             interrupt.interrupt();
+                            delivered.store(true, Ordering::SeqCst);
                         }
                         false
                     }),
@@ -5885,13 +5902,42 @@ mod first_use {
                 snapshot(&path) == before,
                 "the locked pass at the bound writes nothing"
             );
+            assert!(
+                !store.lock().open[&at]
+                    .connection
+                    .db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+                    .expect("read the checkpoint on close"),
+                "a locked pass at the bound leaves the checkpoint on close as it stood"
+            );
+            sibling
+                .execute_batch("COMMIT")
+                .expect("the sibling ends its read");
+            assert_eq!(
+                store.put(at, &second),
+                Ok(ContentHash::of(&second)),
+                "behind the sibling's end the same put passes the bound"
+            );
+            assert_eq!(
+                store.get(at, &ContentHash::of(&second)),
+                Ok(Some(second.clone()))
+            );
+            sibling
+                .execute_batch("BEGIN; SELECT count(*) FROM meta;")
+                .expect("the sibling reads on the shared cache again");
+            let third = numbered(2, 2_000);
+            let ahead = checkpoints.load(Ordering::SeqCst);
             target.store(timeouts.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
             let error = store
-                .put(at, &second)
+                .put(at, &third)
                 .expect_err("the failed restore fails the put");
             assert!(
-                !due.load(Ordering::SeqCst),
+                !due.load(Ordering::SeqCst) && fired.load(Ordering::SeqCst),
                 "the restore's read of the busy timeout met the interrupt"
+            );
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                ahead + 1,
+                "the interrupted read of the busy timeout follows the pass's checkpoint statement"
             );
             assert_eq!(
                 (error.kind(), error.detail()),
@@ -5913,7 +5959,7 @@ mod first_use {
                 "the connection of the failed pass closes with no checkpoint"
             );
             assert_eq!(
-                store.get(at, &ContentHash::of(&second)),
+                store.get(at, &ContentHash::of(&third)),
                 Ok(None),
                 "no row holds the refused payload"
             );
@@ -5962,6 +6008,19 @@ mod first_use {
                 let error = store
                     .put(at, &denied)
                     .expect_err("the denied statement fails its put");
+                let kept = snapshot(&path);
+                if leg == "bound" {
+                    assert!(
+                        kept == before,
+                        "the denied pass at the bound writes nothing"
+                    );
+                } else {
+                    assert!(
+                        kept[0] == before[0]
+                            && kept[1].as_ref().map(Vec::len) > before[1].as_ref().map(Vec::len),
+                        "the denied reading copies no page into the file, and the log holds the put"
+                    );
+                }
                 let (kind, stored) = if leg == "reading" {
                     (PortErrorKind::OutcomeUnknown, Some(denied.clone()))
                 } else {
@@ -5979,13 +6038,6 @@ mod first_use {
                     Ok(stored),
                     "{leg}: the payload stands behind a commit and is absent at the bound"
                 );
-                if leg == "bound" {
-                    assert!(
-                        snapshot(&path) == before,
-                        "the denied pass at the bound writes nothing"
-                    );
-                }
-                let kept = snapshot(&path);
                 drop(store);
                 assert!(
                     snapshot(&path) == kept,
@@ -6001,6 +6053,22 @@ mod first_use {
             let mut log = vec![0; 32 + 24 + 1_024];
             log[8..12].copy_from_slice(&1_024_u32.to_be_bytes());
             log[32..36].copy_from_slice(&u32::MAX.to_be_bytes());
+            copied(&[], &log, 0, 1);
+        }
+
+        #[test]
+        #[should_panic(expected = "whole")]
+        fn the_replay_refuses_an_inverted_range() {
+            let mut log = vec![0; 32 + 24 + 1_024];
+            log[8..12].copy_from_slice(&1_024_u32.to_be_bytes());
+            copied(&[], &log, 2, 1);
+        }
+
+        #[test]
+        #[should_panic(expected = "whole")]
+        fn the_replay_refuses_a_frame_the_log_does_not_hold() {
+            let mut log = vec![0; 32];
+            log[8..12].copy_from_slice(&1_024_u32.to_be_bytes());
             copied(&[], &log, 0, 1);
         }
     }
