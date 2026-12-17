@@ -9937,3 +9937,53 @@ fn read_takes_a_delivery_at_the_length_budget_and_refuses_one_byte_more() {
     drop(handle);
     case.remove();
 }
+
+#[test]
+fn open_takes_a_main_file_of_the_engines_last_page_count() {
+    let mut case = case("page-count-edge");
+    let (dir, handle) = small_pages(&mut case);
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    drop(handle);
+    let path = dir.join(FILE_NAME);
+    let length = std::fs::metadata(&path).expect("metadata").len();
+    set_len(&path, 0xFFFF_FFFE * 512);
+    let handle = IntakeSpool::open(&dir).expect("a main file of 0xFFFF_FFFE pages opens");
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(batch.arrivals(), [arrival("a")], "the delivery stands");
+    drop(handle);
+    set_len(&path, length);
+    case.remove();
+}
+
+#[test]
+fn the_size_check_runs_in_no_view_of_the_spool_file() {
+    let mut case = case("size-check-direct");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let edit = other(&dir, Duration::ZERO);
+    edit.execute_batch("CREATE VIEW sized AS SELECT spool_check_size(1, 1, 0, 0, 0, 0, 0) AS fits")
+        .expect("store a view that calls the size check");
+    drop(edit);
+    let handle = IntakeSpool::open(&dir).expect("open");
+    {
+        let kept = handle.lock();
+        let connection = kept.as_ref().expect("a live connection");
+        let refused = connection
+            .query_row("SELECT fits FROM sized", [], |row| row.get::<_, bool>(0))
+            .expect_err("the view's call is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("unsafe use of spool_check_size"),
+            "the engine refuses the size check inside a stored view: {refused}"
+        );
+        let direct =
+            connection.query_row("SELECT spool_check_size(1, 1, 0, 0, 0, 0, 0)", [], |row| {
+                row.get::<_, bool>(0)
+            });
+        assert_eq!(direct, Ok(true), "a top-level statement calls it");
+    }
+    drop(handle);
+    case.remove();
+}
