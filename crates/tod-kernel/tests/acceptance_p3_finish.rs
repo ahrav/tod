@@ -3184,9 +3184,24 @@ mod acceptance {
             assert!(earlier < later, "the wait takes the earlier completion");
             let (kernel, probe, hooked) = fx.probed(false);
             let commits = hooked.records().commits();
+            let recorded = applied(&hooked);
             let got = kernel.register_wait(&lease, wait_on(correlation, DEADLINE));
             assert_eq!(got, Ok(WaitState::Completed));
             assert_eq!(hooked.records().commits(), commits + 1, "one commit");
+            let recorded = recorded.lock().unwrap();
+            let [commit] = &recorded[..] else {
+                panic!("the registration applied {} commits", recorded.len())
+            };
+            let keys: Vec<Key> = commit.puts().iter().map(|put| put.key()).collect();
+            assert_eq!(
+                keys,
+                [
+                    Key::Task(lease.task),
+                    Key::Wait(correlation),
+                    Key::Event(earlier)
+                ],
+                "the registering commit puts the task row, the wait and the completion, in that order"
+            );
             let reads = probe.log().correlation_reads;
             assert_eq!(reads, 1, "a wait stored `Completed` takes no further look");
             completed_by(&fx, earlier, correlation, lease.task);

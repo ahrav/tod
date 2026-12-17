@@ -1551,6 +1551,7 @@ mod acceptance {
             rig.put(Record::Note(event_note));
             let second = world.event_in(&rig.source, EventStatus::Pending, None);
             let plain = world.subject_in(rig.scope, world.home());
+            let beside_goal = second.clone();
             let mut untrusted = vec![
                 cited,
                 world.note_in(rig.scope, world.home(), vec![Key::Event(event), plain]),
@@ -1564,6 +1565,20 @@ mod acceptance {
                     }
                 }
             }
+            let events = untrusted.iter().filter(|key| matches!(key, Key::Event(_)));
+            for key in events.chain([&beside_goal]) {
+                let Record::Event(mut held) = rig.row(key).into_record() else {
+                    unreachable!("an event key")
+                };
+                held.subjects.push(far);
+                rig.put(Record::Event(held));
+            }
+            let last = untrusted.last().expect("the matrix's last event");
+            let Record::Event(mut held) = rig.row(last).into_record() else {
+                unreachable!("an event key")
+            };
+            held.subjects.extend([fenced, absent]);
+            rig.put(Record::Event(held));
             world.stream.borrow_mut().shuffle(&mut untrusted);
             for key in untrusted {
                 let task = world.clean_task();
