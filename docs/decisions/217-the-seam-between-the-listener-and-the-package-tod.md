@@ -13,8 +13,8 @@ The seam below is the one the wired gate's and the endpoints' changes build on, 
   leaf and compare.
 - `Listener::bind(address, port)` binds in one call and answers a `Bound`; `Bound::serve(handler)` starts the
   eight workers in a second and answers a `Serving`, so the entry settles its start between the two. Where the
-  system refuses a thread, `serve` drops the workers already started, which stops them through the wake
-  connections below, and answers `ListenerError::Spawn`.
+  system refuses a thread, `serve` cancels the start latch, at which each worker waits before its first
+  accept, joins the workers already started and answers `ListenerError::Spawn`.
   `Bound::serve_on(handler, clock)` starts them on a clock that its caller passes, from which each worker reads
   its accept time and its deadlines, so a case drives the workers' clock; `serve` passes the system's monotonic
   clock. A step of that clock takes effect at the worker's next read, write or flush: a socket call already in
