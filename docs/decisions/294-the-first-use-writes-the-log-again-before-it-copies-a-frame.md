@@ -25,7 +25,8 @@ step's pass it reads the log's frame count with `PRAGMA main.wal_checkpoint(NOOP
 reading behind a commit uses, and the page size with `PRAGMA main.page_size`; it runs `BEGIN IMMEDIATE` on the
 compartment's connection, under that connection's own busy handler; it reads the log's header of 32 bytes and that
 many frames, 24 bytes and one page each, through its descriptor in pieces of at most 1 MiB and writes each piece
-back at its own offset; it syncs the log through that descriptor; and it runs `ROLLBACK` on every path behind
+back at its own offset, up to the log's length that the descriptor reads under the lock; it syncs the log through
+that descriptor; and it runs `ROLLBACK` on every path behind
 `BEGIN IMMEDIATE`. Only then does it run the step's pass, as "A handle runs every checkpoint itself, and each copies
 every frame or none" has it, and the sync of the emptied log. The code judges no frame and holds no checksum. Under
 `NoSync` no step and no second write run. A first use can now wait up to the connection's busy timeout twice, at
@@ -42,7 +43,10 @@ other engine error of the four statements quarantines the handle at `empty the c
 error of the step's statement does. A failed read, write or sync of the log quarantines the handle at `sync the
 compartment's log` with the system's code, as a failed sync of the log does. The second write's failure is answered
 through the block's own result, so the hold of "A handle's first use empties a log that holds bytes", which turns the
-close checkpoint off behind a quarantining failure beside a log that held bytes, covers it.
+close checkpoint off behind a quarantining failure beside a log that held bytes, covers it. Where an authorizer of
+an adopted connection ignores `BEGIN IMMEDIATE`, the connection stays in autocommit and holds no write lock; the
+first use then quarantines at `empty the compartment's log` with no byte written, as the write path quarantines
+behind an ignored `BEGIN`.
 
 Why the write makes the log durable, and what the lock is for. A write of the same bytes marks the log's pages dirty,
 so the sync behind it writes them, whatever an earlier failed sync left of them. The frame count is the reading's,
@@ -51,7 +55,11 @@ sync. The write lock keeps a writer from starting the log again under the write,
 bytes are written back, and it keeps out a peer's checkpoint that restarts or truncates the log, since those hold the
 write lock too. A reader reads the same bytes throughout, and a peer's passive checkpoint copies the same bytes. The
 lock is released ahead of the pass, which takes it again: a commit that lands between the two is synced by its writer
-and copied by the pass. The count is the frame count and not the file's length, since a log file can be far longer
+and copied by the pass. A peer's truncating checkpoint between the reading and the lock leaves a log shorter
+than the count; the engine shortens a log only behind a checkpoint that copied every frame into the file and synced
+it, so the write stops at the log's length under the lock and leaves out no byte that still needs a sync. Two
+handles whose first uses overlap beside one log meet this order: the one that takes the lock first truncates the
+log behind its pass while the other waits at `BEGIN IMMEDIATE`. The count is the frame count and not the file's length, since a log file can be far longer
 than its frames: the bound of "A handle runs every checkpoint itself" lets it reach 256 MiB, and a full pass keeps
 the file's length. The form is the harness's prototype, commit `747e3d05` of the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-3`.
@@ -130,7 +138,7 @@ Seven sentences read narrower now.
 | The doc of `adopt`, `crates/tod-blob-fs/src/file.rs` 70 to 71 at the entry's base: "An accepted `adopt` leaves these settings changed and gives the caller's checkpoint on close back." | It gives it back at once beside no log or an empty one, and behind the handle's first use beside a log that holds bytes, under `Full`. |
 | `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` 5 to 6: "The handle opens the compartment's log by its name, as before, and reads one byte at the log's start through that descriptor, a buffered read." | It opens the log for reading and writing; where the log holds bytes it reads the frame count, writes the log's header and frames again under the write lock and syncs the log, and then runs the pass. |
 | The same entry, 26 to 28: "Then the handle syncs the log through the descriptor it opened ahead of the checkpoint, which makes the truncation durable, and sets the mark of the first use behind that sync alone." | It holds for the second of two syncs through that descriptor; the first makes the frames durable ahead of the copy. Behind that sync and ahead of the mark the handle puts the connection's close setting back. |
-| The same entry's first limit, 223 to 226: "beside a log that no passed sync covered, can leave the lost rows gone again or, where the lost commit grew the file, the whole compartment unreadable until a restore" | That state leaves for a log that a failed sync left unwritten: the first use's own sync writes it ahead of the copy, and a reader's close copies nothing of it. The rest of that limit, the span between the truncation and the sync of the emptied log, stands. |
+| The same entry's first limit, 223 to 226: "beside a log that no passed sync covered, can leave the lost rows gone again or, where the lost commit grew the file, the whole compartment unreadable until a restore" | That state leaves for a log that a failed sync left unwritten: the first use's own sync writes it ahead of the copy, and a reader's close copies nothing of it. The rest of that limit, the span between the truncation and the sync of the emptied log, stands, and so does its sentence that a frame that the page cache dropped behind the failed sync is copied unchecked (limit 9 below). |
 | The ticket of "A handle runs every checkpoint itself", of the first-use step's case beside a peer's running full checkpoint: the build with no wait at a peer's checkpoint inside the function turns that case red at its second leg | The case's peer holds the write lock, where the first use now waits first. The function keeps its wait at a peer's checkpoint lock, and no case holds it. |
 
 The evidence for the rules, by branch and commit. Each proof case of the file `crates/tod-syncfault/tests/failed_log_sync.rs`
@@ -151,12 +159,16 @@ each of its writes, read these rows with an acknowledged payload absent:
 | reads once and closes (`blobs-getter`) | 12 of 837, and 12 of 837 | 12 of 837 | 0 of 391 |
 
 Each sweep reads two or one row more, on every build, behind a failed sync of the root inside `create`, which
-answered its error; those rows belong to limit 8 below. The unit cases of this entry's ticket are two: the first use's
+answered its error; those rows belong to limit 8 below. The ticket names two unit cases: the first use's
 reading, `BEGIN`, `ROLLBACK` and truncating statement in that order, with the log's modification time unmoved at the
-reading and moved at the truncating statement; and a handle that only read beside a log closing with the file's and
-the log's bytes as they were, behind which a handle whose first put passed closes with no log left.
+reading and at `BEGIN` and moved at `ROLLBACK` and at the truncating statement; and a handle that only read beside a
+log closing with the file's and the log's bytes as they were, behind which a handle whose first put passed closes with
+no log left. The pre-PR review added four: a peer's truncating checkpoint at the first use's `BEGIN`, behind which
+the put passes with no fault; a log of more than 1 MiB, every payload of which a later handle reads from the file; a
+handle admitted under `NoSync` beside a log that holds bytes, whose close removes the log; and an ignored `BEGIN
+IMMEDIATE`, which quarantines with no byte written.
 
-Eight limits stay.
+Nine limits stay.
 
 1. Storage that tears a sector. The second write puts every sector of the log at the risk that a commit puts on the
    last one. No run cut power during it.
@@ -186,6 +198,10 @@ Eight limits stay.
 8. A failed `create`. Behind a failed sync of the root, `create` answers its error, and a later `open` of that root
    can pass while the root's entries stand in the kernel's cache alone; the sweep reads those rows on every build, and
    they are no part of this entry.
+9. A page dropped ahead of the write. Where the kernel drops a clean page of the log between the index's rebuild
+   at the admission and the second write's read, the write reads the device's older bytes back, writes them again,
+   and the pass copies them unchecked, as "A handle's first use empties a log that holds bytes" states of its own
+   copy. For a handle that reads long before its first put the window is that long.
 
 Outside this entry: the record store and the intake spool, whose tickets of the same rule stand beside this one; the
 batch put; a repair on ext4; the power cut on the deployment's class of volume; a check of the log's checksums; and
