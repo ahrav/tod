@@ -1567,18 +1567,18 @@ mod acceptance {
             }
             let events = untrusted.iter().filter(|key| matches!(key, Key::Event(_)));
             for key in events.chain([&beside_goal]) {
-                let Record::Event(mut held) = rig.row(key).into_record() else {
+                let Record::Event(mut event_row) = rig.row(key).into_record() else {
                     unreachable!("an event key")
                 };
-                held.subjects.push(far);
-                rig.put(Record::Event(held));
+                event_row.subjects.push(far);
+                rig.put(Record::Event(event_row));
             }
             let last = untrusted.last().expect("the matrix's last event");
-            let Record::Event(mut held) = rig.row(last).into_record() else {
+            let Record::Event(mut event_row) = rig.row(last).into_record() else {
                 unreachable!("an event key")
             };
-            held.subjects.extend([fenced, absent]);
-            rig.put(Record::Event(held));
+            event_row.subjects.extend([fenced, absent]);
+            rig.put(Record::Event(event_row));
             world.stream.borrow_mut().shuffle(&mut untrusted);
             for key in untrusted {
                 let task = world.clean_task();

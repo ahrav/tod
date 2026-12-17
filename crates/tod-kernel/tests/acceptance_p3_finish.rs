@@ -3202,6 +3202,7 @@ mod acceptance {
                 ],
                 "the registering commit puts the task row, the wait and the completion, in that order"
             );
+            drop(recorded);
             let reads = probe.log().correlation_reads;
             assert_eq!(reads, 1, "a wait stored `Completed` takes no further look");
             completed_by(&fx, earlier, correlation, lease.task);
