@@ -1329,11 +1329,14 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
     }
 
-    #[cfg(target_os = "linux")]
     /// `shared` duplicates the first descriptor it finds for `target`; the duplicate shares that descriptor's open
     /// file description, and with it the description's lock.
+    ///
+    /// # Safety
+    ///
+    /// The caller keeps the descriptor of `target` open from the call to its return.
     #[cfg(target_os = "linux")]
-    fn shared(target: &Path) -> std::os::fd::OwnedFd {
+    unsafe fn shared(target: &Path) -> std::os::fd::OwnedFd {
         use std::os::fd::BorrowedFd;
         let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
         let entry = table
@@ -1419,16 +1422,26 @@ mod sv_05_setup_acts_by_what_it_finds {
         let copy = Arc::new(Mutex::new(None));
         let kept = Arc::clone(&copy);
         let stops: Stops = Arc::new(move |stop| {
-            if let Stop::Dropped(path) = stop {
+            if let Stop::Staging(path) = stop {
                 let real = fs::canonicalize(path).expect("the staging directory resolves");
-                *locked(&kept) = Some(shared(&real));
+                // SAFETY: The set-up keeps the lease descriptor open throughout `shared(&real)`.
+                *locked(&kept) = Some(unsafe { shared(&real) });
             }
         });
         let opened = set_up(&case, &stops);
         let duplicate = locked(&copy).take();
         assert!(duplicate.is_some(), "a duplicate of the lease's descriptor");
-        drop(opened.expect("the set-up keeps the lease's open through the rename and the open"));
+        let opened =
+            opened.expect("the set-up keeps the lease's open through the rename and the open");
         drop(duplicate);
+        let held = tod::stores::lock(&case.data()).err();
+        assert_eq!(
+            held,
+            Some(tod::stores::Unlocked::Held),
+            "the opened value holds the lease"
+        );
+        drop(opened);
+        drop(tod::stores::lock(&case.data()).expect("the lease once the opened value dropped"));
         case.finish(&[], &[]);
     }
 
@@ -2594,6 +2607,13 @@ mod cq_17_one_lock_a_directory_at_a_time {
             "a link's lock is its target's"
         );
         drop(again);
+        let through = stores::lock(&alias).expect("a free directory's lock through a link");
+        assert_eq!(
+            stores::lock(&moved).err(),
+            Some(Unlocked::Held),
+            "the lock through the link holds the directory"
+        );
+        drop(through);
         drop(stores::lock(&moved).expect("the moved directory's lock once the holder dropped"));
         let (absent, file) = (case.dir().join("absent"), case.dir().join("file"));
         fs::write(&file, "x").expect("a regular file");

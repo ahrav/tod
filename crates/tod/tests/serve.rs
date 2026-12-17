@@ -184,7 +184,7 @@ fn child() {
             let staging = role == "hold staging";
             let stops = support::stops(move |stop| {
                 let point = match stop {
-                    Stop::Staging(path) if staging => path.display().to_string(),
+                    Stop::Staging(_) if staging => "staging".to_owned(),
                     Stop::Renamed if !staging => "renamed".to_owned(),
                     _ => return,
                 };
@@ -3684,11 +3684,8 @@ mod the_guard_of_a_test_child {
 
     #[test]
     fn a_wait_for_a_state_ends_at_the_child_s_end_as_a_failed_case() {
-        let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
-        let shell = shells.into_iter().find(|shell| shell.is_file());
-        let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
+        let mut command = shell("echo gone >&2; exit 7");
         command
-            .args(["-c", "echo gone >&2; exit 7"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -3701,6 +3698,26 @@ mod the_guard_of_a_test_child {
             "{stopped:?}"
         );
         assert_eq!(stopped.status.code(), Some(7), "{stopped:?}");
+        assert!(
+            !child.signal(0),
+            "the guard sends no signal behind the child's end"
+        );
+    }
+
+    fn shell(script: &str) -> Command {
+        let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
+        let shell = shells.into_iter().find(|shell| shell.is_file());
+        let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
+        command.args(["-c", script]);
+        command
+    }
+
+    fn refusal(panicked: Box<dyn std::any::Any + Send>) -> String {
+        let formatted = panicked.downcast_ref::<String>().cloned();
+        let fixed = panicked
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned());
+        formatted.or(fixed).unwrap_or_default()
     }
 
     #[cfg(target_os = "linux")]
@@ -3712,26 +3729,49 @@ mod the_guard_of_a_test_child {
         let file = std::fs::OpenOptions::new().append(true).open(&path);
         let file = file.expect("the file opens for appending");
         let filled = std::panic::catch_unwind(|| support::fill(&file));
-        assert!(filled.is_err(), "the fill refuses a regular file");
+        let refused = refusal(filled.expect_err("the fill refuses a regular file"));
+        assert!(refused.ends_with(" names a pipe"), "{refused}");
         assert_eq!(std::fs::read(&path).expect("the file reads"), b"kept\n");
         drop(file);
         let null = std::fs::OpenOptions::new().write(true).open("/dev/null");
         let null = null.expect("the null device opens");
         let filled = std::panic::catch_unwind(|| support::fill(&null));
-        assert!(filled.is_err(), "the fill refuses a character device");
+        let refused = refusal(filled.expect_err("the fill refuses a character device"));
+        assert!(refused.ends_with(" names a pipe"), "{refused}");
         case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fill_of_a_full_pipe_or_past_its_budget_is_refused() {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        let (mut reader, writer) = std::io::pipe().expect("a pipe");
+        let filled = support::fill(&writer);
+        let again = std::panic::catch_unwind(|| support::fill(&writer));
+        let refused = refusal(again.expect_err("a full pipe takes no byte"));
+        assert!(refused.ends_with(" takes a byte"), "{refused}");
+        let mut bytes = vec![0; filled];
+        reader
+            .read_exact(&mut bytes)
+            .expect("the filled bytes read");
+        let budget = std::panic::catch_unwind(|| support::fill_within(writer.as_fd(), 8));
+        let refused = refusal(budget.expect_err("the budget ends the fill"));
+        assert!(refused.ends_with(" fills within 8 bytes"), "{refused}");
+        drop(writer);
+        let mut rest = Vec::new();
+        reader
+            .read_to_end(&mut rest)
+            .expect("the pipe reads to its end");
+        assert_eq!(rest, b"\n".repeat(8), "the budget's bytes alone");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_child_started_inside_a_watch_holds_no_descriptor_of_its_queue() {
         let case = Case::new("guard-watch-queue");
-        let shells = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
-        let shell = shells.into_iter().find(|shell| shell.is_file());
-        let mut command = Command::new(shell.expect("a shell stands at a fixed system path"));
-        command
-            .args(["-c", "for fd in /proc/$$/fd/*; do readlink \"$fd\"; done"])
-            .stdin(Stdio::null());
+        let mut command = shell("for fd in /proc/$$/fd/*; do readlink \"$fd\"; done");
+        command.stdin(Stdio::null());
         let end = case.root().join("watch-end");
         let (ran, _) = support::watch::during(&end, &[], support::watch::OPEN, || {
             support::ran(command, "listing")
@@ -3752,8 +3792,10 @@ mod the_guard_of_a_test_child {
             support::watch::decode(&record, &[], &[], &mut Vec::new());
         });
         let refused = decoded.expect_err("an overflow record fails the watch");
-        let message = refused.downcast_ref::<&str>().copied().unwrap_or_default();
-        assert_eq!(message, "the inotify queue overflowed and lost events");
+        assert_eq!(
+            refusal(refused),
+            "the inotify queue overflowed and lost events"
+        );
     }
 }
 
@@ -3843,6 +3885,33 @@ mod cq_17_a_root_has_one_owning_process {
         assert!(!out.contains(tod::serve::STARTED), "{out}");
     }
 
+    /// Before the first start creates `data`, `staging` returns the path to the sole empty directory named
+    /// `setup-` followed by 32 lowercase hexadecimal digits under `var/tod`.
+    fn staging(case: &Case) -> PathBuf {
+        let layout = case.layout();
+        let (tod, data) = (layout.tod(), layout.data());
+        let found = std::fs::symlink_metadata(data).map_err(|error| error.kind());
+        assert_eq!(found.err(), Some(std::io::ErrorKind::NotFound), "no data");
+        let names: Vec<String> = support::listing(tod)
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("setup-"))
+            .collect();
+        let [name] = &names[..] else {
+            panic!("one staging directory: {names:?}")
+        };
+        let hex = &name["setup-".len()..];
+        let lower = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        assert!(hex.len() == 32 && hex.bytes().all(lower), "{name}");
+        let path = tod.join(name);
+        let kind = std::fs::symlink_metadata(&path).expect("the staging directory");
+        assert!(
+            kind.is_dir() && support::listing(&path).is_empty(),
+            "{name}"
+        );
+        path
+    }
+
     /// The state letter of the process `pid`, the field behind its name in `/proc/<pid>/stat`.
     fn state(pid: u32) -> Option<char> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -3882,6 +3951,17 @@ mod cq_17_a_root_has_one_owning_process {
                 && name == tod_store_sqlite::FILE_NAME),
             "the control: the watch sees the open of the record store's file: {events:?}"
         );
+        let closes = watch::CLOSE_WRITE | watch::CLOSE_NOWRITE;
+        let engine = events.iter().rposition(|(path, mask, name)| {
+            *path == records && name == tod_store_sqlite::FILE_NAME && mask & closes != 0
+        });
+        let lease = events
+            .iter()
+            .rposition(|(path, mask, name)| *path == data && name.is_empty() && mask & closes != 0);
+        assert!(
+            matches!((engine, lease), (Some(engine), Some(lease)) if engine < lease),
+            "the control: the record store closes ahead of the lease: {events:?}"
+        );
         case.finish();
     }
 
@@ -3907,7 +3987,8 @@ mod cq_17_a_root_has_one_owning_process {
             watch::looked(layout.tod()),
             "the second start's lock of var/tod alone"
         );
-        released(holder);
+        let ((), events) = watched(&case, &[layout.tod()], || released(holder));
+        closed_in_order(&events, layout.tod(), layout.data());
         case.finish();
     }
 
@@ -3986,15 +4067,8 @@ mod cq_17_a_root_has_one_owning_process {
         case.finish();
         let case = Case::new("serve-own-staging");
         let mut first = holder(&case, "hold staging");
-        let line = first.line(OUT, "@held ");
-        let staging = PathBuf::from(line.strip_prefix("@held ").expect("the point's name"));
-        let name = staging.file_name().and_then(|name| name.to_str());
-        assert!(
-            staging.parent() == Some(case.layout().tod())
-                && name.is_some_and(|name| name.starts_with("setup-")),
-            "{}",
-            staging.display()
-        );
+        first.line(OUT, "@held staging");
+        let staging = staging(&case);
         refused(&command("status", &staging), "status");
         released(first);
         succeeded(
@@ -4009,7 +4083,8 @@ mod cq_17_a_root_has_one_owning_process {
         let case = Case::new("serve-own-two-first");
         let layout = case.layout();
         let mut first = holder(&case, "hold staging");
-        first.line(OUT, "@held ");
+        first.line(OUT, "@held staging");
+        staging(&case);
         let health = std::fs::read(layout.health()).expect("the first start's health file");
         let listed = support::listing(layout.tod());
         let tod = [layout.tod().to_path_buf()];
@@ -4117,7 +4192,13 @@ mod cq_17_a_root_has_one_owning_process {
         std::os::unix::fs::symlink(&data, &alias).expect("a link to data");
         let lease = stores::lock(&data).expect("the case's lease");
         refused(&command("status", &data), "status");
-        refused(&command("status", &alias), "status");
+        let (via, events) = watched(&case, &[], || command("status", &alias));
+        refused(&via, "status");
+        assert_eq!(
+            events,
+            watch::looked(&data),
+            "through a link: the lease's look alone"
+        );
         drop(lease);
         let linked = command("status", &alias);
         assert_eq!(linked.status.code(), Some(1), "{linked:?}");
@@ -4144,7 +4225,10 @@ mod cq_17_a_root_has_one_owning_process {
         let root = case.root().join("no-stores");
         std::fs::create_dir(&root).expect("a directory with no stores");
         let err = case.root().join("err");
-        let file = std::fs::File::create(&err).expect("the command's standard error");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        let file = options.open(&err).expect("the command's standard error");
+        let mut kept = file.try_clone().expect("a handle of the case on that file");
         let mut status = Command::new(env!("CARGO_BIN_EXE_tod"));
         status.arg("status").arg(&root).stdin(Stdio::null());
         status.stdout(Stdio::piped()).stderr(file);
@@ -4155,7 +4239,13 @@ mod cq_17_a_root_has_one_owning_process {
         });
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         assert!(ran.stdout.is_empty(), "{ran:?}");
-        let line = std::fs::read_to_string(&err).expect("the command's line");
+        let expected = "tod status: the stores did not open\n";
+        let mut line = String::new();
+        std::io::Seek::rewind(&mut kept).expect("the handle rewinds");
+        let bound = u64::try_from(expected.len() + 1).expect("a small bound");
+        std::io::Read::read_to_string(&mut std::io::Read::take(&kept, bound), &mut line)
+            .expect("the command's line");
+        assert_eq!(line, expected);
         assert_eq!(line, "tod status: the stores did not open\n");
         let close = watch::looked(&root).pop().expect("the lease's close");
         let released = events.iter().position(|event| *event == close);
@@ -4176,6 +4266,12 @@ mod cq_17_a_root_has_one_owning_process {
         let layout = case.layout();
         let (tod, data) = (layout.tod(), layout.data());
         let ((), events) = watched(&case, &[tod], || drop(wired));
+        closed_in_order(&events, tod, data);
+        case.finish();
+    }
+
+    /// The final close events for `data` and `tod` mark release of the lease and the service lock, respectively.
+    fn closed_in_order(events: &[Event], tod: &Path, data: &Path) {
         let closes = watch::CLOSE_WRITE | watch::CLOSE_NOWRITE;
         let own = |dir: &Path| {
             let close =
@@ -4202,6 +4298,5 @@ mod cq_17_a_root_has_one_owning_process {
             matches!((last, own(data), own(tod)), (Some(last), Some(lease), Some(lock)) if last < lease && lease < lock),
             "the sink and the stores close, then the lease, then the service's lock: {events:?}"
         );
-        case.finish();
     }
 }

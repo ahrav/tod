@@ -669,15 +669,20 @@ impl Child {
     }
 
     /// `reached` polls `done()` and answers `Ok` once it returns true inside the child's deadline. It answers `Err`
-    /// once the deadline has passed, or once the child has ended and `done()` still returns false.
+    /// once the deadline has passed, or once the child has ended and `done()` still returns false. Each poll calls
+    /// `done()` before `try_wait()` can reap the child and release its PID for reuse.
     pub fn reached(&mut self, mut done: impl FnMut() -> bool) -> Result<(), Stopped> {
         loop {
             self.remaining()?;
-            let ended = self.process.try_wait().expect("the child status reads");
             if done() {
                 return self.remaining().map(drop);
             }
-            if ended.is_some() {
+            if self
+                .process
+                .try_wait()
+                .expect("the child status reads")
+                .is_some()
+            {
                 self.drained()?;
                 return Err(self.stop("ended"));
             }
@@ -695,8 +700,9 @@ impl Child {
         self.process.id()
     }
 
-    pub fn signal(&self, number: i32) -> bool {
-        signal(self.process.id(), number)
+    pub fn signal(&mut self, number: i32) -> bool {
+        let ended = self.process.try_wait().expect("the child status reads");
+        ended.is_none() && signal(self.process.id(), number)
     }
 
     pub fn close_input(&mut self) {
@@ -755,6 +761,13 @@ impl Drop for Child {
 /// `O_NONBLOCK`.
 #[cfg(target_os = "linux")]
 pub fn fill(pipe: impl std::os::fd::AsFd) -> usize {
+    fill_within(pipe.as_fd(), 1 << 24)
+}
+
+/// `fill_within` returns the number of newline bytes written before `WouldBlock`. It panics if the first write
+/// would block or all `budget` writes succeed.
+#[cfg(target_os = "linux")]
+pub fn fill_within(pipe: std::os::fd::BorrowedFd<'_>, budget: usize) -> usize {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -763,39 +776,26 @@ pub fn fill(pipe: impl std::os::fd::AsFd) -> usize {
         b"sparc" | b"sparc64" => 0x4000,
         _ => 0o4000,
     };
-    const BUDGET: usize = 1 << 24;
-    let descriptor = pipe.as_fd().as_raw_fd();
-    let given = pipe.as_fd().try_clone_to_owned().map(fs::File::from);
-    let given = given.expect("a copy of the given descriptor");
-    let mut pipe = fs::OpenOptions::new()
+    let path = format!("/proc/self/fd/{}", pipe.as_raw_fd());
+    let kind = fs::metadata(&path).expect("the descriptor's metadata");
+    assert!(kind.file_type().is_fifo(), "{path} names a pipe");
+    let mut writer = fs::OpenOptions::new()
         .write(true)
         .custom_flags(NONBLOCK)
-        .open(format!("/proc/self/fd/{descriptor}"))
+        .open(&path)
         .expect("the pipe opens again");
-    let identity = |file: &fs::File| {
-        let found = file.metadata().expect("a descriptor's metadata");
-        (found.file_type().is_fifo(), found.dev(), found.ino())
-    };
-    let reopened = identity(&pipe);
-    assert!(
-        reopened.0 && reopened == identity(&given),
-        "descriptor {descriptor} names a pipe"
-    );
-    let mut filled = 0;
-    loop {
-        assert!(
-            filled <= BUDGET,
-            "descriptor {descriptor} fills within {BUDGET} bytes"
-        );
-        match pipe.write(b"\n") {
-            Ok(count) => filled += count,
+    for filled in 0..budget {
+        match writer.write(b"\n") {
+            Ok(1) => {}
+            Ok(count) => panic!("{path} answers {count} to a one-byte write"),
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                assert!(filled > 0, "descriptor {descriptor} takes a byte");
+                assert!(filled > 0, "{path} takes a byte");
                 return filled;
             }
             Err(error) => panic!("the pipe fills: {error}"),
         }
     }
+    panic!("{path} fills within {budget} bytes");
 }
 
 pub const SIGTERM: i32 = 15;

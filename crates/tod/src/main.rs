@@ -39,9 +39,9 @@ fn main() -> ExitCode {
                 let _ = writeln!(err, "tod {}: the service holds the root", command.word());
                 Exit::Held
             }
-            Err(failed) => {
+            Err(_) => {
                 let _ = writeln!(err, "tod {}: the stores did not open", command.word());
-                failed
+                Exit::Failed
             }
             Ok((stores, _lease)) => {
                 // The four commands read the store's clock and no worker clock, draw no entropy, read no
