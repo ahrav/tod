@@ -1443,14 +1443,14 @@ mod gt_5_no_bypass {
         assert_eq!(
             lines(&|line| line.contains("Admission")),
             [
-                "Action, Admission, Cause, Connection, Framing, Gate, Refusals, Refused, framing, refusal,",
-                "Ok(Admission { action, length })",
-                "fn judge(&self, head: &Head) -> Result<Admission, Cause> {",
+                "Action, Admission, Cause, Connection, Framing, Gate, PRINCIPAL, PRINCIPAL_HEADER, Refusals,",
+                "Ok(Admission {",
+                "fn judge(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
                 "impl Admission {",
                 "pub struct Admission {",
                 "pub type Handler = Box<dyn Fn(&Admission, &mut dyn Read) -> Answer + Send + Sync>;",
                 "pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
-                "use crate::gate::{Admission, Connection, Gate, Refusals, refusal};",
+                "use crate::gate::{Admission, Gate, Refusals, refusal};",
             ],
             "each line of code that names the type"
         );
@@ -1475,16 +1475,24 @@ mod gt_5_no_bypass {
         assert_eq!(
             lines(&|line| line.contains("Admission {")),
             [
-                "Ok(Admission { action, length })",
+                "Ok(Admission {",
                 "impl Admission {",
                 "pub struct Admission {",
             ],
             "the lines that open or build an `Admission`"
         );
+        let built = "Ok(Admission {\n            action,\n            length,\n            principal,\n        })";
+        let gate = texts.iter().find(|text| text.contains("impl Admission {"));
+        let gate = gate.expect("the gate's module");
+        assert_eq!(
+            gate.matches(built).count(),
+            1,
+            "one literal names each of the three fields and no rest"
+        );
         assert_eq!(
             lines(&|line| line.contains("-> Admission") || line.contains("<Admission")),
             [
-                "fn judge(&self, head: &Head) -> Result<Admission, Cause> {",
+                "fn judge(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
                 "pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
             ],
             "the functions that return an `Admission`"
@@ -1499,7 +1507,7 @@ mod gt_5_no_bypass {
             .and_then(|text| text.split_once("impl Admission {"))
             .expect("the gate's module");
         let (methods, _) = rest.split_once("\n}\n").expect("the block's end");
-        assert_eq!(methods.matches("fn ").count(), 2, "{methods}");
+        assert_eq!(methods.matches("fn ").count(), 3, "{methods}");
         assert!(!methods.contains("Self"), "{methods}");
         let by_default = (
             <Probe<tod_listener_https::Admission>>::BY_DEFAULT,
@@ -1621,12 +1629,31 @@ mod ls_1_one_bind_site {
             "TcpSocket",
             "listen(",
         ];
-        let found = relative(&crates, hits(&files, &needles));
-        let expected = vec![(
-            "tod-listener-https/src/server.rs".to_owned(),
-            "TcpListener::bind".to_owned(),
-        )];
+        let mut found = relative(&crates, hits(&files, &needles));
+        found.sort_unstable();
+        let wire = ("tod/src/serve/wire.rs".to_owned(), "listen(".to_owned());
+        let expected = vec![
+            (
+                "tod-listener-https/src/server.rs".to_owned(),
+                "TcpListener::bind".to_owned(),
+            ),
+            wire.clone(),
+        ];
         assert_eq!(found, expected);
+        let wiring = std::fs::read_to_string(crates.join(&wire.0)).expect("the wiring's source");
+        let calls: Vec<&str> = wiring
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("listen("))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "let listener = listen(args, &reader, &reads.references)?;",
+                "fn listen(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {",
+            ],
+            "the wiring's one `listen(` is its own function, which binds through `Listener::bind`"
+        );
         let text =
             std::fs::read_to_string(crates.join(&expected[0].0)).expect("the server's source");
         assert_eq!(text.matches("TcpListener::bind").count(), 1);

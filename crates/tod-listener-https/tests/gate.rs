@@ -11,19 +11,25 @@ const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnecti
 fn causes() -> Vec<Cause> {
     let all = [
         Cause::Unwired,
+        Cause::Direct,
         Cause::Framing(Framing::Target),
         Cause::Framing(Framing::TransferEncoding),
         Cause::Framing(Framing::RepeatedLength),
         Cause::Framing(Framing::Length),
         Cause::Pair,
+        Cause::Principal,
+        Cause::Bound,
     ];
     let listed = |cause: Cause| match cause {
         Cause::Unwired => 0,
-        Cause::Framing(Framing::Target) => 1,
-        Cause::Framing(Framing::TransferEncoding) => 2,
-        Cause::Framing(Framing::RepeatedLength) => 3,
-        Cause::Framing(Framing::Length) => 4,
-        Cause::Pair => 5,
+        Cause::Direct => 1,
+        Cause::Framing(Framing::Target) => 2,
+        Cause::Framing(Framing::TransferEncoding) => 3,
+        Cause::Framing(Framing::RepeatedLength) => 4,
+        Cause::Framing(Framing::Length) => 5,
+        Cause::Pair => 6,
+        Cause::Principal => 7,
+        Cause::Bound => 8,
     };
     for (at, cause) in all.iter().enumerate() {
         assert_eq!(listed(*cause), at, "{cause:?} stands once, in its place");
