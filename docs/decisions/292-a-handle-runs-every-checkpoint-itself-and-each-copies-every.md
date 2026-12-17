@@ -10,7 +10,13 @@ the mark behind a sync that passed, and the engine then started the log again: t
 in no log and on no disk. That is the second limit of "Two durability modes". A model that fails one sync call at a
 time measured it (the crate `tod-syncfault` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-2` at
 `eaddead1`, which no branch of the repository merges), and the first-use step of "A handle's first use empties a log that holds bytes" could make such
-an early pass itself at a first put beside a reader. The rule is the intake spool's
+an early pass itself at a first put beside a reader. Two triggers show the loss: a power loss, or the kernel
+dropping the file's cached pages. Finding 24 of the campaign's store-sync exploration measured both on the default
+branch at `1b656ea3`, on XFS, with the harness of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-9` at
+`1d532fe3`, which no branch of the repository merges: behind one failed write-out of the main file, which no call
+reports, a blob store stood three acknowledged payloads short in 4,370 of 48,476 power-loss images over both
+stores, and, in its row with no power loss, on the live files once the kernel dropped the file's cached pages. This
+entry cites that measurement and repeats none of it. The rule is the intake spool's
 (`161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md`); adapters share no code, so the function is
 this crate's own. Below, the *mark* is the count of frames that the index holds as copied, a *pass* is one
 checkpoint that a handle runs through the function, and a *peer* is another connection on the same file.
@@ -263,14 +269,19 @@ Nine limits stay.
    truncate the only durable copy of a payload whose put answered `Ok`. The rule of this entry ends the early pass on
    a handle's own connections and leaves that loss standing.
 5. The evidence. No case fails the engine's sync of a compartment's file: the crate's tests have no seam under the
-   engine's file layer. The case of a failed pass plants the engine error that the crate's tests can reach, a denied
-   statement, and the function answers every engine error that is neither busy nor an interrupt in one arm. The
+   engine's file layer. The cases plant the two engine errors of a pass that the crate's tests can reach: a denied
+   statement, and a short read of a log that the case cuts to its header under the full statement, which the engine
+   answers with a code of the class I/O, the class of a failed sync. The function answers every engine error that
+   is neither busy nor an interrupt in one arm. The
    images are models built from the file and the log as the running kernel's page cache shows them: no image is
    cold, torn or partly copied, and none follows the truncation at the bound, whose claim after a power loss rests
    on the engine's sync of the new log's header (71080). A harness outside the repository that fails the real sync
    call, one call at a time, under the engine and keeps the image that a power loss would leave, is the measurement
-   of the rule; the cases cover the mark and the file's bytes of the harness's rows, and the probe stage runs the
-   harness over this build.
+   of the rule; the cases cover the mark and the file's bytes of the harness's rows. The probe stage ran the harness
+   over this build, twice a side on XFS. Its sweep at `eaddead1` read no fault row of 172 with every call `Ok` and an
+   acknowledged write absent, where the build ahead of this entry read 2 of 172. Its cases of the early pass at
+   `bfaa8808` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-9`, which let a put report the failed
+   sync, kept every acknowledged put in the six schedules of this store that lost three on the default branch.
 6. Costs on the serving path, stated above and not tuned here.
 7. No order among handles. Peers' transactions that span each commit, a reader's or a writer's, can hold every pass
    back until the bound, which then refuses puts until a pass is whole. No case measures how often a pass is held
@@ -297,7 +308,7 @@ Nine limits stay.
    payload only where the same connection closes the file last, and beside a peer whose step runs first the
    payload is lost all the same.
 
-**The cases.** Nine unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
+**The cases.** Fifteen unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
 behind the log's end holds back, behind a put past the threshold on a connection of the lazy open, leaves the mark at
 0, the file's bytes as they were and the busy timeout at 5,000 ms, and runs again and whole once the reader has
 left; an image of the saved file with the pages of the saved log's frames above the saved mark written over it, and
@@ -322,6 +333,18 @@ handle's drop keeps the file's and the log's bytes. The three cases of a pass th
 holds back, behind a commit, at the step and at the bound, read no pending interrupt on the handle's connection
 behind it. The case of the bound refuses the first put that starts beside a log at or above the bound, refuses a
 put at a bound set to the log's length, and lets a repeat through with the bound restored and the reader standing.
+The probe stage added six of the fifteen. A full pass that reads a log cut to its header answers its put
+`OutcomeUnknown` with the detail `copy the compartment's log failed: I/O error, code 522`, quarantines at that step
+with the class I/O and holds the close checkpoint. At a bound of 1 byte and a busy timeout of 25 ms a pass beside a
+reader behind the log's end answers held back no sooner than that timeout, which is the one case that waits on a
+busy timeout. A put of 1,072 bytes beside an empty log and a threshold of 2 frames runs the reading and a whole
+pass, and a put of 1,071 bytes runs none. A reading of exactly the threshold's frames runs a whole pass, and a
+threshold one frame above the reading runs none. Behind a commit, beside a peer's checkpoint that holds its lock,
+the pass runs its statement once and the put answers `Ok`. A step that a sibling of a shared cache locks releases
+the cached pages, so the handle reads a changed frame as the log holds it. The probe stage also added three legs:
+the case of a denied statement fails the read of the busy timeout behind a denied pass at the bound and still
+reads the denial's code 23, and the case of the bound reads a handle's starting threshold of 1,000 frames and bound
+of 256 MiB, and the checkpoint on close as it stood behind the refusal.
 Three more cases hold the image's replay to its bound and to the frames its log holds. Five cases of the first-use step read the step through the function, by the lead's ruling of 17
 December: a step reads the busy timeout twice, a busy step beside an older reader leaves the mark at 0, and an
 interrupt behind the checkpoint statement's row holds the step back.
