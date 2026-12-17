@@ -1,3 +1,5 @@
+//! A reader stopped while holding a read mark prevents the truncation of its spool's log.
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;

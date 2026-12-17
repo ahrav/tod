@@ -717,8 +717,10 @@ pub fn sweep(shape: Shape) {
     }
     if has("timed") {
         let timed = crate::number("TOD_WHOLE_TIMED").unwrap_or(48) as u32;
+        let over = crate::number("TOD_WHOLE_TIMED_OVER_MS");
+        let over = over.map_or(took * 5 / 4, |millis| Duration::from_millis(millis as u64));
         for nth in 0..timed {
-            let delay = took * 5 * nth / (4 * timed.max(1));
+            let delay = over * nth / timed.max(1);
             cuts.push((format!("timed-{nth:03}"), vec![Cut::After(delay)]));
         }
     }
