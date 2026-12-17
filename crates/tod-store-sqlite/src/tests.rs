@@ -4304,7 +4304,7 @@ mod directory_sync {
         }
 
         #[test]
-        fn the_gate_syncs_an_empty_entry_that_stood_and_nothing_beside_an_absent_log() {
+        fn the_gate_syncs_an_empty_entry_whether_or_not_it_stood() {
             for adopted in [false, true] {
                 let dir = closed_store("gate-absent");
                 let syncs = Syncs::new(&dir, None);
@@ -4312,8 +4312,8 @@ mod directory_sync {
                 let store = store.expect("the call");
                 assert_eq!(
                     syncs.calls(),
-                    [("directory", Some(0))],
-                    "the directory alone; adopted: {adopted}"
+                    [("log", Some(0)), ("directory", Some(0))],
+                    "the entry that the first read made, then the directory; adopted: {adopted}"
                 );
                 assert_eq!(
                     checkpoints(&dir, &store, count),
