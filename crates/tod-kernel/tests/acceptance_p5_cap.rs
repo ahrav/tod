@@ -620,9 +620,23 @@ fn renewed_before_commit(case: &Case, amount: u64) -> usize {
 }
 
 fn refused_through_failing(case: &Case, scope: ScopeId, amounts: &[u64], want: &KernelError) {
-    let rig = &case.rig;
+    refused_under(case, failing_lease(case, scope), amounts, want);
+}
+
+/// A failing worker of `case` with a lease on a new task of `scope`.
+fn failing_lease(case: &Case, scope: ScopeId) -> (Worker, Arc<AtomicBool>, Lease) {
     let (fresh, failed) = case.failing();
-    let lease = fresh.lease(rig, scope);
+    let lease = fresh.lease(&case.rig, scope);
+    (fresh, failed, lease)
+}
+
+fn refused_under(
+    case: &Case,
+    (fresh, failed, lease): (Worker, Arc<AtomicBool>, Lease),
+    amounts: &[u64],
+    want: &KernelError,
+) {
+    let rig = &case.rig;
     let (caller, tried) = (
         fresh.hooked().records(),
         fresh.hooked().commit_attempts().len(),
@@ -942,10 +956,11 @@ mod acceptance {
             let store = ScopeId::STORE;
             let w = case.worker();
             let lease = w.lease(rig, store);
+            let leased = failing_lease(&case, store);
             let mut forged = Scope::store(rig.at());
             forged.budget = Budget::capped_at(cost(1_000));
             rig.put(Record::Scope(forged));
-            refused_through_failing(&case, store, &[0, 2], &KernelError::Unavailable);
+            refused_under(&case, leased, &[0, 2], &KernelError::Unavailable);
             assert_eq!(
                 spend_of(rig, store),
                 None,
