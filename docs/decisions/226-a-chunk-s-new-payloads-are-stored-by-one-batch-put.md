@@ -53,13 +53,16 @@ of the port. In order:
 cases judge the batch's statements for a busy lock, the page cap and a failed sync. Every case of `put` passed
 unedited on the shared path before the batch's own cases ran.
 
-On that path a probe takes the row that the hash index names, compares that row's own stored hash and reads its
-bytes only where that hash is the payload's, and the upsert's update on a conflict rewrites only a row whose stored
-hash is the payload's:
+On that path the probe and the upsert are the two statements of "A put reads and rewrites a row only under its
+stored hash" (`259-a-put-reads-and-rewrites-a-row-only-under-its-stored-hash.md`), which this branch took with its
+merge of `34e14f4d`; that entry states them with their answers and their limits, and the two forms that this branch
+carried until that merge leave. The probe joins the hash index's entry for the payload's hash with the row of that
+entry's id and answers for that row only where its own stored hash is the payload's, with the comparison of the
+bytes, and the upsert's update on a conflict rewrites only a row whose stored hash is the payload's:
 
 ```sql
-SELECT iif(hash=?1, data=?2) FROM blob WHERE id=(SELECT id FROM blob WHERE hash=?1);
-INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = ?2 WHERE hash = ?1 AND data IS NOT ?2;
+SELECT b.data=?2 FROM blob a, blob b WHERE a.hash=?1 AND b.id=a.id AND +b.hash=?1;
+INSERT INTO blob(hash,data) VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=?2 WHERE hash=excluded.hash AND data IS NOT excluded.data;
 ```
 
 Where a damaged hash index names, for a payload's hash, a row whose stored hash is another's, the second probe finds
@@ -85,7 +88,8 @@ writer outside the store, and finding it would take a scan of the table or the i
 
 The batch's durable point under the full mode is the engine's one sync of the log at the commit, ahead of the
 batch's `Ok`, for a transaction that writes a row; beside it stand, as for a put, the header's sync of a log that
-restarts, the syncs of a checkpoint the commit triggers and, at a connection's first sync of its log, the engine's
+restarts, the syncs of the handle's own pass behind the commit or at the bound, those of the automatic checkpoint
+that an adopted connection keeps and, at a connection's first sync of its log, the engine's
 sync of the root. Where another connection committed every payload the probe missed before the batch took the
 write lock, the batch's upserts change no row, its commit writes no frame and makes no sync, and that connection's
 commit sync stands for those rows, as for a repeat. Frames that the connection spills into the log ahead of the
@@ -120,8 +124,11 @@ The chunk's step is the port's only caller of the method, and its bound of 30 de
 at 30 payloads. The file adapter takes the caller's bound as given: it checks no count, byte total or frame total
 of a batch, and the engine's frame limit that "The frame bound stands at the engine's Unix index limit"
 (`67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md`) names counts the whole live log. A log that a
-reader's snapshot keeps long can reach that limit for a put or a batch alike; the caller keeps the log under it,
-and a budget of the log's length stays with the checkpoint policy's own work.
+reader's snapshot keeps long grows to the bound of "A handle runs every checkpoint itself, and each copies every
+frame or none" (`292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`), 256 MiB of the log's file
+as a handle reads it ahead of its write: there a put or a batch that writes first runs one truncating pass and is
+refused, with nothing written, while a peer holds that pass back. That bound is the budget of the log's length for
+the store's own handles; the caller keeps under the engine's limit a log that other connections write.
 
 Callers see three changes. Inside a chunk every payload is put ahead of every event id's mint, so a failed batch
 draws no event id where a failed put had drawn some. A store that answers another count of hashes than payloads
@@ -131,8 +138,10 @@ and past it as the paragraph "Read with these" below states.
 
 ## The landed sentences it replaces and the ones read with it
 
-Two landed sentences of the batch, and the statements and the repair sentences of two entries that the review's
-finding C47 changes, are replaced; each replaced entry keeps its bytes.
+Two landed sentences of the batch are replaced, and each replaced entry keeps its bytes. The statements and the
+repair sentences of two entries that the review's finding C47 named are replaced and narrowed by "A put reads and
+rewrites a row only under its stored hash", and this entry reads them as that entry has them, for a batch's row as
+for a put's.
 
 - In "A payload is a row of its compartment's file" (`38-a-payload-is-a-row-of-its-compartment-s-file.md`),
   "no put of several payloads" no longer holds: the file adapter keeps a put of several payloads, the batch
@@ -142,14 +151,16 @@ finding C47 changes, are replaced; each replaced entry keeps its bytes.
   checkpoint.
 - In "A repeat is found by comparing bytes in the engine"
   (`38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`), the probe `SELECT data = ?2 FROM blob WHERE hash =
-  ?1;` and the upsert whose conflict update ends `WHERE blob.data IS NOT excluded.data` become the two statements
-  above. A hash index that names a row of another stored hash joins "an authorizer or a trigger" as a cause of a
-  second probe that fails the put and quarantines the handle, even where that row's bytes are the payload's. "A
+  ?1;` and the upsert whose conflict update ends `WHERE blob.data IS NOT excluded.data` are replaced by the two
+  statements of "A put reads and rewrites a row only under its stored hash", which stand above. By that entry a
+  hash index that names a row of another stored hash joins "an authorizer or a trigger" as a cause of a
+  second probe that fails the put and quarantines the handle, even where that row's bytes are the payload's, and "A
   put of the right bytes repairs a row whose bytes were damaged" holds where the row the index names stores the
-  payload's hash.
+  payload's hash; both read for a batch's row as for a put's.
 - In "`get` returns bytes only when their hash equals the key"
   (`38-get-returns-bytes-only-when-their-hash-equals-the-key.md`), "a put of the same bytes through the same
-  handle repairs the row" holds on the same condition; where the index names a row of another stored hash, the put
+  handle repairs the row" holds on the same condition, as that entry has it; where the index names a row of another
+  stored hash, a put or a batch that reaches its second probe
   fails at "check the written payload", quarantines the handle, and that row keeps its hash and its bytes.
 
 These landed sentences are read with the batch and keep their words:
@@ -167,12 +178,15 @@ These landed sentences are read with the batch and keep their words:
 - The rule after a failed sync inside `COMMIT` (`38-after-a-failed-sync-inside-commit.md`) takes the batch as
   its unit: where the sync fails before the engine publishes the commit in the log's index, a read that starts
   afterwards reads the file without the batch's transaction, and a later recovery of the file may apply all of it.
-  Behind one failed log sync inside `COMMIT`, a retry on a new handle can acknowledge up to the 30 payloads of one
-  batch that no sync covered, where a run of single puts leaves one: the new handle's first-use sync covers no page
-  the kernel marked clean after the failure, and the batch's probes find every row and answer with no write. The
-  remedy, a recovery that makes the recovered rows durable or a fence that outlives the handle before a reopened
-  intake acknowledges a retry, is a ticket of its own under the stores' specification, with this window as its
-  case, ahead of the deploying ticket.
+  Behind one failed log sync inside `COMMIT`, the log that a later open recovers can hold the 30 payloads of one
+  batch that no sync covered, where a run of single puts leaves one. "A handle's first use empties a log that holds
+  bytes" (`263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md`), which this branch took with its merge of
+  `34e14f4d`, ends the window in which a retry on a new handle acknowledged them with no write: under `Full` that
+  handle's first put or batch into the compartment runs the step ahead of its probes, which copies the frames left
+  to copy into the file, syncs the file, empties the log and syncs it, so the rows that the batch's probes find
+  stand in the file behind a sync, within that entry's six limits and the eight of "A handle runs every checkpoint
+  itself, and each copies every frame or none". A step that a peer holds back answers the batch `Unavailable`,
+  with the handle usable and the first use still owed.
 - The error kinds' "the call took no effect" (`crates/tod-core/src/port_error.rs`), for a batch, speaks of the
   step that failed (Q22); a clause in the kinds' own text waits for a recorded ruling.
 - In "The footprint takes the mix in as intake will, and its counting rule"
@@ -185,26 +199,47 @@ These landed sentences are read with the batch and keep their words:
   restart and checkpoint syncs.
 
 Read with these: the open log grows to the frames of its largest batch and can pass them, since a batch's frames
-join those that wait in the log under the engine's checkpoint threshold and a reader's snapshot can hold back the
-log's restart; the store leaves `journal_size_limit` at the engine's default and runs no truncating checkpoint, so
+join those that wait in the log under the handle's threshold of 1,000 frames and a peer's read or write can hold
+back the handle's pass and the
+log's restart; the store leaves `journal_size_limit` at the engine's default and runs a truncating checkpoint at
+two points alone, a first use under `Full` that finds bytes in the log and a put or a batch that writes beside a
+log of 256 MiB or more, so
 in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start after
-a restart, until the compartment's last connection closes, and a truncating checkpoint that any connection
+a restart, until one of those passes is whole or the compartment's last connection closes, and a truncating
+checkpoint that any connection
 completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner. In bytes, a batch adds to the
 log about the sum of its new payloads, with 24 bytes of frame header for each 1,024-byte page and the tree's pages;
 that is the batch's own share, and it bounds neither the log's length nor the time the write lock is held. A full
 filesystem in the middle of a batch quarantines the handle: a failed write stores none of the batch, and a failed
 `COMMIT` answers `OutcomeUnknown`, all or none; an error of an adopted connection's log hook behind the commit
-answers `OutcomeUnknown` with all of the batch committed. Behind a batch's commit, where the connection keeps the
-engine's own log hook and the log holds the engine's threshold of frames, the engine attempts its automatic
-checkpoint inside the call, after the write lock is released, its result unobserved as before. The pass copies the
-log's pages, the batch's among them, into the file where no reader's snapshot stops it short, no other connection
-holds the checkpoint lock and no step of the pass fails; a pass that stops short or fails leaves the committed
-batch in the log, which under the full mode is its durable home, and the batch still answers `Ok`. A nonempty
+answers `OutcomeUnknown` with all of the batch committed. Behind a batch's commit the handle runs its own pass by
+the rule of "A handle runs every checkpoint itself, and each copies every frame or none", once for the batch and
+through `copy`, the function that a put's commit calls: where the log's length read ahead of the write and the
+summed length of the payloads that the first probes found unstored reach 536,000 bytes, the handle reads the log's
+frame count and the
+mark, and where that reading shows at least 1,000 frames and more frames than the mark it runs one full pass. A
+whole pass copies every frame of the log, the batch's among them, into the file behind a sync of the file. A pass
+that a peer holds back copies no frame and leaves the committed
+batch in the log, which under the full mode is its durable home, and the batch still answers `Ok`. An engine error
+of the reading or of the pass outside the class busy is the batch's answer: `OutcomeUnknown`, with the handle
+quarantined at the step "copy the compartment's log" and that connection's close running no checkpoint; the
+batch's commit stands, its rows are in the log behind the commit's sync, `get` answers each payload, and a batch of
+the same payloads through another handle is a repeat. Ahead of its write, a batch that reads a log of 256 MiB or
+more runs one truncating pass, patient: where a peer holds it back the batch answers `Unavailable` with nothing
+written and the handle usable, and an engine error outside the class busy quarantines the handle with `Unavailable`
+and nothing written. An adopted connection keeps the automatic checkpoint that its caller left on, whose result
+stays unobserved, beside these passes. The case
+`a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer` holds the pass behind a batch's commit, the
+pass at the bound and a pass that an authorizer denies; a pass that a peer holds back and a busy step of a first
+use are held by ticket 292's and ticket 263's cases of `put` alone, which judge a batch only while the write path
+is shared, and no case fails a sync inside a pass, as the fifth limit of ticket 292's entry states. A nonempty
 batch checks quarantine under the handle lock, and where the check passes it hashes its payloads outside the lock.
-The batch then reacquires the lock, rechecks quarantine and holds the lock through the database work, the log hook
-and the automatic checkpoint. The file's write lock is held
+The batch then reacquires the lock, rechecks quarantine and holds the lock through the database work, the log hook,
+an adopted connection's automatic checkpoint and the handle's own passes. The file's write lock is held
 from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of the log hook and the
-automatic checkpoint; the first probes and the first-use syncs run ahead of the write lock. After a kill a whole batch can stand unreferenced, which the published specification
+pass behind the commit, and that pass takes the write lock again while it copies; the first probes run ahead of
+the write lock, and the step of a first use and the pass at the bound run ahead of `BEGIN IMMEDIATE` and take the
+write lock for their own checkpoint. After a kill a whole batch can stand unreferenced, which the published specification
 of issue 53 admits for one payload ("a payload may stand unreferenced after a put").
 
 ## The limits of its evidence

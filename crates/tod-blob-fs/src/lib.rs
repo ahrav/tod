@@ -109,7 +109,7 @@
 //! point is the engine's one sync of the log at that commit, for a transaction that writes a row; if another
 //! connection commits every payload the probe missed before the batch acquires the write lock, that connection's
 //! commit sync makes those rows durable. Beside the commit's sync stand the header's sync of a log that restarts, the
-//! syncs of a checkpoint the commit triggers and, at a connection's first sync of its log, the engine's sync of the
+//! syncs of a `pass` in `copy` or when `length >= bound` and, at a connection's first sync of its log, the engine's sync of the
 //! root; frames that the connection spills into the log ahead of the commit, where the batch outgrows its page
 //! cache and its cache spill is on, carry no commit mark, and that one sync covers them. Each failure takes the
 //! class, the quarantine and the fault of a put's step, and a failed step rolls back a transaction that is still
@@ -122,14 +122,15 @@
 //! connection removes between a batch's probe and its write lock stays absent behind the batch's `Ok`, as behind a
 //! put's repeat. For a batch that holds a payload, the order for callers, the first-use syncs and the repeat stated
 //! above, and the errors and the quarantine stated below, apply to the batch as a whole. The caller determines the
-//! batch size. The handle's lock is held through the batch, the log hook and the automatic checkpoint included, and
+//! batch size. The batch holds the handle's lock through the log hook and `copy`, and
 //! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
-//! the log hook and the automatic checkpoint. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
-//! those that wait in the log under the engine's checkpoint threshold, and a reader's snapshot can hold back the
-//! log's restart. The store leaves `journal_size_limit` at the engine's default and runs no truncating checkpoint,
+//! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
+//! those that wait in the log under `threshold` frames, and a reader's snapshot can hold back the
+//! log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` only in `empty` and when `length >= bound`,
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
 //! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
+//! Under [`Durability::Full`], `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
 //! # Errors and the quarantine
