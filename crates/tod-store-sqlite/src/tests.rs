@@ -5932,6 +5932,7 @@ mod directory_sync {
         }
 
         const LIMITED: &str = "TOD_STORE_SQLITE_LIMITED_PASS";
+        const STARTER: &str = "TOD_STORE_SQLITE_LIMITED_PASS_STARTER";
         const LIMIT: u64 = 1_400 * 512;
 
         fn under_the_limit(dir: &Path) {
@@ -5976,6 +5977,13 @@ mod directory_sync {
             const CASE: &str = "tests::directory_sync::a_handle_runs_every_checkpoint_itself::\
                 a_pass_whose_write_the_kernel_refuses_is_the_commit_s_answer";
             if let Some(dir) = std::env::var_os(LIMITED) {
+                let starter = std::env::var(STARTER).ok();
+                let parent = std::os::unix::process::parent_id().to_string();
+                assert_eq!(
+                    starter,
+                    Some(parent),
+                    "{LIMITED} is set and this case's parent did not start the run: {STARTER} names the process that starts the child"
+                );
                 return under_the_limit(Path::new(&dir));
             }
             let dir = closed_store("limited-pass");
@@ -5985,12 +5993,16 @@ mod directory_sync {
             assert_eq!(len(&dir), None, "a clean close removes the log");
             let file = std::fs::metadata(dir.join(FILE_NAME)).expect("the store file");
             assert!(file.len() > LIMIT, "the store file ends above the limit");
-            let script = format!("trap '' XFSZ; ulimit -f {}; exec \"$@\"", LIMIT / 512);
+            let script = format!(
+                "trap '' XFSZ; ulimit -f {} || exit 1; exec \"$@\"",
+                LIMIT / 512
+            );
             let child = std::process::Command::new("sh")
                 .args(["-c", &script, "sh"])
                 .arg(std::env::current_exe().expect("the test binary's path"))
                 .args(["--exact", CASE, "--test-threads", "1", "--nocapture"])
                 .env(LIMITED, &dir)
+                .env(STARTER, std::process::id().to_string())
                 .output()
                 .expect("run the case under a file-size limit");
             assert!(
