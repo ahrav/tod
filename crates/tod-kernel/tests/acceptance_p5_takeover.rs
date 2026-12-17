@@ -5015,6 +5015,30 @@ mod acceptance {
             let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
             world.sandbox = Some(probed.clone());
             let stored = dead_call(&world, &input, None);
+            let job = stored.job;
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            let commits = applied(&fresh);
+            assert_eq!(fresh.did(), PassKind::Claimed);
+            let mut forged = world.rig.wait(job);
+            forged.deadline = forged.created_at;
+            world.rig.put(Record::Wait(forged.clone()));
+            let _ = fresh.did();
+            assert_eq!(
+                probed.probes().first(),
+                Some(&(ResourceHandle::Job(job), Presence::Gone))
+            );
+            assert!(
+                probed.sent().is_empty(),
+                "a wait whose deadline lies at its creation gets no job"
+            );
+            assert_eq!(world.rig.wait(job), forged, "and no cancel");
+            assert!(putting(&commits, &Key::Wait(job)).is_empty());
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
             let (task, job) = (stored.task, stored.job);
             let (peer, store, _) = world.second();
             let cancel = move || {
@@ -5567,6 +5591,28 @@ mod acceptance {
                 );
                 assert!(putting(&commits, &Key::Wait(job)).is_empty(), "{change}");
             }
+
+            let mut world = World::new();
+            let (task, job, _) = parked_call(&world, "forged deadline", &input, false);
+            let mut forged = world.rig.wait(job);
+            forged.deadline = forged.created_at;
+            let forge = peer_put(&world.rig, Record::Wait(forged.clone()));
+            let (probed, _, _) = restart(&mut world);
+            probed.arm(job, forge);
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            assert_eq!(
+                world.rig.wait(job),
+                forged,
+                "a wait whose deadline lies at its creation gets no cancel from the walk"
+            );
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+            assert!(putting(&commits, &Key::Wait(job)).is_empty());
 
             let mut world = World::new();
             let (task, job, _) = parked_call(&world, "half at the cancel", &input, false);

@@ -15,7 +15,9 @@ No port gains a method, no record's stored form changes, no verb's signature cha
 
 **The rule.** One rule serves again an open tool call whose job a probe has just read `Gone`. It acts on the wait
 as it reads it again behind the probe, and only where that wait is `Open`, belongs to the task the pass serves (the
-lease's task in the waking pass, the parked task whose row the walk read) and stands in that task's compartment.
+lease's task in the waking pass, the parked task whose row the walk read), stands in that task's compartment and
+holds a deadline after its creation. A wait whose deadline lies at or before its creation gets no submit and no
+cancel and is left to the settlement of due waits, since the walk runs even in a take-in whose due page failed.
 The probe itself is made only for a call whose note stands in its wait's compartment, as the checkpoint's reader
 `probed_wait_stands` requires, and `jobs` probes a row of its page only where it is an `Open` wait of the task it
 reads. The rule reads `Compute::held` of the wait's task and looks for the instance whose

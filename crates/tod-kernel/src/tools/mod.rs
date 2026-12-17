@@ -231,7 +231,9 @@ impl Kernel {
         }
         let open = self.load::<Wait>(&Key::Wait(report.job))?;
         let stands = (WaitState::Open, owner.id, owner.compartment);
-        let placed = |(wait, _): &(Wait, u64)| (wait.state, wait.task, wait.compartment) == stands;
+        let placed = |(wait, _): &(Wait, u64)| {
+            (wait.state, wait.task, wait.compartment) == stands && wait.deadline > wait.created_at
+        };
         let Some((wait, _)) = open.filter(placed) else {
             return Ok(true);
         };
