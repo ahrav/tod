@@ -19,14 +19,15 @@ use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryKey,
-    DestinationId, EffectKind, EventKind, Key, Operation, OperationId, OperationState, PayloadRef,
-    Scope, ScopeId, SourceCursor, SourceId, TaskId, TaskState, Timestamp, TraceId, Trigger, Wait,
-    WaitState, WorkerId,
+    DestinationId, EffectKind, EventKind, InstructionVersion, Key, ModelVersion, Operation,
+    OperationId, OperationState, PayloadRef, Scope, ScopeId, SourceCursor, SourceId, TaskId,
+    TaskState, Timestamp, TraceId, Trigger, Wait, WaitState, WorkerId,
 };
-use tod_core::run::RunReply;
+use tod_core::run::{RunReply, RunRequest};
 use tod_core::trace::TraceLabel;
 use tod_core::verbs::{
-    EffectRequest, LEASE_TERM_MS, Lease, Settlement, Step, StepEnd, WaitRequest,
+    EffectRequest, LEASE_TERM_MS, Lease, ModelPolicy, Settlement, Step, StepEnd, ToolRequest,
+    WaitRequest,
 };
 use tod_kernel::{Kernel, PassKind, RunLimits, Worker};
 use tod_sim::ports::{
@@ -556,17 +557,37 @@ impl ScriptedPeer for Leaves {
     }
 }
 
-struct Asks(u8);
+struct Asks(u8, TaskId);
+
+fn asks_model() -> bool {
+    std::env::var("TOD_PROBE_ASK").is_ok_and(|asked| asked == "model")
+}
+
+fn first_request(task: TaskId) -> RunRequest {
+    let asked = std::env::var("TOD_PROBE_ASK").unwrap_or_default();
+    match asked.as_str() {
+        "read" => RunRequest::Read(Key::Task(task)),
+        "keys" => RunRequest::RowKeys { after: None },
+        "effect" => {
+            let kind = EffectKind::new("late").expect("a valid label");
+            let effect = EffectRequest::new(kind, tracker(), b"payload".to_vec());
+            RunRequest::RequestEffect(effect)
+        }
+        "tool" => RunRequest::RunTool(ToolRequest::new(b"job".to_vec())),
+        "model" => RunRequest::ModelCall(b"turn".to_vec()),
+        _ => RunRequest::WakeContext,
+    }
+}
 
 impl ScriptedPeer for Asks {
     fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
         self.0 += 1;
         match self.0 {
-            1 => PeerMove::Ask(tod_core::run::RunRequest::WakeContext),
+            1 => PeerMove::Ask(first_request(self.1)),
             2 => {
                 let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
                 let wait = WaitRequest::new(mint_wait(9_000), trigger, at(START + FAR_MS), rule);
-                PeerMove::Ask(tod_core::run::RunRequest::RegisterWait(wait))
+                PeerMove::Ask(RunRequest::RegisterWait(wait))
             }
             _ => PeerMove::Exit,
         }
@@ -648,7 +669,11 @@ fn world(seed: u64) -> World {
     let home = CompartmentId::of(scope);
     let own = SourceId::new("own").expect("a valid source");
     let authority = Authority::empty().with_read(home).with_publish(tracker());
-    let budget = Budget::capped_at(Cost::from_billionths(1));
+    let budget = Budget::capped_at(Cost::from_billionths(if asks_model() {
+        1 << 40
+    } else {
+        1
+    }));
     let scope_row = Scope::new(scope, authority, budget, home, at(START));
     let cursor = SourceCursor::new(own.clone(), 60_000, scope, home, at(START));
     let first = Transaction::new()
@@ -679,9 +704,9 @@ fn world(seed: u64) -> World {
 
     let (ports, _gate) = slot_ports(WORKER, seat(SEEK), hand.clone());
     let runner = Arc::new(InMemoryRunner::default());
-    runner.on_submit(Box::new(|_| {
+    runner.on_submit(Box::new(|task| {
         if std::env::var_os("TOD_PROBE").is_some() {
-            Box::new(Asks(0))
+            Box::new(Asks(0, task))
         } else {
             Box::new(Leaves)
         }
@@ -690,6 +715,14 @@ fn world(seed: u64) -> World {
     let page = PageLimit::new(page).expect("a page limit of 4 to 16");
     let limits = RunLimits::new(8, 60_000, page);
     let worker = Worker::new(ports, runner.clone(), vec![own], limits).expect("a worker");
+    let worker = if asks_model() {
+        let model = ModelVersion::new("model-1").expect("a valid model version");
+        let rules = InstructionVersion::new("rules-1").expect("a valid instruction version");
+        let policy = ModelPolicy::new(model, rules, b"rules".to_vec(), 64);
+        worker.with_model(policy, Cost::from_billionths(0))
+    } else {
+        worker
+    };
     let other = Other {
         kernel: Kernel::new(seat(SEEK).ports(), mint(3)),
         host: Arc::clone(&host),
@@ -836,10 +869,15 @@ fn walk(seed: u64, plan: Vec<(u64, Act, u64)>) -> Seen {
         broken.extend(taken_up((&host, &hand, &runner), task));
     } else if std::env::var_os("TOD_PROBE").is_some() {
         let cancelled = is_cancelled(&host, task);
+        let held = |host: &InMemoryPorts| host.destination().writes(&tracker()).len();
+        let sent = |host: &InMemoryPorts| host.model_access().calls().len();
+        let (writes, calls) = (held(&host), sent(&host));
         let first = worker.pass().did;
+        let (landed, called) = (held(&host) - writes, sent(&host) - calls);
         let second = worker.pass().did;
         println!(
-            "probe: seed {seed}: behind the start, cancelled {cancelled}: {first:?}; {second:?}"
+            "probe: seed {seed}: behind the start, cancelled {cancelled}: {first:?}, {landed} writes \
+             landed, {called} model calls; {second:?}"
         );
     }
     Seen {
