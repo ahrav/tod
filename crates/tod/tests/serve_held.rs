@@ -32,9 +32,9 @@ use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{
-    Authority, CancelRule, CorrelationId, DestinationId, EffectKind, Event, EventId, EventStatus,
-    Key, Operation, OperationId, OperationState, Receipt, Task, TaskId, TaskState, Timestamp,
-    Trigger, WorkerId,
+    Authority, CancelRule, CompartmentId, CorrelationId, DestinationId, EffectKind, Event, EventId,
+    EventStatus, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Task, TaskId,
+    TaskState, Timestamp, Trigger, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
@@ -154,6 +154,7 @@ enum Said {
     Effect(OperationState),
     Refused(String),
     Stepped,
+    Record,
 }
 
 type Log = Arc<Mutex<Vec<Said>>>;
@@ -169,6 +170,8 @@ struct Peer {
     stepping: bool,
     parks: u64,
     sent: bool,
+    reads: Option<Key>,
+    reading: bool,
 }
 
 impl Peer {
@@ -221,7 +224,18 @@ impl Peer {
 impl ScriptedPeer for Peer {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
         match reply {
-            None => PeerMove::Ask(RunRequest::WakeContext),
+            None => match self.reads.take() {
+                Some(key) => {
+                    self.reading = true;
+                    PeerMove::Ask(RunRequest::Read(key))
+                }
+                None => PeerMove::Ask(RunRequest::WakeContext),
+            },
+            Some(RunReply::Record(_)) => {
+                self.reading = false;
+                self.say(Said::Record);
+                PeerMove::Ask(RunRequest::WakeContext)
+            }
             Some(RunReply::WakeContext(context)) => {
                 self.handled.clone_from(&context.pending_events);
                 let states: Vec<OperationState> =
@@ -248,6 +262,10 @@ impl ScriptedPeer for Peer {
                 self.after()
             }
             Some(RunReply::Refused(refusal)) => {
+                if std::mem::take(&mut self.reading) {
+                    self.say(Said::Refused(format!("Read: {refusal:?}")));
+                    return PeerMove::Ask(RunRequest::WakeContext);
+                }
                 self.say(Said::Refused(format!("{refusal:?}")));
                 self.after()
             }
@@ -320,7 +338,7 @@ fn looped_over(
     rounds: usize,
 ) -> (Vec<Stepped>, Vec<Said>) {
     let hook: Hook = Arc::new(|_| ());
-    looped_hooked(layout, clock, opened, plan, rounds, hook)
+    looped_hooked(layout, clock, opened, plan, rounds, hook, None)
 }
 
 fn looped_hooked(
@@ -330,6 +348,7 @@ fn looped_hooked(
     plan: &Plan,
     rounds: usize,
     hook: Hook,
+    reads: Option<Key>,
 ) -> (Vec<Stepped>, Vec<Said>) {
     let fixed = Fixed::default();
     let host_clock = Arc::new(OsClock::system());
@@ -356,6 +375,8 @@ fn looped_hooked(
             stepping: false,
             parks: runs.fetch_add(1, Ordering::SeqCst) as u64,
             sent: false,
+            reads: reads.clone(),
+            reading: false,
         })
     }));
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
@@ -1381,6 +1402,10 @@ fn a_run_that_handles_its_event_and_leaves_its_denied_effect_ends_at_the_bound()
 }
 
 fn put_grant(layout: &Layout, clock: &StoreClock, granted: bool) {
+    put_scope(layout, clock, granted, false);
+}
+
+fn put_scope(layout: &Layout, clock: &StoreClock, granted: bool, wide: bool) {
     let records = support::open_records(layout, clock);
     let key = Key::Scope(support::registered(&records));
     let row = records.get(&key).expect("the scope reads");
@@ -1390,6 +1415,11 @@ fn put_grant(layout: &Layout, clock: &StoreClock, granted: bool) {
         panic!("a row of another kind under a scope key");
     };
     let reads = Authority::empty().with_read(scope.compartment);
+    let reads = if wide {
+        reads.with_read(CompartmentId::of(ScopeId::STORE))
+    } else {
+        reads
+    };
     scope.authority = if granted {
         reads.with_publish(destination())
     } else {
@@ -1431,8 +1461,12 @@ impl Granted {
     }
 }
 
-/// The hook samples the sink before applying grants for wait `n`, so `sent` records `n - 1` when the hook
-/// first observes bytes in the sink.
+#[derive(Clone, Default)]
+struct Reading {
+    key: Option<Key>,
+    wide: bool,
+}
+
 fn granted_over(
     case: &Case,
     clock: &StoreClock,
@@ -1440,11 +1474,24 @@ fn granted_over(
     rounds: usize,
     grants: &[(usize, bool)],
 ) -> Granted {
+    granted_reading(case, clock, then, rounds, grants, &Reading::default())
+}
+
+/// The hook samples the sink before applying grants for wait `n`, so `sent` records `n - 1` when the hook
+/// first observes bytes in the sink.
+fn granted_reading(
+    case: &Case,
+    clock: &StoreClock,
+    then: Then,
+    rounds: usize,
+    grants: &[(usize, bool)],
+    reading: &Reading,
+) -> Granted {
     let wired = support::wired(case, clock);
     let plan = Plan::of(Bend::Straight, then);
     let first: Arc<Mutex<Option<usize>>> = Arc::default();
     let (layout, at, seen) = (case.layout(), clock.clone(), Arc::clone(&first));
-    let (sink, puts) = (layout.data().join(SINK), grants.to_vec());
+    let (sink, puts, wide) = (layout.data().join(SINK), grants.to_vec(), reading.wide);
     let hook: Hook = Arc::new(move |waits| {
         let filled = std::fs::metadata(&sink).is_ok_and(|file| file.len() > 0);
         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1452,10 +1499,11 @@ fn granted_over(
             *seen = Some(waits - 1);
         }
         for (_, granted) in puts.iter().filter(|(wait, _)| *wait == waits) {
-            put_grant(&layout, &at, *granted);
+            put_scope(&layout, &at, *granted, wide);
         }
     });
-    let (steps, said) = looped_hooked(&case.layout(), clock, wired.opened, &plan, rounds, hook);
+    let (layout, reads) = (case.layout(), reading.key.clone());
+    let (steps, said) = looped_hooked(&layout, clock, wired.opened, &plan, rounds, hook, reads);
     let sent = *first.lock().unwrap_or_else(PoisonError::into_inner);
     let found = Granted {
         count: passes(&steps),
@@ -1626,4 +1674,39 @@ fn the_next_start_refuses_a_root_whose_grant_arrived_inside_a_park() {
     );
     assert_eq!(again, 0, "a start with the grant taken back");
     case.finish();
+}
+
+#[test]
+fn a_grant_admits_no_send_of_a_task_that_read_a_row_of_another_compartment() {
+    for wide in [false, true] {
+        let (case, clock) = wired_root(&format!("serve-held-grant-reads-{wide}"));
+        support::pause(&case.layout(), &clock);
+        support::resume(&case.layout(), &clock);
+        if wide {
+            put_scope(&case.layout(), &clock, false, true);
+        }
+        let key = Some(Key::Scope(ScopeId::STORE));
+        let (reading, rounds) = (Reading { key, wide }, RESTART_BOUND as usize + 4);
+        let grants = [(1, true)];
+        let found = granted_reading(&case, &clock, Then::Finish, rounds, &grants, &reading);
+        let refused = Said::Refused("Read: Denied".to_owned());
+        let reads = (found.answered(&Said::Record), found.answered(&refused));
+        let task = found.task();
+        eprintln!(
+            "held: granted: each run reads the row of the store's scope first, the read set holds the \
+             store's compartment: {wide}: reads served {}, refused {}; the task exposed {}, \
+             read_private {}",
+            reads.0, reads.1, task.exposed, task.read_private
+        );
+        assert!(task.exposed, "a task that the router made holds `exposed`");
+        assert_eq!(task.read_private, wide);
+        if wide {
+            assert_eq!(reads, (RESTART_BOUND as usize, 0), "{:?}", found.said);
+            held_at_the_bound(&found);
+        } else {
+            assert_eq!(reads, (0, 2), "{:?}", found.said);
+            sent_once_and_done(&found, 1);
+        }
+        case.finish();
+    }
 }
