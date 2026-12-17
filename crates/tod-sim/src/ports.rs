@@ -366,6 +366,7 @@ pub trait Engine: Send + Sync {
     }
 }
 
+/// A valid refusal requires one store state during the call that contains all rows supporting the refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Window {
     pub passed: bool,
