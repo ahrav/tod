@@ -1265,6 +1265,114 @@ mod acceptance {
                 dir.finish();
             }
 
+            #[test]
+            fn a_first_put_after_a_kill_rests_on_rows_that_the_image_holds() {
+                const CASE: &str = "a_first_put_after_a_kill_rests_on_rows_that_the_image_holds";
+                /// The case reads a file of at most `FILE` bytes whole, a cell of at most `CELL` bytes and
+                /// fewer than `ROWS` rows. Its file holds two payloads, the longer of at most 900 bytes.
+                const FILE: u64 = 1 << 20;
+                const CELL: i32 = 1 << 16;
+                const ROWS: usize = 16;
+                let mut draws = Draws::new(18);
+                let [home] = draws.compartments::<1>();
+                let len = draws.within(16, 64);
+                let warm = draws.bytes(len);
+                let len = draws.within(100, 900);
+                let plan = KillPlan {
+                    home,
+                    warm,
+                    activations: vec![(2, draws.bytes(len))],
+                };
+                if role().as_deref() == Some("first-use") {
+                    killed_child(&child_dir().join("root"), &plan, 0);
+                }
+                let dir = fresh_case(CASE);
+                let root = made_store(&dir, dir.join("root"), &[plan.home]);
+                assert_eq!(
+                    create(&dir, &root).put(plan.home, &plan.warm),
+                    Ok(hash_of(&plan.warm))
+                );
+                let path = file_of(&root, plan.home);
+                let mut log_name = path.clone().into_os_string();
+                log_name.push("-wal");
+                let log = PathBuf::from(log_name);
+                let log_len = || match fs::symlink_metadata(&log) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    found => {
+                        let found = found.expect("read the log's entry");
+                        assert!(found.is_file(), "the log is a regular file");
+                        Some(found.len())
+                    }
+                };
+                let cut = log_len().unwrap_or(0);
+                assert_eq!(cut, 0, "the creating handle's close left no log");
+                let bytes = &plan.activations[0].1;
+                let mut running = Running::start(CASE, &dir, "first-use", Stdio::piped());
+                let protocol = running.protocol();
+                protocol.expect("site 2", "the child's put behind its commit's frames");
+                running.child.kill().expect("kill the child");
+                let status = running.wait();
+                assert_eq!(status.signal(), Some(9), "the child died of signal 9");
+                protocol.finish(&running.what);
+                assert!(
+                    log_len().is_some_and(|len| len > cut),
+                    "the log holds the child's frames"
+                );
+                let store = open(&root);
+                assert_eq!(
+                    store.put(plan.home, bytes),
+                    Ok(hash_of(bytes)),
+                    "the put again"
+                );
+                assert_eq!(log_len(), Some(0), "the log holds no byte");
+                let image = dir.owner_dir(dir.join("image"));
+                let copy = dir.made_database(file_of(&image, plan.home));
+                let file = fs::File::open(&path).expect("open the compartment's file");
+                let entry = file.metadata().expect("read the open file's entry");
+                let len = entry.len();
+                assert!(
+                    entry.is_file() && len <= FILE,
+                    "{path:?} holds {len} bytes: the case reads a regular file of at most {FILE} bytes"
+                );
+                let mut kept = Vec::new();
+                file.take(FILE)
+                    .read_to_end(&mut kept)
+                    .expect("read the compartment's file");
+                owner_file(&copy, &kept);
+                let mut copy_log = copy.clone().into_os_string();
+                copy_log.push("-wal");
+                owner_file(Path::new(&copy_log), &[]);
+                let engine = engine_open(&copy);
+                engine
+                    .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, CELL)
+                    .expect("set the reader's length limit");
+                let check: String = engine
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .expect("check the image");
+                assert_eq!(check, "ok", "the image is whole");
+                let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = [&plan.warm, bytes]
+                    .into_iter()
+                    .map(|payload| (hash_of(payload).as_bytes().to_vec(), payload.clone()))
+                    .collect();
+                pairs.sort();
+                let mut read = engine
+                    .prepare(&format!(
+                        "SELECT hash, data FROM blob ORDER BY hash LIMIT {ROWS}"
+                    ))
+                    .expect("prepare the image's read");
+                let found: Vec<(Vec<u8>, Vec<u8>)> = read
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .expect("read the image")
+                    .collect::<Result<_, _>>()
+                    .expect("read every row of the image");
+                assert!(found.len() < ROWS, "the image holds {ROWS} rows or more");
+                assert_eq!(found, pairs, "the image holds each payload under its hash");
+                drop(read);
+                drop(engine);
+                drop(store);
+                dir.finish();
+            }
+
             fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
                 let mut entries = Vec::new();
                 let mut pending = vec![root.to_path_buf()];
