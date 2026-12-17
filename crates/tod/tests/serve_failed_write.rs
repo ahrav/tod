@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rusqlite::OpenFlags;
 use tod::serve::health::Status;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{self, Faults, Stepper, Wait, Woke};
@@ -20,7 +21,7 @@ use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Wired};
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::records::{DeliveryKey, EventKind, Key, MAX_BODY_LEN, Position, TaskState};
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
@@ -390,6 +391,25 @@ fn ended_first(case: &Case, ran: &Ran, read: (&str, &str)) {
     ended(ran.status.code(), &case.layout(), &line, read);
 }
 
+fn bounded(layout: &Layout, kind: RecordKind, cap: usize) -> usize {
+    let file = layout
+        .data()
+        .join(tod::stores::RECORDS)
+        .join(tod_store_sqlite::FILE_NAME);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection =
+        rusqlite::Connection::open_with_flags(file, flags).expect("a read-only connection");
+    let cap = i64::try_from(cap).expect("a cap");
+    let count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM main.record WHERE kind = ?1 LIMIT ?2)",
+            rusqlite::params![kind.code(), cap],
+            |row| row.get(0),
+        )
+        .expect("a count of the rows up to the cap");
+    usize::try_from(count).expect("a count")
+}
+
 fn settled_after(root: &Path, arrivals: &[Arrival]) {
     let (layout, clock) = (
         Layout::new(root).expect("the root resolves"),
@@ -401,6 +421,14 @@ fn settled_after(root: &Path, arrivals: &[Arrival]) {
         "the host that follows"
     );
     assert_eq!(support::status(&layout).0, "healthy");
+    for kind in [RecordKind::Event, RecordKind::Task] {
+        let count = bounded(&layout, kind, arrivals.len() + 1);
+        assert_eq!(
+            count,
+            arrivals.len(),
+            "the {kind:?} rows, counted up to one past the arrivals"
+        );
+    }
     let events = support::delivered_arrivals(&layout, &clock, arrivals);
     let bound: BTreeSet<_> = events.iter().filter_map(|event| event.task).collect();
     assert_eq!(
