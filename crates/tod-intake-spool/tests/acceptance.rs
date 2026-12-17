@@ -585,6 +585,77 @@ mod acceptance {
             case.remove();
         }
 
+        #[test]
+        fn an_open_behind_a_killed_append_leaves_its_commit_in_the_image() {
+            const TEST: &str =
+                "acceptance::p2::an_open_behind_a_killed_append_leaves_its_commit_in_the_image";
+            let plan = plan(1, 4);
+            if let Some(role) = kill::role() {
+                child(&role, &plan);
+            }
+            let mut case = shared::case("killed-append-image");
+            let dir = made(&mut case, "spool", plan.now);
+            let entry = dir.join(format!("{FILE_NAME}-wal"));
+            let length = || match fs::symlink_metadata(&entry) {
+                Ok(found) => found.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => panic!("read the log's length: {error}"),
+            };
+            let saved = length();
+            assert_eq!(saved, 0, "a clean close removes the log");
+            assert!(
+                fs::symlink_metadata(&entry)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "no entry stands at the log's name ahead of the child"
+            );
+            let mut tally = Tally {
+                planned: 1,
+                ..Tally::default()
+            };
+            let role = format!("append {}", plan.drawn);
+            let child = Child::spawn(TEST, &role, kill::seed(), &dir);
+            let line = child.line("the append's return");
+            tally.reached += 1;
+            child.kill("the append's return");
+            tally.killed += 1;
+            let position = base(plan.now) + 1;
+            assert_eq!(
+                line,
+                format!("returned {position}"),
+                "the child reported its position"
+            );
+            assert!(
+                length() > saved,
+                "the killed child's commit stands in the log"
+            );
+            let spool = IntakeSpool::open(&dir).expect("open behind the kill");
+            let image = case.image(&dir, saved, "image");
+            let imaged = IntakeSpool::open(&image).expect("the image opens");
+            let name = source("producer");
+            let batch = imaged
+                .read(&name, Position::START, 2)
+                .expect("read the image");
+            assert_eq!(
+                (imaged.last(&name), batch.arrivals()),
+                (
+                    Ok(at(position)),
+                    std::slice::from_ref(&plan.arrivals[plan.drawn])
+                ),
+                "the image holds the killed child's delivery"
+            );
+            drop(imaged);
+            let log = fs::symlink_metadata(dir.join(format!("{FILE_NAME}-wal")));
+            assert_eq!(
+                log.expect("the log stands").len(),
+                0,
+                "the open emptied the log"
+            );
+            tally.checked += 1;
+            drop(spool);
+            tally.close();
+            case.remove();
+        }
+
         /// `through` values: 2 to 4 of the deliveries' offsets, rising, each above the one before.
         fn throughs(draws: &mut Draws, deliveries: usize) -> Vec<u64> {
             let count = draws.count(2, 4.min(deliveries));
