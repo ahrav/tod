@@ -5,7 +5,8 @@ mod http;
 mod server;
 
 pub use gate::{
-    Action, Admission, Cause, Connection, Framing, Gate, Refusals, Refused, framing, refusal,
+    Action, Admission, Cause, Connection, Framing, Gate, PRINCIPAL, PRINCIPAL_HEADER, Refusals,
+    Refused, framing, refusal,
 };
 pub use http::{HEAD_BYTES, HEADERS, Head, HeadError, read_head};
 pub use server::{

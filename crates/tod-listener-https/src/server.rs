@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{NoServerSessionStorage, ParsedCertificate};
+use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use crate::gate::{Admission, Connection, Gate, Refusals, refusal};
+use crate::gate::{Admission, Gate, Refusals, refusal};
 use crate::http::{self, HeadError};
 
 /// The count of worker threads that accept on the listening socket.
@@ -88,6 +88,7 @@ impl Transport for TcpStream {
 pub enum ListenerError {
     Key,
     Chain,
+    Anchor,
     Address,
     Bind(io::ErrorKind),
     Spawn(io::ErrorKind),
@@ -141,7 +142,18 @@ impl Listener {
             reason = "the process-default provider is `ring`, the one provider that the crate's features enable"
         )]
         let builder = ServerConfig::builder();
-        let single = builder.with_no_client_auth().with_single_cert(chain, key);
+        let builder = if gate.wired() {
+            #[expect(
+                deprecated,
+                reason = "the process-default provider is `ring`, the one provider that the crate's features enable"
+            )]
+            let verifier = WebPkiClientVerifier::builder(gate.roots());
+            let verifier = verifier.allow_unauthenticated().build();
+            builder.with_client_cert_verifier(verifier.map_err(|_| ListenerError::Anchor)?)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let single = builder.with_single_cert(chain, key);
         let mut tls = single.map_err(|_| ListenerError::Key)?;
         tls.session_storage = Arc::new(NoServerSessionStorage {});
         tls.send_tls13_tickets = 0;
@@ -203,7 +215,7 @@ impl Listener {
         if let Err(error) = handshake(&mut stream) {
             return Outcome::Closed(closed(&error, Closed::Handshake));
         }
-        let connection = Connection::Direct;
+        let connection = self.gate.connection(stream.conn.peer_certificates());
         let head = match http::read_head(&mut stream) {
             Ok(read) => read,
             Err(HeadError::Stream(kind)) if late(kind) => return Outcome::Closed(Closed::Deadline),

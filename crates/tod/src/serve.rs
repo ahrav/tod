@@ -10,10 +10,25 @@ pub mod wire;
 
 use std::sync::Arc;
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-use std::{ffi::OsString, io::Write, net::SocketAddr, path::Path, sync::mpsc, time::Duration};
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
+use std::{
+    ffi::OsString,
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
 use tod_listener_https::{Answer, Code, Handler};
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
@@ -21,7 +36,11 @@ use tod_store_sqlite::HostClock;
 #[cfg(feature = "host-os")]
 use self::run::Wait;
 use self::stop::Stop;
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
 use self::{
     health::{HealthFile, Reason, Status},
     run::{Faults, Stepper},
@@ -35,21 +54,65 @@ pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
     pub stops: Stops,
+    #[cfg(feature = "reference-reader")]
+    pub read_deadline: std::time::Duration,
+    #[cfg(feature = "reference-reader")]
+    pub read_wait: tod_reference_reader::Wait,
 }
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-pub struct Tls {
-    pub key_pem: String,
-    pub chain_pem: String,
+/// The deadline of each read of a referenced value.
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
+pub const READ_DEADLINE: Duration = Duration::from_secs(5);
+
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
+pub const CLIENT_PROGRAM: &str = "/usr/bin/aws";
+
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
+pub struct References {
+    pub key: Option<String>,
+    pub chain: Option<String>,
+    pub anchor: Option<String>,
+}
+
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
+pub struct Reads {
+    pub references: References,
+    pub client: PathBuf,
+    pub deadline: Duration,
+    pub wait: tod_reference_reader::Wait,
 }
 
 /// After `entry` records listener health and `wired.listener.serve` succeeds, `announce` attempts to spawn a
 /// thread that writes `STARTED` and the bound address on one line to standard output.
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
 pub const STARTED: &str = "tod serve: started on";
 
 /// `announce` returns the receiver on which the writer thread sends one message after it flushes the line.
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
 fn announce(address: SocketAddr) -> std::io::Result<mpsc::Receiver<()>> {
     let (held, holds) = mpsc::channel();
     let (flushed, receipt) = mpsc::channel();
@@ -68,7 +131,11 @@ fn announce(address: SocketAddr) -> std::io::Result<mpsc::Receiver<()>> {
     Ok(receipt)
 }
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
 fn listener_down(health: &mut HealthFile) -> u8 {
     let _ = health.write(Status::Unhealthy(Reason::Listener));
     1
@@ -85,14 +152,30 @@ fn listener_down(health: &mut HealthFile) -> u8 {
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 /// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
 /// and returns 1 if the confirmation is absent; otherwise `entry` returns the status of `run::run`.
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
 #[must_use]
-pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
+pub fn entry(
+    words: Vec<OsString>,
+    root: &Path,
+    host: Host,
+    references: References,
+    client: &Path,
+) -> u8 {
     let Ok(args) = args::parse(words) else {
         let _ = writeln!(std::io::stderr(), "{}", args::USAGE);
         return 2;
     };
-    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, tls) else {
+    let reads = Reads {
+        references,
+        client: client.to_path_buf(),
+        deadline: host.read_deadline,
+        wait: host.read_wait,
+    };
+    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, reads) else {
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
@@ -123,7 +206,11 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
     status
 }
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(all(
+    feature = "host-os",
+    feature = "listener-https",
+    feature = "reference-reader"
+))]
 fn unavailable() -> Handler {
     Box::new(|_, _| Answer {
         code: Code::Unavailable,
