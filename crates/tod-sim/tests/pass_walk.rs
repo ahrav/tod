@@ -1013,7 +1013,7 @@ fn sentences() -> String {
 }
 
 #[test]
-fn the_waking_pass_keeps_four_rules_of_the_record() {
+fn the_waking_pass_keeps_the_rules_of_the_record() {
     let (calm, armed) = walk_all("acts", &ACTS);
     let red: u64 = calm.red.iter().chain(&armed.red).sum();
     let shown = [calm.shown, armed.shown].concat().join("\n");
