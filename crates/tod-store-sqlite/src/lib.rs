@@ -1,13 +1,16 @@
 //! `create` makes a new store directory containing `store.db`. `open` requires an existing store.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
+//! If the log holds bytes, `open` and `from_connection` empty it with one truncating checkpoint and require a successful sync of the emptied log before returning a handle.
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
-//! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine
+//! reads use the index columns that every put writes. When `checkpoint` returns `Pass::Held`, or the NOOP read
+//! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
 //! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
-//! damage; when a call finds a transaction a panic left open; or when `open` or `from_connection` could not open
+//! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
+//! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
@@ -27,10 +30,10 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
@@ -64,6 +67,7 @@ const OWNER_DIR: u32 = 0o700;
 const OWNER_FILE: u32 = 0o600;
 const FULL: i64 = 2;
 const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
+const AUTOCHECKPOINT: &str = "turn the automatic checkpoint off";
 const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
 const PENDING_STEPS: &str = "run the pending layout steps";
@@ -73,9 +77,6 @@ const HOLD_LOG: &str = "set the close checkpoint";
 const CHUNK: &str = "clear the store file's chunk size";
 const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
-const PAUSE: Duration = Duration::from_millis(1);
-/// When another connection holds the checkpoint lock, the engine reports busy with `-1` for both frame counts.
-const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
@@ -102,6 +103,9 @@ struct Inner {
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
+    threshold: i64,
+    bound: u64,
+    main: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +127,8 @@ impl SqliteStore {
     /// Makes a new store at `dir`, whose parent must exist, and returns its handle.
     ///
     /// In order, `create` makes `dir` with mode 0700, creates `store.db` empty with mode 0600, syncs and closes
-    /// it, opens the existing file read-write, sets a 5-second busy timeout and `synchronous=FULL`, switches to
+    /// it, opens the existing file read-write, sets a 5-second busy timeout, `synchronous=FULL` and
+    /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
     /// `user_version`, and syncs `dir`, then its
@@ -203,6 +208,7 @@ impl SqliteStore {
         drop(file);
         let connection = open_file(&path)?;
         set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT)?;
         // `query_one` steps the statement to its end, so an error from committing the header reaches `create`.
         let mode: String = connection
             .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -275,9 +281,24 @@ impl SqliteStore {
     /// file-size limit or with a page larger than the kernel's write unit; such a store is repaired with the
     /// engine's tools and then opens.
     ///
+    /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
+    ///
+    /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
+    /// When `first_byte` reads a byte, admission requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a successful sync of the WAL descriptor opened before the checkpoint.
+    /// The sync makes the truncation durable.
+    /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
+    /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
+    /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
+    /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
+    /// If an earlier failed sync left log frames unwritten, a power loss between the checkpoint's first write to `store.db` and the sync of the emptied log can lose rows.
+    /// If the lost commit grew `store.db`, the store can remain unreadable until restore (limit 1 of `docs/decisions/277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`).
+    /// A `Pass::Held` checkpoint that copied every frame leaves that exposure standing until a later call empties the log or a writer starts the log again.
+    ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
+    /// A handle quarantined at `Phase::Checkpoint` requests `NO_CHECKPOINT` if it has a connection. On close, the log
+    /// retains every frame; the next `open` empties it.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
@@ -358,10 +379,11 @@ impl SqliteStore {
         compared?;
         let stood = stands(&path);
         let held = open(dir);
-        let connection = open_file(&path)?;
+        let mut connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
+            .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, stood, sync))
-            .and_then(|filled| validate(&connection, layout::STEPS, &path, filled, sync));
+            .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
         Self::settle(connection, clock, false, true, Some(&path), checked, sync)
             .map(|store| store.synced(held, sync))
     }
@@ -370,8 +392,11 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size.
-    /// Validation disables the close checkpoint. Admission restores the caller's checkpoint setting.
+    /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size. After each
+    /// `checkpoint`, `busy_timeout` restores the caller's timeout and clears any handler the caller installed with
+    /// `busy_handler`.
+    /// The adopted connection keeps the `wal_autocheckpoint` setting and the log hook its caller gave it; a caller turns the automatic checkpoint off by setting `wal_autocheckpoint` to 0 before the call.
+    /// Validation disables the close checkpoint. Admission restores the caller's `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` setting.
     /// Before the first file read, validation checks the transaction and statement state, access mode and attachments.
     /// The main file must be a regular file at least two bytes long at its original UTF-8 path.
     /// Validation rejects the file if a rollback journal exists. Exclusive locking and `writable_schema` each cause refusal.
@@ -412,7 +437,7 @@ impl SqliteStore {
     /// authorizer of its own, as the record store's transaction unit states it: an authorizer that ignores the
     /// schema reset keeps a schema cached in repair mode. The journal-mode check judges the mode the engine
     /// opened the file in: a rollback-mode file beside a non-empty log opens in write-ahead-log mode until a
-    /// close removes the log.
+    /// close removes the log or `empty_log` empties it. A main file whose header then selects rollback mode makes the next `open` or `from_connection` return `JournalMode`.
     ///
     /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no
     /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its
@@ -421,10 +446,15 @@ impl SqliteStore {
     /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract:
     /// such a hook can drop a write that the engine then reports as done.
     ///
+    /// Before its busy handler gives up, `store::checkpoint` interrupts the connection through `get_interrupt_handle`; that interrupt reaches the engine only when the connection owns its SQLite handle.
+    /// On a connection wrapped by `Connection::from_handle`, if the busy handler returns `false` at a reader's mark behind the log's end, the checkpoint can copy a log prefix and record its mark while the copied pages remain unsynced in the store file.
+    ///
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement.
     /// `NotRegularFile` where the entry at the main file's name is no regular file.
+    /// `gate` and `empty_log` require each existing `-wal` entry to be a regular file with one hard link and a device and inode pair distinct from those of the store file and the index.
+    /// Each function returns `NotRegularFile` if the entry violates any requirement.
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes.
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length
     /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its
@@ -436,6 +466,9 @@ impl SqliteStore {
     /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
+    /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
+    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
+    /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -457,7 +490,7 @@ impl SqliteStore {
     /// `adopt` runs `with_steps` with the functions that open the store directory's handle and sync it as
     /// arguments, so the unit tests reach the open and the sync.
     fn adopt(
-        connection: Connection,
+        mut connection: Connection,
         clock: HostClock,
         steps: &[&str],
         open: OpenDir<'_>,
@@ -478,7 +511,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate(&connection, steps, &main, filled, sync)
+            validate(&mut connection, steps, &main, filled, sync)
         });
         Self::settle(connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync))
@@ -521,10 +554,12 @@ impl SqliteStore {
                 return Err(error);
             }
         };
+        let named = connection.path().map(PathBuf::from);
+        let main = main.map(Path::to_owned).or(named);
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
-        Ok(Self::new(connection, clock, meta, schema))
+        Ok(Self::new(connection, clock, meta, schema, main))
     }
 
     /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
@@ -543,6 +578,7 @@ impl SqliteStore {
         clock: HostClock,
         meta: Meta,
         schema: Vec<layout::SchemaRow>,
+        main: Option<PathBuf>,
     ) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -551,6 +587,9 @@ impl SqliteStore {
                 last: 0,
                 meta,
                 fault: None,
+                threshold: store::THRESHOLD,
+                bound: store::BOUND,
+                main,
             }),
             clock,
         }
@@ -586,7 +625,7 @@ impl SqliteStore {
 }
 
 fn validate(
-    connection: &Connection,
+    connection: &mut Connection,
     steps: &[&str],
     main: &Path,
     filled: bool,
@@ -871,11 +910,14 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// A metadata error other than an absent entry counts as a log that stands.
 fn stands(main: &Path) -> bool {
     !main.as_os_str().is_empty()
         && !matches!(fs::symlink_metadata(sidecar(main, "-wal")), Err(error) if absent(&error))
 }
 
+/// `Ok(true)` means `first_byte` read a byte from the WAL. Where `first_byte` read none and `stood` holds, `gate`
+/// syncs the empty log through the descriptor that `first_byte` opened.
 fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(false);
@@ -883,15 +925,19 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
     let wal = sidecar(main, "-wal");
     match regular(&wal)? {
         Some(found) if shared(main, &found) => Err(OpenError::NotRegularFile),
-        Some(found) if found.len() > 0 => Ok(true),
-        Some(_) if stood => File::open(&wal)
-            .and_then(|log| sync(&log))
-            .map_err(OpenError::io(SYNC_LOG))
-            .map(|()| false),
-        _ => Ok(false),
+        Some(_) => {
+            let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
+            if stood && !holds {
+                sync(&log).map_err(OpenError::io(SYNC_LOG))?;
+            }
+            Ok(holds)
+        }
+        None => Ok(false),
     }
 }
 
+/// `shared` flags possible log aliases: an entry with a second link, or one with the device and inode of the store
+/// file or the index.
 fn shared(main: &Path, log: &fs::Metadata) -> bool {
     let at = |path: &Path| match fs::metadata(path) {
         Ok(found) => (found.dev(), found.ino()) == (log.dev(), log.ino()),
@@ -900,50 +946,42 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
     has_second_link(log) || at(main) || at(&sidecar(main, "-shm"))
 }
 
-fn empty_log(connection: &Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
+/// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error. A failed
+/// `sync` takes precedence over the error from `truncate`.
+fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
-    let holds = match fs::symlink_metadata(&wal) {
-        Ok(found) if found.is_file() && !shared(main, &found) => found.len() > 0,
+    match fs::symlink_metadata(&wal) {
+        Ok(found) if found.is_file() && !shared(main, &found) => {}
         Ok(_) => return Err(OpenError::NotRegularFile),
         Err(error) if absent(&error) => return Ok(()),
         Err(error) => return Err(OpenError::io(EMPTY_LOG)(error)),
-    };
-    let log = File::open(&wal).map_err(OpenError::io(SYNC_LOG))?;
-    let emptied = if holds {
-        checkpoint(connection)
-    } else {
-        Ok(())
-    };
+    }
+    let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
+    let emptied = if holds { truncate(connection) } else { Ok(()) };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
     synced.and(emptied)
 }
 
-fn checkpoint(connection: &Connection) -> Result<(), OpenError> {
-    let busy = OpenError::Failed {
-        step: EMPTY_LOG,
-        class: ErrorClass::Busy,
-        code: rusqlite::ffi::SQLITE_BUSY,
-    };
-    let began = Instant::now();
-    loop {
-        let answer: (i64, i64, i64) = connection
-            .query_one("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(OpenError::engine(EMPTY_LOG))?;
-        match answer {
-            (0, 0, 0) => return Ok(()),
-            UNCOUNTED => {}
-            (1, _, _) => return Err(busy),
-            _ => return Err(OpenError::setting(EMPTY_LOG)),
-        }
-        let timeout: u32 = scalar(connection, "PRAGMA busy_timeout", EMPTY_LOG)?;
-        let timeout = Duration::from_millis(timeout.into());
-        std::thread::sleep(PAUSE.min(timeout.saturating_sub(began.elapsed())));
-        if began.elapsed() >= timeout {
-            return Err(busy);
-        }
+/// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
+fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
+    match store::checkpoint(connection, store::TRUNCATE, true) {
+        Ok(store::Pass::Whole(0, 0)) => Ok(()),
+        Ok(store::Pass::Whole(..)) => Err(OpenError::setting(EMPTY_LOG)),
+        Ok(store::Pass::Held) => Err(OpenError::Failed {
+            step: EMPTY_LOG,
+            class: ErrorClass::Busy,
+            code: rusqlite::ffi::SQLITE_BUSY,
+        }),
+        Err(error) => Err(OpenError::engine(EMPTY_LOG)(error)),
     }
+}
+
+/// The boolean records whether the WAL held data at read time; the returned handle lets callers sync the same
+/// file.
+fn first_byte(wal: &Path) -> std::io::Result<(File, bool)> {
+    let log = File::open(wal)?;
+    let read = log.read_at(&mut [0], 0)?;
+    Ok((log, read > 0))
 }
 
 fn clean_empty_log(main: &Path, sync: SyncDir<'_>) {

@@ -1606,6 +1606,14 @@ mod acceptance {
             amend_scope(&rig, rig.scope, |scope| scope.name = root_name.clone());
             let child = child_scope(&rig, &mut stream, rig.scope, &child_name);
             grant(&rig, &[rig.scope, child], &owner());
+            let names = [root_name.as_str(), child_name.as_str()];
+            let ids = [
+                tod_core::records::id_text(rig.scope.to_bytes()),
+                tod_core::records::id_text(child.to_bytes()),
+            ];
+            let apart = names[0] != names[1] && ids.iter().all(|id| !names.contains(&id.as_str()));
+            let rule = "the two names differ from each other and from each scope's id text";
+            assert!(apart, "{rule}: names {names:?}, ids {ids:?}");
             let body = "first line\nshalom \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{1b}[31mred\u{1b}[0m \
                         \u{e0074}\u{e0061}\u{e0067}\u{e007f} \u{202e}reversed \u{9b}2J \
                         joined\u{200d}here see https://build.example.com/run";
@@ -1834,6 +1842,10 @@ mod acceptance {
                     );
                 }
             }
+            assert_eq!(
+                planted_kinds, 8,
+                "four kinds of operation, each in two states"
+            );
             let kind = kind_of(&mut stream, "held");
             let id = plant(
                 &rig,
