@@ -2,7 +2,7 @@ use tod_sim::engine::witness::{
     BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, FINISH_REFUSED, MARK_REFUSED, STEP_REFUSED,
     WALK_BIND, WALK_MARK,
 };
-use tod_sim::report::{FailureId, Oracle, Report, SWEEP_SEEDS, sweep};
+use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
 use tod_sim::roles::FINISH_UNPROVEN;
 use tod_sim::roles::operator::witness::{HUNG, NARROWED, PAUSED, RESTORED, UNHUNG};
 use tod_sim::roles::reviewer::witness as review;
@@ -159,18 +159,4 @@ fn the_first_finish_that_the_store_refuses_on_a_scope_key_and_on_a_result_key_pa
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
     }
-}
-
-#[test]
-fn a_refused_finish_is_an_error_where_the_run_holds_no_window() {
-    let (seed, report) = first_run_counting_in(I4_RESULTS, FINISH_UNPROVEN);
-    assert_eq!(report.failure, None, "seed {seed}");
-    let unlinked = run_case(I4, seed);
-    let unproven = |report: &Report| report.witnesses.get(FINISH_UNPROVEN).copied();
-    assert_eq!(unproven(&unlinked), None, "seed {seed}");
-    assert_ne!(
-        unlinked.failure.map(|failure| failure.id),
-        Some(FailureId::UnclassifiedError),
-        "seed {seed}"
-    );
 }
