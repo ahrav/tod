@@ -18,6 +18,8 @@ mod pace;
 mod peer;
 #[path = "replace.rs"]
 mod replace;
+#[path = "retire.rs"]
+mod retire;
 #[path = "scan.rs"]
 mod scan;
 #[path = "sites.rs"]
@@ -1223,6 +1225,14 @@ fn an_appended_list_of_ten_thousand_entries_reads() {
     list::reads_many(&new_run());
 }
 
+fn a_handle_answers_behind_a_changed_directory() {
+    retire::probe(&new_run());
+}
+
+fn a_reader_that_keeps_its_place_reads_as_the_whole_reader() {
+    list::place_reads_as_whole(&new_run());
+}
+
 fn operator_sweep_ends_in_a_judged_state() {
     let kinds = std::env::var(CUTS).unwrap_or_else(|_| "cancel,pause".to_owned());
     sweep(Shape::of_env(), &kinds);
@@ -1408,7 +1418,7 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 23] = [
+const CASES: [Case; 25] = [
     ("lock_beside_producers", true, many::lock_beside_producers),
     (
         "log_growth_under_a_stalled_reader",
@@ -1511,6 +1521,16 @@ const CASES: [Case; 23] = [
         "an_appended_list_of_ten_thousand_entries_reads",
         true,
         an_appended_list_of_ten_thousand_entries_reads,
+    ),
+    (
+        "a_handle_answers_behind_a_changed_directory",
+        true,
+        a_handle_answers_behind_a_changed_directory,
+    ),
+    (
+        "a_reader_that_keeps_its_place_reads_as_the_whole_reader",
+        false,
+        a_reader_that_keeps_its_place_reads_as_the_whole_reader,
     ),
 ];
 

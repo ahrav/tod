@@ -36,7 +36,6 @@ pub const RESTART: &str = "TOD_WHOLE_RESTART";
 pub const MOVE: &str = "TOD_WHOLE_MOVE";
 /// The feeder sleeps `TOD_WHOLE_FEED_MS` milliseconds between two goals, 40 where unset.
 pub const FEED_MS: &str = "TOD_WHOLE_FEED_MS";
-/// The feeder keeps the handle of its first append and reads the host's pointer once.
 pub const FEED_STALE: &str = "TOD_WHOLE_FEED_STALE";
 /// The feeder appends its last goal again, under the same key, on each spool the pointer newly names.
 pub const FEED_TWICE: &str = "TOD_WHOLE_FEED_TWICE";
@@ -86,7 +85,7 @@ const GATE_FILE: &str = "spool.gate";
 pub const TIDY: &str = "TOD_WHOLE_TIDY";
 pub const NAMED_KERNEL: &str = "TOD_WHOLE_NAMED_KERNEL";
 pub const FEED_LOG: &str = "feed.log";
-const FEED_LOGS: [&str; 2] = [FEED_LOG, "feed-b.log"];
+pub const FEED_LOGS: [&str; 2] = [FEED_LOG, "feed-b.log"];
 
 pub fn named() -> Vec<SourceId> {
     let mut all = sources();
@@ -215,7 +214,7 @@ fn unread(root: &Path, source: &SourceId, records: &dyn RecordStore) -> BTreeSet
 }
 
 /// `carry` returns true if `spool.ack` succeeds for any named source.
-fn carry(
+pub fn carry(
     root: &Path,
     name: &str,
     spool: &IntakeSpool,
@@ -378,6 +377,8 @@ pub struct Producer {
     wait: Option<Duration>,
     at: Option<(String, IntakeSpool)>,
     stale: bool,
+    stale_from: usize,
+    done: usize,
     unlocked: Option<Duration>,
 }
 
@@ -390,6 +391,8 @@ impl Producer {
             wait: crate::number(FEED_WAIT_MS).map(|millis| Duration::from_millis(millis as u64)),
             at: None,
             stale: std::env::var_os(FEED_STALE).is_some(),
+            stale_from: crate::number(FEED_STALE).unwrap_or(1),
+            done: 0,
             unlocked: crate::number(FEED_UNLOCKED)
                 .map(|millis| Duration::from_millis(millis as u64)),
         }
@@ -424,7 +427,7 @@ impl Producer {
     ) -> Result<(String, Position), PortError> {
         let kept = self.at.as_ref().map(|(name, _)| name.clone());
         let newest = match kept {
-            Some(name) if self.stale => name,
+            Some(name) if self.stale && self.done >= self.stale_from => name,
             _ => chain(&self.root).pop().expect("a list of one name or more"),
         };
         if self.at.as_ref().map(|(name, _)| name) != Some(&newest) {
@@ -439,6 +442,7 @@ impl Producer {
             std::thread::sleep(delay);
         }
         let at = spool.append(source, arrival)?;
+        self.done += 1;
         Ok((newest, at))
     }
 }
@@ -532,11 +536,26 @@ impl Steps {
             crate::scan::mend(root, records, sites, rule, &mut kept);
         }
         crate::list::retire(root, records);
+        crate::retire::finish(root, records, sites);
         let began = Instant::now();
-        let names = chain(root);
+        let mut names = chain(root);
         let read_in = began.elapsed();
-        let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
-        let handles = opened.collect::<Result<Vec<_>, _>>()?;
+        let mut tries = 0;
+        let handles = loop {
+            let opened = names.iter().map(|name| IntakeSpool::open(&root.join(name)));
+            match opened.collect::<Result<Vec<_>, _>>() {
+                Ok(handles) => break handles,
+                Err(error) => {
+                    let listed = chain(root);
+                    tries += 1;
+                    if listed == names || tries > 8 {
+                        return Err(error);
+                    }
+                    eprintln!("host: start: the list changed under the opens, and reads {listed:?}");
+                    names = listed;
+                }
+            }
+        };
         eprintln!(
             "host: start: {} listed spools, the list read in {} us, the spools opened in {} us",
             names.len(),
@@ -694,7 +713,12 @@ impl Steps {
         let (name, handle) = match self.made.take() {
             Some(made) => made,
             None => {
-                let free = |name: &String| !self.root.join(name).exists();
+                let ever = match self.appends {
+                    true => crate::list::read(&self.root).ever,
+                    false => Vec::new(),
+                };
+                let free =
+                    |name: &String| !self.root.join(name).exists() && !ever.contains(name);
                 let mut numbered = (2..).map(|n| format!("{SPOOL}-{n}"));
                 let name = numbered.find(free).expect("a free directory name");
                 self.sites.pass("replace.create:before");
@@ -781,6 +805,27 @@ impl Steps {
     pub fn moved(&mut self) {
         self.kernel += 1;
         eprintln!("host: the kernel moves to {}", self.names[self.kernel]);
+    }
+
+    pub fn retire(&mut self, records: &dyn RecordStore) -> bool {
+        if crate::retire::form().is_none() {
+            return true;
+        }
+        let finished = crate::retire::finish(&self.root, records, &self.sites);
+        let (names, handles) = (&self.names, &self.handles);
+        let tried =
+            crate::retire::attempt(&self.root, records, &self.sites, names, handles, self.kernel);
+        match tried {
+            crate::retire::Attempt::Idle | crate::retire::Attempt::Held => finished == 0,
+            crate::retire::Attempt::Retired(name) => {
+                if let Some(at) = self.names.iter().position(|listed| *listed == name) {
+                    self.names.remove(at);
+                    self.handles.remove(at);
+                    self.kernel -= usize::from(at < self.kernel);
+                }
+                false
+            }
+        }
     }
 
     pub fn tidy(&mut self, records: &dyn RecordStore) -> bool {
@@ -876,14 +921,31 @@ pub fn facts(root: &Path, source: &SourceId, cursor: Position) -> Result<Facts, 
         spools.push((base, acked.get(), last, unread));
     }
     let at = cursor.get();
+    let mut gone = Vec::new();
+    let (mut gone_stored, mut gone_all) = (0, 0);
+    if crate::list::appends() {
+        let listed = crate::list::read(root);
+        let nth = sources().iter().position(|listed| listed == source);
+        for (name, base) in &listed.retired {
+            let counts = listed.counts.get(name);
+            let count = nth.and_then(|nth| counts?.get(nth).copied());
+            let count = count.unwrap_or(0) as usize;
+            if cursor != Position::START && at <= base + (1 << 20) && counts.is_some() {
+                return Err(format!("spool retired={name} at or above the cursor"));
+            }
+            gone_stored += if at > *base { count } else { 0 };
+            gone_all += count;
+            gone.push(format!("{name}:{count}"));
+        }
+    }
     let kernel = spools.iter().rposition(|(base, ..)| *base <= at);
     let kernel = kernel.unwrap_or(0);
     let count = |spool: &(u64, u64, u64, _)| (spool.2 - spool.0) as usize;
     let before: usize = spools[..kernel].iter().map(count).sum();
-    let stored = before + at.saturating_sub(spools[kernel].0) as usize;
+    let stored = gone_stored + before + at.saturating_sub(spools[kernel].0) as usize;
     let acked = spools.iter().map(|spool| (spool.1 - spool.0) as usize);
-    let acked = acked.sum();
-    let total: usize = spools.iter().map(count).sum();
+    let acked = gone_all + acked.sum::<usize>();
+    let total: usize = gone_all + spools.iter().map(count).sum::<usize>();
     let newest = spools.last().expect("a list of one name or more").2;
     let drained = spools.iter().all(|spool| spool.1 == spool.2) && at == newest;
     let behind: Vec<String> = names
@@ -893,9 +955,11 @@ pub fn facts(root: &Path, source: &SourceId, cursor: Position) -> Result<Facts, 
         .collect();
     let unread = spools.into_iter().map(|spool| spool.3).sum();
     let mut unused = Vec::new();
+    let retired = crate::list::read(root).retired;
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&format!("{SPOOL}-")) || names.contains(&name) {
+        let listed = names.contains(&name) || retired.iter().any(|(gone, _)| *gone == name);
+        if !name.starts_with(&format!("{SPOOL}-")) || listed {
             continue;
         }
         let held = match IntakeSpool::open(&entry.path()) {
@@ -911,7 +975,7 @@ pub fn facts(root: &Path, source: &SourceId, cursor: Position) -> Result<Facts, 
         format!(" of {}", source.as_str())
     };
     let note = format!(
-        "~ spools{of} acked/appended={behind:?} kernel={} unused={unused:?}",
+        "~ spools{of} acked/appended={behind:?} kernel={} unused={unused:?} gone={gone:?}",
         names[kernel]
     );
     Ok(Facts {
@@ -1299,6 +1363,10 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     notes.extend(behind_first);
     notes.extend(crate::scan::told(&root));
     notes.extend(crate::list::told(&root));
+    if let Some((note, lines)) = crate::retire::told(&root) {
+        notes.push(note);
+        differing.extend(lines);
+    }
     notes.extend(gone.map(|name| format!("~ gone: the directory of {name} was moved away")));
     let carried = carries(&root);
     if !carried.is_empty() {
@@ -1403,6 +1471,16 @@ pub fn sweep(shape: Shape) {
                 let kill = format!("carry-kill-{nth}-{round}");
                 cuts.push((kill, vec![Cut::Named(site)]));
                 let stall = format!("carry-stall-{nth}-{round}");
+                cuts.push((stall, vec![Cut::StallNamed(site)]));
+            }
+        }
+    }
+    if has("retire") {
+        for round in 0..crate::number(CARRY_ROUNDS).unwrap_or(1) {
+            for (nth, site) in crate::retire::SITES.iter().enumerate() {
+                let kill = format!("retire-kill-{nth}-{round}");
+                cuts.push((kill, vec![Cut::Named(site)]));
+                let stall = format!("retire-stall-{nth}-{round}");
                 cuts.push((stall, vec![Cut::StallNamed(site)]));
             }
         }

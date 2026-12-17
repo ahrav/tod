@@ -7,10 +7,12 @@
 //! entries conflict by name or base, the first kept entry takes precedence. `names` returns the root's first
 //! spool followed by the kept entries sorted by base.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tod_core::ports::record_store::RecordStore;
 use tod_core::records::Timestamp;
@@ -26,6 +28,7 @@ pub const CLOCK_MS: &str = "TOD_WHOLE_CLOCK_MS";
 pub const LAID: &str = "TOD_WHOLE_LIST_LAID";
 pub const GONE: &str = "TOD_WHOLE_LIST_GONE";
 pub const RETIRE: &str = "TOD_WHOLE_LIST_RETIRE";
+pub const READER: &str = "TOD_WHOLE_LIST_READER";
 const PHANTOM: &str = "spool-77";
 const FILE: &str = "spool.at";
 const FLOOR: u64 = 1 << 21;
@@ -63,7 +66,7 @@ pub fn now() -> Timestamp {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Listed {
     /// The kept entries, sorted by base.
     pub kept: Vec<(String, u64)>,
@@ -76,30 +79,52 @@ pub struct Listed {
     pub ahead: usize,
     /// `read` records each retired name with the base from its first valid `GONE_MARK` line.
     pub retired: Vec<(String, u64)>,
+    /// `read_whole` records counts for a name only when its first valid `GONE_MARK` line has five fields.
+    pub counts: BTreeMap<String, Vec<u64>>,
+    pub ever: Vec<String>,
+}
+
+type Entry<'line> = (&'line str, u64, bool, Option<Vec<u64>>);
+
+fn entry_of(line: &str) -> Option<Entry<'_>> {
+    let fields: Vec<&str> = line.split(' ').collect();
+    match fields[..] {
+        [name, base, mark @ (END | GONE_MARK)] => {
+            let base = base.parse::<u64>().ok()?;
+            Some((name, base, mark == GONE_MARK, None))
+        }
+        [name, base, GONE_MARK, counts, END] => {
+            let parsed = counts.split(',').map(str::parse::<u64>);
+            let counted = parsed.collect::<Result<Vec<u64>, _>>().ok()?;
+            Some((name, base.parse::<u64>().ok()?, true, Some(counted)))
+        }
+        _ => None,
+    }
 }
 
 pub fn read(root: &Path) -> Listed {
+    if std::env::var(READER).is_ok_and(|kind| kind == "place") {
+        return read_from_place(root);
+    }
+    read_whole(root)
+}
+
+pub fn read_whole(root: &Path) -> Listed {
     let text = fs::read_to_string(root.join(FILE)).unwrap_or_default();
     let mut listed = Listed::default();
     let mut highest = 0;
     for line in text.lines().filter(|line| !line.is_empty()) {
-        let fields: Vec<&str> = line.split(' ').collect();
-        let entry = match fields[..] {
-            [name, base, mark @ (END | GONE_MARK)] => {
-                let base = base.parse::<u64>().ok();
-                base.map(|base| (name, base, mark == GONE_MARK))
-            }
-            _ => None,
-        };
-        let Some((name, base, gone)) = entry else {
+        let Some((name, base, gone, counted)) = entry_of(line) else {
             listed.torn += 1;
             continue;
         };
+        listed.ever.push(name.to_owned());
         let retired = listed.retired.iter().any(|(retired, _)| retired == name);
         if gone {
             listed.kept.retain(|(kept, _)| kept != name);
             if !retired {
                 listed.retired.push((name.to_owned(), base));
+                listed.counts.extend(counted.map(|counts| (name.to_owned(), counts)));
             }
             continue;
         }
@@ -124,8 +149,122 @@ pub fn names(root: &Path) -> Vec<String> {
     std::iter::once(SPOOL.to_owned()).chain(kept).collect()
 }
 
+#[derive(Default)]
+pub struct Place {
+    at: u64,
+    tail: Vec<u8>,
+    listed: Listed,
+    by_base: BTreeMap<u64, String>,
+    kept: BTreeMap<String, u64>,
+    retired: BTreeSet<String>,
+    retired_bases: BTreeSet<u64>,
+    highest: u64,
+    pub anew: usize,
+}
+
+impl Place {
+    fn take(&mut self, line: &str) {
+        let Some((name, base, gone, counted)) = entry_of(line) else {
+            self.listed.torn += 1;
+            return;
+        };
+        self.listed.ever.push(name.to_owned());
+        let retired = self.retired.contains(name);
+        if gone {
+            if let Some(kept) = self.kept.remove(name) {
+                self.by_base.remove(&kept);
+            }
+            if !retired {
+                self.listed.retired.push((name.to_owned(), base));
+                self.retired.insert(name.to_owned());
+                self.retired_bases.insert(base);
+                let counts = counted.map(|counts| (name.to_owned(), counts));
+                self.listed.counts.extend(counts);
+            }
+            return;
+        }
+        if retired || self.kept.contains_key(name) {
+            return;
+        }
+        let within = base.saturating_sub(FLOOR - 1)..=base.saturating_add(FLOOR - 1);
+        let near = self.by_base.range(within.clone()).next().is_some()
+            || self.retired_bases.range(within).next().is_some();
+        if near {
+            self.listed.near.push(name.to_owned());
+            return;
+        }
+        self.listed.ahead += usize::from(base < self.highest);
+        self.highest = self.highest.max(base);
+        self.by_base.insert(base, name.to_owned());
+        self.kept.insert(name.to_owned(), base);
+    }
+
+    pub fn advance(&mut self, root: &Path) {
+        let opened = File::open(root.join(FILE));
+        let len = opened
+            .as_ref()
+            .ok()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |meta| meta.len());
+        let mut fresh = len < self.at;
+        if let (Ok(file), false, false) = (&opened, fresh, self.tail.is_empty()) {
+            let mut held = vec![0; self.tail.len()];
+            let start = self.at - self.tail.len() as u64;
+            fresh = file.read_exact_at(&mut held, start).is_err() || held != self.tail;
+        }
+        if fresh {
+            let anew = self.anew + 1;
+            *self = Self {
+                anew,
+                ..Self::default()
+            };
+        }
+        let Ok(file) = opened else {
+            return;
+        };
+        let mut bytes = vec![0; (len - self.at) as usize];
+        if bytes.is_empty() || file.read_exact_at(&mut bytes, self.at).is_err() {
+            return;
+        }
+        let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+            return;
+        };
+        let whole = &bytes[..=end];
+        let text = String::from_utf8_lossy(whole);
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            self.take(line);
+        }
+        self.at += whole.len() as u64;
+        self.tail.extend_from_slice(whole);
+        let cut = self.tail.len().saturating_sub(16);
+        self.tail.drain(..cut);
+    }
+
+    pub fn listed(&self) -> Listed {
+        let mut listed = self.listed.clone();
+        let kept = self.by_base.iter();
+        listed.kept = kept.map(|(base, name)| (name.clone(), *base)).collect();
+        listed
+    }
+}
+
+fn read_from_place(root: &Path) -> Listed {
+    static PLACES: OnceLock<Mutex<HashMap<PathBuf, Place>>> = OnceLock::new();
+    let places = PLACES.get_or_init(Mutex::default);
+    let mut places = places.lock().unwrap_or_else(PoisonError::into_inner);
+    let place = places.entry(root.to_owned()).or_default();
+    place.advance(root);
+    place.listed()
+}
+
 pub fn append(root: &Path, name: &str, base: u64) {
     write(root, name, base, END);
+}
+
+pub fn append_gone(root: &Path, name: &str, base: u64, counts: &[u64]) {
+    let counts: Vec<String> = counts.iter().map(u64::to_string).collect();
+    let mark = format!("{GONE_MARK} {} {END}", counts.join(","));
+    write(root, name, base, &mark);
 }
 
 fn write(root: &Path, name: &str, base: u64, mark: &str) {
@@ -276,6 +415,63 @@ pub fn reads_by_its_rules(root: &Path) {
     assert_eq!(names(root), [SPOOL, "spool-2", "spool-4"]);
     assert_eq!(listed.near, ["spool-3", "spool-6", "spool-7"]);
     assert_eq!(listed.retired, [("spool-5".to_owned(), first + FLOOR)]);
+    append_gone(root, "spool-4", first + 3 * FLOOR, &[2, 1]);
+    let cut = fs::read_to_string(root.join(FILE)).expect("the list reads");
+    let cut = format!("{cut}\nspool-2 {first} {GONE_MARK} 7");
+    fs::write(root.join(FILE), cut).expect("the cut entry is laid");
+    let listed = read(root);
+    assert_eq!(names(root), [SPOOL, "spool-2"]);
+    assert_eq!(listed.counts.get("spool-4"), Some(&vec![2, 1]));
+    assert_eq!((listed.torn, listed.retired.len()), (2, 2));
+}
+
+fn drawn(state: &mut u64, below: u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*state >> 33) % below
+}
+
+pub fn place_reads_as_whole(root: &Path) {
+    let mut state = 12;
+    let mut place = Place::default();
+    let mut file = OpenOptions::new();
+    let mut file = file.create(true).append(true).open(root.join(FILE));
+    let file = file.as_mut().expect("the list opens");
+    for _ in 0..400 {
+        let name = format!("spool-{}", 2 + drawn(&mut state, 60));
+        let base = (1 + drawn(&mut state, 150)) * FLOOR + [0, 1, FLOOR - 1][drawn(&mut state, 3) as usize];
+        let line = match drawn(&mut state, 20) {
+            0..=11 => format!("\n{name} {base} {END}\n"),
+            12..=14 => format!("\n{name} {base} {GONE_MARK} {},0 {END}\n", base % 7),
+            15 | 16 => format!("\n{name} {base} {GONE_MARK}\n"),
+            17 => format!("\n{name} {base} {GONE_MARK} 3,x {END}\n"),
+            18 => format!("{name} {base}\n"),
+            _ => format!("\n{name} {base} {GONE_MARK} 4"),
+        };
+        file.write_all(line.as_bytes()).expect("the list takes a line");
+        place.advance(root);
+        let (kept, whole) = (place.listed(), read_whole(root));
+        let ends = line.ends_with('\n');
+        assert!(!ends || kept == whole, "{kept:?} against {whole:?}");
+    }
+    assert_eq!(place.anew, 0);
+    let kept = place.listed();
+    println!(
+        "400 lines drawn: kept={} near={} torn={} retired={}",
+        kept.kept.len(),
+        kept.near.len(),
+        kept.torn,
+        kept.retired.len()
+    );
+    let shorter = "\nspool-2 4194304 end\n";
+    fs::write(root.join(FILE), shorter).expect("a shorter list is laid");
+    place.advance(root);
+    assert_eq!((place.listed(), place.anew), (read_whole(root), 1));
+    let other = "\nspool-3 4194304 end\n";
+    fs::write(root.join(FILE), other).expect("a list of the same length is laid");
+    place.advance(root);
+    assert_eq!((place.listed(), place.anew), (read_whole(root), 2));
 }
 
 pub fn reads_many(root: &Path) {
@@ -286,5 +482,22 @@ pub fn reads_many(root: &Path) {
         let read = names(root);
         println!("a list of {count} entries reads in {:?}", began.elapsed());
         assert_eq!(read.len() as u64, count + 1);
+        let mut place = Place::default();
+        let began = std::time::Instant::now();
+        place.advance(root);
+        let first = began.elapsed();
+        append(root, "spool-0", (count + 2) * FLOOR);
+        let began = std::time::Instant::now();
+        place.advance(root);
+        let next = began.elapsed();
+        let began = std::time::Instant::now();
+        let kept = place.listed();
+        println!(
+            "a reader that keeps its place: {count} entries in {first:?}, one more entry in {next:?}, \
+             its {} names copied out in {:?}",
+            kept.kept.len(),
+            began.elapsed()
+        );
+        assert_eq!(kept, read_whole(root));
     }
 }

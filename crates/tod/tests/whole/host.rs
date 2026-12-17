@@ -510,6 +510,13 @@ fn step(
         {
             steps.tidy(records);
         }
+        let mut retire_rests = crate::retire::form().is_none();
+        if seeking
+            && !moved
+            && let Some(steps) = steps.as_deref_mut()
+        {
+            retire_rests = steps.retire(records);
+        }
         // The host checks `rested` after the carry so an unread copy appended during the pass keeps the
         // host stepping.
         let rested = !moved && steps.as_deref().is_none_or(|steps| steps.at_rest(records));
@@ -518,6 +525,7 @@ fn step(
             settled_at = Some(started.elapsed());
         }
         if settled_at.is_some()
+            && retire_rests
             && stay.is_none_or(|stay| started.elapsed() >= stay)
             && steps.as_deref_mut().is_none_or(|steps| steps.tidy(records))
         {
