@@ -46,6 +46,7 @@ pub const FEED: &str = "TOD_WHOLE_FEED";
 pub const STALE_MS: &str = "TOD_WHOLE_STALE_MS";
 pub const NAP_MS: &str = "TOD_WHOLE_NAP_MS";
 const NAP_HOST_MS: &str = "TOD_WHOLE_NAP_HOST_MS";
+pub const WAIT_MS: &str = "TOD_WHOLE_WAIT_MS";
 pub const KILL_NAME: &str = "TOD_WHOLE_KILL_NAME";
 pub const CAP: &str = "TOD_WHOLE_CAP";
 pub const REFUSE_SPEND: &str = "TOD_WHOLE_REFUSE_SPEND";

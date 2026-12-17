@@ -185,7 +185,14 @@ pub fn play(root: &Path) -> ! {
             .to_string()
             .parse()
             .expect("an id's text names an id of each type");
-        let far = Timestamp::from_millis(4_000_000_000_000);
+        let far = match crate::number(crate::WAIT_MS) {
+            Some(millis) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                let now = now.map_or(0, |since| since.as_millis() as u64);
+                Timestamp::from_millis(now + millis as u64)
+            }
+            None => Timestamp::from_millis(4_000_000_000_000),
+        };
         let request = WaitRequest::new(
             correlation,
             Trigger::CompletionEvent,

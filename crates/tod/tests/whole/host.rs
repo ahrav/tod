@@ -231,6 +231,10 @@ pub fn run(root: &Path) -> i32 {
         .env(ROOT, root)
         .env(GOALS, goals().to_string())
         .env(NAP_MS, std::env::var(NAP_MS).unwrap_or_default())
+        .env(
+            crate::WAIT_MS,
+            std::env::var(crate::WAIT_MS).unwrap_or_default(),
+        )
         .env(RETOOL, std::env::var(RETOOL).unwrap_or_default())
         .env(PLAN, plan);
     let runner = match descriptors::child_runner(launch) {
