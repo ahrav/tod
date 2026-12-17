@@ -9795,10 +9795,23 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
     }
 }
 
+const LOG_DENIED: &str = "the log refused its open";
+
+fn observed_log_denial(output: Option<&std::process::Output>) -> bool {
+    output.is_some_and(|output| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains(&format!("{LOG_DENIED}\n"))
+    })
+}
+
+#[test]
+fn a_missing_rerun_is_not_evidence_of_a_denied_log_open() {
+    assert!(!observed_log_denial(None));
+}
+
 #[test]
 fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
     use std::os::unix::fs::PermissionsExt;
-    const DENIED: &str = "the log refused its open";
     let rerun = std::env::var_os(UNPRIVILEGED).is_some();
     if rerun {
         println!("{STARTED}");
@@ -9842,7 +9855,7 @@ fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
         );
         case.remove();
         if rerun {
-            println!("{DENIED}");
+            println!("{LOG_DENIED}");
         }
         return;
     }
@@ -9851,16 +9864,12 @@ fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
         !rerun && privileged(),
         "the log's mode refuses its open to an unprivileged run"
     );
-    match unprivileged("tests::a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync") {
-        Some(output) => assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains(&format!("{DENIED}\n")),
-            "the unprivileged run meets the log's refusal: {output:?}"
-        ),
-        None => eprintln!(
-            "unexercised: this runner opens a log of mode 0, and no unprivileged run could start"
-        ),
-    }
+    let output =
+        unprivileged("tests::a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync");
+    assert!(
+        observed_log_denial(output.as_ref()),
+        "the unprivileged run must observe the denied log open: {output:?}"
+    );
 }
 
 #[test]

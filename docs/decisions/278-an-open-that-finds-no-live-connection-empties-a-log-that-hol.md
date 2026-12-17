@@ -15,8 +15,8 @@ open beside an idle handle. `create` runs no step: its layout's commit is synced
 be used, a first handle keeps the directory's lock exclusive for its life, and its open runs the step the same.
 
 The step reads the log's entry by its name with no link followed and refuses an entry that is no regular file
-or has a second hard link, at "find the spool's log as a regular file" with code 0, as the open's three earlier
-reads of that entry answer; this read is the last one ahead of the standard library's open, which follows a
+or has a second hard link, at "find the spool's log as a regular file" with code 0, as the three earlier calls
+to `sound` do. This is the last metadata read before the standard library's open, which follows a
 link. Where no entry stands at the step, the step refuses at the same step with code 0 where an entry stood ahead
 of the kept connection's first read or the open's check read the log with bytes, and otherwise, where a first
 handle's open found no entry ahead of that read, it ends with no statement, no lock of the engine and no sync, as
@@ -244,7 +244,9 @@ The landed sentences that this entry narrows, at commit `1ef15d9`, keep their by
   through the checked sync, and `adopt` turns the lock shared only once that sync has passed". It keeps the lock
   exclusive through the step as well, which stands between that sync and the turn.
 - `183-the-spool-s-open-refuses-a-log-or-an-index-with-a-second-har.md` 5 to 8, the three places at which `open`
-  reads the log's entry. A fourth stands in the step, with the same answer.
+  checks the entry's type and link count. The step makes the fourth such check, with the same answer. It is the
+  fifth metadata read of the log entry: the exclusive path also checks whether the entry stood before `kept`,
+  and the shared path checks for its presence in `joined`.
 - `161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md` 15: "Two checkpoints of the handle's own.",
   and 28 to 30: "The function that runs a call on the handle's connection drives the write, the reading and both
   checkpoints". There are three: an open whose check passed runs a truncating checkpoint beside a log that holds
