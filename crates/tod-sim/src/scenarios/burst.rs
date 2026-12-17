@@ -399,8 +399,7 @@ mod tests {
     fn the_probe_slot_of_a_stopped_burst_picks_the_unread_source_too() {
         let mut unread = 0;
         for seed in 0..64 {
-            let repeats = I5_PROFILE.words(seed).contains(&Word::Duplicate);
-            let plan = burst(&stream(I5, seed, Stream::Params), Shape::Stopped, repeats);
+            let plan = i5_plan(seed);
             unread += usize::from(plan.arrivals.iter().all(|planned| planned.source == 0));
             let run = report(I5, seed);
             assert!(run.failure.is_none(), "{:?}", run.failure_text());
@@ -654,22 +653,61 @@ mod tests {
         bool,
     );
 
-    fn nested_read_failure(seed: u64) -> (Report, Vec<Entry>) {
+    type ForcedRead = (crate::ports::SlotId, crate::ports::SlotId, usize);
+
+    fn i5_plan(seed: u64) -> crate::plan::BurstPlan {
+        let repeats = I5_PROFILE.words(seed).contains(&Word::Duplicate);
+        burst(&stream(I5, seed, Stream::Params), Shape::Stopped, repeats)
+    }
+
+    fn nested_read_failure(seed: u64) -> (Report, Vec<Entry>, Option<ForcedRead>) {
         nested_read_failure_under(seed, Oracle::On)
     }
 
-    fn nested_read_failure_under(seed: u64, oracle: Oracle) -> (Report, Vec<Entry>) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+    #[test]
+    fn nested_read_failure_preserves_the_registered_i5_workload() {
+        use crate::plan::{KIND_BATCH, KIND_ORIGINAL, KIND_PUSHES};
+
+        let workload = |run: Report| {
+            run.trace
+                .records()
+                .iter()
+                .copied()
+                .take_while(|record| (KIND_PUSHES..=KIND_BATCH).contains(&record.kind))
+                .collect::<Vec<_>>()
+        };
+        let bound = crate::faults::COHORTS.len() as u64;
+        let mut seeds =
+            crate::search::with_words(&[Word::Reorder, Word::Duplicate], bound).peekable();
+        assert!(seeds.peek().is_some());
+        for seed in seeds {
+            let expected = workload(report(I5, seed));
+            assert!(expected.iter().any(|record| record.kind == KIND_ORIGINAL));
+            assert_eq!(
+                workload(nested_read_failure(seed).0),
+                expected,
+                "seed {seed}"
+            );
+        }
+    }
+
+    fn nested_read_failure_under(
+        seed: u64,
+        oracle: Oracle,
+    ) -> (Report, Vec<Entry>, Option<ForcedRead>) {
+        use std::sync::{Arc, Mutex, OnceLock};
 
         use crate::engine::{Hooks, execute};
         use crate::ports::{Call, Grant, Keys, Method, SlotId, hold};
         use crate::roles::intake::cursor;
 
-        let plan = burst(&stream(I5, seed, Stream::Params), Shape::Stopped, false);
+        let plan = i5_plan(seed);
         let reading: Arc<Mutex<Option<(SlotId, Keys)>>> = Arc::default();
         let left = Arc::clone(&reading);
-        let failed = AtomicBool::new(false);
+        let forced = Arc::new(OnceLock::new());
+        let failed = Arc::clone(&forced);
+        let log: Arc<Mutex<Vec<Entry>>> = Arc::default();
+        let before = Arc::clone(&log);
         let mut hooks = Hooks::default();
         hooks.forced = Some(Box::new(move |slot, call: &Call| {
             if call.method != Method::Read {
@@ -677,10 +715,14 @@ mod tests {
             }
             let mut outer = hold(&reading, "the read in flight");
             match &*outer {
-                Some((first, keys)) => {
-                    let nested = *first != slot && *keys == call.keys;
-                    (nested && !failed.swap(true, Ordering::Relaxed)).then_some(Grant::FailBefore)
+                Some((first, keys)) if *first != slot && *keys == call.keys => {
+                    let at = hold(&before, "the log").len();
+                    failed
+                        .set((*first, slot, at))
+                        .is_ok()
+                        .then_some(Grant::FailBefore)
                 }
+                Some(_) => None,
                 None => {
                     *outer = Some((slot, call.keys.clone()));
                     None
@@ -695,7 +737,6 @@ mod tests {
         }));
         let cell = Arc::new(Mutex::new(std::sync::Weak::new()));
         hooks.run = Some(Arc::clone(&cell));
-        let log: Arc<Mutex<Vec<Entry>>> = Arc::default();
         let sink = Arc::clone(&log);
         hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, stack| {
             let run = hold(&cell, "the run's handle").upgrade();
@@ -710,7 +751,7 @@ mod tests {
         }));
         let (report, _) = execute(super::scenario(plan, I5_PROFILE), I5, seed, oracle, hooks);
         let log = std::mem::take(&mut *hold(&log, "the log"));
-        (report, log)
+        (report, log, forced.get().copied())
     }
 
     #[test]
@@ -721,7 +762,7 @@ mod tests {
         use crate::ports::{Method, Outcome};
         use crate::roles::intake::PROBE_FAILURE_STORED;
 
-        let (report, log) = nested_read_failure(561);
+        let (report, log, _) = nested_read_failure(561);
         assert!(report.failure.is_none(), "{:?}", report.failure_text());
         let count = |name| report.witnesses.get(name).copied().unwrap_or(0);
         assert_eq!(count(FAILED_SOURCE_READ), 1, "{}", report.line());
@@ -781,12 +822,20 @@ mod tests {
         use crate::roles::intake::PROBE_FAILURE_STORED;
 
         const SEARCH_BOUND: u64 = 4096;
-        let retry_of = |report: &Report, log: &[Entry]| {
+        let retry_of = |report: &Report, log: &[Entry], forced: Option<ForcedRead>| {
             let stored = log.iter().position(|entry| entry.4)?;
             let (nested, method, outcome, stack, _) = &log[stored];
             let [outer, top] = stack.as_slice() else {
                 return None;
             };
+            let (reading, failed, at) = forced?;
+            let resumed = log.get(stored + 1)?;
+            if (reading, failed) != (*outer, *nested)
+                || log.get(at..=stored)?.iter().any(|entry| entry.3 != *stack)
+                || (resumed.0, resumed.1, &resumed.2) != (*outer, Method::Read, &Outcome::Done)
+            {
+                return None;
+            }
             let mut commits = (stored + 1..log.len())
                 .filter(|at| log[*at].0 == *outer && log[*at].1 == Method::Commit);
             let conflict = commits.next()?;
@@ -808,8 +857,8 @@ mod tests {
             reached.then_some(cleared)
         };
         let nested_failure = |seed: u64| {
-            let (report, log) = nested_read_failure_under(seed, Oracle::Off);
-            retry_of(&report, &log).map(|_| ())
+            let (report, log, forced) = nested_read_failure_under(seed, Oracle::Off);
+            retry_of(&report, &log, forced).map(|_| ())
         };
         let premise = "one failed source read, whose failure record a pump's nested step stores inside \
                        the other pump's read, the outer intake's commit behind it refused by a conflict \
@@ -817,13 +866,13 @@ mod tests {
                        slot's call up to that commit";
         let nests = crate::search::with_words(&[Word::Reorder], SEARCH_BOUND);
         let (seed, ()) = crate::search::first_seed(nests, premise, nested_failure);
-        let (report, log) = nested_read_failure(seed);
+        let (report, log, forced) = nested_read_failure(seed);
         assert!(
             report.failure.is_none(),
             "seed {seed}: {:?}",
             report.failure_text()
         );
-        let cleared = retry_of(&report, &log).expect(premise);
+        let cleared = retry_of(&report, &log, forced).expect(premise);
         assert_eq!(
             (&log[cleared].2, log[cleared].4),
             (&Outcome::Done, false),
@@ -835,6 +884,18 @@ mod tests {
             0,
             "seed {seed}: no probe judged the stored failure: {}",
             report.line()
+        );
+        let stored = log.iter().position(|entry| entry.4).unwrap();
+        let conflict = (stored + 1..log.len())
+            .find(|at| log[*at].1 == Method::Commit)
+            .unwrap();
+        assert_eq!(retry_of(&report, &log, None), None, "drawn read failure");
+        let mut during_commit = log;
+        during_commit.drain(stored + 1..conflict);
+        assert_eq!(
+            retry_of(&report, &during_commit, forced),
+            None,
+            "nested during commit"
         );
     }
 

@@ -19,8 +19,8 @@ counts its conclusion asserts again, and the twin of the lost registration reply
 for the registration rule's count and ends its search at a failing one, passing over no failing run. The twin of the shared operation's row asks beside its published premise that slot 1 puts no operation behind slot 0's first commit inside the request, since the first nested step alone left it red under three changes of one port call.
 
 **Failed-seed lines.** A failed-seed line whose defect a premise can state is guarded by a searched test, and the
-line stays in `sim/seeds.txt` as the record of what failed and at which seed; the seed run keeps replaying it. A
-later ticket that adds such a line adds its searched test in the same change.
+line stays in `sim/seeds.txt`. The seed command runs the binary's registered cases at that seed. When the line names
+a unit test, that test replays the failure. A later ticket that adds such a line adds its searched test in the same change.
 
 **A miss.** A search that finds no seed fails with the count of seeds tried and the premise's text. Its reader reads
 the change that brought it against the premise, in this order. First, the change broke what a condition of the

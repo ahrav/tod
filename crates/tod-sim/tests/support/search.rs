@@ -59,15 +59,7 @@ fn first_seed_on<T: Send>(
             let Some(ended) = called.transpose() else {
                 continue;
             };
-            let lost = record(
-                &mut found.lock().unwrap_or_else(PoisonError::into_inner),
-                at,
-                ended,
-            );
-            earliest.fetch_min(at, Ordering::Relaxed);
-            if let Some(Err(payload)) = lost {
-                std::mem::forget(payload);
-            }
+            record_result(&found, &earliest, at, ended);
         }
     };
     std::thread::scope(|scope| {
@@ -118,6 +110,30 @@ fn record<T>(found: &mut Option<(usize, T)>, at: usize, ended: T) -> Option<T> {
     }
 }
 
+fn record_result<T>(
+    found: &Mutex<Option<(usize, std::thread::Result<T>)>>,
+    earliest: &AtomicUsize,
+    at: usize,
+    ended: std::thread::Result<T>,
+) {
+    let lost = record(
+        &mut found.lock().unwrap_or_else(PoisonError::into_inner),
+        at,
+        ended,
+    );
+    earliest.fetch_min(at, Ordering::Relaxed);
+    match lost {
+        Some(Ok(value)) if std::mem::needs_drop::<T>() => {
+            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(value))) {
+                // The payload's own destructor can panic too.
+                std::mem::forget(payload);
+            }
+        }
+        Some(Err(payload)) => std::mem::forget(payload),
+        _ => {}
+    }
+}
+
 /// An empty `words` slice selects every seed in `0..bound`.
 pub(crate) fn with_words(words: &[Word], bound: u64) -> impl Iterator<Item = u64> + '_ {
     (0..bound).filter(move |seed| {
@@ -128,11 +144,12 @@ pub(crate) fn with_words(words: &[Word], bound: u64) -> impl Iterator<Item = u64
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
 
     use tod_sim::report::Word;
 
-    use super::{first_seed, first_seed_on, found_line, host, record, with_words};
+    use super::{first_seed, first_seed_on, found_line, host, record, record_result, with_words};
 
     fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
         let text = payload.downcast_ref::<String>().map(String::as_str);
@@ -144,6 +161,37 @@ mod tests {
         let mut calls = calls.into_inner().unwrap_or_else(PoisonError::into_inner);
         calls.sort_unstable();
         calls
+    }
+
+    #[test]
+    fn discarded_success_cannot_replace_the_earliest_winner_with_a_drop_panic() {
+        struct Value<'a>(Option<&'a AtomicUsize>);
+
+        impl Drop for Value<'_> {
+            fn drop(&mut self) {
+                if let Some(drops) = self.0 {
+                    drops.fetch_add(1, Ordering::Relaxed);
+                    panic!("discarded success");
+                }
+            }
+        }
+
+        let drops = AtomicUsize::new(0);
+        let found = Mutex::new(None);
+        let earliest = AtomicUsize::new(usize::MAX);
+        for at in [7, 3, 5] {
+            record_result(
+                &found,
+                &earliest,
+                at,
+                Ok(Value((at != 3).then_some(&drops))),
+            );
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            found.into_inner().unwrap(),
+            Some((3, Ok(Value(None))))
+        ));
     }
 
     #[test]
