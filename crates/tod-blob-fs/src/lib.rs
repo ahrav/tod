@@ -134,8 +134,11 @@
 //! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
+//! At a log of `LOG_BOUND` bytes or more, `Pass::Held` and engine errors of class `ErrorClass::Busy` from the put's `TRUNCATE` checkpoint return `PortErrorKind::Unavailable` and leave the handle usable.
+//! `failed` quarantines the handle with `PortErrorKind::Unavailable` for all other engine errors of that checkpoint.
 //! When `copied` returns an error, `failed` quarantines the handle with `PortErrorKind::OutcomeUnknown` and
 //! attempts to enable `NO_CHECKPOINT_ON_CLOSE` on the compartment's connection.
+//! `copy` runs behind a `COMMIT` that succeeded, so the put that returns `PortErrorKind::OutcomeUnknown` for an error in `copied` has stored its payload.
 //!
 //! # The root's namespace
 //!
