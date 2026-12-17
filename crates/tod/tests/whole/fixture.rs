@@ -18,7 +18,10 @@ use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::system_clock;
 
 use crate::standins::{FileCompute, FileSandbox, billed};
-use crate::{DESTINATION_FILE, Plan, SPOOL, STORES, destination, fed, goals, plan, source};
+use crate::{
+    DESTINATION_FILE, Plan, SPOOL, STORES, destination, fed, goals, plan, source, source_of,
+    sources,
+};
 
 fn goal_key(goal: usize) -> DeliveryKey {
     DeliveryKey::new(&format!("goal-{goal}")).expect("a delivery key")
@@ -70,10 +73,11 @@ pub fn create(root: &Path) {
     let budget = Budget::capped_at(Cost::from_billionths(cap));
     let scope_row = Scope::new(scope, authority, budget, compartment, now);
     let stale_after = crate::number(crate::STALE_MS).map_or(3_600_000, |millis| millis as u64);
-    let cursor = SourceCursor::new(source(), stale_after, scope, compartment, now);
-    let setup = Transaction::new()
-        .put(Record::Scope(scope_row), Expect::Absent)
-        .put(Record::SourceCursor(cursor), Expect::Absent);
+    let mut setup = Transaction::new().put(Record::Scope(scope_row), Expect::Absent);
+    for source in sources() {
+        let cursor = SourceCursor::new(source, stale_after, scope, compartment, now);
+        setup = setup.put(Record::SourceCursor(cursor), Expect::Absent);
+    }
     made.records.commit(setup).expect("the fixture's rows");
     let spool = IntakeSpool::create(&root.join(SPOOL), system_clock()).expect("the spool is made");
     if let Some(near) = crate::number(crate::replace::NEAR) {
@@ -90,7 +94,7 @@ pub fn create(root: &Path) {
     }
     for goal in 1..=goals() - fed() {
         spool
-            .append(&source(), &goal_arrival(goal))
+            .append(&source_of(goal), &goal_arrival(goal))
             .expect("the delivery is spooled");
     }
     let file = File::create_new(root.join(DESTINATION_FILE)).expect("the destination file");
@@ -135,23 +139,30 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut events, mut handled, mut bound) = (0, 0, 0);
     let (mut operations, mut confirmed, mut receipts) = (0, 0, 0);
     let (mut waits_total, mut open, mut traces) = (0, 0, 0);
-    let (mut cursor_at, mut failure) = (Position::START, false);
+    let (mut cursors, mut failure) = (std::collections::BTreeMap::new(), false);
     let (mut event_blob, mut operation_blob) = (true, true);
-    let (mut held, mut ids, mut pushed, mut owners) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut held, mut ids, mut owners) = (Vec::new(), Vec::new(), Vec::new());
     let (mut spends, mut holds, mut settled, mut reserved) = (0, 0, 0_u64, 0_u64);
     let (mut labels, mut traced, mut faulted) = (std::collections::BTreeMap::new(), 0_u64, 0_u64);
     let (mut wait_ids, mut wait_lines) = (Vec::new(), Vec::new());
     let now = store.now().map_or(0, |now| now.as_millis());
-    let fed_goals: Vec<usize> = if replacing {
-        let laid = 1..=goals() - fed();
-        laid.chain(crate::replace::fed_order(root)).collect()
+    let all = sources();
+    let mut logs: Vec<Vec<DeliveryKey>> = vec![Vec::new(); all.len()];
+    let laid = 1..=goals() - fed();
+    let pushed = &mut logs[0];
+    if replacing {
+        pushed.extend(laid.map(goal_key));
     } else {
-        (1..=goals()).collect()
-    };
-    for goal in fed_goals {
-        pushed.push(goal_key(goal));
+        pushed.extend((1..=goals()).map(goal_key));
     }
+    if replacing {
+        for (feeder, log) in logs.iter_mut().enumerate() {
+            let fed_goals = crate::replace::fed_order(root, feeder);
+            log.extend(fed_goals.into_iter().map(goal_key));
+        }
+    }
+    let (first, others) = logs.split_first_mut().expect("a source");
+    let pushed = first;
     for row in &rows {
         match row.record() {
             Record::Task(task) => {
@@ -203,8 +214,8 @@ pub fn report(root: &Path) -> Vec<String> {
                     .sum::<u64>();
             }
             Record::SourceCursor(cursor) => {
-                cursor_at = cursor.position;
-                failure = cursor.last_failure.is_some();
+                cursors.insert(cursor.source.clone(), cursor.position);
+                failure |= cursor.last_failure.is_some();
             }
             Record::TraceEntry(entry) => {
                 traces += 1;
@@ -228,11 +239,15 @@ pub fn report(root: &Path) -> Vec<String> {
             }
         }
     }
-    let facts = match crate::replace::facts(root, cursor_at) {
+    let at_cursor = |source: &tod_core::records::SourceId| {
+        let at = cursors.get(source).copied();
+        at.unwrap_or(Position::START)
+    };
+    let facts = match crate::replace::facts(root, &source(), at_cursor(&source())) {
         Ok(facts) => facts,
         Err(line) => return vec![line],
     };
-    let unread = facts.unread;
+    let mut unread = facts.unread.map_err(|error| format!("{error:?}"));
     let text = fs::read_to_string(root.join(DESTINATION_FILE)).expect("the destination file");
     let whole = text.is_empty() || text.ends_with('\n');
     let (mut writes, mut unowned) = (Vec::new(), 0);
@@ -254,10 +269,28 @@ pub fn report(root: &Path) -> Vec<String> {
     for _ in pushed.len()..appended {
         pushed.extend(repeated.clone());
     }
-    let log = SourceLog::new(source(), pushed, stored, facts.acked);
+    let log = SourceLog::new(source(), pushed.clone(), stored, facts.acked);
+    let mut source_logs = vec![log];
+    let (mut appended, mut drained, mut notes) = (appended, facts.drained, vec![facts.note]);
+    for (source, keys) in all.iter().skip(1).zip(others.iter()) {
+        let facts = match crate::replace::facts(root, source, at_cursor(source)) {
+            Ok(facts) => facts,
+            Err(line) => return vec![line],
+        };
+        appended += facts.appended;
+        drained &= facts.drained;
+        unread = match (unread, facts.unread) {
+            (Ok(total), Ok(more)) => Ok(total + more),
+            (Err(error), _) => Err(error),
+            (_, Err(error)) => Err(format!("{error:?}")),
+        };
+        notes.push(facts.note);
+        let log = SourceLog::new(source.clone(), keys.clone(), facts.stored, facts.acked);
+        source_logs.push(log);
+    }
     let at = store.now().expect("the store's clock reads");
     let destinations = [DestinationLog::new(destination(), writes, sends)];
-    let snapshot = Snapshot::new(at, rows, [log], destinations);
+    let snapshot = Snapshot::new(at, rows, source_logs, destinations);
     let planned = (1..=goals()).map(|goal| {
         let key = goal_key(goal);
         let owner = owners.iter().find(|(held, _)| *held == key);
@@ -273,11 +306,10 @@ pub fn report(root: &Path) -> Vec<String> {
             | (Plan::Wait, Some(correlation), _) => RowKind::Wait(correlation),
             _ => RowKind::Effect(destination()),
         };
-        let row = Row::new(DeliveryId::new(source(), key), kind);
+        let row = Row::new(DeliveryId::new(source_of(goal), key), kind);
         PlannedTask::new(vec![row], cancelled > 0)
     });
     let expected = ExpectedWork::new(planned.collect());
-    let drained = facts.drained;
     let mut lines = vec![
         format!("tasks total={tasks} done={done} cancelled={cancelled}"),
         format!("events total={events} handled={handled} bound={bound}"),
@@ -294,8 +326,8 @@ pub fn report(root: &Path) -> Vec<String> {
         ),
         format!("~ tokens={tokens:?} traces={traces} appended={appended}"),
         format!("~ tasks={}", ids.join(",")),
-        facts.note,
     ];
+    lines.extend(notes);
     let mut judged = 9;
     if plan().models() {
         let (calls, bill) = billed(root);

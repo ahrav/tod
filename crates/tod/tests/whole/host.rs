@@ -145,7 +145,7 @@ fn produce(
             let arrival = Arrival::new(key, kind.clone(), vec![], b"answer".to_vec())
                 .with_correlation_id(correlation);
             let appended = match &mut pointed {
-                Some(producer) => producer.append(&arrival).map(|_| ()),
+                Some(producer) => producer.append(&source(), &arrival).map(|_| ()),
                 None => spool.append(&source(), &arrival).map(|_| ()),
             };
             if appended.is_err() {
@@ -303,7 +303,12 @@ pub fn run(root: &Path) -> i32 {
                 sites: Arc::clone(&sites),
             });
         }
-        let built = Worker::new(ports, Arc::clone(&runner), vec![source()], limits);
+        let taken = if std::env::var_os(crate::replace::NAMED_KERNEL).is_some() {
+            crate::replace::named()
+        } else {
+            crate::sources()
+        };
+        let built = Worker::new(ports, Arc::clone(&runner), taken, limits);
         let worker = built.map_err(|error| error.to_string())?;
         let worker = worker.with_model(policy.clone(), Cost::from_billionths(0));
         let worker = if std::env::var_os(SUBMIT_AGAIN).is_some() {
@@ -396,6 +401,7 @@ fn step(
     let rest = Duration::from_millis(number(IDLE_MS).unwrap_or(2));
     let quiet = number(QUIET_MS).map_or(rest, Duration::from_millis);
     let stay = number(STAY_MS).map(Duration::from_millis);
+    let tidies = std::env::var(crate::replace::TIDY).is_ok_and(|rule| rule == "always");
     let mut settled_at = None;
     loop {
         let began = Instant::now();
@@ -447,6 +453,12 @@ fn step(
             steps.sites().pass("replace.move:after");
         }
         let rested = !moved && steps.as_deref().is_none_or(|steps| steps.at_rest(records));
+        if tidies
+            && seeking
+            && let Some(steps) = steps.as_deref_mut()
+        {
+            steps.tidy();
+        }
         if settled_at.is_none() && seeking && rested && settled(root, records, spool) {
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             settled_at = Some(started.elapsed());

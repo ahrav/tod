@@ -25,7 +25,7 @@ use tod_intake_spool::{IntakeSpool, OpenError};
 use tod_store_sqlite::system_clock;
 
 use crate::sites::Sites;
-use crate::{Cut, HostEnd, SITE_LOG, SPOOL, Shape, source};
+use crate::{Cut, HostEnd, SITE_LOG, SPOOL, Shape, source, sources};
 
 /// The host replaces the newest spool when its append count for the source reaches `TOD_WHOLE_REPLACE`.
 pub const REPLACE: &str = "TOD_WHOLE_REPLACE";
@@ -51,11 +51,30 @@ pub const POINT: &str = "TOD_WHOLE_POINT";
 /// 300 where unset.
 const GAP_MS: &str = "TOD_WHOLE_GAP_MS";
 const PAIR: &str = "TOD_WHOLE_PAIR";
+/// The steps name all root sources when `TOD_WHOLE_NAMED` is unset. A value of zero selects the first source;
+/// a positive value selects up to that many sources in order.
+pub const NAMED: &str = "TOD_WHOLE_NAMED";
+const NAMED_LATER: &str = "TOD_WHOLE_NAMED_LATER";
+const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
+const FEEDER: &str = "TOD_WHOLE_FEEDER";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const TIDY_EVERY: Duration = Duration::from_secs(3);
 const POINTER: &str = "spool.at";
 const LOCK: &str = "spool.lock";
+pub const GATE: &str = "TOD_WHOLE_GATE";
+const GATE_FILE: &str = "spool.gate";
+pub const TIDY: &str = "TOD_WHOLE_TIDY";
+pub const NAMED_KERNEL: &str = "TOD_WHOLE_NAMED_KERNEL";
 pub const FEED_LOG: &str = "feed.log";
+const FEED_LOGS: [&str; 2] = [FEED_LOG, "feed-b.log"];
+
+pub fn named() -> Vec<SourceId> {
+    let mut all = sources();
+    if let Some(count) = crate::number(NAMED) {
+        all.truncate(count.max(1));
+    }
+    all
+}
 
 pub fn after() -> Option<u64> {
     std::env::var(REPLACE)
@@ -74,7 +93,7 @@ pub fn chain(root: &Path) -> Vec<String> {
     }
 }
 
-fn lock_file(root: &Path) -> File {
+pub fn lock_file(root: &Path) -> File {
     let opened = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -83,7 +102,17 @@ fn lock_file(root: &Path) -> File {
     opened.expect("the producers' lock file opens")
 }
 
-fn write_chain(root: &Path, names: &[String]) {
+pub fn gate_file(root: &Path) -> Option<File> {
+    std::env::var_os(GATE)?;
+    let opened = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(GATE_FILE));
+    Some(opened.expect("the gate file opens"))
+}
+
+pub fn write_chain(root: &Path, names: &[String]) {
     let beside = root.join(format!("{POINTER}.tmp"));
     let mut file = File::create(&beside).expect("the new list's file");
     for name in names {
@@ -96,37 +125,47 @@ fn write_chain(root: &Path, names: &[String]) {
 }
 
 fn drained(spool: &IntakeSpool) -> bool {
-    let (acked, last) = (spool.acked(&source()), spool.last(&source()));
-    matches!((acked, last), (Ok(acked), Ok(last)) if acked == last)
+    named().iter().all(|source| {
+        let (acked, last) = (spool.acked(source), spool.last(source));
+        matches!((acked, last), (Ok(acked), Ok(last)) if acked == last)
+    })
 }
 
 fn passed(spool: &IntakeSpool, records: &dyn RecordStore) -> bool {
-    let (cursor, last) = (cursor_at(records), spool.last(&source()));
-    matches!((cursor, last), (Some(cursor), Ok(last)) if cursor.get() >= last.get())
+    named().iter().all(|source| {
+        let (cursor, last) = (cursor_at(records, source), spool.last(source));
+        matches!((cursor, last), (Some(cursor), Ok(last)) if cursor.get() >= last.get())
+    })
 }
 
 fn acknowledge_whole(name: &str, spool: &IntakeSpool) {
-    if drained(spool) {
-        return;
-    }
-    let answer = spool
-        .last(&source())
-        .and_then(|last| spool.ack(&source(), last));
-    if let Err(error) = answer {
-        eprintln!(
-            "host: the passed spool {name} keeps its deliveries: {}",
-            error.detail()
-        );
+    for source in named() {
+        let answer = spool
+            .last(&source)
+            .and_then(|last| spool.ack(&source, last));
+        if let Err(error) = answer {
+            eprintln!(
+                "host: the passed spool {name} keeps its deliveries of {}: {}",
+                source.as_str(),
+                error.detail()
+            );
+        }
     }
 }
 
 fn appended(spool: &IntakeSpool) -> Option<u64> {
-    let left = spool.left(&source()).ok()?;
-    Some((1_u64 << 20).saturating_sub(left))
+    let counts = named().into_iter().map(|source| {
+        let left = spool.left(&source).ok()?;
+        Some((1_u64 << 20).saturating_sub(left))
+    });
+    counts.collect::<Option<Vec<u64>>>()?.into_iter().max()
 }
 
-fn cursor_at(records: &dyn RecordStore) -> Option<Position> {
-    let row = records.get(&Key::SourceCursor(source())).ok().flatten()?;
+fn cursor_at(records: &dyn RecordStore, source: &SourceId) -> Option<Position> {
+    let row = records
+        .get(&Key::SourceCursor(source.clone()))
+        .ok()
+        .flatten()?;
     match row.record() {
         Record::SourceCursor(cursor) => Some(cursor.position),
         _ => None,
@@ -136,6 +175,7 @@ fn cursor_at(records: &dyn RecordStore) -> Option<Position> {
 pub struct Producer {
     root: PathBuf,
     lock: File,
+    gate: Option<File>,
     at: Option<(String, IntakeSpool)>,
     stale: bool,
     unlocked: Option<Duration>,
@@ -146,6 +186,7 @@ impl Producer {
         Self {
             root: root.to_owned(),
             lock: lock_file(root),
+            gate: gate_file(root),
             at: None,
             stale: std::env::var_os(FEED_STALE).is_some(),
             unlocked: crate::number(FEED_UNLOCKED)
@@ -153,13 +194,21 @@ impl Producer {
         }
     }
 
-    pub fn append(&mut self, arrival: &Arrival) -> Result<(String, Position), PortError> {
+    pub fn append(
+        &mut self,
+        source: &SourceId,
+        arrival: &Arrival,
+    ) -> Result<(String, Position), PortError> {
+        if let Some(gate) = &self.gate {
+            gate.lock_shared().expect("the producer passes the gate");
+            gate.unlock().expect("the producer frees the gate");
+        }
         if self.unlocked.is_none() {
             self.lock
                 .lock_shared()
                 .expect("the producer shares the lock");
         }
-        let answer = self.append_locked(arrival);
+        let answer = self.append_locked(source, arrival);
         if self.unlocked.is_none() {
             self.lock.unlock().expect("the producer frees the lock");
         }
@@ -169,7 +218,11 @@ impl Producer {
         answer
     }
 
-    fn append_locked(&mut self, arrival: &Arrival) -> Result<(String, Position), PortError> {
+    fn append_locked(
+        &mut self,
+        source: &SourceId,
+        arrival: &Arrival,
+    ) -> Result<(String, Position), PortError> {
         let kept = self.at.as_ref().map(|(name, _)| name.clone());
         let newest = match kept {
             Some(name) if self.stale => name,
@@ -186,19 +239,25 @@ impl Producer {
         if let Some(delay) = self.unlocked {
             std::thread::sleep(delay);
         }
-        let at = spool.append(&source(), arrival)?;
+        let at = spool.append(source, arrival)?;
         Ok((newest, at))
     }
 }
 
 pub fn feed(root: &Path) {
-    let pace = Duration::from_millis(crate::number(FEED_MS).unwrap_or(40) as u64);
+    let feeder = crate::number(FEEDER).unwrap_or(0);
+    let mine = sources().swap_remove(feeder);
+    let pace = match crate::number(FEED_B_MS) {
+        Some(millis) if feeder > 0 => millis,
+        _ => crate::number(FEED_MS).unwrap_or(40),
+    };
+    let pace = Duration::from_millis(pace as u64);
     let twice = std::env::var_os(FEED_TWICE).is_some();
     let mut producer = Producer::new(root);
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(root.join(FEED_LOG))
+        .open(root.join(FEED_LOGS[feeder]))
         .expect("the feeder's log opens");
     let limit = Duration::from_millis(crate::number(crate::LIMIT_MS).unwrap_or(150_000) as u64);
     let started = Instant::now();
@@ -208,7 +267,7 @@ pub fn feed(root: &Path) {
                 eprintln!("feed: goal {goal} stays unappended at the limit");
                 std::process::exit(1);
             }
-            match producer.append(&crate::fixture::goal_arrival(goal)) {
+            match producer.append(&mine, &crate::fixture::goal_arrival(goal)) {
                 Ok((name, at)) => {
                     writeln!(log, "{name} {} {goal}", at.get())
                         .expect("the feeder's log takes a line");
@@ -223,6 +282,9 @@ pub fn feed(root: &Path) {
     };
     let mut last: Option<(String, usize)> = None;
     for goal in crate::goals() - crate::fed() + 1..=crate::goals() {
+        if crate::source_of(goal) != mine {
+            continue;
+        }
         let name = push(&mut producer, goal);
         if let Some((before, earlier)) = &last
             && twice
@@ -353,6 +415,10 @@ impl Steps {
             }
         };
         self.sites.pass("replace.point:before");
+        let gate = gate_file(&self.root);
+        if let Some(gate) = &gate {
+            gate.lock().expect("the host shuts the gate");
+        }
         let lock = lock_file(&self.root);
         let waited = Instant::now();
         while lock.try_lock().is_err() {
@@ -402,12 +468,15 @@ impl Steps {
 
     pub fn at_rest(&self, records: &dyn RecordStore) -> bool {
         let newest = self.handles.last().expect("a handle of the newest spool");
-        let last = newest.last(&source()).ok();
+        let read = |source: &SourceId| {
+            let last = newest.last(source).ok();
+            last.is_some()
+                && cursor_at(records, source) == last
+                && newest.acked(source).ok() == last
+        };
         self.kernel + 1 == self.names.len()
             && appended(newest).is_some_and(|count| count < self.after)
-            && last.is_some()
-            && cursor_at(records) == last
-            && newest.acked(&source()).ok() == last
+            && named().iter().all(read)
     }
 }
 
@@ -427,9 +496,9 @@ fn listed(names: &[String], name: &str) -> usize {
 
 /// `fed_order` returns the goal numbers of `feed.log` sorted by the spool's place in `spool.at` and the
 /// append's position.
-pub fn fed_order(root: &Path) -> Vec<usize> {
+pub fn fed_order(root: &Path, feeder: usize) -> Vec<usize> {
     let names = chain(root);
-    let text = fs::read_to_string(root.join(FEED_LOG)).unwrap_or_default();
+    let text = fs::read_to_string(root.join(FEED_LOGS[feeder])).unwrap_or_default();
     let mut appends = Vec::new();
     for line in text.lines() {
         let mut fields = line.split(' ');
@@ -444,7 +513,7 @@ pub fn fed_order(root: &Path) -> Vec<usize> {
     appends.into_iter().map(|(_, _, goal)| goal).collect()
 }
 
-pub fn facts(root: &Path, cursor: Position) -> Result<Facts, String> {
+pub fn facts(root: &Path, source: &SourceId, cursor: Position) -> Result<Facts, String> {
     let names = chain(root);
     let unfed = SourceId::new("whole-unfed").expect("a source name");
     let mut spools = Vec::new();
@@ -453,13 +522,15 @@ pub fn facts(root: &Path, cursor: Position) -> Result<Facts, String> {
         let spool = opened.map_err(|error| format!("spool refused={error:?} at {name}"))?;
         let base = spool.acked(&unfed).expect("the spool's base reads").get();
         let planted = match crate::number(NEAR) {
-            Some(near) if spools.is_empty() => (1_u64 << 20) - near as u64,
+            Some(near) if spools.is_empty() && *source == crate::source() => {
+                (1_u64 << 20) - near as u64
+            }
             _ => 0,
         };
         let base = base + planted;
-        let acked = spool.acked(&source()).expect("the acknowledged position");
-        let last = spool.last(&source()).expect("the last position").get();
-        let read = spool.read(&source(), Position::START, 64);
+        let acked = spool.acked(source).expect("the acknowledged position");
+        let last = spool.last(source).expect("the last position").get();
+        let read = spool.read(source, Position::START, 64);
         let unread = read.map(|batch| batch.arrivals().len());
         spools.push((base, acked.get(), last, unread));
     }
@@ -493,8 +564,13 @@ pub fn facts(root: &Path, cursor: Position) -> Result<Facts, String> {
         unused.push(held);
     }
     unused.sort();
+    let of = if *source == crate::source() {
+        String::new()
+    } else {
+        format!(" of {}", source.as_str())
+    };
     let note = format!(
-        "~ spools acked/appended={behind:?} kernel={} unused={unused:?}",
+        "~ spools{of} acked/appended={behind:?} kernel={} unused={unused:?}",
         names[kernel]
     );
     Ok(Facts {
@@ -548,7 +624,8 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let root = crate::scratch(run, name, shape);
     let halt = crate::number(crate::halt::HALT_MS);
     let halt = halt.map(|millis| Duration::from_millis(millis as u64));
-    let later = halt.is_some() && std::env::var_os(crate::halt::HALT_LATER).is_some();
+    let later = (halt.is_some() && std::env::var_os(crate::halt::HALT_LATER).is_some())
+        || std::env::var_os(NAMED_LATER).is_some();
     let first = [Cut::Named("replace.point:after")];
     let planned: Vec<&Cut> = match halt {
         Some(_) => first.iter().chain(cuts).collect(),
@@ -560,6 +637,12 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         .stdout(Stdio::null())
         .spawn()
         .expect("the feeder starts");
+    let second = (sources().len() > 1).then(|| {
+        let err = File::create(root.join("feed-b.err")).expect("the second feeder's log");
+        let mut command = crate::role(&root, "feed", shape);
+        command.env(FEEDER, "1").stderr(err).stdout(Stdio::null());
+        command.spawn().expect("the second feeder starts")
+    });
     let gap = Duration::from_millis(crate::number(GAP_MS).unwrap_or(300) as u64);
     let pair = std::env::var_os(PAIR).is_some();
     let (mut hosts, mut killed_at) = (Vec::<HostEnd>::new(), Vec::new());
@@ -613,6 +696,13 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         halted = reader.map(|reader| reader.join().expect("the reader's thread ends"));
     });
     let fed = feeder.wait().expect("the feeder is collected");
+    let fed = match second {
+        Some(mut second) => {
+            let also = second.wait().expect("the second feeder is collected");
+            fed.success() && also.success()
+        }
+        None => fed.success(),
+    };
     let mut stranded = None;
     if later {
         let before = crate::report(&root, shape);
@@ -635,7 +725,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     if hosts.last().is_none_or(|end| end.signal.is_some()) || hosts.iter().any(unsettled) {
         differing.insert(0, "a host's status".to_owned());
     }
-    if !fed.success() {
+    if !fed {
         differing.insert(0, "the feeder's status".to_owned());
     }
     if orphans > 0 {

@@ -10,6 +10,8 @@ mod halt;
 mod hold;
 #[path = "whole/host.rs"]
 mod host;
+#[path = "whole/many.rs"]
+mod many;
 #[path = "whole/pace.rs"]
 mod pace;
 #[path = "whole/peer.rs"]
@@ -52,6 +54,8 @@ pub const ADAPTERS: &str = "TOD_WHOLE_ADAPTERS";
 pub const FAULT: &str = "TOD_WHOLE_FAULT";
 pub const LOSE_SUBMIT: &str = "TOD_WHOLE_LOSE_SUBMIT";
 pub const JOB_MS: &str = "TOD_WHOLE_JOB_MS";
+/// Producers and the worker use two sources when `number(SOURCES)` returns `Some(2)` and one source otherwise.
+pub const SOURCES: &str = "TOD_WHOLE_SOURCES";
 const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
@@ -131,6 +135,26 @@ pub fn waits() -> bool {
 
 pub fn source() -> SourceId {
     SourceId::new("whole-source").expect("a source name")
+}
+
+pub fn sources() -> Vec<SourceId> {
+    let second = SourceId::new("whole-source-b").expect("a source name");
+    match number(SOURCES) {
+        Some(2) => vec![source(), second],
+        _ => vec![source()],
+    }
+}
+
+/// Goals laid at root creation and odd-numbered fed goals belong to the first source.
+/// Even-numbered fed goals belong to the last source.
+pub fn source_of(goal: usize) -> SourceId {
+    let mut all = sources();
+    let laid = goals() - fed();
+    if goal > laid && (goal - laid).is_multiple_of(2) {
+        all.pop().expect("a source")
+    } else {
+        all.swap_remove(0)
+    }
 }
 
 pub fn destination() -> DestinationId {
@@ -397,6 +421,9 @@ fn run_host_with(
     };
     let mut command = role_within(root, "host", shape, limit);
     command.stdout(Stdio::piped()).stderr(err);
+    if tag == "later" {
+        command.env_remove(replace::NAMED);
+    }
     if let Some(limit_ms) = limit_ms {
         command.env(LIMIT_MS, limit_ms.to_string());
     }
@@ -1314,7 +1341,8 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 20] = [
+const CASES: [Case; 21] = [
+    ("lock_beside_producers", true, many::lock_beside_producers),
     (
         "log_growth_under_a_stalled_reader",
         true,
@@ -1418,6 +1446,7 @@ fn main() {
             Some("create") => fixture::create(&root),
             Some("feed") => fixture::feed(&root),
             Some("pin") => halt::pin(&root),
+            Some("spin") => many::spin(&root),
             Some("probe") => pace::probe(&root),
             Some("load") => pace::load(&root),
             Some("operator") => std::process::exit(hold::operator_role(&root)),
