@@ -1,3 +1,4 @@
+mod admission;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
