@@ -3,7 +3,7 @@ name = "tod-destination-file"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's file destination for tests: a file it is given, which holds one JSON line for each operation id it accepted, checked and appended under the file's exclusive lock and synced before the receipt returns."
+description = "Tod's file destination, the service's sink: a file it is given, which holds one JSON line for each operation id it accepted, checked and appended under the file's exclusive lock and synced before the receipt returns."
 
 [package.metadata.tod]
 layer = "adapter"
