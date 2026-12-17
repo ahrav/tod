@@ -68,6 +68,7 @@ fn announce(address: SocketAddr) {
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup fails,
 /// `entry` attempts to record `Status::Unhealthy(Reason::Listener)` and returns 1. On success, `entry` calls
 /// `announce` once and returns the status of `run::run`.
+/// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
