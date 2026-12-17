@@ -32,12 +32,12 @@ one link that holds no bytes at a masked mode, it reads the metadata by name a s
 read finds the same device and inode, one link and no bytes, it sets 0600 by the index's path. Where the second read
 differs from the first, nothing is changed and the open goes on: the kept connection's own run of the entries' read
 judges what stands at the name, so the repair adds no answer. A failed change of mode answers `Failed` at the landed
-step of the log's entry with the system's error number, and an error of either read answers `Failed` at the landed
-step `read the spool's metadata` with the system's error number, with the mode unchanged. The repair works on the
-index's path alone, since a close of any descriptor of the index would drop the locks that this process's
-connections hold on it; it changes no length and removes no name. An index that holds bytes keeps its file and its
-mode, whatever the mode, so the changed mode never meets a file that the engine wrote. An open under the shared lock
-runs no repair, and `create` runs none.
+step of the log's entry with the system's error number, and an error of either read other than an absent name
+answers `Failed` at the landed step `read the spool's metadata` with the system's error number, with the mode
+unchanged. The repair works on the index's path alone, since a close of any descriptor of the index would drop the
+locks that this process's connections hold on it; it changes no length and removes no name. An index that holds
+bytes keeps its file and its mode, whatever the mode, so the changed mode never meets a file that the engine wrote.
+An open under the shared lock runs no repair, and `create` runs none.
 
 The repair needs no lock. A file of no bytes is one that the engine has not written, as
 `38-the-engine-files-stand-at-0600-whatever-the-umask.md` gives the ground for the blob store, and a connection that

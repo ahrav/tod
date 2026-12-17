@@ -85,6 +85,38 @@ fn open_sets_0600_on_an_empty_index_beside_no_log_and_the_handle_writes() {
 }
 
 #[test]
+fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_fails_until_the_reader_closes() {
+    let dir = planted("same-process-reader", 0o400);
+    if OpenOptions::new().write(true).open(index(&dir)).is_ok() {
+        eprintln!("unexercised: this runner opens the index at 0400 for writing");
+        remove(&dir);
+        return;
+    }
+    let reader = super::connect(&dir);
+    let read: i64 = reader
+        .query_row("SELECT count(*) FROM record", [], |row| row.get(0))
+        .expect("read through the log");
+    assert_eq!(read, 2, "the reader reads both records");
+    set_mode(&index(&dir), 0o400);
+    let before = bytes(&dir);
+    let opened = SqliteStore::open(&dir, clock()).map(drop);
+    let refused = OpenError::Failed {
+        step: "empty the store's log",
+        class: ErrorClass::Other,
+        code: 8,
+    };
+    assert_eq!(opened, Err(refused), "beside the reader's read-only index");
+    assert_eq!(mode(&index(&dir)), 0o600, "the repair set the index's mode");
+    assert_eq!(bytes(&dir), before, "the log keeps its bytes");
+    drop(reader);
+    let store = SqliteStore::open(&dir, clock()).expect("open once the reader closed");
+    assert!(holds(&store, 1) && holds(&store, 2), "every record reads");
+    store.commit(put(3)).expect("one more commit");
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
 fn open_keeps_the_landed_answers_for_an_index_with_bytes_and_a_linked_empty_index() {
     let dir = logged_store("index-with-bytes");
     let at = index(&dir);

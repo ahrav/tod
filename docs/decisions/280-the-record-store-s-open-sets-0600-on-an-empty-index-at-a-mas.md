@@ -31,12 +31,12 @@ the engine creates the index again. Another file at the name, or the same file h
 0600, answers `Failed` at the landed step `open the store file` with the class `Other` and code 0, the landed answer
 for an engine file without the owner's write bit; an entry of another kind answers `NotRegularFile`, as the checks
 by name answer it. A failed change of mode answers `Failed` at a new step, `set the index's mode`, with the system
-error's class and number, and an error of the second read answers as the checks by name answer one, `Failed` at
-`read a store file's metadata`. The repair works on the index's path alone: a close of any descriptor of the index
-would drop the locks that this process's connections hold on it. It changes no length and removes no name. An index
-that holds bytes keeps the answer it has on the base, whatever its mode, so the changed mode never meets a file that
-the engine wrote. The log keeps every landed answer: an empty log at 0400 is refused as on the base.
-`from_connection` runs no repair, since its caller opened the connection.
+error's class and number, and an error of the second read other than an absent name answers as the checks by name
+answer one, `Failed` at `read a store file's metadata`. The repair works on the index's path alone: a close of any
+descriptor of the index would drop the locks that this process's connections hold on it. It changes no length and
+removes no name. An index that holds bytes keeps the answer it has on the base, whatever its mode, so the changed
+mode never meets a file that the engine wrote. The log keeps every landed answer: an empty log at 0400 is refused as
+on the base. `from_connection` runs no repair, since its caller opened the connection.
 
 The repair needs no lock. A file of no bytes is one that the engine has not written, as
 `38-the-engine-files-stand-at-0600-whatever-the-umask.md` gives the ground for the blob store, and a connection that
@@ -54,7 +54,8 @@ holds bytes inside an `open` that answers `Ok`.
 - An empty index at 0400, 0200 or 0000: on the base refused at the write bit, and at 0200 the engine's open of the
   index fails; now `open` answers `Ok`, every record reads, and the index stands at 0600 beside a main file at 0600,
   the mode that `create` sets. Beside a main file at another mode that `open` admits, such as 0700, the engine's
-  attach sets the empty index to the main file's mode.
+  attach sets the empty index to the main file's mode. Item 5 of "What stays" gives the answer beside a connection
+  of the same process that holds the index read-only.
 - An index with bytes at a masked mode: as on the base, refused at `open the store file`, or at 0200 the engine's
   error.
 - An empty index at a masked mode with a second link, or with a group bit: as on the base, `NotRegularFile` or
@@ -128,7 +129,10 @@ asserts that the engine file stands at 0600 while the handle is open; the log's 
 5. A connection that opened an empty index read-only is live beside an index of 0 bytes and reads the log through a
    copy of its own; a repair that runs there changes nothing for it. The engine shares one handle of the index among
    the connections of a process, so a connection of another process can write the index behind the repair, and a
-   connection of the same process can once every connection of that process on the file has closed.
+   connection of the same process can once every connection of that process on the file has closed. While such a
+   connection of the same process stays attached, a store that the process opens shares its read-only handle: beside
+   a log that holds bytes `open` answers `Failed` at the step of #277 with the engine's code 8, and beside an empty
+   log the handle's first commit fails.
 6. Three acts by name. The two reads follow no link; the change of mode follows one, and resolves the store
    directory's ancestors again: a link at the name, or a replaced ancestor, between the second read and the change
    would have its target's mode set, where the process may change it (under root, any file). The landed
