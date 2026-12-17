@@ -237,6 +237,7 @@ pub enum Phase {
     Read,
     /// `open` or `from_connection` could not open the store directory's handle, or its sync failed.
     DirectorySync,
+    /// `checkpoint` returned an error in `room`, before the commit's write, or in `copy`, after the commit applied; or the `NOOP` read in `copy` returned an error whose primary code differs from `SQLITE_BUSY`.
     Checkpoint,
 }
 
