@@ -73,7 +73,8 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 tod-core = { path = "../tod-core", features = ["fixtures"] }
 tod-destination-file = { path = "../tod-destination-file" }
 # The row count of a compartment's file in `tests/mix.rs` reads it through a connection of the test's own.
-rusqlite.workspace = true
+# `tests/verb_cost.rs` counts engine steps through the connection's progress handler, which `hooks` compiles.
+rusqlite = { workspace = true, features = ["hooks"] }
 tod-sim = { path = "../tod-sim" }
 
 [target.'cfg(unix)'.dev-dependencies]
