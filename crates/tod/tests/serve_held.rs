@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tod::cli::Command;
@@ -95,7 +96,13 @@ fn unknown(detail: &str) -> PortError {
 
 impl Destination for Bent {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
-        if self.bend == Bend::Straight || !self.armed.swap(false, Ordering::SeqCst) {
+        if self.bend == Bend::Straight {
+            (self.then)();
+            let answer = self.sink.deliver(operation, payload);
+            (self.then)();
+            return answer;
+        }
+        if !self.armed.swap(false, Ordering::SeqCst) {
             return self.sink.deliver(operation, payload);
         }
         if self.bend == Bend::Partial {
@@ -132,6 +139,7 @@ impl Destination for Bent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Then {
     Exit,
+    Stepped,
     Again,
     Finish,
     Park,
@@ -155,6 +163,7 @@ struct Peer {
     answered: Switch,
     handled: Vec<EventId>,
     replied: bool,
+    stepping: bool,
 }
 
 impl Peer {
@@ -176,7 +185,7 @@ impl Peer {
         }
         (self.answered)();
         match self.then {
-            Then::Exit => PeerMove::Exit,
+            Then::Exit | Then::Stepped => PeerMove::Exit,
             Then::Again => PeerMove::Ask(RunRequest::RequestEffect(effect())),
             Then::Finish => self.step(Vec::new(), StepEnd::Finish),
             Then::Park => {
@@ -204,6 +213,11 @@ impl ScriptedPeer for Peer {
                 if !states.is_empty() && states.iter().all(confirmed) {
                     self.replied = true;
                     self.step(Vec::new(), StepEnd::Finish)
+                } else if self.then == Then::Stepped && !self.handled.is_empty() {
+                    self.stepping = true;
+                    let (handled, effects) = (self.handled.clone(), vec![effect()]);
+                    let step = Step::new(handled, Vec::new(), effects, StepEnd::Continue);
+                    PeerMove::Ask(RunRequest::CommitStep(step))
                 } else {
                     PeerMove::Ask(RunRequest::RequestEffect(effect()))
                 }
@@ -218,7 +232,11 @@ impl ScriptedPeer for Peer {
             }
             Some(RunReply::Stepped) => {
                 self.say(Said::Stepped);
-                PeerMove::Exit
+                if std::mem::take(&mut self.stepping) {
+                    PeerMove::Ask(RunRequest::RequestEffect(effect()))
+                } else {
+                    PeerMove::Exit
+                }
             }
             Some(_) => PeerMove::Exit,
         }
@@ -297,6 +315,7 @@ fn looped_over(
             answered: answered.clone(),
             handled: Vec::new(),
             replied: false,
+            stepping: false,
         })
     }));
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
@@ -745,27 +764,143 @@ fn child() {
     let Some(role) = kill::role() else {
         return;
     };
-    assert_eq!(role, "kill appended");
     let layout = Layout::new(&kill::dir()).expect("the case root resolves");
     let clock = StoreClock::at(START);
     let opened = opened(&layout, &clock, true);
-    let plan = Plan::of(Bend::Killed, Then::Exit);
+    if role == LIMITED {
+        let plan = Plan::straight();
+        let (steps, said) = looped_over(&layout, &clock, opened, &plan, LIMITED_ROUNDS);
+        let count = passes(&steps);
+        kill::report(&format!(
+            "claimed {}, started {}, not started {}, ended with no step {}; answered {said:?}",
+            count.claimed, count.started, count.not_started, count.gone
+        ));
+        return;
+    }
+    let role = role.strip_prefix("kill ").expect("a kill role");
+    let then = match role {
+        "appended" => Then::Exit,
+        "stepped" => Then::Stepped,
+        other => panic!("the role {other} names no point"),
+    };
+    let plan = Plan::of(Bend::Killed, then);
     let _ = looped_over(&layout, &clock, opened, &plan, 4);
     panic!("the child's loop returned before its point");
 }
 
+const LIMITED: &str = "limit";
+const LIMITED_ROUNDS: usize = RESTART_BOUND as usize + 4;
+const LIMIT: usize = 16 * 1024 * 1024;
+const FITS: usize = 100;
+const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn sink_line(key: &str, payload: &str, hash: &str, ordinal: usize) -> String {
+    format!(
+        "{{\"key\":\"{key}\",\"destination\":\"{}\",\"payload\":\"{payload}\",\"payload_hash\":\"{hash}\",\
+         \"receipt\":\"line-{ordinal}\"}}\n",
+        hex(DESTINATION.as_bytes())
+    )
+}
+
+fn append_to_sink(case: &Case, bytes: &[u8]) {
+    let sink = case.layout().data().join(SINK);
+    let mut file = std::fs::OpenOptions::new().append(true).open(sink);
+    let file = file.as_mut().expect("the sink's file opens");
+    file.write_all(bytes).expect("the bytes are appended");
+    file.sync_data().expect("the append is synced");
+}
+
+#[test]
+fn a_file_size_limit_inside_the_sinks_line_brings_the_task_to_the_restart_bound() {
+    let (case, clock) = publishing("serve-held-limit", &["a"]);
+    let empty = sink_line(ZEROS, "", ZEROS, 1).len();
+    let fill = "0".repeat(LIMIT - FITS - empty);
+    append_to_sink(&case, sink_line(ZEROS, &fill, ZEROS, 1).as_bytes());
+    let script = format!(
+        "trap '' XFSZ; ulimit -f {} || exit 1; exec \"$@\"",
+        LIMIT / 512
+    );
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let child = Process::new("sh")
+        .args(["-c", &script, "sh"])
+        .arg(exe)
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", LIMITED)
+        .env("TOD_KILL_DIR", case.root())
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the case runs under a file-size limit");
+    let out = String::from_utf8_lossy(&child.stdout);
+    let err = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success(),
+        "the child under the limit: {out}\n{err}"
+    );
+    let report = out.lines().find(|line| line.starts_with(TOKEN));
+    let report = report.expect("the child's report").to_owned();
+    clock.advance(LIMITED_ROUNDS as u64 * TERM);
+    let held = Held::read(&case, &clock);
+    let operation = one(&held);
+    let unknown = (OperationState::Unknown, None, false);
+    assert_eq!(held.stands(operation), unknown, "{report}");
+    assert_eq!((held.sink.len(), held.lines()), (LIMIT, 1), "{report}");
+    let partial = &held.sink[LIMIT - FITS..];
+    assert!(partial.starts_with(key_prefix(operation).as_bytes()));
+    let task = &held.tasks[0];
+    let stood = (task.state, task.grants_since_step);
+    assert_eq!(stood, (TaskState::Running, RESTART_BOUND), "{report}");
+    let lines = status(&case, &clock);
+    let health = support::status(&case.layout()).0;
+    eprintln!(
+        "held: limit: the sink's own append stops {FITS} bytes into its line at a file size of {LIMIT} \
+         bytes; behind {LIMITED_ROUNDS} lease terms: {report}; the operation Unknown, the task Running \
+         with {} grants; status alerts: restarts {}; the health file reads {health}",
+        task.grants_since_step,
+        alerts(&lines, "restarts")
+    );
+    assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
+    let hash = hex(held.operations[0].payload_hash.as_bytes());
+    let whole = sink_line(&hex(operation.as_bytes()), &hex(PAYLOAD), &hash, 2);
+    append_to_sink(&case, &whole.as_bytes()[FITS..]);
+    let (steps, later) = looped(&case, &clock, &Plan::straight(), RESTART_BOUND as usize);
+    let (fresh, held) = (passes(&steps), Held::read(&case, &clock));
+    let open = (OperationState::Unknown, None, true);
+    assert_eq!(held.stands(operation), open, "behind the repair");
+    assert_eq!(
+        (fresh.claimed, later.len()),
+        (0, 0),
+        "the task stands at the bound"
+    );
+    let by_hand = reconciled_by_hand(&case, &clock, operation);
+    assert_eq!(by_hand, OperationState::Confirmed);
+    let held = Held::read(&case, &clock);
+    let confirmed = (OperationState::Confirmed, Some("line-2".to_owned()), true);
+    assert_eq!(held.stands(operation), confirmed, "by hand");
+    eprintln!(
+        "held: limit: behind the repair and {} lease terms more the operation stands Unknown with its \
+         line held and 0 claims; by hand it is Confirmed with line-2",
+        RESTART_BOUND
+    );
+    case.finish();
+}
+
 fn killed_behind_the_append(case: &Case, clock: &StoreClock) -> OperationId {
+    killed_in(case, clock, "kill appended")
+}
+
+fn killed_in(case: &Case, clock: &StoreClock, role: &str) -> OperationId {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut command = Process::new(exe);
     command
         .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-        .env("TOD_KILL_ROLE", "kill appended")
+        .env("TOD_KILL_ROLE", role)
         .env("TOD_KILL_DIR", case.root())
         .env("TOD_KILL_PARENT", std::process::id().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = support::Child::start(command, "kill appended");
+    let mut child = support::Child::start(command, role);
     let report = format!("{TOKEN}{APPENDED}");
     assert_eq!(child.line(support::OUT, TOKEN), report);
     let ran = child.kill();
@@ -787,6 +922,103 @@ fn a_kill_behind_the_append_leaves_the_operation_dispatched_until_the_next_wake(
     let (case, clock) = publishing("serve-held-killed-control", &["a"]);
     let operation = killed_behind_the_append(&case, &clock);
     confirmed_at_a_wake("killed", &case, &clock, operation);
+    case.finish();
+}
+
+#[test]
+fn a_kill_behind_the_append_leaves_one_operation_open_among_three_tasks() {
+    let (case, clock) = publishing("serve-held-killed-three", &["a", "b", "c"]);
+    let operation = killed_behind_the_append(&case, &clock);
+    let held = Held::read(&case, &clock);
+    assert_eq!((held.tasks.len(), held.lines()), (3, 1), "behind the kill");
+    let (steps, said) = looped(&case, &clock, &Plan::of(Bend::Straight, Then::Finish), 4);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    let confirmed = (OperationState::Confirmed, Some(LINE.to_owned()), true);
+    assert_eq!(held.stands(operation), confirmed, "{said:?}");
+    let done = |task: &&Task| task.state == TaskState::Done;
+    let ended = (held.tasks.iter().filter(done).count(), held.lines());
+    assert_eq!(ended, (3, 3), "{said:?}");
+    eprintln!(
+        "held: killed: among 3 bound tasks the kill leaves 1 operation row and 1 line; the next start \
+         claims {} and finishes {}, and the sink holds {} lines",
+        count.claimed,
+        count.finished,
+        held.lines()
+    );
+    case.finish();
+}
+
+fn micros(spans: &mut [Duration]) -> (u128, u128) {
+    spans.sort_unstable();
+    let last = spans.last().expect("a span");
+    (spans[spans.len() / 2].as_micros(), last.as_micros())
+}
+
+#[test]
+fn the_window_behind_the_append_is_the_outcome_commit() {
+    const SENDS: usize = 64;
+    let ids: Vec<String> = (0..SENDS).map(|n| format!("w{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (case, clock) = publishing("serve-held-window", &ids);
+    let stamps: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let seen = Arc::clone(&stamps);
+    let stamp: Switch = Arc::new(move || {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Instant::now());
+    });
+    let plan = Plan {
+        bend: Bend::Straight,
+        then: Then::Finish,
+        switched: Arc::clone(&stamp),
+        answered: stamp,
+    };
+    let began = Instant::now();
+    let (steps, _) = looped(&case, &clock, &plan, 2);
+    let whole = began.elapsed();
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    assert_eq!((count.finished, held.lines()), (SENDS, SENDS));
+    let stamps = taken(&stamps);
+    assert_eq!(
+        stamps.len(),
+        3 * SENDS,
+        "an entry, a return and an answer a send"
+    );
+    let mut appends: Vec<Duration> = stamps.chunks(3).map(|at| at[1] - at[0]).collect();
+    let mut commits: Vec<Duration> = stamps.chunks(3).map(|at| at[2] - at[1]).collect();
+    let behind: Duration = commits.iter().sum();
+    let (append, commit) = (micros(&mut appends), micros(&mut commits));
+    eprintln!(
+        "held: window: over {SENDS} sends the sink's append took a median of {} us (greatest {}), and \
+         the outcome commit behind it a median of {} us (greatest {}); the {SENDS} windows sum to {} us \
+         of the loop's {} us",
+        append.0,
+        append.1,
+        commit.0,
+        commit.1,
+        behind.as_micros(),
+        whole.as_micros()
+    );
+    case.finish();
+}
+
+#[test]
+fn a_kill_behind_the_append_of_a_stepped_task_and_a_cancel_stay_dispatched() {
+    let (case, clock) = publishing("serve-held-stepped-cancel", &["a"]);
+    killed_in(&case, &clock, "kill stepped");
+    let held = Held::read(&case, &clock);
+    let pending = held.events.len() - held.handled();
+    assert_eq!(
+        (held.handled(), pending),
+        (1, 0),
+        "the step handled the event"
+    );
+    let line = cancel(case.root(), &clock);
+    assert!(line.trim_end().ends_with("state=cancelled"), "{line}");
+    let (steps, said) = looped(&case, &clock, &Plan::straight(), AWAY);
+    assert!(said.is_empty(), "{said:?}");
+    let claims = passes(&steps).claimed;
+    unconfirmed_for_good("stepped", &case, &clock, OperationState::Dispatched, claims);
     case.finish();
 }
 
