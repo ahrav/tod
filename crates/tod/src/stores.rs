@@ -3,8 +3,8 @@
 //! The caller keeps the root and every directory above it in place and writable by the owner alone, from the
 //! call of `create` or `open` until both returned handles are dropped.
 //!
-//! A caller takes an exclusive advisory lock on a directory through `lock`, a call separate from `create` and
-//! `open`.
+//! A caller takes an exclusive advisory lock on a directory through `lock`; `create` and `open` leave every lock
+//! to their caller.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
@@ -239,6 +239,7 @@ pub(crate) fn stands(path: &Path) -> io::Result<bool> {
 
 /// `Lock` holds an exclusive advisory lock on one directory until the value drops.
 #[derive(Debug)]
+#[must_use = "the lock is released when the value drops"]
 pub struct Lock {
     _dir: File,
 }
@@ -254,7 +255,8 @@ pub enum Unlocked {
 
 /// `lock` takes an exclusive advisory lock on `dir` and answers `Unlocked::Held` at once where another open of
 /// the directory holds it. The trailing `.` of the opened path requires `dir` to resolve to a directory. The
-/// lock follows the directory's inode across a rename and holds until the `Lock` drops.
+/// lock follows the directory's inode across a rename and holds until the `Lock` drops. A `dir` that is a link
+/// to a directory locks the link's target.
 ///
 /// # Errors
 ///
@@ -262,7 +264,8 @@ pub enum Unlocked {
 /// where `dir` does not resolve or open as a directory or where the lock call fails.
 pub fn lock(dir: &Path) -> Result<Lock, Unlocked> {
     let failed = |error: io::Error| Unlocked::Failed(error.kind());
-    let dir = File::open(resolve(dir).map_err(failed)?.join(".")).map_err(failed)?;
+    let path = resolve(dir).map_err(failed)?.join(".");
+    let dir = File::open(path).map_err(failed)?;
     match dir.try_lock() {
         Ok(()) => Ok(Lock { _dir: dir }),
         Err(TryLockError::WouldBlock) => Err(Unlocked::Held),

@@ -85,6 +85,7 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     let clock = Arc::new(OsClock::system());
     layout.make().ok()?;
     let lock = match stores::lock(layout.tod()) {
+        Ok(lock) => lock,
         Err(Unlocked::Held) => {
             let _ = writeln!(
                 std::io::stderr(),
@@ -92,7 +93,7 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
             );
             return None;
         }
-        locked => locked.ok()?,
+        Err(Unlocked::Failed(_)) => return None,
     };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;

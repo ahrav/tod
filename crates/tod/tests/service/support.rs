@@ -668,8 +668,8 @@ impl Child {
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
     }
 
-    /// `until` panics with `stopped.why` and `what` if `done()` returns false and `remaining()` returns
-    /// `Err(stopped)`.
+    /// `until` returns when `done()` returns true. If `done()` returns false and `remaining()` returns
+    /// `Err(stopped)`, `until` panics with `stopped.why` and `what`.
     pub fn until(&mut self, what: &str, mut done: impl FnMut() -> bool) {
         while !done() {
             if let Err(stopped) = self.remaining() {
@@ -737,12 +737,6 @@ impl Drop for Child {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
-}
-
-/// A separate non-blocking handle preserves the blocking mode of file descriptor 1.
-#[cfg(target_os = "linux")]
-pub fn fill_standard_output() -> usize {
-    fill(1)
 }
 
 /// The separate non-blocking handle preserves the blocking mode of `descriptor`.

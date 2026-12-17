@@ -5,14 +5,15 @@ Two locks give a root one owning process: the service's lock on `var/tod` and th
 directory that holds `records/`, `blobs/`, `spool/` and `sink.jsonl`. Each is a value of `stores::lock`, which
 resolves the directory it is given, opens it for reading by the path `<dir>/.`, so that a regular file or a named
 pipe at the name answers the open's error at once, and takes an exclusive advisory lock on that open through
-`File::try_lock`, with no wait. It answers a `stores::Lock`; `Unlocked::Held` where another open of the directory
-holds the lock, a second ask inside one process among them; or `Unlocked::Failed` with the kind of the error of the
-resolve, the open or the lock call. The lock stays with the directory's inode, so it holds across a rename of the
-directory and whatever path a second process comes by, and the system releases it when the last descriptor of that
-open closes. The standard library opens the directory close-on-exec, so a child that the process starts holds the
-lock only between its fork and its exec; a holder killed in that instant leaves the lock held until the child's exec
-or end. No lock stands on a file of an engine: a close of any descriptor of an engine's file drops the process's
-record locks on that file, which are the engine's own. `stores::create` and `stores::open` take no lock.
+`File::try_lock`, which is `flock(2)` with `LOCK_EX | LOCK_NB` on Linux, with no wait. It answers a `stores::Lock`;
+`Unlocked::Held` where another open of the directory holds the lock, a second ask inside one process among them; or
+`Unlocked::Failed` with the kind of the error of the resolve, the open or the lock call. The lock stays with the
+directory's inode, so it holds across a rename of the directory and whatever path a second process comes by, and the
+system releases it when the last descriptor of that open closes. The standard library opens the directory
+close-on-exec, so a child that the process starts holds the lock only between its fork and its exec; a holder killed
+in that instant leaves the lock held until the child's exec or end. No lock stands on a file of an engine: a close
+of any descriptor of an engine's file drops the process's record locks on that file, which are the engine's own.
+`stores::create` and `stores::open` take no lock.
 
 **The service's lock.** `serve::wire::wire` takes the lock on `var/tod` behind the making of `var` and `var/tod` and
 ahead of the health file's first write, and keeps it as the last field of the wired value, `Wired::lock`, so it
@@ -51,20 +52,22 @@ prints.
 **Held until the last engine connection has closed.** Each lock is owned by what owns the handles: the lease is the
 last field of `Opened`, the service's lock the last field of `Wired`, and in `main` the lease is bound for the whole
 arm of a command, so it drops behind the command's ports. The entry keeps the wired value until it returns, and the
-process ends there. The order rests on the fields' order and on the binding's name: a pattern that ignores the
-field, or a binding by `_`, releases the lock at the end of that statement, and a reorder of the fields compiles.
-Three groups of cases see the order from outside, and the rustdoc of both values states it. The loads, the drills
-and the cases that set a root up twice in one process drop the first value before the second set-up, which takes the
-lease again; one process holds one wired value of a root at a time. At a kill the system closes every descriptor of
-the process. Linux drops a process's record locks on a file where the file's descriptor leaves the process's table,
-and a lock of this kind at the last release of the open file, which for an ending process runs behind the close of
-all its descriptors (read in the kernel's source at the tag `v6.18`: `close_files`, `filp_close` and `filp_flush`
-for the record locks; `fput_close`, `__fput_deferred` and `__fput` for this lock, which an ending task runs as task
-work; and `exit_files` ahead of `exit_task_work` in `do_exit`). So a successor that takes the lease finds no record
-lock of the dead process on an engine file, and its first connection rebuilds the engine's index. The lease rests on
-the system for this order. No case can hold the order inside a dying process; the cases hold its two halves: a
-killed holder leaves a lease that the next command and the next start take, and a holder that a stop signal holds
-keeps it.
+process ends there. The order rests on the fields' order and on the binding's name: a `let` whose pattern ignores
+the field, or binds it by `_`, releases the lock at the end of that statement, and a reorder of the fields compiles.
+In `main` the lease stays in the matched value to the end of the match, whatever the arm's pattern names. Three
+groups of cases (a second start, two first starts and a command held inside its run) see from outside that each lock
+stands for its holder's life; the order of the last drops rests on the declaration order and on the rustdoc of both
+values, which states it. The loads, the drills and the cases that set a root up twice in one process drop the first
+value before the second set-up, which takes the lease again; one process holds one wired value of a root at a time.
+At a kill the system closes every descriptor of the process. Linux drops a process's record locks on a file where
+the file's descriptor leaves the process's table, and a lock of this kind at the last release of the open file,
+which for an ending process runs behind the close of all its descriptors (read in the kernel's source at the tag
+`v6.18`: `close_files`, `filp_close` and `filp_flush` for the record locks; `fput_close`, `__fput_deferred` and
+`__fput` for this lock, which an ending task runs as task work; and `exit_files` ahead of `exit_task_work` in
+`do_exit`). So a successor that takes the lease finds no record lock of the dead process on an engine file, and its
+first connection rebuilds the engine's index. The lease rests on the system for this order. No case can hold the
+order inside a dying process; the cases hold its two halves: a killed holder leaves a lease that the next command
+and the next start take, and a holder that a stop signal holds keeps it.
 
 **A stopped root.** On a root whose lease is free each command runs as before, and every landed case of the four
 commands passes unedited, since no case runs a command beside a process that holds this lease. A `pause` that the
@@ -105,9 +108,10 @@ program that takes no lock can still install the directory.
 
 Further limits. The lease's open needs the root readable by its user, where the open of the stores needs it
 searchable alone; the service's data directory is checked for the owner's three bits, so this reaches a hand-made
-root only. A root that is a link to a directory gives a lease on the target, and the stores' open then refuses the
-link as before. Locks of this kind hold on a local file system; the first deployment's stores stand on one. The
-locks say nothing of a process on another host: each region's host holds its own stores.
+root only. A root that is a link to a directory gives a lease on the target: where another process holds the target,
+a command ends at status 3, and otherwise the stores' open refuses the link as before. Locks of this kind hold on a
+local file system; the first deployment's stores stand on one. The locks say nothing of a process on another host:
+each region's host holds its own stores.
 
 **Why the directory, why there, and why two locks.** The lease stands on the data directory itself and on no file of
 its own. A lock file would be one more name that a command creates in every root it is given, `status` among them,

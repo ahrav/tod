@@ -1364,19 +1364,19 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert_eq!(seen.len(), 3, "{seen:?}");
         let (path, staging) = locked(&staged).clone().expect("the staging directory");
         let real = fs::canonicalize(case.tod()).expect("var/tod resolves");
-        let lease = real.join(path.file_name().expect("the staging directory's name"));
+        let staged = real.join(path.file_name().expect("the staging directory's name"));
+        let (_, at_spool, _, data_stood) = &seen[0];
         assert!(
-            seen[0]
-                .1
+            at_spool
                 .iter()
-                .any(|held| held.starts_with(&lease) && *held != lease)
-                && !seen[0].3,
+                .any(|held| held.starts_with(&staged) && *held != staged)
+                && !data_stood,
             "the control: the open parts hold descriptors under the staging directory: {seen:?}"
         );
         assert_eq!(
             &seen[1..],
             [
-                ("dropped", vec![lease], 0, false),
+                ("dropped", vec![staged], 0, false),
                 ("renamed", vec![real.join("data")], 0, true)
             ]
         );
@@ -2524,7 +2524,7 @@ mod cq_17_one_lock_a_directory_at_a_time {
     use tod::stores::{self, Unlocked};
 
     #[test]
-    fn a_lock_refuses_a_second_lock_of_its_directory_until_it_drops_and_follows_the_directory_across_a_rename()
+    fn a_lock_is_exclusive_until_it_drops_follows_its_directory_across_a_rename_and_answers_the_open_s_error()
      {
         let case = Case::new("lock-rules");
         let (dir, moved) = (case.dir().join("held"), case.dir().join("moved"));
