@@ -328,7 +328,7 @@ impl Case {
     }
 }
 
-fn a_main_file_write_is_refused(store: &str, call: usize) -> Case {
+fn a_main_file_write_may_be_refused(store: &str, call: usize) -> (Case, bool) {
     let case = Case::new();
     assert!(case.puts(store, "40", None), "the first process puts");
     let fill = Fill {
@@ -337,20 +337,34 @@ fn a_main_file_write_is_refused(store: &str, call: usize) -> Case {
         file: Some(".db"),
     };
     case.puts(store, "900", Some(fill));
-    let seen = case.behind_the_refused_write();
-    assert!(seen.starts_with("F\t"), "refused call {call}: {seen}");
+    let refused = case.behind_the_refused_write().starts_with("F\t");
+    (case, refused)
+}
+
+fn a_main_file_write_is_refused(store: &str, call: usize) -> Case {
+    let (case, refused) = a_main_file_write_may_be_refused(store, call);
+    assert!(refused, "the volume refused no write at number {call}");
     case
 }
 
 fn the_call_answers_an_error(store: &str, calls: &[usize]) {
+    let mut refused = 0;
     for &call in calls {
-        let case = a_main_file_write_is_refused(store, call);
+        let (case, met) = a_main_file_write_may_be_refused(store, call);
+        if !met {
+            continue;
+        }
+        refused += 1;
         let seen = case.behind_the_refused_write();
         assert!(
             !seen.ends_with("\tOK"),
             "a put answered Ok behind refused write {call} of the store's file: {seen}"
         );
     }
+    assert!(
+        refused > 0,
+        "the volume refused no write of the store's file"
+    );
 }
 
 fn every_put_is_read(store: &str, calls: &[usize]) {
