@@ -111,6 +111,9 @@ impl FsBlobStore {
             match pass(&mut entry.connection, TRUNCATE, true) {
                 Ok(Pass::Whole(..)) => {}
                 Ok(Pass::Held) => return Err(busy(COPY).usable()),
+                Err(error) if busy_class(&error) => {
+                    return Err(Fault::engine(COPY, &error).usable());
+                }
                 Err(error) => {
                     return Err(failed(
                         &entry.connection,
@@ -148,20 +151,33 @@ impl FsBlobStore {
         let payload = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
             let connection = &mut entry.connection;
-            let copied = match answer(connection, NOOP) {
-                Ok((0, frames, mark))
-                    if u64::try_from(frames).is_ok_and(|frames| frames >= threshold)
-                        && frames > mark =>
-                {
-                    pass(connection, FULL, false).map(drop)
-                }
-                Err(error) if extended_code(&error) & 0xff == ffi::SQLITE_BUSY => Ok(()),
-                read => read.map(drop),
-            };
+            let copied = copy(connection, threshold);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
         }
         Ok(())
     }
+}
+
+fn copy(connection: &mut Connection, threshold: u64) -> rusqlite::Result<()> {
+    let copied = match answer(connection, NOOP) {
+        Ok((0, frames, mark))
+            if u64::try_from(frames).is_ok_and(|count| count >= threshold) && frames > mark =>
+        {
+            pass(connection, FULL, false).map(drop)
+        }
+        reading => reading.map(drop),
+    };
+    copied.or_else(|error| {
+        if busy_class(&error) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
+fn busy_class(error: &rusqlite::Error) -> bool {
+    ErrorClass::of_code(extended_code(error)) == ErrorClass::Busy
 }
 
 enum Pass {
@@ -245,14 +261,7 @@ fn empty(connection: &mut Connection) -> Result<(), Failure> {
             .map_err(|error| Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable)),
         Ok(Pass::Whole(..)) => Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
         Ok(Pass::Held) => Err(busy(EMPTY).usable()),
-        Err(error) => {
-            let fault = Fault::engine(EMPTY, &error);
-            Err(if fault.class == ErrorClass::Busy {
-                fault.usable()
-            } else {
-                fault.quarantine(PortErrorKind::Unavailable)
-            })
-        }
+        Err(error) => Err(write_failure(EMPTY, &error, true)),
     }
 }
 

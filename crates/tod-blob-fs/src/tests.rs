@@ -4984,6 +4984,10 @@ mod first_use {
             Ok(ContentHash::of(B)),
             "the handle stays usable"
         );
+        assert!(
+            store.lock().open[&peer.at].synced,
+            "the next put ends the first use"
+        );
         assert_eq!(store.fault(), None);
         drop((store, peer.connection));
         peer.dir.finish();
@@ -5114,8 +5118,8 @@ mod first_use {
         use std::path::Path;
         use std::time::Duration;
 
-        use rusqlite::Connection;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use rusqlite::{Connection, OpenFlags};
         use tod_core::port_error::PortErrorKind;
         use tod_core::ports::blob_store::BlobStore;
         use tod_core::records::{CompartmentId, ContentHash};
@@ -5189,10 +5193,11 @@ mod first_use {
             dir: &Scratch,
             root: &Path,
             at: CompartmentId,
+            name: &str,
             file: &[u8],
             log: Option<&[u8]>,
         ) -> FsBlobStore {
-            let home = dir.join("image");
+            let home = dir.join(name);
             made_store(dir, &home, &[at]);
             dir.owner_dir(&home);
             let marker = crate::root::MARKER;
@@ -5256,6 +5261,7 @@ mod first_use {
                 .execute_batch("BEGIN; SELECT count(*) FROM blob;")
                 .expect("hold a reader's snapshot");
             let third = open_file(&path).expect("open a third connection");
+            let (_, snapshot, _) = reading(&third);
             let mut n = 3;
             let (busy, frames, mark) = loop {
                 assert!(n < 8, "five puts of 260 KiB reach 1,000 frames");
@@ -5286,21 +5292,41 @@ mod first_use {
             reader
                 .execute_batch("COMMIT")
                 .expect("end the reader's snapshot");
-            put(n + 1);
+            let last = numbered(n + 1, LEN);
+            assert_eq!(store.put(at, &last), Ok(ContentHash::of(&last)));
             let (busy, after, whole) = reading(&third);
             assert_eq!(
                 (busy, whole),
                 (0, after),
                 "behind the reader's end the pass runs again and is whole"
             );
-            acknowledged.pop();
-            let image = image(&dir, &root, at, &copied(&file, &log, mark, frames), None);
+            let replayed = image(
+                &dir,
+                &root,
+                at,
+                "image",
+                &copied(&file, &log, mark, frames),
+                None,
+            );
             assert_eq!(
-                absent(&image, at, &acknowledged),
+                absent(&replayed, at, &acknowledged),
                 Vec::<usize>::new(),
                 "the image answers every payload acknowledged ahead of the log's save"
             );
-            drop((image, store, reader, third));
+            let early = image(
+                &dir,
+                &root,
+                at,
+                "early",
+                &copied(&file, &log, snapshot, frames),
+                None,
+            );
+            assert_eq!(
+                absent(&early, at, &acknowledged),
+                vec![1, 2, 3],
+                "an image whose mark stands at the reader's snapshot lacks the three payloads of the early pass"
+            );
+            drop((replayed, early, store, reader, third));
             dir.finish();
         }
 
@@ -5354,6 +5380,11 @@ mod first_use {
                 (fault.step, fault.class, fault.code),
                 ("copy the compartment's log", ErrorClass::Other, 23)
             );
+            assert_eq!(
+                busy_timeout(&store, at),
+                5000,
+                "the failed pass puts the busy timeout back"
+            );
             let later = numbered(2, 1_000);
             let refused = store
                 .put(at, &later)
@@ -5374,7 +5405,7 @@ mod first_use {
             let [file, log] = before.clone();
             let file = file.expect("the file stands");
             let log = log.expect("the log stands");
-            let image = image(&dir, &root, at, &file, Some(&log));
+            let image = image(&dir, &root, at, "image", &file, Some(&log));
             let payloads = [STORED.to_vec(), large, failed.clone()];
             assert_eq!(
                 absent(&image, at, &payloads),
@@ -5523,6 +5554,46 @@ mod first_use {
                 "the truncating pass leaves a log shorter than the bound"
             );
             drop((store, reader, third));
+            dir.finish();
+        }
+
+        #[test]
+        fn a_locked_reading_behind_a_commit_leaves_the_handle_usable() {
+            let at = compartment(99);
+            let (dir, root) = stored("a_locked_reading_behind_a_commit", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            let store = open(&root);
+            let mut connection =
+                Connection::open_with_flags(&path, flags).expect("open the handle's connection");
+            no_wait(&mut connection);
+            store.adopt(at, connection).expect("adopt the connection");
+            store.lock().threshold = 2;
+            let sibling =
+                Connection::open_with_flags(&path, flags).expect("open a sibling on the cache");
+            sibling
+                .execute_batch("BEGIN; SELECT count(*) FROM meta;")
+                .expect("the sibling reads on the shared cache");
+            let first = numbered(0, 2_000);
+            assert_eq!(
+                store.put(at, &first),
+                Ok(ContentHash::of(&first)),
+                "a reading that the shared cache locks answers the put's commit"
+            );
+            assert_eq!(store.fault(), None, "a locked reading quarantines nothing");
+            sibling
+                .execute_batch("COMMIT")
+                .expect("the sibling ends its read");
+            let second = numbered(1, 2_000);
+            assert_eq!(store.put(at, &second), Ok(ContentHash::of(&second)));
+            let third = open_file(&path).expect("open a third connection");
+            let (busy, frames, mark) = reading(&third);
+            assert_eq!(
+                (busy, mark),
+                (0, frames),
+                "behind the sibling's end the pass is whole"
+            );
+            drop((store, sibling, third));
             dir.finish();
         }
     }
