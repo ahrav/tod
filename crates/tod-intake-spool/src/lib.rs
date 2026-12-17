@@ -104,6 +104,8 @@ const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 /// handle holds in memory. A busy lock or [`LOG_FULL`] leaves the handle usable if its transaction ended.
 /// The handle also closes after a commit whose threshold checkpoint fails to read or restore the busy timeout,
 /// and after a busy lock, a refusal or a full answer whose rollback leaves the transaction open.
+/// After a commit, a failed `wal_checkpoint(NOOP)` query or a `wal_checkpoint(FULL)` statement that `checkpoint`
+/// answers as `Checkpoint::Failed` leaves the handle usable, and the call returns its committed result.
 /// Calls that use the same connection run one at a time. The busy timeout starts after the call acquires the
 /// handle and begins waiting for the engine's lock. Use a separate handle per producer thread to avoid waiting
 /// for the handle.
@@ -744,6 +746,7 @@ impl IntakeSpool {
 
     /// `is_dead` returns `true` once the handle closes its connection. Later calls that use the connection
     /// return `Unavailable`; [`IntakeSpool`] lists the causes.
+    /// If another call holds the handle's lock, `is_dead` waits for that call to release it.
     #[must_use]
     pub fn is_dead(&self) -> bool {
         self.lock().is_none()

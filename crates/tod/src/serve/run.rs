@@ -105,12 +105,10 @@ pub struct Faults {
 impl Faults {
     #[must_use]
     pub fn of(opened: &Opened) -> Self {
-        let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
-        let spool = opened.spool.clone();
         Self {
-            records,
-            blobs,
-            spool,
+            records: opened.records.clone(),
+            blobs: opened.blobs.clone(),
+            spool: opened.spool.clone(),
         }
     }
 

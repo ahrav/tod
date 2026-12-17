@@ -47,10 +47,16 @@ Each quoted text keeps its bytes where it stands.
 
 ## What the cases under a failed write showed
 
-The test target `serve_failed_write` runs each leg over real adapters. Its first host is a child process that
+The test target `serve_failed_write` runs each leg over real adapters and compiles on Linux alone. Its first host
 wires the root through the entry's public items, runs the loop and prints the three adapters' reads; the host
 that follows is a new start of the entry over the same root with no fault, whose first wait moves the store clock
-past the lease term. On this change's head, on aarch64 Linux 6.18, each leg passed 20 runs of 20:
+past the lease term. Under a file size limit the first host is a child process that `sh` starts behind
+`trap '' XFSZ && ulimit -f`, and it exits with the loop's status; the host that follows runs in the case's own
+process. The floor is the length of the longest file under the data directory plus `MARGIN`, 64 KiB, and a
+limit is `bytes / BLOCK + 1` blocks of 512 bytes: `bytes` is the floor in the record store's and the blob
+store's legs and the spool log's length in the spool's leg. On a full file system one child runs both hosts on
+its mount, asserts that its first host's loop answered 1, and exits 0 behind its own assertions. On this
+change's head, on aarch64 Linux 6.18, each leg passed 20 runs of 20:
 
 - The record store under a file size limit: five small arrivals. The longest file under the data directory was
   `records/store.db` at 61,440 bytes, the floor 126,976 bytes and the limit 249 blocks of 512 bytes (127,488
@@ -71,17 +77,18 @@ past the lease term. On this change's head, on aarch64 Linux 6.18, each leg pass
 - The blob store on the same full file system: two arrivals of new payloads. The first host read the blob
   store's fault, `Full` with the code 13, alone.
 
-Each first host ended at status 1 with the health file `unhealthy` and `stores`, and each host that follows ended
+Each first host's loop answered 1 with the health file `unhealthy` and `stores`, and each host that follows ended
 every arrival as one event `Handled` under one task `Done`, with no delivery key under two events. The legs on a
 full file system mount the memory file system in a user namespace and a mount namespace of the child's own with
 the system's `unshare` and `mount`; where the mount alone fails, a leg calls the service's waiver
 `TOD_SERVE_WAIVED_ARMS` with the key `full-disk`. The legs under a file size limit need `sh` with `trap` and
-`ulimit -f`, carry no key, and on a host whose shell sets no limit of the asked length fail by their own message.
+`ulimit -f`, and read the soft limit back from `/proc/self/limits` through the shell's own `read`; they carry no
+key, and on a host whose shell sets no limit of the asked length fail by their own message.
 Each leg asserts the read it names. The cases make and remove their directories through
 `support::Case` as the cases of `216-the-service-s-cases-remove-their-case-directory-whole.md` do, and run each
 child of the test binary under `support::Child`. The legs on a full file system mount at `disk` of the case's
-directory inside the child's own mount namespace, which ends with the child, so `Case::finish` meets the empty
-mount point alone.
+directory inside the child's own mount namespace, which ends with the child, and remove `disk` by
+`fs::remove_dir` ahead of `Case::finish`, so the case fails where `disk` still holds a mount or a file.
 
 ## Timing and the deployment
 
@@ -90,8 +97,8 @@ behind at most one raising of the alerts and the stop point. A handle that fails
 behind the loop's wait, at most one idle period of 5,000 ms later. A command or a request of another process
 inside that window reads the stores' committed state through handles of its own, and the health file reads
 `healthy` until the loop's read. The first host's exit is the deployment's retry (H3 of #209): each exit costs
-one restart of the unit, and for a write that the file system refuses at the write itself, as each leg's is, the
-host that follows opens the root and settles the outstanding work, as a kill's successor does under R6.
+one restart of the unit. In each leg the refusal had ended when the host that follows started, and that host
+opened the root and settled the outstanding work, as a kill's successor does under R6.
 
 ## What stays a limit
 
@@ -103,6 +110,13 @@ host that follows opens the root and settles the outstanding work, as a kill's s
   health file of a host that ended at status 1 can read `healthy`, #216's limit, unchanged. A reader of the
   health file needs the unit's state beside it, which is the deploying ticket's, #223.
 - A failed write of the sink, which the first deployment's runs never make.
+- A cause of a dead spool handle that a new handle meets again, such as a stored delivery with no source row:
+  each start that follows ends at status 1 behind the first step whose read meets it, so the outstanding work
+  stays unsettled across the unit's restarts, whose delay and limit are the deploying ticket's, #223.
+- A short write of the record store's close checkpoint at the first host's exit, or of its automatic checkpoint,
+  under a file size limit or on a full device, can cut a last page of `store.db`: `check_length` then answers
+  `Damaged` for every later `open`, as limit 10 of `277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`
+  states, and no start that follows opens the root.
 - A write that fails inside the engine's automatic checkpoint of the record store or of the blob store, or
   inside the spool's threshold checkpoint, names no fault: the automatic checkpoint reports no result, and the
   spool's threshold checkpoint answers an engine error as a checkpoint that did not complete. The commits go on
