@@ -7,6 +7,9 @@ use std::io;
 
 use tod_sim::report::{Case, run_case};
 
+#[path = "support/search.rs"]
+mod search;
+
 fn cases() -> Vec<Case> {
     tod_sim::cases::all()
 }
@@ -253,6 +256,45 @@ mod witness {
                 0,
                 "{item}"
             );
+        }
+    }
+
+    /// The seed search uses the same witness conditions as `i1_crashes_before_ack_and_recovers_at_seed_1761`.
+    #[test]
+    fn i1_crashes_before_ack_and_recovers_at_a_searched_seed() {
+        const SEARCH_BOUND: u64 = 16_384;
+        let cases = crate::cases();
+        let case = cases
+            .iter()
+            .find(|case| case.name == tod_sim::scenarios::burst::I1);
+        let case = case.expect("a case of the burst scenario");
+        let lost = [FAILED_ACK, tod_sim::engine::witness::APPLIED_UNAVAILABLE];
+        let recovers = |seed: u64| {
+            let off = (case.run)(seed, Oracle::Off);
+            let count = |item: &&str| off.witnesses.get(*item).copied().unwrap_or(0);
+            let reached = [CRASH_BEFORE_ACK, ACK_AGAIN]
+                .iter()
+                .all(|item| count(item) == 1)
+                && lost.iter().all(|item| count(item) == 0);
+            reached.then_some(())
+        };
+        let premise = "one crash between an intake commit and its ack, one acknowledgement made again, \
+                       no failed acknowledgement and no applied commit answered Unavailable";
+        let crashes = crate::search::with_words(&[tod_sim::report::Word::Crash], SEARCH_BOUND);
+        let (seed, ()) = crate::search::first_seed(crashes, premise, recovers);
+        let report = tod_sim::report::run_case(
+            &cases,
+            tod_sim::scenarios::burst::I1,
+            Ok(seed),
+            &mut std::io::stderr(),
+        )
+        .unwrap_or_else(|text| panic!("{text}"));
+        for item in [CRASH_BEFORE_ACK, ACK_AGAIN] {
+            assert_eq!(report.witnesses.get(item), Some(&1), "seed {seed}: {item}");
+        }
+        for item in lost {
+            let counted = report.witnesses.get(item).copied().unwrap_or(0);
+            assert_eq!(counted, 0, "seed {seed}: {item}");
         }
     }
 
