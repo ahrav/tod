@@ -1,5 +1,6 @@
 //! Rig tests search a seed range for the first run that reaches the premise.
 
+use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -95,7 +96,10 @@ fn first_seed_on<T: Send>(
             (seed, reached)
         }
         Err(payload) => {
-            eprintln!("first_seed: seed {seed}, {position}, panicked under the premise: {premise}");
+            let line = format!(
+                "first_seed: seed {seed}, {position}, panicked under the premise: {premise}"
+            );
+            let _ = writeln!(std::io::stderr(), "{line}");
             std::panic::resume_unwind(payload)
         }
     }
