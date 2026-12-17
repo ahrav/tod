@@ -79,7 +79,7 @@ pub struct Listed {
     pub ahead: usize,
     /// `read` records each retired name with the base from its first valid `GONE_MARK` line.
     pub retired: Vec<(String, u64)>,
-    /// `read_whole` records counts for a name only when its first valid `GONE_MARK` line has five fields.
+    /// `read_whole` keeps the counts of each name's last valid `GONE_MARK` line of five fields.
     pub counts: BTreeMap<String, Vec<u64>>,
     pub ever: Vec<String>,
 }
@@ -124,8 +124,8 @@ pub fn read_whole(root: &Path) -> Listed {
             listed.kept.retain(|(kept, _)| kept != name);
             if !retired {
                 listed.retired.push((name.to_owned(), base));
-                listed.counts.extend(counted.map(|counts| (name.to_owned(), counts)));
             }
+            listed.counts.extend(counted.map(|counts| (name.to_owned(), counts)));
             continue;
         }
         if retired || listed.kept.iter().any(|(kept, _)| kept == name) {
@@ -178,9 +178,9 @@ impl Place {
                 self.listed.retired.push((name.to_owned(), base));
                 self.retired.insert(name.to_owned());
                 self.retired_bases.insert(base);
-                let counts = counted.map(|counts| (name.to_owned(), counts));
-                self.listed.counts.extend(counts);
             }
+            let counts = counted.map(|counts| (name.to_owned(), counts));
+            self.listed.counts.extend(counts);
             return;
         }
         if retired || self.kept.contains_key(name) {
@@ -416,12 +416,14 @@ pub fn reads_by_its_rules(root: &Path) {
     assert_eq!(listed.near, ["spool-3", "spool-6", "spool-7"]);
     assert_eq!(listed.retired, [("spool-5".to_owned(), first + FLOOR)]);
     append_gone(root, "spool-4", first + 3 * FLOOR, &[2, 1]);
+    assert_eq!(read(root).counts.get("spool-4"), Some(&vec![2, 1]));
+    append_gone(root, "spool-4", first + 3 * FLOOR, &[3, 1]);
     let cut = fs::read_to_string(root.join(FILE)).expect("the list reads");
     let cut = format!("{cut}\nspool-2 {first} {GONE_MARK} 7");
     fs::write(root.join(FILE), cut).expect("the cut entry is laid");
     let listed = read(root);
     assert_eq!(names(root), [SPOOL, "spool-2"]);
-    assert_eq!(listed.counts.get("spool-4"), Some(&vec![2, 1]));
+    assert_eq!(listed.counts.get("spool-4"), Some(&vec![3, 1]));
     assert_eq!((listed.torn, listed.retired.len()), (2, 2));
 }
 

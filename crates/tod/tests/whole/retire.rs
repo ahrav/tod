@@ -20,6 +20,7 @@ const LOCK_TRY: Duration = Duration::from_millis(100);
 const RETIRED: &str = "is retired with";
 const STOOD: &str = "still stood";
 const HELD_BACK: &str = "is held back";
+const RECOUNTED: &str = "and now counts";
 
 pub const SITES: [&str; 7] = [
     "retire.begin:before",
@@ -300,8 +301,19 @@ fn finish_sealed(
         let Ok(write) = began else {
             return false;
         };
-        let stored = rows_of(&write, base).is_some_and(|rows| whole(&rows));
-        if !stored || !seal(write, base) {
+        let Some(rows) = rows_of(&write, base).filter(|rows| whole(rows)) else {
+            return false;
+        };
+        let ceiling = base + RANGE;
+        let sealed = rows.iter().take(named().len()).all(|(last, _)| *last == ceiling);
+        let counts: Vec<u64> = rows.iter().map(|(last, _)| last - base).collect();
+        let listed = crate::list::read(root).counts.remove(name);
+        if !sealed && listed.as_ref() != Some(&counts) {
+            crate::list::append_gone(root, name, base, &counts);
+            sites.pass("retire.entry:after");
+            eprintln!("host: retire: the retired {name} counted {listed:?} {RECOUNTED} {counts:?}");
+        }
+        if !sealed && !seal(write, base) {
             return false;
         }
     }
@@ -363,7 +375,7 @@ pub fn told(root: &Path) -> Option<(String, Vec<String>)> {
         }
         counted.push(format!("{name}:{counts:?}"));
     }
-    let mut lines = [0_usize; 3];
+    let mut lines = [0_usize; 4];
     let mut holds: Vec<u64> = Vec::new();
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -373,7 +385,7 @@ pub fn told(root: &Path) -> Option<(String, Vec<String>)> {
         let text = fs::read_to_string(entry.path()).unwrap_or_default();
         let told = text.lines().filter(|line| line.starts_with("host: retire: "));
         for line in told {
-            for (nth, kind) in [RETIRED, STOOD, HELD_BACK].iter().enumerate() {
+            for (nth, kind) in [RETIRED, STOOD, HELD_BACK, RECOUNTED].iter().enumerate() {
                 lines[nth] += usize::from(line.contains(kind));
             }
             let hold = line.split(" held ").nth(1);
@@ -382,10 +394,12 @@ pub fn told(root: &Path) -> Option<(String, Vec<String>)> {
         }
     }
     let note = format!(
-        "~ retire: retired={counted:?} by hosts={} finished={} held={} longest hold us={:?}",
+        "~ retire: retired={counted:?} by hosts={} finished={} held={} recounted={} longest hold \
+         us={:?}",
         lines[0],
         lines[1],
         lines[2],
+        lines[3],
         holds.iter().max()
     );
     Some((note, differing))
