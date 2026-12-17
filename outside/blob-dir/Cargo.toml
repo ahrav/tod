@@ -18,6 +18,10 @@ mutants = []
 [dependencies]
 tod-core = { path = "../../crates/tod-core" }
 
+[dev-dependencies]
+# `tests/shipped.rs` runs the suite and the further cases over the workspace's local blob store.
+tod-blob-fs = { path = "../../crates/tod-blob-fs" }
+
 [[test]]
 name = "mutants"
 required-features = ["mutants"]

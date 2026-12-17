@@ -127,6 +127,7 @@ mutants! {
     PutLeaksToOthers, CompartmentsApart, "put writes its blob into every compartment the root holds";
     RepeatAcrossCompartments, CompartmentsApart, "put writes no file where another compartment holds the bytes";
     EmptyBlobShared, CompartmentsApart, "the empty blob stands once for every compartment";
+    NewCompartmentCopiesABlob, CompartmentsApart, "a compartment's first put copies into it the first blob of the compartment the handle made before it";
     PutSkipsEmpty, EmptyBytesAreABlob, "put of empty bytes returns the hash and writes no file";
     EmptyFileIsAbsent, EmptyBytesAreABlob, "get answers none for a blob of no bytes";
     OneBlobACompartment, SecondBlobLeavesFirst, "put removes the compartment's other blobs";
@@ -145,6 +146,7 @@ struct State {
     puts: BTreeMap<(String, String), u32>,
     order: BTreeMap<String, Vec<String>>,
     own: BTreeMap<(String, String), Vec<u8>>,
+    made: Vec<(String, String, Vec<u8>)>,
 }
 
 /// The directory adapter with the rule of `mutant` broken.
@@ -310,6 +312,17 @@ impl BlobStore for Broken {
                         return Ok(hash);
                     }
                 }
+                inner.put(compartment, bytes)
+            }
+            M::NewCompartmentCopiesABlob => {
+                let mut state = self.state();
+                if state.made.iter().all(|(made, ..)| *made != dir) {
+                    if let Some((_, first, kept)) = state.made.last() {
+                        inner.write(&dir, first, kept)?;
+                    }
+                    state.made.push((dir, name, bytes.to_vec()));
+                }
+                drop(state);
                 inner.put(compartment, bytes)
             }
             M::EmptyBlobShared if bytes.is_empty() => {

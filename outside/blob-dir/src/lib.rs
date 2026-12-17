@@ -12,6 +12,7 @@
 pub mod broken;
 pub mod compare;
 pub mod concurrent;
+pub mod further;
 pub mod scratch;
 pub mod sequence;
 
