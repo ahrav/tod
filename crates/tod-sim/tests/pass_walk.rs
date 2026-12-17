@@ -3,11 +3,12 @@
 //! scheduled action before a drawn port call of the pass. After the pass the case reads the record and checks
 //! the four rules of `RULES`. The engine places an action by the ordinal of the worker's port call alone.
 //!
-//! Replay one seed with `TOD_SEED=<seed> cargo test -p tod-sim --test pass_walk -- --nocapture`.
+//! Replay one seed with
+//! `TOD_SEED=<seed> TOD_WALKS=1 cargo test -p tod-sim --test pass_walk -- --nocapture`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::Arrival;
@@ -29,7 +30,7 @@ use tod_core::verbs::{
 };
 use tod_kernel::{Kernel, PassKind, RunLimits, Worker};
 use tod_sim::ports::{
-    Call, Engine, Grant, Keys, Method, OperationPut, Outcome, Probe, SlotId, Verb, slot_ports,
+    Call, Engine, Grant, Keys, Method, OperationPut, Outcome, Probe, SlotId, Verb, hold, slot_ports,
 };
 
 const START: u64 = 1_700_000_000_000;
@@ -37,7 +38,6 @@ const FAR_MS: u64 = 1 << 40;
 const WORKER: SlotId = SlotId(0);
 const SETUP: SlotId = SlotId(1);
 
-/// With `TOD_SEED` unset, a run walks the seeds `0..SEEDS`.
 const SEEDS: u64 = 4096;
 
 const ONE_LINE: usize = 0;
@@ -143,7 +143,7 @@ struct Hand {
 
 impl Hand {
     fn watch(&self) -> MutexGuard<'_, Watch> {
-        self.watch.lock().unwrap_or_else(PoisonError::into_inner)
+        hold(&self.watch, "the walk's watch")
     }
 
     fn setup_grant(&self, call: &Call) -> Grant {
@@ -190,7 +190,7 @@ impl Engine for Hand {
                 }
                 Some(_) => "outside the method's grants".to_owned(),
                 None => {
-                    let other = self.other.lock().unwrap_or_else(PoisonError::into_inner);
+                    let other = hold(&self.other, "the walk's second handle");
                     let acted = other.as_ref().map(|other| {
                         let did = other.act(act, pick);
                         (did, rows(&other.host, other.task))
@@ -664,7 +664,7 @@ fn world(seed: u64) -> World {
         host: Arc::clone(&host),
         task,
     };
-    *hand.other.lock().unwrap_or_else(PoisonError::into_inner) = Some(other);
+    *hold(&hand.other, "the walk's second handle") = Some(other);
     World {
         host,
         hand,
@@ -874,13 +874,16 @@ impl Sum {
 }
 
 fn walk_all(name: &str, acts: &[Act]) -> (Sum, Sum) {
-    let seeds: Vec<u64> = match std::env::var("TOD_SEED") {
-        Ok(text) => vec![
-            text.parse()
-                .expect("TOD_SEED is a decimal unsigned 64-bit value"),
-        ],
-        Err(_) => (0..SEEDS).collect(),
+    let number = |name: &str, unset: u64| match std::env::var(name) {
+        Ok(text) => text
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}={text} is a decimal number")),
+        Err(_) => unset,
     };
+    let first = number("TOD_SEED", 0);
+    let seeds: Vec<u64> = (0..number("TOD_WALKS", SEEDS))
+        .map(|n| first.wrapping_add(n))
+        .collect();
     let (mut calm, mut armed) = (Sum::default(), Sum::default());
     for &seed in &seeds {
         let twin = walk(seed, Vec::new());
