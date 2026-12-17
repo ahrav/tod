@@ -10,8 +10,9 @@ one sync fails, the automatic checkpoint reports nothing, every call answers `Ok
 the frames above the mark behind a sync that passes; the log then starts again, and the pages of the first pass
 stand in no log and on no disk. A model that fails one sync call at a time bore this out, and so did runs on XFS
 over a failing device (issue #291). The loss shows at a power loss, or the kernel dropping the file's cached
-pages: the harness branch `tod/tod-1/outside/explore-store-sync-faults/bet-9` at `1d532fe3` records, on the default
-branch at `1b656ea3`, a record store that does not open in 4,370 of 48,476 power-loss images on XFS over both
+pages: runs on XFS with the harness of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-9` at `1d532fe3`
+read, on the default
+branch at `1b656ea3`, a record store that does not open in 4,370 of 48,476 power-loss images over both
 stores, and on the live files with no power loss once the kernel dropped the file's cached pages. Where the early
 pass copied into blocks the device already holds, one failed `fdatasync` of `store.db` left a store that opens,
 passes the engine's quick check and integrity check, and answers older versions of 856 acknowledged rewrites of
