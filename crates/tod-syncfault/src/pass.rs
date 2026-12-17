@@ -119,7 +119,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         ["puts", store, dir, log, count] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let count: u64 = count.parse().expect("a count");
-            let from = acknowledged(&log).last().map_or(0, |last| last + 1);
+            let from = numbered(&log).map_or(0, |last| last + 1);
             let store = match held(store, &dir) {
                 Ok(store) => store,
                 Err(error) => {
@@ -160,4 +160,16 @@ pub fn run(args: &[&str]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn numbered(log: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let puts = text.lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        match (fields.next(), fields.next()) {
+            (Some("C"), Some(n)) => n.parse::<u64>().ok(),
+            _ => None,
+        }
+    });
+    puts.max()
 }
