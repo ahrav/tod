@@ -57,7 +57,8 @@ pub struct Header {
 /// can follow committed effects, among them alert notes that `status` recorded before a later raise or its
 /// second read failed, a cancel walk that stopped part way or whose read after it failed, a commit whose outcome
 /// is unknown, and an output write that failed after the command's work. The fixed worker id is enough because
-/// no command claims a lease.
+/// `run` uses the kernel only to read rows, raise alerts and cancel a task.
+/// `Load::Recovery` claims leases in `recovery::drain_after_stop` under worker ids that `worker_id` mints.
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
     let print_header = |head: Header| print(out, render::header(head.at, head.paused_at, None));
     let result = match command {

@@ -444,9 +444,43 @@ mod sv_02_args_refused_line {
         }
     }
 
-    /// The closed list of environment names that `tod`'s sources read outside their test modules is empty.
+    /// `READS` pairs each permitted environment read outside test modules with its required file.
+    const READS: [(&str, &str); 1] = [(
+        "src/main.rs",
+        "load::run(name, &load::parent(std::env::var_os(\"TMPDIR\")))",
+    )];
+
+    /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
+    /// matches, and the count of each entry's matches in its file.
+    fn judged(found: &[(String, String)]) -> (Vec<String>, Vec<usize>) {
+        let (mut reads, mut counts) = (Vec::new(), vec![0; READS.len()]);
+        for (path, text) in found {
+            for (at, line) in outside_tests(text).lines().enumerate() {
+                let mut rest = line.to_owned();
+                for (count, (file, read)) in counts.iter_mut().zip(READS) {
+                    if *path == format!("{}/{file}", env!("CARGO_MANIFEST_DIR")) {
+                        *count += rest.matches(read).count();
+                        rest = rest.replace(read, "");
+                    }
+                }
+                let calls = [
+                    "env::var",
+                    "use std::env",
+                    "env::temp_dir",
+                    "env::home_dir",
+                    "env::{",
+                    "env as ",
+                ];
+                if calls.iter().any(|call| rest.contains(call)) {
+                    reads.push(format!("{path}:{at}: {line}"));
+                }
+            }
+        }
+        (reads, counts)
+    }
+
     #[test]
-    fn the_sources_read_no_environment_value() {
+    fn the_sources_read_the_environment_by_the_closed_list_alone() {
         let mut found = Vec::new();
         sources(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
@@ -457,19 +491,53 @@ mod sv_02_args_refused_line {
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
         );
-        let mut reads = Vec::new();
-        for (path, text) in &found {
-            let text = outside_tests(text);
-            for (at, line) in text.lines().enumerate() {
-                if ["env::var", "env::vars", "use std::env", "env::{", "env as "]
-                    .iter()
-                    .any(|call| line.contains(call))
-                {
-                    reads.push(format!("{path}:{at}: {line}"));
-                }
-            }
-        }
+        let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
+        assert_eq!(counts, [1], "each read of the list stands once in its file");
+        let read = READS[0].1;
+        let at = |file: &str| format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
+        let planted = [
+            (
+                at("src/main.rs"),
+                format!("fn main() {{ {read}; }}\nfn g() {{ {read}; }}\n"),
+            ),
+            (
+                at("src/serve/args.rs"),
+                format!("fn parse() {{ {read}; }}\n"),
+            ),
+            (
+                at("src/load.rs"),
+                "fn h() { f(std::env::home_dir()); }\n".to_owned(),
+            ),
+            (
+                at("src/serve/src/main.rs"),
+                format!("fn main() {{ {read}; }}\n"),
+            ),
+            (
+                at("src/serve/stop.rs"),
+                "use std::{env as e};\nuse std::env::{var_os as get};\n".to_owned(),
+            ),
+            (
+                at("src/main.rs"),
+                "fn main() { let tmp = std::env::var_os(\"TMPDIR\"); }\n".to_owned(),
+            ),
+        ];
+        let planted: Vec<(String, String)> = planted.into_iter().collect();
+        let (reads, counts) = judged(&planted);
+        let files: Vec<&str> = reads
+            .iter()
+            .map(|read| read.split(':').next().unwrap_or(read))
+            .collect();
+        let expected = [
+            "src/serve/args.rs",
+            "src/load.rs",
+            "src/serve/src/main.rs",
+            "src/serve/stop.rs",
+            "src/serve/stop.rs",
+            "src/main.rs",
+        ];
+        assert_eq!(files, expected.map(at), "{reads:?}");
+        assert_eq!(counts, [2], "a second read in its file counts");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -996,45 +1064,55 @@ mod sv_16_the_peer_asks_twice {
         ));
     }
 
-    /// The service's modules name no item of the child-process runner, so the service builds and runs its
-    /// cases with the feature `runner-child` off.
     #[test]
-    fn the_service_names_no_item_of_the_child_process_runner() {
+    fn no_command_names_an_item_of_the_child_process_runner() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();
-        super::sv_02_args_refused_line::sources(&src.join("serve"), &mut found);
-        let entry = std::fs::read_to_string(src.join("serve.rs")).expect("the entry's module");
-        found.push(("serve.rs".to_owned(), entry));
-        assert!(
-            found.len() >= 9,
-            "{:?}",
-            found.iter().map(|(path, _)| path).collect::<Vec<_>>()
-        );
-        let named: Vec<&str> = found
-            .iter()
-            .filter(|(_, text)| {
-                [
-                    "tod_runner_child",
-                    "ChildRunner",
-                    "child_runner",
-                    "runner-child",
-                ]
+        super::sv_02_args_refused_line::sources(&src, &mut found);
+        let under = |path: &str| {
+            let path = Path::new(path)
+                .strip_prefix(&src)
+                .expect("a file under src");
+            path.to_str().expect("a UTF-8 path").to_owned()
+        };
+        let named = |found: &[(String, String)], names: &[&str]| {
+            let mut files: Vec<String> = found
                 .iter()
-                .any(|name| text.contains(name))
-            })
-            .map(|(path, _)| path.as_str())
-            .collect();
-        assert_eq!(named, Vec::<&str>::new());
-        let manifest = include_str!("../Cargo.toml");
-        let tables: Vec<&str> = manifest
-            .split("[[")
-            .filter(|table| table.contains("name = \"serve") || table.contains("name = \"shadow\""))
-            .collect();
-        assert_eq!(tables.len(), 4, "the service's four test tables");
-        assert!(
-            tables.iter().all(|table| !table.contains("runner-child")),
-            "{tables:?}"
-        );
+                .filter(|(_, text)| names.iter().any(|name| text.contains(name)))
+                .map(|(path, _)| under(path))
+                .collect();
+            files.sort();
+            files
+        };
+        let on_the_path = [
+            "main.rs",
+            "cli.rs",
+            "load.rs",
+            "burst.rs",
+            "recovery/disk.rs",
+            "footprint.rs",
+            "serve/run.rs",
+        ];
+        for file in on_the_path {
+            assert!(found.iter().any(|(path, _)| under(path) == file), "{file}");
+        }
+        let items = [
+            "tod_runner_child",
+            "ChildRunner",
+            "child_runner",
+            "runner-child",
+            "runner_child",
+        ];
+        let module = ["descriptors::", "mod descriptors"];
+        assert_eq!(named(&found, &items), ["descriptors.rs"]);
+        assert_eq!(named(&found, &module), ["lib.rs"]);
+        let at = |file: &str| src.join(file).display().to_string();
+        let moved = [
+            (at("serve/descriptors.rs"), "ChildRunner".to_owned()),
+            (at("serve/lib.rs"), "mod descriptors;".to_owned()),
+        ];
+        assert_eq!(named(&moved, &items), ["serve/descriptors.rs"]);
+        assert_eq!(named(&moved, &module), ["serve/lib.rs"]);
     }
 
     #[test]
@@ -1430,13 +1508,39 @@ mod sv_19_the_step_reads_the_pause_first {
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
             &mut found,
         );
-        for call in [".pass()", ".take_in()"] {
+        let named = |text: &str, name: &str| {
+            let method = text.matches(&format!(".{name}(")).count();
+            let call = format!("::{name}");
+            let path = text.match_indices(&call).filter(|(at, call)| {
+                let next = text[at + call.len()..].chars().next();
+                !next.is_some_and(|next| next.is_alphanumeric() || next == '_')
+            });
+            method + path.count()
+        };
+        let planted = "w.pass(/* c */); Worker::pass(&mut w); let f = Worker::take_in; x::passed(); x::take_in_all();";
+        assert_eq!((named(planted, "pass"), named(planted, "take_in")), (2, 1));
+        let called = |text: &str, name: &str| text.matches(&format!(".{name}()")).count();
+        assert_eq!(
+            (called(planted, "pass"), called(planted, "take_in")),
+            (0, 0)
+        );
+        for name in ["pass", "take_in"] {
             let sites: Vec<&str> = found
                 .iter()
-                .flat_map(|(path, text)| text.matches(call).map(move |_| path.as_str()))
+                .flat_map(|(path, text)| (0..named(text, name)).map(move |_| path.as_str()))
                 .collect();
-            assert_eq!(sites.len(), 1, "{call}: {sites:?}");
-            assert!(sites[0].ends_with("serve/run.rs"), "{call}: {sites:?}");
+            assert_eq!(sites.len(), 1, "{name}: {sites:?}");
+            assert!(sites[0].ends_with("serve/run.rs"), "{name}: {sites:?}");
+            let calls: Vec<&str> = found
+                .iter()
+                .flat_map(|(path, text)| (0..called(text, name)).map(move |_| path.as_str()))
+                .collect();
+            assert_eq!(
+                calls.len(),
+                1,
+                "the one site of {name} is its call: {calls:?}"
+            );
+            assert!(calls[0].ends_with("serve/run.rs"), "{name}: {calls:?}");
         }
         for path in ["::pass(", "::take_in("] {
             let named: Vec<&str> = found
