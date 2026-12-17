@@ -346,6 +346,8 @@ impl IntakeSpool {
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
+    /// If the check passes and the log is nonempty, `empty_log` calls `rewrite` and then truncates the log before
+    /// `open` returns the handle.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
     /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
@@ -361,13 +363,19 @@ impl IntakeSpool {
     /// # Errors
     ///
     /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, or `Layout` for the corresponding validation
-    /// errors. For other failures, `Failed` identifies the step. The mode checks resolve entries by name, so the
+    /// errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
+    /// checkpoint answers `Failed` at "empty the spool's log" with code 5, and a failed open, read, write or sync of
+    /// the log answers `Failed` at "sync the spool's log" with the system's code. The mode checks resolve entries by
+    /// name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
     ///
     /// If the directory's sync fails, the engine attempts to remove the empty log when the last connection closes.
     /// A later successful `open` leaves both the earlier log's removal and the durability of its directory entry
     /// uncertain.
+    ///
+    /// A power loss after the `PRAGMA main.wal_checkpoint(TRUNCATE)` of `empty_log` and before its last `sync`
+    /// can leave the log's truncation unpersisted.
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
         Self::enter(dir, connect, |dir: &Path| File::open(dir), &File::sync_all)
     }
@@ -478,7 +486,8 @@ impl IntakeSpool {
     }
 
     /// `adopt` rechecks the file on `connection` while it holds the close checkpoint. A first open keeps `live`'s
-    /// lock exclusive until `sync` has passed, and the connection closes before `live` releases the lock. `path`
+    /// lock exclusive until the directory's `sync` has passed and `empty_log` has returned, and the connection
+    /// closes before `live` releases the lock. `path`
     /// identifies the main database file.
     fn adopt(
         connection: Connection,
@@ -490,6 +499,7 @@ impl IntakeSpool {
         Self::admit(connection, path, live, expected, sync, true, Owed::Nothing)
     }
 
+    /// When `empty_log` returns an error, `admit` drops the connection before clearing `HOLD`.
     fn admit(
         connection: Connection,
         path: &Path,
@@ -1117,6 +1127,9 @@ fn empty_log(
     sync(&log).map_err(OpenError::io(LOG_SYNC))
 }
 
+/// `rewrite` makes the WAL frames counted before `BEGIN IMMEDIATE` durable before the checkpoint. After a failed
+/// sync, the kernel can hold the log's pages clean while the device lacks them; writing the same bytes marks the
+/// pages dirty again, so `sync` writes them.
 fn rewrite(
     connection: &Connection,
     log: &File,
