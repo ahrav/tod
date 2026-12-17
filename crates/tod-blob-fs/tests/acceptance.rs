@@ -518,6 +518,23 @@ mod acceptance {
                     }
                 }
 
+                /// `told` returns the text after `{TOKEN} {word} ` up to the next `;` on the same line.
+                fn told(&self, word: &str, what: &str) -> String {
+                    let end = Instant::now() + self.deadline;
+                    let wanted = format!("{TOKEN} {word} ");
+                    let late = format!("no line {word} before the deadline");
+                    loop {
+                        let Some(line) = self.next(end, what, &late) else {
+                            panic!("{what}: the child ended before {word}");
+                        };
+                        if let Some((_, rest)) = line.split_once(&wanted)
+                            && let Some((value, _)) = rest.split_once(';')
+                        {
+                            return value.to_owned();
+                        }
+                    }
+                }
+
                 /// `framed` consumes the matching frame, so callers must request frames in pipe order.
                 fn framed(&self, word: &str, what: &str) -> bool {
                     let end = Instant::now() + self.deadline;
@@ -1479,6 +1496,25 @@ mod acceptance {
                         }))
                         .expect("install the log hook");
                 }
+                let passes: [Arc<AtomicU64>; 3] = Default::default();
+                let (counted, pass_armed) = (passes.clone(), Arc::clone(&armed));
+                connection
+                    .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                        if let rusqlite::hooks::AuthAction::Pragma {
+                            pragma_name,
+                            pragma_value: Some(mode),
+                        } = context.action
+                            && pragma_name.eq_ignore_ascii_case("wal_checkpoint")
+                            && pass_armed.load(Ordering::SeqCst)
+                            && let Some(place) = ["NOOP", "FULL", "TRUNCATE"]
+                                .iter()
+                                .position(|name| mode.eq_ignore_ascii_case(name))
+                        {
+                            counted[place].fetch_add(1, Ordering::SeqCst);
+                        }
+                        rusqlite::hooks::Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
                 store
                     .adopt(plan.home, connection)
                     .expect("adopt the hooked connection");
@@ -1488,6 +1524,11 @@ mod acceptance {
                 armed.store(false, Ordering::SeqCst);
                 assert_eq!(put, Ok(batch_hashes(&batch)), "the planned batch succeeds");
                 if cut == 3 {
+                    let [noop, full, truncate] =
+                        passes.each_ref().map(|count| count.load(Ordering::SeqCst));
+                    report(&format!(
+                        "passes noop={noop} full={full} truncate={truncate}"
+                    ));
                     report("cut 3");
                     block();
                 }
@@ -1533,6 +1574,7 @@ mod acceptance {
                         Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
                     running.what = format!("{}, {what}", running.what);
                     let protocol = running.protocol();
+                    let passes = (*cut == 3).then(|| protocol.told("passes", &what));
                     protocol.expect(&format!("cut {cut}"), &what);
                     reached += 1;
                     running.child.kill().expect("kill the child");
@@ -1559,6 +1601,21 @@ mod acceptance {
                             grown >= 3 * HALF_MIB as u64,
                             "{what}: the automatic checkpoint behind the commit grew the compartment's file by \
                              {grown} bytes"
+                        );
+                        assert_eq!(
+                            passes.as_deref(),
+                            Some("noop=1 full=0 truncate=0"),
+                            "{what}: behind its commit the batch read the log once on the child's connection and \
+                             prepared neither a full nor a truncating pass, so the copy that grew the file is the \
+                             engine's automatic checkpoint, which the adopted connection keeps"
+                        );
+                    }
+                    if *cut == 3 && len != HALF_MIB {
+                        assert_eq!(
+                            passes.as_deref(),
+                            Some("noop=0 full=0 truncate=0"),
+                            "{what}: under the byte gate the batch prepared no checkpoint statement on the child's \
+                             connection"
                         );
                     }
                     let store = open(&root);
