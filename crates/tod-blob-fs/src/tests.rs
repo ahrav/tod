@@ -6866,6 +6866,7 @@ mod batch {
 
     #[test]
     fn a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer() {
+        use std::os::unix::fs::FileExt;
         use std::sync::atomic::AtomicBool;
 
         use crate::ErrorClass;
@@ -6884,11 +6885,26 @@ mod batch {
         );
         let statements: [Arc<AtomicUsize>; 3] = Default::default();
         let denying = Arc::new(AtomicBool::new(false));
+        let lengths: Arc<Mutex<Vec<u64>>> = Arc::default();
         {
             let (counts, denied) = (statements.clone(), Arc::clone(&denying));
+            let (read, name) = (Arc::clone(&lengths), log.clone());
             let mut state = store.lock();
             state.threshold = 2;
             let entry = state.open.get_mut(&at).expect("the compartment is open");
+            entry
+                .connection
+                .update_hook(Some(
+                    move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                        if table == "blob" {
+                            let length = fs::symlink_metadata(&name).map_or(0, |found| found.len());
+                            read.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(length);
+                        }
+                    },
+                ))
+                .expect("install the update hook");
             entry
                 .connection
                 .authorizer(Some(move |context: AuthContext<'_>| {
@@ -6921,6 +6937,8 @@ mod batch {
                 .each_ref()
                 .map(|count| count.load(Ordering::SeqCst))
         };
+        let written =
+            || std::mem::take(&mut *lengths.lock().unwrap_or_else(PoisonError::into_inner));
         let new: Vec<Vec<u8>> = (0..9).map(|n| numbered(n, 400)).collect();
         assert!(
             new.iter().all(|bytes| bytes.len() < GATE)
@@ -6936,6 +6954,12 @@ mod batch {
         let first: [&[u8]; 4] = [&new[0], b"stored", &new[1], &new[2]];
         assert_eq!(store.put_batch(at, &first), Ok(hashes(&first)));
         assert_eq!(
+            written(),
+            [0, 0, 0],
+            "beside the empty log the update hook reads a length of 0 as the connection writes each of the batch's three \
+             rows"
+        );
+        assert_eq!(
             ran(),
             [1, 1, 0],
             "the batch's commit reads the log once and runs one full pass"
@@ -6947,9 +6971,20 @@ mod batch {
         );
 
         store.lock().bound = 1;
+        let held = fs::symlink_metadata(&log).map_or(0, |found| found.len());
+        assert!(
+            held > 0,
+            "the log holds the first batch's frames ahead of the batch at the bound"
+        );
         let second: [&[u8]; 3] = [&new[3], &new[4], &new[5]];
         assert_eq!(store.put_batch(at, &second), Ok(hashes(&second)));
         store.lock().bound = crate::write::LOG_BOUND;
+        assert_eq!(
+            written(),
+            [0, 0, 0],
+            "at the bound the truncating pass ran ahead of the batch's first write: the log of {held} bytes holds \
+             no byte as the connection writes each of the batch's three rows"
+        );
         assert_eq!(
             ran(),
             [2, 2, 1],
@@ -6962,11 +6997,17 @@ mod batch {
         );
 
         let unwritten = whole(&path);
+        let held = fs::symlink_metadata(&log).map_or(0, |found| found.len());
         denying.store(true, Ordering::SeqCst);
         let third: [&[u8]; 4] = [&new[6], &new[7], b"stored", &new[8]];
         let error = store
             .put_batch(at, &third)
             .expect_err("the denied pass fails its batch");
+        assert!(
+            held > 0 && written() == [held; 3],
+            "under the bound a batch runs no truncating pass ahead of its write: the log keeps its {held} bytes as \
+             the connection writes each of the batch's three rows"
+        );
         assert_eq!(
             (error.kind(), error.detail()),
             (PortErrorKind::OutcomeUnknown, DENIED)
@@ -7040,6 +7081,70 @@ mod batch {
                 "every payload of the three batches reads back"
             );
         }
+
+        let later = [numbered(9, 24), numbered(10, 24)];
+        let fourth: [&[u8]; 3] = [&later[0], b"stored", &later[1]];
+        assert_eq!(
+            next.put_batch(at, &fourth),
+            Ok(hashes(&fourth)),
+            "a fourth batch commits two rows into the log, which the open handle keeps in place"
+        );
+        let retry = open(&root);
+        assert_eq!(
+            retry.get(at, &ContentHash::of(&later[0])),
+            Ok(Some(later[0].clone())),
+            "a get through a third handle caches the page of the fourth batch's first row"
+        );
+        let place = whole(&log)
+            .windows(later[0].len())
+            .position(|window| window == later[0])
+            .expect("a frame of the log holds the fourth batch's first payload");
+        let changed = numbered(11, 24);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .expect("open the log")
+            .write_all_at(&changed, u64::try_from(place).expect("an offset fits u64"))
+            .expect("change the payload's bytes in its frame");
+        let fresh = open_file(&path).expect("open a fresh connection");
+        let row = |connection: &rusqlite::Connection| -> Vec<u8> {
+            connection
+                .query_row(
+                    "SELECT data FROM blob WHERE hash = ?1",
+                    [&ContentHash::of(&later[0]).as_bytes()[..]],
+                    |row| row.get(0),
+                )
+                .expect("read the row of the fourth batch's first payload")
+        };
+        assert_eq!(
+            row(&fresh),
+            changed,
+            "the changed frame stands under the payload's hash"
+        );
+        assert_eq!(
+            retry.put_batch(at, &fourth),
+            Ok(hashes(&fourth)),
+            "the fourth batch again, as the third handle's first use"
+        );
+        assert_eq!(
+            row(&fresh),
+            later[0],
+            "the first use empties the log ahead of the batch's probes: the probe reads the changed row from the \
+             file, and the batch writes the acknowledged bytes again"
+        );
+        assert!(
+            !whole(&log).is_empty(),
+            "the retried batch writes the changed row into the emptied log"
+        );
+        assert_eq!(rows(&root, at), 12, "the retried batch stores no row");
+        for bytes in fourth {
+            assert_eq!(
+                retry.get(at, &ContentHash::of(bytes)),
+                Ok(Some(bytes.to_vec())),
+                "each payload of the fourth batch reads back through the handle that retried it"
+            );
+        }
+        drop((retry, fresh));
         drop(next);
         dir.finish();
     }
