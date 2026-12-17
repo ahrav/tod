@@ -18,6 +18,7 @@ use tod_store_sqlite::HostClock;
 use super::Stops;
 use super::args::Args;
 use super::health::{HealthFile, Reason, Status};
+use super::host::HostFns;
 use super::layout::{Layout, SPOOL};
 use super::peer;
 use super::setup::{self, Opened};
@@ -70,7 +71,13 @@ pub fn service_ports(
     }
 }
 
-pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) -> Option<Wired> {
+pub fn wire(
+    args: &Args,
+    root: &Path,
+    store_clock: &HostClock,
+    stops: &Stops,
+    fns: HostFns,
+) -> Option<Wired> {
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -81,7 +88,7 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     layout.make().ok()?;
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
-    match open(&layout, store_clock, &clock, stops) {
+    match open(&layout, store_clock, &clock, stops, fns) {
         Ok((opened, entropy)) => Some(Wired {
             layout,
             health,
@@ -102,10 +109,11 @@ fn open(
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
     stops: &Stops,
+    fns: HostFns,
 ) -> Result<(Opened, Arc<OsEntropy>), Reason> {
     let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops)?;
+    let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
     let producer_directory =
         std::fs::File::open(layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
     producer_directory

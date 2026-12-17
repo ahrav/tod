@@ -743,7 +743,7 @@ mod ld_3_one_line_and_status {
         case.keep(&spool.join(tod_intake_spool::LOCK_FILE), false);
         let failed = load::within(&sticky, |dir| {
             let var = case.keep(&case.keep(dir, true).join("var"), true);
-            fs::create_dir(&var).expect("the root's var");
+            support::private_dirs(&var);
             fs::write(case.keep(&var.join("tod"), false), b"a file").expect("a file at var/tod");
             load::concurrent(dir, &load::host_clock())
         });

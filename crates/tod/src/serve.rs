@@ -1,5 +1,6 @@
 pub mod args;
 pub mod health;
+pub mod host;
 pub mod layout;
 pub mod peer;
 pub mod run;
@@ -20,17 +21,18 @@ use self::stop::Stop;
 #[cfg(feature = "host-os")]
 use self::{
     health::{HealthFile, Status},
+    host::HostFns,
     run::{Faults, Stepper, Wait},
 };
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
-/// `Host` lets the caller supply the store clock, the loop's wait, and the stop callback.
 #[cfg(feature = "host-os")]
 pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
     pub stops: Stops,
+    pub fns: HostFns,
 }
 
 /// After writing `healthy`, `entry` hands `STARTED` to a thread of its own, which writes it to standard output.
@@ -75,7 +77,7 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
         let _ = writeln!(std::io::stderr(), "{}", args::USAGE);
         return 2;
     };
-    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops) else {
+    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, host.fns) else {
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened), wired.health);

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tod::operator;
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
@@ -180,7 +181,31 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         store_clock: clock.host(),
         wait,
         stops,
+        fns: fns(),
     }
+}
+
+fn on_xfs(_: &Path) -> Option<String> {
+    Some(XFS.to_owned())
+}
+
+fn mask_0022() -> Option<u32> {
+    Some(0o022)
+}
+
+pub fn fns() -> HostFns {
+    HostFns {
+        file_system: on_xfs,
+        umask: mask_0022,
+        sync: fs::File::sync_all,
+    }
+}
+
+pub fn private_dirs(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700);
+    made.create(dir).expect("the directories are made");
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -409,7 +434,7 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
 
 pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops());
+    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops(), fns());
     wired.expect("the root wires")
 }
 

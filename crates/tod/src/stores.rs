@@ -170,7 +170,7 @@ pub(crate) fn make_owned_dir(dir: &Path, uid: u32) -> io::Result<()> {
     let dir = resolve(dir)?;
     make_private_root(&dir)?;
     let found = fs::symlink_metadata(&dir)?;
-    if found.uid() != uid {
+    if found.uid() != uid || found.mode() & 0o077 != 0 {
         return Err(ErrorKind::PermissionDenied.into());
     }
     if found.mode() & 0o700 != 0o700 {
@@ -440,6 +440,30 @@ mod tests {
         super::make_owned_dir(&dir, uid).expect("the run's user owns it");
         case.remove(&[dir.join("kept")], &[dir, case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    #[test]
+    fn a_standing_directory_with_a_bit_for_a_group_or_others_is_refused_and_kept() {
+        let rows = [(0o750, None), (0o705, None), (0o755, None), (0o055, None)];
+        let kept = [(0o700, Some(0o700)), (0o500, Some(0o700))];
+        for (standing, made) in rows.into_iter().chain(kept) {
+            let case = scratch("opened");
+            let dir = case.path().join("var");
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("a directory");
+            fs::set_permissions(&dir, Permissions::from_mode(standing)).expect("a mode");
+            let uid = super::run_user().expect("the run's user");
+            let answer = super::make_owned_dir(&dir, uid).map_err(|error| error.kind());
+            let refused = made.map_or(Err(ErrorKind::PermissionDenied), |_| Ok(()));
+            assert_eq!(answer, refused, "{standing:o}");
+            assert_eq!(mode(&dir), made.unwrap_or(standing), "{standing:o}");
+            fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
+            case.remove(&[], &[dir, case.path().to_path_buf()])
+                .expect("the case's names are removed");
+        }
     }
 
     #[test]

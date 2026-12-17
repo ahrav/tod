@@ -112,7 +112,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         root.parent(),
         "the control is a sibling of the service root"
     );
-    fs::create_dir_all(root.join("var")).expect("var");
+    support::private_dirs(&root.join("var"));
     let planted = [root.join("planted"), root.join("var").join("planted")];
     for path in &planted {
         fs::write(path, "a planted file").expect("a planted file");
@@ -127,8 +127,14 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
 
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
     let wired = || {
-        tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops())
-            .expect("the service root wires")
+        tod::serve::wire::wire(
+            &args,
+            &root,
+            &clock.host(),
+            &support::no_stops(),
+            support::fns(),
+        )
+        .expect("the service root wires")
     };
     let fresh = wired();
     let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];

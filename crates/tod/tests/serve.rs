@@ -591,7 +591,7 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     fn leftovers(case: &Case, count: usize) -> Vec<(String, u64)> {
         let tod = case.layout().tod().to_path_buf();
-        std::fs::create_dir_all(&tod).expect("var/tod is made");
+        support::private_dirs(&tod);
         for at in 0..count {
             std::fs::create_dir(tod.join(format!("setup-cut-{at}"))).expect("a leftover");
         }
@@ -1122,6 +1122,7 @@ mod sv_16_the_peer_asks_twice {
             store_clock: _,
             wait: _,
             stops: _,
+            fns: _,
         } = support::host(
             &StoreClock::at(START),
             support::done_at_first_wait(),
@@ -2266,7 +2267,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     fn over_a_stale_temporary_file_the_start_reads_healthy() {
         let case = Case::new("serve-health-stale");
         let tod = case.layout().tod().to_path_buf();
-        std::fs::create_dir_all(&tod).expect("var/tod");
+        support::private_dirs(&tod);
         std::fs::write(tod.join(HEALTH_NEW), "a stale line\nand another\n").expect("a stale file");
         let open = std::fs::Permissions::from_mode(0o644);
         std::fs::set_permissions(tod.join(HEALTH_NEW), open).expect("a wider mode");
@@ -3618,5 +3619,190 @@ mod the_guard_of_a_test_child {
             .settled()
             .expect_err("the deadline passed behind the pipes' end");
         assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+    }
+}
+
+mod the_state_directories_at_the_entry {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        let found = std::fs::symlink_metadata(path).expect("the directory reads");
+        found.permissions().mode() & 0o7777
+    }
+
+    fn set(dir: &Path, mode: u32) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("a mode");
+    }
+
+    #[test]
+    fn a_var_or_var_tod_with_a_bit_for_a_group_or_others_ends_the_start_with_nothing_written() {
+        for (at, opened) in [("var", 0o750), ("var/tod", 0o705)] {
+            let case = Case::new("serve-state-dirs");
+            let dir = case.root().join(at);
+            support::private_dirs(&dir);
+            set(&dir, opened);
+            let (stops, written) = support::written();
+            let clock = StoreClock::at(START);
+            let host = support::host(&clock, support::done_at_first_wait(), stops);
+            assert_eq!(
+                tod::serve::entry(support::line(), case.root(), host),
+                1,
+                "{at}"
+            );
+            assert_eq!(
+                support::words_of(&written),
+                Vec::<&str>::new(),
+                "{at}: no write"
+            );
+            assert!(!case.layout().health().exists(), "{at}: no health file");
+            assert_eq!(mode(&dir), opened, "{at}: the mode stands");
+            assert_eq!(
+                support::listing(&dir),
+                Vec::new(),
+                "{at}: nothing is made in it"
+            );
+            set(&dir, 0o700);
+            assert_eq!(start(&case), 0, "{at}: the control starts");
+            assert_eq!(support::status(&case.layout()).0, "healthy", "{at}");
+            case.finish();
+        }
+    }
+}
+
+mod the_set_ups_syncs_at_the_entry {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::MetadataExt;
+    use tod::serve::layout::{HEALTH, SINK, SPOOL};
+
+    type Identity = (u64, u64);
+
+    thread_local! {
+        static CALLS: RefCell<Vec<Identity>> = const { RefCell::new(Vec::new()) };
+        static FAIL_AT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn failing(file: &std::fs::File) -> std::io::Result<()> {
+        let found = file.metadata()?;
+        let calls = CALLS.with_borrow_mut(|calls| {
+            calls.push((found.dev(), found.ino()));
+            calls.len()
+        });
+        if calls == FAIL_AT.get() {
+            return Err(std::io::Error::other("a planted failed sync"));
+        }
+        file.sync_all()
+    }
+
+    fn start_failing(case: &Case, at: usize) -> (u8, Vec<Identity>) {
+        FAIL_AT.set(at);
+        CALLS.with_borrow_mut(Vec::clear);
+        let clock = StoreClock::at(START);
+        let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+        host.fns.sync = failing;
+        let status = tod::serve::entry(support::line(), case.root(), host);
+        (status, CALLS.take())
+    }
+
+    fn identity(path: &Path) -> Identity {
+        let found = std::fs::symlink_metadata(path).expect("the name reads");
+        (found.dev(), found.ino())
+    }
+
+    fn reads(case: &Case) -> (String, Option<String>) {
+        let (status, reason) = support::status(&case.layout());
+        (status, reason.as_str().map(str::to_owned))
+    }
+
+    fn unhealthy(reason: &str) -> (String, Option<String>) {
+        ("unhealthy".to_owned(), Some(reason.to_owned()))
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        support::listing(dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    fn tree(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
+        let mut found = Vec::new();
+        support::files_under(dir, &mut found);
+        let mut tree: Vec<_> = found
+            .into_iter()
+            .map(|path| (path.clone(), support::inode(&path)))
+            .collect();
+        tree.sort();
+        tree
+    }
+
+    #[test]
+    fn a_failed_sync_of_the_sink_or_of_the_staging_directory_ends_the_start_with_sink() {
+        for at in [1, 2] {
+            let case = Case::new("serve-sync-sink");
+            let (status, calls) = start_failing(&case, at);
+            assert_eq!(status, 1, "sync {at}");
+            assert_eq!(reads(&case), unhealthy("sink"), "sync {at}");
+            let tod = case.layout().tod().to_path_buf();
+            let left = names(&tod);
+            let staging = left.iter().find(|name| name.starts_with("setup-"));
+            let staging = tod.join(staging.expect("one staging directory"));
+            assert_eq!(left.len(), 2, "{left:?}: the health file and one leftover");
+            assert!(left.contains(&HEALTH.to_owned()), "{left:?}");
+            assert_eq!(names(&staging), [SINK], "sync {at}: the sink's file alone");
+            let handed = [identity(&staging.join(SINK)), identity(&staging)];
+            assert_eq!(
+                calls,
+                handed[..at],
+                "sync {at}: the failed call is the last"
+            );
+            assert_eq!(start(&case), 0, "sync {at}: the next start");
+            assert_eq!(support::status(&case.layout()).0, "healthy", "sync {at}");
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn a_failed_sync_of_var_tod_ends_the_start_with_stores_and_leaves_data_as_it_stands() {
+        let case = Case::new("serve-sync-tod");
+        let layout = case.layout();
+        let (status, calls) = start_failing(&case, 3);
+        assert_eq!(status, 1, "a first start");
+        assert_eq!(reads(&case), unhealthy("stores"), "a first start");
+        assert_eq!(
+            names(layout.data()),
+            ["blobs", "records", SINK, SPOOL],
+            "data stands whole"
+        );
+        let handed = [
+            layout.data().join(SINK),
+            layout.data().to_path_buf(),
+            layout.tod().to_path_buf(),
+        ];
+        assert_eq!(
+            calls,
+            handed.map(|path| identity(&path)),
+            "the failed call is the last"
+        );
+        assert_eq!(start(&case), 0, "the next start");
+        assert_eq!(support::status(&layout).0, "healthy");
+        let before = tree(layout.data());
+        let (status, calls) = start_failing(&case, 1);
+        assert_eq!(status, 1, "a standing root");
+        assert_eq!(reads(&case), unhealthy("stores"), "a standing root");
+        assert_eq!(
+            calls,
+            [identity(layout.tod())],
+            "the failed call is the last"
+        );
+        assert_eq!(
+            tree(layout.data()),
+            before,
+            "no name or inode under data changes"
+        );
+        assert_eq!(start(&case), 0, "the next start on the standing root");
+        assert_eq!(support::status(&layout).0, "healthy");
+        case.finish();
     }
 }

@@ -19,6 +19,7 @@ use tod_store_sqlite::{HostClock, SqliteStore};
 
 use super::Stops;
 use super::health::Reason;
+use super::host::{HostFns, XFS};
 use super::layout::{LEFTOVERS, Layout, SINK, SPOOL};
 use super::stop::Stop;
 use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Stores};
@@ -45,16 +46,28 @@ pub fn set_up(
     publish: &BTreeSet<DestinationId>,
     ids: (&dyn Clock, &dyn Entropy),
     stops: &Stops,
+    fns: HostFns,
 ) -> Result<Opened, Reason> {
+    if (fns.umask)().is_none_or(|mask| mask & 0o700 != 0) {
+        return Err(Reason::Stores);
+    }
     layout.make().map_err(|_| Reason::Stores)?;
     if !stores::stands(layout.data()).map_err(|_| Reason::Stores)? {
+        on_xfs(fns, layout.tod(), Reason::Stores)?;
         let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;
         if leftovers >= LEFTOVERS {
             return Err(Reason::Stores);
         }
-        build(layout, store_clock, publish, ids, stops)?;
+        build(layout, store_clock, publish, ids, stops, fns)?;
     }
-    open(layout, store_clock)
+    open(layout, store_clock, fns)
+}
+
+fn on_xfs(fns: HostFns, dir: &Path, reason: Reason) -> Result<(), Reason> {
+    (fns.file_system)(dir)
+        .filter(|kind| kind == XFS)
+        .map(drop)
+        .ok_or(reason)
 }
 
 fn build(
@@ -63,6 +76,7 @@ fn build(
     publish: &BTreeSet<DestinationId>,
     ids: (&dyn Clock, &dyn Entropy),
     stops: &Stops,
+    fns: HostFns,
 ) -> Result<(), Reason> {
     let (_, entropy) = ids;
     let staging = layout
@@ -70,7 +84,7 @@ fn build(
         .join(format!("setup-{:032x}", entropy.next_u128()));
     stores::make_new_private_dir(&staging).map_err(|_| Reason::Stores)?;
     stops(Stop::Staging(&staging));
-    make_sink(&staging).map_err(|_| Reason::Sink)?;
+    make_sink(&staging, fns.sync).map_err(|_| Reason::Sink)?;
     stops(Stop::Sink);
     let made = stores::create_on(&staging, store_clock.clone()).map_err(|_| Reason::Stores)?;
     stops(Stop::Stores);
@@ -88,15 +102,15 @@ fn build(
     Ok(())
 }
 
-fn make_sink(staging: &Path) -> io::Result<()> {
+fn make_sink(staging: &Path, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
     let sink = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(staging.join(SINK))?;
     sink.set_permissions(Permissions::from_mode(0o600))?;
-    sink.sync_all()?;
-    File::open(staging)?.sync_all()
+    sync(&sink)?;
+    sync(&File::open(staging)?)
 }
 
 fn unclosed(staging: &Path) -> io::Result<Option<Reason>> {
@@ -123,6 +137,19 @@ fn private(path: &Path, dir: bool, uid: u32) -> bool {
     };
     let owned = |found: fs::Metadata| found.uid() == uid && found.mode() & 0o077 == 0;
     fs::symlink_metadata(path).is_ok_and(|found| kind(&found) && owned(found))
+}
+
+fn compartments(blobs: &Path, uid: u32) -> io::Result<bool> {
+    for entry in fs::read_dir(blobs)? {
+        let entry = entry?;
+        if tod_blob_fs::is_compartment_file(&entry.file_name()) {
+            let found = fs::symlink_metadata(entry.path())?;
+            if !found.is_file() || found.uid() != uid {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn register(
@@ -162,11 +189,19 @@ fn register(
     Ok(())
 }
 
-fn open(layout: &Layout, store_clock: &HostClock) -> Result<Opened, Reason> {
+fn open(layout: &Layout, store_clock: &HostClock, fns: HostFns) -> Result<Opened, Reason> {
     File::open(layout.tod())
-        .and_then(|dir| dir.sync_all())
+        .and_then(|dir| (fns.sync)(&dir))
         .map_err(|_| Reason::Stores)?;
     let data = layout.data();
+    for (dir, reason) in [
+        (data.to_path_buf(), Reason::Stores),
+        (data.join(RECORDS), Reason::Stores),
+        (data.join(BLOBS), Reason::Stores),
+        (data.join(SPOOL), Reason::Spool),
+    ] {
+        on_xfs(fns, &dir, reason)?;
+    }
     let uid = stores::run_user().map_err(|_| Reason::Stores)?;
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
@@ -194,6 +229,9 @@ fn open(layout: &Layout, store_clock: &HostClock) -> Result<Opened, Reason> {
     if fs::symlink_metadata(index).is_ok_and(|index| !index.is_file()) {
         return Err(Reason::Spool);
     }
+    if !compartments(&data.join(BLOBS), uid).unwrap_or(false) {
+        return Err(Reason::Stores);
+    }
     let opened = stores::open_on(data, store_clock.clone()).map_err(|_| Reason::Stores)?;
     if opened.blobs.root_fault().is_some() {
         return Err(Reason::Stores);
@@ -213,7 +251,7 @@ mod tests {
     use std::fs::{self, DirBuilder, Permissions};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    use super::private;
+    use super::{compartments, private};
     use crate::stores::{self, Scratch};
 
     #[test]
@@ -239,6 +277,41 @@ mod tests {
         );
         fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
         case.remove(&[file], &[dir, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn a_compartment_file_of_another_owner_is_refused_and_the_marker_is_not_read() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "setup-compartments").expect("a new scratch directory");
+        let blobs = case.path().join("blobs");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&blobs)
+            .expect("a directory");
+        let (file, marker) = (
+            blobs.join(format!("{}.db", "0a".repeat(16))),
+            blobs.join("LAYOUT"),
+        );
+        for name in [&file, &marker] {
+            fs::write(name, "x").expect("a file");
+        }
+        let uid = stores::run_user().expect("the run's user");
+        assert_eq!(compartments(&blobs, uid).ok(), Some(true));
+        assert_eq!(
+            compartments(&blobs, uid + 1).ok(),
+            Some(false),
+            "another owner"
+        );
+        fs::remove_file(&file).expect("the compartment's file is removed");
+        let marker_only = compartments(&blobs, uid + 1).ok();
+        assert_eq!(marker_only, Some(true), "the marker is not judged");
+        assert!(
+            compartments(&blobs.join("absent"), uid).is_err(),
+            "a failed listing"
+        );
+        case.remove(&[marker], &[blobs, case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 }
