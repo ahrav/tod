@@ -4818,7 +4818,7 @@ mod directory_sync {
         fn a_quarantined_call_beside_a_filled_log_has_emptied_it() {
             for (adopted, opens) in [(false, true), (false, false), (true, true), (true, false)] {
                 let dir = logged_store("quarantined-emptied");
-                let syncs = Syncs::new(&dir, Some("directory"));
+                let (syncs, full) = (Syncs::new(&dir, Some("directory")), len(&dir));
                 let open = |path: &Path| {
                     if opens {
                         File::open(path)
@@ -4835,14 +4835,14 @@ mod directory_sync {
                     Some(Phase::DirectorySync),
                     "a quarantined handle; {leg}"
                 );
-                let mut expected = vec![("log", Some(0))];
+                let mut expected = vec![("log", full), ("log", Some(0))];
                 if opens {
                     expected.push(("directory", Some(0)));
                 }
                 assert_eq!(
                     syncs.calls(),
                     expected,
-                    "the emptied log, then the directory; {leg}"
+                    "the log at its full length, the emptied log, then the directory; {leg}"
                 );
                 assert_eq!(
                     len(&dir),
