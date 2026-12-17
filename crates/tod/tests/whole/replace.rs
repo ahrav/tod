@@ -56,6 +56,7 @@ const PAIR: &str = "TOD_WHOLE_PAIR";
 pub const NAMED: &str = "TOD_WHOLE_NAMED";
 const NAMED_LATER: &str = "TOD_WHOLE_NAMED_LATER";
 pub const NAMED_FIRST: &str = "TOD_WHOLE_NAMED_FIRST";
+const FIRST_LIMIT_MS: &str = "TOD_WHOLE_FIRST_LIMIT_MS";
 pub const LATE_FEED: &str = "TOD_WHOLE_LATE_FEED";
 const FEED_B_MS: &str = "TOD_WHOLE_FEED_B_MS";
 const FEEDER: &str = "TOD_WHOLE_FEEDER";
@@ -739,12 +740,14 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let mut behind_first = None;
     if first_alone {
         let mut none = (None, Vec::new());
-        hosts.push(crate::run_host(
+        let limit = crate::number(FIRST_LIMIT_MS).map(|millis| millis as u64);
+        hosts.push(crate::run_host_with(
             &root,
             shape,
             &Cut::None,
             "first",
             &mut none,
+            limit,
         ));
         let before = crate::report(&root, shape);
         let differing = crate::differences(&before, &shape.settled());
