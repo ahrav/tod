@@ -410,6 +410,7 @@ mod ld_3_one_line_and_status {
                 "each figure is its bench's value: {bench}"
             );
         }
+        let case = Fixture::new("load-bench-refusals");
         for part in [
             Footprint {
                 events: 99_999,
@@ -425,7 +426,28 @@ mod ld_3_one_line_and_status {
             },
         ] {
             assert_eq!(growth(part), refused(Load::Growth), "{part:?}");
+            for measure in tod::MEASURED {
+                let line = tod::footprint::run(measure, case.root(), |_| Ok(part));
+                let unread = "the bench failed to read a line from the footprint";
+                assert!(
+                    line.as_ref().is_err_and(|line| line.starts_with(unread)),
+                    "the footprint's bench refuses the reading that the load refuses: {line:?}"
+                );
+            }
         }
+        for measure in tod::MEASURED {
+            assert_eq!(
+                tod::footprint::run(measure, case.root(), |_| Ok(footprint)),
+                Ok(tod::measured_line(measure, &footprint).expect("a whole footprint's line")),
+                "the footprint's bench prints the reading that the load prints"
+            );
+        }
+        assert_eq!(
+            support::listing(case.root()),
+            [],
+            "each run of the bench removed its directory"
+        );
+        case.finish();
     }
 
     #[test]

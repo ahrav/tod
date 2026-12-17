@@ -326,6 +326,29 @@ mod tests {
     }
 
     #[test]
+    fn the_bench_prints_a_whole_drain_and_refuses_one_that_is_an_item_short() {
+        let case = scratch("short");
+        let items = crate::recovery::ITEMS;
+        let whole = Drained {
+            polls: 6,
+            claims: items,
+            contexts: items,
+            steps: items,
+            items,
+            elapsed: Duration::from_millis(2_500),
+        };
+        let line = crate::drained_line(&whole).expect("a whole drain's line");
+        assert_eq!(run_in(&case, |_| (None, Ok(whole))), Ok(line));
+        let short = Drained {
+            items: items - 1,
+            ..whole
+        };
+        let error = run_in(&case, |_| (None, Ok(short))).expect_err("a drain one item short");
+        assert!(error.starts_with("read a line from the drain"), "{error}");
+        fs::remove_dir(&case).expect("the runs left their case's directory empty");
+    }
+
+    #[test]
     fn the_bench_prints_the_value_its_drain_measured() {
         let case = scratch("measure");
         let mut seen = None;
