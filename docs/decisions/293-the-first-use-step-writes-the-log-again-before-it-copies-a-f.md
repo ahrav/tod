@@ -65,8 +65,11 @@ A write of the same bytes marks the log's pages dirty, so the sync behind it wri
 sync left of them. The frame count is the reading's, taken ahead of the lock: a frame that a peer appends behind the
 reading stands behind that peer's own commit and its sync. The write lock keeps a writer from starting the log again
 under the write, which would put new frames where old bytes are written back, and it keeps out a peer's checkpoint
-that restarts or truncates the log, since those hold the write lock too. A reader reads the same bytes throughout,
-and a peer's passive checkpoint copies the same bytes. The lock is released ahead of the pass, which takes it again:
+that restarts or truncates the log, since those hold the write lock too. A reader reads the same bytes throughout.
+The write lock keeps out no passive checkpoint: the handles of this adapter run none of the engine's, and the pass
+that one of them runs behind a commit gives up at the write lock and stops ahead of its first frame, as the `291`
+entry has it; a connection that runs the engine's automatic checkpoint can still copy frames between the reading
+and the second write's sync, which limit 7 below states. The lock is released ahead of the pass, which takes it again:
 a commit that lands between the two is synced by its writer and copied by the pass. The bound by the file's length
 covers a peer whose truncating checkpoint emptied the log between the reading and the lock: the write then puts back
 what the file holds and no byte past it.
@@ -125,6 +128,9 @@ that stands under the spool's acknowledged position from another cause is no par
   statement again. The call can wait up to the connection's busy timeout twice, at `BEGIN IMMEDIATE` and at its pass.
 - The call writes to the log's file through a descriptor of its own. The bytes it writes are the bytes it read,
   under the engine's write lock.
+- The second write holds the write lock while it reads, writes and syncs the log: beside a log near the bound of
+  256 MiB that is a read and a write of that much and one sync, and a peer's commit waits behind it under the
+  peer's own busy timeout.
 - An adopted connection's authorizer sees, ahead of the step's pass, one compilation of the NOOP reading, one of
   `PRAGMA main.page_size`, and the transaction statements `BEGIN` and `ROLLBACK`.
 - A call beside an empty entry, made by its own first read or by a peer, syncs that entry before it returns a handle.
@@ -225,20 +231,42 @@ The landed entries keep their bytes. Each row quotes a sentence and says how it 
 6. **The step's other limits stand,** as the `277` and `291` entries state them: the span between the pass's
    truncation and the sync of the emptied log, and the close checkpoint of a handle that no failed pass quarantined.
    The engine's restart window stands as well; the spool's ticket of this cycle writes its entry.
+7. **A copy ahead of the second write's sync.** On an adopted connection whose caller left the engine's automatic
+   checkpoint on, the commit of a pending layout step or of the raise, which runs ahead of the step, can start a
+   passive checkpoint that copies frames before the second write's sync; so can a peer connection that runs the
+   engine's automatic checkpoint, between the reading and that sync. The `291` entry's limits 1 and 2 state those
+   connections. A caller turns the automatic checkpoint off by setting `wal_autocheckpoint` to 0 before the call, and
+   `open` sets it so on its own connection.
+8. **Pages dropped ahead of the second write's read.** The engine rebuilds the log's index from the cached pages at
+   the connection's first read, and the second write reads the log behind the checks. Where the kernel drops the
+   failed pages inside that span, the second write reads what the device holds and makes it durable, and the pass
+   copies it unchecked, since the step checks no frame and holds no checksum. The window with no power loss is so
+   cut from the whole copy to the span from the connection's first read to the second write's read.
+9. **A busy reading.** The NOOP reading answers the engine's busy row at once where its read of the index's header
+   meets a writer's update of it; the call then gives the step's busy answer, and the next call runs the step again.
+10. **The open by name.** The step opens the log for reading and writing by its name behind the check of the entry,
+   in two acts, as the `277` entry's limit 7 states for its read-only open; the landed precondition that processes
+   of this binary alone create or replace entries in the store's directory rules out a replacement between them.
 
 The blob store and the intake spool, whose tickets of the same rule stand beside this one, a repair on ext4, the
 power cut on the deployment's class of volume and a check of the log's checksums are no part of this entry.
 
 ## The cases
 
-`the_step_writes_the_log_again_and_syncs_it_ahead_of_its_pass`, in the module of the `291` entry's cases of
-`src/tests.rs`, holds the rule: beside the `277` entry's fixture of a cleanly closed store whose log holds one more
-commit, 4,152 bytes, with the log's modification time set to a fixed instant in the past, an adoption answers `Ok`,
-and the record of its authorizer and its sync function ends with the reading, `BEGIN`, the log's sync at 4,152
-bytes with its time moved, `ROLLBACK`, the truncating statement, the log's sync at 0 bytes and the directory's sync.
-Its second leg hands over a connection whose authorizer ignores the step's `BEGIN IMMEDIATE`: the call answers
-`Failed` at `empty the store's log` with the class `Other` and the code 0, with no sync and the file's and the log's
-bytes as they were.
+Three cases of the module of the `291` entry's cases in `src/tests.rs` hold the rule.
+`the_step_writes_the_log_again_and_syncs_it_ahead_of_its_pass`: beside the `277` entry's fixture of a cleanly
+closed store whose log holds one more commit, 4,152 bytes, with the log's modification time set to a fixed instant
+in the past, an adoption answers `Ok`, and the record of its authorizer and its sync function ends with the reading,
+`BEGIN`, the log's sync at 4,152 bytes with its time moved, `ROLLBACK`, the truncating statement, the log's sync at 0
+bytes and the directory's sync; its second leg hands over a connection whose authorizer ignores the step's `BEGIN
+IMMEDIATE`, and the call answers `Failed` at `empty the store's log` with the class `Other` and the code 0, with no
+sync, the file's and the log's bytes as they were and the log's time unmoved.
+`a_denied_statement_of_the_second_write_refuses_the_step_ahead_of_the_pass` denies the reading, the page size and
+the `ROLLBACK` in turn: each refuses at `empty the store's log` with the engine's code for a denied statement and
+runs no pass, and only the denied `ROLLBACK` follows a sync of the log.
+`the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte`, through both bodies, reads a log of three pieces
+of 1 MiB or more unchanged at the step's first sync and every record whole behind the call.
+
 The landed cases that record the step's statements and syncs read the new order exactly, each edited in a commit of
 its own that names the old and the new expectation; the pull request's description lists them. The authorizers of
 those cases record the reading as `wal_checkpoint = noop` and count, answer and deny the checkpoint statement alone,
@@ -246,13 +274,18 @@ so the `277` entry's denied checkpoint still denies the truncating statement. Th
 mode that fails the log's sync at 0 bytes alone, which the cases of a failed sync of the emptied log use so that the
 pass still runs ahead of the failure they read; the `277` entry's case 10 keeps the mode that fails every sync of the
 log, where the step stops at the sync of the log written again, copies no frame, and leaves the file's and the log's
-bytes as they were. Case 7 of that entry runs five legs: three on a peer whose full checkpoint takes the checkpoint
-lock and waits at the write lock that the step holds during its write, which keep the function's busy answer, its
-refusal at a denied read of the timeout and its wait under a timeout of 5 seconds, and two on the landed peer whose
-full checkpoint holds the write lock, where the step answers busy at `BEGIN IMMEDIATE` on a zero timeout with no
-checkpoint statement compiled and, under 5 seconds, waits and empties the log.
+bytes as they were. Its case 4 reads the log's time unmoved beside a writer, where the write lock answers busy, and
+moved beside a reader. Its case 7 runs five legs. Two stand on the landed peer whose full checkpoint holds the write
+lock while it waits for a reader: on a zero timeout the step answers busy at `BEGIN IMMEDIATE` with no checkpoint
+statement compiled, and with a busy handler of the caller's own, which releases the peer and joins its thread, the
+handler runs once ahead of any checkpoint statement and the call empties the log behind one run. Three stand on a
+peer whose full checkpoint takes the checkpoint lock and waits at a holder's write lock, which the holder releases
+before the call, so the step's pass meets the checkpoint lock alone: they keep the function's busy answer on a zero
+timeout, its refusal at a denied read of the timeout, and its wait at that lock.
 
-One wrong build turns no case red: the frame count taken from the file's length in place of the reading, since the
-fixture's log holds no byte behind its frames; the diff shows the reading. The write bounded by the frame count
-alone, with no bound by the file's length, turns the case of a log of one byte red: its read past the file's end
-answers at `sync the store's log`.
+Two wrong builds turn no case red. The frame count taken from the file's length in place of the reading: the
+fixture's log holds no byte behind its frames, and the diff shows the reading. A write of a prefix of the log alone,
+such as its header or its first piece: the bytes written back equal the bytes they replace, so no unit case can tell
+the pages that were dirtied from those that were not, and the harness's rows, which model the page cache, read that
+difference. The write bounded by the frame count alone, with no bound by the file's length, turns the case of a log
+of one byte red: its read past the file's end answers at `sync the store's log`.
