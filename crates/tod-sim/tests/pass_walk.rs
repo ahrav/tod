@@ -20,8 +20,8 @@ use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryKey,
     DestinationId, EffectKind, EventKind, Key, Operation, OperationId, OperationState, PayloadRef,
-    Scope, ScopeId, SourceCursor, SourceId, TaskId, Timestamp, TraceId, Trigger, Wait, WaitState,
-    WorkerId,
+    Scope, ScopeId, SourceCursor, SourceId, TaskId, TaskState, Timestamp, TraceId, Trigger, Wait,
+    WaitState, WorkerId,
 };
 use tod_core::run::RunReply;
 use tod_core::trace::TraceLabel;
@@ -37,6 +37,7 @@ const START: u64 = 1_700_000_000_000;
 const FAR_MS: u64 = 1 << 40;
 const WORKER: SlotId = SlotId(0);
 const SETUP: SlotId = SlotId(1);
+const FRESH: SlotId = SlotId(2);
 
 const SEEDS: u64 = 4096;
 
@@ -44,8 +45,9 @@ const ONE_LINE: usize = 0;
 const OPEN_LISTED: usize = 1;
 const RECONCILED: usize = 2;
 const ENDED_CLEAN: usize = 3;
+const TAKEN_UP: usize = 4;
 
-const RULES: [(&str, &str); 4] = [
+const RULES: [(&str, &str); 5] = [
     (
         "one line a row",
         "Each pair of kind word and id stands on at most one line of a stored checkpoint.",
@@ -67,6 +69,12 @@ const RULES: [(&str, &str); 4] = [
         "A pass that ends its wake before a run starts leaves the stored checkpoints and the runner's runs \
          as they were, and its commits put operations it confirms from a write the destination held at the \
          pass's start, the entries of those outcomes, and the task's row where the pass renewed the lease.",
+    ),
+    (
+        "an ended wake is taken up again",
+        "Behind a pass that ended its wake, once the lease has lapsed, a fresh worker claims the task and \
+         its next pass starts a run whose checkpoint keeps the first three rules; a cancelled task stays \
+         unclaimed.",
     ),
 ];
 
@@ -422,7 +430,7 @@ fn checkpoint_lines(
 
 /// `shots` holds the task's rows at the start of the pass, after each act of the second handle and at the end
 /// of the pass, in that order.
-fn judge_started(host: &InMemoryPorts, shots: &[Rows], checked: &mut [u64; 4]) -> Broken {
+fn judge_started(host: &InMemoryPorts, shots: &[Rows], checked: &mut [u64; 5]) -> Broken {
     let (Some(before), Some(after)) = (shots.first(), shots.last()) else {
         return Vec::new();
     };
@@ -681,7 +689,52 @@ struct Seen {
     fired: Vec<Fired>,
     broken: Broken,
     start: Rows,
-    checked: [u64; 4],
+    checked: [u64; 5],
+}
+
+fn is_cancelled(host: &InMemoryPorts, task: TaskId) -> bool {
+    let row = host.record_store().get(&Key::Task(task));
+    let row = row.expect("the in-memory store answers a read");
+    let state = row.map(|row| match row.into_record() {
+        Record::Task(task) => task.state,
+        _ => TaskState::Cancelled,
+    });
+    state == Some(TaskState::Cancelled)
+}
+
+fn taken_up(
+    world: (&Arc<InMemoryPorts>, &Arc<Hand>, &Arc<InMemoryRunner>),
+    task: TaskId,
+) -> Broken {
+    let (host, hand, runner) = world;
+    host.record_store().advance(LEASE_TERM_MS + 1_000);
+    let now = host.record_store().now();
+    let seat = Arc::new(host.worker());
+    seat.clock()
+        .set(now.expect("the in-memory store answers its clock"));
+    let (ports, _gate) = slot_ports(FRESH, seat, hand.clone());
+    let limits = RunLimits::new(8, 60_000, PageLimit::MAX);
+    let own = SourceId::new("own").expect("a valid source");
+    let fresh = Worker::new(ports, runner.clone(), vec![own], limits);
+    let mut fresh = fresh.expect("a worker");
+    let runs = runner.runs().len();
+    let seek = fresh.pass().did;
+    let before = rows(host, task);
+    let wake = fresh.pass().did;
+    let after = rows(host, task);
+    let passes = (seek, wake);
+    if is_cancelled(host, task) {
+        let rests = passes == (PassKind::Idle, PassKind::Idle) && runner.runs().len() == runs;
+        let text = format!("a fresh worker's passes over the cancelled task answer {passes:?}");
+        return Vec::from_iter((!rests).then_some((TAKEN_UP, text)));
+    }
+    if passes != (PassKind::Claimed, PassKind::Started) {
+        let text = format!("a fresh worker's passes answer {passes:?}");
+        return vec![(TAKEN_UP, text)];
+    }
+    let again = judge_started(host, &[before, after], &mut [0; 5]);
+    let named = |(rule, text): (usize, String)| (TAKEN_UP, format!("{}: {text}", RULES[rule].0));
+    again.into_iter().map(named).collect()
 }
 
 fn walk(seed: u64, plan: Vec<(u64, Act, u64)>) -> Seen {
@@ -729,8 +782,8 @@ fn walk(seed: u64, plan: Vec<(u64, Act, u64)>) -> Seen {
     shots.insert(0, start.clone());
     shots.push(end.clone());
     let ended = (runner.runs().len(), renewed);
-    let mut checked = [0; 4];
-    let broken = match did {
+    let mut checked = [0; 5];
+    let mut broken = match did {
         PassKind::Started => judge_started(&host, &shots, &mut checked),
         PassKind::Ended(_) | PassKind::Quiet => {
             checked[ENDED_CLEAN] += 1;
@@ -738,6 +791,11 @@ fn walk(seed: u64, plan: Vec<(u64, Act, u64)>) -> Seen {
         }
         ref other => vec![(ENDED_CLEAN, format!("the waking pass answers {other:?}"))],
     };
+    if did != PassKind::Started {
+        drop(worker);
+        checked[TAKEN_UP] += 1;
+        broken.extend(taken_up((&host, &hand, &runner), task));
+    }
     Seen {
         did,
         calls,
@@ -784,10 +842,10 @@ struct Sum {
     acts: BTreeMap<String, u64>,
     rows: BTreeMap<String, u64>,
     calls: Option<(u64, u64)>,
-    red: [u64; 4],
-    first: [Option<u64>; 4],
+    red: [u64; 5],
+    first: [Option<u64>; 5],
     reds: BTreeSet<(usize, u64)>,
-    checked: [u64; 4],
+    checked: [u64; 5],
     lost: BTreeSet<u64>,
     shown: Vec<String>,
 }
@@ -858,10 +916,11 @@ impl Sum {
         );
         println!("pass_walk: {name}: {leg}: rows at the start of the watched passes: {rows:?}");
         println!("pass_walk: {name}: {leg}: acts by what each did: {acts:?}");
-        let [lines, open, held, ended] = self.checked;
+        let [lines, open, held, ended, again] = self.checked;
         println!(
             "pass_walk: {name}: {leg}: judged: {lines} checkpoint lines, {open} rows open at both ends of a \
-             pass, {held} sent operations with a held write behind a started run, {ended} ended passes"
+             pass, {held} sent operations with a held write behind a started run, {ended} ended passes, \
+             {again} tasks behind an ended pass"
         );
         for (rule, (short, _)) in RULES.iter().enumerate() {
             let (red, first) = (self.red[rule], self.first[rule]);
@@ -919,7 +978,8 @@ fn the_waking_pass_keeps_four_rules_of_the_record() {
 fn only_a_lost_commit_answer_leaves_a_checkpoint_behind_an_ended_wake() {
     let (calm, armed) = walk_all("lost", &LOST);
     let shown = [calm.shown, armed.shown.clone()].concat().join("\n");
-    let first: u64 = calm.red.iter().chain(&armed.red[..ENDED_CLEAN]).sum();
+    let rest = calm.red.iter().chain(&armed.red[..ENDED_CLEAN]);
+    let first: u64 = rest.sum::<u64>() + armed.red[TAKEN_UP];
     assert_eq!(first, 0, "a rule is broken.\n{}\n{shown}", sentences());
     let seeds = armed.lost.len();
     let red = armed.red[ENDED_CLEAN];
