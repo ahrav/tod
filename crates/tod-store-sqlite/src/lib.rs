@@ -275,8 +275,7 @@ impl SqliteStore {
     /// engine's tools and then opens.
     ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
-    /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
-    /// a peer commits during close. A separate connection removes the log and index only under an exclusive
+    /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
@@ -889,9 +888,11 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
 }
 
 fn shared(main: &Path, log: &fs::Metadata) -> bool {
-    let at = |path: &Path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
-    let here = Some((log.dev(), log.ino()));
-    has_second_link(log) || at(main) == here || at(&sidecar(main, "-shm")) == here
+    let at = |path: &Path| match fs::metadata(path) {
+        Ok(found) => (found.dev(), found.ino()) == (log.dev(), log.ino()),
+        Err(error) => !absent(&error),
+    };
+    has_second_link(log) || at(main) || at(&sidecar(main, "-shm"))
 }
 
 fn validate_and_empty_log(
@@ -923,7 +924,7 @@ fn empty_log(connection: &Connection, main: &Path, sync: SyncDir<'_>) -> Result<
         Ok(())
     };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
-    emptied.and(synced)
+    synced.and(emptied)
 }
 
 fn checkpoint(connection: &Connection) -> Result<(), OpenError> {
