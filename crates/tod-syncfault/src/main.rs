@@ -55,18 +55,19 @@ fn main() -> ExitCode {
             writes::list(&PathBuf::from(log));
             ExitCode::SUCCESS
         }
-        ["writes", "apply", log, image, from, to, part] => {
+        ["writes", "apply", log, image, from, to, part, skip @ ..] => {
             let (log, image) = (PathBuf::from(log), PathBuf::from(image));
             let entry = |text: &str| text.parse().expect("an entry's number");
             let part = part.parse().expect("a count of sectors");
-            writes::apply(&log, &image, entry(from), entry(to), part);
+            let skip: Vec<usize> = skip.iter().map(|text| entry(text)).collect();
+            writes::apply(&log, &image, entry(from), entry(to), part, &skip);
             ExitCode::SUCCESS
         }
         ["sweep", rest @ ..] => sweep::run(rest),
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
-                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | fill DIR GROUPS EVERY | price DIR open|quick|integrity|counts | writes list LOG | writes apply LOG IMAGE FROM TO PART | probe DIR TASK work|claim|settle|cancel|reconcile | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
+                "usage: tod-syncfault scratch DIR | root DIR | dump DIR | fill DIR GROUPS EVERY | price DIR open|quick|integrity|counts | writes list LOG | writes apply LOG IMAGE FROM TO PART [SKIP ..] | probe DIR TASK work|claim|settle|cancel|reconcile | image synced|logs|mains DIR INTO | sweep [--store S] [--data M] [--names M] [--exit M] [--shape M] [--fail N] [--tail K] [--cut ahead,behind] [--skip WINDOW] [--events [--spread N]] [--quiet WORD] [--kernel skip] | race ..."
             );
             ExitCode::from(2)
         }

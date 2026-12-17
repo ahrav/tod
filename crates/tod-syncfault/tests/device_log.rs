@@ -93,3 +93,17 @@ fn apply_writes_the_first_sectors_of_the_entry_behind_its_range() {
         [0x11, 0x11, 0x11, 0xaa, 0x11, 0x11, 0x11, 0x11]
     );
 }
+
+#[test]
+fn apply_leaves_a_skipped_entry_out() {
+    let (log, image) = log("device-log-skip");
+    harness(
+        &["writes", "apply"],
+        &[&log, &image],
+        &["0", "4", "0", "0", "2"],
+    );
+    assert_eq!(
+        sectors(&image),
+        [0x55, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]
+    );
+}

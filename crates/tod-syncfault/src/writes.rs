@@ -91,9 +91,10 @@ pub fn list(log: &Path) {
     }
 }
 
-/// `apply` writes entries `from..to` into `image`. If `part > 0`, `apply` then writes the first
-/// `min(part, entries[to].sectors)` sectors of entry `to`. A discard entry writes zeros.
-pub fn apply(log: &Path, image: &Path, from: usize, to: usize, part: u64) {
+/// `apply` writes entries `from..to` into `image`, except the entries whose index `skip` holds. If
+/// `part > 0`, `apply` then writes the first `min(part, entries[to].sectors)` sectors of entry `to`. A
+/// discard entry writes zeros.
+pub fn apply(log: &Path, image: &Path, from: usize, to: usize, part: u64, skip: &[usize]) {
     let log = read(log);
     let image = OpenOptions::new()
         .write(true)
@@ -111,8 +112,10 @@ pub fn apply(log: &Path, image: &Path, from: usize, to: usize, part: u64) {
             .write_all_at(&bytes, entry.sector * log.sector_size)
             .expect("write into the image");
     };
-    for entry in &log.entries[from..to.max(from)] {
-        write(entry, entry.sectors);
+    for (index, entry) in log.entries.iter().enumerate().take(to).skip(from) {
+        if !skip.contains(&index) {
+            write(entry, entry.sectors);
+        }
     }
     if part > 0 {
         write(&log.entries[to], part.min(log.entries[to].sectors));
