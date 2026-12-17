@@ -400,7 +400,6 @@ fn every_commit_is_read_behind_a_refused_write_of_the_record_stores_file() {
 }
 
 #[test]
-#[ignore = "fails on main at 965a5b39: a put answers Ok behind a refused write of the engine's automatic checkpoint"]
 fn the_blob_store_answers_a_refused_write_of_a_compartments_file_with_an_error() {
     the_call_answers_an_error("blobs", &[40, 80, 120, 149]);
 }

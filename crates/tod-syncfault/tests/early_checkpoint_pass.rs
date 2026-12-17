@@ -282,13 +282,13 @@ schedule!(
 );
 schedule!(record_store_with_no_stop, "records-plain");
 
-losing!(blob_store_beside_a_stopped_reader, "blobs-reader");
+schedule!(blob_store_beside_a_stopped_reader, "blobs-reader");
 schedule!(blob_store_beside_a_peer_at_its_first_put, "blobs-writer");
-losing!(blob_store_beside_a_peer_past_its_first_put, "blobs-warm");
-losing!(blob_store_beside_a_reading_process, "blobs-process");
-losing!(blob_store_beside_a_committing_process, "blobs-pwriter");
-losing!(blob_store_first_use_beside_a_stopped_reader, "blobs-opener");
-losing!(
+schedule!(blob_store_beside_a_peer_past_its_first_put, "blobs-warm");
+schedule!(blob_store_beside_a_reading_process, "blobs-process");
+schedule!(blob_store_beside_a_committing_process, "blobs-pwriter");
+schedule!(blob_store_first_use_beside_a_stopped_reader, "blobs-opener");
+schedule!(
     blob_store_first_use_beside_a_reading_process,
     "blobs-popener"
 );
