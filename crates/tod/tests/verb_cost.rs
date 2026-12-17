@@ -507,6 +507,18 @@ fn run(case: &mut Scratch, name: &str, grown: Option<Kind>) -> Measured {
     note("dispatch");
     kernel.read(task, &Key::Event(event)).expect("read");
     note("read");
+    let kind = EffectKind::new("note").expect("a valid label");
+    let home = CompartmentId::of(scope_id());
+    let second = OperationId::derive(home, task, Serves::Goal, &kind, &tracker());
+    let effect = EffectRequest::new(kind, tracker(), b"second".to_vec());
+    let onward = Step::new(Vec::new(), Vec::new(), vec![effect], StepEnd::Continue);
+    kernel
+        .commit_step(&lease, onward)
+        .expect("the continuing step");
+    note("commit_step, continue with an effect");
+    let sent = kernel.dispatch(&lease, second);
+    assert_eq!(sent, Ok(OperationState::Confirmed), "the step's effect");
+    note("dispatch of the step's effect");
     let hold = CorrelationId::mint(at(LATE), 21).expect("an id time inside the id range");
     let amount = Cost::from_billionths(1);
     kernel
