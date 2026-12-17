@@ -36,11 +36,26 @@ fn head(bytes: &[u8]) -> Head {
         .unwrap_or_else(|error| panic!("{:?} parses: {error:?}", String::from_utf8_lossy(bytes)))
 }
 
+/// `fill_buf` fetches at most `chunk` bytes of `bytes` once every fetched byte is consumed. `fetched` counts the
+/// bytes fetched, `given` the bytes consumed and `reads` the calls of `fill_buf`.
 struct Chunked<'a> {
     bytes: &'a [u8],
     chunk: usize,
     given: usize,
+    fetched: usize,
     reads: usize,
+}
+
+impl<'a> Chunked<'a> {
+    fn new(bytes: &'a [u8], chunk: usize) -> Self {
+        Self {
+            bytes,
+            chunk,
+            given: 0,
+            fetched: 0,
+            reads: 0,
+        }
+    }
 }
 
 impl Read for Chunked<'_> {
@@ -54,8 +69,10 @@ impl Read for Chunked<'_> {
 impl BufRead for Chunked<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         self.reads += 1;
-        let left = &self.bytes[self.given..];
-        Ok(&left[..self.chunk.min(left.len())])
+        if self.fetched == self.given {
+            self.fetched += self.chunk.min(self.bytes.len() - self.fetched);
+        }
+        Ok(&self.bytes[self.given..self.fetched])
     }
 
     fn consume(&mut self, amount: usize) {
@@ -210,15 +227,16 @@ mod ls_3_head_bounds_and_framing {
         format!("GET /v1/health HTTP/1.1\r\n{lines}\r\n").into_bytes()
     }
 
-    fn chunked(bytes: &[u8], chunk: usize) -> (Result<(), HeadError>, usize) {
-        let mut reader = Chunked {
-            bytes,
-            chunk,
-            given: 0,
-            reads: 0,
-        };
+    /// The fetched count includes any bytes the final fetch reads past the consumed prefix.
+    fn chunked(bytes: &[u8], chunk: usize) -> (Result<(), HeadError>, usize, usize) {
+        let mut reader = Chunked::new(bytes, chunk);
         let read = read_head(&mut reader).map(|_| ());
-        (read, reader.given)
+        (read, reader.given, reader.fetched)
+    }
+
+    fn fetched_for(len: usize, chunk: usize, consumed: usize) -> usize {
+        let chunk = chunk.min(len);
+        (consumed.div_ceil(chunk) * chunk).min(len)
     }
 
     #[test]
@@ -231,10 +249,13 @@ mod ls_3_head_bounds_and_framing {
         for chunk in [1, 7, 4_096, usize::MAX] {
             let at = sized(HEAD_BYTES);
             assert_eq!(at.len(), HEAD_BYTES);
-            assert_eq!(chunked(&at, chunk), (Ok(()), HEAD_BYTES), "chunk {chunk}");
+            let read = chunked(&at, chunk);
+            assert_eq!(read, (Ok(()), HEAD_BYTES, HEAD_BYTES), "chunk {chunk}");
             let past = sized(HEAD_BYTES + 1);
             let read = chunked(&past, chunk);
-            assert_eq!(read, (Err(HeadError::Long), HEAD_BYTES), "chunk {chunk}");
+            let fetched = fetched_for(past.len(), chunk, HEAD_BYTES);
+            let long = (Err(HeadError::Long), HEAD_BYTES, fetched);
+            assert_eq!(read, long, "chunk {chunk}");
         }
     }
 
@@ -253,11 +274,21 @@ mod ls_3_head_bounds_and_framing {
     fn a_stream_whose_head_never_ends_gives_16_kib_and_no_more() {
         for fill in [b'a', 0, b' ', b':'] {
             let bytes = vec![fill; 2 * HEAD_BYTES];
-            assert_eq!(
-                chunked(&bytes, usize::MAX),
-                (Err(HeadError::Long), HEAD_BYTES),
-                "fill {fill}"
-            );
+            for chunk in [1, 7, 4_096, HEAD_BYTES, usize::MAX] {
+                let mut reader = Chunked::new(&bytes, chunk);
+                let read = read_head(&mut reader).map(|_| ());
+                assert_eq!(
+                    (read, reader.given),
+                    (Err(HeadError::Long), HEAD_BYTES),
+                    "fill {fill} chunk {chunk}"
+                );
+                let fetches = HEAD_BYTES.div_ceil(chunk.min(bytes.len()));
+                assert_eq!(
+                    (reader.fetched, reader.reads),
+                    (fetched_for(bytes.len(), chunk, HEAD_BYTES), fetches),
+                    "fill {fill} chunk {chunk}: the bytes fetched and the fetches"
+                );
+            }
         }
     }
 
@@ -328,15 +359,12 @@ mod ls_3_head_bounds_and_framing {
         let body: Vec<u8> = (0..40).map(|at| b'A' + at).collect();
         let bytes = [&request[..], &body].concat();
         for chunk in [1, 5, 16, request.len(), bytes.len()] {
-            let mut reader = Chunked {
-                bytes: &bytes,
-                chunk,
-                given: 0,
-                reads: 0,
-            };
+            let mut reader = Chunked::new(&bytes, chunk);
             let _ = read_head(&mut reader).expect("the head parses");
             assert_eq!(reader.reads, request.len().div_ceil(chunk), "chunk {chunk}");
             assert_eq!(&bytes[reader.given..], &body, "chunk {chunk}");
+            let fetched = fetched_for(bytes.len(), chunk, request.len());
+            assert_eq!(reader.fetched, fetched, "chunk {chunk}");
         }
     }
 
@@ -349,12 +377,7 @@ mod ls_3_head_bounds_and_framing {
         ];
         for bytes in heads {
             for chunk in 1..=bytes.len() {
-                let mut reader = Chunked {
-                    bytes,
-                    chunk,
-                    given: 0,
-                    reads: 0,
-                };
+                let mut reader = Chunked::new(bytes, chunk);
                 let head = read_head(&mut reader).expect("the head parses");
                 let shown = String::from_utf8_lossy(bytes);
                 assert_eq!(
@@ -364,12 +387,16 @@ mod ls_3_head_bounds_and_framing {
                 );
                 assert_eq!(framing(&head), Ok(3), "{shown:?} {chunk}");
                 assert_eq!(&bytes[reader.given..], b"abc", "{shown:?} {chunk}");
+                let fetched = fetched_for(bytes.len(), chunk, bytes.len() - 3);
+                assert_eq!(reader.fetched, fetched, "{shown:?} {chunk}");
             }
         }
         for chunk in [1, 7, usize::MAX] {
             let lines = vec![b'\n'; 2 * HEAD_BYTES];
             let read = chunked(&lines, chunk);
-            assert_eq!(read, (Err(HeadError::Long), HEAD_BYTES), "chunk {chunk}");
+            let fetched = fetched_for(lines.len(), chunk, HEAD_BYTES);
+            let long = (Err(HeadError::Long), HEAD_BYTES, fetched);
+            assert_eq!(read, long, "chunk {chunk}");
         }
         let unended = b"\r\n\rX\r\n\r\n";
         assert_eq!(
@@ -441,6 +468,12 @@ mod ls_3_head_bounds_and_framing {
             ("OPTIONS * HTTP/1.1\r\n\r\n", Err(Framing::Target)),
             ("GET /v1/health#x HTTP/1.1\r\n\r\n", Err(Framing::Target)),
             ("GET /bad%2 HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /bad% HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /bad%zz HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /bad%2g HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /bad%g2 HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /bad%2/x HTTP/1.1\r\n\r\n", Err(Framing::Target)),
+            ("GET /v1%2F%7e%41 HTTP/1.1\r\n\r\n", Ok(0)),
             ("GET /bad|path HTTP/1.1\r\n\r\n", Err(Framing::Target)),
             (
                 "GET http://localhost/v1/health HTTP/1.1\r\n\r\n",
