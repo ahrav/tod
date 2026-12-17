@@ -152,6 +152,23 @@ impl Pin {
     }
 }
 
+pub fn settled_lines(root: &Path) -> Vec<String> {
+    let mut told = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("host-") || !name.ends_with(".err") {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+        let settled = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("host: settled at "));
+        told.extend(settled.map(|at| format!("{name} {at}")));
+    }
+    told.sort();
+    told
+}
+
 pub fn refused(root: &Path) -> (usize, usize) {
     let (mut hosts, mut feeder) = (0, 0);
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {

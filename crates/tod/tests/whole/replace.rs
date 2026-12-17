@@ -52,6 +52,7 @@ pub const POINT: &str = "TOD_WHOLE_POINT";
 const GAP_MS: &str = "TOD_WHOLE_GAP_MS";
 const PAIR: &str = "TOD_WHOLE_PAIR";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+const TIDY_EVERY: Duration = Duration::from_secs(3);
 const POINTER: &str = "spool.at";
 const LOCK: &str = "spool.lock";
 pub const FEED_LOG: &str = "feed.log";
@@ -245,6 +246,7 @@ pub struct Steps {
     blind: bool,
     by_cursor: bool,
     made: Option<(String, IntakeSpool)>,
+    tidy_at: Instant,
 }
 
 impl Steps {
@@ -265,11 +267,7 @@ impl Steps {
             newest
         } else if by_cursor {
             let ahead = (0..newest).find(|at| !passed(&handles[*at], records));
-            let kernel = ahead.unwrap_or(newest);
-            for at in 0..kernel {
-                acknowledge_whole(&names[at], &handles[at]);
-            }
-            kernel
+            ahead.unwrap_or(newest)
         } else {
             let behind = (0..newest).find(|at| !drained(&handles[*at]));
             behind.unwrap_or(newest)
@@ -289,6 +287,7 @@ impl Steps {
             blind: std::env::var(POINT).is_ok_and(|rule| rule == "blind"),
             by_cursor,
             made: None,
+            tidy_at: Instant::now(),
         }))
     }
 
@@ -386,11 +385,19 @@ impl Steps {
     }
 
     pub fn moved(&mut self) {
-        if self.by_cursor {
-            acknowledge_whole(&self.names[self.kernel], &self.handles[self.kernel]);
-        }
         self.kernel += 1;
         eprintln!("host: the kernel moves to {}", self.names[self.kernel]);
+    }
+
+    pub fn tidy(&mut self) -> bool {
+        let passed = &self.handles[..self.kernel];
+        if self.by_cursor && Instant::now() >= self.tidy_at {
+            for (name, spool) in self.names.iter().zip(passed) {
+                acknowledge_whole(name, spool);
+            }
+            self.tidy_at = Instant::now() + TIDY_EVERY;
+        }
+        passed.iter().all(drained)
     }
 
     pub fn at_rest(&self, records: &dyn RecordStore) -> bool {
@@ -640,7 +647,8 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         let (by_hosts, by_feeder) = crate::halt::refused(&root);
         notes.push(format!(
             "~ halt: the reader held a mark at stop {stops}; LOG_FULL lines of hosts {by_hosts}, of the \
-             feeder {by_feeder}; {told}"
+             feeder {by_feeder}; settled {:?}; {told}",
+            crate::halt::settled_lines(&root)
         ));
     }
     if let Some((differing, status)) = stranded {

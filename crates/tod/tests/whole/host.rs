@@ -451,7 +451,10 @@ fn step(
             eprintln!("host: settled at {} ms", started.elapsed().as_millis());
             settled_at = Some(started.elapsed());
         }
-        if settled_at.is_some() && stay.is_none_or(|stay| started.elapsed() >= stay) {
+        if settled_at.is_some()
+            && stay.is_none_or(|stay| started.elapsed() >= stay)
+            && steps.as_deref_mut().is_none_or(|steps| steps.tidy())
+        {
             return 0;
         }
         if started.elapsed() > limit {
