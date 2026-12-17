@@ -1639,7 +1639,7 @@ mod ld_5_concurrent_ends_300_runs {
             let serve = || {
                 let wait = done_behind_the_start_line();
                 let host = support::host(&clock, wait, support::no_stops());
-                tod::serve::entry(support::line(), case.root(), host)
+                tod::serve::entry(support::line(), case.root(), host, support::tls())
             };
             assert_eq!(serve(), 0, "the service sets the root up and steps");
             if !ids.is_empty() {
@@ -1781,7 +1781,7 @@ mod ld_5_concurrent_ends_300_runs {
         let serve = || {
             let wait = done_behind_the_start_line();
             let host = support::host(&clock, wait, support::no_stops());
-            tod::serve::entry(support::line(), donor.root(), host)
+            tod::serve::entry(support::line(), donor.root(), host, support::tls())
         };
         assert_eq!(serve(), 0, "the service sets the donor's root up");
         support::append(&donor.layout(), &["a"]);
