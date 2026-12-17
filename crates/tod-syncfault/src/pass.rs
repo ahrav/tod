@@ -122,7 +122,13 @@ fn mark(word: &str) {
     assert!(ran.is_ok_and(|status| status.success()), "PASS_MARK ran");
 }
 
-fn puts(store: &Held, log: &Path, from: u64, count: u64) -> bool {
+fn spare() -> u64 {
+    let spare = std::env::var("PASS_ON").ok();
+    spare.and_then(|text| text.parse().ok()).unwrap_or(0)
+}
+
+fn puts(store: &Held, log: &Path, from: u64, count: u64, spare: u64) -> bool {
+    let mut failed = 0;
     for n in from..from + count {
         match store.put(n) {
             Ok(()) => {
@@ -131,11 +137,14 @@ fn puts(store: &Held, log: &Path, from: u64, count: u64) -> bool {
             }
             Err(error) => {
                 line(log, &format!("C\t{n}\tERR\t{error}"));
-                return false;
+                failed += 1;
+                if failed > spare {
+                    return false;
+                }
             }
         }
     }
-    true
+    failed == 0
 }
 
 fn next(log: &Path) -> u64 {
@@ -161,7 +170,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             mark("opened");
             let gate = std::env::var_os("PASS_WAIT").map(PathBuf::from);
             let ahead = u64::from(gate.is_some()).min(count);
-            let mut done = puts(&store, &log, from, ahead);
+            let mut done = puts(&store, &log, from, ahead, spare());
             if let Some(gate) = gate.filter(|_| done) {
                 let mut reached = gate.clone().into_os_string();
                 reached.push(".reached");
@@ -170,7 +179,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
-            done = done && puts(&store, &log, from + ahead, count - ahead);
+            done = done && puts(&store, &log, from + ahead, count - ahead, spare());
             std::process::exit(i32::from(!done))
         }
         ["pair", store, dir, log, first, second] => {
@@ -189,12 +198,12 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             };
             let (a, b) = (open("a"), open("b"));
-            let _ = puts(&b, &log, next(&log), 1);
-            let _ = puts(&a, &log, next(&log), first);
-            let mut done = puts(&b, &log, next(&log), second);
+            let _ = puts(&b, &log, next(&log), 1, 0);
+            let _ = puts(&a, &log, next(&log), first, 0);
+            let mut done = puts(&b, &log, next(&log), second, spare());
             if !done && std::env::var_os("PASS_THIRD").is_some() {
                 let c = open("c");
-                done = puts(&c, &log, next(&log), second);
+                done = puts(&c, &log, next(&log), second, spare());
             }
             std::process::exit(i32::from(!done))
         }
