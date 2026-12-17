@@ -111,7 +111,8 @@ fn child() {
     let adapter = adapter.unwrap_or_else(|| panic!("{role} is no role of this test binary"));
     let arrivals = match adapter {
         "records" => [sized("a", &[]), sized("b", &[])],
-        _ => [support::arrival("a"), support::arrival("b")],
+        "blobs" => [support::arrival("a"), support::arrival("b")],
+        other => panic!("{other} is no adapter of a full-disk leg"),
     };
     full_disk(&dir.join(DISK), &clock, adapter, &arrivals);
 }
@@ -399,7 +400,7 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
     let (acked, last) = positions();
     assert!(
         acked < last,
-        "the acknowledgement stands: {acked:?} {last:?}"
+        "the acknowledged position stands behind the last: {acked:?} {last:?}"
     );
     settled_after(case.root(), &arrivals);
     let (acked, last) = positions();
