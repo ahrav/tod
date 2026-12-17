@@ -774,16 +774,55 @@ fn tool_wait_leg(seed: u64) {
     assert_eq!(answers, [(job, unavailable), (again, Ok(Submitted::New))]);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
 
+    let kept = world.rig.task(task).0;
+    let pages = |hand: &Hand| {
+        let reads = hand.store.due_read_indexes();
+        let claimable = |index: &&DueIndex| **index == DueIndex::ClaimableFrom;
+        reads.iter().filter(claimable).count()
+    };
+    let (paged, rows) = (pages(&fresh), Arc::new(Mutex::new(Vec::new())));
+    let stored = rows.clone();
+    fresh.store.record_commits(move |commit| {
+        for put in commit.puts() {
+            if let Record::Task(row) = put.record() {
+                locked(&stored).push(row.clone());
+            }
+        }
+    });
     world.push(world.rig.ports.sandbox().finish(again, b"the job's result"));
     assert_eq!(
         fresh.did(),
-        PassKind::Idle,
-        "the parked run's lease still stands"
+        PassKind::Claimed,
+        "the parker claims its task under the lease its park kept"
+    );
+    let rows = locked(&rows).clone();
+    let [settled, granted] = &rows[..] else {
+        panic!("the settlement and the grant each store the task: {rows:?}");
+    };
+    let lease = |row: &Task| (row.lease_holder, row.lease_expires_at, row.fencing_token);
+    assert_eq!(settled.state, TaskState::Pending);
+    assert_eq!(
+        lease(settled),
+        lease(&kept),
+        "the row ahead of the claim holds the park's lease"
+    );
+    let now = world.rig.observer().now().unwrap();
+    let live = kept.lease_expires_at.is_some_and(|expiry| now <= expiry);
+    assert!(live, "the claim falls inside the kept term");
+    assert_eq!(granted.state, TaskState::Running);
+    assert_eq!(granted.lease_holder, kept.lease_holder, "the same holder");
+    assert_eq!(
+        granted.fencing_token.get(),
+        kept.fencing_token.get() + 1,
+        "one grant"
+    );
+    assert_eq!(
+        pages(&fresh),
+        paged,
+        "no page read stands between the settlement and the grant"
     );
     assert_eq!(world.rig.wait(again).state, WaitState::Completed);
-    assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
-    world.at(world.expiry(task) + 1);
-    assert_eq!(fresh.did(), PassKind::Claimed);
+    assert_eq!(world.rig.task(task).0.state, TaskState::Running);
     assert_eq!(fresh.did(), PassKind::Started);
     assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
@@ -2273,6 +2312,125 @@ mod acceptance {
                 assert_eq!(stored.fencing_token, lease.fencing_token, "under its lease");
                 assert_eq!(stored.lease_holder, lease.lease_holder, "under its holder");
             }
+        }
+
+        #[test]
+        fn wake_context_whose_reply_passes_the_frame_bound_is_too_large() {
+            let name = "wake_context_whose_reply_passes_the_frame_bound_is_too_large";
+            let mut draws = Stream::new(tod_seed(), name);
+            let under = usize::try_from(draws.between(1, 64)).unwrap();
+            let effects = draws.between(1, 3);
+            let world = World::new();
+            let task = world.task("reply");
+            let mut hand = world.plain(64);
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            hand.play_with(reader(vec![context.clone(), context]));
+            hand.start();
+            let (row, _) = world.rig.task(task);
+            let mut sum = stored_len(&Record::Task(row.clone()));
+            for n in 0..effects {
+                let operation = confirmed_operation(&world, &row, n);
+                sum += stored_len(&operation);
+                world.rig.put(operation);
+            }
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            for _ in 0..(MAX_FRAME_BODY_LEN - sum) / short - under {
+                world.rig.put(padded_wait(&world, &row, 0));
+            }
+            let stored_sum = || {
+                let kinds = [RecordKind::Task, RecordKind::Operation, RecordKind::Wait];
+                let rows = kinds.map(|kind| world.rig.observer().scan(kind).unwrap());
+                let own = |row: &&Versioned| match row.record() {
+                    Record::Task(row) => row.id == task,
+                    Record::Operation(row) => row.task == task,
+                    Record::Wait(row) => row.task == task,
+                    _ => false,
+                };
+                let rows = rows.iter().flatten().filter(own);
+                rows.map(|row| stored_len(row.record())).sum::<usize>()
+            };
+            let below = MAX_FRAME_BODY_LEN - stored_sum();
+            assert!(
+                (under * short..(under + 1) * short).contains(&below),
+                "the stored sum stands {under} waits under the bound: {below} bytes"
+            );
+
+            let mut arrived = Vec::new();
+            let mut link_and_fit = |count: usize| {
+                while arrived.len() < count {
+                    let key = format!("pending-{}", arrived.len());
+                    arrived.push(world.rig.take_in(arrival(&key)));
+                }
+                for (at, id) in arrived.iter().enumerate() {
+                    let mut event = world.rig.event(*id);
+                    event.task = (at < count).then_some(task);
+                    world.rig.put(Record::Event(event));
+                }
+                let wake = world.rig.kernel.wake_context(task).unwrap();
+                let bound = wake.pending_events.len();
+                assert_eq!(bound, count + 1, "the goal event and {count} bound events");
+                RunReply::WakeContext(wake).fits_one_frame()
+            };
+            assert!(
+                link_and_fit(0),
+                "the context with its goal event alone fits"
+            );
+            let ceiling = MAX_FRAME_BODY_LEN / 16 + 1;
+            let mut high = 1;
+            while link_and_fit(high) {
+                assert!(
+                    2 * high <= ceiling,
+                    "the search stays within {ceiling} pending events, whose 16-byte ids alone pass one frame"
+                );
+                high *= 2;
+            }
+            let mut low = high / 2;
+            while high - low > 1 {
+                let mid = low + (high - low) / 2;
+                if link_and_fit(mid) {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            assert!(
+                link_and_fit(low),
+                "the store holds the greatest count that fits"
+            );
+            let verb = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(
+                verb.pending_events.len(),
+                low + 1,
+                "the goal event and {low}"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            assert!(
+                hand.answered(1) == RunReply::WakeContext(verb),
+                "the longest context that the function admits is the verb's own"
+            );
+
+            assert!(
+                !link_and_fit(low + 1),
+                "one more pending event passes one frame"
+            );
+            assert_eq!(
+                MAX_FRAME_BODY_LEN - stored_sum(),
+                below,
+                "the stored sum stands"
+            );
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the verb's answer"
+            );
+            let answered = hand.answered(2);
+            assert!(
+                !matches!(answered, RunReply::WakeContext(_)),
+                "a reply one pending event past one frame is not replied"
+            );
+            assert_eq!(answered, RunReply::Refused(RunRefusal::TooLarge));
+            assert_eq!(snapshot(world.rig.observer()), before, "the store is equal");
         }
 
         /// The relay sums the stored bodies of the context's task, operations and waits against the frame

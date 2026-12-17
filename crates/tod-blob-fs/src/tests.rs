@@ -3515,7 +3515,7 @@ mod first_use {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use rusqlite::config::DbConfig;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -3688,6 +3688,38 @@ mod first_use {
                 Authorization::Allow
             }))
             .expect("install the authorizer");
+    }
+
+    /// `ran` counts each checkpoint statement once when it reaches its first VM instruction.
+    #[derive(Default)]
+    struct Stepped {
+        due: AtomicBool,
+        ran: AtomicUsize,
+    }
+
+    impl Stepped {
+        fn compiled(&self, checkpoint: bool) {
+            self.due.store(checkpoint, Ordering::SeqCst);
+        }
+
+        fn watch(self: &Arc<Self>, connection: &mut Connection) {
+            let seen = Arc::clone(self);
+            connection
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        if seen.due.swap(false, Ordering::SeqCst) {
+                            seen.ran.fetch_add(1, Ordering::SeqCst);
+                        }
+                        false
+                    }),
+                )
+                .expect("install the progress handler");
+        }
+
+        fn ran(&self) -> usize {
+            self.ran.load(Ordering::SeqCst)
+        }
     }
 
     fn image(peer: &Peer, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -4560,6 +4592,7 @@ mod first_use {
     #[test]
     fn a_nonzero_busy_timeout_bounds_the_wait_at_a_peers_checkpoint() {
         const CEILING: usize = 64;
+        const WAIT: Duration = Duration::from_millis(3);
         let mut peer = peer(
             "a_nonzero_busy_timeout_bounds_the_wait",
             85,
@@ -4567,12 +4600,16 @@ mod first_use {
         );
         let counts = Arc::new(Counts::default());
         let counted = Arc::clone(&counts);
+        let steps = Arc::new(Stepped::default());
+        let seen = Arc::clone(&steps);
         let store = adopted(&peer, |connection| {
             connection
-                .busy_timeout(Duration::from_millis(3))
+                .busy_timeout(WAIT)
                 .expect("set a busy timeout of 3 ms for the handle");
+            steps.watch(connection);
             connection
                 .authorizer(Some(move |context: AuthContext<'_>| {
+                    seen.compiled(checkpoint_statement(&context.action));
                     if checkpoint_statement(&context.action)
                         && counted.checkpoints.fetch_add(1, Ordering::SeqCst) >= CEILING
                     {
@@ -4593,11 +4630,14 @@ mod first_use {
             .expect("hold a reader's snapshot");
         insert(&peer.connection, b"the peer's payload C");
         let (checkpoints, timeouts) = counts.read();
+        let ran = steps.ran();
         let (answers, answered) = mpsc::channel();
         let (handle, at) = (Arc::clone(&store), peer.at);
         peer.connection
             .busy_handler(Some(move |_| {
-                let _ = answers.send((handle.put(at, B), handle.fault()));
+                let began = Instant::now();
+                let answer = handle.put(at, B);
+                let _ = answers.send((answer, began.elapsed(), handle.fault()));
                 false
             }))
             .expect("install the peer's busy handler");
@@ -4606,18 +4646,27 @@ mod first_use {
             .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
             .expect("run the peer's checkpoint");
         assert_eq!(busy, 1, "the peer's checkpoint ended at its reader");
-        let (first, fault) = answered
+        let (first, waited, fault) = answered
             .try_recv()
             .expect("the peer's checkpoint waited at its reader");
         let error = first.expect_err("the wait ends at the busy timeout");
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         assert_eq!(error.detail(), BUSY);
         assert_eq!(fault, None, "a busy step quarantines nothing");
+        assert!(
+            waited >= WAIT,
+            "the step answers busy once its busy timeout of {WAIT:?} has passed: {waited:?}"
+        );
         let (runs, reads) = counts.read();
         let (runs, reads) = (runs - checkpoints, reads - timeouts);
         assert!(
             (1..=3).contains(&runs),
             "a busy timeout of 3 ms and a pause of 1 ms start at most 3 runs: {runs}"
+        );
+        assert_eq!(
+            steps.ran() - ran,
+            runs,
+            "each checkpoint statement that the step compiled ran"
         );
         assert_eq!(
             reads, 2,
@@ -4633,6 +4682,37 @@ mod first_use {
         );
         assert_eq!(log_len(&peer.path), 0, "the log holds no byte");
         drop((store, reader, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
+    fn the_engine_compiles_a_checkpoint_statement_again_at_each_run_behind_its_reset() {
+        let peer = peer(
+            "the_engine_compiles_a_checkpoint_statement_again",
+            124,
+            Durability::Full,
+        );
+        let mut connection = open_file(&peer.path).expect("open a connection");
+        let counts = Arc::new(Counts::default());
+        counting(&mut connection, &counts);
+        for mode in ["NOOP", "FULL", "TRUNCATE"] {
+            let (compiled, _) = counts.read();
+            let mut statement = connection
+                .prepare(&format!("PRAGMA main.wal_checkpoint({mode})"))
+                .expect("prepare the checkpoint statement");
+            for run in 1..=3 {
+                let busy: i64 = statement
+                    .query_one([], |row| row.get(0))
+                    .expect("run the checkpoint statement");
+                assert_eq!(busy, 0, "{mode}: run {run} is whole");
+                assert_eq!(
+                    counts.read().0 - compiled,
+                    run,
+                    "{mode}: the authorizer counts run {run} of the one prepared statement"
+                );
+            }
+        }
+        drop((connection, peer.connection));
         peer.dir.finish();
     }
 
@@ -5117,9 +5197,10 @@ mod first_use {
         use std::io::{Read, Write};
         use std::os::unix::fs::{FileExt, OpenOptionsExt};
         use std::path::Path;
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::Duration;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::{Duration, Instant};
 
         use rusqlite::config::DbConfig;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -5131,8 +5212,8 @@ mod first_use {
         use super::super::scratch::Scratch;
         use super::super::{busy_timeout, numbered, stored};
         use super::{
-            A, B, BUSY, STORED, adopted, bounded, capped, compartment, log_len, made_store,
-            no_wait, open, peer, peer_between, pragma, snapshot,
+            A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
+            log_len, made_store, no_wait, open, peer, peer_between, pragma, snapshot,
         };
         use crate::file::{open_file, sidecar};
         use crate::{Durability, ErrorClass, FsBlobStore};
@@ -5254,6 +5335,55 @@ mod first_use {
                 .collect()
         }
 
+        /// `modes` groups `wal_checkpoint` preparations in the order `NOOP`, `FULL`, `TRUNCATE`, and all other
+        /// forms. `timeouts` counts all `busy_timeout` preparations.
+        #[derive(Default)]
+        struct Compiled {
+            modes: [AtomicUsize; 4],
+            timeouts: AtomicUsize,
+        }
+
+        impl Compiled {
+            fn taken(&self) -> ([usize; 4], usize) {
+                (
+                    [0, 1, 2, 3].map(|mode| self.modes[mode].swap(0, Ordering::SeqCst)),
+                    self.timeouts.swap(0, Ordering::SeqCst),
+                )
+            }
+        }
+
+        fn compiled(store: &FsBlobStore, at: CompartmentId) -> Arc<Compiled> {
+            let counts = Arc::new(Compiled::default());
+            let counted = Arc::clone(&counts);
+            let mut state = store.lock();
+            let entry = state.open.get_mut(&at).expect("the compartment is open");
+            entry
+                .connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    if let AuthAction::Pragma {
+                        pragma_name,
+                        pragma_value,
+                    } = context.action
+                    {
+                        if pragma_name.eq_ignore_ascii_case("wal_checkpoint") {
+                            let mode = ["NOOP", "FULL", "TRUNCATE"]
+                                .iter()
+                                .position(|mode| {
+                                    pragma_value
+                                        .is_some_and(|value| value.eq_ignore_ascii_case(mode))
+                                })
+                                .unwrap_or(3);
+                            counted.modes[mode].fetch_add(1, Ordering::SeqCst);
+                        } else if pragma_name.eq_ignore_ascii_case("busy_timeout") {
+                            counted.timeouts.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+            counts
+        }
+
         #[test]
         fn a_pass_that_a_reader_holds_back_marks_no_frame() {
             const LEN: usize = 260 << 10;
@@ -5292,12 +5422,20 @@ mod first_use {
                 .expect("hold a reader's snapshot");
             let third = open_file(&path).expect("open a third connection");
             let (_, snapshot, _) = reading(&third);
+            let counts = compiled(&store, at);
             let mut n = 3;
             let (busy, frames, mark) = loop {
                 assert!(n < 8, "five puts of 260 KiB reach 1,000 frames");
                 put(n);
                 n += 1;
                 let read = reading(&third);
+                let ([_, full, ..], _) = counts.taken();
+                assert_eq!(
+                    full,
+                    usize::from(read.1 >= 1_000),
+                    "beside the reader the put that leaves {} frames compiles the full statement at 1,000 frames alone",
+                    read.1
+                );
                 if read.1 >= 1_000 {
                     break read;
                 }
@@ -5542,6 +5680,11 @@ mod first_use {
             );
             {
                 let mut state = store.lock();
+                assert_eq!(
+                    (state.threshold, state.bound),
+                    (1_000, 1 << 28),
+                    "a handle starts at a threshold of 1,000 frames and a bound of 256 MiB"
+                );
                 state.bound = BOUND;
                 state.open[&at]
                     .connection
@@ -5596,6 +5739,13 @@ mod first_use {
                 "a pass held back at the bound quarantines nothing"
             );
             assert!(
+                !store.lock().open[&at]
+                    .connection
+                    .db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+                    .expect("read the checkpoint on close"),
+                "a pass held back at the bound leaves the checkpoint on close as it stood"
+            );
+            assert!(
                 snapshot(&path) == before,
                 "the refused put leaves the file's and the log's bytes"
             );
@@ -5619,10 +5769,16 @@ mod first_use {
             store.lock().bound = BOUND;
             let kept = snapshot(&path);
             let repeat = acknowledged[1].clone();
+            let counts = compiled(&store, at);
             assert_eq!(
                 store.put(at, &repeat),
                 Ok(ContentHash::of(&repeat)),
                 "a repeat at the bound runs no pass"
+            );
+            assert_eq!(
+                counts.taken(),
+                ([0; 4], 0),
+                "the repeat at the bound compiles no checkpoint statement and no read of the busy timeout"
             );
             assert!(
                 snapshot(&path) == kept,
@@ -5632,6 +5788,11 @@ mod first_use {
                 .execute_batch("COMMIT")
                 .expect("end the reader's snapshot");
             assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)));
+            assert_eq!(
+                counts.taken().0[2],
+                1,
+                "the authorizer counts the truncating statement of the put that writes"
+            );
             assert!(
                 log_len(&path) < BOUND,
                 "the truncating pass leaves a log shorter than the bound"
@@ -5973,13 +6134,19 @@ mod first_use {
         #[test]
         fn a_denied_reading_or_pass_at_the_bound_quarantines_at_the_copy_step() {
             const DENIED: &str = "copy the compartment's log failed: other error, code 23";
-            for (leg, draw, mode) in [("reading", 101, "NOOP"), ("bound", 102, "TRUNCATE")] {
+            for (leg, draw, mode) in [
+                ("reading", 101, "NOOP"),
+                ("bound", 102, "TRUNCATE"),
+                ("restore", 113, "TRUNCATE"),
+            ] {
                 let at = compartment(draw);
                 let (dir, root) = stored(&format!("a_denied_{leg}_quarantines"), at, STORED);
                 let path = root.join(crate::hex(at) + ".db");
                 let store = open(&root);
                 let first = numbered(0, 1_000);
                 assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)), "{leg}");
+                let due = Arc::new(AtomicBool::new(false));
+                let fired = Arc::new(AtomicBool::new(false));
                 {
                     let mut state = store.lock();
                     if leg == "reading" {
@@ -5988,6 +6155,7 @@ mod first_use {
                         state.bound = 1;
                     }
                     let entry = state.open.get_mut(&at).expect("the compartment is open");
+                    let raised = Arc::clone(&due);
                     entry
                         .connection
                         .authorizer(Some(move |context: AuthContext<'_>| match context.action {
@@ -5997,11 +6165,27 @@ mod first_use {
                             } if pragma_name.eq_ignore_ascii_case("wal_checkpoint")
                                 && value.eq_ignore_ascii_case(mode) =>
                             {
+                                raised.store(leg == "restore", Ordering::SeqCst);
                                 Authorization::Deny
                             }
                             _ => Authorization::Allow,
                         }))
                         .expect("install the authorizer");
+                    let interrupt = entry.connection.get_interrupt_handle();
+                    let (pending, delivered) = (Arc::clone(&due), Arc::clone(&fired));
+                    entry
+                        .connection
+                        .progress_handler(
+                            1,
+                            Some(move || {
+                                if pending.swap(false, Ordering::SeqCst) {
+                                    interrupt.interrupt();
+                                    delivered.store(true, Ordering::SeqCst);
+                                }
+                                false
+                            }),
+                        )
+                        .expect("install the progress handler");
                 }
                 let before = snapshot(&path);
                 let denied = numbered(1, 1_000);
@@ -6009,7 +6193,12 @@ mod first_use {
                     .put(at, &denied)
                     .expect_err("the denied statement fails its put");
                 let kept = snapshot(&path);
-                if leg == "bound" {
+                assert_eq!(
+                    fired.load(Ordering::SeqCst),
+                    leg == "restore",
+                    "{leg}: the read of the busy timeout behind a denied pass meets the interrupt"
+                );
+                if leg != "reading" {
                     assert!(
                         kept == before,
                         "the denied pass at the bound writes nothing"
@@ -6045,6 +6234,736 @@ mod first_use {
                 );
                 dir.finish();
             }
+        }
+
+        #[test]
+        fn a_denied_read_of_the_busy_timeout_behind_a_whole_or_held_back_pass_quarantines() {
+            const DENIED: &str = "copy the compartment's log failed: other error, code 23";
+            for (leg, draw, kind) in [
+                ("whole", 117, PortErrorKind::OutcomeUnknown),
+                ("held", 118, PortErrorKind::Unavailable),
+            ] {
+                let at = compartment(draw);
+                let (dir, root) = stored(&format!("a_denied_read_behind_a_{leg}_pass"), at, STORED);
+                let path = root.join(crate::hex(at) + ".db");
+                let store = open(&root);
+                let first = numbered(0, 1_000);
+                assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)), "{leg}");
+                let reader = open_file(&path).expect("open the peer's reader");
+                if leg == "held" {
+                    reader
+                        .execute_batch("BEGIN; SELECT count(*) FROM blob;")
+                        .expect("hold a reader's snapshot");
+                    let second = numbered(1, 1_000);
+                    assert_eq!(store.put(at, &second), Ok(ContentHash::of(&second)));
+                }
+                let reads = Arc::new(AtomicUsize::new(0));
+                {
+                    let counted = Arc::clone(&reads);
+                    let mut state = store.lock();
+                    if leg == "held" {
+                        state.bound = 1;
+                    } else {
+                        state.threshold = 2;
+                    }
+                    let entry = state.open.get_mut(&at).expect("the compartment is open");
+                    if leg == "held" {
+                        no_wait(&mut entry.connection);
+                    }
+                    entry
+                        .connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            if let AuthAction::Pragma { pragma_name, .. } = context.action
+                                && pragma_name.eq_ignore_ascii_case("busy_timeout")
+                                && counted.fetch_add(1, Ordering::SeqCst) == 1
+                            {
+                                return Authorization::Deny;
+                            }
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                }
+                let last = numbered(2, 1_000);
+                let error = store
+                    .put(at, &last)
+                    .expect_err("the denied read of the busy timeout fails its put");
+                assert_eq!((error.kind(), error.detail()), (kind, DENIED), "{leg}");
+                let fault = store.fault().expect("the denied read quarantines");
+                assert_eq!(
+                    (fault.step, fault.class, fault.code),
+                    ("copy the compartment's log", ErrorClass::Other, 23),
+                    "{leg}"
+                );
+                assert_eq!(
+                    reads.load(Ordering::SeqCst),
+                    2,
+                    "{leg}: the pass reads the busy timeout ahead of its statement and behind the restore"
+                );
+                let third = open_file(&path).expect("open a third connection");
+                let (busy, frames, mark) = reading(&third);
+                let (copied, stored) = if leg == "held" {
+                    (0, None)
+                } else {
+                    (frames, Some(last.clone()))
+                };
+                assert!(
+                    busy == 0 && frames >= 2 && mark == copied,
+                    "{leg}: the pass ahead of the denied read left the mark at {mark} of {frames} frames"
+                );
+                assert_eq!(
+                    store.get(at, &ContentHash::of(&last)),
+                    Ok(stored),
+                    "{leg}: the payload stands behind a commit and is absent at the bound"
+                );
+                drop((store, third, reader));
+                dir.finish();
+            }
+        }
+
+        #[test]
+        fn a_pass_that_reads_a_short_log_fails_its_put_with_the_io_error() {
+            const SHORT: &str = "copy the compartment's log failed: I/O error, code 522";
+            let at = compartment(105);
+            let (dir, root) = stored("a_pass_that_reads_a_short_log", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            let first = numbered(0, 1_000);
+            assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+            let cut = Arc::new(AtomicBool::new(false));
+            {
+                let (log, done) = (sidecar(&path, "-wal"), Arc::clone(&cut));
+                let mut state = store.lock();
+                state.threshold = 2;
+                let entry = state.open.get_mut(&at).expect("the compartment is open");
+                entry
+                    .connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        if let AuthAction::Pragma {
+                            pragma_name,
+                            pragma_value: Some(value),
+                        } = context.action
+                            && pragma_name.eq_ignore_ascii_case("wal_checkpoint")
+                            && value.eq_ignore_ascii_case("FULL")
+                        {
+                            let shortened = OpenOptions::new()
+                                .write(true)
+                                .open(&log)
+                                .and_then(|file| file.set_len(32));
+                            done.store(shortened.is_ok(), Ordering::SeqCst);
+                        }
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            }
+            let [unwritten, _] = snapshot(&path);
+            let second = numbered(1, 1_000);
+            let error = store
+                .put(at, &second)
+                .expect_err("the pass that reads a short log fails its put");
+            assert!(
+                cut.load(Ordering::SeqCst),
+                "the full statement's compile cut the log to its header"
+            );
+            assert_eq!(
+                (error.kind(), error.detail()),
+                (PortErrorKind::OutcomeUnknown, SHORT)
+            );
+            let fault = store
+                .fault()
+                .expect("the failed pass quarantines the handle");
+            assert_eq!(
+                (fault.step, fault.class, fault.code),
+                ("copy the compartment's log", ErrorClass::Io, 522)
+            );
+            let kept = snapshot(&path);
+            assert!(
+                kept[0] == unwritten && kept[1].as_ref().map(Vec::len) == Some(32),
+                "the failed pass writes no page of the file and leaves the log's header"
+            );
+            assert!(
+                store.lock().open[&at]
+                    .connection
+                    .db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+                    .expect("read the checkpoint on close"),
+                "the connection of the failed pass closes with no checkpoint"
+            );
+            let later = numbered(2, 1_000);
+            let refused = store
+                .put(at, &later)
+                .expect_err("the quarantined handle refuses the next put");
+            assert_eq!(
+                (refused.kind(), refused.detail()),
+                (
+                    PortErrorKind::Unavailable,
+                    &*format!("the handle is quarantined by its first fault: {SHORT}")
+                )
+            );
+            drop(store);
+            assert!(
+                snapshot(&path) == kept,
+                "the last close behind the failed pass keeps the file's and the log's bytes"
+            );
+            dir.finish();
+        }
+
+        #[test]
+        fn at_the_bound_a_pass_beside_a_reader_waits_the_busy_timeout_out() {
+            const WAIT: Duration = Duration::from_millis(25);
+            let at = compartment(106);
+            let (dir, root) = stored("at_the_bound_a_pass_waits", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            let first = numbered(0, 1_500);
+            assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+            let reader = open_file(&path).expect("open the peer's reader");
+            reader
+                .execute_batch("BEGIN; SELECT count(*) FROM blob;")
+                .expect("hold a snapshot behind the first put");
+            let second = numbered(1, 1_500);
+            assert_eq!(store.put(at, &second), Ok(ContentHash::of(&second)));
+            {
+                let mut state = store.lock();
+                state.bound = 1;
+                state.open[&at]
+                    .connection
+                    .busy_timeout(WAIT)
+                    .expect("set the handle's busy timeout");
+            }
+            let third = numbered(2, 1_500);
+            let before = snapshot(&path);
+            let began = Instant::now();
+            let error = store
+                .put(at, &third)
+                .expect_err("the reader holds the pass at the bound back");
+            let waited = began.elapsed();
+            assert_eq!(
+                (error.kind(), error.detail()),
+                (PortErrorKind::Unavailable, COPY_BUSY)
+            );
+            assert!(
+                waited >= WAIT,
+                "the pass at the bound waits the busy timeout of {WAIT:?} out: {waited:?}"
+            );
+            assert_eq!(
+                store.fault(),
+                None,
+                "a pass that waited quarantines nothing"
+            );
+            assert!(
+                snapshot(&path) == before,
+                "the pass that waited leaves the file's and the log's bytes"
+            );
+            assert_eq!(
+                busy_timeout(&store, at),
+                25,
+                "the pass puts the busy timeout back"
+            );
+            reader
+                .execute_batch("COMMIT")
+                .expect("end the reader's snapshot");
+            assert_eq!(store.put(at, &third), Ok(ContentHash::of(&third)));
+            drop((store, reader));
+            dir.finish();
+        }
+
+        #[test]
+        fn at_the_bound_a_pass_beside_a_reader_at_the_logs_end_copies_every_frame_and_refuses() {
+            let at = compartment(119);
+            let (dir, root) = stored("at_the_bound_beside_a_reader_at_the_end", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            let first = numbered(0, 1_500);
+            assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+            let reader = open_file(&path).expect("open the peer's reader");
+            reader
+                .execute_batch("BEGIN; SELECT count(*) FROM blob;")
+                .expect("hold a snapshot at the log's end");
+            {
+                let mut state = store.lock();
+                state.bound = 1;
+                state.open[&at]
+                    .connection
+                    .busy_timeout(Duration::ZERO)
+                    .expect("set no busy timeout for the handle");
+            }
+            let length = log_len(&path);
+            let second = numbered(1, 1_500);
+            let error = store
+                .put(at, &second)
+                .expect_err("the reader at the log's end holds the log's restart back");
+            assert_eq!(
+                (error.kind(), error.detail()),
+                (PortErrorKind::Unavailable, COPY_BUSY)
+            );
+            assert_eq!(
+                store.fault(),
+                None,
+                "a pass held back at the log's restart quarantines nothing"
+            );
+            let third = open_file(&path).expect("open a third connection");
+            let (busy, frames, mark) = reading(&third);
+            assert!(
+                busy == 0 && frames >= 2 && mark == frames,
+                "the pass beside a reader at the log's end copies every frame: {mark} of {frames}"
+            );
+            assert_eq!(
+                log_len(&path),
+                length,
+                "the refused put leaves the log's length"
+            );
+            assert_eq!(
+                store.get(at, &ContentHash::of(&second)),
+                Ok(None),
+                "the refused put writes no payload"
+            );
+            reader
+                .execute_batch("COMMIT")
+                .expect("end the reader's snapshot");
+            assert_eq!(store.put(at, &second), Ok(ContentHash::of(&second)));
+            drop((store, reader, third));
+            dir.finish();
+        }
+
+        #[test]
+        fn the_reading_starts_where_the_log_and_the_payload_reach_the_gate() {
+            for (draw, len, whole) in [(107, 2 * 536 - 1, false), (108, 2 * 536, true)] {
+                let at = compartment(draw);
+                let (dir, root) = stored(&format!("the_reading_starts_at_{len}"), at, STORED);
+                let path = root.join(crate::hex(at) + ".db");
+                let store = open(&root);
+                assert_eq!(
+                    store.get(at, &ContentHash::of(STORED)),
+                    Ok(Some(STORED.to_vec())),
+                    "a get opens the compartment"
+                );
+                store.lock().threshold = 2;
+                let counts = compiled(&store, at);
+                assert_eq!(
+                    log_len(&path),
+                    0,
+                    "{len}: the put starts beside an empty log"
+                );
+                let bytes = numbered(0, len);
+                assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)), "{len}");
+                assert_eq!(
+                    counts.taken().0,
+                    if whole { [1, 1, 0, 0] } else { [0; 4] },
+                    "a put of {len} bytes compiles one reading and one full statement at the gate of 1,072 bytes, and no checkpoint statement under it"
+                );
+                let third = open_file(&path).expect("open a third connection");
+                let (busy, frames, mark) = reading(&third);
+                assert!(
+                    busy == 0 && frames >= 2,
+                    "{len}: the put leaves the threshold's 2 frames in the log: {frames}"
+                );
+                assert_eq!(
+                    mark,
+                    if whole { frames } else { 0 },
+                    "a put of {len} bytes beside an empty log and a threshold of 2 frames"
+                );
+                drop((store, third));
+                dir.finish();
+            }
+        }
+
+        #[test]
+        fn beside_a_log_that_holds_frames_the_reading_starts_where_the_sum_reaches_the_gate() {
+            for (draw, short) in [(120, 1), (121, 0)] {
+                let at = compartment(draw);
+                let (dir, root) = stored(
+                    &format!("the_reading_starts_beside_frames_{short}"),
+                    at,
+                    STORED,
+                );
+                let path = root.join(crate::hex(at) + ".db");
+                let store = open(&root);
+                let first = numbered(0, 1_000);
+                assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+                let length = log_len(&path);
+                let threshold = length / 536 + 2;
+                let gate = threshold * 536;
+                let len = gate - length - short;
+                assert!(
+                    0 < length && length < gate && 0 < len && len < gate,
+                    "the log's {length} bytes and the payload's {len} each stand under the gate of {gate} bytes"
+                );
+                store.lock().threshold = threshold;
+                let counts = compiled(&store, at);
+                let bytes = numbered(
+                    1,
+                    usize::try_from(len).expect("a payload's length fits usize"),
+                );
+                assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)));
+                assert_eq!(
+                    counts.taken().0[0],
+                    usize::from(short == 0),
+                    "a log of {length} bytes and a payload of {len} compile one reading at their sum of {gate} bytes, and none under it"
+                );
+                drop(store);
+                dir.finish();
+            }
+        }
+
+        #[test]
+        fn under_nosync_the_lazy_open_runs_no_automatic_checkpoint_and_the_passes_run() {
+            let at = compartment(123);
+            let dir = fresh("under_nosync_the_lazy_open");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[at]);
+            let made = created(&dir, &root, Durability::NoSync);
+            assert_eq!(made.put(at, STORED), Ok(ContentHash::of(STORED)));
+            drop(made);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            let put = |n: usize| {
+                let bytes = numbered(n, 260 << 10);
+                assert_eq!(
+                    store.put(at, &bytes),
+                    Ok(ContentHash::of(&bytes)),
+                    "put {n}"
+                );
+            };
+            put(0);
+            assert_eq!(
+                (store.durability(), pragma(&store, at, "synchronous")),
+                (Durability::NoSync, 1),
+                "the lazy open's connection runs at the level of NoSync"
+            );
+            assert_eq!(
+                pragma(&store, at, "wal_autocheckpoint"),
+                0,
+                "under NoSync the lazy open turns the automatic checkpoint off"
+            );
+            let counts = compiled(&store, at);
+            let third = open_file(&path).expect("open a third connection");
+            let mut n = 1;
+            loop {
+                assert!(n < 8, "five puts of 260 KiB reach 1,000 frames");
+                put(n);
+                n += 1;
+                let (busy, frames, mark) = reading(&third);
+                let ([_, full, ..], _) = counts.taken();
+                if frames >= 1_000 {
+                    assert_eq!(
+                        (full, busy, mark),
+                        (1, 0, frames),
+                        "under NoSync the put that leaves {frames} frames runs one full pass, and it is whole"
+                    );
+                    break;
+                }
+                assert_eq!(
+                    (full, mark),
+                    (0, 0),
+                    "under NoSync a log of {frames} frames stands uncopied"
+                );
+            }
+            let length = log_len(&path);
+            store.lock().bound = length;
+            put(n);
+            assert_eq!(
+                counts.taken().0[2],
+                1,
+                "under NoSync the put beside a log at the bound runs one truncating pass"
+            );
+            assert!(
+                log_len(&path) < length,
+                "under NoSync the truncating pass leaves a log shorter than the bound of {length} bytes"
+            );
+            drop((store, third));
+            dir.finish();
+        }
+
+        #[test]
+        fn a_pass_runs_at_a_reading_of_exactly_the_thresholds_frames() {
+            let (large, small) = (numbered(0, 4_000), numbered(1, 1_000));
+            let mut counted = None;
+            for (leg, draw) in [("measure", 109), ("at", 110), ("under", 111)] {
+                let at = compartment(draw);
+                let (dir, root) = stored(&format!("a_pass_runs_{leg}_the_threshold"), at, STORED);
+                let path = root.join(crate::hex(at) + ".db");
+                let store = open(&root);
+                assert_eq!(store.put(at, &large), Ok(ContentHash::of(&large)), "{leg}");
+                if let Some(frames) = counted {
+                    let threshold = if leg == "at" { frames } else { frames + 1 };
+                    assert!(
+                        log_len(&path) + 1_000 >= threshold * 536,
+                        "{leg}: the second put reaches the reading's gate of 536 bytes a frame"
+                    );
+                    store.lock().threshold = threshold;
+                }
+                assert_eq!(store.put(at, &small), Ok(ContentHash::of(&small)), "{leg}");
+                let third = open_file(&path).expect("open a third connection");
+                let (busy, frames, mark) = reading(&third);
+                let frames = u64::try_from(frames).expect("a frame count fits u64");
+                let same = *counted.get_or_insert(frames);
+                assert_eq!(
+                    (busy, frames),
+                    (0, same),
+                    "{leg}: the same two puts leave the same frames in each log"
+                );
+                let whole = if leg == "at" { frames } else { 0 };
+                assert_eq!(
+                    u64::try_from(mark).expect("a mark fits u64"),
+                    whole,
+                    "{leg}: a reading of {frames} frames beside the handle's threshold"
+                );
+                drop((store, third));
+                dir.finish();
+            }
+        }
+
+        #[test]
+        fn a_reading_whose_mark_stands_at_the_frame_count_runs_no_pass() {
+            for (leg, draw, owed) in [("copied", 115, 0), ("owed", 116, 1)] {
+                let at = compartment(draw);
+                let (dir, root) = stored(&format!("a_reading_whose_frames_are_{leg}"), at, STORED);
+                let path = root.join(crate::hex(at) + ".db");
+                let store = open(&root);
+                let first = numbered(0, 1_000);
+                assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)), "{leg}");
+                let peer = open_file(&path).expect("open the peer's connection");
+                let passes = Arc::new(AtomicUsize::new(0));
+                let (rows, row) = mpsc::channel::<rusqlite::Result<(i64, i64, i64)>>();
+                {
+                    let counted = Arc::clone(&passes);
+                    let mut state = store.lock();
+                    state.threshold = 2;
+                    let entry = state.open.get_mut(&at).expect("the compartment is open");
+                    entry
+                        .connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            if let AuthAction::Pragma {
+                                pragma_name,
+                                pragma_value: Some(value),
+                            } = context.action
+                                && pragma_name.eq_ignore_ascii_case("wal_checkpoint")
+                            {
+                                if value.eq_ignore_ascii_case("FULL") {
+                                    counted.fetch_add(1, Ordering::SeqCst);
+                                } else if leg == "copied" && value.eq_ignore_ascii_case("NOOP") {
+                                    let copy = peer.query_row(
+                                        "PRAGMA main.wal_checkpoint(FULL)",
+                                        [],
+                                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                                    );
+                                    let _ = rows.send(copy);
+                                }
+                            }
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                }
+                let second = numbered(1, 1_000);
+                assert_eq!(
+                    store.put(at, &second),
+                    Ok(ContentHash::of(&second)),
+                    "{leg}"
+                );
+                let third = open_file(&path).expect("open a third connection");
+                let (busy, frames, mark) = reading(&third);
+                assert!(
+                    busy == 0 && frames >= 2 && mark == frames,
+                    "{leg}: the mark stands at the end of a log of the threshold's 2 frames: {frames}, {mark}"
+                );
+                if leg == "copied" {
+                    assert_eq!(
+                        row.try_recv(),
+                        Ok(Ok((0, frames, frames))),
+                        "the peer's checkpoint copies every frame ahead of the handle's reading"
+                    );
+                }
+                assert!(
+                    row.try_recv().is_err(),
+                    "{leg}: the peer's checkpoint runs at the handle's one reading alone"
+                );
+                assert_eq!(
+                    passes.load(Ordering::SeqCst),
+                    owed,
+                    "{leg}: the handle runs a pass for more frames than the mark alone"
+                );
+                assert_eq!(store.fault(), None, "{leg}");
+                drop((store, third));
+                dir.finish();
+            }
+        }
+
+        #[test]
+        fn behind_a_commit_a_pass_beside_a_peers_checkpoint_runs_its_statement_once() {
+            let at = compartment(112);
+            let (dir, root) = stored("behind_a_commit_beside_a_peers_checkpoint", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            let first = numbered(0, 1_000);
+            assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+            let (start, started) = mpsc::channel::<()>();
+            let (waits, waiting) = mpsc::channel::<()>();
+            let (release, released) = mpsc::channel::<()>();
+            let runs = Arc::new(AtomicUsize::new(0));
+            let armed = Arc::new(AtomicBool::new(false));
+            let steps = Arc::new(Stepped::default());
+            {
+                let (counted, due) = (Arc::clone(&runs), Arc::clone(&armed));
+                let seen = Arc::clone(&steps);
+                let mut state = store.lock();
+                state.threshold = 2;
+                let entry = state.open.get_mut(&at).expect("the compartment is open");
+                steps.watch(&mut entry.connection);
+                entry
+                    .connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        let full = match context.action {
+                            AuthAction::Insert { .. } if due.swap(false, Ordering::SeqCst) => {
+                                let _ = start.send(());
+                                let _ = waiting.recv();
+                                false
+                            }
+                            AuthAction::Pragma {
+                                pragma_name,
+                                pragma_value: Some(value),
+                            } if pragma_name.eq_ignore_ascii_case("wal_checkpoint")
+                                && value.eq_ignore_ascii_case("FULL") =>
+                            {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                true
+                            }
+                            _ => false,
+                        };
+                        seen.compiled(full);
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            }
+            let mut peer = open_file(&path).expect("open the peer's connection");
+            let checkpointing = thread::spawn(move || {
+                started.recv().ok()?;
+                peer.busy_handler(Some(move |_| {
+                    let _ = waits.send(());
+                    let _ = released.recv();
+                    false
+                }))
+                .ok()?;
+                peer.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .ok()
+            });
+            armed.store(true, Ordering::SeqCst);
+            let second = numbered(1, 1_000);
+            let answer = store.put(at, &second);
+            let (ran, fault) = (runs.load(Ordering::SeqCst), store.fault());
+            let stepped = steps.ran();
+            let _ = release.send(());
+            let peer_busy = checkpointing.join().expect("the peer's thread ends");
+            assert_eq!(
+                peer_busy,
+                Some(1),
+                "the peer's checkpoint held its lock at the handle's write and ended busy"
+            );
+            assert_eq!(
+                answer,
+                Ok(ContentHash::of(&second)),
+                "a pass held back at a peer's checkpoint answers the put's commit"
+            );
+            assert_eq!(
+                ran, 1,
+                "a pass that is not patient runs its statement once beside a peer's checkpoint"
+            );
+            assert_eq!(
+                stepped, 1,
+                "the full statement that the pass compiled beside a peer's checkpoint ran"
+            );
+            assert_eq!(
+                fault, None,
+                "a pass held back at a peer's checkpoint quarantines nothing"
+            );
+            assert_eq!(
+                busy_timeout(&store, at),
+                5000,
+                "the pass puts the busy timeout back"
+            );
+            let last = numbered(2, 1_000);
+            assert_eq!(store.put(at, &last), Ok(ContentHash::of(&last)));
+            let third = open_file(&path).expect("open a third connection");
+            let (busy, frames, mark) = reading(&third);
+            assert_eq!(
+                (busy, mark),
+                (0, frames),
+                "behind the peer's checkpoint the next put's pass is whole"
+            );
+            drop((store, third));
+            dir.finish();
+        }
+
+        #[test]
+        fn a_step_that_a_shared_cache_locks_releases_the_cached_pages() {
+            const LOCKED: &str = "empty the compartment's log failed: busy error, code 6";
+            let peer = peer("a_step_that_a_shared_cache_locks", 114, Durability::Full);
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            let store = open(&peer.root);
+            let mut connection = Connection::open_with_flags(&peer.path, flags)
+                .expect("open the handle's connection");
+            no_wait(&mut connection);
+            store
+                .adopt(peer.at, connection)
+                .expect("adopt the connection");
+            let hash = ContentHash::of(B);
+            assert_eq!(
+                store.get(peer.at, &hash),
+                Ok(Some(B.to_vec())),
+                "a get warms the cache"
+            );
+            let name = sidecar(&peer.path, "-wal");
+            let bytes = saved(&name);
+            let at = bytes
+                .get(peer.cut..)
+                .expect("the log reaches the cut")
+                .windows(B.len())
+                .position(|window| window == B)
+                .expect("B's frame holds B")
+                + peer.cut;
+            let log = OpenOptions::new()
+                .write(true)
+                .open(&name)
+                .expect("open the log");
+            log.write_all_at(
+                b"the peer's payload X",
+                u64::try_from(at).expect("an offset fits u64"),
+            )
+            .expect("change B's bytes in its frame");
+            assert_eq!(
+                store.get(peer.at, &hash),
+                Ok(Some(B.to_vec())),
+                "the cache answers B beside the changed frame"
+            );
+            let sibling = Connection::open_with_flags(&peer.path, flags)
+                .expect("open a sibling on the cache");
+            sibling
+                .execute_batch("BEGIN; SELECT count(*) FROM meta;")
+                .expect("the sibling reads on the shared cache");
+            let error = store
+                .put(peer.at, B)
+                .expect_err("the sibling's transaction locks the step");
+            assert_eq!(
+                (error.kind(), error.detail()),
+                (PortErrorKind::Unavailable, LOCKED)
+            );
+            assert_eq!(store.fault(), None, "a locked step quarantines nothing");
+            let read = store.get(peer.at, &hash).expect_err(
+                "behind the locked step the handle reads B's frame as the log holds it",
+            );
+            assert_eq!(
+                (read.kind(), read.detail()),
+                (
+                    PortErrorKind::Refused,
+                    "the stored bytes do not match their hash"
+                ),
+                "a locked step releases the cached pages"
+            );
+            sibling
+                .execute_batch("COMMIT")
+                .expect("the sibling ends its read");
+            drop((log, store, sibling, peer.connection));
+            peer.dir.finish();
         }
 
         #[test]

@@ -10,7 +10,13 @@ the mark behind a sync that passed, and the engine then started the log again: t
 in no log and on no disk. That is the second limit of "Two durability modes". A model that fails one sync call at a
 time measured it (the crate `tod-syncfault` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-2` at
 `eaddead1`, which no branch of the repository merges), and the first-use step of "A handle's first use empties a log that holds bytes" could make such
-an early pass itself at a first put beside a reader. The rule is the intake spool's
+an early pass itself at a first put beside a reader. Two triggers show the loss: a power loss, or the kernel
+dropping the file's cached pages. Finding 24 of the campaign's store-sync exploration measured both on the default
+branch at `1b656ea3`, on XFS, with the harness of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-9` at
+`1d532fe3`, which no branch of the repository merges: behind one failed write-out of the main file, which no call
+reports, a blob store stood three acknowledged payloads short in 4,370 of 48,476 power-loss images over both
+stores, and, in its row with no power loss, on the live files once the kernel dropped the file's cached pages. This
+entry cites that measurement and repeats none of it. The rule is the intake spool's
 (`161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md`); adapters share no code, so the function is
 this crate's own. Below, the *mark* is the count of frames that the index holds as copied, a *pass* is one
 checkpoint that a handle runs through the function, and a *peer* is another connection on the same file.
@@ -176,7 +182,9 @@ source alone, since no case can fail a sync. A change of the engine's version la
 and with that part of `walCheckpoint`, from the copy loop to the store of the mark, read again at the new version,
 or with a run of the sync-fault harness over the new build. Every pass and every reading takes the mark that the
 index holds for the current log as true, as the engine's own checkpoints and its last-close checkpoint do, so a
-truncating pass that reads whole rests on that mark. A mark at or above the log's frame count can come from a
+truncating pass that reads whole rests on that mark; with no foreign writer of the index the mark is false where a
+process of this binary is killed inside the engine's restart of the log beside a peer of another process that stays
+open, as limit 9 states. A mark at or above the log's frame count can come from a
 process killed inside the engine's restart of a log, between the store of the new header and the store of the
 copied count (`sqlite3.c` 69113 to 69116), as limit 2 of "A handle's first use empties a log that holds bytes"
 records; a reading then shows nothing owed, and a pass copies nothing behind that mark. A pass copies each frame as the log holds it, with no check of
@@ -212,7 +220,7 @@ shared cache, since the first use stays owed.
 What changes for a caller:
 
 - A put through a handle's own connection runs no checkpoint inside `COMMIT`. Behind a commit whose byte gate opens
-  and whose reading shows at least 1,000 frames above the mark, which can be one put that writes after the commit
+  and whose reading shows at least 1,000 frames in total and at least one frame above the mark, which can be one put that writes after the commit
   that reaches 1,000 frames, the handle's own pass holds the checkpoint lock and the write lock while it copies, and
   where a peer reads behind the log's end or writes, its lock stops that pass before its first page write.
 - A put can answer `OutcomeUnknown` although its payload is stored, where the pass behind its commit failed; the
@@ -236,7 +244,7 @@ What changes for a caller:
   write answers `Unavailable` at once: `PRAGMA busy_timeout` reads 0 for such a connection, the restore at 0 leaves
   no handler, and the binding gives no read of an installed one.
 
-Eight limits stay.
+Nine limits stay.
 
 1. A peer's automatic checkpoint. A connection that runs the engine's automatic checkpoint beside the store can still
    make an early pass: a handle of a build from before this entry, an adopted connection whose caller left the
@@ -261,22 +269,46 @@ Eight limits stay.
    truncate the only durable copy of a payload whose put answered `Ok`. The rule of this entry ends the early pass on
    a handle's own connections and leaves that loss standing.
 5. The evidence. No case fails the engine's sync of a compartment's file: the crate's tests have no seam under the
-   engine's file layer. The case of a failed pass plants the engine error that the crate's tests can reach, a denied
-   statement, and the function answers every engine error that is neither busy nor an interrupt in one arm. The
+   engine's file layer. The cases plant the two engine errors of a pass that the crate's tests can reach: a denied
+   statement, and a short read of a log that the case cuts to its header under the full statement, which the engine
+   answers with a code of the class I/O, the class of a failed sync. The function answers every engine error that
+   is neither busy nor an interrupt in one arm. The
    images are models built from the file and the log as the running kernel's page cache shows them: no image is
    cold, torn or partly copied, and none follows the truncation at the bound, whose claim after a power loss rests
    on the engine's sync of the new log's header (71080). A harness outside the repository that fails the real sync
    call, one call at a time, under the engine and keeps the image that a power loss would leave, is the measurement
-   of the rule; the cases cover the mark and the file's bytes of the harness's rows, and the probe stage runs the
-   harness over this build.
+   of the rule; the cases cover the mark and the file's bytes of the harness's rows. The probe stage ran the harness
+   over this build, twice a side on XFS. Its sweep at `eaddead1` read no fault row of 172 with every call `Ok` and an
+   acknowledged write absent, where the build ahead of this entry read 2 of 172. Its cases of the early pass at
+   `bfaa8808` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-9`, which let a put report the failed
+   sync, kept every acknowledged put in the six schedules of this store that lost three on the default branch.
 6. Costs on the serving path, stated above and not tuned here.
 7. No order among handles. Peers' transactions that span each commit, a reader's or a writer's, can hold every pass
    back until the bound, which then refuses puts until a pass is whole. No case measures how often a pass is held
    back under load. `threshold` and `bound` are fixed figures, and no setting sets either.
 8. `NoSync`. The passes run in both modes; the mode promises nothing after a power loss, as before, the step does not
    run under it, and no case of this entry runs under it.
+9. A mark above the frame count. Where the index's mark stands above its frame count, the reading behind a commit
+   runs no pass and the put answers `Ok`, since `copy` runs a pass only for more frames than the mark; a `get` of
+   that payload can answer an I/O error, since a reader takes the pages of every frame up to the mark from the
+   file, where a payload's page past the file's end reads short (`sqlite3.c` 70213, 70545 to 70546, 78036 to
+   78044); a truncating pass, of the first-use step or at the bound, copies nothing, empties the log and answers
+   whole (69176, 69315 to 69338); and a last close removes the log (69488 to 69517). A put acknowledged in that
+   state is lost, and the compartment's file can then read corrupt, since a pass behind later puts that carry the
+   log past the mark copies only the frames above it (69266). Two roads make that state. One is a foreign writer
+   of the index, which the landed precondition "One host, and the compiled-in engine alone on a live store" rules
+   out. The other is the engine's own restart of the log, which stores the header with a frame count of 0 and then
+   the mark (`walRestartHdr`, 69114 to 69115): a process of this binary killed between the two stores, beside a
+   peer of another process that stays open, leaves the mark of the old log beside the header of the new one. A
+   measurement of the decision panel outside the repository made that state on this entry's build with processes
+   of this binary alone; no case of this repository makes it. The first deployment keeps one owning process a
+   root, which rules the peer out; issue 295 writes the entry on that window for the three stores, and the record
+   store's entry of issue 291 states the same limit for its log. The guard in `copy` that the review's finding
+   asked for is not taken: the decision panel's build of it changes the answer of that one put and keeps the
+   payload only where the same connection closes the file last, and beside a peer whose step runs first the
+   payload is lost all the same.
 
-**The cases.** Nine unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
+**The cases.** Eighteen unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
 behind the log's end holds back, behind a put past the threshold on a connection of the lazy open, leaves the mark at
 0, the file's bytes as they were and the busy timeout at 5,000 ms, and runs again and whole once the reader has
 left; an image of the saved file with the pages of the saved log's frames above the saved mark written over it, and
@@ -301,6 +333,26 @@ handle's drop keeps the file's and the log's bytes. The three cases of a pass th
 holds back, behind a commit, at the step and at the bound, read no pending interrupt on the handle's connection
 behind it. The case of the bound refuses the first put that starts beside a log at or above the bound, refuses a
 put at a bound set to the log's length, and lets a repeat through with the bound restored and the reader standing.
+The probe stage added six of the eighteen. A full pass that reads a log cut to its header answers its put
+`OutcomeUnknown` with the detail `copy the compartment's log failed: I/O error, code 522`, quarantines at that step
+with the class I/O and holds the close checkpoint. At a bound of 1 byte and a busy timeout of 25 ms a pass beside a
+reader behind the log's end answers held back no sooner than that timeout, which is the one case that waits on a
+busy timeout. A put of 1,072 bytes beside an empty log and a threshold of 2 frames runs the reading and a whole
+pass, and a put of 1,071 bytes runs none. A reading of exactly the threshold's frames runs a whole pass, and a
+threshold one frame above the reading runs none. Behind a commit, beside a peer's checkpoint that holds its lock,
+the pass runs its statement once and the put answers `Ok`. A step that a sibling of a shared cache locks releases
+the cached pages, so the handle reads a changed frame as the log holds it. The probe stage also added three legs:
+the case of a denied statement fails the read of the busy timeout behind a denied pass at the bound and still
+reads the denial's code 23, and the case of the bound reads a handle's starting threshold of 1,000 frames and bound
+of 256 MiB, and the checkpoint on close as it stood behind the refusal.
+The mutation stage added three of the eighteen. A reading whose mark stands at the frame count, behind a peer's
+checkpoint that copied every frame, runs no pass, and a reading of more frames than the mark runs one. A read of
+the busy timeout that an authorizer denies behind the restore quarantines at `copy the compartment's log` with code
+23: behind a whole pass after a commit the put answers `OutcomeUnknown` with the payload standing and every frame
+copied, and behind a held-back pass at the bound it answers `Unavailable` with the payload absent and the mark at 0.
+At a bound of 1 byte and a busy timeout of zero a pass beside a reader at the log's end copies every frame, answers
+busy at the log's restart with no fault and with no payload written, and lets the same put through once the reader
+has left.
 Three more cases hold the image's replay to its bound and to the frames its log holds. Five cases of the first-use step read the step through the function, by the lead's ruling of 17
 December: a step reads the busy timeout twice, a busy step beside an older reader leaves the mark at 0, and an
 interrupt behind the checkpoint statement's row holds the step back.
