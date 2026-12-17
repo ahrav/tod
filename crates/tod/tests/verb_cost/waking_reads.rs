@@ -2,27 +2,30 @@
 //! settles a wait and confirms an operation at every wake.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::port_error::PortError;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
-    Transaction, Versioned,
+    CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+    RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CorrelationId, DeliveryId, EffectKind, EventId, Key, OperationState, SourceId, TaskId,
-    Timestamp, WaitState, WorkerId,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, Key,
+    OperationState, SourceId, TaskId, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Step, StepEnd};
+use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, SettleOutcome, Settlement, Step, StepEnd};
 use tod_kernel::{EndCause, Kernel, PassKind, RunLimits, Worker};
 use tod_store_sqlite::HostClock;
 
 use super::scratch::Scratch;
-use super::{Cost3, LATE, Meter, PAGE, SLACK, at, counted, fill, source, tracker, wait_at};
+use super::{
+    Cost3, LATE, Meter, PAGE, SLACK, at, counted, fill, scope_id, source, tracker, wait_at,
+};
 
 /// For page reads, `open` counts `Open` waits and `Intended`, `Dispatched` or `Unknown` operations, `waits`
 /// counts settled waits, `operations` counts `Confirmed` and `Failed` operations, and `other` counts every
@@ -424,5 +427,226 @@ fn a_waking_pass_reads_each_settled_wait_twice_and_each_ended_operation_three_ti
         last.steps > eighth.steps + SLACK,
         "the last waking pass takes more steps than the pass with {NEWEST} settled rows of a kind"
     );
+    case.remove();
+}
+
+struct Stepped {
+    inner: Arc<dyn RecordStore>,
+    pages: AtomicU64,
+    behind: AtomicU64,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Stepped {
+    fn arm(&self, behind: u64, hook: impl FnOnce() + Send + 'static) {
+        self.pages.store(0, Ordering::Relaxed);
+        self.behind.store(behind, Ordering::Relaxed);
+        *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    fn page(&self, rows: Page) -> Page {
+        let read = self.pages.fetch_add(1, Ordering::Relaxed) + 1;
+        if read == self.behind.load(Ordering::Relaxed) {
+            let hook = self
+                .hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        rows
+    }
+}
+
+impl RecordStore for Stepped {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+    fn get(&self, key: &Key) -> Row {
+        self.inner.get(key)
+    }
+    fn scan(&self, kind: RecordKind) -> Page {
+        self.inner.scan(kind)
+    }
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Row {
+        self.inner.event_by_delivery(delivery)
+    }
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Page {
+        let rows = self
+            .inner
+            .pending_events_by_correlation(correlation, after, limit);
+        self.page(rows)
+    }
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Page {
+        self.page(self.inner.open_waits_of_task(task, after, limit))
+    }
+    fn records_with(&self, entry: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Page {
+        self.page(self.inner.records_with(entry, after, limit))
+    }
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Page {
+        self.page(self.inner.records_due(index, through, after, limit))
+    }
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.inner.commit(transaction)
+    }
+}
+
+struct Kept {
+    inner: Arc<dyn BlobStore>,
+    puts: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BlobStore for Kept {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        let mut puts = self.puts.lock().unwrap_or_else(PoisonError::into_inner);
+        puts.push(bytes.to_vec());
+        self.inner.put(compartment, bytes)
+    }
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.get(compartment, hash)
+    }
+}
+
+fn hex(id: CorrelationId) -> String {
+    let digits = id.to_bytes().map(|byte| format!("{byte:02x}"));
+    digits.concat()
+}
+
+fn due_wait(task: TaskId, draw: u128, deadline: u64) -> (CorrelationId, Record) {
+    let id = CorrelationId::mint(at(LATE), draw).expect("an id time inside the id range");
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let scope = scope_id();
+    let home = CompartmentId::of(scope);
+    let wait = Wait::new(id, task, trigger, at(deadline), rule, scope, home, at(LATE));
+    (id, Record::Wait(wait))
+}
+
+struct Leaves;
+
+impl ScriptedPeer for Leaves {
+    fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+        PeerMove::Exit
+    }
+}
+
+const READS: u64 = 10;
+
+fn settled_inside(case: &mut Scratch, behind: u64) -> (Vec<String>, Vec<String>) {
+    let dir = case.store(&format!("inside-{behind}"));
+    let now = Arc::new(AtomicU64::new(LATE));
+    let reading = Arc::clone(&now);
+    let clock: HostClock = Arc::new(move || at(reading.load(Ordering::Relaxed)));
+    let family = InMemoryPorts::new(0);
+    family.clock().set(at(LATE));
+    let [task, other] = fill(&dir, &clock, &family, None, 0);
+    let (_meter, _store, plain) = counted(&dir, &clock, &family);
+    let stepped = Arc::new(Stepped {
+        inner: Arc::clone(&plain.record_store),
+        pages: AtomicU64::new(0),
+        behind: AtomicU64::new(0),
+        hook: Mutex::new(None),
+    });
+    let kept = Arc::new(Kept {
+        inner: Arc::clone(&plain.blob_store),
+        puts: Mutex::new(Vec::new()),
+    });
+    let ports = Ports {
+        record_store: stepped.clone(),
+        blob_store: kept.clone(),
+        ..plain.clone()
+    };
+    let mint = |draw| WorkerId::mint(at(LATE), draw).expect("an id time inside the id range");
+    let kernel = Kernel::new(plain.clone(), mint(2));
+    kernel.cancel_task(other).expect("cancel_task");
+    let lease = kernel.claim(task).expect("claim");
+    let context = kernel.wake_context(task).expect("wake_context");
+    let events = context.pending_events;
+    let far = wait_at(500, LATE + FAR_MS);
+    let onward = Step::new(events, vec![far], Vec::new(), StepEnd::Continue);
+    kernel.commit_step(&lease, onward).expect("the first step");
+    now.fetch_add(NEXT_WAKE_MS, Ordering::Relaxed);
+
+    let runner = Arc::new(InMemoryRunner::default());
+    runner.on_submit(Box::new(|_| Box::new(Leaves)));
+    let limits = RunLimits::new(8, 60_000, PAGE);
+    let mut worker = Worker::new(ports, runner, vec![source("own")], limits).expect("a worker");
+    assert_eq!(worker.pass().did, PassKind::Claimed, "the worker claims");
+    let due = now.load(Ordering::Relaxed);
+    let (first, one) = due_wait(task, 2_001, due);
+    let (second, two) = due_wait(task, 2_002, due);
+    let waits = Transaction::new()
+        .put(one, Expect::Absent)
+        .put(two, Expect::Absent);
+    plain.record_store.commit(waits).expect("two waits land");
+    let settled = kernel.settle_wait(first, Settlement::Timeout);
+    assert_eq!(settled, Ok(SettleOutcome::Settled), "the first wait");
+    let settling = Kernel::new(plain, mint(3));
+    stepped.arm(behind, move || {
+        let timed_out = settling.settle_wait(second, Settlement::Timeout);
+        assert_eq!(timed_out, Ok(SettleOutcome::Settled), "the second wait");
+    });
+    let did = worker.pass().did;
+    assert_eq!(did, PassKind::Started, "behind read {behind}");
+    let puts = kept.puts.lock().unwrap_or_else(PoisonError::into_inner);
+    let bytes = puts.last().cloned().expect("the pass stores a checkpoint");
+    let text = String::from_utf8(bytes).expect("a checkpoint of lines");
+    let named = hex(second);
+    let of_wait = text.lines().filter(|line| line.contains(&named));
+    let ids = text.lines().filter_map(|line| line.split(' ').nth(1));
+    (
+        of_wait.map(str::to_owned).collect(),
+        ids.map(str::to_owned).collect(),
+    )
+}
+
+#[test]
+fn a_wait_settled_inside_a_waking_pass_stands_in_its_checkpoint_once() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "verb-cost-inside");
+    let mut states = Vec::new();
+    for behind in 1..=READS {
+        let (lines, ids) = settled_inside(&mut case, behind);
+        println!(
+            "waking_reads: a second wait settled behind indexed read {behind} of the waking pass: {} lines in the checkpoint, of that wait: {lines:?}",
+            ids.len()
+        );
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "behind read {behind}: {ids:?}");
+        let [line] = &lines[..] else {
+            panic!("behind read {behind}: the wait's lines are {lines:?}");
+        };
+        states.push(line.rsplit(' ').next().unwrap_or_default().to_owned());
+    }
+    let both = ["TimedOut", "Open"].map(|state| states.iter().any(|seen| seen == state));
+    assert_eq!(both, [true, true], "the states by read: {states:?}");
     case.remove();
 }
