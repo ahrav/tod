@@ -441,13 +441,13 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok((base, _)) if exclusive => {
                         let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
-                        let owed = if stood { Owed::Stood } else { Owed::Made };
+                        let owed = if stood { Owed::Stood } else { Owed::Bytes };
                         let kept = kept(&connect, &path)?;
                         return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);
                     }
                     Ok((base, log)) => {
                         if let Some(kept) = joined(&connect, &path)? {
-                            let owed = if log == 0 { Owed::Nothing } else { Owed::Stood };
+                            let owed = if log == 0 { Owed::Nothing } else { Owed::Bytes };
                             let live = Some(live);
                             return Self::admit(kept, &path, live, Some(base), sync, true, owed);
                         }
@@ -546,9 +546,7 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            if owed != Owed::Nothing {
-                empty_log(&mut connection.db, path, owed, sync)?;
-            }
+            empty_log(&mut connection.db, path, owed, sync)?;
             if share {
                 let started = std::time::Instant::now();
                 until(|| started.elapsed(), || live.try_lock_shared())?;
@@ -1029,10 +1027,9 @@ enum Checkpoint {
     Failed(rusqlite::Error),
 }
 
-#[derive(Clone, Copy, PartialEq)]
 enum Owed {
     Nothing,
-    Made,
+    Bytes,
     Stood,
 }
 
@@ -1078,20 +1075,31 @@ fn empty_log(
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     use std::os::unix::fs::FileExt;
+    let stood = match owed {
+        Owed::Nothing => return Ok(()),
+        Owed::Bytes => false,
+        Owed::Stood => true,
+    };
     let name = sidecar(path, "-wal");
-    if !optional_metadata(&name)?.is_some_and(|log| log.is_file() && !has_second_link(&log)) {
-        return Err(OpenError::Failed { step: LOG, code: 0 });
+    match (optional_metadata(&name)?, stood) {
+        (Some(log), _) if log.is_file() && !has_second_link(&log) => {}
+        (None, false) => return Ok(()),
+        _ => return Err(OpenError::Failed { step: LOG, code: 0 }),
     }
     let log = File::open(&name).map_err(OpenError::io(LOG_SYNC))?;
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
-        let failed = |step, code| Err(OpenError::Failed { step, code });
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
-            Ok(Checkpoint::Held) => return failed(EMPTY, 5),
-            Ok(Checkpoint::Failed(error)) => return failed(EMPTY, code(&error)),
-            Err(error) => return failed(TIMEOUT, code(&error)),
+            Ok(Checkpoint::Held) => {
+                return Err(OpenError::Failed {
+                    step: EMPTY,
+                    code: 5,
+                });
+            }
+            Ok(Checkpoint::Failed(error)) => return Err(OpenError::engine(EMPTY)(error)),
+            Err(error) => return Err(OpenError::engine(TIMEOUT)(error)),
         }
-    } else if owed == Owed::Made {
+    } else if !stood {
         return Ok(());
     }
     sync(&log).map_err(OpenError::io(LOG_SYNC))

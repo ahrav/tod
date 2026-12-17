@@ -103,6 +103,7 @@ impl Scratch {
             .mode(0o700)
             .create(&dir)
             .expect("make the image's directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set the image's mode");
         let read = |file: &str| fs::read(spool.join(file)).expect("read the spool's file");
         let mut prefix = read("spool.db-wal");
         prefix.truncate(usize::try_from(log).expect("a length"));

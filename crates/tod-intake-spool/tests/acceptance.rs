@@ -594,8 +594,7 @@ mod acceptance {
                 child(&role, &plan);
             }
             let mut case = shared::case("killed-append-image");
-            let dir = case.spool("spool");
-            drop(IntakeSpool::create(&dir, Timestamp::from_millis(plan.now)).expect("create"));
+            let dir = made(&mut case, "spool", plan.now);
             let saved = log_len(&dir);
             assert_eq!(saved, 0, "a clean close removes the log");
             let mut tally = Tally {
