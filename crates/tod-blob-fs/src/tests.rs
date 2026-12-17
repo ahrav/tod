@@ -3513,7 +3513,7 @@ mod first_use {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -4074,6 +4074,10 @@ mod first_use {
         matches!(action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("wal_checkpoint"))
     }
 
+    fn truncating_statement(action: &AuthAction<'_>) -> bool {
+        matches!(action, AuthAction::Pragma { pragma_name, pragma_value: Some(mode) } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") && mode.eq_ignore_ascii_case("TRUNCATE"))
+    }
+
     #[test]
     fn beside_a_peers_running_checkpoint_the_step_is_busy_at_once_and_waits_it_out() {
         let peer = peer("beside_a_peers_running_checkpoint", 76, Durability::Full);
@@ -4165,17 +4169,17 @@ mod first_use {
         assert_eq!(
             second,
             Ok(ContentHash::of(B)),
-            "the step waits the checkpoint out"
+            "behind the peer's end the second leg's step empties the log"
         );
-        assert!(runs.load(Ordering::SeqCst) > 2, "the statement ran again");
         assert!(
-            !unsignalled,
-            "the second leg's second run of the statement released the peer"
+            runs.load(Ordering::SeqCst) > 2,
+            "the second leg compiles the reading and the pass"
         );
+        assert!(!unsignalled, "the second leg's reading released the peer");
         assert_eq!(
             runs.load(Ordering::SeqCst),
             3,
-            "behind the peer's release the statement's next run empties the log"
+            "the second leg's pass empties the log at its first run"
         );
         assert_eq!(
             timeouts.load(Ordering::SeqCst),
@@ -4187,6 +4191,55 @@ mod first_use {
         assert_eq!(peer_busy, 1, "the peer's checkpoint ended at its reader");
         drop(store);
         dir.finish();
+    }
+
+    #[test]
+    fn beside_a_peers_write_lock_the_first_use_waits_at_its_begin_and_goes_on() {
+        let peer = peer(
+            "beside_a_peers_write_lock_the_first_use_waits",
+            140,
+            Durability::Full,
+        );
+        let holder: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (slot, called) = (Arc::clone(&holder), Arc::clone(&calls));
+        let store = adopted(&peer, |connection| {
+            connection
+                .busy_handler(Some(move |_| {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    slot.lock()
+                        .expect("lock the writing peer's slot")
+                        .take()
+                        .is_some_and(|writer| writer.execute_batch("ROLLBACK").is_ok())
+                }))
+                .expect("install the handle's busy handler");
+        });
+        let writer = open_file(&peer.path).expect("open the writing peer");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("the writing peer takes the write lock");
+        *holder.lock().expect("lock the writing peer's slot") = Some(writer);
+        assert_eq!(
+            store.put(peer.at, B),
+            Ok(ContentHash::of(B)),
+            "behind the peer's release the first use goes on"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the first use's BEGIN IMMEDIATE meets the peer's write lock and waits under the handle's busy handler"
+        );
+        assert!(
+            holder
+                .lock()
+                .expect("lock the writing peer's slot")
+                .is_none(),
+            "the busy handler ended the peer's transaction"
+        );
+        assert_eq!(store.fault(), None);
+        assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+        drop((store, peer.connection));
+        peer.dir.finish();
     }
 
     #[test]
@@ -4665,9 +4718,9 @@ mod first_use {
         );
         let (runs, reads) = counts.read();
         let (runs, reads) = (runs - checkpoints, reads - timeouts);
-        assert!(
-            (1..=3).contains(&runs),
-            "a busy timeout of 3 ms and a pause of 1 ms start at most 3 runs: {runs}"
+        assert_eq!(
+            runs, 1,
+            "the step compiles the reading alone and waits out its busy timeout at BEGIN IMMEDIATE"
         );
         assert_eq!(
             steps.ran() - ran,
@@ -4878,7 +4931,6 @@ mod first_use {
                     )
                     .expect("install the progress handler");
             });
-            let store = Arc::new(store);
             let beside = compartment(94);
             peer.dir.made_database(store.path(beside));
             assert_eq!(open(&peer.root).put(beside, B), Ok(ContentHash::of(B)));
@@ -4892,14 +4944,7 @@ mod first_use {
             let (checkpoints, timeouts) = counts.read();
             assert_eq!(timeouts, 0, "{leg}: admission reads no timeout");
             armed.store(true, Ordering::SeqCst);
-            let answer = {
-                let reader = open_file(&peer.path).expect("open the peer's reader");
-                reader
-                    .execute_batch("BEGIN; SELECT count(*) FROM blob;")
-                    .expect("hold a reader's snapshot");
-                insert(&peer.connection, b"the peer's payload C");
-                store.put(peer.at, B)
-            };
+            let answer = store.put(peer.at, B);
             assert!(
                 !armed.load(Ordering::SeqCst),
                 "{leg}: the handler raised the interrupt"
@@ -5208,7 +5253,8 @@ mod first_use {
         use super::super::{busy_timeout, numbered, stored};
         use super::{
             A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
-            insert, log_len, made_store, no_wait, open, peer, peer_between, pragma, snapshot,
+            insert, log_len, made_store, no_wait, open, peer, peer_between, pragma, settings,
+            snapshot, truncating_statement,
         };
         use crate::file::{open_file, sidecar};
         use crate::{Durability, ErrorClass, FsBlobStore};
@@ -6974,18 +7020,19 @@ mod first_use {
             let store = adopted(&peer, |connection| {
                 connection
                     .authorizer(Some(move |context: AuthContext<'_>| {
-                        let moved = !fs::metadata(&log)
-                            .and_then(|found| found.modified())
-                            .is_ok_and(|at| at == past);
+                        let moved = || match fs::metadata(&log).and_then(|found| found.modified()) {
+                            Ok(at) => (at != past).to_string(),
+                            Err(error) => format!("unread: {error}"),
+                        };
                         let entry = match context.action {
                             AuthAction::Pragma {
                                 pragma_name,
                                 pragma_value,
                             } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
-                                Some(format!("{} {moved}", pragma_value.unwrap_or_default()))
+                                Some(format!("{} {}", pragma_value.unwrap_or_default(), moved()))
                             }
                             AuthAction::Transaction { operation } => {
-                                Some(format!("{operation:?} {moved}"))
+                                Some(format!("{operation:?} {}", moved()))
                             }
                             _ => None,
                         };
@@ -7060,7 +7107,7 @@ mod first_use {
                 132,
                 Durability::Full,
             );
-            let truncating = Mutex::new(open_file(&peer.path).expect("open the truncating peer"));
+            let truncating = open_file(&peer.path).expect("open the truncating peer");
             let armed = Arc::new(AtomicBool::new(false));
             let answered = Arc::new(Mutex::new(None));
             let (due, seen) = (Arc::clone(&armed), Arc::clone(&answered));
@@ -7071,8 +7118,6 @@ mod first_use {
                             && due.swap(false, Ordering::SeqCst)
                         {
                             let truncated: (i64, i64, i64) = truncating
-                                .lock()
-                                .expect("lock the truncating peer")
                                 .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
                                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                                 })
@@ -7100,6 +7145,7 @@ mod first_use {
             peer.dir.finish();
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn beside_a_log_past_one_piece_the_first_use_writes_every_byte_back() {
             let peer = peer("beside_a_log_past_one_piece", 133, Durability::Full);
@@ -7118,14 +7164,7 @@ mod first_use {
                 connection
                     .authorizer(Some(move |context: AuthContext<'_>| {
                         if matches!(context.action, AuthAction::Transaction { .. }) {
-                            let io = fs::read_to_string("/proc/thread-self/io")
-                                .expect("read the thread's counts of I/O");
-                            let written = io
-                                .lines()
-                                .find_map(|line| line.strip_prefix("wchar: "))
-                                .and_then(|count| count.parse::<u64>().ok())
-                                .expect("the thread's count of written bytes");
-                            seen.lock().expect("lock the marks").push(written);
+                            seen.lock().expect("lock the marks").push(written());
                         }
                         Authorization::Allow
                     }))
@@ -7140,7 +7179,7 @@ mod first_use {
                     .zip(marks.first())
                     .map(|(end, start)| end - start),
                 Some(log),
-                "between BEGIN and ROLLBACK the first use writes the log's every byte back: {marks:?}"
+                "between BEGIN and ROLLBACK the thread writes as many bytes as the log holds: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
@@ -7289,8 +7328,7 @@ mod first_use {
                         .expect("set the handle's busy timeout");
                     connection
                         .authorizer(Some(move |context: AuthContext<'_>| {
-                            let truncating = matches!(context.action, AuthAction::Pragma { pragma_name, pragma_value: Some(mode) } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") && mode.eq_ignore_ascii_case("TRUNCATE"));
-                            if !truncating {
+                            if !truncating_statement(&context.action) {
                                 return Authorization::Allow;
                             }
                             let run = counted.fetch_add(1, Ordering::SeqCst);
@@ -7308,6 +7346,10 @@ mod first_use {
                         .expect("install the authorizer");
                 });
                 let answer = store.put(peer.at, B);
+                assert!(
+                    runs.load(Ordering::SeqCst) > 0,
+                    "{leg}: the first use compiles its truncating statement: {answer:?}"
+                );
                 let _ = release.send(());
                 assert_eq!(
                     helper.join().expect("the peers' thread ends"),
@@ -7335,6 +7377,11 @@ mod first_use {
                     );
                     if wait == 0 {
                         assert_eq!(runs, 1, "{leg}: a zero timeout runs the statement once");
+                    } else {
+                        assert!(
+                            runs <= 3,
+                            "{leg}: behind each busy run the pass pauses 1 ms or until its timeout of 3 ms has passed, so it starts at most 3 runs: {runs}"
+                        );
                     }
                     assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)), "{leg}");
                 }
@@ -7346,15 +7393,81 @@ mod first_use {
 
         #[test]
         fn a_denied_checkpoint_statement_at_the_first_use_quarantines_and_copies_no_frame() {
+            let legs = [
+                ("denied", 139, Authorization::Deny, 23),
+                ("ignored", 143, Authorization::Ignore, 0),
+            ];
+            for (leg, draw, refusal, code) in legs {
+                let peer = peer(
+                    &format!("a_{leg}_checkpoint_statement_at_the_first_use"),
+                    draw,
+                    Durability::Full,
+                );
+                let fired = Arc::new(AtomicBool::new(false));
+                let seen = Arc::clone(&fired);
+                let store = adopted(&peer, |connection| {
+                    connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            if truncating_statement(&context.action) {
+                                seen.store(true, Ordering::SeqCst);
+                                return refusal;
+                            }
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                });
+                let before = snapshot(&peer.path);
+                let error = store
+                    .put(peer.at, B)
+                    .expect_err("a refused checkpoint statement fails the step");
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "{leg}: the first use reaches its truncating statement"
+                );
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
+                let fault = store.fault().expect("the handle is quarantined");
+                assert_eq!(
+                    (fault.step, fault.class, fault.code),
+                    ("empty the compartment's log", ErrorClass::Other, code),
+                    "{leg}: {fault}"
+                );
+                assert!(
+                    !store.lock().open[&peer.at].synced,
+                    "{leg}: the mark of the first use stays unset"
+                );
+                assert!(
+                    snapshot(&peer.path) == before,
+                    "{leg}: the step copies no frame, and the log keeps its bytes"
+                );
+                drop((store, peer.connection));
+                peer.dir.finish();
+            }
+        }
+
+        #[test]
+        fn a_handle_admitted_beside_an_empty_log_holds_its_close_checkpoint_behind_a_failed_second_write()
+         {
             let peer = peer(
-                "a_denied_checkpoint_statement_at_the_first_use",
-                139,
+                "a_handle_admitted_beside_an_empty_log_holds",
+                141,
                 Durability::Full,
             );
+            assert_eq!(
+                peer.connection
+                    .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .expect("run the peer's truncating checkpoint"),
+                (0, 0, 0)
+            );
+            assert_eq!(log_len(&peer.path), 0, "the log is empty at the admission");
+            let armed = Arc::new(AtomicBool::new(false));
+            let due = Arc::clone(&armed);
             let store = adopted(&peer, |connection| {
                 connection
-                    .authorizer(Some(|context: AuthContext<'_>| {
-                        if matches!(context.action, AuthAction::Pragma { pragma_name, pragma_value: Some(mode) } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") && mode.eq_ignore_ascii_case("TRUNCATE"))
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        if matches!(context.action, AuthAction::Transaction { .. })
+                            && due.load(Ordering::SeqCst)
                         {
                             return Authorization::Deny;
                         }
@@ -7362,10 +7475,21 @@ mod first_use {
                     }))
                     .expect("install the authorizer");
             });
+            assert!(
+                !settings(&store, peer.at).1,
+                "beside an empty log the admission puts the caller's close setting back at once"
+            );
+            insert(&peer.connection, b"the peer's payload C");
+            assert!(log_len(&peer.path) > 0, "the peer fills the log");
+            peer.connection
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the peer's close checkpoint");
+            drop(peer.connection);
             let before = snapshot(&peer.path);
+            armed.store(true, Ordering::SeqCst);
             let error = store
                 .put(peer.at, B)
-                .expect_err("a denied checkpoint statement fails the step");
+                .expect_err("a denied BEGIN IMMEDIATE fails the second write");
             assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
             let fault = store.fault().expect("the handle is quarantined");
             assert_eq!(
@@ -7374,10 +7498,113 @@ mod first_use {
                 "{fault}"
             );
             assert!(
-                snapshot(&peer.path) == before,
-                "the step copies no frame, and the log keeps its bytes"
+                settings(&store, peer.at).1,
+                "the quarantining failure of the second write turns the close checkpoint off"
             );
+            drop(store);
+            assert!(
+                snapshot(&peer.path) == before,
+                "the handle's close as the file's last connection copies no frame and keeps the log"
+            );
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn a_reading_gives_the_engines_32_bit_frame_count() {
+            for (row, count) in [
+                ((0, 0, 0), Some(0)),
+                ((0, 7, 3), Some(7)),
+                ((0, i64::from(i32::MAX), 0), Some(2_147_483_647)),
+                ((0, i64::from(i32::MIN), 0), Some(2_147_483_648)),
+                ((0, i64::from(i32::MIN) + 1, 0), Some(2_147_483_649)),
+                ((0, -2, 0), Some(4_294_967_294)),
+                ((0, -1, -1), None),
+                ((1, -1, -1), None),
+                ((1, 5, 5), None),
+            ] {
+                assert_eq!(crate::write::counted(row), count, "{row:?}");
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn written() -> u64 {
+            let io = fs::read_to_string("/proc/thread-self/io")
+                .expect("read the thread's counts of I/O");
+            io.lines()
+                .find_map(|line| line.strip_prefix("wchar: "))
+                .and_then(|count| count.parse::<u64>().ok())
+                .expect("the thread's count of written bytes")
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn beside_a_log_longer_than_its_frames_the_first_use_writes_the_counted_bytes_alone() {
+            let peer = peer("beside_a_log_longer_than_its_frames", 142, Durability::Full);
+            peer.connection
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the peer's automatic checkpoint off");
+            let large = numbered(0, 64 << 10);
+            insert(&peer.connection, &large);
+            let full: (i64, i64, i64) = peer
+                .connection
+                .query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .expect("run the peer's full checkpoint");
+            assert!(
+                full.0 == 0 && full.1 == full.2,
+                "the peer's full checkpoint copies every frame: {full:?}"
+            );
+            let later: &[u8] = b"the peer's payload C";
+            insert(&peer.connection, later);
+            let (_, frames, mark) = reading(&peer.connection);
+            assert_eq!(mark, 0, "the peer's commit starts the log again");
+            let page: u32 = peer
+                .connection
+                .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+                .expect("read the page size");
+            let counted =
+                32 + u64::try_from(frames).expect("a frame count") * (u64::from(page) + 24);
+            let len = log_len(&peer.path);
+            assert!(
+                len > counted,
+                "the log's file holds {len} bytes, past the {counted} bytes of its {frames} frames"
+            );
+            let marks = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&marks);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        if matches!(context.action, AuthAction::Transaction { .. }) {
+                            seen.lock().expect("lock the marks").push(written());
+                        }
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            marks.lock().expect("lock the marks").clear();
+            assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            let marks = marks.lock().expect("lock the marks").clone();
+            assert_eq!(
+                marks
+                    .get(1)
+                    .zip(marks.first())
+                    .map(|(end, start)| end - start),
+                Some(counted),
+                "between BEGIN and ROLLBACK the thread writes the header and the counted frames: {marks:?}"
+            );
+            assert_eq!(store.fault(), None);
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
             drop((store, peer.connection));
+            let reader = open(&peer.root);
+            for payload in [STORED, A, B, later, &large] {
+                assert_eq!(
+                    reader.get(peer.at, &ContentHash::of(payload)),
+                    Ok(Some(payload.to_vec())),
+                    "the file holds every payload"
+                );
+            }
+            drop(reader);
             peer.dir.finish();
         }
 
