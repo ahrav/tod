@@ -1104,8 +1104,14 @@ mod ep_14_no_request_text_and_no_key {
         let end = "-----END CERTIFICATE-----\n";
         let (leaf, issuer) = chain.split_once(end).expect("a leaf and its issuer");
         let block = |body: &str| {
-            format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n")
+            let (dashes, label) = ("-----", "PRIVATE KEY");
+            format!("{dashes}BEGIN {label}{dashes}\n{body}\n{dashes}END {label}{dashes}\n")
         };
+        let framed = [
+            "-----", "BEGIN ", "PRIVATE ", "KEY", "-----\n", "body", "\n-----", "END ", "PRIVATE ",
+            "KEY", "-----\n",
+        ];
+        assert_eq!(block("body"), framed.concat());
         let decoded = base64(format!("{MARKER}\r\n").as_bytes());
         vec![
             (other.to_owned(), chain.clone(), ListenerError::Key),
