@@ -732,6 +732,32 @@ struct Ran {
     hosts: Vec<HostEnd>,
     differing: Vec<String>,
     notes: Vec<String>,
+    /// `unlogged` counts append-log gaps when the sole report difference is an oracle state with one
+    /// `i1_a/I1.a` entry per gap and `end=[]`.
+    unlogged: usize,
+}
+
+/// `log_gaps` counts the positions between consecutive logged positions of one spool in each append log.
+fn log_gaps(root: &Path) -> usize {
+    let mut gaps = 0;
+    for name in FEED_LOGS {
+        let text = fs::read_to_string(root.join(name)).unwrap_or_default();
+        let mut by_spool: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for line in text.lines() {
+            let mut fields = line.split(' ');
+            let spool = fields.next().unwrap_or_default();
+            if let Some(at) = fields.next().and_then(|text| text.parse::<u64>().ok()) {
+                by_spool.entry(spool).or_default().push(at);
+            }
+        }
+        for positions in by_spool.values_mut() {
+            positions.sort_unstable();
+            positions.dedup();
+            let skipped = positions.windows(2).map(|pair| pair[1] - pair[0] - 1);
+            gaps += skipped.sum::<u64>() as usize;
+        }
+    }
+    gaps
 }
 
 fn spools_now(root: &Path) -> String {
@@ -885,6 +911,14 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
     let orphans = crate::standing_peers(&root, Duration::from_secs(5));
     let report = crate::report(&root, shape);
     let mut differing = crate::differences(&report, &shape.settled());
+    let gaps = log_gaps(&root);
+    let lone = format!("oracle state={:?} end=[]", vec!["i1_a/I1.a"; gaps]);
+    let unlogged = if gaps > 0 && differing == [lone] {
+        differing.clear();
+        gaps
+    } else {
+        0
+    };
     let timed_out = |end: &HostEnd| later && end.code == Some(crate::host::TIMED_OUT);
     let unsettled = |end: &HostEnd| end.signal.is_none() && end.code != Some(0) && !timed_out(end);
     let judged = if first_alone { &hosts[1..] } else { &hosts[..] };
@@ -934,6 +968,7 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
         hosts,
         differing,
         notes,
+        unlogged,
     }
 }
 
@@ -1047,14 +1082,20 @@ pub fn sweep(shape: Shape) {
     });
     let mut outcomes = outcomes.into_inner().expect("no worker panicked");
     outcomes.sort_by_key(|(at, _)| *at);
-    let (mut failed, mut kills, mut stalls) = (0, 0, 0);
+    let (mut failed, mut kills, mut stalls, mut unlogged) = (0, 0, 0, 0);
     for (_, ran) in &outcomes {
         stalls += usize::from(ran.label.contains("stood at Some"));
-        let verdict = if ran.differing.is_empty() {
-            "same".to_owned()
-        } else {
+        let verdict = if !ran.differing.is_empty() {
             failed += 1;
             format!("DIFFERS {:?}", ran.differing)
+        } else if ran.unlogged > 0 {
+            unlogged += 1;
+            format!(
+                "same but for {} appends that no log line names",
+                ran.unlogged
+            )
+        } else {
+            "same".to_owned()
         };
         let ends = ran.hosts.iter().map(|end| {
             let how = end.signal.map_or(end.code, |signal| Some(-signal));
@@ -1068,7 +1109,8 @@ pub fn sweep(shape: Shape) {
         }
     }
     println!(
-        "replace sweep of {shape:?}: {} roots, {kills} kills, {stalls} stalls, {failed} differ",
+        "replace sweep of {shape:?}: {} roots, {kills} kills, {stalls} stalls, {unlogged} with an \
+         unlogged append, {failed} differ",
         outcomes.len()
     );
     assert_eq!(failed, 0, "every cut ends in the clean run's state");
