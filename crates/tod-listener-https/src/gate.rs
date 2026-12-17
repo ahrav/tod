@@ -41,6 +41,9 @@ impl Action {
     }
 }
 
+/// [`ANCHOR_BYTES`] limits the PEM bundle size, in bytes, for [`Gate::anchored`].
+pub const ANCHOR_BYTES: usize = 16 * 1024;
+
 /// The greatest length in bytes of the principal's one value.
 pub const PRINCIPAL_BYTES: usize = 2_048;
 
@@ -230,9 +233,14 @@ impl Gate {
     ///
     /// # Errors
     ///
+    /// `anchored` returns [`ListenerError::Anchor`] if the PEM bundle exceeds [`ANCHOR_BYTES`] bytes.
+    ///
     /// `anchored` returns [`ListenerError::Anchor`] if PEM parsing fails, the bundle contains no certificates,
     /// or the TLS library refuses a certificate of the bundle as a trust anchor.
     pub fn anchored(bundle: &str) -> Result<Self, ListenerError> {
+        if bundle.len() > ANCHOR_BYTES {
+            return Err(ListenerError::Anchor);
+        }
         let anchor =
             CertificateDer::pem_slice_iter(bundle.as_bytes()).collect::<Result<Vec<_>, _>>();
         let anchor = anchor.ok().filter(|anchor| !anchor.is_empty());

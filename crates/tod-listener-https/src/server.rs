@@ -1,4 +1,6 @@
+use std::any::Any;
 use std::io::{self, Read, Write};
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
@@ -326,7 +328,9 @@ impl Drop for Serving {
     fn drop(&mut self) {
         *self.shared.stop() = true;
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            if let Err(payload) = worker.join() {
+                discard(payload);
+            }
         }
     }
 }
@@ -361,7 +365,16 @@ fn work(shared: &Shared) {
         };
         let (listener, now) = (&shared.bound.listener, &*shared.clock);
         let serve = || listener.connection(stream, now(), now, &shared.handler);
-        let _ = panic::catch_unwind(AssertUnwindSafe(serve));
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(serve)) {
+            discard(payload);
+        }
+    }
+}
+
+/// `discard` leaks the secondary payload because its destructor could also panic.
+fn discard(payload: Box<dyn Any + Send>) {
+    if let Err(again) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        mem::forget(again);
     }
 }
 
@@ -438,16 +451,34 @@ fn drain<T: Transport>(stream: &mut Stream<'_, T>) -> io::Result<()> {
     stream.sock.flush()
 }
 
-struct Body<R> {
-    take: io::Take<R>,
+/// `Body::read` returns `TimedOut` if the deadline has arrived when a nonempty buffer requests remaining body
+/// bytes or when the underlying read returns bytes.
+struct Body<'s, 'a, T: Transport> {
+    take: io::Take<&'s mut Stream<'a, T>>,
     late: bool,
 }
 
-impl<R: Read> Read for Body<R> {
+impl<T: Transport> Body<'_, '_, T> {
+    fn passed(&self) -> bool {
+        let timed = &self.take.get_ref().sock;
+        (timed.now)() >= timed.deadline
+    }
+}
+
+impl<T: Transport> Read for Body<'_, '_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let wanted = !buf.is_empty() && self.take.limit() > 0;
+        if wanted && self.passed() {
+            self.late = true;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let read = self.take.read(buf);
         let read = read.inspect_err(|error| self.late |= late(error.kind()))?;
-        if read == 0 && !buf.is_empty() && self.take.limit() > 0 {
+        if read > 0 && self.passed() {
+            self.late = true;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if read == 0 && wanted {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         Ok(read)

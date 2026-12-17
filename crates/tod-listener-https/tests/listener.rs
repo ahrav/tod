@@ -15,9 +15,9 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, SupportedProtocolVersion,
 };
 use tod_listener_https::{
-    ANSWER, Action, Answer, BODY, Closed, Code, Gate, HEAD, Handler, HeadError, Listener,
-    ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER, Refusals, Refused, Serving,
-    Transport, WORKERS, WorkerClock,
+    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, Closed, Code, Gate, HEAD, Handler, HeadError,
+    Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER, Refusals, Refused,
+    Serving, Transport, WORKERS, WorkerClock,
 };
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1451,7 +1451,7 @@ mod gt_5_no_bypass {
         assert_eq!(
             lines(&|line| line.contains("Admission")),
             [
-                "Action, Admission, Cause, Connection, Framing, Gate, PRINCIPAL_BYTES, PRINCIPAL_HEADER,",
+                "ANCHOR_BYTES, Action, Admission, Cause, Connection, Framing, Gate, PRINCIPAL_BYTES,",
                 "Ok(Admission {",
                 "fn judge(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {",
                 "impl Admission {",
@@ -2687,6 +2687,7 @@ fn records(wire: &[u8]) -> usize {
 
 mod gt_6_verified_connection_only {
     use rustls::AlertDescription;
+    use rustls::pki_types::pem::PemObject;
 
     use super::*;
 
@@ -2824,6 +2825,20 @@ mod gt_6_verified_connection_only {
                 (REFUSAL.to_vec(), Ok(())),
                 "{version:?}: no certificate"
             );
+            let authority =
+                CertificateDer::from_pem_slice(issuer.as_bytes()).expect("the authority");
+            for tail in [authority, leaves[0].der.clone()] {
+                let key = PrivatePkcs8KeyDer::from(leaves[1].key.clone());
+                let chain = vec![leaves[1].der.clone(), tail];
+                let config = versioned(&keys, version).with_client_auth_cert(chain, key.into());
+                let config = Arc::new(config.expect("the client's chain"));
+                let chained = talk(served.address, &config, &probe);
+                assert_eq!(
+                    chained,
+                    (REFUSAL.to_vec(), Ok(())),
+                    "{version:?}: a chain whose leaf equals no certificate of the bundle and whose tail does"
+                );
+            }
         }
         assert_eq!(
             seen(&served.log).len(),
@@ -2831,7 +2846,7 @@ mod gt_6_verified_connection_only {
             "the two admissions of the first leaf"
         );
         let direct = Refused {
-            direct: 4,
+            direct: 8,
             verified: 0,
         };
         assert_eq!(served.refusals.read(), direct);
@@ -3435,6 +3450,14 @@ struct Latch {
     release: std::sync::mpsc::Sender<()>,
 }
 
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        panic!("the payload's drop panics");
+    }
+}
+
 /// The latched handler panics after its release where the principal begins with `panic`.
 fn latched() -> (Handler, Latch) {
     let (enter, entered) = std::sync::mpsc::channel();
@@ -3446,6 +3469,9 @@ fn latched() -> (Handler, Latch) {
         let _ = released.lock().expect("the latch").recv();
         if principal.starts_with("panic") {
             panic!("the case's handler panics for {principal}");
+        }
+        if principal.starts_with("bomb") {
+            std::panic::panic_any(Bomb);
         }
         Answer {
             code: Code::Ok,
@@ -3581,38 +3607,44 @@ mod ls_6_the_pool_and_the_bodys_deadline {
         let front = front("case front");
         let (serving, address, latch, refusals) = latched_listener(&keys, &front);
         let config = presenting(&keys, &TLS13, &front);
-        let panicking = talkers(address, &config, "panic");
+        for lead in ["panic", "bomb"] {
+            after_panics(address, &config, &latch, lead);
+        }
+        assert_eq!(refusals.read().verified, 0);
+        drop(serving);
+    }
+
+    fn after_panics(address: SocketAddr, config: &Arc<ClientConfig>, latch: &Latch, lead: &str) {
+        let panicking = talkers(address, config, lead);
         let entered = latch.entries(WORKERS);
         assert_eq!(
             entered,
-            names("panic", WORKERS),
+            names(lead, WORKERS),
             "each worker holds a handler that panics"
         );
         latch.open(WORKERS);
         for (at, (answer, read)) in joined(panicking).into_iter().enumerate() {
-            assert_eq!(answer, b"", "panic {at}: no HTTP byte");
+            assert_eq!(answer, b"", "{lead} {at}: no HTTP byte");
             let closed = matches!(
                 read,
                 Err(io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)
             );
             assert!(
                 closed,
-                "panic {at}: the connection closes with no close alert: {read:?}"
+                "{lead} {at}: the connection closes with no close alert: {read:?}"
             );
         }
-        let held = talkers(address, &config, "held");
+        let held = talkers(address, config, "held");
         let entered = latch.entries(WORKERS);
         assert_eq!(
             entered,
             names("held", WORKERS),
-            "eight requests in service again"
+            "{lead}: eight requests in service again"
         );
         latch.open(WORKERS);
         for (at, answer) in joined(held).into_iter().enumerate() {
-            assert_eq!(answer, (answered(), Ok(())), "held {at}");
+            assert_eq!(answer, (answered(), Ok(())), "{lead}: held {at}");
         }
-        assert_eq!(refusals.read().verified, 0);
-        drop(serving);
     }
 
     #[test]
@@ -3620,28 +3652,62 @@ mod ls_6_the_pool_and_the_bodys_deadline {
         let keys = keys();
         let front = front("case front");
         let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
+        let step = Duration::from_millis(500);
         let rows = [
-            (&b"abc"[..], Outcome::Closed(Closed::Deadline)),
-            (b"abcdefghij", Outcome::Answered(Code::Ok)),
+            (&b"abc"[..], &b""[..], Outcome::Closed(Closed::Deadline)),
+            (b"abcdefghij", b"", Outcome::Answered(Code::Ok)),
+            (b"abc", b"defghij", Outcome::Answered(Code::Ok)),
         ];
         for version in VERSIONS {
             let config = presenting(&keys, version, &front);
-            for (sent, outcome) in rows {
+            for (sent, later, outcome) in rows {
                 let shown = String::from_utf8_lossy(sent);
                 let head = request("POST", "/v1/intake", &lines, sent);
-                let duplex = Duplex::new(&config, &head, usize::MAX, Duration::ZERO);
+                let duplex = Duplex::new(&config, &head, usize::MAX, step);
                 duplex.script().silent = Some(usize::MAX);
+                duplex.script().on_late = later.to_vec();
                 let (listener, refusals) = wired(&keys, &front.pem);
                 let (handler, log) = recording();
                 let served = duplex.handled(&listener, &handler);
                 assert_eq!(served, outcome, "{version:?} {shown}");
                 let read = seen(&log).pop().expect("an admission");
-                assert_eq!(read.body, sent, "{version:?} {shown}");
+                assert_eq!(read.body, [sent, later].concat(), "{version:?} {shown}");
                 assert_eq!(refusals.read().verified, 0, "{version:?} {shown}");
                 let script = duplex.script();
-                if sent.len() == 10 {
+                let body: Vec<Duration> = script
+                    .limits
+                    .iter()
+                    .filter(|&&(at, left)| at + left == BODY)
+                    .map(|&(at, _)| at)
+                    .collect();
+                let ends = |&(at, left): &(Duration, Duration)| at + left;
+                assert!(
+                    script
+                        .limits
+                        .iter()
+                        .map(ends)
+                        .all(|end| [HEAD, BODY, ANSWER].contains(&end)),
+                    "{version:?} {shown}: each limit ends at a deadline counted from the accept"
+                );
+                assert!(
+                    body.iter().all(|at| *at > Duration::ZERO),
+                    "{version:?} {shown}: the body's reads start after the clock moved"
+                );
+                if !later.is_empty() {
+                    let head = script
+                        .limits
+                        .iter()
+                        .filter(|&&(at, left)| at + left == HEAD);
+                    let read = head.map(|&(at, _)| at).max().expect("a read of the head");
+                    assert!(
+                        body.iter().any(|at| *at > read),
+                        "{version:?}: the body's later record arrives after the clock moved past the head"
+                    );
+                }
+                if outcome == Outcome::Answered(Code::Ok) {
                     assert_eq!(read.ended, Ok(()), "{version:?}");
-                    assert_eq!(script.elapsed, Duration::ZERO, "{version:?}");
+                    assert!(script.elapsed > Duration::ZERO, "{version:?}");
+                    assert!(script.elapsed < HEAD, "{version:?}");
                     assert_eq!(script.received, answered(), "{version:?}");
                     continue;
                 }
@@ -3651,11 +3717,64 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     "{version:?}: the clock at the body's deadline"
                 );
                 let (at, left) = *script.limits.last().expect("a limit");
+                assert!(
+                    at > Duration::ZERO,
+                    "{version:?}: the clock moved before the body"
+                );
                 assert_eq!(
                     at + left,
                     BODY,
                     "{version:?}: the last read takes the time left"
                 );
+                assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
+                assert!(
+                    !unframed(&script.wire),
+                    "{version:?}: no HTTP byte on the wire"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_held_beside_the_head_reads_timed_out_once_the_clock_reaches_the_bodys_deadline() {
+        let keys = keys();
+        let front = front("case front");
+        let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
+        let head = request("POST", "/v1/intake", &lines, b"abcdefghij");
+        let rows = [
+            (BODY, Outcome::Closed(Closed::Deadline)),
+            (BODY - Duration::from_nanos(1), Outcome::Answered(Code::Ok)),
+        ];
+        for version in VERSIONS {
+            let config = presenting(&keys, version, &front);
+            for (moved, outcome) in rows {
+                let duplex = Duplex::new(&config, &head, usize::MAX, Duration::ZERO);
+                let (listener, _) = wired(&keys, &front.pem);
+                let extra = Arc::new(Mutex::new(Duration::ZERO));
+                let (recorded, log) = recording();
+                let handler: Handler = {
+                    let extra = Arc::clone(&extra);
+                    Box::new(move |admission, body| {
+                        *extra.lock().expect("the clock") = moved;
+                        recorded(admission, body)
+                    })
+                };
+                let base = Instant::now();
+                let clock = duplex.clone();
+                let now =
+                    move || base + clock.0.borrow().elapsed + *extra.lock().expect("the clock");
+                let served = listener.connection(duplex.clone(), base, &now, &handler);
+                assert_eq!(served, outcome, "{version:?} {moved:?}");
+                let read = seen(&log).pop().expect("an admission");
+                let script = duplex.script();
+                if outcome == Outcome::Answered(Code::Ok) {
+                    assert_eq!(read.body, b"abcdefghij", "{version:?}: the control");
+                    assert_eq!(read.ended, Ok(()), "{version:?}: the control");
+                    assert_eq!(script.received, answered(), "{version:?}: the control");
+                    continue;
+                }
+                assert_eq!(read.body, b"", "{version:?}: no byte after the deadline");
+                assert_eq!(read.ended, Err(io::ErrorKind::TimedOut), "{version:?}");
                 assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
                 assert!(
                     !unframed(&script.wire),
@@ -3908,6 +4027,26 @@ mod gt_5_admission_through_the_anchor {
         for bundle in held {
             let gate = Gate::anchored(&bundle);
             assert!(gate.is_ok_and(|gate| gate.wired()), "the control: {bundle}");
+        }
+
+        let fits = ANCHOR_BYTES / anchor.pem.len();
+        let over = anchor.pem.repeat(fits + 1);
+        assert!(over.len() > ANCHOR_BYTES, "a bundle past the cap");
+        let error = Gate::anchored(&over).err();
+        assert_eq!(error, Some(ListenerError::Anchor), "a bundle past the cap");
+        let at = anchor.pem.repeat(fits);
+        assert!(at.len() <= ANCHOR_BYTES, "a bundle inside the cap");
+        let keys = keys();
+        let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        for version in VERSIONS {
+            let gate = Gate::anchored(&at).expect("a bundle inside the cap");
+            let listener = Listener::new(&keys.key, &keys.chain, gate).expect("the listener");
+            let duplex = Duplex::new(&client(&keys, version), &probe, usize::MAX, Duration::ZERO);
+            assert_eq!(
+                duplex.served(&listener),
+                Outcome::Refused,
+                "{version:?}: a client with no certificate completes its handshake"
+            );
         }
     }
 }
