@@ -13,16 +13,18 @@ use tod_core::records::{
     DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
     Serves, Task, TaskId, TaskState,
 };
-use tod_core::verbs::{Lease, Step, StepEnd};
+use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::{DenialKind, KernelError};
 
-use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
+use crate::plan_tasks::{
+    BULK, Closing, MAX_ROWS, RowPlan, TaskPlan, bulk_request, delivery, destination, request,
+};
 use crate::ports::{Verb, hold};
-use crate::report::{Failure, Word};
+use crate::report::{Failure, FailureId, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb};
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, Phase, SlotContext};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
 // kind's candidate count into the high 32 bits and the chosen ordinal into the low 32 bits.
@@ -59,6 +61,10 @@ pub mod witness {
     pub const NAMED_STORED: &str = "step.named_stored";
     pub const BIND_HELD: &str = "authority.bind_held";
     pub const SEND_DENIED: &str = "authority.send_denied";
+    /// A step over the transaction bound answered `TooLarge`.
+    pub const STEP_TOO_LARGE: &str = "bound.step_too_large";
+    /// A step over the transaction bound answered an error of the roles' classes.
+    pub const STEP_OTHER: &str = "bound.step_other";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -488,6 +494,10 @@ pub struct Run {
     /// The rows, by plan ordinal and row, that this slot requested again.
     again: BTreeSet<(usize, usize)>,
     sending: Sending,
+    /// Whether this slot has yet to try its step over the bound, and its park over the bound, where the plan
+    /// asks for them.
+    bulk: bool,
+    bulk_park: bool,
 }
 
 /// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
@@ -510,6 +520,8 @@ impl Run {
             plan,
             again: BTreeSet::new(),
             sending,
+            bulk: true,
+            bulk_park: true,
         }
     }
 
@@ -536,6 +548,18 @@ impl Run {
         };
         let rows = &self.plan.tasks[held.at].rows;
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
+            let task = held.lease.task;
+            let open = rows.iter().any(|kind| match kind {
+                RowPlan::Wait(wait) => held.view.wait(wait.correlation).is_some_and(|wait| {
+                    wait.task == task && wait.state == tod_core::records::WaitState::Open
+                }),
+                RowPlan::Effect(_) => false,
+            });
+            if self.plan.bulk && self.bulk_park && open && ctx.phase() == Phase::Fault {
+                self.bulk_park = false;
+                let step = (Vec::new(), None, StepEnd::Park);
+                return self.over_the_bound(ctx, &held, MAX_ROWS, step);
+            }
             return waits::park(ctx, &held, rows);
         };
         let event = event_at(&held.view, &delivery(held.at, row));
@@ -544,6 +568,15 @@ impl Run {
         }) else {
             return Ok(Did::Idle);
         };
+        if self.plan.bulk && self.bulk && ctx.phase() == Phase::Fault {
+            self.bulk = false;
+            let wait = match rows[row] {
+                RowPlan::Effect(_) => None,
+                RowPlan::Wait(wait) => Some(waits::request(ctx, &wait, false)),
+            };
+            let step = (vec![event.id], wait, StepEnd::Continue);
+            return self.over_the_bound(ctx, &held, row, step);
+        }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
             RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
@@ -554,6 +587,44 @@ impl Run {
             return Ok(Did::Idle);
         };
         self.request(ctx, &held, row, to, step)
+    }
+
+    /// A step over the bound: `BULK` intents at the first destination beside the handled events, the wait
+    /// and the end of `step`. A slot tries one that handles a row's event and goes on, with the wait of a wait
+    /// row, and one that parks beside an open wait. The kernel refuses each with `TooLarge` and stores
+    /// nothing, or answers an error of the roles' classes where the task or a wait moved under the call. A
+    /// step that the kernel takes fails the case. The attempt's row is `MAX_ROWS` for the park.
+    fn over_the_bound(
+        &mut self,
+        ctx: &mut SlotContext,
+        held: &Held,
+        row: usize,
+        (handled, wait, then): (Vec<EventId>, Option<WaitRequest>, StepEnd),
+    ) -> Result<Did, Failure> {
+        let task = held.lease.task;
+        attempt(ctx, Attempt("bulk", held.at, row), |ctx| {
+            let effects = (0..BULK).map(|n| bulk_request(0, n)).collect();
+            let waits = wait.into_iter().collect();
+            let step = Step::new(handled, waits, effects, then);
+            let verb = step_verb(&step);
+            match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
+                Some(Err(KernelError::TooLarge)) => {
+                    ctx.count(witness::STEP_TOO_LARGE);
+                    Ok(None)
+                }
+                Some(Err(error)) => {
+                    ctx.count(witness::STEP_OTHER);
+                    // A park is refused once its witness settled: the kernel's second plan finds no open wait.
+                    let moved = |view: &Snapshot| not_running(task)(view) || then == StepEnd::Park;
+                    class_after(ctx, &error, moved)
+                }
+                Some(Ok(())) => Err(Failure {
+                    id: FailureId::Clause("bound.step".to_owned()),
+                    detail: format!("a step of {BULK} intents committed for task {task:?}"),
+                }),
+                None => Ok(None),
+            }
+        })
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
@@ -775,6 +846,7 @@ mod tests {
             slots: 2,
             findings: 0,
             ahead: false,
+            bulk: false,
         })
     }
 
@@ -1578,6 +1650,7 @@ mod tests {
                 slots: 2,
                 findings: 0,
                 ahead: false,
+                bulk: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -1630,6 +1703,7 @@ mod tests {
                 findings: 0,
                 expected: expected.clone(),
                 ahead: true,
+                bulk: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
@@ -1668,6 +1742,7 @@ mod tests {
         let expected = ExpectedWork::new(vec![planned]);
         let plan = Arc::new(TaskPlan {
             ahead: true,
+            bulk: false,
             ..(*plan(expected.clone(), None)).clone()
         });
         let mut run = Run::new(plan, Sending::default());
