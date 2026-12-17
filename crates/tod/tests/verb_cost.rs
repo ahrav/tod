@@ -18,6 +18,7 @@ use tod_core::ports::record_store::{
     RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::runner::InMemoryRunner;
+use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
@@ -26,7 +27,7 @@ use tod_core::records::{
     Statement, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{
-    EffectRequest, Question, SettleOutcome, Settlement, Step, StepEnd, WaitRequest,
+    EffectRequest, Question, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest,
 };
 use tod_kernel::{Kernel, RunLimits, Worker};
 use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
@@ -535,8 +536,21 @@ fn run(case: &mut Scratch, name: &str, grown: Option<Kind>) -> Measured {
     }
     let lease = kernel.claim(task).expect("the second claim");
     note("claim after the park");
-    kernel.jobs(task).expect("jobs");
+    let job = kernel
+        .run_tool(&lease, ToolRequest::new(vec![COMMAND_V1]))
+        .expect("run_tool");
+    note("run_tool");
+    let jobs = kernel.jobs(task).expect("jobs");
+    assert_eq!(jobs.len(), 1, "the open job is listed");
     note("jobs");
+    let done = arrival("done").with_correlation_id(job);
+    family.intake().push(&own, done);
+    let ended = kernel.intake(&own, 1).expect("the job's completion");
+    assert_eq!(ended.stored.len(), 1, "the job's completion is stored");
+    let completion = Settlement::Completion(ended.stored[0]);
+    let settled = kernel.settle_wait(job, completion);
+    assert_eq!(settled, Ok(SettleOutcome::Settled), "the job's completion");
+    meter.take();
     let question = Question::new(Statement::new("proceed").expect("a valid statement"));
     let asked = kernel.ask_person(&lease, question).expect("ask_person");
     note("ask_person");
