@@ -1149,11 +1149,29 @@ mod acceptance {
                 "the peer's arguments, environment and descriptor targets hold no canary"
             );
             let world = &wired.world;
-            let rows = RecordKind::ALL
+            let stored: Vec<Record> = RecordKind::ALL
                 .into_iter()
-                .flat_map(|kind| world.rows(kind));
-            let rows: Vec<Vec<u8>> = rows
-                .map(|row| encode(&row).expect("a stored row encodes"))
+                .flat_map(|kind| world.rows(kind))
+                .collect();
+            let model_path = [
+                TraceLabel::Checkpoint,
+                TraceLabel::Input,
+                TraceLabel::Request,
+                TraceLabel::Fault,
+            ];
+            for label in model_path {
+                let named = stored.iter().any(
+                    |row| matches!(row, Record::TraceEntry(entry) if entry.kind == label.kind()),
+                );
+                assert!(
+                    named,
+                    "the swept rows hold the run's {} entry",
+                    label.as_str()
+                );
+            }
+            let rows: Vec<Vec<u8>> = stored
+                .iter()
+                .map(|row| encode(row).expect("a stored row encodes"))
                 .collect();
             let entries = world.rows(RecordKind::TraceEntry).into_iter();
             let payloads: Vec<Vec<u8>> = entries

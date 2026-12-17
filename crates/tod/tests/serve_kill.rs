@@ -232,6 +232,16 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
     let case = Case::new("serve-kill-claim");
     killed_at(&case, "claimed");
     let clock = StoreClock::at(START + 1);
+    let [dead] = support::tasks(&support::open_records(&case.layout(), &clock))
+        .try_into()
+        .expect("one task after the kill");
+    let holder = dead.lease_holder.expect("the killed holder's lease");
+    let expiry = dead
+        .lease_expires_at
+        .expect("the lease's expiry")
+        .as_millis();
+    assert!(clock.now() < expiry);
+    assert_eq!(dead.grants_since_step, 1);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (log, layout, at) = (Arc::clone(&seen), case.layout(), clock.clone());
     let stops = support::stops(move |stop| {
@@ -240,13 +250,13 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
             let mut tasks = support::tasks(&records);
             assert_eq!(tasks.len(), 1, "{tasks:?}");
             let task = tasks.remove(0);
-            let claimed = matches!(stepped, Stepped::Passed(pass) if pass.did == PassKind::Claimed);
-            let idle = support::idle(stepped);
+            let Stepped::Passed(pass) = stepped else {
+                panic!("expected a worker pass, got {stepped:?}");
+            };
             log.lock().unwrap_or_else(PoisonError::into_inner).push((
-                idle,
-                claimed,
-                task.grants_since_step,
-                task.lease_holder,
+                at.now(),
+                pass.did.clone(),
+                task,
             ));
         }
     });
@@ -263,19 +273,15 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
     let host = support::host(&clock, wait, stops);
     assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let (idle, claimed, count, holder) = seen[0];
+    let first = seen.first().expect("a pass inside the lease");
+    assert_eq!(first, &(START + 1, PassKind::Idle, dead.clone()));
+    let (time, kind, granted) = seen.get(1).expect("a pass after the clock advances");
+    assert!(*time > expiry);
+    assert_eq!(kind, &PassKind::Claimed);
+    assert_eq!(granted.id, dead.id);
+    assert_eq!(granted.grants_since_step, 2);
     assert!(
-        idle && !claimed && count == 1,
-        "an idle pass inside the lease: {seen:?}"
-    );
-    let holder = holder.expect("the killed holder's lease");
-    let granted = seen
-        .iter()
-        .find(|(_, claimed, ..)| *claimed)
-        .expect("the successor's claim");
-    assert_eq!(granted.2, 2, "{seen:?}");
-    assert!(
-        granted.3.is_some_and(|next| next != holder),
+        granted.lease_holder.is_some_and(|next| next != holder),
         "a new holder: {seen:?}"
     );
     recovered(&case, &clock);

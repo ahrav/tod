@@ -18,7 +18,7 @@ use tod_store_sqlite::HostClock;
 use super::Stops;
 use super::args::Args;
 use super::health::{HealthFile, Reason, Status};
-use super::layout::Layout;
+use super::layout::{Layout, SPOOL};
 use super::peer;
 use super::setup::{self, Opened};
 
@@ -106,6 +106,12 @@ fn open(
     let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
     let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops)?;
+    let producer_directory =
+        std::fs::File::open(layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
+    producer_directory
+        .try_lock_shared()
+        .map_err(|_| Reason::Spool)?;
+    drop(producer_directory);
     registered(&opened)?;
     Ok((opened, entropy))
 }
@@ -135,7 +141,8 @@ fn registered(opened: &Opened) -> Result<(), Reason> {
         && scope.parent.is_none()
         && cursor.compartment == compartment
         && scope.compartment == compartment
-        && scope.authority.can_read(compartment);
+        && scope.authority.can_read(compartment)
+        && scope.authority.publish_set().next().is_none();
     let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
     let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
     (placed && stored).then_some(()).ok_or(Reason::Stores)
