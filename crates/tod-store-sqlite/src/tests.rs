@@ -5343,7 +5343,7 @@ mod directory_sync {
                 let expected = if commits {
                     vec![("log", Some(0)), ("directory", Some(0))]
                 } else {
-                    vec![("directory", Some(0))]
+                    vec![("log", Some(0)), ("directory", Some(0))]
                 };
                 let leg = format!("commits: {commits}, adopted: {adopted}");
                 assert_eq!(syncs.calls(), expected, "{leg}");
