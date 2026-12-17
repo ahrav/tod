@@ -4,7 +4,7 @@ mod support;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
-use std::io::{self, ErrorKind};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -21,14 +21,105 @@ use tod_store_sqlite::HostClock;
 
 use support::{START, words};
 
-fn binary(words: &[OsString], tmpdir: &Path, cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tod"))
-        .args(words)
-        .env("TMPDIR", tmpdir)
-        .current_dir(cwd)
+#[derive(Clone, Copy)]
+enum LineOn {
+    Stdout,
+    Stderr,
+}
+
+struct Reap(std::process::Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn capture(command: &mut Command, line_on: LineOn) -> Output {
+    let mut child = Reap(command.spawn().expect("the binary runs"));
+    type Stream = Box<dyn Read + Send>;
+    let out = child.0.stdout.take().map(|pipe| Box::new(pipe) as Stream);
+    let err = child.0.stderr.take().map(|pipe| Box::new(pipe) as Stream);
+    let (selected, other) = match line_on {
+        LineOn::Stdout => (out, err),
+        LineOn::Stderr => (err, out),
+    };
+    let mut selected = BufReader::new(selected.expect("the expected line has a pipe"));
+    // Drain the other stream even before the line arrives: a full pipe blocks the writer.
+    let other = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = other {
+            pipe.read_to_end(&mut bytes).expect("the other pipe reads");
+        }
+        bytes
+    });
+    let mut bytes = Vec::new();
+    selected
+        .read_until(b'\n', &mut bytes)
+        .expect("the line reads");
+    assert!(
+        bytes.ends_with(b"\n"),
+        "expected a complete line: {bytes:?}"
+    );
+    if let Some(mut input) = child.0.stdin.take() {
+        input
+            .write_all(&bytes)
+            .expect("the child receives its line");
+    }
+    selected
+        .read_to_end(&mut bytes)
+        .expect("the rest of the pipe reads");
+    let status = child.0.wait().expect("the binary exits");
+    let other = other.join().expect("the other pipe drains");
+    let (stdout, stderr) = match line_on {
+        LineOn::Stdout => (bytes, other),
+        LineOn::Stderr => (other, bytes),
+    };
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+fn piped(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
         .stdin(Stdio::null())
-        .output()
-        .expect("the binary runs")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[test]
+fn the_child_receives_its_line_before_it_exits() {
+    for (line_on, redirect) in [(LineOn::Stdout, ""), (LineOn::Stderr, ">&2")] {
+        let script = format!(
+            "printf 'ready\\n' {redirect}; IFS= read -r reply && [ \"$reply\" = ready ] || exit 42; printf 'done\\n' {redirect}"
+        );
+        let output = capture(
+            piped("sh").args(["-c", &script]).stdin(Stdio::piped()),
+            line_on,
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let (selected, other) = match line_on {
+            LineOn::Stdout => (output.stdout, output.stderr),
+            LineOn::Stderr => (output.stderr, output.stdout),
+        };
+        assert_eq!(selected, b"ready\ndone\n");
+        assert!(other.is_empty());
+    }
+}
+
+fn binary(words: &[OsString], tmpdir: &Path, cwd: &Path, line_on: LineOn) -> Output {
+    capture(
+        piped(env!("CARGO_BIN_EXE_tod"))
+            .args(words)
+            .env("TMPDIR", tmpdir)
+            .current_dir(cwd),
+        line_on,
+    )
 }
 
 /// `Fixture` is the directory of one case with the names the case recorded under it. `remove` takes each
@@ -229,7 +320,12 @@ mod ld_3_one_line_and_status {
         let case = Fixture::new("load-measured");
         let (parent, cwd) = (case.dir("tmp", 0o1777), case.dir("cwd", 0o700));
         let before = (support::listing(&parent), support::listing(&cwd));
-        let output = binary(&words(&["load", load.name(), "--json"]), &parent, &cwd);
+        let output = binary(
+            &words(&["load", load.name(), "--json"]),
+            &parent,
+            &cwd,
+            LineOn::Stdout,
+        );
         let err = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{err}");
         assert_eq!(err, "", "the load writes nothing to standard error");
@@ -525,7 +621,12 @@ mod ld_3_one_line_and_status {
         let sticky = case.dir("sticky", 0o1777);
         let file = case.file("file");
         for (load, parent) in [(Load::Recovery, &open), (Load::Burst, &file)] {
-            let output = binary(&words(&["load", load.name(), "--json"]), parent, &cwd);
+            let output = binary(
+                &words(&["load", load.name(), "--json"]),
+                parent,
+                &cwd,
+                LineOn::Stdout,
+            );
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             assert_eq!(output.stderr, b"", "{output:?}");
             let (line, value) = one_line(&output.stdout);
@@ -547,7 +648,12 @@ mod ld_3_one_line_and_status {
         }
         fs::set_permissions(&long, Permissions::from_mode(0o1777)).expect("the mode is set");
         for load in [Load::Recovery, Load::Burst] {
-            let output = binary(&words(&["load", load.name(), "--json"]), &long, &cwd);
+            let output = binary(
+                &words(&["load", load.name(), "--json"]),
+                &long,
+                &cwd,
+                LineOn::Stdout,
+            );
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             assert_eq!(output.stderr, b"", "{output:?}");
             let (line, _) = one_line(&output.stdout);
@@ -669,15 +775,15 @@ mod ld_4_private_directory {
     fn under_umask(mask: &str) {
         let case = Fixture::new("load-umask");
         let (parent, cwd) = (case.dir("tmp", 0o1777), case.dir("cwd", 0o700));
-        let output = Command::new("sh")
-            .args(["-c", &format!("umask {mask} && exec \"$0\" \"$@\"")])
-            .arg(env!("CARGO_BIN_EXE_tod"))
-            .args(["load", "recovery", "--json"])
-            .env("TMPDIR", &parent)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .output()
-            .expect("the binary runs under its own umask");
+        let output = capture(
+            piped("sh")
+                .args(["-c", &format!("umask {mask} && exec \"$0\" \"$@\"")])
+                .arg(env!("CARGO_BIN_EXE_tod"))
+                .args(["load", "recovery", "--json"])
+                .env("TMPDIR", &parent)
+                .current_dir(&cwd),
+            LineOn::Stdout,
+        );
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(output.stderr, b"", "{output:?}");
         let (line, value) = one_line(&output.stdout);
@@ -750,14 +856,14 @@ mod ld_4_private_directory {
         let file = case.file("file");
         let (read, write) = std::io::pipe().expect("a pipe");
         drop(read);
-        let output = Command::new(env!("CARGO_BIN_EXE_tod"))
-            .args(["load", "burst", "--json"])
-            .env("TMPDIR", &file)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(write)
-            .output()
-            .expect("the binary runs");
+        let output = capture(
+            piped(env!("CARGO_BIN_EXE_tod"))
+                .args(["load", "burst", "--json"])
+                .env("TMPDIR", &file)
+                .current_dir(&cwd)
+                .stdout(write),
+            LineOn::Stderr,
+        );
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
@@ -1671,7 +1777,7 @@ mod a3_usage {
             OsString::from("--json"),
         ]);
         for line in lines {
-            let output = binary(&line, &parent, &cwd);
+            let output = binary(&line, &parent, &cwd, LineOn::Stderr);
             assert_eq!(output.status.code(), Some(2), "{line:?}");
             assert_eq!(output.stdout, b"", "{line:?}");
             let usage = format!("{}\n", tod::cli::LOAD_USAGE);
