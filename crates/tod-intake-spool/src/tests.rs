@@ -6092,10 +6092,54 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
 
 type AfterMetadata = Option<(PathBuf, Box<dyn FnOnce()>)>;
 
+type Positioned = Option<Vec<(&'static str, u64, usize)>>;
+
 thread_local! {
     static FAIL_METADATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static PASS_METADATA: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static AFTER_METADATA: std::cell::RefCell<AfterMetadata> = const { std::cell::RefCell::new(None) };
+    static POSITIONED: std::cell::RefCell<Positioned> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) mod recorded {
+    use std::fs::File;
+
+    pub(crate) trait FileExt {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize>;
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
+    }
+
+    impl FileExt for File {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            let read = std::os::unix::fs::FileExt::read_at(self, buf, offset)?;
+            super::note(("read", offset, read));
+            Ok(read)
+        }
+
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            std::os::unix::fs::FileExt::write_all_at(self, buf, offset)?;
+            super::note(("write", offset, buf.len()));
+            Ok(())
+        }
+    }
+}
+
+fn note(call: (&'static str, u64, usize)) {
+    POSITIONED.with_borrow_mut(|calls| calls.as_mut().map(|calls| calls.push(call)));
+}
+
+fn positioned() -> Vec<(&'static str, u64, usize)> {
+    POSITIONED.replace(Some(Vec::new())).unwrap_or_default()
+}
+
+fn pieces(end: u64) -> Vec<(&'static str, u64, usize)> {
+    let piece = 1 << 20;
+    let mut calls = Vec::new();
+    for at in (0..end).step_by(piece) {
+        let length = usize::try_from((end - at).min(piece as u64)).expect("a piece");
+        calls.extend([("read", at, length), ("write", at, length)]);
+    }
+    calls
 }
 
 pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
@@ -9505,20 +9549,11 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         frames > 1 << 20,
         "the log's frames span more than one piece"
     );
-    let written = || {
-        let io = std::fs::read_to_string("/proc/thread-self/io")
-            .expect("read the thread's counts, which a kernel with task I/O accounting gives");
-        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
-        count
-            .and_then(|count| count.parse::<u64>().ok())
-            .expect("the bytes written")
-    };
-    written();
-    let marks = Arc::new(Mutex::new(Vec::new()));
+    let written = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let (seen, at_dir, marked) = (Arc::clone(&events), dir.clone(), Arc::clone(&marks));
+    let (seen, at_dir) = (Arc::clone(&events), dir.clone());
     let hooked = move |at: &Path| {
-        let (seen, dir, marked) = (Arc::clone(&seen), at_dir.clone(), Arc::clone(&marked));
+        let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
         watching(at, move |action| {
             let name = match action {
                 AuthAction::Transaction { operation } => match operation {
@@ -9538,9 +9573,10 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
                 }
                 _ => return Authorization::Allow,
             };
-            let mut marked = marked.lock().expect("the marks' lock");
-            if name == "reading" || (name == "BEGIN" && marked.len() == 1) {
-                marked.push(written());
+            match name {
+                "reading" => drop(positioned()),
+                "BEGIN" => note(("BEGIN", 0, 0)),
+                _ => {}
             }
             let event = (name, log_length(&dir));
             seen.lock().expect("the events' lock").push(event);
@@ -9551,7 +9587,7 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         let (name, length) = synced(handle, &dir);
         let name = match name {
             "log" if length == found => {
-                marks.lock().expect("the marks' lock").push(written());
+                *written.lock().expect("the calls' lock") = positioned();
                 let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
                 match (probe, std::fs::read(&log).expect("read the log") == planted) {
                     (_, false) => "log with other bytes",
@@ -9588,14 +9624,12 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         ],
         "the reading, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
     );
-    let marks = std::mem::take(&mut *marks.lock().expect("the marks' lock"));
+    let written = std::mem::take(&mut *written.lock().expect("the calls' lock"));
     assert_eq!(
-        marks
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .collect::<Vec<_>>(),
-        [0, frames],
-        "the step writes nothing ahead of BEGIN, then the header and the counted frames ahead of the log's sync"
+        written,
+        [vec![("BEGIN", 0, 0)], pieces(frames)].concat(),
+        "from the reading to the log's sync: BEGIN, then each piece of the header and the counted frames read and \
+         written back at its own offset, and nothing of the zeros past them"
     );
     drop(handle);
     case.remove();
@@ -9711,22 +9745,9 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
     connection
         .set_db_config(super::HOLD, true)
         .expect("keep the log at close");
-    connection
-        .query_row("SELECT count(*) FROM delivery", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .expect("map the log's index ahead of the count");
-    let written = || {
-        let io = std::fs::read_to_string("/proc/thread-self/io")
-            .expect("read the thread's counts, which a kernel with task I/O accounting gives");
-        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
-        count
-            .and_then(|count| count.parse::<u64>().ok())
-            .expect("the bytes written")
-    };
-    let (start, calls) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+    let calls = std::cell::RefCell::new(Vec::new());
     let sync = |handle: &File| {
-        calls.borrow_mut().push(written() - start.get());
+        calls.borrow_mut().push(positioned());
         handle.sync_all()
     };
     let opened = |read: bool, write: bool| {
@@ -9742,12 +9763,13 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         code: 5,
     };
     let memory = Connection::open_in_memory().expect("open a connection with no log");
-    for (on, descriptor, answer, synced, leg) in [
+    for (on, descriptor, answer, synced, after, leg) in [
         (
             &connection,
             opened(true, true),
             Ok(()),
-            vec![extent],
+            vec![pieces(extent)],
+            vec![],
             "a descriptor that reads and writes",
         ),
         (
@@ -9755,12 +9777,14 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
             opened(true, false),
             Err(failed.clone()),
             vec![],
+            vec![("read", 0, 1 << 20)],
             "a descriptor that refuses writes",
         ),
         (
             &connection,
             opened(false, true),
             Err(failed),
+            vec![],
             vec![],
             "a descriptor that refuses reads",
         ),
@@ -9769,14 +9793,19 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
             opened(true, true),
             Err(countless),
             vec![],
+            vec![],
             "a reading with no frame count",
         ),
     ] {
-        start.set(written());
+        drop(positioned());
         assert_eq!(
-            (super::rewrite(on, &descriptor, &sync), calls.take()),
-            (answer, synced),
-            "{leg}: the answer, and the bytes written ahead of each sync"
+            (
+                super::rewrite(on, &descriptor, &sync),
+                calls.take(),
+                positioned()
+            ),
+            (answer, synced, after),
+            "{leg}: the answer, the calls ahead of each sync, and the calls behind the last"
         );
         assert!(on.is_autocommit(), "{leg}: no transaction stays open");
     }

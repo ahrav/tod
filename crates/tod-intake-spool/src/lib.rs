@@ -1141,7 +1141,10 @@ fn rewrite(
     log: &File,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
+    #[cfg(not(test))]
     use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
     const PIECE: usize = 1 << 20;
     let size = |left: u64| usize::try_from(left).map_or(PIECE, |left| left.min(PIECE));
     let (held, frames) = connection

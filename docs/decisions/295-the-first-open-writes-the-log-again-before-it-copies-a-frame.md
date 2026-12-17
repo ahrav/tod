@@ -115,10 +115,10 @@ plants a log whose frames span more than one piece, with 65,560 bytes of zeros p
 the largest page) that the engine counts as no frame, and records, through an authorizer on the kept connection and the open's sync function, the
 reading, `BEGIN`, the log's sync at its full length with the write lock held, as a second connection's
 `BEGIN IMMEDIATE` answers busy there, `ROLLBACK`, the truncating statement and the emptied log's sync, in that
-order. The thread's count of written bytes (`wchar` of `/proc/thread-self/io`, which a kernel with task I/O
-accounting gives) does not grow between the reading and `BEGIN` and grows by the header and the counted frames,
-not the zeros, between `BEGIN` and the log's first sync, and at that sync the log holds the bytes it held ahead of
-the open. The count shows how many bytes the step wrote; it does not show their offsets.
+order. In the crate's test build `rewrite` reads and writes through a trait that records each completed positioned
+call: from the reading to the log's first sync the record holds `BEGIN` and then each piece of the header and the
+counted frames, at most 1 MiB, read and written back at its own offset, and nothing of the zeros past them, and
+at that sync the log holds the bytes it held ahead of the open.
 Case 7 of issue 278, `the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_the_emptied_log`,
 sets the log's modification time to a fixed instant in the past ahead of the open and records at the log's sync
 at its full length whether that time has moved; its failing leg fails that first sync and reads a refused open
@@ -282,8 +282,8 @@ owed ahead of the first deployment's ticket and is no part of this one.
    brings back the device's bytes, the checkpoint copies them unchecked, and the truncation removes the log, so
    the spool can hold damaged pages behind an open that answered no error.
 5. **The evidence.** The edited case shows the write by the log's modification time, and the new case the order,
-   the write lock at the log's sync and the count of bytes written by the recorded calls, which no case ties to
-   their offsets; neither can show what the device holds. The proof cases and the sweep model the page
+   the write lock at the log's sync and the positioned calls that the test build records; neither can show what
+   the device holds. The proof cases and the sweep model the page
    cache, and they check what "The evidence" states for each store, the spool's appends by key and position alone;
    the runs on XFS used a failing device and cut no power.
    A log that holds the frames of two failed appends, and a writer that reaches the file during the write, ran in
