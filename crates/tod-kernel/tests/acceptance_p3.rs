@@ -2712,6 +2712,7 @@ mod acceptance {
             } else {
                 fx.witness
             };
+            // Registration writes the task row, so the test reads the row after that write.
             let set = fx.rig.task(fx.lease.task);
             let completion = fx.rig.take_in(arrival("late").with_correlation_id(late));
             let offer = Settlement::Completion(completion);

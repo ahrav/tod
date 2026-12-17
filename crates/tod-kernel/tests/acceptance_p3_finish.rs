@@ -4204,7 +4204,7 @@ mod acceptance {
             assert_eq!(
                 guards.first(),
                 Some(&vec![Guard::Fence(lease.task, lease.token)]),
-                "the registering commit's one guard is the fence"
+                "during: {during}: the registering commit's one guard is the fence"
             );
             let [(id, _)] = taken.lock().unwrap()[..] else {
                 panic!("the hook stored one completion")
