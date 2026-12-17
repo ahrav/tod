@@ -782,6 +782,20 @@ fn walk(seed: u64, plan: Vec<(u64, Act, u64)>) -> Seen {
     shots.insert(0, start.clone());
     shots.push(end.clone());
     let ended = (runner.runs().len(), renewed);
+    if std::env::var_os("TOD_PROBE").is_some() {
+        let kinds = commits.iter().flat_map(|(keys, _)| keys).map(|key| {
+            let text = format!("{key:?}");
+            text.split('(').next().unwrap_or_default().to_owned()
+        });
+        let kinds: Vec<String> = kinds.collect();
+        let acts = fired.iter().map(|fired| (fired.at, fired.act, fired.method));
+        let acts: Vec<_> = acts.collect();
+        let cancelled = is_cancelled(&host, task);
+        println!(
+            "probe: seed {seed}: answer {did:?}, renewed {renewed}, cancelled {cancelled}, the pass put \
+             {kinds:?}, acts {acts:?}"
+        );
+    }
     let mut checked = [0; 5];
     let mut broken = match did {
         PassKind::Started => judge_started(&host, &shots, &mut checked),
