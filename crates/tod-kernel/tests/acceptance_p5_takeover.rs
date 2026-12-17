@@ -776,7 +776,7 @@ fn tool_wait_leg(seed: u64) {
 
     let kept = world.rig.task(task).0;
     let pages = |hand: &Hand| {
-        let reads = hand.store.due_reads();
+        let reads = hand.store.due_read_indexes();
         let claimable = |index: &&DueIndex| **index == DueIndex::ClaimableFrom;
         reads.iter().filter(claimable).count()
     };

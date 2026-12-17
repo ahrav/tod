@@ -5217,7 +5217,7 @@ mod acceptance {
         }
 
         fn pages(fx: &Fixture) -> usize {
-            let reads = fx.store.due_reads();
+            let reads = fx.store.due_read_indexes();
             let claimable = |index: &&DueIndex| **index == DueIndex::ClaimableFrom;
             reads.iter().filter(claimable).count()
         }
