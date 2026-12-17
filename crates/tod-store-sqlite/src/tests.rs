@@ -3682,6 +3682,33 @@ mod directory_sync {
         remove(&outside);
     }
 
+    #[test]
+    fn open_answers_a_write_protected_store_file_ahead_of_the_directory_handle() {
+        let dir = closed_store("open-protected-before-handle");
+        let path = dir.join(FILE_NAME);
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o400))
+            .expect("take the owner's write bit");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer = SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop);
+        let refused = OpenError::Failed {
+            step: "open the store file",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (Err(refused), 0),
+            "the file's mode answers ahead of the directory's open"
+        );
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("give the owner's write bit back");
+        remove(&dir);
+    }
+
     mod open_empties_the_log {
         use std::cell::RefCell;
         use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -4401,8 +4428,17 @@ mod directory_sync {
             fs::hard_link(log(&dir), dir.with_file_name("second")).expect("link the log");
             plant(&dir, "second");
             let before = bytes(&dir);
-            let answer = SqliteStore::from_connection(connect(&dir), clock()).map(drop);
+            let mut connection = connect(&dir);
+            let prepared = counting(&mut connection, Authorization::Allow, |_| {});
+            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
             assert_eq!(answer, Err(OpenError::NotRegularFile), "a second link");
+            assert!(
+                !prepared
+                    .order()
+                    .iter()
+                    .any(|p| p.starts_with("read_uncommitted")),
+                "the gate refuses the linked log before validation"
+            );
             let opened = SqliteStore::open(&dir, clock()).map(drop);
             assert_eq!(
                 opened,
@@ -5258,13 +5294,21 @@ mod directory_sync {
                 };
                 let mut connection = connect(&dir);
                 let shut = entry.clone();
+                let (changed, change) = mpsc::channel();
                 let count = acting(&mut connection, at, move || {
-                    let _ = fs::set_permissions(shut, fs::Permissions::from_mode(mode));
+                    changed
+                        .send(fs::set_permissions(shut, fs::Permissions::from_mode(mode)))
+                        .expect("record the mode change");
                 });
                 let syncs = Syncs::new(&dir, None);
                 let restore = Mode(entry.clone(), back);
-                let answer = body(&dir, Some(connection), &syncs).map(drop);
+                let answer = body(&dir, Some(connection), &syncs);
+                change
+                    .try_recv()
+                    .expect("the setup hook ran")
+                    .expect("restrict access for the test");
                 let privileged = File::open(log(&dir)).is_ok();
+                let answer = answer.map(drop);
                 drop(restore);
                 let refused = OpenError::Failed {
                     step,

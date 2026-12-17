@@ -405,10 +405,9 @@ same way.
 
 ## Wrong builds that no case can tell from this one
 
-Five changes of the step turn no case red. The log's descriptor opened behind the checkpoint: the two orders
-differ where the entry at the log's name is replaced between the checkpoint and the open, which limit 7 rules
-out, and where the open itself fails, at a descriptor limit say, which no case builds: the open behind the
-checkpoint then answers after the copy in place of ahead of it, with the same step text.
+The failed-open case distinguishes opening the log before the checkpoint from opening it afterward. Where mode
+bits prevent the process from opening the log, the call must refuse before preparing the checkpoint or changing
+the database. The case checks the statement count and compares the file and log with their original bytes.
 In `enter`, the gate's second read placed behind the store directory's handle and ahead of the first read: no seam
 reaches that interval without a production change, and the diff shows the read behind `synchronous`; in `adopt`
 the gate case's peer acts at the first `synchronous` pragma and tells the two apart. Three changes of the wait
