@@ -19,7 +19,7 @@ required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
 name = "load"
-required-features = ["intake-spool", "host-os", "destination-file"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "start"

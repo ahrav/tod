@@ -5,7 +5,7 @@ pub mod peer;
 pub mod run;
 pub mod setup;
 pub mod stop;
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(feature = "host-os")]
 pub mod wire;
 
 use std::sync::Arc;

@@ -6,8 +6,10 @@ files stands.
 
 `216-the-service-s-entry-is-library-code-of-the-package-tod.md` reads "Its entry and its wiring,
 `tod::serve::entry`, `tod::serve::Host` and `tod::serve::wire`, stand behind the feature `host-os` beside them".
-From this change `tod::serve::entry`, `tod::serve::Tls` and `tod::serve::wire` stand behind both `host-os` and
-the new default feature `listener-https`, and `tod::serve::Host` behind `host-os` alone.
+From this change `tod::serve::entry`, `tod::serve::Tls`, `tod::serve::wire::Wired` and `tod::serve::wire::wire`
+stand behind both `host-os` and the new default feature `listener-https`. `tod::serve::Host`,
+`tod::serve::wire::Fixed` and `tod::serve::wire::service_ports` stand behind `host-os` alone, and the command
+`load` builds its ports from the last two in a build that holds the binary's required features alone.
 
 The same file reads "The one entry, `tod::serve::entry`, takes the words behind `serve`, the root and the host's
 values" and answers "1 for a start that ends `unhealthy` or a write of the health file that fails; otherwise the

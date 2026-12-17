@@ -1,28 +1,37 @@
-use std::collections::BTreeSet;
-use std::net::IpAddr;
-use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "listener-https")]
+use std::{collections::BTreeSet, net::IpAddr, path::Path};
 
-use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::model_access::InMemoryModelAccess;
-use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CompartmentId, ContentHash, Key, ScopeId};
+#[cfg(feature = "listener-https")]
+use tod_core::{
+    ports::blob_store::BlobStore,
+    ports::record_store::{IndexEntry, PageLimit, Record, RecordStore},
+    records::{CompartmentId, ContentHash, Key, ScopeId},
+};
+#[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
+#[cfg(feature = "listener-https")]
 use tod_listener_https::{Bound, Gate, Listener};
+#[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
-use super::args::Args;
-use super::health::{HealthFile, Reason, Status};
-use super::layout::{Layout, SPOOL};
 use super::peer;
-use super::setup::{self, Opened};
-use super::{Stops, Tls};
+use super::setup::Opened;
+#[cfg(feature = "listener-https")]
+use super::{
+    Stops, Tls,
+    args::Args,
+    health::{HealthFile, Reason, Status},
+    layout::{Layout, SPOOL},
+    setup,
+};
 
 pub struct Fixed {
     pub runner: Arc<InMemoryRunner>,
@@ -43,6 +52,7 @@ impl Default for Fixed {
     }
 }
 
+#[cfg(feature = "listener-https")]
 pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
@@ -73,6 +83,7 @@ pub fn service_ports(
     }
 }
 
+#[cfg(feature = "listener-https")]
 pub fn wire(
     args: &Args,
     root: &Path,
@@ -113,6 +124,7 @@ pub fn wire(
     }
 }
 
+#[cfg(feature = "listener-https")]
 fn open(
     layout: &Layout,
     store_clock: &HostClock,
@@ -132,8 +144,10 @@ fn open(
     Ok((opened, entropy))
 }
 
+#[cfg(feature = "listener-https")]
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
+#[cfg(feature = "listener-https")]
 fn registered(opened: &Opened) -> Result<(), Reason> {
     let sources = opened
         .records
