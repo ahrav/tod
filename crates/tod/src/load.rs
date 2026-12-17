@@ -175,31 +175,37 @@ mod workloads {
         let nanos = since.map_err(io::Error::other)?.as_nanos();
         let parent = stores::resolve(parent)?;
         let dir = parent.join(format!("tod-{}-{nanos}", std::process::id()));
-        let uid = stores::run_user()?;
-        if let Some((_, kind)) = stores::refused(&dir, &dir, uid) {
-            return Err(io::Error::from(kind).into());
-        }
-        DirBuilder::new().mode(0o700).create(&dir)?;
-        let made = fs::symlink_metadata(&dir)?;
-        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
-        if !made.is_dir() || made.uid() != uid {
-            return Err(denied().into());
-        }
-        if made.mode() & 0o077 != 0 {
-            fs::remove_dir(&dir)?;
-            return Err(denied().into());
-        }
-        if made.mode() & 0o7777 != 0o700 {
-            fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
-        }
-        let now = fs::symlink_metadata(&dir)?;
-        let same = (now.dev(), now.ino(), now.uid()) == (made.dev(), made.ino(), uid);
-        if !now.is_dir() || !same || now.mode() & 0o7777 != 0o700 {
-            return Err(denied().into());
-        }
+        made(&dir)?;
         let found = run(&dir)?;
         fs::remove_dir(&dir)?;
         Ok(found)
+    }
+
+    /// `made` creates `dir` at mode 0700 and returns `AlreadyExists` where the name stands.
+    fn made(dir: &Path) -> io::Result<()> {
+        let uid = stores::run_user()?;
+        if let Some((_, kind)) = stores::refused(dir, dir, uid) {
+            return Err(kind.into());
+        }
+        DirBuilder::new().mode(0o700).create(dir)?;
+        let made = fs::symlink_metadata(dir)?;
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        if !made.is_dir() || made.uid() != uid {
+            return Err(denied());
+        }
+        if made.mode() & 0o077 != 0 {
+            fs::remove_dir(dir)?;
+            return Err(denied());
+        }
+        if made.mode() & 0o7777 != 0o700 {
+            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        }
+        let now = fs::symlink_metadata(dir)?;
+        let same = (now.dev(), now.ino(), now.uid()) == (made.dev(), made.ino(), uid);
+        if !now.is_dir() || !same || now.mode() & 0o7777 != 0o700 {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -445,5 +451,33 @@ mod workloads {
             &[],
             &[layout.tod().to_path_buf(), var, run.path().to_path_buf()],
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+
+        use crate::stores::Scratch;
+
+        #[test]
+        fn a_name_that_stands_is_refused_and_keeps_its_entry() {
+            let binary = std::env::current_exe().expect("the test binary");
+            let root = binary.parent().expect("the test binary's directory");
+            let case = Scratch::new(root, "load-made").expect("a new scratch directory");
+            let dir = case.path().join("tod-1-1");
+            super::made(&dir).expect("a new name is made");
+            let mode = |dir| fs::symlink_metadata(dir).expect("the name reads").mode() & 0o7777;
+            assert_eq!(mode(&dir), 0o700);
+            let kept = dir.join("kept");
+            fs::write(&kept, b"kept").expect("a file under the directory");
+            let again = super::made(&dir).map_err(|error| error.kind());
+            assert_eq!(again, Err(ErrorKind::AlreadyExists));
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
+            case.remove(&[kept], &[dir, case.path().to_path_buf()])
+                .expect("the case's names are removed");
+        }
     }
 }
