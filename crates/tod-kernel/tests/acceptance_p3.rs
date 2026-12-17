@@ -2726,6 +2726,7 @@ mod acceptance {
             let settler = kernel_on(&fx.rig, settling.clone());
             let stored = Arc::new(Mutex::new(Vec::new()));
             let (rows, observer) = (stored.clone(), fx.rig.worker_store());
+            let witness = fx.witness;
             settling.before_commit(move || {
                 let keep = |claim: Option<Lease>| {
                     let row = observer.get(&Key::Task(lease.task)).unwrap();
@@ -2741,6 +2742,14 @@ mod acceptance {
                     "the next park"
                 );
                 keep(None);
+                let row = observer
+                    .get(&Key::Wait(witness))
+                    .unwrap()
+                    .expect("the park's witness");
+                assert!(
+                    matches!(row.record(), Record::Wait(wait) if wait.state == WaitState::Open),
+                    "a new wait: {new_wait}: the witness is open before the settlement retries"
+                );
             });
             let committed = Arc::new(Mutex::new(Vec::new()));
             let record = committed.clone();

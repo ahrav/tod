@@ -4168,11 +4168,23 @@ mod acceptance {
             let source = fx.rig.source.clone();
             let taken = Arc::new(Mutex::new(vec![]));
             let (mut watch, woken, _) = commit_watch(&fx, &taken);
-            let guard_log = Arc::new(Mutex::new(vec![]));
-            let kept = guard_log.clone();
+            let fence = Guard::Fence(lease.task, lease.token);
+            let mut first = true;
             hooked.record_commits(move |transaction| {
                 watch(transaction);
-                kept.lock().unwrap().push(transaction.guards().to_vec());
+                if std::mem::take(&mut first) {
+                    assert!(
+                        transaction.puts().iter().any(|put| {
+                            put.key() == Key::Wait(correlation) && put.expect() == Expect::Absent
+                        }),
+                        "during: {during}: the first commit inserts the requested wait"
+                    );
+                    assert_eq!(
+                        transaction.guards(),
+                        std::slice::from_ref(&fence),
+                        "during: {during}: the registering commit's one guard is the fence"
+                    );
+                }
             });
             let stored = taken.clone();
             let take = move || {
@@ -4200,12 +4212,6 @@ mod acceptance {
                 "the registration's commits"
             );
             assert!(hooked.ran().recorded > 0, "the commit observer ran");
-            let guards = guard_log.lock().unwrap().clone();
-            assert_eq!(
-                guards.first(),
-                Some(&vec![Guard::Fence(lease.task, lease.token)]),
-                "during: {during}: the registering commit's one guard is the fence"
-            );
             let [(id, _)] = taken.lock().unwrap()[..] else {
                 panic!("the hook stored one completion")
             };
