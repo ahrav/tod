@@ -7101,7 +7101,7 @@ mod first_use {
         }
 
         #[test]
-        fn beside_a_log_past_one_piece_the_first_use_writes_every_piece_back() {
+        fn beside_a_log_past_one_piece_the_first_use_copies_every_frame_through_its_pieces() {
             let peer = peer("beside_a_log_past_one_piece", 133, Durability::Full);
             peer.connection
                 .pragma_update(None, "wal_autocheckpoint", 0)
@@ -7178,6 +7178,11 @@ mod first_use {
                     .expect("install the authorizer");
             });
             let before = snapshot(&peer.path);
+            let log = sidecar(&peer.path, "-wal");
+            let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            File::open(&log)
+                .and_then(|file| file.set_modified(past))
+                .expect("set the log's modification time to a fixed instant");
             armed.store(true, Ordering::SeqCst);
             let error = store
                 .put(peer.at, B)
@@ -7189,9 +7194,162 @@ mod first_use {
                 ("empty the compartment's log", ErrorClass::Other, 0),
                 "{fault}"
             );
+            assert_eq!(
+                fs::metadata(&log)
+                    .and_then(|found| found.modified())
+                    .expect("read the log's modification time"),
+                past,
+                "the first use writes no byte of the log"
+            );
             assert!(
                 snapshot(&peer.path) == before,
-                "the first use writes no byte of the log and copies no frame"
+                "the first use copies no frame"
+            );
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn the_pass_waits_at_a_peers_checkpoint_lock_within_the_busy_timeout() {
+            const CEILING: usize = 64;
+            let legs = [
+                ("zero", 136, 0, false),
+                ("short", 137, 3, false),
+                ("long", 138, i32::MAX.unsigned_abs().into(), true),
+            ];
+            for (leg, draw, wait, released) in legs {
+                let peer = peer(
+                    &format!("the_pass_waits_at_a_peers_checkpoint_lock_{leg}"),
+                    draw,
+                    Durability::Full,
+                );
+                let (start, started) = mpsc::channel::<()>();
+                let (waits, waiting) = mpsc::channel::<()>();
+                let (release, releases) = mpsc::channel::<()>();
+                let (ends, ended) = mpsc::channel::<()>();
+                let path = peer.path.clone();
+                let helper = thread::spawn(move || {
+                    let writer = open_file(&path).expect("open the writing peer");
+                    let mut checkpointer = open_file(&path).expect("open the checkpointing peer");
+                    started.recv().expect("the pass compiles its statement");
+                    writer
+                        .execute_batch("BEGIN IMMEDIATE")
+                        .expect("the writing peer takes the write lock");
+                    let mut writer = Some(writer);
+                    checkpointer
+                        .busy_handler(Some(move |_| {
+                            let Some(writer) = writer.take() else {
+                                return false;
+                            };
+                            let _ = waits.send(());
+                            let _ = releases.recv();
+                            writer
+                                .execute_batch("ROLLBACK")
+                                .expect("the writing peer ends");
+                            true
+                        }))
+                        .expect("install the checkpointing peer's busy handler");
+                    let busy: i64 = checkpointer
+                        .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+                        .expect("run the peer's full checkpoint");
+                    let _ = ends.send(());
+                    busy
+                });
+                let runs = Arc::new(AtomicUsize::new(0));
+                let (counted, freed) = (Arc::clone(&runs), release.clone());
+                let store = adopted(&peer, |connection| {
+                    connection
+                        .busy_timeout(Duration::from_millis(wait))
+                        .expect("set the handle's busy timeout");
+                    connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            let truncating = matches!(context.action, AuthAction::Pragma { pragma_name, pragma_value: Some(mode) } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") && mode.eq_ignore_ascii_case("TRUNCATE"));
+                            if !truncating {
+                                return Authorization::Allow;
+                            }
+                            let run = counted.fetch_add(1, Ordering::SeqCst);
+                            if run == 0 {
+                                let _ = start.send(());
+                                let _ = waiting.recv();
+                            } else if run == 1 && released {
+                                let _ = freed.send(());
+                                let _ = ended.recv();
+                            } else if run >= CEILING {
+                                return Authorization::Deny;
+                            }
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                });
+                let answer = store.put(peer.at, B);
+                let _ = release.send(());
+                assert_eq!(
+                    helper.join().expect("the peers' thread ends"),
+                    0,
+                    "{leg}: the peer's full checkpoint ends whole behind its release"
+                );
+                let runs = runs.load(Ordering::SeqCst);
+                assert_eq!(store.fault(), None, "{leg}: the wait quarantines nothing");
+                if released {
+                    assert_eq!(
+                        answer,
+                        Ok(ContentHash::of(B)),
+                        "{leg}: the pass waits the lock out"
+                    );
+                    assert_eq!(
+                        runs, 2,
+                        "{leg}: the pass ran its statement again behind the release"
+                    );
+                } else {
+                    let error = answer.expect_err("the pass meets the peer's checkpoint lock");
+                    assert_eq!(error.detail(), BUSY, "{leg}");
+                    assert!(
+                        (1..CEILING).contains(&runs),
+                        "{leg}: the busy timeout ends the wait after {runs} runs"
+                    );
+                    if wait == 0 {
+                        assert_eq!(runs, 1, "{leg}: a zero timeout runs the statement once");
+                    }
+                    assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)), "{leg}");
+                }
+                assert_eq!(log_len(&peer.path), 0, "{leg}: the log holds no byte");
+                drop((store, peer.connection));
+                peer.dir.finish();
+            }
+        }
+
+        #[test]
+        fn a_denied_checkpoint_statement_at_the_first_use_quarantines_and_copies_no_frame() {
+            let peer = peer(
+                "a_denied_checkpoint_statement_at_the_first_use",
+                139,
+                Durability::Full,
+            );
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(|context: AuthContext<'_>| {
+                        if matches!(context.action, AuthAction::Pragma { pragma_name, pragma_value: Some(mode) } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") && mode.eq_ignore_ascii_case("TRUNCATE"))
+                        {
+                            return Authorization::Deny;
+                        }
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            let before = snapshot(&peer.path);
+            let error = store
+                .put(peer.at, B)
+                .expect_err("a denied checkpoint statement fails the step");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+            let fault = store.fault().expect("the handle is quarantined");
+            assert_eq!(
+                (fault.step, fault.class, fault.code),
+                ("empty the compartment's log", ErrorClass::Other, 23),
+                "{fault}"
+            );
+            assert!(
+                snapshot(&peer.path) == before,
+                "the step copies no frame, and the log keeps its bytes"
             );
             drop((store, peer.connection));
             peer.dir.finish();
