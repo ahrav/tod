@@ -14,6 +14,7 @@ use tod_core::verbs::{
 
 use crate::gate::chain_reads;
 use crate::leases::guarded;
+use crate::tasks::Reach;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable, unpack};
 
 type Rows = Vec<(Key, Option<u64>)>;
@@ -186,6 +187,91 @@ impl Kernel {
                 guarded(lease, task_version)
             };
             let transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
+            Ok(Plan::Commit(transaction, ()))
+        })
+    }
+
+    pub(crate) fn serve_gone(&self, lease: &Lease, jobs: &[JobReport]) -> Result<(), KernelError> {
+        let gone = jobs.iter().filter(|job| job.presence == Presence::Gone);
+        for report in gone {
+            let Some((wait, _)) = self.load::<Wait>(&Key::Wait(report.job))? else {
+                continue;
+            };
+            if wait.state == WaitState::Open {
+                let cancel = || self.cancel_call(lease, report.job);
+                self.serve_call(&wait, &report.command, cancel)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn serve_parked(&self, wait: &Wait) -> Result<(), KernelError> {
+        let parked = self.load::<Task>(&Key::Task(wait.task))?;
+        if !parked.is_some_and(|(task, _)| task.state == TaskState::Waiting) {
+            return Ok(());
+        }
+        let job = wait.correlation_id;
+        let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
+            return Ok(());
+        };
+        let Some((note, _)) = self.load::<Note>(&Key::Note(id))? else {
+            return Ok(());
+        };
+        if self.ports.sandbox.probe(ResourceHandle::Job(job)) != Presence::Gone {
+            return Ok(());
+        }
+        match self.load::<Wait>(&Key::Wait(job))? {
+            Some((open, _)) if open.state == WaitState::Open => {
+                self.serve_call(&open, &note.body, || self.cancel_parked(job))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn serve_call(
+        &self,
+        wait: &Wait,
+        command: &ContentHash,
+        cancel: impl FnOnce() -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
+        let held = self.ports.compute.held(wait.task).map_err(unavailable)?;
+        let Some(live) = held.into_iter().find(|live| live.until == wait.deadline) else {
+            if self.completion_of(wait, Reach::ToEnd)?.is_none() {
+                cancel()?;
+            }
+            return Ok(());
+        };
+        if live.until <= self.now()? {
+            return Ok(());
+        }
+        let stored = self.ports.blob_store.get(wait.compartment, command);
+        if let Some(bytes) = stored.map_err(unavailable)? {
+            let sandbox = &self.ports.sandbox;
+            let _ = sandbox.submit(live.instance, wait.correlation_id, &bytes);
+        }
+        Ok(())
+    }
+
+    /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
+    fn cancel_parked(&self, correlation: CorrelationId) -> Result<(), KernelError> {
+        self.attempt(|| {
+            let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation))? else {
+                return Ok(Plan::Done(()));
+            };
+            if wait.state != WaitState::Open {
+                return Ok(Plan::Done(()));
+            }
+            let Some((mut task, task_version)) = self.load::<Task>(&Key::Task(wait.task))? else {
+                return Ok(Plan::Done(()));
+            };
+            if task.state != TaskState::Waiting {
+                return Ok(Plan::Done(()));
+            }
+            wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
+            task.state = machines::task(task.state, TaskState::Pending, false)?;
+            let transaction = Transaction::new()
+                .put(Record::Task(task), Expect::Version(task_version))
+                .put(Record::Wait(wait), Expect::Version(version));
             Ok(Plan::Commit(transaction, ()))
         })
     }

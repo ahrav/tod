@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
+use tod_core::ports::sandbox::Presence;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CorrelationId, Cost, Key, RunId, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WorkerId,
@@ -28,6 +29,8 @@ const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 
 /// The third unknown submit of one wake ends it.
 const UNKNOWN_SUBMITS: u8 = 3;
+
+const WALK_PERIOD_MS: u64 = LEASE_TERM_MS;
 
 /// `turns` caps the requests relayed to one run. `deadline_ms` counts store time from the pass that started
 /// the run. `page` sets the row limit of each source's pending page, and the `max` of `intake_into`.
@@ -157,6 +160,8 @@ pub struct Worker {
     claim_after: Option<(Timestamp, Key)>,
     /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
     kept: VecDeque<TaskId>,
+    walk_after: Option<(Timestamp, Key)>,
+    walk_from: Timestamp,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
@@ -205,6 +210,8 @@ impl Worker {
             completion_after: None,
             claim_after: None,
             kept: VecDeque::new(),
+            walk_after: None,
+            walk_from: Timestamp::from_millis(0),
             limits,
             model: None,
             phase: Phase::Seeking,
@@ -406,6 +413,12 @@ impl Worker {
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let jobs = self.kernel.jobs(lease.task)?;
+        let jobs = if jobs.iter().any(|job| job.presence == Presence::Gone) {
+            self.kernel.serve_gone(lease, &jobs)?;
+            self.kernel.jobs(lease.task)?
+        } else {
+            jobs
+        };
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))

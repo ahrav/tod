@@ -5,19 +5,20 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::compute::LiveInstance;
+use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, LiveInstance};
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::model_access::{
     AnswerShape, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery, ModelRequest,
     StopReason,
 };
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
-    Transaction, Versioned,
+    CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+    RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::ports::sandbox::{
-    COMMAND_V1, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submission,
-    Submitted,
+    COMMAND_V1, InMemorySandbox, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox,
+    Submission, Submitted,
 };
 use tod_core::records::{
     Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
@@ -28,7 +29,8 @@ use tod_core::records::{
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::{
-    CallKind, ModelPolicy, Step as Committed, StepEnd, ToolRequest, call_note_id,
+    CallKind, LEASE_TERM_MS, Lease, ModelPolicy, SettleOutcome, Settlement, Step as Committed,
+    StepEnd, ToolRequest, call_note_id,
 };
 use tod_kernel::{
     DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker,
@@ -54,6 +56,7 @@ struct World {
     rig: Rig,
     model: Arc<dyn ModelAccess>,
     sandbox: Option<Arc<dyn Sandbox>>,
+    compute: Option<Arc<dyn Compute>>,
 }
 
 /// One worker over a hooked handle of the rig's records, with its own scripted runner and a put log in front
@@ -72,6 +75,7 @@ impl World {
             model: rig.ports.model_access().clone(),
             rig,
             sandbox: None,
+            compute: None,
         }
     }
 
@@ -88,6 +92,9 @@ impl World {
         ports.model_access = self.model.clone();
         if let Some(sandbox) = &self.sandbox {
             ports.sandbox = sandbox.clone();
+        }
+        if let Some(compute) = &self.compute {
+            ports.compute = compute.clone();
         }
         ports.record_store = wrap(store.clone());
         let puts = Arc::new(PutLog {
@@ -725,7 +732,7 @@ fn tool_wait_leg(seed: u64) {
     fresh.play_with(taker);
     world.at(lease.expires_at.as_millis() + 1);
     fresh.start();
-    let line = format!("job {job} Gone\n");
+    let line = format!("job {job} Live\n");
     let checkpoints = payloads(&world, task, TraceLabel::Checkpoint);
     assert!(
         checkpoints
@@ -736,7 +743,19 @@ fn tool_wait_leg(seed: u64) {
     assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
     assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
-    assert_eq!(world.submitted(), submitted, "the fresh peer calls nothing");
+    let submits = world.submitted();
+    let [repeat] = &submits[submitted.len()..] else {
+        panic!("the waking pass repeats the call once: {submits:?}");
+    };
+    assert_eq!(
+        (repeat.correlation, repeat.answer),
+        (job, Ok(Submitted::New)),
+        "the repeat keeps the stored id and the sandbox takes it"
+    );
+    assert_eq!(
+        repeat.instance, submitted[0].instance,
+        "the call's instance"
+    );
 
     let live = world.live();
     let [(owner, held)] = &live[..] else {
@@ -771,7 +790,8 @@ fn tool_wait_leg(seed: u64) {
         .iter()
         .map(|s| (s.correlation, s.answer))
         .collect();
-    assert_eq!(answers, [(job, unavailable), (again, Ok(Submitted::New))]);
+    let new = Ok(Submitted::New);
+    assert_eq!(answers, [(job, unavailable), (job, new), (again, new)]);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
 
     let kept = world.rig.task(task).0;
@@ -827,7 +847,7 @@ fn tool_wait_leg(seed: u64) {
     assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
     assert_eq!(world.rig.task(task).0.state, TaskState::Done);
-    assert_eq!(world.submitted().len(), 2, "two submits in all");
+    assert_eq!(world.submitted().len(), 3, "three submits in all");
 }
 
 /// Leg (b): a dead worker's hold. The first worker dies after the reservation of its model call committed. A
@@ -1523,6 +1543,273 @@ fn holds(reply: &RunReply, key: &Key) -> bool {
         RunReply::Record(record) => record.key() == *key,
         RunReply::RowKeys { keys, .. } => keys.contains(key),
         _ => false,
+    }
+}
+
+/// `Sent` records `submit` attempts in mutex acquisition order, including attempts that return an error.
+struct Sent {
+    inner: Arc<dyn Sandbox>,
+    sent: Mutex<Vec<(Instance, CorrelationId, Vec<u8>)>>,
+}
+
+impl Sent {
+    fn over(inner: Arc<dyn Sandbox>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn sent(&self) -> Vec<(Instance, CorrelationId, Vec<u8>)> {
+        locked(&self.sent).clone()
+    }
+}
+
+impl Sandbox for Sent {
+    fn submit(
+        &self,
+        sandbox: Instance,
+        correlation: CorrelationId,
+        command: &[u8],
+    ) -> Result<Submitted, PortError> {
+        locked(&self.sent).push((sandbox, correlation, command.to_vec()));
+        self.inner.submit(sandbox, correlation, command)
+    }
+
+    fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
+        self.inner.log(job, from, max)
+    }
+
+    fn recovery(&self, kind: ResourceKind) -> Recovery {
+        self.inner.recovery(kind)
+    }
+
+    fn probe(&self, handle: ResourceHandle) -> Presence {
+        self.inner.probe(handle)
+    }
+}
+
+/// A compute adapter whose next `failing` calls of `held` answer `Unavailable`. `helds` counts every call of
+/// `held`, failed ones included.
+struct HeldFails {
+    inner: Arc<dyn Compute>,
+    failing: AtomicUsize,
+    helds: AtomicUsize,
+}
+
+impl HeldFails {
+    fn over(inner: Arc<dyn Compute>, failing: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            failing: AtomicUsize::new(failing),
+            helds: AtomicUsize::new(0),
+        })
+    }
+
+    fn helds(&self) -> usize {
+        self.helds.load(Ordering::SeqCst)
+    }
+}
+
+impl Compute for HeldFails {
+    fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
+        self.inner.provision(owner, until)
+    }
+
+    fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+        self.helds.fetch_add(1, Ordering::SeqCst);
+        let take = |left: usize| left.checked_sub(1);
+        if self
+            .failing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, take)
+            .is_ok()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "an armed failure of held",
+            ));
+        }
+        self.inner.held(owner)
+    }
+
+    fn release(&self, instance: Instance) -> Result<(), PortError> {
+        self.inner.release(instance)
+    }
+}
+
+/// `restart` models a host restart: subsequent hands of `world` start with empty instance and job state.
+fn restart(world: &mut World) -> (Arc<ProbeHook>, Arc<InMemorySandbox>, Arc<InMemoryCompute>) {
+    let compute = Arc::new(InMemoryCompute::default());
+    let sandbox = Arc::new(InMemorySandbox::new(compute.clone()));
+    let probed = ProbeHook::over(sandbox.clone());
+    world.compute = Some(compute.clone());
+    world.sandbox = Some(probed.clone());
+    (probed, sandbox, compute)
+}
+
+/// `Stored` identifies the open wait and held instance left when `submit` returns `Unavailable` and the holder
+/// dies before cancellation commits. The store's clock stands one millisecond past the dead lease.
+struct Stored {
+    task: TaskId,
+    job: CorrelationId,
+    instance: Instance,
+    deadline: Timestamp,
+}
+
+/// `Some(until)` gives the task a preexisting instance whose initial expiry is `until` milliseconds.
+fn dead_call(world: &World, input: &ToolRequest, until: Option<u64>) -> Stored {
+    let task = world.task("stored");
+    if let Some(until) = until {
+        let compute = world.rig.ports.compute();
+        let _ = compute
+            .provision(task, Timestamp::from_millis(until))
+            .unwrap();
+    }
+    let (holder, store, _) = world.second();
+    let lease = holder.claim(task).unwrap();
+    let records = store.records();
+    records.kill_after(records.commits() + 1);
+    let sandbox = world.rig.ports.sandbox();
+    sandbox.fail_next_submit(PortErrorKind::Unavailable);
+    let called = holder.run_tool(&lease, input.clone());
+    assert_eq!(
+        called,
+        Err(KernelError::Unavailable),
+        "the call's submit failed"
+    );
+    assert!(records.killed(), "the kill refused the cancel's commit");
+    let waits = world.waits_of(task);
+    let [wait] = &waits[..] else {
+        panic!("the call's commit stored one wait: {waits:?}");
+    };
+    assert_eq!(
+        wait.state,
+        WaitState::Open,
+        "the dead cancel left the wait open"
+    );
+    let live = world.live();
+    let [(owner, held)] = &live[..] else {
+        panic!("the task holds one instance: {live:?}");
+    };
+    assert_eq!((*owner, held.until), (task, wait.deadline));
+    world.at(lease.expires_at.as_millis() + 1);
+    Stored {
+        task,
+        job: wait.correlation_id,
+        instance: held.instance,
+        deadline: wait.deadline,
+    }
+}
+
+fn park(holder: &Kernel, lease: &Lease) {
+    let pending = holder.wake_context(lease.task).unwrap().pending_events;
+    let step = Committed::new(pending, vec![], vec![], StepEnd::Park);
+    holder.commit_step(lease, step).unwrap();
+}
+
+/// The second worker leaves the task in `Waiting` with an `Open` wait. Where `lost` is set, the call's submit
+/// returns `PortErrorKind::OutcomeUnknown`.
+fn parked_call(
+    world: &World,
+    key: &str,
+    input: &ToolRequest,
+    lost: bool,
+) -> (TaskId, CorrelationId, Lease) {
+    let task = world.task(key);
+    let (holder, _, _) = world.second();
+    let lease = holder.claim(task).unwrap();
+    if lost {
+        let sandbox = world.rig.ports.sandbox();
+        sandbox.fail_next_submit(PortErrorKind::OutcomeUnknown);
+    }
+    let job = holder.run_tool(&lease, input.clone()).unwrap();
+    park(&holder, &lease);
+    assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+    assert_eq!(world.rig.wait(job).state, WaitState::Open);
+    (task, job, lease)
+}
+
+fn taker(input: &ToolRequest) -> impl Fn(usize) -> Box<dyn ScriptedPeer> + Send + Sync + 'static {
+    let input = input.clone();
+    move |_| {
+        Box::new(Taker {
+            input: input.clone(),
+            pending: vec![],
+        })
+    }
+}
+
+fn checkpoint_jobs(world: &World, task: TaskId) -> Vec<Vec<String>> {
+    let checkpoints = payloads(world, task, TraceLabel::Checkpoint);
+    let lines = |checkpoint: &Vec<u8>| {
+        let text = std::str::from_utf8(checkpoint).expect("a checkpoint is text");
+        let jobs = text.lines().filter(|line| line.starts_with("job "));
+        jobs.map(str::to_owned).collect()
+    };
+    checkpoints.iter().map(lines).collect()
+}
+
+/// `wake_once` starts a fresh worker and returns the submissions from that wake and the job lines from its
+/// single new checkpoint. It advances the store clock to `world.expiry(task) + 1`.
+fn wake_once(world: &World, task: TaskId) -> (Vec<Submission>, Vec<String>) {
+    let (submits, mut checkpoints) = (world.submitted().len(), checkpoint_jobs(world, task));
+    let mut hand = world.plain(64);
+    hand.play_with(reader(vec![]));
+    hand.start();
+    world.at(world.expiry(task) + 1);
+    let mut added = checkpoint_jobs(world, task);
+    for seen in checkpoints.drain(..) {
+        let at = added.iter().position(|lines| *lines == seen);
+        added.remove(at.expect("an earlier checkpoint stands"));
+    }
+    let [lines] = &added[..] else {
+        panic!("the wake added one checkpoint: {added:?}");
+    };
+    (world.submitted()[submits..].to_vec(), lines.clone())
+}
+
+fn shape(
+    submits: &[Submission],
+) -> Vec<(Instance, CorrelationId, Result<Submitted, PortErrorKind>)> {
+    let each = |submit: &Submission| (submit.instance, submit.correlation, submit.answer);
+    submits.iter().map(each).collect()
+}
+
+fn applied(hand: &Hand) -> Arc<Mutex<Vec<Transaction>>> {
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let kept = commits.clone();
+    hand.store
+        .record_commits(move |commit| locked(&kept).push(commit.clone()));
+    commits
+}
+
+fn putting(commits: &Mutex<Vec<Transaction>>, key: &Key) -> Vec<Transaction> {
+    let puts = |commit: &&Transaction| commit.puts().iter().any(|put| put.key() == *key);
+    locked(commits).iter().filter(puts).cloned().collect()
+}
+
+/// `peer_arrival` returns a hook that stores `arrival` through its own kernel and, where `settle` names a
+/// wait, settles that wait with the stored event.
+fn peer_arrival(
+    world: &World,
+    arrival: Arrival,
+    settle: Option<CorrelationId>,
+) -> impl FnOnce() + Send + 'static {
+    let ports = world.rig.ports.worker();
+    ports.clock().set(world.rig.observer().now().unwrap());
+    let id = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let kernel = Kernel::new(ports.ports(), id);
+    let source = world.rig.source.clone();
+    move || {
+        ports.intake().push(&source, arrival);
+        let outcome = kernel.intake(&source, 8).unwrap();
+        let [event] = outcome.stored[..] else {
+            panic!("the peer stored one event: {:?}", outcome.stored);
+        };
+        if let Some(wait) = settle {
+            let settled = kernel.settle_wait(wait, Settlement::Completion(event));
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+        }
     }
 }
 
@@ -4091,6 +4378,743 @@ mod acceptance {
             for verb in [RequestKind::RunTool, RequestKind::RequestEffect] {
                 takeover_leg(seed, verb);
             }
+        }
+
+        #[test]
+        fn waking_pass_submits_a_stored_tool_call_whose_job_is_gone() {
+            let seed = tod_seed();
+            let name = "waking_pass_submits_a_stored_tool_call_whose_job_is_gone";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let result = drawn_bytes(&mut draws, 1, 40);
+            let mut world = World::new();
+            let sent = Sent::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(sent.clone());
+            let stored = dead_call(&world, &input, None);
+            let (task, job) = (stored.task, stored.job);
+            let mut fresh = world.plain(64);
+            fresh.play_with(taker(&input));
+            fresh.start();
+            assert_eq!(
+                sent.sent(),
+                [(stored.instance, job, input.input.clone())],
+                "one repeat under the stored id, with the stored command, on the instance of the wait's limit"
+            );
+            assert_eq!(
+                shape(&world.submitted()[1..]),
+                [(stored.instance, job, Ok(Submitted::New))],
+                "the sandbox takes the repeat"
+            );
+            assert_eq!(
+                job_lines(&world, task),
+                [format!("job {job} Live")],
+                "the checkpoint lists the job live"
+            );
+            assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            world.push(world.rig.ports.sandbox().finish(job, &result));
+            assert_eq!(
+                fresh.did(),
+                PassKind::Claimed,
+                "the job's result settles the wait and the parker claims its task"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Completed);
+            assert_eq!(fresh.did(), PassKind::Started);
+            assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
+            assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+            assert_eq!(
+                sent.sent().len(),
+                1,
+                "the task finishes with no further submit"
+            );
+            assert_eq!(world.submitted().len(), 2);
+        }
+
+        #[test]
+        fn repeat_answered_duplicate_starts_no_second_job() {
+            let seed = tod_seed();
+            let name = "repeat_answered_duplicate_starts_no_second_job";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            let sent = Sent::over(probed.clone());
+            world.sandbox = Some(sent.clone());
+            let stored = dead_call(&world, &input, None);
+            let (task, job, instance) = (stored.task, stored.job, stored.instance);
+            let (late, command) = (world.rig.ports.ports().sandbox, input.input.clone());
+            let landed = Arc::new(AtomicBool::new(false));
+            let flag = landed.clone();
+            probed.arm(job, move || {
+                let answer = late.submit(instance, job, &command).map_err(|e| e.kind());
+                flag.store(answer == Ok(Submitted::New), Ordering::SeqCst);
+            });
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            fresh.start();
+            assert!(
+                landed.load(Ordering::SeqCst),
+                "the earlier holder's late submit landed inside the waking pass's probe"
+            );
+            assert_eq!(
+                probed.probes(),
+                [
+                    (ResourceHandle::Job(job), Presence::Gone),
+                    (ResourceHandle::Job(job), Presence::Live)
+                ],
+                "the probe ahead of the repeat reads gone, and the second read of the jobs reads live"
+            );
+            let unavailable = Err(PortErrorKind::Unavailable);
+            assert_eq!(
+                shape(&world.submitted()),
+                [
+                    (instance, job, unavailable),
+                    (instance, job, Ok(Submitted::New)),
+                    (instance, job, Ok(Submitted::Duplicate))
+                ],
+                "the repeat under the stored id answers duplicate, and no second job starts"
+            );
+            assert_eq!(sent.sent(), [(instance, job, input.input.clone())]);
+            assert_eq!(job_lines(&world, task), [format!("job {job} Live")]);
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "the wait stands open"
+            );
+        }
+
+        #[test]
+        fn repeat_that_the_sandbox_did_not_take_leaves_the_wait_open() {
+            let seed = tod_seed();
+            let name = "repeat_that_the_sandbox_did_not_take_leaves_the_wait_open";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let legs = [
+                (None, Presence::Live),
+                (Some(PortErrorKind::OutcomeUnknown), Presence::Gone),
+                (Some(PortErrorKind::Refused), Presence::Gone),
+                (Some(PortErrorKind::Unavailable), Presence::Gone),
+            ];
+            for (fault, behind) in legs {
+                let mut world = World::new();
+                let sent = Sent::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(sent.clone());
+                let stored = dead_call(&world, &input, None);
+                let (task, job, instance) = (stored.task, stored.job, stored.instance);
+                let sandbox = world.rig.ports.sandbox();
+                match fault {
+                    None => sandbox.lose_next_submit_response(),
+                    Some(kind) => sandbox.fail_next_submit(kind),
+                }
+                let answer = Err(fault.unwrap_or(PortErrorKind::OutcomeUnknown));
+                let (submits, lines) = wake_once(&world, task);
+                assert_eq!(
+                    shape(&submits),
+                    [(instance, job, answer)],
+                    "{fault:?}: one repeat under the stored id"
+                );
+                assert_eq!(lines, [format!("job {job} {behind:?}")], "{fault:?}");
+                assert_eq!(world.rig.wait(job).state, WaitState::Open, "{fault:?}");
+
+                sandbox.sever();
+                let (submits, lines) = wake_once(&world, task);
+                sandbox.restore();
+                assert!(
+                    submits.is_empty(),
+                    "{fault:?}: a job that reads unknown gets no submit"
+                );
+                assert_eq!(lines, [format!("job {job} Unknown")], "{fault:?}");
+                assert_eq!(world.rig.wait(job).state, WaitState::Open, "{fault:?}");
+
+                let (submits, lines) = wake_once(&world, task);
+                let again = match behind {
+                    Presence::Gone => vec![(instance, job, Ok(Submitted::New))],
+                    _ => vec![],
+                };
+                assert_eq!(
+                    shape(&submits),
+                    again,
+                    "{fault:?}: a later pass submits a job that reads gone again, and a live job never"
+                );
+                assert_eq!(lines, [format!("job {job} Live")], "{fault:?}");
+                assert_eq!(world.rig.wait(job).state, WaitState::Open, "{fault:?}");
+                let each = |(at, id, command): &(Instance, CorrelationId, Vec<u8>)| {
+                    (*at, *id, command == &input.input) == (instance, job, true)
+                };
+                assert!(
+                    sent.sent().iter().all(each),
+                    "{fault:?}: every repeat is the call's own"
+                );
+            }
+        }
+
+        #[test]
+        fn stored_call_with_no_live_instance_of_its_limit_is_cancelled() {
+            let seed = tod_seed();
+            let name = "stored_call_with_no_live_instance_of_its_limit_is_cancelled";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let shift = draws.between(1, 1_000);
+            let ahead = draws.between(1, 20_000);
+            for leg in ["released", "ended", "another limit", "at its limit"] {
+                let world = World::new();
+                let at_limit = leg == "at its limit";
+                let until = at_limit.then_some(START + LEASE_TERM_MS + 1 + ahead);
+                let stored = dead_call(&world, &input, until);
+                let (task, job, instance) = (stored.task, stored.job, stored.instance);
+                let compute = world.rig.ports.compute();
+                match leg {
+                    "released" => Compute::release(compute, instance).unwrap(),
+                    "ended" => compute.reap(stored.deadline),
+                    "another limit" => {
+                        Compute::release(compute, instance).unwrap();
+                        let other = Timestamp::from_millis(stored.deadline.as_millis() + shift);
+                        let _ = compute.provision(task, other).unwrap();
+                    }
+                    _ => {}
+                }
+                let mut fresh = world.plain(64);
+                fresh.play_with(taker(&input));
+                let commits = applied(&fresh);
+                assert_eq!(fresh.did(), PassKind::Claimed, "{leg}");
+                if at_limit {
+                    world.at(stored.deadline.as_millis());
+                }
+                assert_eq!(fresh.did(), PassKind::Started, "{leg}");
+                assert_eq!(world.submitted().len(), 1, "{leg}: no submit");
+                if at_limit {
+                    assert_eq!(world.rig.wait(job).state, WaitState::Open, "{leg}");
+                    assert_eq!(job_lines(&world, task), [format!("job {job} Gone")]);
+                    assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+                    assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
+                    assert_eq!(
+                        fresh.did(),
+                        PassKind::Claimed,
+                        "the wait is left for its timeout"
+                    );
+                    assert_eq!(world.rig.wait(job).state, WaitState::TimedOut);
+                    assert_eq!(world.submitted().len(), 1, "{leg}: no submit");
+                    continue;
+                }
+                let cancelled = world.rig.wait(job);
+                assert_eq!(cancelled.state, WaitState::Cancelled, "{leg}");
+                let cancels = putting(&commits, &Key::Wait(job));
+                let [cancel] = &cancels[..] else {
+                    panic!("{leg}: one commit puts the wait: {cancels:?}");
+                };
+                let puts: Vec<_> = cancel
+                    .puts()
+                    .iter()
+                    .map(|put| put.record().clone())
+                    .collect();
+                assert_eq!(
+                    puts,
+                    [Record::Wait(cancelled)],
+                    "{leg}: the cancel puts the wait alone"
+                );
+                assert_eq!(job_lines(&world, task), Vec::<String>::new(), "{leg}");
+                assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+                assert_eq!(turn(fresh.did(), RequestKind::RunTool).refused, None);
+                let RunReply::Correlation(again) = fresh.answered(2) else {
+                    panic!("{leg}: the run calls again: {:?}", fresh.answered(2));
+                };
+                assert_ne!(again, job, "{leg}: a new call takes a new id");
+                let made: Vec<_> = shape(&world.submitted()[1..])
+                    .iter()
+                    .map(|s| (s.1, s.2))
+                    .collect();
+                assert_eq!(made, [(again, Ok(Submitted::New))], "{leg}");
+            }
+        }
+
+        #[test]
+        fn failed_instance_read_ends_the_wake_with_no_submit_and_no_cancel() {
+            let seed = tod_seed();
+            let name = "failed_instance_read_ends_the_wake_with_no_submit_and_no_cancel";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let mut world = World::new();
+            let stored = dead_call(&world, &input, None);
+            let (task, job, instance) = (stored.task, stored.job, stored.instance);
+            let compute = HeldFails::over(world.rig.ports.ports().compute, 1);
+            world.compute = Some(compute.clone());
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            assert_eq!(fresh.did(), PassKind::Claimed);
+            assert_eq!(
+                fresh.did(),
+                PassKind::Ended(EndCause::NotStarted),
+                "a failed read of the instances ends the wake"
+            );
+            assert_eq!(
+                compute.helds(),
+                1,
+                "the waking pass read the instances once"
+            );
+            assert_eq!(world.submitted().len(), 1, "no submit");
+            assert_eq!(world.rig.wait(job).state, WaitState::Open, "no cancel");
+            assert!(fresh.runner.runs().is_empty(), "no run");
+            assert!(checkpoint_jobs(&world, task).is_empty(), "no checkpoint");
+
+            world.at(world.expiry(task) + 1);
+            fresh.start();
+            assert_eq!(
+                shape(&world.submitted()[1..]),
+                [(instance, job, Ok(Submitted::New))],
+                "the next wake serves the call"
+            );
+            assert_eq!(job_lines(&world, task), [format!("job {job} Live")]);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+        }
+
+        #[test]
+        fn wait_settled_behind_the_probe_is_not_submitted() {
+            let seed = tod_seed();
+            let name = "wait_settled_behind_the_probe_is_not_submitted";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
+            let (task, job) = (stored.task, stored.job);
+            let result = arrival("result").with_correlation_id(job);
+            probed.arm(job, peer_arrival(&world, result, Some(job)));
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            let commits = applied(&fresh);
+            fresh.start();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)],
+                "the waking pass probed the job once, gone"
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Completed,
+                "the wait settled inside the probe and stays settled"
+            );
+            assert_eq!(world.submitted().len(), 1, "no submit");
+            assert!(putting(&commits, &Key::Wait(job)).is_empty(), "no cancel");
+            assert_eq!(job_lines(&world, task), Vec::<String>::new());
+        }
+
+        #[test]
+        fn restarted_host_cancels_a_parked_call_and_the_task_finishes() {
+            let seed = tod_seed();
+            let name = "restarted_host_cancels_a_parked_call_and_the_task_finishes";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let result = drawn_bytes(&mut draws, 1, 40);
+            let mut world = World::new();
+            let (task, job, kept) = parked_call(&world, "parked", &input, false);
+            let expiry = kept.expires_at.as_millis();
+            let start = draws.between(START, expiry);
+            world.at(start);
+            let parked = world.rig.task(task).0;
+            let (probed, sandbox, compute) = restart(&mut world);
+            let mut second = world.plain(64);
+            second.play_with(taker(&input));
+            let commits = applied(&second);
+            assert_eq!(
+                second.did(),
+                PassKind::Idle,
+                "the kept lease stands until its expiry"
+            );
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)],
+                "the first take-in probes the parked call"
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Cancelled,
+                "the walk cancels the wait of a call whose job and instance are lost"
+            );
+            let row = world.rig.task(task).0;
+            assert_eq!(row.state, TaskState::Pending);
+            let lease = |row: &Task| (row.lease_holder, row.lease_expires_at, row.fencing_token);
+            assert_eq!(
+                lease(&row),
+                lease(&parked),
+                "the task keeps the lease its park kept"
+            );
+            let cancels = putting(&commits, &Key::Wait(job));
+            let [cancel] = &cancels[..] else {
+                panic!("one commit puts the wait: {cancels:?}");
+            };
+            let fenced = |guard: &Guard| matches!(guard, Guard::Fence(..));
+            assert!(
+                !cancel.guards().iter().any(fenced),
+                "the walk's cancel holds no fence"
+            );
+            let keys: Vec<_> = cancel.puts().iter().map(|put| put.key()).collect();
+            assert_eq!(keys, [Key::Task(task), Key::Wait(job)]);
+
+            world.at(expiry + 1);
+            second.start();
+            assert_eq!(turn(second.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(context) = second.answered(1) else {
+                panic!("a wake context: {:?}", second.answered(1));
+            };
+            let read: Vec<_> = context
+                .waits
+                .iter()
+                .map(|w| (w.correlation_id, w.state))
+                .collect();
+            assert_eq!(
+                read,
+                [(job, WaitState::Cancelled)],
+                "the run reads the cancel"
+            );
+            assert_eq!(turn(second.did(), RequestKind::RunTool).refused, None);
+            let RunReply::Correlation(again) = second.answered(2) else {
+                panic!("the run calls again: {:?}", second.answered(2));
+            };
+            assert_ne!(again, job, "a new call takes a new id");
+            let live = compute.live();
+            let [(owner, held)] = &live[..] else {
+                panic!("the new call provisions one instance: {live:?}");
+            };
+            assert_eq!((*owner, held.until), (task, world.rig.wait(again).deadline));
+            let made: Vec<_> = sandbox
+                .submitted()
+                .iter()
+                .map(|s| (s.correlation, s.answer))
+                .collect();
+            assert_eq!(made, [(again, Ok(Submitted::New))]);
+            assert_eq!(second.did(), PassKind::Ended(EndCause::Parked));
+            world.push(sandbox.finish(again, &result));
+            assert_eq!(second.did(), PassKind::Claimed);
+            assert_eq!(second.did(), PassKind::Started);
+            assert_eq!(turn(second.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(second.did(), PassKind::Ended(EndCause::Finished));
+            assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+            let done = world.rig.observer().now().unwrap().as_millis();
+            assert!(
+                done - start <= LEASE_TERM_MS + 1,
+                "the task finishes inside one lease term and one millisecond of the second worker's start"
+            );
+            assert!(
+                done < world.rig.wait(job).deadline.as_millis(),
+                "the task finishes ahead of the lost call's deadline"
+            );
+        }
+
+        #[test]
+        fn next_walk_submits_a_parked_call_whose_first_submit_was_lost() {
+            let seed = tod_seed();
+            let name = "next_walk_submits_a_parked_call_whose_first_submit_was_lost";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let count = draws.between(1, 4);
+            let mut inside: Vec<u64> = (0..count)
+                .map(|_| draws.between(1, LEASE_TERM_MS - 2))
+                .collect();
+            inside.sort_unstable();
+            inside.push(LEASE_TERM_MS - 1);
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            let sent = Sent::over(probed.clone());
+            world.sandbox = Some(sent.clone());
+            let mut walker = world.plain(64);
+            walker.worker.take_in();
+            let (task, job, _) = parked_call(&world, "lost", &input, true);
+            let first = shape(&world.submitted());
+            let [(instance, id, answer)] = first[..] else {
+                panic!("the call made one submit: {first:?}");
+            };
+            assert_eq!((id, answer), (job, Err(PortErrorKind::OutcomeUnknown)));
+            for step in inside {
+                world.at(START + step);
+                walker.worker.take_in();
+                assert!(
+                    probed.probes().is_empty(),
+                    "no probe inside the period, {step} ms into it"
+                );
+                assert!(
+                    sent.sent().is_empty(),
+                    "no submit {step} ms into the period"
+                );
+            }
+            world.at(START + LEASE_TERM_MS);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)],
+                "one probe at the period's end"
+            );
+            assert_eq!(
+                sent.sent(),
+                [(instance, job, input.input.clone())],
+                "one repeat under the stored id with the stored command"
+            );
+            assert_eq!(world.submitted()[1].answer, Ok(Submitted::New));
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+        }
+
+        #[test]
+        fn walk_leaves_running_tasks_other_waits_and_live_jobs() {
+            let seed = tod_seed();
+            let name = "walk_leaves_running_tasks_other_waits_and_live_jobs";
+            let input = tool_input(&mut Stream::new(seed, name));
+            for state in ["running", "registered", "live", "unknown"] {
+                let mut world = World::new();
+                let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(probed.clone());
+                let (task, wait) = match state {
+                    "running" => {
+                        let stored = dead_call(&world, &input, None);
+                        (stored.task, stored.job)
+                    }
+                    "registered" => {
+                        let task = world.task(state);
+                        let (holder, _, _) = world.second();
+                        let lease = holder.claim(task).unwrap();
+                        let awaited = world.rig.correlation();
+                        holder
+                            .register_wait(&lease, wait_on(awaited, START + LONG))
+                            .unwrap();
+                        park(&holder, &lease);
+                        (task, awaited)
+                    }
+                    _ => {
+                        let (task, job, _) = parked_call(&world, state, &input, false);
+                        (task, job)
+                    }
+                };
+                if state == "unknown" {
+                    world.rig.ports.sandbox().sever();
+                }
+                let (submits, row) = (world.submitted(), world.rig.row(&Key::Task(task)));
+                let mut walker = world.plain(64);
+                walker.worker.take_in();
+                let want = match state {
+                    "live" => vec![(ResourceHandle::Job(wait), Presence::Live)],
+                    "unknown" => vec![(ResourceHandle::Job(wait), Presence::Unknown)],
+                    _ => vec![],
+                };
+                assert_eq!(
+                    probed.probes(),
+                    want,
+                    "{state}: the walk probes a parked tool call alone"
+                );
+                assert_eq!(
+                    world.submitted(),
+                    submits,
+                    "{state}: the walk submits nothing"
+                );
+                assert_eq!(world.rig.wait(wait).state, WaitState::Open, "{state}");
+                assert_eq!(
+                    world.rig.row(&Key::Task(task)),
+                    row,
+                    "{state}: the task's row stands"
+                );
+            }
+        }
+
+        #[test]
+        fn walk_serves_nothing_for_a_task_or_a_wait_that_moved_behind_the_probe() {
+            let seed = tod_seed();
+            let name = "walk_serves_nothing_for_a_task_or_a_wait_that_moved_behind_the_probe";
+            let input = tool_input(&mut Stream::new(seed, name));
+
+            let mut world = World::new();
+            let (task, job, _) = parked_call(&world, "woken", &input, false);
+            let parked = world.rig.row(&Key::Task(task));
+            let (probed, _, _) = restart(&mut world);
+            let mut woken = world.rig.task(task).0;
+            woken.state = TaskState::Pending;
+            probed.arm(job, peer_put(&world.rig, Record::Task(woken.clone())));
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "a task that woke behind the probe keeps its wait"
+            );
+            let row = Versioned::new(Record::Task(woken), parked.version() + 1);
+            assert_eq!(
+                world.rig.row(&Key::Task(task)),
+                row,
+                "a task that woke behind the probe keeps the row of its wake"
+            );
+            assert!(
+                putting(&commits, &Key::Wait(job)).is_empty(),
+                "no cancel commits"
+            );
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let (task, job, _) = parked_call(&world, "cancelled", &input, true);
+            let (peer, _, _) = world.second();
+            probed.arm(job, move || peer.cancel_task(task).unwrap());
+            let submits = world.submitted();
+            let mut walker = world.plain(64);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Cancelled,
+                "the task's cancel settled the wait inside the probe"
+            );
+            assert_eq!(
+                world.submitted(),
+                submits,
+                "a wait that left open behind the probe gets no submit"
+            );
+        }
+
+        #[test]
+        fn walk_reads_a_page_a_take_in_and_reaches_a_call_behind_the_first() {
+            let seed = tod_seed();
+            let name = "walk_reads_a_page_a_take_in_and_reaches_a_call_behind_the_first";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let fillers = draws.between(16, 31);
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            let sent = Sent::over(probed.clone());
+            world.sandbox = Some(sent.clone());
+            let (_, job, _) = parked_call(&world, "behind", &input, true);
+            let filler = world.rig.task(world.task("filler")).0;
+            for n in 0..fillers {
+                let wait = Wait::new(
+                    world.rig.correlation(),
+                    filler.id,
+                    Trigger::CompletionEvent,
+                    Timestamp::from_millis(START + LONG + n),
+                    CancelRule::WithTask,
+                    filler.scope,
+                    filler.compartment,
+                    world.rig.at(),
+                );
+                world.rig.put(Record::Wait(wait));
+            }
+            assert!(world.rig.wait(job).deadline.as_millis() > START + LONG + fillers);
+            let mut walker = world.plain(64);
+            let reads = |walker: &Hand| walker.store.due_reads(DueIndex::OpenWaitDeadline);
+            walker.worker.take_in();
+            assert_eq!(
+                reads(&walker),
+                2,
+                "the due walk's page and one page of the walk"
+            );
+            assert!(
+                probed.probes().is_empty(),
+                "the first page holds open waits of a task that is not parked"
+            );
+            walker.worker.take_in();
+            assert_eq!(reads(&walker), 4, "one page of the walk a take-in");
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)],
+                "the second page reaches the call"
+            );
+            let instance = shape(&world.submitted())[0].0;
+            assert_eq!(sent.sent(), [(instance, job, input.input.clone())]);
+            assert_eq!(world.submitted()[1].answer, Ok(Submitted::New));
+        }
+
+        #[test]
+        fn failed_instance_read_in_a_walk_cancels_nothing() {
+            let seed = tod_seed();
+            let name = "failed_instance_read_in_a_walk_cancels_nothing";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let inside = draws.between(1, LEASE_TERM_MS - 1);
+            let mut world = World::new();
+            let sent = Sent::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(sent.clone());
+            let (first, failed, _) = parked_call(&world, "failed", &input, true);
+            world.at(START + 1);
+            let (_, served, _) = parked_call(&world, "served", &input, true);
+            assert!(world.rig.wait(failed).deadline < world.rig.wait(served).deadline);
+            let submits = shape(&world.submitted());
+            let instance_of = |job: CorrelationId| {
+                let call = submits.iter().find(|submit| submit.1 == job);
+                call.expect("the call's first submit").0
+            };
+            let compute = HeldFails::over(world.rig.ports.ports().compute, 1);
+            world.compute = Some(compute.clone());
+            let mut walker = world.plain(64);
+            walker.worker.take_in();
+            assert_eq!(
+                compute.helds(),
+                2,
+                "a failed read of the instances, then one that answered"
+            );
+            assert_eq!(
+                sent.sent(),
+                [(instance_of(served), served, input.input.clone())],
+                "the walk goes on past the call whose serve failed and serves the next"
+            );
+            assert_eq!(
+                world.rig.wait(failed).state,
+                WaitState::Open,
+                "the failed read cancels nothing"
+            );
+            assert_eq!(world.rig.task(first).0.state, TaskState::Waiting);
+
+            world.at(START + 1 + inside);
+            walker.worker.take_in();
+            assert_eq!(sent.sent().len(), 1, "no walk inside the period");
+            world.at(START + 1 + LEASE_TERM_MS);
+            walker.worker.take_in();
+            assert_eq!(
+                sent.sent()[1..],
+                [(instance_of(failed), failed, input.input.clone())],
+                "the next walk serves the call"
+            );
+            assert_eq!(world.rig.wait(failed).state, WaitState::Open);
+            assert_eq!(world.rig.wait(served).state, WaitState::Open);
+        }
+
+        #[test]
+        fn walk_leaves_a_lost_call_whose_completion_stands_stored() {
+            let seed = tod_seed();
+            let name = "walk_leaves_a_lost_call_whose_completion_stands_stored";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let result = drawn_bytes(&mut draws, 1, 40);
+            let mut world = World::new();
+            let (task, job, _) = parked_call(&world, "stored", &input, false);
+            let finished = world.rig.ports.sandbox().finish(job, &result);
+            let store = peer_arrival(&world, finished, None);
+            let (probed, _, _) = restart(&mut world);
+            probed.arm(job, store);
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "the stored completion holds the walk's cancel"
+            );
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+            assert!(
+                putting(&commits, &Key::Wait(job)).is_empty(),
+                "no cancel commits"
+            );
+            let took = walker.worker.take_in();
+            assert_eq!(
+                took.settled, 1,
+                "the next take-in settles the wait with the result"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Completed);
+            assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
         }
     }
 }

@@ -4,15 +4,17 @@ use tod_core::ports::record_store::{
 use tod_core::records::{
     CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Timestamp, Wait,
 };
-use tod_core::verbs::{IntakeOutcome, SettleOutcome, Settlement};
+use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
-use super::{TakeIn, Worker};
+use super::{TakeIn, WALK_PERIOD_MS, Worker};
 use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{Contended, NotCorrelated, NotFound, Unavailable, WrongTask};
 
 impl Worker {
-    /// If the due walk fails, `take_in` preserves the observed completion.
+    /// If the due walk fails, `take_in` preserves the observed completion. After the due walk, `take_in` attempts to
+    /// read one page of open tool calls for parked tasks during an active walk, and starts a walk once
+    /// `WALK_PERIOD_MS` of store time has passed since the short page that ended the last one.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
         let page = self.limits.page;
@@ -55,7 +57,37 @@ impl Worker {
         });
         let stale = stale.map(|(wait, _)| wait.correlation_id);
         let _ = self.settle_due_page(&deferred, stale, &mut done);
+        self.walk_open_calls();
         done
+    }
+
+    fn walk_open_calls(&mut self) {
+        let Ok(now) = self.kernel.now() else {
+            return;
+        };
+        if self.walk_after.is_none() && now < self.walk_from {
+            return;
+        }
+        let page = self.limits.page;
+        let through = Timestamp::from_millis(now.as_millis().saturating_add(SANDBOX_TERM_MS));
+        let index = DueIndex::OpenWaitDeadline;
+        let after = self.walk_after.as_ref();
+        let Ok(rows) = rows_due(&self.kernel, index, through, after, page) else {
+            return;
+        };
+        let last = rows.len() < page.get();
+        for row in rows {
+            let Ok((wait, _)) = unpack::<Wait>(row) else {
+                return;
+            };
+            let _ = self.kernel.serve_parked(&wait);
+            self.walk_after = Some((wait.deadline, Key::Wait(wait.correlation_id)));
+        }
+        if last {
+            self.walk_after = None;
+            let next = now.as_millis().saturating_add(WALK_PERIOD_MS);
+            self.walk_from = Timestamp::from_millis(next);
+        }
     }
 
     fn settle_due_page(
@@ -135,6 +167,16 @@ pub(super) fn due_page(
     page: PageLimit,
 ) -> Result<Vec<Versioned>, KernelError> {
     let through = kernel.now()?;
+    rows_due(kernel, index, through, after, page)
+}
+
+fn rows_due(
+    kernel: &Kernel,
+    index: DueIndex,
+    through: Timestamp,
+    after: Option<&(Timestamp, Key)>,
+    page: PageLimit,
+) -> Result<Vec<Versioned>, KernelError> {
     let store = &kernel.ports.record_store;
     let rows = store
         .records_due(index, through, after, page)

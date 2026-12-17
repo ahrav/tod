@@ -2224,7 +2224,7 @@ mod acceptance {
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let task = fx.task("unlisted");
-            *locked(&fx.clocked.fail_due) = Some(1);
+            *locked(&fx.clocked.fail_due) = Some(2);
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
