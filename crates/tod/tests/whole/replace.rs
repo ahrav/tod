@@ -583,8 +583,15 @@ impl Steps {
             self.scan_at = Instant::now() + TIDY_EVERY;
         }
         let back = crate::scan::mend(&self.root, records, &self.sites, &rule, &mut self.kept);
-        if back.is_empty() {
+        let listed = chain(&self.root);
+        if back.is_empty() && listed == self.names {
             return Ok(None);
+        }
+        if back.is_empty() {
+            eprintln!(
+                "host: scan: the list reads {listed:?} and the host's view {:?}",
+                self.names
+            );
         }
         let before = self.names[self.kernel].clone();
         let sites = Arc::clone(&self.sites);
@@ -1104,8 +1111,16 @@ fn cut_root(run: &Path, shape: Shape, name: &str, cuts: &[Cut]) -> Ran {
             let end = crate::run_host(root, shape, cut, &tag, &mut beside);
             let killed = end.signal == Some(9);
             let announced = end.at.clone();
-            hosts.push(end);
-            hosts.extend(beside.0);
+            match beside.0 {
+                Some(second) if second.signal.is_some() && !killed => {
+                    hosts.push(second);
+                    hosts.push(end);
+                }
+                second => {
+                    hosts.push(end);
+                    hosts.extend(second);
+                }
+            }
             if !killed {
                 break;
             }

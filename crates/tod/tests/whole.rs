@@ -48,6 +48,7 @@ pub const FEED: &str = "TOD_WHOLE_FEED";
 pub const STALE_MS: &str = "TOD_WHOLE_STALE_MS";
 pub const NAP_MS: &str = "TOD_WHOLE_NAP_MS";
 const NAP_HOST_MS: &str = "TOD_WHOLE_NAP_HOST_MS";
+const SECOND_KILL_MS: &str = "TOD_WHOLE_SECOND_KILL_MS";
 pub const WAIT_MS: &str = "TOD_WHOLE_WAIT_MS";
 pub const KILL_NAME: &str = "TOD_WHOLE_KILL_NAME";
 pub const CAP: &str = "TOD_WHOLE_CAP";
@@ -538,7 +539,11 @@ fn run_host_with(
         Cut::Stall(_) | Cut::StallNamed(_) => {
             if at_site() {
                 let mut none = (None, Vec::new());
-                beside.0 = Some(run_host(root, shape, &Cut::None, "second", &mut none));
+                let beside_cut = match number(SECOND_KILL_MS) {
+                    Some(millis) => Cut::After(Duration::from_millis(millis as u64)),
+                    None => Cut::None,
+                };
+                beside.0 = Some(run_host(root, shape, &beside_cut, "second", &mut none));
                 resume(&mut child);
             }
         }
