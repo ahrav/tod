@@ -1157,9 +1157,13 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::Create => {
                 S::create(dir).map(|(made, note)| (handle = Some(Arc::new(made)), note).1)
             }
-            Op::Open => {
-                S::open(dir).map(|(opened, note)| (handle = Some(Arc::new(opened)), note).1)
-            }
+            Op::Open => S::open(dir).map(|(opened, note)| {
+                handle = Some(Arc::new(opened));
+                if log.phase != "first" {
+                    hook("SYNCFAULT_OPENED");
+                }
+                note
+            }),
             Op::Close => Ok((handle = None, String::new()).1),
             Op::Put(id) => put(handle.as_ref(), log, id).map(|()| String::new()),
             Op::Fill(target) => {
