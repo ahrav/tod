@@ -362,6 +362,7 @@ const SEEDS: [u64; 6] = [1, 2, 3, 5, 8, 13];
 #[test]
 fn no_verb_takes_a_settled_row_out_of_a_tasks_checkpoint() {
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "past-limit-walk");
+    let mut spans = [Span::EMPTY; STEPS.len()];
     for seed in SEEDS {
         let now = Arc::new(AtomicU64::new(LATE));
         let (rig, family, [task, _]) = open(&mut case, &format!("walk-{seed}"), &now);
@@ -403,6 +404,7 @@ fn no_verb_takes_a_settled_row_out_of_a_tasks_checkpoint() {
                 falls += 1;
                 largest = largest.max(checkpoint - bytes);
             }
+            spans[did].take((&rows, checkpoint), (&next, bytes));
             (rows, checkpoint) = (next, bytes);
         }
         rig.kernel.cancel_task(task).expect("cancel_task");
@@ -434,7 +436,50 @@ fn no_verb_takes_a_settled_row_out_of_a_tasks_checkpoint() {
             walk.refused_calls
         );
     }
+    for (name, span) in STEPS.iter().zip(spans) {
+        let [waits, operations, checkpoint, settled] = span.changes;
+        println!(
+            "past_limit: walk: {name}: {} steps; wait rows {:+} to {:+}; operation rows {:+} to {:+}; checkpoint bytes {:+} to {:+}; bytes of settled lines {:+} to {:+}",
+            span.steps,
+            waits[0],
+            waits[1],
+            operations[0],
+            operations[1],
+            checkpoint[0],
+            checkpoint[1],
+            settled[0],
+            settled[1]
+        );
+    }
     case.remove();
+}
+
+/// `changes` stores `[min, max]` per-step deltas for wait row count, operation row count, checkpoint bytes
+/// and settled-line bytes.
+#[derive(Clone, Copy)]
+struct Span {
+    steps: usize,
+    changes: [[i64; 2]; 4],
+}
+
+impl Span {
+    const EMPTY: Self = Self {
+        steps: 0,
+        changes: [[i64::MAX, i64::MIN]; 4],
+    };
+
+    fn take(&mut self, before: (&Rows, u64), after: (&Rows, u64)) {
+        let sizes = |(rows, checkpoint): (&Rows, u64)| {
+            let (waits, operations) = (rows.waits.len() as u64, rows.operations.len() as u64);
+            [waits, operations, checkpoint, rows.settled()]
+        };
+        self.steps += 1;
+        let (before, after) = (sizes(before), sizes(after));
+        for (n, change) in self.changes.iter_mut().enumerate() {
+            let moved = after[n].cast_signed() - before[n].cast_signed();
+            *change = [change[0].min(moved), change[1].max(moved)];
+        }
+    }
 }
 
 #[derive(Default)]
@@ -527,6 +572,12 @@ fn pass_until_end(worker: &mut Worker, rig: &Rig) -> (EndCause, Turn, Vec<Turn>)
     panic!("the wake has no end within 64 passes");
 }
 
+fn row_counts(rig: &Rig, task: TaskId) -> [usize; 2] {
+    let context = rig.kernel.wake_context(task).expect("wake_context");
+    rig.take();
+    [context.waits.len(), context.operations.len()]
+}
+
 fn sent(relayed: &[Turn]) -> Vec<u64> {
     let asked = relayed.iter().filter(|turn| turn.sent > 0);
     asked.map(|turn| turn.sent).collect()
@@ -616,6 +667,7 @@ fn past_the_limit_no_request_of_a_run_brings_a_model_answer_back() {
     rig.take();
     println!("past_limit: the model port answers a prompt over {limit} bytes as too long");
     let mut last = 0;
+    let mut seen = Vec::new();
     for kind in EXITS {
         let woken = now.fetch_add(NEXT_WAKE_MS, Ordering::Relaxed) + NEXT_WAKE_MS;
         {
@@ -625,7 +677,9 @@ fn past_the_limit_no_request_of_a_run_brings_a_model_answer_back() {
             script.again = true;
             script.replies.clear();
         }
+        let before = row_counts(&rig, task);
         let (cause, _, relayed) = pass_until_end(&mut worker, &rig);
+        let after = row_counts(&rig, task);
         let sent = sent(&relayed);
         assert_eq!(cause, EndCause::Parked, "{kind}: the run parks");
         let script = script.lock().unwrap_or_else(PoisonError::into_inner);
@@ -644,6 +698,7 @@ fn past_the_limit_no_request_of_a_run_brings_a_model_answer_back() {
         assert!(one > limit && two >= one, "{kind}: {one} then {two} bytes");
         assert!(one >= last + LINE, "{kind}: each wake adds a settled wait");
         last = one;
+        seen.push((kind, before, after, one));
         println!(
             "past_limit: {kind}: the replies {between:?}; the model call before it sends {one} bytes and the one behind it {two}; both too long"
         );
@@ -674,6 +729,21 @@ fn past_the_limit_no_request_of_a_run_brings_a_model_answer_back() {
         };
         assert!(one > last, "refused wake {wake}: {one} bytes behind {last}");
         last = one;
+        if wake == 0 {
+            let policy = (RULES + APPEND) as u64;
+            let next = seen.iter().skip(1).map(|exit| exit.3).chain([one]);
+            for ((kind, before, after, own), next) in seen.iter().zip(next) {
+                println!(
+                    "past_limit: {kind}: the run and its park: wait rows {} to {}, operation rows {} to {}; this run's checkpoint {} bytes, the next run's {}",
+                    before[0],
+                    after[0],
+                    before[1],
+                    after[1],
+                    own - policy,
+                    next - policy
+                );
+            }
+        }
         whole = whole.and(&cost, 1);
         if wake % 64 == 0 || wake + 1 == PLAIN {
             println!("past_limit: refused wake {wake}: {}", line(&cost));
