@@ -5677,27 +5677,22 @@ mod directory_sync {
         }
 
         #[test]
-        fn a_log_s_entry_that_cannot_be_read_ahead_of_the_first_read_counts_as_one_that_stood() {
+        fn a_store_directory_closed_to_lookups_at_the_call_s_start_still_syncs_the_empty_log() {
             let dir = closed_store("unread-entry");
             let connection = connect(&dir);
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o600))
                 .expect("close the directory to lookups");
             let _restore = Mode(dir.clone(), 0o700);
-            let privileged = fs::symlink_metadata(dir.join(FILE_NAME)).is_ok();
             let syncs = Syncs::new(&dir, None);
             let open = |path: &Path| {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
                 File::open(path)
             };
             let store = body_with(&dir, Some(connection), &open, &syncs).expect("the call");
-            let mut expected = vec![("directory", Some(0))];
-            if !privileged {
-                expected.insert(0, ("log", Some(0)));
-            }
             assert_eq!(
                 syncs.calls(),
-                expected,
-                "the entry that the first read made is synced where the read ahead of it failed"
+                [("log", Some(0)), ("directory", Some(0))],
+                "the entry that the first read made, then the directory, with or without privilege"
             );
             drop(store);
             remove(&dir);
