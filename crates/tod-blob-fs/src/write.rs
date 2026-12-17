@@ -224,9 +224,10 @@ fn pass(connection: &mut Connection, statement: &str, patient: bool) -> rusqlite
     let restored = connection
         .busy_timeout(wait)
         .and_then(|()| timeout(connection));
-    let answered = answered?;
-    restored?;
-    Ok(answered)
+    match answered {
+        Err(error) if !busy_class(&error) => Err(error),
+        answered => restored.and(answered),
+    }
 }
 
 fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i64, i64)> {
@@ -255,12 +256,16 @@ const fn busy(step: &'static str) -> Fault {
 
 /// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
 fn empty(connection: &mut Connection) -> Result<(), Failure> {
-    match pass(connection, TRUNCATE, true) {
-        Ok(Pass::Whole(0, 0)) => connection
+    let passed = pass(connection, TRUNCATE, true);
+    let released = || {
+        connection
             .release_memory()
-            .map_err(|error| Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable)),
+            .map_err(|error| Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable))
+    };
+    match passed {
+        Ok(Pass::Whole(0, 0)) => released(),
         Ok(Pass::Whole(..)) => Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
-        Ok(Pass::Held) => Err(busy(EMPTY).usable()),
+        Ok(Pass::Held) => released().and(Err(busy(EMPTY).usable())),
         Err(error) => Err(write_failure(EMPTY, &error, true)),
     }
 }
