@@ -6,6 +6,7 @@ use tod_core::ports::record_store::{PageLimit, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::Timestamp;
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, TakeIn, Worker, WorkerPass};
 use tod_store_sqlite::SqliteStore;
 
@@ -98,18 +99,24 @@ pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 pub struct Faults {
     records: Arc<SqliteStore>,
     blobs: Arc<FsBlobStore>,
+    spool: Arc<IntakeSpool>,
 }
 
 impl Faults {
     #[must_use]
     pub fn of(opened: &Opened) -> Self {
         let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
-        Self { records, blobs }
+        let spool = opened.spool.clone();
+        Self {
+            records,
+            blobs,
+            spool,
+        }
     }
 
     #[must_use]
     pub fn any(&self) -> bool {
-        self.records.fault().is_some() || self.blobs.fault().is_some()
+        self.records.fault().is_some() || self.blobs.fault().is_some() || self.spool.is_dead()
     }
 }
 

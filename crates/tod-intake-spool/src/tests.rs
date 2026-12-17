@@ -10118,3 +10118,120 @@ fn the_kept_connection_lists_the_size_check_as_deterministic() {
     drop(handle);
     case.remove();
 }
+
+/// Behind a busy answer, a full-log answer and a full-file answer, each of whose transactions ended, the handle
+/// reads not dead and serves the next call.
+#[test]
+fn a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
+    let mut case = case("alive-behind-busy-and-full");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let mut handle = short(&dir);
+    let name = source("producer");
+    assert_eq!(handle.append(&name, &arrival("a")), Ok(at(BASE + 1)));
+    let lock = other(&dir, Duration::from_secs(5));
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let busy = handle
+        .append(&name, &arrival("b"))
+        .expect_err("the write lock is held");
+    assert_eq!(
+        (busy.kind(), busy.detail()),
+        (
+            PortErrorKind::Unavailable,
+            "begin the write failed with code 5"
+        ),
+        "a busy answer"
+    );
+    assert!(!handle.is_dead(), "a busy answer leaves the handle alive");
+    lock.execute_batch("COMMIT").expect("release the lock");
+    drop(lock);
+    assert_eq!(
+        handle.append(&name, &arrival("b")),
+        Ok(at(BASE + 2)),
+        "behind the busy answer the next call is served"
+    );
+    fill(&mut handle);
+    handle.frames += super::GROWTH;
+    let snapshot = reader(&dir);
+    let full = tod_core::port_error::PortError::new(PortErrorKind::Unavailable, super::LOG_FULL);
+    assert_eq!(
+        handle.append(&name, &arrival("c")),
+        Err(full),
+        "a full-log answer"
+    );
+    assert!(
+        handle
+            .lock()
+            .as_ref()
+            .is_some_and(|kept| kept.is_autocommit()),
+        "the full-log answer's transaction ended"
+    );
+    assert!(
+        !handle.is_dead(),
+        "a full-log answer leaves the handle alive"
+    );
+    drop(snapshot);
+    assert_eq!(
+        handle.last(&name),
+        Ok(at(BASE + 2)),
+        "behind the full-log answer the next call is served"
+    );
+    handle.frames = super::MAX_FRAMES;
+    handle.budget = pragma(&handle, "page_count");
+    assert_eq!(
+        handle.append(&name, &arrival("d")),
+        file_full(),
+        "a full-file answer"
+    );
+    assert!(
+        handle
+            .lock()
+            .as_ref()
+            .is_some_and(|kept| kept.is_autocommit()),
+        "the full-file answer's transaction ended"
+    );
+    assert!(
+        !handle.is_dead(),
+        "a full-file answer leaves the handle alive"
+    );
+    assert_eq!(
+        handle.last(&name),
+        Ok(at(BASE + 2)),
+        "behind the full-file answer the next call is served"
+    );
+    drop(handle);
+    case.remove();
+}
+
+/// Behind a commit that failed the handle reads dead, and a further call leaves it dead.
+#[test]
+fn a_failed_commit_leaves_the_handle_dead_behind_a_further_call() {
+    let mut case = case("dead-behind-commit");
+    let (_, handle) = spool(&mut case);
+    let name = source("producer");
+    handle.append(&name, &arrival("kept")).expect("append");
+    let refuse = Arc::new(AtomicBool::new(true));
+    let once = Arc::clone(&refuse);
+    handle
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .commit_hook(Some(move || once.swap(false, Ordering::Relaxed)))
+        .expect("install the commit hook");
+    let answer = handle
+        .append(&name, &arrival("refused"))
+        .expect_err("the hook refuses the commit");
+    assert_eq!(answer.kind(), PortErrorKind::OutcomeUnknown, "{answer}");
+    assert!(handle.is_dead(), "a failed commit leaves the handle dead");
+    assert!(
+        unavailable(handle.last(&name)),
+        "a further call answers unavailable"
+    );
+    assert!(
+        handle.is_dead(),
+        "the handle stays dead behind a further call"
+    );
+    drop(handle);
+    case.remove();
+}

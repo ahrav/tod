@@ -1792,6 +1792,29 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         BlobsAtWait,
         BlobsAtDone,
         Intake(Arc<AtomicUsize>),
+        Spool,
+    }
+
+    /// When `spool.last` meets a delivery with no source row, it returns an error and leaves the spool handle dead.
+    fn killed(layout: &tod::serve::layout::Layout, spool: &tod_intake_spool::IntakeSpool) {
+        let file = layout
+            .data()
+            .join(tod::serve::layout::SPOOL)
+            .join(tod_intake_spool::FILE_NAME);
+        let connection = Connection::open(file).expect("a connection of the case");
+        connection
+            .execute(
+                "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                 VALUES (?1, 1, x'6b', x'6b', x'', x'')",
+                [support::source().as_str().as_bytes()],
+            )
+            .expect("a delivery with no source row");
+        drop(connection);
+        assert!(
+            spool.last(&support::source()).is_err(),
+            "the read meets the damage"
+        );
+        assert!(spool.is_dead(), "the damage leaves the handle dead");
     }
 
     fn quarantine(store: &SqliteStore, armed: &AtomicBool) {
@@ -1863,6 +1886,9 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         });
         if let (Plant::Blobs, Some(fault)) = (&plant, &blob_fault) {
             fault();
+        }
+        if matches!(plant, Plant::Spool) {
+            killed(&layout, &opened.spool);
         }
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         if let Plant::Intake(reads) = &plant {
@@ -1990,6 +2016,18 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             );
             case.finish();
         }
+    }
+
+    #[test]
+    fn a_dead_spool_handle_ends_the_loop_unhealthy_with_stores_behind_its_first_step() {
+        let case = Case::new("serve-fault-spool");
+        assert_eq!(looped(&case, Plant::Spool), (1, 0, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
     }
 
     #[test]
