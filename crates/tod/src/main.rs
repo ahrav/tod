@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use tod::cli::{self, Line};
+use tod::cli::{self, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::load;
 use tod::operator::{self, Exit};
@@ -40,7 +40,9 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Drill(name)) => {
-            match drill::world::run(name, drill::seed(), &parent(), Recovery::Played, &mut out) {
+            let holder = std::env::current_exe().unwrap_or_default();
+            let (seed, recovery) = (drill::seed(), Recovery::Played);
+            match drill::world::run(name, seed, &parent(), recovery, &holder, &mut out) {
                 Ok(()) => Exit::Ran,
                 Err(_) => {
                     let _ = writeln!(err, "tod drill: standard output failed");
@@ -48,6 +50,14 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Line::Hold(hold)) => match drill::kill::hold(&hold.dir, hold.at, hold.seed) {
+            Ok(()) => Exit::Ran,
+            Err(drill::kill::Held::Usage) => {
+                let _ = writeln!(err, "{USAGE}");
+                Exit::Usage
+            }
+            Err(drill::kill::Held::Failed) => Exit::Failed,
+        },
         Ok(Line::Operator(command)) => match stores::open(command.root()) {
             Err(_) => {
                 let _ = writeln!(err, "tod {}: the stores did not open", command.word());

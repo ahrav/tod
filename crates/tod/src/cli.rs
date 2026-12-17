@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use tod_core::records::TaskId;
+use tod_core::records::{TaskId, Timestamp};
 
 use crate::drill::Drill;
 use crate::load::Load;
@@ -11,6 +11,14 @@ pub enum Line {
     Operator(Command),
     Load(Load),
     Drill(Drill),
+    Hold(Hold),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    pub dir: PathBuf,
+    pub at: Timestamp,
+    pub seed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +66,10 @@ impl std::error::Error for Usage {}
 
 pub const LOAD_USAGE: &str = "usage: tod load burst|concurrent|growth|recovery --json";
 
-pub const DRILL_USAGE: &str = "usage: tod drill stop-intake|cancel-wait --destination test --json";
+pub const DRILL_USAGE: &str =
+    "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
+
+pub const HOLDER: &str = "drill-holder";
 
 /// `line` expects the arguments after the program name.
 ///
@@ -68,6 +79,21 @@ pub const DRILL_USAGE: &str = "usage: tod drill stop-intake|cancel-wait --destin
 /// `USAGE` when `parse` returns `Usage`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|word| word == HOLDER) {
+        let digits = |text: &&str| text.bytes().all(|byte| byte.is_ascii_digit());
+        let number = |word: &OsString| word.to_str().filter(digits)?.parse::<u64>().ok();
+        return match &args[1..] {
+            [dir, at, seed] => match (number(at), number(seed)) {
+                (Some(at), Some(seed)) => Ok(Line::Hold(Hold {
+                    dir: PathBuf::from(dir),
+                    at: Timestamp::from_millis(at),
+                    seed,
+                })),
+                _ => Err(USAGE),
+            },
+            _ => Err(USAGE),
+        };
+    }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
             [name, flag, test, json]
@@ -181,13 +207,7 @@ mod tests {
             args(&["drill"]),
             args(&["drill", "stop-intake", "--json"]),
             args(&["drill", "cancel-wait", "--destination", "private", "--json"]),
-            args(&[
-                "drill",
-                "kill-after-accept",
-                "--destination",
-                "test",
-                "--json",
-            ]),
+            args(&["drill", "kill-after-accept", "--json"]),
             args(&["drill", "burst", "--destination", "test", "--json"]),
             vec![
                 OsString::from("drill"),
@@ -207,6 +227,32 @@ mod tests {
             Ok(Line::Operator(Command::Status { root }))
         );
         assert_eq!(line(args(&["Drill", "stop-intake"])), Err(USAGE));
+    }
+
+    #[test]
+    fn line_routes_the_hidden_word_to_its_three_arguments_and_every_other_form_to_usage() {
+        use super::{HOLDER, Hold, Line, USAGE, line};
+
+        let max = u64::MAX.to_string();
+        let hold = Hold {
+            dir: PathBuf::from("d"),
+            at: Timestamp::from_millis(7),
+            seed: u64::MAX,
+        };
+        assert_eq!(line(args(&[HOLDER, "d", "7", &max])), Ok(Line::Hold(hold)));
+        let over = "18446744073709551616";
+        for words in [
+            args(&[HOLDER]),
+            args(&[HOLDER, "d", "7"]),
+            args(&[HOLDER, "d", "7", "1", "1"]),
+            args(&[HOLDER, "d", "x", "1"]),
+            args(&[HOLDER, "d", "7", "-1"]),
+            args(&[HOLDER, "d", "7", over]),
+            args(&[HOLDER, "d", "+7", "1"]),
+            args(&["Drill-Holder", "d", "7", "1"]),
+        ] {
+            assert_eq!(line(words.clone()), Err(USAGE), "{words:?}");
+        }
     }
 
     #[test]

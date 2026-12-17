@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tod_core::port_error::PortError;
@@ -11,14 +12,15 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{RecordKind, RecordStore};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    CompartmentId, DeliveryKey, DestinationId, EventKind, Key, Position, Receipt, SourceCursor,
-    Timestamp, WorkerId,
+    CompartmentId, DeliveryKey, DestinationId, EventKind, Key, OperationId, Position, Receipt,
+    SourceCursor, Timestamp, WorkerId,
 };
+use tod_destination_file::{Call, HookedDestination};
 use tod_kernel::{Kernel, KernelError};
 use tod_store_sqlite::HostClock;
 
 use super::verdict::{Facts, Judge, Judged, Verdict, line};
-use super::{Drill, Recovery, cancel_wait, stop_intake};
+use super::{Drill, Recovery, cancel_wait, kill, stop_intake};
 use crate::load;
 use crate::serve::Stops;
 use crate::serve::layout::{Layout, SINK};
@@ -53,6 +55,8 @@ pub struct World {
     pub(super) clock: Arc<InMemoryClock>,
     opened: Opened,
     pub(super) kernel: Kernel,
+    pub(super) hook: Arc<HookedDestination>,
+    pub(super) held: Vec<OperationId>,
     appended: Vec<(Position, DeliveryKey)>,
     compartment: CompartmentId,
 }
@@ -70,7 +74,10 @@ impl World {
         let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &*entropy);
         let opened = setup::set_up(&layout, &store_clock, &publish, ids, &stops).ok()?;
         let worker = WorkerId::mint(START, entropy.next_u128())?;
-        let ports = wire::service_ports(&opened, &Fixed::default(), clock.clone(), entropy);
+        let mut ports = wire::service_ports(&opened, &Fixed::default(), clock.clone(), entropy);
+        let sink = layout.data().join(SINK);
+        let hook = Arc::new(HookedDestination::open(&sink, Box::new(|_, _, _| {})).ok()?);
+        ports.destination = hook.clone();
         let compartment = load::cursor(&*opened.records).ok()?.compartment;
         Some(Self {
             run,
@@ -78,9 +85,25 @@ impl World {
             clock,
             opened,
             kernel: Kernel::new(ports, worker),
+            hook,
+            held: Vec::new(),
             appended: Vec::new(),
             compartment,
         })
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        self.run.path()
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.run.path().join(kill::MARKER)
+    }
+
+    pub(super) fn mark(&self) -> Result<(), Missed> {
+        let mut made = OpenOptions::new();
+        let made = made.write(true).create_new(true).mode(0o600);
+        made.open(self.marker()).map(drop).map_err(|_| Missed)
     }
 
     pub(super) fn cursor(&self) -> Result<SourceCursor, Missed> {
@@ -108,7 +131,12 @@ impl World {
         let log = SourceLog::new(source, pushed, through(stored), through(acked));
         let writes = held_writes(&self.layout.data().join(SINK))?;
         let destination = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
-        let sink = DestinationLog::new(destination, writes, Vec::new());
+        let mut sends = self.held.clone();
+        sends.extend(self.hook.calls().into_iter().filter_map(|call| match call {
+            Call::Deliver(operation) => Some(operation),
+            Call::Lookup(_) | Call::Synced(_) => None,
+        }));
+        let sink = DestinationLog::new(destination, writes, sends);
         Ok(Snapshot::new(at, rows, [log], [sink]))
     }
 
@@ -118,8 +146,10 @@ impl World {
     }
 
     pub fn remove(self) -> bool {
-        drop((self.kernel, self.opened));
-        load::removed(&self.run, self.compartment).is_ok()
+        let marker = self.marker();
+        drop((self.kernel, self.hook, self.opened));
+        let unmarked = self.run.remove(&[marker], &[]);
+        unmarked.is_ok() && load::removed(&self.run, self.compartment).is_ok()
     }
 }
 
@@ -161,15 +191,23 @@ pub struct Played {
     pub world: World,
     pub judge: Judge,
     pub facts: Facts,
+    pub seen: kill::Seen,
 }
 
-pub fn play(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Option<Played> {
+pub fn play(
+    drill: Drill,
+    seed: u64,
+    dir: &Path,
+    recovery: Recovery,
+    holder: &Path,
+) -> Option<Played> {
     let mut world = World::build(dir, drill, !seed)?;
     let (mut judge, draws) = (Judge::default(), InMemoryEntropy::new(seed));
     let mut facts = Facts {
         unseen: true,
         ..Facts::default()
     };
+    let mut seen = kill::Seen::default();
     let played = match drill {
         Drill::StopIntake => {
             let schedule = stop_intake::Schedule::draw(&draws);
@@ -179,6 +217,13 @@ pub fn play(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Option<P
             let schedule = cancel_wait::Schedule::draw(&draws);
             cancel_wait::script(&mut world, &mut judge, &schedule, recovery, &mut facts)
         }
+        Drill::KillAfterAccept => {
+            let schedule = kill::Schedule::draw(&draws);
+            let played = (recovery, holder, seed);
+            kill::script(
+                &mut world, &mut judge, &schedule, played, &mut facts, &mut seen,
+            )
+        }
     };
     facts.missed |= played.is_err();
     judge.end(drill.end());
@@ -186,11 +231,12 @@ pub fn play(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Option<P
         world,
         judge,
         facts,
+        seen,
     })
 }
 
-pub fn judge(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Judged {
-    let Some(played) = play(drill, seed, dir, recovery) else {
+pub fn judge(drill: Drill, seed: u64, dir: &Path, recovery: Recovery, holder: &Path) -> Judged {
+    let Some(played) = play(drill, seed, dir, recovery, holder) else {
         return Judged::unbuilt();
     };
     let mut judged = played.judge.judged(drill, played.facts);
@@ -205,6 +251,7 @@ pub fn run(
     seed: u64,
     parent: &Path,
     recovery: Recovery,
+    holder: &Path,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let print = |out: &mut dyn Write, judged: &Judged| {
@@ -212,7 +259,7 @@ pub fn run(
     };
     let mut written = None;
     let _ = load::within(parent, |dir| {
-        let judged = judge(drill, seed, dir, recovery);
+        let judged = judge(drill, seed, dir, recovery, holder);
         let done = written.insert(print(out, &judged));
         if judged.verdict() == Verdict::Pass && done.is_ok() {
             Ok(())
