@@ -493,6 +493,8 @@ impl SqliteStore {
     /// `preflight` returns `OpenError::Failed` (class `Other`, code 0) with step `OWNER` when the main file's owner
     /// differs from `run_user`, and with step `LOG_LENGTH` when a regular file at the log's name holds more than
     /// `MAX_FRAMES` whole frames of 536 bytes behind its first 32 bytes.
+    /// When `absent(&error)` is false for a log metadata error and the journal lookup yields `ErrorKind::NotFound`,
+    /// `preflight` returns `OpenError::Failed` with step `LOG_LENGTH` and the class and code from `io_class(&error)`.
     /// `gate` and `empty_log` require each existing `-wal` entry to be a regular file with one hard link and a device and inode pair distinct from those of the store file and the index.
     /// Each function returns `NotRegularFile` if the entry violates any requirement.
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes.

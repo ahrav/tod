@@ -72,7 +72,8 @@ nine mode bits of the main file, so behind the open the log stands at 0600 besid
 empty log at 0600, so where the engine then refuses the store, by a damaged file or another application's id, the
 landed cleanup behind a refused handle treats the log as it treats an empty log at 0600: it removes the log where its
 connection holds the main file's lock in the engine's exclusive mode, finds the log empty and syncs it, and otherwise
-the log stays at 0600. The change of mode stands either way, and the main file keeps its bytes.
+the log stays at the mode that the engine's open gave it, the main file's. The change of mode stands either way, and
+the main file keeps its bytes.
 
 The repair needs no lock. The record store holds nothing ahead of its engine open that a peer honors: `open` takes no
 lock file, its first lock is the engine's, the engine's locks need a connection, and a descriptor opened on the main
