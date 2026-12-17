@@ -7,6 +7,9 @@ mod scratch;
 #[path = "verb_cost/model_path.rs"]
 mod model_path;
 
+#[path = "verb_cost/waking_reads.rs"]
+mod waking_reads;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
