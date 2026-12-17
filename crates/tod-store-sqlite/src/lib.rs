@@ -932,7 +932,8 @@ fn validate_and_empty_log(
     Ok(checked)
 }
 
-/// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error.
+/// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error. A failed
+/// `sync` takes precedence over the error from `truncate`.
 fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
     match fs::symlink_metadata(&wal) {
@@ -944,7 +945,7 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
     let emptied = if holds { truncate(connection) } else { Ok(()) };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
-    emptied.and(synced)
+    synced.and(emptied)
 }
 
 fn truncate(connection: &mut Connection) -> Result<(), OpenError> {

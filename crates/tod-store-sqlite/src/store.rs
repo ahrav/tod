@@ -9,7 +9,6 @@
 //! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
 
-use std::fs;
 use std::time::{Duration, Instant};
 
 use rusqlite::ffi::{SQLITE_BUSY, SQLITE_INTERRUPT};
@@ -25,7 +24,7 @@ use tod_core::records::{
 };
 
 use crate::error::{ErrorClass, Fault, Phase, extended_code};
-use crate::{Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, sidecar};
+use crate::{Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, log_len};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
@@ -311,8 +310,8 @@ impl Inner {
     fn log_length(&self) -> u64 {
         let main = self.connection.as_ref().and_then(Connection::path);
         let main = main.filter(|main| !main.is_empty());
-        let found = main.map(|main| fs::symlink_metadata(sidecar(main.as_ref(), "-wal")));
-        found.and_then(Result::ok).map_or(0, |found| found.len())
+        main.and_then(|main| log_len(main.as_ref()).ok())
+            .unwrap_or(0)
     }
 
     fn room(&mut self) -> Result<(), CommitError> {
@@ -331,7 +330,8 @@ impl Inner {
                 checkpoint(connection, FULL, false).map(drop)
             }
             Err(error) if primary(&error) == SQLITE_BUSY => Ok(()),
-            reading => reading.map(drop),
+            Err(error) => Err(error),
+            Ok(_) => Ok(()),
         };
         answer.map_err(|error| self.failed(&error))
     }
