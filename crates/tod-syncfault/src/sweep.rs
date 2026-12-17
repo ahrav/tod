@@ -303,6 +303,9 @@ fn cut_row(
         ..Fault::default()
     };
     trouble.push_str(&one.work(tools, setting, "second", second));
+    if let Some(at) = cut {
+        trouble.push_str(&cut_record(&one.read("shadow/events.log"), &all[at]));
+    }
     let log = one.read("shadow/sync.log");
     let failed = log.lines().find(|line| line.ends_with("\tFAIL"));
     let failed = failed.map_or_else(
@@ -340,6 +343,47 @@ fn cut_row(
         "{store}\t{data}\t{names}\t{exit}\t{failed}\t{refused}\t{at}\t{acked}\t{}\t{trouble}",
         answers.join("\t")
     )
+}
+
+/// `cut_record` returns a harness error unless `log` holds the mark `CUT` on the event `traced`.
+/// Names that differ only in the leading digits after `.new-` compare equal.
+fn cut_record(log: &str, traced: &Event) -> String {
+    let plain = |text: &str| {
+        let (kind, rest) = text.split_once(' ').unwrap_or((text, ""));
+        let name = match rest.strip_prefix(".new-") {
+            Some(tail) => tail.trim_start_matches(|digit: char| digit.is_ascii_digit()),
+            None => rest,
+        };
+        format!("{kind} {name}")
+    };
+    let marked = log.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.as_slice() {
+            [_, number, kind, name, at, count, step, "CUT"] => Some((
+                number.parse().unwrap_or(0),
+                format!("{kind} {name} at {at} len {count}"),
+                (*step).to_owned(),
+            )),
+            _ => None,
+        }
+    });
+    match marked {
+        Some((number, text, step))
+            if number == traced.number
+                && plain(&text) == plain(&traced.text)
+                && step == traced.step =>
+        {
+            String::new()
+        }
+        Some((number, text, _)) => format!(
+            "HARNESS: the run was cut at event {number} ({text}), the row names event {} ({})",
+            traced.number, traced.text
+        ),
+        None => format!(
+            "HARNESS: no cut record: the run named event {} and ended at no event",
+            traced.number
+        ),
+    }
 }
 
 /// The cut sweep. For each setting and each failed sync call of the first process, none among them, the

@@ -235,6 +235,32 @@ impl Case {
         acks.lines().filter(put).count()
     }
 
+    /// `cut_at` requires a `CUT` record for `event` in the case's events log.
+    /// The record's kind, file name, offset, length and step equal those of `event` in `traced`.
+    fn cut_at(&self, traced: &str, event: usize) {
+        let numbered = |log: &str, cut: bool| {
+            log.lines().find_map(|line| match fields(line).as_slice() {
+                [_, number, kind, name, at, count, step, mark]
+                    if number.parse() == Ok(event) && (!cut || *mark == "CUT") =>
+                {
+                    // Names that differ only in the leading digits after `.new-` produce the same name field.
+                    let name = match name.strip_prefix(".new-") {
+                        Some(rest) => rest.trim_start_matches(|digit: char| digit.is_ascii_digit()),
+                        None => name,
+                    };
+                    Some([*kind, name, *at, *count, *step].join(" "))
+                }
+                _ => None,
+            })
+        };
+        let events = self.text("shadow/events.log");
+        let (cut, named) = (numbered(&events, true), numbered(traced, false));
+        assert!(
+            cut.is_some() && cut == named,
+            "no cut record matches event {event}: the run was cut at {cut:?}, the traced event is {named:?}"
+        );
+    }
+
     fn read(&self, kind: &str, label: String) -> Reading {
         let image = self.dir.join(format!("image-{kind}"));
         run(Command::new(EXE)
@@ -339,6 +365,7 @@ fn inside_the_copy(scenario: Scenario, pages: Pages) -> Vec<Reading> {
         let case = Case::new(scenario.store);
         case.first(scenario, pages, call);
         case.second(Some(copy[at]));
+        case.cut_at(&events, copy[at]);
         let label = format!(
             "ahead of write {} of {} of the second process's copy",
             at + 1,
@@ -402,6 +429,7 @@ fn inside_the_copy_behind_the_reopen(scenario: Scenario, pages: Pages) -> Vec<Re
             ("SYNCFAULT_CUT_EVENT", copy[at].to_string()),
         ];
         case.first_with(scenario, pages, call, &cut);
+        case.cut_at(&events, copy[at]);
         let label = format!(
             "ahead of write {} of {} of the copy behind the failed put",
             at + 1,
@@ -733,3 +761,59 @@ scenario!(
     "c1:p201",
     Call,
 );
+
+fn traced_copy(scenario: Scenario) -> (usize, String, Vec<usize>) {
+    let call = log_sync(scenario);
+    let probe = Case::new(scenario.store);
+    probe.first(scenario, Pages::Synced, call);
+    probe.second(None);
+    let events = probe.text("shadow/events.log");
+    let writes = events
+        .lines()
+        .filter_map(|line| match fields(line).as_slice() {
+            [_, number, "pwrite", _, _, _, step, _] if step.starts_with("second: ") => {
+                number.parse().ok()
+            }
+            _ => None,
+        });
+    let writes = writes.collect();
+    (call, events, writes)
+}
+
+const CUT_SCENARIO: Scenario = Scenario {
+    store: "records",
+    put: "r1",
+    span: Span::Call,
+};
+
+#[test]
+fn a_reading_of_a_cut_names_the_event_its_run_ended_at() {
+    let (call, events, writes) = traced_copy(CUT_SCENARIO);
+    let event = *writes.first().expect("the second process writes a file");
+    let case = Case::new(CUT_SCENARIO.store);
+    case.first(CUT_SCENARIO, Pages::Synced, call);
+    case.second(Some(event));
+    case.cut_at(&events, event);
+}
+
+#[test]
+#[should_panic(expected = "no cut record matches event 1000000")]
+fn a_cut_at_an_event_the_run_never_reaches_is_no_reading() {
+    let (call, events, _) = traced_copy(CUT_SCENARIO);
+    let case = Case::new(CUT_SCENARIO.store);
+    case.first(CUT_SCENARIO, Pages::Synced, call);
+    case.second(Some(1_000_000));
+    case.cut_at(&events, 1_000_000);
+}
+
+#[test]
+#[should_panic(expected = "no cut record matches event")]
+fn a_cut_record_at_another_event_is_no_reading() {
+    let (call, events, writes) = traced_copy(CUT_SCENARIO);
+    let event = *writes.first().expect("the second process writes a file");
+    let case = Case::new(CUT_SCENARIO.store);
+    case.first(CUT_SCENARIO, Pages::Synced, call);
+    case.second(Some(event));
+    let moved = events.replace("\tpwrite\t", "\tpwrite64\t");
+    case.cut_at(&moved, event);
+}

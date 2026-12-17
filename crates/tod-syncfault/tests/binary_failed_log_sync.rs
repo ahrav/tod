@@ -349,12 +349,24 @@ fn faulted(scenario: Scenario, pages: Pages, call: usize) -> (Case, Ran, String)
 
 /// The promise behind the next command, which ran to its end or ended ahead of event `cut`. The root's
 /// own `tod status` runs behind the image, so the image holds what the next command left.
-fn reading(case: &Case, next: &str, label: String, cut: Option<usize>) -> Reading {
+fn reading(case: &Case, next: &str, label: String, cut: Option<(usize, String)>) -> Reading {
     let mut settings = vec![("SYNCFAULT_EVENTS", "1".to_owned())];
-    if let Some(event) = cut {
+    if let Some((event, _)) = &cut {
         settings.push(("SYNCFAULT_CUT_EVENT", event.to_string()));
     }
     let ran = case.tod(next, &case.root(), Some(&settings));
+    if let Some((event, traced)) = &cut {
+        let record = cut_record(&case.text("shadow/events.log"), *event, true);
+        if record.as_ref() != Some(traced) {
+            let broken = format!(
+                "no cut record matches event {event}: the run was cut at {record:?}, the traced event is {traced:?}"
+            );
+            return Reading {
+                label,
+                broken: Some(broken),
+            };
+        }
+    }
     if cut.is_none() && ran.code != 0 {
         let broken = format!("the next tod {next} ended with {}: {}", ran.code, ran.err);
         return Reading {
@@ -429,8 +441,25 @@ fn reading(case: &Case, next: &str, label: String, cut: Option<usize>) -> Readin
     Reading { label, broken }
 }
 
-/// The events of the next command that write a store's main file, from the second such write on.
-fn copy_writes(scenario: Scenario, pages: Pages, call: usize) -> Vec<usize> {
+/// `cut_record` returns the kind, offset, length, and main-file flag for `event`.
+/// With `cut` set, the event must carry the mark `CUT`.
+fn cut_record(log: &str, event: usize, cut: bool) -> Option<String> {
+    log.lines().find_map(|line| match fields(line).as_slice() {
+        [_, number, kind, name, at, count, _, mark]
+            if number.parse() == Ok(event) && (!cut || *mark == "CUT") =>
+        {
+            Some(format!(
+                "{kind} main={} at {at} len {count}",
+                name.ends_with(".db")
+            ))
+        }
+        _ => None,
+    })
+}
+
+/// `copy_writes` pairs each event number with its record for main-file writes after the first in the
+/// probe's `scenario.next` command.
+fn copy_writes(scenario: Scenario, pages: Pages, call: usize) -> Vec<(usize, String)> {
     let (probe, _, _) = faulted(scenario, pages, call);
     let settings = [("SYNCFAULT_EVENTS", "1".to_owned())];
     probe.tod(scenario.next, &probe.root(), Some(&settings));
@@ -445,7 +474,9 @@ fn copy_writes(scenario: Scenario, pages: Pages, call: usize) -> Vec<usize> {
             }
             _ => None,
         });
-    writes.skip(1).collect()
+    let writes = writes.skip(1);
+    let traced = writes.filter_map(|event| Some((event, cut_record(&events, event, false)?)));
+    traced.collect()
 }
 
 /// One reading for each log sync of the scenario's command, and for `Image::Inside` one for each cut.

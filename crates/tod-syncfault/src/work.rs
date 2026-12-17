@@ -309,14 +309,14 @@ impl Store for Records {
     }
 
     fn present(&self, id: &str, detail: &str) -> bool {
+        let held = |record: Record, least: u64| {
+            let found = self.0.get(&record.key());
+            matches!(found, Ok(Some(held)) if held.version() >= least && *held.record() == record)
+        };
         if id.starts_with('m') {
-            return (0..64).all(|at| {
-                let key = subject(number(id) * 1_000_000 + at).key();
-                matches!(self.0.get(&key), Ok(Some(_)))
-            });
+            return (0..64).all(|at| held(subject(number(id) * 1_000_000 + at), 0));
         }
-        let least: u64 = detail.parse().unwrap_or(0);
-        matches!(self.0.get(&subject(number(id)).key()), Ok(Some(held)) if held.version() >= least)
+        held(subject(number(id)), detail.parse().unwrap_or(0))
     }
 
     fn script(phase: &str) -> Vec<Op> {
@@ -633,6 +633,14 @@ fn source() -> SourceId {
     SourceId::new("feed").expect("a valid source")
 }
 
+/// `arrival` builds the delivery that the spool workload appends for `id`.
+fn arrival(id: &str) -> Arrival {
+    let key = DeliveryKey::new(id).expect("a valid key");
+    let kind = EventKind::new("note").expect("a valid kind");
+    let len = if id.starts_with('b') { 300_000 } else { 200 };
+    Arrival::new(key, kind, Vec::new(), vec![number(id) as u8; len])
+}
+
 impl Spool {
     fn held(spool: IntakeSpool) -> (Self, String) {
         let positions = Mutex::new(BTreeMap::new());
@@ -672,10 +680,7 @@ impl Store for Spool {
                 .map(|()| through.to_string())
                 .map_err(|error| format!("{error:?}"));
         }
-        let key = DeliveryKey::new(id).expect("a valid key");
-        let kind = EventKind::new("note").expect("a valid kind");
-        let len = if id.starts_with('b') { 300_000 } else { 200 };
-        let arrival = Arrival::new(key, kind, Vec::new(), vec![number(id) as u8; len]);
+        let arrival = arrival(id);
         let at = self
             .spool
             .append(&source(), &arrival)
@@ -702,7 +707,7 @@ impl Store for Spool {
         let found = at
             .checked_sub(first)
             .and_then(|index| arrivals.get(usize::try_from(index).ok()?));
-        found.is_some_and(|arrival| arrival.key().as_str() == id)
+        found.is_some_and(|held| *held == arrival(id))
     }
 
     fn script(phase: &str) -> Vec<Op> {

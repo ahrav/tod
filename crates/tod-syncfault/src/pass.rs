@@ -140,9 +140,7 @@ impl Held {
                 put.map(|_| ()).map_err(|error| format!("{error:?}"))
             }
             Self::Spool(store) => {
-                let kind = EventKind::new("note").expect("a valid kind");
-                let arrival = Arrival::new(delivery(n), kind, Vec::new(), payload(n));
-                let put = store.append(&feed(), &arrival);
+                let put = store.append(&feed(), &arrival(n));
                 put.map(|_| ()).map_err(|error| format!("{error:?}"))
             }
         }
@@ -151,7 +149,8 @@ impl Held {
     fn present(&self, n: u64) -> bool {
         match self {
             Self::Records(store) => {
-                matches!(store.get(&subject(u128::from(n) + 1).key()), Ok(Some(_)))
+                let record = subject(u128::from(n) + 1);
+                matches!(store.get(&record.key()), Ok(Some(held)) if *held.record() == record)
             }
             Self::Blobs(store) => {
                 let bytes = payload(n);
@@ -159,12 +158,17 @@ impl Held {
                 matches!(found, Ok(Some(stored)) if stored == bytes)
             }
             Self::Spool(store) => {
-                let key = delivery(n);
+                let expected = arrival(n);
                 let read = store.read(&feed(), Position::START, usize::MAX);
-                read.is_ok_and(|batch| batch.arrivals().iter().any(|held| *held.key() == key))
+                read.is_ok_and(|batch| batch.arrivals().contains(&expected))
             }
         }
     }
+}
+
+fn arrival(n: u64) -> Arrival {
+    let kind = EventKind::new("note").expect("a valid kind");
+    Arrival::new(delivery(n), kind, Vec::new(), payload(n))
 }
 
 fn feed() -> SourceId {
