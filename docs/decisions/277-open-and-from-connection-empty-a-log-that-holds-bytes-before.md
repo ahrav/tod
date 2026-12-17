@@ -396,6 +396,12 @@ same way.
    of that kind leaves no store that the next call opens; it is repaired with the engine's tools, as `open`'s rule
    on a cut page has it. The base's close checkpoint and automatic checkpoint run the same engine write under the
    same limit.
+11. **A log longer than the store's frames allow.** A sparse log whose length passes 2^32 frames wraps the engine's
+   frame count at its recovery: the landed build then loses the log's committed frames at its close, and this
+   ticket's step loses them at the open. No writer of this store makes such a log, since the frame bound stands
+   below 2^28 frames (`docs/decisions/67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md`). A later
+   ticket of the stores, on what the record store admits of a standing file, refuses a log longer than the frame
+   bound allows ahead of the engine's first read.
 
 ## Wrong builds that no case can tell from this one
 
