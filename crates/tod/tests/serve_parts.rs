@@ -2591,7 +2591,19 @@ mod the_host_reads {
         assert_eq!(answer.as_deref(), Some("xfs"), "no UTF-8 on another line");
         let damaged = b"29 1 259:1 / /srv/tod rw - x\xfffs /dev/x rw";
         let answer = mount_type(damaged, dev(259, 1));
-        assert_ne!(answer.as_deref(), Some("xfs"), "a type of no UTF-8");
+        assert_eq!(answer, None, "a type of no UTF-8");
+        let mut two = damaged.to_vec();
+        two.extend_from_slice(b"\n29 1 259:1 / /srv/tod rw - x\xfefs /dev/x rw");
+        assert_eq!(mount_type(&two, dev(259, 1)), None, "two types of no UTF-8");
+        let named = b"29 1 259:1 / /srv/\xff rw - xfs /dev/\xfe rw";
+        let answer = mount_type(named, dev(259, 1));
+        assert_eq!(answer.as_deref(), Some("xfs"), "a path of no UTF-8");
+        let bare = line("259:1", " - ");
+        assert_eq!(
+            mount_type(bare.as_bytes(), dev(259, 1)),
+            None,
+            "no type alone"
+        );
         let wide = line("4100:70000", " - xfs /dev/wide rw");
         assert_eq!(
             mount_type(wide.as_bytes(), dev(4100, 70_000)).as_deref(),
@@ -2642,9 +2654,17 @@ mod the_host_reads {
         assert!(mask.is_some(), "the mask reads");
         let proc = Path::new("/proc");
         assert_eq!((system.file_system)(proc).as_deref(), Some("proc"));
+        let spelled = (system.file_system)(Path::new("/proc/"));
+        assert_eq!(spelled.as_deref(), Some("proc"), "a trailing separator");
+        for other in ["/proc/self", "/proc/self/status"] {
+            assert_eq!((system.file_system)(Path::new(other)), None, "{other}");
+        }
         let link = case.dir().join("link");
         symlink(proc, &link).expect("a link to a directory");
-        assert_eq!((system.file_system)(&link), None, "a link to a directory");
+        for spelled in [link.clone(), link.join(""), link.join(".")] {
+            let answer = (system.file_system)(&spelled);
+            assert_eq!(answer, None, "{}", spelled.display());
+        }
         fs::remove_file(&link).expect("the link is removed");
         let dir = fs::File::open(case.dir()).expect("the scratch directory opens");
         (system.sync)(&dir).expect("a directory syncs");
@@ -2675,7 +2695,8 @@ mod the_host_reads {
                 .output()
                 .expect("the child runs");
             let out = String::from_utf8_lossy(&child.stdout);
-            assert!(child.status.success(), "{mask:o}: {out}");
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{mask:o}: {out} {err}");
             let line = format!("{MASKED} Some({mask})\n");
             assert!(out.contains(&line), "{mask:o}: {out}");
         }
@@ -2773,7 +2794,7 @@ mod the_file_system_at_the_set_up {
         (set_up, ASKS.take())
     }
 
-    fn dirs(case: &Case) -> [PathBuf; 4] {
+    pub(super) fn dirs(case: &Case) -> [PathBuf; 4] {
         let data = case.data();
         [
             data.clone(),
@@ -2825,11 +2846,14 @@ mod the_file_system_at_the_set_up {
             Reason::Spool,
         ];
         for (at, (dir, reason)) in dirs.iter().zip(reasons).enumerate() {
-            let (refused, asks) = answering(&case, dir, Some("ext4"));
+            let watched = || answering(&case, dir, Some("ext4"));
+            let ((refused, asks), used) = uses(&case, &dirs, watched);
             assert_eq!(refused, Some(reason), "{}", dir.display());
             assert_eq!(asks, unheld(&dirs[..=at]), "{}", dir.display());
-            let (opened, asks) = set_up_asked(&case);
+            assert_eq!(used, Vec::new(), "{}: no adapter opens", dir.display());
+            let ((opened, asks), used) = uses(&case, &dirs, || set_up_asked(&case));
             let opened = opened.expect("the control opens");
+            assert!(!used.is_empty(), "the control: the watch sees the opens");
             assert!(
                 sv_05_setup_acts_by_what_it_finds::under(&case.tod()) > 0,
                 "the opened parts hold descriptors"
@@ -2837,8 +2861,11 @@ mod the_file_system_at_the_set_up {
             drop(opened);
             assert_eq!(asks, unheld(&dirs), "a later start asks four times");
         }
-        let (refused, _) = answering(&case, &case.data(), None);
+        let watched = || answering(&case, &case.data(), None);
+        let ((refused, asks), used) = uses(&case, &dirs, watched);
         assert_eq!(refused, Some(Reason::Stores), "an unreadable type for data");
+        assert_eq!(asks, unheld(&dirs[..1]), "an unreadable type for data");
+        assert_eq!(used, Vec::new(), "an unreadable type: no adapter opens");
         case.finish(&[], &[]);
     }
 }
@@ -2904,7 +2931,15 @@ mod the_compartment_files_at_the_reopen {
         fs::hard_link(&registered, &private).expect("a builder's private name");
         let named = (identity(&registered), identity(&private));
         assert_eq!(named.0, named.1, "one file under two names");
-        drop(set_up(&case, &no_stops()).expect("a second name is not read"));
+        let opened = set_up(&case, &no_stops()).expect("a second name is not read");
+        let compartment = CompartmentId::of(case.scope());
+        let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
+        assert_eq!(
+            empty.ok().flatten(),
+            Some(Vec::new()),
+            "the compartment reads"
+        );
+        drop(opened);
         assert_eq!(
             (identity(&registered), identity(&private)),
             named,
@@ -2980,13 +3015,7 @@ mod the_set_ups_syncs {
         let (opened, seen) = logged_set_up(&case);
         let data = case.data();
         let stop = Seen::Stop;
-        let asks = [
-            data.clone(),
-            data.join("records"),
-            data.join("blobs"),
-            data.join("spool"),
-        ]
-        .map(Seen::Asked);
+        let asks = the_file_system_at_the_set_up::dirs(&case).map(Seen::Asked);
         let expected = [
             Seen::Asked(case.tod()),
             stop("staging"),

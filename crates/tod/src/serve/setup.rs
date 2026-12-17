@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn a_compartment_file_of_another_owner_is_refused_and_the_marker_is_not_read() {
+    fn a_compartment_file_of_another_owner_is_refused_and_the_marker_is_not_judged() {
         let binary = std::env::current_exe().expect("the test binary");
         let root = binary.parent().expect("the test binary's directory");
         let case = Scratch::new(root, "setup-compartments").expect("a new scratch directory");

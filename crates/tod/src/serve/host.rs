@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const XFS: &str = "xfs";
 
@@ -23,9 +23,11 @@ impl HostFns {
     }
 }
 
-/// `file_system` requires `dir` itself to be a directory. A symbolic link to a directory yields `None`.
+/// `file_system` answers the file system type that `mount_type` finds for the directory's device in
+/// `/proc/self/mountinfo`. It requires `dir` itself to be a directory. A symbolic link to a directory yields `None`.
 #[must_use]
 pub fn file_system(dir: &Path) -> Option<String> {
+    let dir: PathBuf = dir.components().collect();
     let found = fs::symlink_metadata(dir)
         .ok()
         .filter(fs::Metadata::is_dir)?;
@@ -34,26 +36,33 @@ pub fn file_system(dir: &Path) -> Option<String> {
 }
 
 /// `mount_type` returns `Some(type)` only when at least one line of `table` matches `dev` and every matching
-/// line supplies the same nonempty file system type.
+/// line supplies the same byte sequence for the file system type and that sequence forms a nonempty UTF-8 string.
 #[must_use]
 pub fn mount_type(table: &[u8], dev: u64) -> Option<String> {
-    let table = String::from_utf8_lossy(table);
     let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
     let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
     let device = format!("{major}:{minor}");
     let mut found = None;
-    for line in table.lines() {
-        if line.split(' ').nth(2) != Some(device.as_str()) {
+    for line in lines(table) {
+        if line.split(|byte| *byte == b' ').nth(2) != Some(device.as_bytes()) {
             continue;
         }
-        let (_, behind) = line.split_once(" - ")?;
-        let kind = behind.split(' ').next().filter(|kind| !kind.is_empty())?;
+        let at = line.windows(3).position(|window| window == b" - ")?;
+        let behind = line[at + 3..].split(|byte| *byte == b' ').next();
+        let kind = behind.filter(|kind| !kind.is_empty())?;
         if found.is_some_and(|found| found != kind) {
             return None;
         }
         found = Some(kind);
     }
-    found.map(str::to_owned)
+    found
+        .and_then(|kind| std::str::from_utf8(kind).ok())
+        .map(str::to_owned)
+}
+
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
 }
 
 #[must_use]
@@ -65,11 +74,8 @@ pub fn umask() -> Option<u32> {
 /// fit in a `u32`.
 #[must_use]
 pub fn mask(status: &[u8]) -> Option<u32> {
-    let status = String::from_utf8_lossy(status);
-    let value = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Umask:"))?
-        .trim();
+    let value = lines(status).find_map(|line| line.strip_prefix(b"Umask:"))?;
+    let value = std::str::from_utf8(value).ok()?.trim();
     let octal = value.bytes().all(|digit| matches!(digit, b'0'..=b'7'));
     octal.then(|| u32::from_str_radix(value, 8).ok()).flatten()
 }

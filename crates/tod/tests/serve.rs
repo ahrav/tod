@@ -598,7 +598,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         support::listing(&tod)
     }
 
-    fn names(listing: &[(String, u64)]) -> Vec<&str> {
+    pub(super) fn names(listing: &[(String, u64)]) -> Vec<&str> {
         listing.iter().map(|(name, _)| name.as_str()).collect()
     }
 
@@ -3674,6 +3674,7 @@ mod the_set_ups_syncs_at_the_entry {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
     use tod::serve::layout::{HEALTH, SINK, SPOOL};
 
     type Identity = (u64, u64);
@@ -3681,6 +3682,12 @@ mod the_set_ups_syncs_at_the_entry {
     thread_local! {
         static CALLS: RefCell<Vec<Identity>> = const { RefCell::new(Vec::new()) };
         static FAIL_AT: Cell<usize> = const { Cell::new(0) };
+        static ASKS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn asked(dir: &Path) -> Option<String> {
+        ASKS.with_borrow_mut(|asks| asks.push(dir.to_path_buf()));
+        Some(tod::serve::host::XFS.to_owned())
     }
 
     fn failing(file: &std::fs::File) -> std::io::Result<()> {
@@ -3698,9 +3705,11 @@ mod the_set_ups_syncs_at_the_entry {
     fn start_failing(case: &Case, at: usize) -> (u8, Vec<Identity>) {
         FAIL_AT.set(at);
         CALLS.with_borrow_mut(Vec::clear);
+        ASKS.with_borrow_mut(Vec::clear);
         let clock = StoreClock::at(START);
         let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
         host.fns.sync = failing;
+        host.fns.file_system = asked;
         let status = tod::serve::entry(support::line(), case.root(), host);
         (status, CALLS.take())
     }
@@ -3711,24 +3720,24 @@ mod the_set_ups_syncs_at_the_entry {
     }
 
     fn names(dir: &Path) -> Vec<String> {
-        support::listing(dir)
+        let listing = support::listing(dir);
+        sv_05_setup_acts_by_what_it_finds::names(&listing)
             .into_iter()
-            .map(|(name, _)| name)
+            .map(str::to_owned)
             .collect()
     }
 
-    fn tree(dir: &Path) -> Vec<(std::path::PathBuf, Identity)> {
-        let mut tree = vec![(dir.to_path_buf(), identity(dir))];
-        let mut at = 0;
-        while let Some((path, _)) = tree.get(at).cloned() {
-            at += 1;
-            if std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir()) {
+    fn tree(dir: &Path) -> Vec<(PathBuf, Identity)> {
+        let mut tree = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let found = std::fs::symlink_metadata(&path).expect("the name reads");
+            if found.is_dir() {
                 for entry in std::fs::read_dir(&path).expect("a listing") {
-                    let path = entry.expect("an entry").path();
-                    let named = identity(&path);
-                    tree.push((path, named));
+                    pending.push(entry.expect("an entry").path());
                 }
             }
+            tree.push((path, (found.dev(), found.ino())));
         }
         tree.sort();
         tree
@@ -3790,6 +3799,8 @@ mod the_set_ups_syncs_at_the_entry {
             handed.map(|path| identity(&path)),
             "the failed call is the last"
         );
+        let asked = ASKS.take();
+        assert_eq!(asked, [layout.tod()], "no ask behind the failed sync");
         assert_eq!(start(&case), 0, "the next start");
         assert_eq!(support::status(&layout).0, "healthy");
         let before = tree(layout.data());
@@ -3804,6 +3815,11 @@ mod the_set_ups_syncs_at_the_entry {
             calls,
             [identity(layout.tod())],
             "the failed call is the last"
+        );
+        assert_eq!(
+            ASKS.take(),
+            Vec::<PathBuf>::new(),
+            "no ask on a standing root"
         );
         assert_eq!(
             tree(layout.data()),

@@ -50,13 +50,16 @@ repository's side assumes of the deployment. The reason is `stores`, and
 `spool` for `spool/`. The ground of the condition: a fault run outside this repository failed one sync of a
 store's main file inside a checkpoint and then remounted, and acknowledged items were lost on ext4 and none on
 XFS; the stores' entry on a checkpoint's lost write, `67-a-checkpoint-s-lost-write-can-lose-accepted-deliveries.md`,
-is the home of that loss. The type is read at a start alone, so a file system mounted over a store directory
-under a running service is found at the next start. A start whose root stands outside the process's root
-directory finds no line and is refused; a start that reads the table while a mount changes can find no line, and
-is then refused once. A file system mounted over a judged directory behind its read is found at the next start,
-and the deployment keeps the stores' mounts as they stand through a start, which is one more row of what the
-repository's side assumes of the deployment. The table and the status file are read as bytes with each sequence
-that is invalid UTF-8 replaced, so the bytes of another device's line leave the answer as it reads. A file system
+is the home of that loss. The type is read at a start alone, so a file system mounted over `data`, `records/`,
+`blobs/` or `spool/` under a running service is found at the next start, whose reopen reads the type of each of
+the four. A start whose root stands outside the process's root directory is refused where no line of the table
+names its device, and a line that names the device answers that device's type; a start that reads the table
+while a mount changes can find no line, and is then refused once. A file system mounted over a judged directory
+behind its read is found at the next start, and the deployment keeps the stores' mounts as they stand from
+before the first read through the start, which is one more row of what the repository's side assumes of the
+deployment. The table and the status file are read as bytes, and the parses decode the type and the mask's value
+alone: the bytes of another device's line, of a line's path or of the process's name leave the answer as it
+reads, and a type or a value that is invalid UTF-8 answers that it cannot be read. A file system
 whose files' device is not the device of its mount table's line reads as unreadable and is refused.
 
 `tod::serve::host::umask` reads the process's file mode creation mask from the `Umask:` line of
@@ -75,7 +78,8 @@ a read of the mount table and of the status file needs none.
 digits and then `.db`, and stands beside `FsBlobStore::path`, which shares its ending. On every reopen the set-up
 lists `data/blobs` and reads each entry that bears such a name, with no link followed: one that is no regular
 file, and one that is owned by another user than the run's, end the start with `stores`, and so does a listing
-that fails. The check reads no mode and counts no names, and `private` of the set-up keeps its body and its
+that fails. The check reads the metadata of the names that `is_compartment_file` takes, and no case reads which
+names reach that read. The check reads no mode and counts no names, and `private` of the set-up keeps its body and its
 callers. A mode bit for a group or for others on a compartment's file is refused by the adapter at its lazy open,
 as before. Every other entry of `blobs/`, the marker, an engine file beside a compartment's file and any other
 name, is the adapter's to judge. A compartment's file that the service's own puts build behind the start is read
