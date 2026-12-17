@@ -3631,7 +3631,6 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     use tod_blob_fs::{Durability, FsBlobStore};
     use tod_core::port_error::PortError;
     use tod_core::ports::blob_store::BlobStore;
-    use tod_core::ports::intake::COMMIT_BOUND;
     use tod_core::ports::runner::Runner;
     use tod_core::ports::wiring::Ports;
     use tod_core::records::{CompartmentId, ContentHash, DeliveryId};
@@ -3674,9 +3673,7 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     }
 
     fn chunk(name: &str) -> Vec<String> {
-        (0..COMMIT_BOUND)
-            .map(|nth| format!("{name}-{nth}"))
-            .collect()
+        (0..30).map(|nth| format!("{name}-{nth}")).collect()
     }
 
     fn commits_in_one_step(
@@ -3723,13 +3720,13 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
         );
         assert_eq!(
             commits_in_one_step(&layout, control, runner, &through_default, &commits),
-            COMMIT_BOUND,
+            30,
             "one commit a payload through the port's default batch"
         );
         drop(wired);
         let stores = tod::stores::open_on(layout.data(), clock.host()).expect("the stores open");
         let events = support::events(&stores.records);
-        assert_eq!(events.len(), 2 * COMMIT_BOUND, "{events:?}");
+        assert_eq!(events.len(), 60, "{events:?}");
         let mut hashes = BTreeSet::new();
         for id in through_wiring.iter().chain(&through_default) {
             let arrival = support::arrival(id);
