@@ -1012,11 +1012,17 @@ mod sv_16_the_peer_asks_twice {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();
         super::sv_02_args_refused_line::sources(&src, &mut found);
-        let named = |names: &[&str]| {
+        let under = |path: &str| {
+            let path = Path::new(path)
+                .strip_prefix(&src)
+                .expect("a file under src");
+            path.to_str().expect("a UTF-8 path").to_owned()
+        };
+        let named = |found: &[(String, String)], names: &[&str]| {
             let mut files: Vec<String> = found
                 .iter()
                 .filter(|(_, text)| names.iter().any(|name| text.contains(name)))
-                .map(|(path, _)| path.rsplit('/').next().unwrap_or(path).to_owned())
+                .map(|(path, _)| under(path))
                 .collect();
             files.sort();
             files
@@ -1026,12 +1032,12 @@ mod sv_16_the_peer_asks_twice {
             "cli.rs",
             "load.rs",
             "burst.rs",
-            "disk.rs",
+            "recovery/disk.rs",
             "footprint.rs",
-            "run.rs",
+            "serve/run.rs",
         ];
         for file in on_the_path {
-            assert!(found.iter().any(|(path, _)| path.ends_with(file)), "{file}");
+            assert!(found.iter().any(|(path, _)| under(path) == file), "{file}");
         }
         let items = [
             "tod_runner_child",
@@ -1040,8 +1046,16 @@ mod sv_16_the_peer_asks_twice {
             "runner-child",
             "runner_child",
         ];
-        assert_eq!(named(&items), ["descriptors.rs"]);
-        assert_eq!(named(&["descriptors::", "mod descriptors"]), ["lib.rs"]);
+        let module = ["descriptors::", "mod descriptors"];
+        assert_eq!(named(&found, &items), ["descriptors.rs"]);
+        assert_eq!(named(&found, &module), ["lib.rs"]);
+        let at = |file: &str| src.join(file).display().to_string();
+        let moved = [
+            (at("serve/descriptors.rs"), "ChildRunner".to_owned()),
+            (at("serve/lib.rs"), "mod descriptors;".to_owned()),
+        ];
+        assert_eq!(named(&moved, &items), ["serve/descriptors.rs"]);
+        assert_eq!(named(&moved, &module), ["serve/lib.rs"]);
     }
 
     #[test]
@@ -1380,6 +1394,11 @@ mod sv_19_the_step_reads_the_pause_first {
         };
         let planted = "w.pass(/* c */); Worker::pass(&mut w); let f = Worker::take_in; x::passed(); x::take_in_all();";
         assert_eq!((named(planted, "pass"), named(planted, "take_in")), (2, 1));
+        let called = |text: &str, name: &str| text.matches(&format!(".{name}()")).count();
+        assert_eq!(
+            (called(planted, "pass"), called(planted, "take_in")),
+            (0, 0)
+        );
         for name in ["pass", "take_in"] {
             let sites: Vec<&str> = found
                 .iter()
@@ -1387,6 +1406,16 @@ mod sv_19_the_step_reads_the_pause_first {
                 .collect();
             assert_eq!(sites.len(), 1, "{name}: {sites:?}");
             assert!(sites[0].ends_with("serve/run.rs"), "{name}: {sites:?}");
+            let calls: Vec<&str> = found
+                .iter()
+                .flat_map(|(path, text)| (0..called(text, name)).map(move |_| path.as_str()))
+                .collect();
+            assert_eq!(
+                calls.len(),
+                1,
+                "the one site of {name} is its call: {calls:?}"
+            );
+            assert!(calls[0].ends_with("serve/run.rs"), "{name}: {calls:?}");
         }
         for path in ["::pass(", "::take_in("] {
             let named: Vec<&str> = found
