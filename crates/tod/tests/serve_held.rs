@@ -29,11 +29,12 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::clock::Clock;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::entropy::Entropy;
-use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{
-    CancelRule, CorrelationId, DestinationId, EffectKind, Event, EventId, EventStatus, Operation,
-    OperationId, OperationState, Receipt, Task, TaskId, TaskState, Timestamp, Trigger, WorkerId,
+    Authority, CancelRule, CorrelationId, DestinationId, EffectKind, Event, EventId, EventStatus,
+    Key, Operation, OperationId, OperationState, Receipt, Task, TaskId, TaskState, Timestamp,
+    Trigger, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
@@ -143,6 +144,8 @@ enum Then {
     Again,
     Finish,
     Park,
+    ParkOrFinish,
+    StepOrFinish,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +168,7 @@ struct Peer {
     replied: bool,
     stepping: bool,
     parks: u64,
+    sent: bool,
 }
 
 impl Peer {
@@ -180,16 +184,27 @@ impl Peer {
         PeerMove::Ask(RunRequest::CommitStep(step))
     }
 
+    /// `ParkOrFinish` and `StepOrFinish` select `Finish` when `RunReply::Effect` reports
+    /// `OperationState::Confirmed`.
+    fn chosen(&self) -> Then {
+        let finishes = matches!(self.then, Then::ParkOrFinish | Then::StepOrFinish);
+        if finishes && self.sent {
+            Then::Finish
+        } else {
+            self.then
+        }
+    }
+
     fn after(&mut self) -> PeerMove {
         if std::mem::replace(&mut self.replied, true) {
             return PeerMove::Exit;
         }
         (self.answered)();
-        match self.then {
-            Then::Exit | Then::Stepped => PeerMove::Exit,
+        match self.chosen() {
+            Then::Exit | Then::Stepped | Then::StepOrFinish => PeerMove::Exit,
             Then::Again => PeerMove::Ask(RunRequest::RequestEffect(effect())),
             Then::Finish => self.step(Vec::new(), StepEnd::Finish),
-            Then::Park => {
+            Then::Park | Then::ParkOrFinish => {
                 let at = Timestamp::from_millis(START);
                 let salt = 7 + self.parks;
                 let id = CorrelationId::mint(at, u128::from(salt)).expect("a wait's id");
@@ -216,7 +231,9 @@ impl ScriptedPeer for Peer {
                 if !states.is_empty() && states.iter().all(confirmed) {
                     self.replied = true;
                     self.step(Vec::new(), StepEnd::Finish)
-                } else if self.then == Then::Stepped && !self.handled.is_empty() {
+                } else if matches!(self.then, Then::Stepped | Then::StepOrFinish)
+                    && !self.handled.is_empty()
+                {
                     self.stepping = true;
                     let (handled, effects) = (self.handled.clone(), vec![effect()]);
                     let step = Step::new(handled, Vec::new(), effects, StepEnd::Continue);
@@ -227,6 +244,7 @@ impl ScriptedPeer for Peer {
             }
             Some(RunReply::Effect(_, state)) => {
                 self.say(Said::Effect(*state));
+                self.sent = *state == OperationState::Confirmed;
                 self.after()
             }
             Some(RunReply::Refused(refusal)) => {
@@ -287,6 +305,9 @@ impl Plan {
 
 const SPIN: usize = 512;
 
+/// The loop's wait advances the store clock and then calls the hook with the number of waits so far.
+type Hook = Arc<dyn Fn(usize) + Send + Sync>;
+
 fn taken<T: Clone>(held: &Arc<Mutex<Vec<T>>>) -> Vec<T> {
     held.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -297,6 +318,18 @@ fn looped_over(
     opened: Opened,
     plan: &Plan,
     rounds: usize,
+) -> (Vec<Stepped>, Vec<Said>) {
+    let hook: Hook = Arc::new(|_| ());
+    looped_hooked(layout, clock, opened, plan, rounds, hook)
+}
+
+fn looped_hooked(
+    layout: &Layout,
+    clock: &StoreClock,
+    opened: Opened,
+    plan: &Plan,
+    rounds: usize,
+    hook: Hook,
 ) -> (Vec<Stepped>, Vec<Said>) {
     let fixed = Fixed::default();
     let host_clock = Arc::new(OsClock::system());
@@ -322,6 +355,7 @@ fn looped_over(
             replied: false,
             stepping: false,
             parks: runs.fetch_add(1, Ordering::SeqCst) as u64,
+            sent: false,
         })
     }));
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
@@ -348,6 +382,7 @@ fn looped_over(
         since.store(0, Ordering::SeqCst);
         waits += 1;
         clock.advance(TERM);
+        hook(waits);
         if waits >= rounds {
             Woke::Done
         } else {
@@ -1343,4 +1378,252 @@ fn a_run_that_handles_its_event_and_leaves_its_denied_effect_ends_at_the_bound()
         alerts(&found.lines, "pending"),
     );
     assert_eq!(alerts, (1, 0), "{:?}", found.lines);
+}
+
+fn put_grant(layout: &Layout, clock: &StoreClock, granted: bool) {
+    let records = support::open_records(layout, clock);
+    let key = Key::Scope(support::registered(&records));
+    let row = records.get(&key).expect("the scope reads");
+    let row = row.expect("the registered scope's row");
+    let version = row.version();
+    let Record::Scope(mut scope) = row.into_record() else {
+        panic!("a row of another kind under a scope key");
+    };
+    let reads = Authority::empty().with_read(scope.compartment);
+    scope.authority = if granted {
+        reads.with_publish(destination())
+    } else {
+        reads
+    };
+    let put = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+    records.commit(put).expect("the scope's put commits");
+}
+
+struct Granted {
+    count: Passes,
+    claims: Vec<usize>,
+    said: Vec<Said>,
+    held: Held,
+    lines: Vec<String>,
+    sent: Option<usize>,
+}
+
+impl Granted {
+    fn answered(&self, said: &Said) -> usize {
+        self.said.iter().filter(|found| *found == said).count()
+    }
+
+    fn task(&self) -> &Task {
+        &self.held.tasks[0]
+    }
+
+    fn operations(&self) -> Vec<(OperationState, Option<String>)> {
+        let receipt = |row: &Operation| row.receipt.as_ref().map(|found| found.as_str().to_owned());
+        let rows = self.held.operations.iter();
+        rows.map(|row| (row.state, receipt(row))).collect()
+    }
+
+    fn alerts(&self) -> (usize, usize) {
+        (
+            alerts(&self.lines, "restarts"),
+            alerts(&self.lines, "pending"),
+        )
+    }
+}
+
+/// The hook samples the sink before applying grants for wait `n`, so `sent` records `n - 1` when the hook
+/// first observes bytes in the sink.
+fn granted_over(
+    case: &Case,
+    clock: &StoreClock,
+    then: Then,
+    rounds: usize,
+    grants: &[(usize, bool)],
+) -> Granted {
+    let wired = support::wired(case, clock);
+    let plan = Plan::of(Bend::Straight, then);
+    let first: Arc<Mutex<Option<usize>>> = Arc::default();
+    let (layout, at, seen) = (case.layout(), clock.clone(), Arc::clone(&first));
+    let (sink, puts) = (layout.data().join(SINK), grants.to_vec());
+    let hook: Hook = Arc::new(move |waits| {
+        let filled = std::fs::metadata(&sink).is_ok_and(|file| file.len() > 0);
+        let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if filled && seen.is_none() {
+            *seen = Some(waits - 1);
+        }
+        for (_, granted) in puts.iter().filter(|(wait, _)| *wait == waits) {
+            put_grant(&layout, &at, *granted);
+        }
+    });
+    let (steps, said) = looped_hooked(&case.layout(), clock, wired.opened, &plan, rounds, hook);
+    let sent = *first.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = Granted {
+        count: passes(&steps),
+        claims: claim_waits(&steps),
+        said,
+        held: Held::read(case, clock),
+        lines: status(case, clock),
+        sent,
+    };
+    let task = found.task();
+    eprintln!(
+        "held: granted: the run program {then:?}, the scope's row put at (wait, granted) {grants:?}: behind \
+         {rounds} lease terms: claims behind waits {:?}, started {}, parked {}, finished {}, ended with no \
+         step {}; runs answered Denied {}, Effect(Confirmed) {}, Stepped {}; first bytes in the sink behind \
+         wait {:?}, the sink {} lines; operations {:?}; the task {:?} with the count {}, exposed {}, \
+         read_private {}; events handled {}; status alerts: restarts {}, pending {}; {:?}",
+        found.claims,
+        found.count.started,
+        found.count.parked,
+        found.count.finished,
+        found.count.gone,
+        found.answered(&Said::Refused("Denied".to_owned())),
+        found.answered(&Said::Effect(OperationState::Confirmed)),
+        found.answered(&Said::Stepped),
+        found.sent,
+        found.held.lines(),
+        found.operations(),
+        task.state,
+        task.grants_since_step,
+        task.exposed,
+        task.read_private,
+        found.held.handled(),
+        found.alerts().0,
+        found.alerts().1,
+        found.lines,
+    );
+    found
+}
+
+fn granted_as_wired(name: &str, then: Then, rounds: usize, grants: &[(usize, bool)]) -> Granted {
+    let (case, clock) = wired_root(name);
+    let found = granted_over(&case, &clock, then, rounds, grants);
+    case.finish();
+    found
+}
+
+const SENT: (OperationState, Option<&str>) = (OperationState::Confirmed, Some(LINE));
+
+fn sent_once_and_done(found: &Granted, behind: usize) {
+    assert_eq!(found.sent, Some(behind), "{:?}", found.said);
+    assert_eq!(found.held.lines(), 1, "the sink's lines");
+    let operations = found.operations();
+    let stood: Vec<_> = operations
+        .iter()
+        .map(|(state, receipt)| (*state, receipt.as_deref()))
+        .collect();
+    assert_eq!(stood, [SENT], "{:?}", found.said);
+    assert_eq!(found.task().state, TaskState::Done, "{:?}", found.said);
+    let alert = |line: &&String| line.starts_with("alert ");
+    let printed = found.lines.iter().filter(alert).count();
+    assert_eq!(printed, 0, "{:?}", found.lines);
+}
+
+fn held_at_the_bound(found: &Granted) {
+    assert_eq!(found.sent, None, "{:?}", found.said);
+    assert!(found.held.sink.is_empty(), "the sink holds bytes");
+    assert_eq!(found.operations(), [(OperationState::Intended, None)]);
+    let task = found.task();
+    let stood = (task.state, task.grants_since_step);
+    assert_eq!(stood, (TaskState::Running, RESTART_BOUND));
+    assert_eq!(found.alerts().0, 1, "{:?}", found.lines);
+}
+
+#[test]
+fn a_grant_ahead_of_the_bound_sends_once_and_the_refused_finish_passes() {
+    for at in [1, RESTART_BOUND as usize - 1] {
+        let name = format!("serve-held-grant-finish-{at}");
+        let found = granted_as_wired(&name, Then::Finish, 12, &[(at, true)]);
+        assert_eq!(found.claims, (0..=at).collect::<Vec<usize>>());
+        sent_once_and_done(&found, at);
+    }
+}
+
+#[test]
+fn a_grant_behind_the_bound_reaches_no_wake_of_a_task_whose_finish_was_refused() {
+    let bound = RESTART_BOUND as usize;
+    let (rounds, at) = (bound + 20, bound);
+    let name = "serve-held-grant-finish-late";
+    let found = granted_as_wired(name, Then::Finish, rounds, &[(at, true)]);
+    assert_eq!(found.claims, (0..bound).collect::<Vec<usize>>());
+    held_at_the_bound(&found);
+}
+
+#[test]
+fn a_grant_inside_a_park_sends_at_the_parks_deadline() {
+    let park = usize::try_from(PARK_TERMS).expect("a count of rounds");
+    let name = "serve-held-grant-park";
+    let found = granted_as_wired(name, Then::ParkOrFinish, park + 4, &[(3, true)]);
+    assert_eq!(found.claims, vec![0, park]);
+    sent_once_and_done(&found, park);
+}
+
+#[test]
+fn a_grant_reaches_a_continuing_run_ahead_of_the_bound_and_no_run_behind_it() {
+    let bound = RESTART_BOUND as usize;
+    for at in [3, bound] {
+        let name = format!("serve-held-grant-steps-{at}");
+        let found = granted_as_wired(&name, Then::StepOrFinish, bound + 4, &[(at, true)]);
+        assert_eq!(found.claims, (0..=at).collect::<Vec<usize>>());
+        sent_once_and_done(&found, at);
+    }
+    let (rounds, at) = (bound + 21, bound + 1);
+    let name = "serve-held-grant-steps-late";
+    let late = granted_as_wired(name, Then::StepOrFinish, rounds, &[(at, true)]);
+    assert_eq!(late.claims, (0..=bound).collect::<Vec<usize>>());
+    held_at_the_bound(&late);
+}
+
+#[test]
+fn a_grant_taken_back_ahead_of_the_wake_sends_nothing() {
+    let park = usize::try_from(PARK_TERMS).expect("a count of rounds");
+    let puts = [(3, true), (park - 1, false)];
+    let name = "serve-held-grant-back";
+    let found = granted_as_wired(name, Then::ParkOrFinish, park + 4, &puts);
+    assert_eq!(found.claims, vec![0, park]);
+    assert_eq!(found.sent, None, "{:?}", found.said);
+    assert_eq!(found.operations(), [(OperationState::Intended, None)]);
+    assert_eq!(found.task().state, TaskState::Waiting);
+}
+
+#[test]
+fn a_grant_taken_back_behind_the_send_leaves_the_operation_confirmed() {
+    let puts = [(2, true), (3, false)];
+    let found = granted_as_wired("serve-held-grant-again", Then::Again, 8, &puts);
+    assert_eq!(found.claims, vec![0, 1, 2, 3]);
+    let confirmed = Said::Effect(OperationState::Confirmed);
+    assert_eq!(found.answered(&confirmed), 2, "{:?}", found.said);
+    sent_once_and_done(&found, 2);
+}
+
+#[test]
+fn the_next_start_refuses_a_root_whose_grant_arrived_inside_a_park() {
+    let (case, clock) = wired_root("serve-held-grant-start");
+    let found = granted_over(&case, &clock, Then::ParkOrFinish, 6, &[(3, true)]);
+    assert_eq!(
+        (found.claims.as_slice(), found.sent),
+        ([0].as_slice(), None)
+    );
+    let start = || {
+        let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+        tod::serve::entry(support::line(), case.root(), host, support::tls())
+    };
+    assert_eq!(start(), 1, "a start over the granted root");
+    let (status, reason) = support::status(&case.layout());
+    let refused = (status.as_str(), reason.as_str());
+    assert_eq!(refused, ("unhealthy", Some("stores")));
+    let held = Held::read(&case, &clock);
+    let stood = (held.tasks[0].state, held.operations[0].state);
+    assert_eq!(stood, (TaskState::Waiting, OperationState::Intended));
+    assert!(held.sink.is_empty(), "the sink holds bytes");
+    put_grant(&case.layout(), &clock, false);
+    let again = start();
+    let (status, reason) = support::status(&case.layout());
+    eprintln!(
+        "held: granted: a start over the root whose grant arrived inside a park: exit 1, health \
+         unhealthy/stores, the task Waiting, the operation Intended, the sink 0 bytes; with the grant \
+         taken back the start exits {again} and the health file reads {status} {reason}"
+    );
+    assert_eq!(again, 0, "a start with the grant taken back");
+    case.finish();
 }
