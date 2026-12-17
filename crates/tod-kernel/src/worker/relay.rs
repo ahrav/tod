@@ -289,12 +289,13 @@ fn owned(
     Ok(())
 }
 
-/// A context whose stored rows would pass one frame is refused. The run pages the keys of those rows by
-/// `RunRequest::RowKeys` and reads each row by `read`.
+/// `context` returns `RunRefusal::TooLarge` if the wake context's stored rows exceed `MAX_FRAME_BODY_LEN` bytes
+/// or the reply exceeds one frame.
 fn context(kernel: &Kernel, task: TaskId) -> Result<RunReply, Refused> {
-    match verb(kernel.wake_context_within(task, MAX_FRAME_BODY_LEN))? {
-        Some(wake) => Ok(RunReply::WakeContext(wake)),
-        None => Err(Refused::ByRelay(RunRefusal::TooLarge)),
+    let wake = verb(kernel.wake_context_within(task, MAX_FRAME_BODY_LEN))?;
+    match wake.map(RunReply::WakeContext) {
+        Some(reply) if reply.fits_one_frame() => Ok(reply),
+        _ => Err(Refused::ByRelay(RunRefusal::TooLarge)),
     }
 }
 

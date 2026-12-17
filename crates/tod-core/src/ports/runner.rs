@@ -77,7 +77,10 @@ pub trait Runner: Send + Sync {
     /// alone.
     fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError>;
 
-    /// `answer` delivers `reply` to the peer once for the outstanding request `seq` and returns `Ok`. While the
+    /// `answer` accepts `reply` for the outstanding request `seq` and returns `Ok`. The adapter hands an accepted
+    /// reply to the peer once and in order while the run lives. An accepted reply that the peer has not read when
+    /// the run ends may not reach the peer, even on `stop`.
+    /// While the
     /// run lives, a repeat under a number that already has an accepted answer returns `Ok` and delivers nothing.
     /// A reply the adapter cannot carry, because it fails to encode or its encoded form passes
     /// `run::MAX_FRAME_BODY_LEN`, returns `Refused`, reaches the peer in no form and ends the run as `Broken`.
