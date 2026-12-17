@@ -15,7 +15,8 @@ file's first write, so through the entry such a start writes no health file, pri
 and no health write. A health file that stands from an earlier process keeps its inode and its bytes, and the
 start's status tells the two starts apart. A direct call of the set-up answers `stores`. The health file's writer
 runs the same function ahead of each later write, so a directory widened under a running service fails that
-service's next write: a failed write of `healthy` ends the start at status 1 with the file at `starting`, and a
+service's next write: a failed write of the status that a start whose parts open settles on ends the start at
+status 1 with the file at `starting`, and a
 failed write of `unhealthy` at the service's end leaves the file as it stood. No case widens a directory under a
 running service. The deployment starts the service on a root whose `var` and `var/tod` do not stand or stand at
 mode 0700, which is one more row of what the repository's side assumes of the deployment, the list of issue 209's

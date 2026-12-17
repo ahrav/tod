@@ -11,19 +11,22 @@ pub mod wire;
 
 use std::sync::Arc;
 
-#[cfg(feature = "host-os")]
-use std::{ffi::OsString, io::Write, path::Path, sync::mpsc, time::Duration};
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+use std::{ffi::OsString, io::Write, net::SocketAddr, path::Path, sync::mpsc, time::Duration};
 
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+use tod_listener_https::{Answer, Code, Handler};
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
 use self::stop::Stop;
-#[cfg(feature = "host-os")]
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
-    health::{HealthFile, Status},
-    host::HostFns,
-    run::{Faults, Stepper, Wait},
+    health::{HealthFile, Reason, Status},
+    run::{Faults, Stepper},
 };
+#[cfg(feature = "host-os")]
+use self::{host::HostFns, run::Wait};
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
@@ -35,49 +38,62 @@ pub struct Host {
     pub fns: HostFns,
 }
 
-/// After writing `healthy`, `entry` hands `STARTED` to a thread of its own, which writes it to standard output.
-#[cfg(feature = "host-os")]
-pub const STARTED: &str = "tod serve: started";
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+pub struct Tls {
+    pub key_pem: String,
+    pub chain_pem: String,
+}
 
-#[cfg(feature = "host-os")]
-fn announce(health: &mut HealthFile) -> Result<mpsc::Receiver<()>, u8> {
-    let (start, healthy) = mpsc::channel();
+/// After `entry` records listener health and `wired.listener.serve` succeeds, `announce` attempts to spawn a
+/// thread that writes `STARTED` and the bound address on one line to standard output.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+pub const STARTED: &str = "tod serve: started on";
+
+/// `announce` returns the receiver on which the writer thread sends one message after it flushes the line.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn announce(address: SocketAddr) -> std::io::Result<mpsc::Receiver<()>> {
     let (held, holds) = mpsc::channel();
     let (flushed, receipt) = mpsc::channel();
     let line = move || {
-        if healthy.recv().is_err() {
-            return;
-        }
         let mut out = std::io::stdout().lock();
         let _ = held.send(());
-        if writeln!(out, "{STARTED}")
+        if writeln!(out, "{STARTED} {address}")
             .and_then(|()| out.flush())
             .is_ok()
         {
             let _ = flushed.send(());
         }
     };
-    std::thread::Builder::new()
-        .spawn(line)
-        .map_err(|_| run::unhealthy(health))?;
-    health.write(Status::Healthy).map_err(|_| 1_u8)?;
-    start.send(()).map_err(|_| run::unhealthy(health))?;
+    std::thread::Builder::new().spawn(line)?;
     let _ = holds.recv_timeout(run::IDLE);
     Ok(receipt)
 }
 
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn listener_down(health: &mut HealthFile) -> u8 {
+    let _ = health.write(Status::Unhealthy(Reason::Listener));
+    1
+}
+
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
 ///
-/// Loop steps can begin before the writer finishes writing `STARTED`.
-/// When the loop returns 0, `entry` waits up to 100 ms for confirmation that the writer flushed the line.
-#[cfg(feature = "host-os")]
+/// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
+/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::new` fails, `entry` returns the status
+/// of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
+/// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
+/// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
+/// listener's workers, and returns 1. Otherwise `entry` calls `announce` once and runs `run::run`.
+/// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
+/// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
+/// and returns 1 if the confirmation is absent; otherwise `entry` returns the status of `run::run`.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
-pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
+pub fn entry(words: Vec<OsString>, root: &Path, host: Host, tls: Tls) -> u8 {
     let Ok(args) = args::parse(words) else {
         let _ = writeln!(std::io::stderr(), "{}", args::USAGE);
         return 2;
     };
-    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, host.fns) else {
+    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, tls, host.fns) else {
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
@@ -85,13 +101,33 @@ pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
     let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
         return run::unhealthy(&mut health);
     };
-    let receipt = match announce(&mut health) {
-        Ok(receipt) => receipt,
-        Err(status) => return status,
+    let settled = if wired.listener.wired() {
+        Status::Healthy
+    } else {
+        Status::Unhealthy(Reason::Gate)
+    };
+    if health.write(settled).is_err() {
+        return 1;
+    }
+    let address = wired.listener.address();
+    let (_serving, receipt) = match wired.listener.serve(unavailable()) {
+        Ok(serving) => match announce(address) {
+            Ok(receipt) => (serving, receipt),
+            Err(_) => return listener_down(&mut health),
+        },
+        Err(_) => return listener_down(&mut health),
     };
     let status = run::run(stepper, &faults, host.wait, &host.stops, &mut health);
     if status == 0 && receipt.recv_timeout(Duration::from_millis(100)).is_err() {
         return 1;
     }
     status
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn unavailable() -> Handler {
+    Box::new(|_, _| Answer {
+        code: Code::Unavailable,
+        body: Vec::new(),
+    })
 }

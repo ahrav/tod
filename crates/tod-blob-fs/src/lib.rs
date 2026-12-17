@@ -64,7 +64,7 @@
 //! The crate's tests kill processes, and a process kill leaves the operating system's page cache in
 //! place, so they observe neither condition.
 //! The promise holds for an adopted connection on a private cache and the engine's default file system,
-//! and, beyond those conditions, with three limits. Where an earlier sync of a compartment's log failed,
+//! and, beyond those conditions, with four limits. Where an earlier sync of a compartment's log failed,
 //! the kernel can have marked the log's pages clean, and the sync before a handle's first put then covers
 //! nothing. A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
 //! or because another connection committed while it ran, advances the log's backfill mark with no sync of
@@ -78,6 +78,13 @@
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that
 //! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers.
+//! A checkpoint that reports a failed file sync fails the put and quarantines the handle. On an adopted
+//! connection, the caller's progress handler can mask that failure with `SQLITE_INTERRUPT`. The handle then
+//! stays usable: the put returns `Ok` after a commit, or `Unavailable` at first use or at the log bound.
+//! The engine discards the result of the checkpoint at a connection's last close; a failed sync of the file there keeps the log.
+//! On ext4's default mount, a second write of the same cached pages behind a failed sync can pass its sync and leave them off the disk.
+//! A later handle's `empty` is such a write: it can then truncate the log, the only durable copy of a payload whose `put` returned `Ok`.
+//! A measurement on a failing device showed that ext4 behavior: limit 4 of `docs/decisions/292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`.
 //! The length bound of the error section below rests on one rule and one duty. A connection is admitted
 //! only where the engine's committed page count for the file, the log's last commit or the file's length
 //! with a partial last page counted, is at or under the bound in whole pages, and no statement of a store
@@ -133,7 +140,12 @@
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
 //! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
-//! A busy engine error at the first-use checkpoint leaves the handle usable; any other engine error at that checkpoint quarantines the handle.
+//! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
+//! At a log of `LOG_BOUND` bytes or more, `Pass::Held` and engine errors of class `ErrorClass::Busy` from the put's `TRUNCATE` checkpoint return `PortErrorKind::Unavailable` and leave the handle usable.
+//! `failed` quarantines the handle with `PortErrorKind::Unavailable` for all other engine errors of that checkpoint.
+//! When `copied` returns an error, `failed` quarantines the handle with `PortErrorKind::OutcomeUnknown` and
+//! attempts to enable `NO_CHECKPOINT_ON_CLOSE` on the compartment's connection.
+//! `copy` runs behind a `COMMIT` that succeeded, so the put that returns `PortErrorKind::OutcomeUnknown` for an error in `copied` has stored its payload.
 //!
 //! # The root's namespace
 //!
@@ -217,6 +229,10 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
+    /// The log's frame count at which a put's commit runs a `FULL` pass.
+    threshold: u64,
+    /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
+    bound: u64,
 }
 
 struct Compartment {
@@ -244,6 +260,8 @@ impl FsBlobStore {
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
+                threshold: write::THRESHOLD,
+                bound: write::LOG_BOUND,
             }),
         }
     }
