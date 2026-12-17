@@ -670,6 +670,14 @@ mod acceptance {
                 );
                 if task != bound {
                     assert_eq!(calls.puts, [], "{what}: the spent attempts put no blob");
+                } else {
+                    let fixed = (before.0.compartment, text());
+                    let strays: Vec<_> = calls.puts.iter().filter(|put| **put != fixed).collect();
+                    assert_eq!(
+                        strays,
+                        Vec::<&(CompartmentId, Vec<u8>)>::new(),
+                        "{what}: each put of the spent attempts is the restart alert's text in the task's compartment"
+                    );
                 }
                 assert_eq!(fx.row(task).0, before.0, "{what}: nothing granted");
                 assert_eq!(fx.note(id), None, "{what}: no note");
@@ -1263,6 +1271,13 @@ mod acceptance {
             assert_eq!(
                 calls.commits, conflicts,
                 "{what}: each on the task's version"
+            );
+            let fixed = (before.compartment, text());
+            let strays: Vec<_> = calls.puts.iter().filter(|put| **put != fixed).collect();
+            assert_eq!(
+                strays,
+                Vec::<&(CompartmentId, Vec<u8>)>::new(),
+                "{what}: each put is the restart alert's text in the task's compartment"
             );
             assert_eq!(
                 fx.row(task).0,
