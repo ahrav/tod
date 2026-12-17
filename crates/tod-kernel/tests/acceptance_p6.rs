@@ -1474,8 +1474,8 @@ mod acceptance {
                 at,
             );
             rig.put(Record::Link(linked));
-            let note = world.note_in(rig.scope, world.home(), vec![subject.clone()]);
-            let Record::Note(mut row) = rig.row(&note).into_record() else {
+            let home_note = world.note_in(rig.scope, world.home(), vec![subject.clone()]);
+            let Record::Note(mut home_row) = rig.row(&home_note).into_record() else {
                 unreachable!("a note key")
             };
             let closed = CompartmentId::of(world.scope_id());
@@ -1486,12 +1486,13 @@ mod acceptance {
                 unreachable!("subject keys")
             };
             let absent = SubjectId::mint(rig.at(), rig.draw()).unwrap();
-            row.subjects = vec![far, fenced, absent];
-            rig.put(Record::Note(row));
+            let outside_closure = vec![far, fenced, absent];
+            home_row.subjects = outside_closure;
+            rig.put(Record::Note(home_row));
             let mut rows = vec![
-                subject.clone(),
+                subject,
                 Key::Scope(rig.scope),
-                note,
+                home_note,
                 world.claim_in(rig.scope, world.home(), false, ClaimState::Claimed),
                 Key::Task(home),
                 Key::Wait(wait),
@@ -1911,8 +1912,8 @@ mod acceptance {
                     let served = call();
                     assert_eq!(served, Ok(stored(asked)), "{asked:?}: {why} {moving:?}");
                     if let Ok(Some(earlier)) = want {
-                        let why = "the read answers the note as it stood before the put of";
-                        assert_eq!(served, Ok(earlier), "{asked:?}: {why} {moving:?}");
+                        let why_before = "the read answers the note as it stood before the put of";
+                        assert_eq!(served, Ok(earlier), "{asked:?}: {why_before} {moving:?}");
                     }
                 }
                 assert_eq!(
