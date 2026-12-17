@@ -166,6 +166,9 @@ enum Op {
     /// A thread puts through the first handle, the named id or generated ids, and stops ahead of its first
     /// write to a main file: the first write of a checkpoint's copy.
     Busy(Option<&'static str>),
+    /// A thread rewrites records through the first handle, with ids `u1` to `u600` in turn, and stops as
+    /// `Busy` does.
+    BusyRewrites,
     /// Puts through the second handle.
     PeerPut(&'static str),
     /// Opens a third handle on the store and puts one generated id through it.
@@ -336,6 +339,24 @@ impl Store for Records {
             } else {
                 vec![Put("r4"), Put("m7"), Put("r5"), Op::Fill(1000)]
             };
+            return early.into_iter().chain(late).collect();
+        }
+        if variant() == "inplace" && phase == "first" {
+            // The first automatic checkpoint grows the store file and syncs it. Every later commit rewrites
+            // a record, so the checkpoint that the second handle's commit overtakes copies pages into
+            // blocks the device already holds.
+            let early = [Create, Op::Fill(1000), Op::Updates(1400), Op::Peer];
+            let late = [
+                Op::BusyRewrites,
+                Op::PeerPut("u650"),
+                Op::Release,
+                Op::Updates(6),
+            ];
+            return early.into_iter().chain(late).collect();
+        }
+        if variant() == "inplain" && phase == "first" {
+            let early = [Create, Op::Fill(1000), Op::Updates(1400), Op::Peer];
+            let late = [Op::Updates(600), Op::PeerPut("u650"), Op::Updates(6)];
             return early.into_iter().chain(late).collect();
         }
         if variant() == "rewrite" && phase == "first" {
@@ -1201,6 +1222,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::Peer => ("peer", ""),
             Op::Hold => ("hold", ""),
             Op::Busy(id) => ("busy", id.unwrap_or("")),
+            Op::BusyRewrites => ("busy rewrite", ""),
             Op::PeerPut(id) => ("peer put", id),
             Op::Release => ("release", ""),
             Op::Third => ("third", ""),
@@ -1266,13 +1288,21 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                 }));
                 Ok(format!("frames {}", frames::<S>(dir)))
             }
-            Op::Busy(id) => {
+            Op::Busy(_) | Op::BusyRewrites => {
+                let id = if let Op::Busy(id) = op { id } else { None };
+                let rewrites = op == Op::BusyRewrites;
                 let (writer, lines, ids) = (handle.clone(), Arc::clone(log), Arc::clone(&next));
                 stopped = Some(stop("copy", log, move || {
                     let armed = || gate("hold.arm").is_some_and(|arm| arm.exists());
                     let mut left = if id.is_some() { 1 } else { 3000 };
                     while left > 0 && armed() {
-                        let id = id.unwrap_or_else(|| fresh::<S>(&ids));
+                        let id = match id {
+                            Some(id) => id,
+                            None if rewrites => {
+                                Box::leak(format!("u{}", (3000 - left) % 600 + 1).into_boxed_str())
+                            }
+                            None => fresh::<S>(&ids),
+                        };
                         lines.step(&format!("busy put {id}"));
                         if let Err(text) = put(writer.as_ref(), &lines, id) {
                             lines.line("put", id, "ERR", &text);
@@ -1407,6 +1437,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                     op,
                     Op::Hold
                         | Op::Busy(_)
+                        | Op::BusyRewrites
                         | Op::Release
                         | Op::Third
                         | Op::HoldProcess(_)
@@ -1543,6 +1574,8 @@ fn base(store: &str) -> &str {
         "reader",
         "writer",
         "warm",
+        "inplace",
+        "inplain",
         "plain",
         "opener",
         "process",
