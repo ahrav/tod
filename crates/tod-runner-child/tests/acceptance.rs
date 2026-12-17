@@ -164,6 +164,10 @@ mod acceptance {
                 matches!(host.answer(run, 1, RunReply::Stepped), Err(error) if error.kind() == PortErrorKind::Refused),
                 "{role}: an answer after the end is Refused, even under an answered number"
             );
+            assert!(
+                matches!(host.answer(run, 2, RunReply::Stepped), Err(error) if error.kind() == PortErrorKind::Refused),
+                "{role}: an answer after the end is Refused"
+            );
             assert_eq!(host.stop(run), Ok(()), "{role}: stop on an ended run is Ok");
             assert_eq!(
                 host.poll(run),
