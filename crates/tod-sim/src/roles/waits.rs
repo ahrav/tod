@@ -290,7 +290,13 @@ pub(crate) fn park_beside(
                 if stands && error == KernelError::IllegalTransition {
                     ctx.count(witness::PARK_BESIDE_REFUSED);
                 }
-                class_after(ctx, &error, |view| stands || not_running(task)(view))
+                let open = |view: &Snapshot| {
+                    view.waits()
+                        .any(|held| held.task == task && held.state == WaitState::Open)
+                };
+                class_after(ctx, &error, |view| {
+                    stands || not_running(task)(view) || !open(view)
+                })
             }
             None => Ok(None),
         }
