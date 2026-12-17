@@ -1,23 +1,39 @@
-use std::fs::File;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, ffi, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::error::{Failure, Fault, settle, write_failure};
+use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
 use crate::file::sidecar;
 use crate::{Durability, FsBlobStore, State};
 
-/// PROBE uses the indexed id to verify the candidate against the blob row's stored hash, and reads the row's data
-/// only where that hash matches.
+/// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
+/// `+b.hash=?1` as an index lookup constraint.
 const PROBE: &str =
-    "SELECT iif(hash=?1, data=?2) FROM blob WHERE id=(SELECT id FROM blob WHERE hash=?1);";
-/// UPSERT's conflict update also requires the row's stored hash, since a damaged unique index can name another row.
-const UPSERT: &str = "INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = ?2 WHERE hash = ?1 AND data IS NOT ?2;";
+    "SELECT b.data=?2 FROM blob a, blob b WHERE a.hash=?1 AND b.id=a.id AND +b.hash=?1;";
+/// The stored-hash check protects a row of another hash that the hash index names as the conflict.
+const UPSERT: &str = "INSERT INTO blob(hash,data) VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=?2 WHERE hash=excluded.hash AND data IS NOT excluded.data;";
 const BEGIN: &str = "begin the write";
 const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
 const RETIRE: &str = "close a connection left inside its transaction";
+const EMPTY: &str = "empty the compartment's log";
+const COPY: &str = "copy the compartment's log";
+const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
+const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+pub(crate) const THRESHOLD: u64 = 1_000;
+pub(crate) const LOG_BOUND: u64 = 1 << 28;
+/// Multiplying the frame-count threshold by `SMALLEST_FRAME` gives the byte threshold.
+const SMALLEST_FRAME: u64 = 536;
+const PAUSE: Duration = Duration::from_millis(1);
+const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
+const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -74,6 +90,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         rows: &[(ContentHash, &[u8])],
     ) -> Result<(), Failure> {
+        let (threshold, bound) = (state.threshold, state.bound);
         if self.opened(state, compartment)?.is_none() {
             self.build(compartment)?;
         }
@@ -84,12 +101,22 @@ impl FsBlobStore {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
             if self.durability == Durability::Full {
-                File::open(sidecar(&self.path(compartment), "-wal"))
-                    .and_then(|log| log.sync_all())
-                    .map_err(|error| {
-                        Fault::io("sync the compartment's log", &error)
-                            .quarantine(PortErrorKind::Unavailable)
-                    })?;
+                let failed = |error: std::io::Error| {
+                    Fault::io("sync the compartment's log", &error)
+                        .quarantine(PortErrorKind::Unavailable)
+                };
+                let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
+                let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
+                let step = if held {
+                    empty(&mut entry.connection)
+                } else {
+                    Ok(())
+                };
+                let step = step.and_then(|()| log.sync_all().map_err(failed));
+                if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
+                    drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+                }
+                step?;
             }
             entry.synced = true;
         }
@@ -105,12 +132,31 @@ impl FsBlobStore {
         if unstored.is_empty() {
             return Ok(());
         }
+        let length = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
+            .map_or(0, |found| found.len());
+        if length >= bound {
+            match pass(&mut entry.connection, TRUNCATE, true) {
+                Ok(Pass::Whole(..)) => {}
+                Ok(Pass::Held) => return Err(busy(COPY).usable()),
+                Err(error) if busy_class(&error) => {
+                    return Err(Fault::engine(COPY, &error).usable());
+                }
+                Err(error) => {
+                    return Err(failed(
+                        &entry.connection,
+                        &error,
+                        PortErrorKind::Unavailable,
+                    ));
+                }
+            }
+        }
+        let connection = &entry.connection;
         let guard = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
             .map_err(|error| write_failure(BEGIN, &error, true))?;
         if connection.is_autocommit() {
             return Err(Fault::other(BEGIN).quarantine(PortErrorKind::Unavailable));
         }
-        for (hash, bytes) in unstored {
+        for (hash, bytes) in &unstored {
             guard
                 .execute(UPSERT, params![&hash.as_bytes()[..], bytes])
                 .map_err(|error| write_failure("write the payload", &error, false))?;
@@ -127,6 +173,14 @@ impl FsBlobStore {
             return Err(Fault::other(COMMIT).quarantine(PortErrorKind::OutcomeUnknown));
         }
         drop(guard);
+        let payload = unstored.iter().fold(0_u64, |sum, (_, bytes)| {
+            sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+        });
+        if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
+            let connection = &mut entry.connection;
+            let copied = copy(connection, threshold);
+            copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
+        }
         Ok(())
     }
 }
@@ -150,6 +204,120 @@ fn quarantined(fault: Fault) -> PortError {
         PortErrorKind::Unavailable,
         &format!("the handle is quarantined by its first fault: {fault}"),
     )
+}
+
+fn copy(connection: &mut Connection, threshold: u64) -> rusqlite::Result<()> {
+    let copied = match answer(connection, NOOP) {
+        Ok((0, frames, mark))
+            if u64::try_from(frames).is_ok_and(|count| count >= threshold) && frames > mark =>
+        {
+            pass(connection, FULL, false).map(drop)
+        }
+        reading => reading.map(drop),
+    };
+    copied.or_else(|error| {
+        if busy_class(&error) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
+fn busy_class(error: &rusqlite::Error) -> bool {
+    ErrorClass::of_code(extended_code(error)) == ErrorClass::Busy
+}
+
+enum Pass {
+    Whole(i64, i64),
+    Held,
+}
+
+/// A non-busy `statement` error takes precedence over an error restoring or reading back the busy timeout.
+fn pass(connection: &mut Connection, statement: &str, patient: bool) -> rusqlite::Result<Pass> {
+    let wait = timeout(connection)?;
+    let began = Instant::now();
+    let interrupt = connection.get_interrupt_handle();
+    let handler = move |_| {
+        if patient && began.elapsed() < wait {
+            thread::sleep(PAUSE);
+            return true;
+        }
+        interrupt.interrupt();
+        false
+    };
+    let installed = connection.busy_handler(Some(handler));
+    let answered = installed.and_then(|()| {
+        loop {
+            match answer(connection, statement) {
+                Ok((0, log, copied)) => break Ok(Pass::Whole(log, copied)),
+                Ok(UNCOUNTED) if patient => {
+                    thread::sleep(PAUSE.min(wait.saturating_sub(began.elapsed())));
+                    if began.elapsed() >= wait {
+                        break Ok(Pass::Held);
+                    }
+                }
+                Ok(_) => break Ok(Pass::Held),
+                Err(error)
+                    if matches!(
+                        extended_code(&error) & 0xff,
+                        ffi::SQLITE_BUSY | ffi::SQLITE_INTERRUPT
+                    ) =>
+                {
+                    break Ok(Pass::Held);
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    });
+    let restored = connection
+        .busy_timeout(wait)
+        .and_then(|()| timeout(connection));
+    match answered {
+        Err(error) if !busy_class(&error) => Err(error),
+        answered => restored.and(answered),
+    }
+}
+
+fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i64, i64)> {
+    connection.query_one(statement, [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+}
+
+fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
+    let millis: u32 = connection.query_one("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    Ok(Duration::from_millis(millis.into()))
+}
+
+fn failed(connection: &Connection, error: &rusqlite::Error, kind: PortErrorKind) -> Failure {
+    drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+    Fault::engine(COPY, error).quarantine(kind)
+}
+
+const fn busy(step: &'static str) -> Fault {
+    Fault {
+        step,
+        class: ErrorClass::Busy,
+        code: ffi::SQLITE_BUSY,
+    }
+}
+
+/// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
+fn empty(connection: &mut Connection) -> Result<(), Failure> {
+    let passed = pass(connection, TRUNCATE, true);
+    let released = || {
+        connection
+            .release_memory()
+            .map_err(|error| Fault::engine(EMPTY, &error).quarantine(PortErrorKind::Unavailable))
+    };
+    match passed {
+        Ok(Pass::Whole(0, 0)) => released(),
+        Ok(Pass::Whole(..)) => Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable)),
+        Ok(Pass::Held) => released().and(Err(busy(EMPTY).usable())),
+        Err(error) if busy_class(&error) => released().and(Err(write_failure(EMPTY, &error, true))),
+        Err(error) => Err(write_failure(EMPTY, &error, true)),
+    }
 }
 
 fn retire(state: &mut State, compartment: CompartmentId) -> bool {

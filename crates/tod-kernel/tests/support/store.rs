@@ -23,6 +23,8 @@ pub struct Ran {
     pub before_get: usize,
     pub after_get: usize,
     pub read_faults: usize,
+    /// `clock_faults` counts `now` calls that consumed a queued fault.
+    pub clock_faults: usize,
     pub repeated: usize,
     /// Applied commits handed to the commit record.
     pub recorded: usize,
@@ -45,8 +47,10 @@ pub struct Hooked {
     get_fault: Mutex<Option<(Key, PortErrorKind)>>,
     gets: Mutex<Vec<Key>>,
     page_reads: Mutex<Vec<(IndexEntry, usize)>>,
+    due_reads: Mutex<Vec<DueIndex>>,
     lookups: Mutex<Vec<DeliveryId>>,
     clock_reads: Mutex<usize>,
+    clock_faults: Mutex<Vec<PortErrorKind>>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
     before_read: Mutex<Vec<Hook>>,
@@ -82,8 +86,10 @@ impl Hooked {
             get_fault: Mutex::new(None),
             gets: Mutex::new(vec![]),
             page_reads: Mutex::new(vec![]),
+            due_reads: Mutex::new(vec![]),
             lookups: Mutex::new(vec![]),
             clock_reads: Mutex::new(0),
+            clock_faults: Mutex::new(vec![]),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
             before_read: Mutex::new(vec![]),
@@ -121,6 +127,12 @@ impl Hooked {
 
     pub fn fail_next_read(&self, kind: PortErrorKind) {
         locked(&self.read_faults).push(kind);
+    }
+
+    /// While faults remain, each `now` call through this handle consumes the most recently queued `kind` and
+    /// returns it as an error.
+    pub fn fail_next_clock(&self, kind: PortErrorKind) {
+        locked(&self.clock_faults).push(kind);
     }
 
     /// The first `records_with` read of `entry` after this call fails with `kind`; reads of other entries
@@ -175,6 +187,15 @@ impl Hooked {
     /// that a queued fault fails.
     pub fn page_reads(&self) -> Vec<(IndexEntry, usize)> {
         locked(&self.page_reads).clone()
+    }
+
+    /// The number of `records_due` calls on `index` through this handle. The count includes a call that a
+    /// queued fault fails.
+    pub fn due_reads(&self, index: DueIndex) -> usize {
+        locked(&self.due_reads)
+            .iter()
+            .filter(|read| **read == index)
+            .count()
     }
 
     /// `event_by_delivery` records each `DeliveryId` before `read_hook` can return an error.
@@ -278,6 +299,10 @@ impl RecordStore for Hooked {
     fn now(&self) -> Result<Timestamp, PortError> {
         locked(&self.ran).now += 1;
         *locked(&self.clock_reads) += 1;
+        if let Some(kind) = locked(&self.clock_faults).pop() {
+            locked(&self.ran).clock_faults += 1;
+            return Err(PortError::new(kind, "a queued clock failure"));
+        }
         self.inner.now()
     }
 
@@ -371,6 +396,7 @@ impl RecordStore for Hooked {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        locked(&self.due_reads).push(index);
         self.read_hook()?;
         self.read_done(self.inner.records_due(index, through, after, limit))
     }

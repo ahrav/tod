@@ -178,6 +178,9 @@
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
 //! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
+//! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
+//! When `copied` returns an error, `failed` quarantines the handle with `PortErrorKind::OutcomeUnknown` and
+//! attempts to enable `NO_CHECKPOINT_ON_CLOSE` on the compartment's connection.
 //!
 //! # The root's namespace
 //!
@@ -260,6 +263,10 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
+    /// The log's frame count at which a put's commit runs a `FULL` pass.
+    threshold: u64,
+    /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
+    bound: u64,
 }
 
 struct Compartment {
@@ -287,6 +294,8 @@ impl FsBlobStore {
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
+                threshold: write::THRESHOLD,
+                bound: write::LOG_BOUND,
             }),
         }
     }

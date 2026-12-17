@@ -40,6 +40,7 @@ const ORPHANS: &str = "refuse engine files beside no file";
 const WRITES: &str = "check that the files write";
 const CAP: &str = "bound the file's pages";
 const CHUNK: &str = "clear the chunk size";
+const AUTOMATIC: &str = "turn the automatic checkpoint off";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -280,6 +281,9 @@ impl FsBlobStore {
             self.durability.synchronous(),
             "set the synchronous level",
         )?;
+        if !adopted {
+            set(connection, "wal_autocheckpoint", 0, AUTOMATIC)?;
+        }
         set(
             connection,
             "read_uncommitted",
@@ -313,6 +317,9 @@ impl FsBlobStore {
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
         }
+        connection
+            .query_one("PRAGMA main.wal_checkpoint(NOOP)", [], |_| Ok(()))
+            .map_err(OpenError::engine(WRITABLE))?;
         let page: i64 = scalar(connection, "PRAGMA main.page_size", CAP)?;
         self.bound.holds(
             fs::symlink_metadata(self.path(compartment))

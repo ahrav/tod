@@ -1613,7 +1613,7 @@ fn claimed_under_a_clock_move() -> (Scenario, Hooks, Overtaken) {
 /// commit. The lease was live when the commit entered the engine, and the claim is the task's first grant.
 #[test]
 fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant() {
-    for seed in [165, 335] {
+    for seed in [146, 186] {
         for oracle in [Oracle::On, Oracle::Off] {
             let (scenario, hooks, seen) = claimed_under_a_clock_move();
             let (report, _) = execute(scenario, CASE, seed, oracle, hooks);

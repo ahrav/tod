@@ -39,8 +39,9 @@ pub trait Role: Send {
 }
 
 /// `Refused` holds the refusals the contract names: `Denied(Read)`, `Denied(Publish)`, `LeaseLost`, `LeaseHeld`,
-/// `TaskCancelled`, `OutcomeUnknown` and `SourceUnreadable`. `Contended` is a correct kernel's answer where the
-/// records kept changing under the call; the decision file of the error classes lists its sources.
+/// `TaskCancelled`, `OutcomeUnknown` and `SourceUnreadable`, and the two refusals of `claim`, `Paused` and
+/// `RestartBound`. `Contended` is a correct kernel's answer where the records kept changing under the call; the
+/// decision file of the error classes lists its sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Refused,
@@ -62,6 +63,7 @@ pub fn classify(error: &KernelError, moved: bool) -> Result<Class, Failure> {
     Ok(match error {
         E::Denied(DenialKind::Read | DenialKind::Publish) => Class::Refused,
         E::LeaseLost | E::LeaseHeld | E::TaskCancelled => Class::Refused,
+        E::Paused | E::RestartBound => Class::Refused,
         E::OutcomeUnknown | E::SourceUnreadable => Class::Refused,
         E::Unavailable => Class::Unavailable,
         E::NotFound(_) => Class::Absent,
@@ -789,6 +791,8 @@ mod tests {
             (KernelError::Denied(DenialKind::Read), Class::Refused),
             (KernelError::LeaseLost, Class::Refused),
             (KernelError::LeaseHeld, Class::Refused),
+            (KernelError::Paused, Class::Refused),
+            (KernelError::RestartBound, Class::Refused),
             (KernelError::TaskCancelled, Class::Refused),
             (KernelError::OutcomeUnknown, Class::Refused),
             (KernelError::SourceUnreadable, Class::Refused),
@@ -852,10 +856,10 @@ mod tests {
         assert_eq!(starts(&rig, B, claims), 0);
     }
 
-    /// The three port calls of a claim that commits at its first plan. A step nested ahead of `Get` runs behind
-    /// the role's selection, and a step nested ahead of `Now` or `Commit` runs behind the claim's read of the
-    /// task as well.
-    const CLAIM_CALLS: [Method; 3] = [Method::Get, Method::Now, Method::Commit];
+    /// The four port calls of a claim that commits at its first plan: the store's scope row, the task, the
+    /// store's time and the commit. A step nested ahead of either `Get` runs behind the role's selection, and a
+    /// step nested ahead of `Now` or `Commit` runs behind the claim's read of the task as well.
+    const CLAIM_CALLS: [Method; 4] = [Method::Get, Method::Get, Method::Now, Method::Commit];
 
     /// Nests `step` ahead of the `nth` port call that `slot` makes from now on, and has it assert that this call
     /// is `method`.
@@ -954,9 +958,9 @@ mod tests {
     }
 
     /// The old holder's dispatch meets a dropped request inside the contender's claim, behind the role's
-    /// selection, with the holder's lease past its expiry. The dispatch puts the operation alone, so the task
-    /// keeps its version and the claim's first commit applies: the contender holds a lease on a task whose one
-    /// row is passed. `finish` then sets the lease value aside.
+    /// selection, with the holder's lease past its expiry. The dispatch puts the operation and its failed entry,
+    /// so the task keeps its version and the claim's first commit applies: the contender holds a lease on a task
+    /// whose one row is passed. `finish` then sets the lease value aside.
     #[test]
     fn a_claim_commits_over_a_nested_dispatch_that_blocked_its_task() {
         for (nth, method) in CLAIM_CALLS.into_iter().enumerate() {
@@ -1024,10 +1028,22 @@ mod tests {
             let written = keys
                 .filter(moved)
                 .collect::<std::collections::BTreeSet<_>>();
+            let failed = claimed.records().iter().filter(|(_, row)| {
+                let Record::TraceEntry(entry) = row.record() else {
+                    return false;
+                };
+                let outcome = entry.outcome.as_ref();
+                let failed = matches!(outcome, Some(tod_core::records::Outcome::Failed { .. }));
+                entry.task == task && entry.inputs == [Key::Operation(operation)] && failed
+            });
+            let failed: Vec<&Key> = failed.map(|(key, _)| key).collect();
+            let [entry] = failed[..] else {
+                panic!("the store holds one failed entry of the operation: {failed:?}");
+            };
             assert_eq!(
                 written.into_iter().collect::<Vec<_>>(),
-                [&Key::Task(task), &Key::Operation(operation)],
-                "the claim put the task, and the dispatch the operation"
+                [&Key::Task(task), &Key::Operation(operation), entry],
+                "the claim put the task, and the dispatch the operation and its failed entry"
             );
             let calls = before_calls(&rig, B);
             assert_eq!(
@@ -1898,18 +1914,22 @@ mod tests {
         assert_eq!(after(&unstored), [RowState::Open], "no wait under the id");
     }
 
-    /// Each plan of a claim makes three port calls: the task's read, the store's time and the commit. A nested
-    /// step ahead of each of the eight commits puts the task again and moves the store clock, so the claim
-    /// answers `Contended` over a state that moved.
+    /// Each plan of a claim makes the port calls of `CLAIM_CALLS`. A nested step ahead of each of the eight
+    /// commits puts the task again and moves the store clock, so the claim answers `Contended` over a state that
+    /// moved.
     #[test]
     fn a_contended_claim_is_held_on_the_state_it_ended_on() {
         let rig = rig();
         let mut slot = rig.slot(A, 0);
         let (work, task) = planned(&rig, &mut slot);
-        let first = before_calls(&rig, A);
+        let commit = CLAIM_CALLS
+            .iter()
+            .position(|method| *method == Method::Commit);
+        let commit = commit.expect("a claim's plan commits");
         for plan in 0..8 {
             let world = std::sync::Arc::clone(&rig.shared.world);
-            rig.engine.nest(A, first + 3 * plan + 2, move || {
+            let nth = CLAIM_CALLS.len() * plan + commit;
+            nest_at(&rig, A, nth, Method::Commit, move || {
                 put_again(&world, &Key::Task(task));
                 world.move_store(past(world.store_time()));
             });

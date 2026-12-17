@@ -1,6 +1,89 @@
+#[path = "../../tod-store-sqlite/tests/acceptance/engine_mutex.rs"]
+mod engine_mutex;
 #[path = "support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod scratch;
+
+#[test]
+fn failed_building_waives_a_shell_exec_failure() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    let dir = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "shell-exec", None);
+    let sh = dir.made_file(dir.join("sh"));
+    let ran = dir.made_file(dir.join("ran"));
+    let program = dir.made_file(dir.join("program"));
+    fs::write(
+        &sh,
+        b"#!/bin/sh\necho >> \"$PATH/ran\"\nexec \"$PATH/program\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&sh, fs::Permissions::from_mode(0o700)).unwrap();
+    let case = "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files";
+    let arm = format!("{case}: the failed building and its cleanup: no shell starts the child");
+    // The stub's `exec` ends its shell with 127 while `program` is absent and with 126 once `program` is
+    // a file without an execute bit. Each run of the stub adds one byte to `ran`. In the last row the stub
+    // runs the limited child before returning 126, and each run of the case ends with status 101 at the
+    // parent's assertion that the child succeeds.
+    for (code, child, runs) in [(127, false, 3), (126, false, 6), (126, true, 9)] {
+        if child {
+            let stub =
+                b"#!/bin/sh\necho >> \"$PATH/ran\"\n[ $# = 0 ] || shift 2\n\"$@\"\nexit 126\n";
+            fs::write(&sh, stub).unwrap();
+        } else if code == 126 {
+            fs::write(&program, b"").unwrap();
+        }
+        let alone = Command::new("sh")
+            .env("PATH", &*dir)
+            .output()
+            .expect("the host starts the stub shell");
+        assert_eq!(alone.status.code(), Some(code), "the stub shell's status");
+        for waived in [true, false] {
+            let mut run = Command::new(std::env::current_exe().unwrap());
+            run.args(["--exact", case, "--nocapture"])
+                .env("PATH", &*dir)
+                .env_remove("TOD_BLOB_FS_ROLE")
+                .env_remove("TOD_P1_WAIVED_ARMS");
+            if waived {
+                run.env("TOD_P1_WAIVED_ARMS", "failed-building");
+            }
+            let output = run.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if waived && !child {
+                assert!(output.status.success(), "{stderr}");
+                assert!(stderr.contains(&format!("passed over: {arm}")), "{stderr}");
+                continue;
+            }
+            assert_eq!(output.status.code(), Some(101), "{stderr}");
+            let message = if child {
+                "role limited: the child succeeds (exit status: 126)".to_owned()
+            } else {
+                format!("TOD_P1_WAIVED_ARMS does not list the key failed-building: {arm}")
+            };
+            assert!(
+                stderr.contains(&message) && !stderr.contains("passed over: "),
+                "{stderr}"
+            );
+            let left = stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("the failed case's directory stays at "))
+                .map(|quoted| PathBuf::from(quoted.trim_matches('"')))
+                .expect("the failed case names the directory it leaves");
+            assert!(left.starts_with(env!("CARGO_TARGET_TMPDIR")), "{left:?}");
+            fs::remove_file(left.join("root/LAYOUT")).unwrap();
+            fs::remove_dir(left.join("root")).unwrap();
+            fs::remove_dir(&left).unwrap();
+        }
+        assert_eq!(
+            fs::read(&ran).unwrap().len(),
+            runs,
+            "the stub shell ran alone and in each run of the case"
+        );
+    }
+    dir.finish();
+}
 
 mod acceptance {
     mod p1 {
@@ -24,6 +107,7 @@ mod acceptance {
             use tod_core::ports::blob_store::BlobStore;
             use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
+            use crate::engine_mutex::{self, waived_arm};
             use crate::scratch::Scratch;
 
             const ROLE: &str = "TOD_BLOB_FS_ROLE";
@@ -174,6 +258,18 @@ mod acceptance {
             fn engine_open(path: &Path) -> Connection {
                 Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                     .expect("open a compartment's file without the create flag")
+            }
+
+            /// A caller of `adopt` checks the file length before its first schema load because that load
+            /// deletes the adjacent log when the file holds 0 or 1 byte.
+            fn assert_above_one_byte(path: &Path) {
+                let len = fs::metadata(path)
+                    .expect("read the compartment file's metadata")
+                    .len();
+                assert!(
+                    len > 1,
+                    "{path:?} holds {len} bytes: a caller of `adopt` checks the file's length before its first statement that loads the schema, which deletes the log beside a file of 0 or 1 bytes"
+                );
             }
 
             type Rows = Vec<(Vec<u8>, usize)>;
@@ -422,6 +518,19 @@ mod acceptance {
                     }
                 }
 
+                /// `framed` consumes the matching frame, so callers must request frames in pipe order.
+                fn framed(&self, word: &str, what: &str) -> bool {
+                    let end = Instant::now() + self.deadline;
+                    let wanted = format!("{TOKEN} {word};\n");
+                    let late = "the child's pipe reaches its end within the deadline";
+                    while let Some(line) = self.next(end, what, late) {
+                        if line == wanted {
+                            return true;
+                        }
+                    }
+                    false
+                }
+
                 fn finish(self, what: &str) {
                     let end = Instant::now() + self.deadline;
                     let late = "the child's pipe reaches its end within the deadline";
@@ -511,11 +620,21 @@ mod acceptance {
                 fits.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
                 drained(fits.clone(), DEADLINE).expect("ready", what);
                 drained(fits, DEADLINE).finish(what);
+
+                for (output, complete) in [
+                    (format!("diagnostic: expected {TOKEN} done;\n"), false),
+                    (format!("{TOKEN} done; trailing text\n"), false),
+                    (format!("{TOKEN} done;"), false),
+                    (format!("other output\n{TOKEN} done;\n"), true),
+                ] {
+                    let pipe = drained(output.as_bytes().to_vec(), DEADLINE);
+                    assert_eq!(pipe.framed("done", what), complete, "{output:?}");
+                }
             }
 
             fn report(word: &str) {
                 let mut out = std::io::stdout().lock();
-                writeln!(out, "{TOKEN} {word};").expect("write a protocol line");
+                writeln!(out, "\n{TOKEN} {word};").expect("write a protocol line");
                 out.flush().expect("flush a protocol line");
             }
 
@@ -1143,6 +1262,114 @@ mod acceptance {
                     (reached, killed, reopened, checked),
                     (planned, planned, planned, planned)
                 );
+                dir.finish();
+            }
+
+            #[test]
+            fn a_first_put_after_a_kill_rests_on_rows_that_the_image_holds() {
+                const CASE: &str = "a_first_put_after_a_kill_rests_on_rows_that_the_image_holds";
+                /// The case reads a file of at most `FILE` bytes whole, a cell of at most `CELL` bytes and
+                /// fewer than `ROWS` rows. Its file holds two payloads, the longer of at most 900 bytes.
+                const FILE: u64 = 1 << 20;
+                const CELL: i32 = 1 << 16;
+                const ROWS: usize = 16;
+                let mut draws = Draws::new(18);
+                let [home] = draws.compartments::<1>();
+                let len = draws.within(16, 64);
+                let warm = draws.bytes(len);
+                let len = draws.within(100, 900);
+                let plan = KillPlan {
+                    home,
+                    warm,
+                    activations: vec![(2, draws.bytes(len))],
+                };
+                if role().as_deref() == Some("first-use") {
+                    killed_child(&child_dir().join("root"), &plan, 0);
+                }
+                let dir = fresh_case(CASE);
+                let root = made_store(&dir, dir.join("root"), &[plan.home]);
+                assert_eq!(
+                    create(&dir, &root).put(plan.home, &plan.warm),
+                    Ok(hash_of(&plan.warm))
+                );
+                let path = file_of(&root, plan.home);
+                let mut log_name = path.clone().into_os_string();
+                log_name.push("-wal");
+                let log = PathBuf::from(log_name);
+                let log_len = || match fs::symlink_metadata(&log) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    found => {
+                        let found = found.expect("read the log's entry");
+                        assert!(found.is_file(), "the log is a regular file");
+                        Some(found.len())
+                    }
+                };
+                let cut = log_len().unwrap_or(0);
+                assert_eq!(cut, 0, "the creating handle's close left no log");
+                let bytes = &plan.activations[0].1;
+                let mut running = Running::start(CASE, &dir, "first-use", Stdio::piped());
+                let protocol = running.protocol();
+                protocol.expect("site 2", "the child's put behind its commit's frames");
+                running.child.kill().expect("kill the child");
+                let status = running.wait();
+                assert_eq!(status.signal(), Some(9), "the child died of signal 9");
+                protocol.finish(&running.what);
+                assert!(
+                    log_len().is_some_and(|len| len > cut),
+                    "the log holds the child's frames"
+                );
+                let store = open(&root);
+                assert_eq!(
+                    store.put(plan.home, bytes),
+                    Ok(hash_of(bytes)),
+                    "the put again"
+                );
+                assert_eq!(log_len(), Some(0), "the log holds no byte");
+                let image = dir.owner_dir(dir.join("image"));
+                let copy = dir.made_database(file_of(&image, plan.home));
+                let file = fs::File::open(&path).expect("open the compartment's file");
+                let entry = file.metadata().expect("read the open file's entry");
+                let len = entry.len();
+                assert!(
+                    entry.is_file() && len <= FILE,
+                    "{path:?} holds {len} bytes: the case reads a regular file of at most {FILE} bytes"
+                );
+                let mut kept = Vec::new();
+                file.take(FILE)
+                    .read_to_end(&mut kept)
+                    .expect("read the compartment's file");
+                owner_file(&copy, &kept);
+                let mut copy_log = copy.clone().into_os_string();
+                copy_log.push("-wal");
+                owner_file(Path::new(&copy_log), &[]);
+                let engine = engine_open(&copy);
+                engine
+                    .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, CELL)
+                    .expect("set the reader's length limit");
+                let check: String = engine
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .expect("check the image");
+                assert_eq!(check, "ok", "the image is whole");
+                let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = [&plan.warm, bytes]
+                    .into_iter()
+                    .map(|payload| (hash_of(payload).as_bytes().to_vec(), payload.clone()))
+                    .collect();
+                pairs.sort();
+                let mut read = engine
+                    .prepare(&format!(
+                        "SELECT hash, data FROM blob ORDER BY hash LIMIT {ROWS}"
+                    ))
+                    .expect("prepare the image's read");
+                let found: Vec<(Vec<u8>, Vec<u8>)> = read
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .expect("read the image")
+                    .collect::<Result<_, _>>()
+                    .expect("read every row of the image");
+                assert!(found.len() < ROWS, "the image holds {ROWS} rows or more");
+                assert_eq!(found, pairs, "the image holds each payload under its hash");
+                drop(read);
+                drop(engine);
+                drop(store);
                 dir.finish();
             }
 
@@ -2250,8 +2477,9 @@ mod acceptance {
                         std::io::ErrorKind::FileTooLarge,
                         "the file system refuses a sparse file of 2^41 bytes, so the case asserts that refusal alone: {error}"
                     );
-                    eprintln!(
-                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
+                    waived_arm!(
+                        "length",
+                        "acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
                     );
                 } else {
                     let long = OpenError::Length { found: sparse };
@@ -2429,8 +2657,10 @@ mod acceptance {
                 owner_file(&path, &base);
                 fs::set_permissions(&path, Permissions::from_mode(0o200)).expect("set 0200");
                 if fs::File::open(&path).is_ok() {
-                    eprintln!(
-                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
+                    fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
+                    waived_arm!(
+                        "denied-open",
+                        "acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
                     );
                 } else {
                     for failed in [
@@ -2449,8 +2679,8 @@ mod acceptance {
                         );
                     }
                     assert_eq!(store.fault(), None, "a failed open quarantines nothing");
+                    fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
                 }
-                fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
                 assert_eq!(
                     open(&root).get(home, &hash),
                     Ok(Some(payload.clone())),
@@ -2659,23 +2889,47 @@ mod acceptance {
                 };
                 let later = payload(16, 256);
                 let from_child = payload(16, 256);
+                // `cold` holds a file that the tested handle opens only after both refusal loops.
+                let cold = draws.compartment();
+                assert!(
+                    ![home, second, never].contains(&cold),
+                    "the drawn compartments are distinct"
+                );
                 if role().as_deref() == Some("child") {
                     let root = child_dir().join("root");
                     assert_eq!(open(&root).put(home, &from_child), Ok(hash_of(&from_child)));
                     return;
                 }
+                match fail {
+                    Fail::Commit => engine_mutex::engine_count!(
+                        "acceptance::p1::repeated_payload_stored_once::quarantine_after_a_refused_commit"
+                    ),
+                    Fail::SpilledCommit => engine_mutex::engine_count!(
+                        "acceptance::p1::repeated_payload_stored_once::quarantine_after_a_refused_commit_of_a_spilled_put"
+                    ),
+                    Fail::PageLimit => engine_mutex::engine_count!(
+                        "acceptance::p1::repeated_payload_stored_once::quarantine_after_a_page_limit"
+                    ),
+                }
                 let dir = fresh_case(case);
-                let root = made_store(&dir, dir.join("root"), &[home, second, never]);
+                let root = made_store(&dir, dir.join("root"), &[home, second, never, cold]);
                 {
                     let store = create(&dir, &root);
-                    for compartment in [home, second] {
+                    for compartment in [home, second, cold] {
                         assert_eq!(store.put(compartment, &warm), Ok(hash_of(&warm)));
                     }
                 }
                 let store = open(&root);
                 let operations = Arc::new(AtomicU64::new(0));
                 for compartment in [home, second] {
-                    let mut connection = engine_open(&file_of(&root, compartment));
+                    assert_above_one_byte(&file_of(&root, compartment));
+                    // `SQLITE_OPEN_FULL_MUTEX` makes the `is_autocommit()` probe observable through
+                    // `engine_mutex::entries()`.
+                    let mut connection = Connection::open_with_flags(
+                        file_of(&root, compartment),
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+                    )
+                    .expect("open a compartment's file with a mutex and without the create flag");
                     let counter = Arc::clone(&operations);
                     connection
                         .progress_handler(
@@ -2709,6 +2963,9 @@ mod acceptance {
                             )
                             .expect("set a page limit");
                     }
+                    let entered = engine_mutex::entries();
+                    assert!(connection.is_autocommit());
+                    engine_mutex::assert_rose(entered, "the read of the transaction state");
                     store
                         .adopt(compartment, connection)
                         .expect("adopt a counted connection");
@@ -2770,10 +3027,12 @@ mod acceptance {
                     (home, &later),
                     (second, &later),
                     (never, &later),
+                    (cold, &later),
                     (home, &warm),
                     (second, &warm),
                 ] {
                     let before = operations.load(Ordering::SeqCst);
+                    let entered = engine_mutex::entries();
                     let error = store
                         .put(compartment, bytes)
                         .expect_err("a quarantined handle puts nothing");
@@ -2781,6 +3040,11 @@ mod acceptance {
                     assert_eq!(
                         error.detail(),
                         format!("the handle is quarantined by its first fault: {text}")
+                    );
+                    assert_eq!(
+                        engine_mutex::entries(),
+                        entered,
+                        "a refused put enters no mutex of the engine: {error}"
                     );
                     assert_eq!(
                         operations.load(Ordering::SeqCst),
@@ -2805,15 +3069,27 @@ mod acceptance {
                     );
                 }
                 assert_eq!(store.get(home, &hash_of(&failing)), Ok(None));
-                for compartment in [home, second, never] {
+                for compartment in [home, second, never, cold] {
                     let before = operations.load(Ordering::SeqCst);
+                    let entered = engine_mutex::entries();
                     assert_eq!(
                         kind(store.put(compartment, &later)),
                         PortErrorKind::Unavailable,
                         "the quarantine outlasts the gets that answered"
                     );
+                    assert_eq!(
+                        engine_mutex::entries(),
+                        entered,
+                        "a refused put behind the gets enters no mutex of the engine"
+                    );
                     assert_eq!(operations.load(Ordering::SeqCst), before);
                 }
+                let entered = engine_mutex::entries();
+                assert_eq!(store.get(cold, &hash_of(&warm)), Ok(Some(warm.clone())));
+                engine_mutex::assert_rose(
+                    entered,
+                    "the handle's first get from the cold compartment",
+                );
                 assert_eq!(store.fault(), Some(fault), "the fault stays");
                 let other = open(&root);
                 assert_eq!(
@@ -2835,6 +3111,11 @@ mod acceptance {
                 assert_eq!(
                     rows(&root, home),
                     model_rows([&warm, &failing, &from_child])
+                );
+                assert_eq!(
+                    rows(&root, cold),
+                    model_rows([&warm]),
+                    "the refused puts into the cold compartment stored nothing"
                 );
                 let path = root.to_string_lossy().into_owned();
                 let name = dir
@@ -3171,10 +3452,11 @@ mod acceptance {
                 // Mode 0300 denies the owner the read permission that `create` needs to open `probe`'s handle.
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
-                    eprintln!(
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_sync_is_reported: the parent sync and the building handle's root sync: the process opens a directory without its read bit"
-                    );
                     fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
+                    waived_arm!(
+                        "sync",
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_sync_is_reported: the parent sync and the building handle's root sync: the process opens a directory without its read bit"
+                    );
                     dir.finish();
                     return;
                 }
@@ -3267,8 +3549,9 @@ mod acceptance {
                 let unbound = fs::File::create(dir.made_file(probe.join("entry"))).is_ok();
                 mode(&probe, 0o700);
                 if unbound {
-                    eprintln!(
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_filesystem_error_is_unavailable_and_the_handle_stays_usable: every filesystem error the case plants: the process creates an entry in a directory without its write bit"
+                    waived_arm!(
+                        "filesystem-error",
+                        "acceptance::p1::repeated_payload_stored_once::a_filesystem_error_is_unavailable_and_the_handle_stays_usable: every filesystem error the case plants: the process creates an entry in a directory without its write bit"
                     );
                     dir.finish();
                     return;
@@ -3336,16 +3619,28 @@ mod acceptance {
                 dir.finish();
             }
 
-            /// The case asserts on a building that fails under a file size limit. A run where no shell
-            /// starts the child, or where the limit fails no building, ends before that assertion and
-            /// says so on standard error: such a run shows nothing about a failed building. First, two
-            /// children refuse their handoff and write nothing, so their panics reach standard error: one
-            /// named the scratch root itself, and one whose probe name already exists.
+            /// The cleanup assertion requires a shell that starts the child and a file size limit that
+            /// fails the child's building. A run that lacks either fails the case by the key
+            /// `failed-building`; where `TOD_P1_WAIVED_ARMS` lists that key, the run ends before the
+            /// cleanup assertion and writes the arm's line to standard error. Two children refuse their
+            /// handoff and write nothing, so their panics reach standard error: one named the scratch
+            /// root itself, and one whose probe name already exists.
+            ///
+            /// After creating its probe file, the limited child calls `report(STARTED)` to emit
+            /// `{TOKEN} started;`. If the shell ends with status 126 or 127 and the pipe lacks
+            /// `{TOKEN} started;`, the parent returns `None`. A `STARTED` frame makes the parent retain
+            /// exit code 126 or 127 in the returned status.
+            ///
+            /// After its assertions, the limited child calls `report(DONE)` to emit `{TOKEN} done;`. If the
+            /// child succeeds but its pipe lacks `{TOKEN} done;`, the parent invokes `waived_arm!` with
+            /// `failed-building`.
             #[test]
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
                 const UNBOUND: i32 = 4;
                 const FIT: i32 = 5;
+                const STARTED: &str = "started";
+                const DONE: &str = "done";
                 let mut draws = Draws::new(15);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(16, 256);
@@ -3361,6 +3656,7 @@ mod acceptance {
                         .mode(0o600)
                         .open(&control)
                         .expect("create the probe file, whose name stands free");
+                    report(STARTED);
                     let unbound = probe.write_all(&[0; 1 << 16]).is_ok();
                     drop(probe);
                     fs::remove_file(&control).expect("remove the probe file this child made");
@@ -3395,6 +3691,7 @@ mod acceptance {
                         );
                     }
                     assert_eq!(store.get(home, &hash), Ok(None));
+                    report(DONE);
                     return;
                 }
                 let dir = fresh_case(CASE);
@@ -3425,20 +3722,26 @@ mod acceptance {
                     "a probe name that exists keeps its bytes"
                 );
                 fs::remove_file(&control).expect("free the probe name");
-                let Ok(mut running) =
-                    // The shell ignores the file size signal and sets the limit, so a write that would
-                    // pass the limit fails in the child with an error.
-                    Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16")
-                else {
-                    eprintln!(
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: no shell starts the child"
+                // Ignoring SIGXFSZ lets the child observe EFBIG when it writes at the file size limit.
+                let child =
+                    Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16");
+                let result = child.ok().and_then(|mut running| {
+                    let protocol = running.protocol();
+                    let status = running.wait();
+                    let started = protocol.framed(STARTED, &running.what);
+                    let framed = protocol.framed(DONE, &running.what);
+                    protocol.finish(&running.what);
+                    (started || !matches!(status.code(), Some(126 | 127)))
+                        .then_some((status, framed))
+                });
+                let Some((status, framed)) = result else {
+                    waived_arm!(
+                        "failed-building",
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: no shell starts the child"
                     );
                     dir.finish();
                     return;
                 };
-                let protocol = running.protocol();
-                let status = running.wait();
-                protocol.finish(&running.what);
                 if status.code() == Some(FIT) {
                     assert_eq!(
                         rows(&root, home),
@@ -3447,13 +3750,25 @@ mod acceptance {
                     );
                 }
                 if matches!(status.code(), Some(UNBOUND | FIT)) {
-                    eprintln!(
-                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child's file size limit fails no building"
+                    waived_arm!(
+                        "failed-building",
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child's file size limit fails no building"
                     );
                     dir.finish();
                     return;
                 }
-                assert!(status.success(), "{}: the child succeeds", running.what);
+                assert!(
+                    status.success(),
+                    "{CASE}, role limited: the child succeeds ({status})"
+                );
+                if !framed {
+                    waived_arm!(
+                        "failed-building",
+                        "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child sends no completion frame"
+                    );
+                    dir.finish();
+                    return;
+                }
                 let found: Vec<String> = files(&root).into_iter().map(|entry| entry.name).collect();
                 assert_eq!(
                     found,

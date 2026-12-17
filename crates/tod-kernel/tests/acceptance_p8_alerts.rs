@@ -507,15 +507,20 @@ struct Told {
     answers: Vec<String>,
     reads: Vec<(String, [usize; 2])>,
     pinned: Option<(Scope, u64)>,
+    lifts: u64,
 }
 
 /// Runs `script` on tasks that the fixture commits and returns each call's answer in `Debug` form, in call
 /// order. One operation is marked by a handle killed after the mark's commit; then `pause` is committed, and
-/// every later call runs under it. The later calls hold no creating `bind` and no `dispatch`.
+/// every later call runs under it. The later calls hold no creating `bind` and no `dispatch`. Under the store's
+/// pause each of the script's three claims runs with the pause lifted: a claim through a second handle answers
+/// `Paused`, the pause is resumed, the claim runs, and the row as the pause wrote it is stored again. `lifts`
+/// counts those lifts.
 fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let kernel = world.kernel();
     let (scope, source) = (world.rig.scope, world.rig.source.clone());
     let (mut answers, mut reads) = (Vec::new(), Vec::new());
+    let second = world.rig.other_worker();
     let task = world.task_in(scope);
     let first = kernel.claim(task).expect("a lease before the pause");
     let effect = world.effect("held", &script.payloads[0]);
@@ -534,6 +539,23 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
         world.pause(held);
         world.scope(held)
     });
+    let mut lifts = 0;
+    let mut claim = |task: TaskId| match (pause, &pinned) {
+        (Some(ScopeId::STORE), Some((row, _))) => {
+            let refused = second.claim(task);
+            assert_eq!(
+                refused,
+                Err(KernelError::Paused),
+                "a claim ahead of the lift"
+            );
+            world.resume(ScopeId::STORE);
+            let lease = kernel.claim(task);
+            world.rig.put(Record::Scope(row.clone()));
+            lifts += 1;
+            lease
+        }
+        _ => kernel.claim(task),
+    };
     let pause_reads = || [ScopeId::STORE, scope].map(|id| world.store.reads(&Key::Scope(id)));
     let mut last = pause_reads();
     let mut say = |verb: &str, answer: String| {
@@ -546,7 +568,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let task = world.task_in(scope);
     let work = kernel.next_work(PageLimit::MAX);
     say("next_work", format!("{work:?}"));
-    let lease = kernel.claim(task);
+    let lease = claim(task);
     say("claim", format!("{lease:?}"));
     let lease = lease.expect("a lease");
     world.advance(script.gap);
@@ -604,7 +626,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
         let settled = kernel.settle_wait(wait, Settlement::Timeout);
         say("settle_wait by timeout", format!("{settled:?}"));
     }
-    let lease = kernel.claim(task);
+    let lease = claim(task);
     say("claim after the park", format!("{lease:?}"));
     let lease = lease.expect("a second lease");
     let deadline = world.now().as_millis() + script.wait_ms;
@@ -623,7 +645,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let confirmed = world.rig.operation(held).state;
     say("the held write", format!("{confirmed:?}"));
     say("cancel_task", format!("{:?}", kernel.cancel_task(task)));
-    let other = kernel.claim(world.task_in(scope));
+    let other = claim(world.task_in(scope));
     say("claim of a further task", format!("{other:?}"));
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
     let finished = kernel.commit_step(&other.expect("a third lease"), finish);
@@ -632,6 +654,7 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
         answers,
         reads,
         pinned,
+        lifts,
     }
 }
 
@@ -1310,7 +1333,20 @@ mod acceptance {
                     id
                 });
             let second = world.take_in("b");
+            let (reads, gets) = (world.store.clock_reads(), world.store.gets().len());
+            let drawn = world.draws();
             let b = world.kernel().bind(second).unwrap().expect("a task for b");
+            let rule = "the creating bind reads the store's clock once";
+            assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
+            let rule = "the creating bind draws once, for the task's id";
+            assert_eq!(world.draws() - drawn, 1, "{rule}");
+            let read = world.store.gets();
+            let rows = read[gets..]
+                .iter()
+                .filter(|key| !matches!(key, Key::Scope(_)));
+            let rows: Vec<&Key> = rows.collect();
+            let rule = "the creating bind reads the event once and beside it scope rows alone";
+            assert_eq!(rows, [&Key::Event(second)], "{rule}");
             let c = world.leased("c");
             let request = world.effect("cancelled", &payloads[3]);
             let cancelled = world.kernel().request_effect(&c, request).unwrap();
@@ -1348,8 +1384,11 @@ mod acceptance {
             world.refused(&held, branched);
 
             world.advance(gap);
-            world.pause(ScopeId::STORE);
             let lease = world.kernel().claim(b).unwrap();
+            let later = world.scope_id();
+            let rooted = world.kernel().claim(world.task_in(later)).unwrap();
+            world.pause(ScopeId::STORE);
+            world.put_scope(later, None);
             let first = world.effect("first", &payloads[5]);
             let step = Step::new(vec![second], vec![], vec![first.clone()], StepEnd::Continue);
             assert_eq!(world.kernel().commit_step(&lease, step), Ok(()));
@@ -1365,9 +1404,6 @@ mod acceptance {
             world.refused(&lease, fresh);
             world.refused(&a, again);
 
-            let later = world.scope_id();
-            world.put_scope(later, None);
-            let rooted = world.kernel().claim(world.task_in(later)).unwrap();
             let request = world.effect("late", &payloads[7]);
             let late = world.kernel().request_effect(&rooted, request).unwrap();
             world.refused(&rooted, late);
@@ -1378,8 +1414,26 @@ mod acceptance {
                 .find(|write| write.operation_id() == receipted);
             let receipt = write.expect("the held write").receipt().clone();
             let confirmed = Ok(OperationState::Confirmed);
-            assert_eq!(world.kernel().record_receipt(receipted, receipt), confirmed);
+            let (reads, draws) = (world.store.clock_reads(), world.draws());
+            let gets = world.store.gets().len();
+            let given = world.kernel().record_receipt(receipted, receipt.clone());
+            assert_eq!(given, confirmed);
+            let rule = "the receipt's outcome commit reads the store's clock once";
+            assert_eq!(world.store.clock_reads() - reads, 1, "{rule}");
+            let rule = "the receipt's outcome commit reads the operation's row and no other record";
+            let read = [Key::Operation(receipted)];
+            assert_eq!(world.store.gets()[gets..], read, "{rule}");
             assert_eq!(world.operation(receipted).0, OperationState::Confirmed);
+            let (reads, before) = (
+                world.store.clock_reads(),
+                support::snapshot(world.observer()),
+            );
+            assert_eq!(world.kernel().record_receipt(receipted, receipt), confirmed);
+            let rule =
+                "a receipt given again over a Confirmed row reads no clock and writes nothing";
+            assert_eq!(world.store.clock_reads(), reads, "{rule}");
+            assert_eq!(support::snapshot(world.observer()), before, "{rule}");
+            assert_eq!(world.draws(), draws, "neither receipt draws");
             assert_eq!(world.kernel().reconcile(looked), confirmed);
             assert_eq!(world.kernel().cancel_task(c.task), Ok(()));
             assert_eq!(world.rig.task(c.task).0.state, TaskState::Cancelled);
@@ -1522,9 +1576,11 @@ mod acceptance {
             let confirmed = "the held write: Confirmed".to_owned();
             assert!(told.answers.contains(&confirmed), "{:?}", told.answers);
             assert_eq!(told.reads.len(), told.answers.len());
-            // A creating `bind`, the `dispatch` mark, and `publish_denial` call `load_store_scope`.
+            // `claim`, a creating `bind`, the `dispatch` mark, and `publish_denial` call `load_store_scope`.
+            let claims = ["claim", "claim after the park", "claim of a further task"];
             for (verb, [store, _]) in &told.reads {
-                assert_eq!(*store, 0, "{verb} reads the store's scope row");
+                let once = usize::from(claims.contains(&verb.as_str()));
+                assert_eq!(*store, once, "{verb} reads the store's scope row");
             }
             let walks_the_chain = ["read", "wake_context"];
             for (verb, [_, root]) in &told.reads {
@@ -1550,16 +1606,28 @@ mod acceptance {
                 );
                 assert!(paused.scope(held).unwrap().0.paused_at.is_some());
                 let (mut fields, version) = paused.scope(held).unwrap();
+                let lifts = if held == ScopeId::STORE { 3 } else { 0 };
+                assert_eq!(under.lifts, lifts, "{held:?}: the lifts of the pause");
+                let (written, at) = under.pinned.clone().expect("the row as the pause wrote it");
                 assert_eq!(
-                    under.pinned,
-                    Some((fields.clone(), version)),
-                    "{held:?}: the paused row stands, each field and the version, as the pause wrote it"
+                    fields, written,
+                    "{held:?}: the paused row stands, each field as the pause wrote it"
+                );
+                assert_eq!(
+                    version,
+                    at + 2 * lifts,
+                    "{held:?}: the version as the pause wrote it, two higher for each lift"
                 );
                 fields.paused_at = None;
                 match open.scope(held) {
                     Some((row, open_version)) => {
                         assert_eq!(fields, row, "{held:?}: the fields beside paused_at");
-                        assert_eq!(version, open_version + 1, "{held:?}: the pause's one put");
+                        let puts = 1 + 2 * lifts;
+                        assert_eq!(
+                            version,
+                            open_version + puts,
+                            "{held:?}: the pause's put and two for each lift"
+                        );
                     }
                     None => assert_eq!(fields, Scope::store(fields.created_at), "{held:?}"),
                 }
@@ -2409,26 +2477,39 @@ mod acceptance {
             let mut stream = Stream::new(tod_seed(), "chain_depth_limits_hold");
             let payloads = [0, 1, 2].map(|n| format!("deep {n} {}", stream.draw()));
             let short = format!("short {}", stream.draw());
-            let held = stream.index(62);
+            let held = stream.index(61);
             // The mark's leaf occupies `chain[60]`, so `stream.index(60)` selects an ancestor.
             let ancestor = stream.index(60);
             let grown = format!("grown {}", stream.draw());
             let cancelled = format!("cancelled {}", stream.draw());
             let landed = format!("landed {}", stream.draw());
-            // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
-            for (depth, binds) in [(60, true), (61, false)] {
+            // `chain(n)` contains `n + 1` scopes, including the root.
+            for (depth, binds) in [(59, true), (60, false)] {
                 let world = World::new();
                 let chain = world.chain(depth);
                 let leaf = *chain.last().unwrap();
                 let event = world.event_in(leaf, "deep");
                 let (before, draws) = (support::snapshot(world.observer()), world.draws());
                 let attempts = world.store.commit_attempts().len();
+                let gets = world.store.gets().len();
                 let bound = world.kernel().bind(event);
+                let mut read = world.store.gets().split_off(gets);
                 if binds {
-                    let task = bound.unwrap().expect("a task over 61 scopes");
+                    let task = bound.unwrap().expect("a task over 60 scopes");
                     assert_eq!(world.event_row(event).0.task, Some(task));
+                    let rule = "a bind that commits reads the event, the store's scope and each scope once";
+                    assert_eq!(read.len(), 62, "{rule}");
                 } else {
-                    assert_eq!(bound, Err(KernelError::TooLarge), "62 scopes");
+                    assert_eq!(bound, Err(KernelError::TooLarge), "61 scopes");
+                    let rule = "a bind that refuses 61 scopes reads its 63 rows and the same rows once more";
+                    assert_eq!(read.len(), 63 + 63, "{rule}");
+                    let mut again = read.split_off(63);
+                    let mut rows: Vec<Key> = chain.iter().map(|id| Key::Scope(*id)).collect();
+                    rows.extend([Key::Scope(ScopeId::STORE), Key::Event(event)]);
+                    read.sort();
+                    again.sort();
+                    rows.sort();
+                    assert_eq!([read, again], [rows.clone(), rows], "{rule}");
                     assert_eq!(support::snapshot(world.observer()), before);
                     assert_eq!(world.draws(), draws, "the refused bind draws nothing");
                     world.pause(ScopeId::STORE);
@@ -2446,7 +2527,7 @@ mod acceptance {
                     assert_eq!(
                         world.store.commit_attempts().len(),
                         attempts,
-                        "a bind over 62 scopes tries no commit, refused for its size or paused"
+                        "a bind over 61 scopes tries no commit, refused for its size or paused"
                     );
                 }
             }
@@ -2521,7 +2602,7 @@ mod acceptance {
                 (leaf, Box::new(peer_put(&world.rig, Record::Scope(short))))
             }
             let world = World::new();
-            let (leaf, shorten) = shortened(&world, 61);
+            let (leaf, shorten) = shortened(&world, 60);
             let event = world.event_in(leaf, "shortened");
             world.store.after_get(Key::Scope(leaf), shorten);
             let bound = world.kernel().bind(event);
@@ -2531,7 +2612,7 @@ mod acceptance {
             assert_eq!(world.store.commit_attempts(), vec![Ok(())]);
 
             let world = World::new();
-            let leaf = *world.chain(61).last().unwrap();
+            let leaf = *world.chain(60).last().unwrap();
             let event = world.event_in(leaf, "bound by a peer");
             let task = world.task_in(leaf);
             let (mut bound, _) = world.event_row(event);
@@ -2553,9 +2634,9 @@ mod acceptance {
                 "the bind answers the peer's task and tries no commit"
             );
 
-            // A store pause after bind reads the store row takes precedence over the 62-scope size error.
+            // A store pause after bind reads the store row takes precedence over the 61-scope size error.
             let world = World::new();
-            let leaf = *world.chain(61).last().unwrap();
+            let leaf = *world.chain(60).last().unwrap();
             let event = world.event_in(leaf, "paused behind the store's read");
             let pause = world.pause_hook(ScopeId::STORE);
             world.store.after_get(Key::Scope(leaf), pause);

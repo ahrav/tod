@@ -953,6 +953,7 @@ fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
         "tests::opaque_panic_fixtur",
         "panic_fixture_passes_or_panics",
         "--nocapture",
+        "--test-threads=1",
     ];
     for case in [nested::NESTED_PANIC, OPAQUE_PANIC] {
         let panics = |seed: &u64| {
@@ -1258,6 +1259,7 @@ fn a_violation_through_the_evaluation_entry_names_its_clause_the_seed_and_the_st
         fence: None,
         step: None,
         registration: None,
+        paths: None,
     };
     assert!(evaluate(&mut report, 7, &point));
     let failure = report.failure.as_ref().expect("the edited value fails");
@@ -1787,6 +1789,7 @@ fn a_settled_wait_edited_at_the_same_version_fails_i3_c() {
         fence: None,
         step: None,
         registration: None,
+        paths: None,
     };
     assert!(evaluate(&mut judged, 2, &point));
     let failure = judged.failure.as_ref().expect("the edit fails");
@@ -2617,7 +2620,7 @@ fn lost_claim_scenario() -> (Scenario, Arc<Mutex<LostClaim>>) {
 #[test]
 fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry() {
     use crate::faults::{ANSWERED, KIND_MOVE};
-    let seed = 826;
+    let seed = 2242;
     assert_eq!(crate::seed::cohort(seed), 2, "duplicate and delay");
     let (scenario, seen) = lost_claim_scenario();
     let report = run(scenario, CASE, seed, Oracle::On);

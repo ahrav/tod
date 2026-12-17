@@ -12,6 +12,10 @@
 //! `ATTEMPTS` counts every plan of one transaction.
 //! A failure the verb cannot store as an outcome ends it with an error.
 //! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
+//! `docs/decisions/205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md` specifies the trace
+//! entries of the causal path. `bind` writes the task's first trace entry in the commit that creates the task.
+//! The commit that stores an operation's outcome writes the receipt or error trace entry. If the outcome commit
+//! settles an open attempt, the same commit also writes the attempt's trace entry.
 //! `intake` returns every chunk it knows was committed.
 //!
 //! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
@@ -39,6 +43,7 @@ use tod_core::records::{
 use tod_core::trace::TraceError;
 
 mod context;
+mod entries;
 mod gate;
 mod intake;
 mod leases;
@@ -86,6 +91,11 @@ pub enum KernelError {
     Unproven(CheckStage),
     LeaseLost,
     LeaseHeld,
+    /// `claim` read a pause time on the store's own scope row.
+    Paused,
+    /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`. The first such answer at one
+    /// fencing token of the task follows the commit of the restart alert's note.
+    RestartBound,
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
@@ -178,6 +188,8 @@ impl fmt::Display for KernelError {
             Self::Unproven(stage) => write!(f, "the finish fails the {stage:?} stage"),
             Self::LeaseLost => f.write_str("the lease is lost"),
             Self::LeaseHeld => f.write_str("another worker holds the lease"),
+            Self::Paused => f.write_str("the store is paused"),
+            Self::RestartBound => f.write_str("the task reached its restart bound"),
             Self::TaskCancelled => f.write_str("the task is cancelled"),
             Self::OutcomeUnknown => f.write_str("the outcome of the send is unknown"),
             Self::SourceUnreadable => f.write_str("the source's read failed"),
@@ -219,7 +231,8 @@ impl<S> From<machines::Refused<S>> for KernelError {
     }
 }
 
-/// A failed store read, blob call, intake acknowledgement or destination lookup returns `Unavailable`.
+/// A failed store read, blob call, intake acknowledgement, destination lookup or reading of the store's clock
+/// returns `Unavailable`.
 fn unavailable(_: PortError) -> KernelError {
     KernelError::Unavailable
 }
