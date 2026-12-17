@@ -8841,12 +8841,20 @@ fn counting(
     let count = Arc::clone(count);
     move |at: &Path| {
         let seen = Arc::clone(&count);
-        watched(at, move |pragma| {
-            if !checkpoint_pragma(pragma) {
+        watching(at, move |action| {
+            let AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } = action
+            else {
+                return Authorization::Allow;
+            };
+            if !checkpoint_pragma(pragma_name) {
                 return Authorization::Allow;
             }
             seen.fetch_add(1, Ordering::Relaxed);
-            if deny {
+            let truncating = pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("truncate"));
+            if deny && truncating {
                 Authorization::Deny
             } else {
                 Authorization::Allow
@@ -9313,14 +9321,14 @@ fn a_denied_checkpoint_refuses_the_open_at_the_step_and_copies_no_frame() {
     };
     assert_eq!(
         (refused.map(drop), count.load(Ordering::Relaxed)),
-        (Err(denied), 1),
-        "the denied statement refuses the open behind one compilation"
+        (Err(denied), 2),
+        "the denied truncating statement refuses the open behind the reading"
     );
     let length = u64::try_from(before.1.len()).expect("a length");
     assert_eq!(
         calls.take(),
-        [("directory", length)],
-        "the refused open syncs the directory alone"
+        [("directory", length), ("log", length)],
+        "the refused open syncs the directory and the log at its length"
     );
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
     reopens(
