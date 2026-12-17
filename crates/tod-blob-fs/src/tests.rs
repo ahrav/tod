@@ -3868,10 +3868,16 @@ mod first_use {
     #[test]
     fn a_busy_step_answers_unavailable_leaves_the_handle_usable_and_runs_again() {
         let legs = [
-            ("writer", 71, "BEGIN IMMEDIATE", "ROLLBACK"),
-            ("reader", 72, "BEGIN; SELECT count(*) FROM blob;", "COMMIT"),
+            ("writer", 71, "BEGIN IMMEDIATE", "ROLLBACK", (1, 0)),
+            (
+                "reader",
+                72,
+                "BEGIN; SELECT count(*) FROM blob;",
+                "COMMIT",
+                (2, 2),
+            ),
         ];
-        for (leg, draw, begin, end) in legs {
+        for (leg, draw, begin, end, (runs, reads)) in legs {
             let peer = peer(
                 &format!("a_busy_step_beside_a_{leg}"),
                 draw,
@@ -3892,13 +3898,13 @@ mod first_use {
                 .expect_err("the step meets the peer's lock");
             assert_eq!(
                 counts.read(),
-                (checkpoints + 1, timeouts + 2),
-                "{leg}: a busy answer with frame counts runs one checkpoint and reads the timeout ahead of it and behind its restore"
+                (checkpoints + runs, timeouts + reads),
+                "{leg}: a busy answer runs the reading, and the pass where the write lock was free, which reads the timeout ahead of it and behind its restore"
             );
             assert_eq!(super::busy_timeout(&store, peer.at), 0);
             assert_eq!(
                 counts.read(),
-                (checkpoints + 1, timeouts + 3),
+                (checkpoints + runs, timeouts + reads + 1),
                 "{leg}: the authorizer counts a timeout read"
             );
             assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
@@ -4043,7 +4049,7 @@ mod first_use {
                 .expect("install the progress handler");
         });
         let before = snapshot(&peer.path);
-        assert_eq!(settings(&store, peer.at), (77, false));
+        assert_eq!(settings(&store, peer.at), (77, true));
         armed.store(true, Ordering::SeqCst);
         let error = store
             .put(peer.at, B)
@@ -4153,8 +4159,8 @@ mod first_use {
         assert_eq!(first_fault, None, "a busy step quarantines nothing");
         assert_eq!(first_runs, 1, "a zero timeout runs the statement once");
         assert_eq!(
-            first_reads, 2,
-            "the step reads the timeout ahead of its run and behind its restore"
+            first_reads, 0,
+            "the step waits at BEGIN IMMEDIATE ahead of its checkpoint and reads no timeout"
         );
         assert_eq!(
             second,
@@ -4173,8 +4179,8 @@ mod first_use {
         );
         assert_eq!(
             timeouts.load(Ordering::SeqCst),
-            4,
-            "each of the two steps reads the timeout ahead of its first run and behind its restore"
+            2,
+            "the second step reads the timeout ahead of its checkpoint's first run and behind its restore"
         );
         assert_eq!(store.fault(), None);
         assert_eq!(log_len(&path), 0, "the log holds no byte");
@@ -4358,8 +4364,8 @@ mod first_use {
         assert_eq!(store.fault(), None, "a busy step quarantines nothing");
         assert_eq!(
             counts.read(),
-            (checkpoints + 1, timeouts + 2),
-            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
+            (checkpoints + 2, timeouts + 2),
+            "the step runs the reading and one checkpoint, and reads the timeout ahead of the checkpoint and behind its restore"
         );
         let (after, mark) = marks();
         assert_eq!(after, frames, "the log keeps its frames");
@@ -4669,8 +4675,8 @@ mod first_use {
             "each checkpoint statement that the step compiled ran"
         );
         assert_eq!(
-            reads, 2,
-            "the step reads the timeout ahead of its first run and behind its restore"
+            reads, 0,
+            "the step waits out its busy timeout at BEGIN IMMEDIATE and reads no timeout"
         );
         reader
             .execute_batch("COMMIT")
@@ -4844,7 +4850,7 @@ mod first_use {
         const INTERRUPTED: &str = "empty the compartment's log failed: other error, code 9";
         {
             let (leg, draw) = ("timeout", 90);
-            let mut peer = peer(
+            let peer = peer(
                 &format!("an_engine_error_behind_the_{leg}s_row"),
                 draw,
                 Durability::Full,
@@ -4892,22 +4898,7 @@ mod first_use {
                     .execute_batch("BEGIN; SELECT count(*) FROM blob;")
                     .expect("hold a reader's snapshot");
                 insert(&peer.connection, b"the peer's payload C");
-                let (answers, answered) = mpsc::channel();
-                let (handle, at) = (Arc::clone(&store), peer.at);
-                peer.connection
-                    .busy_handler(Some(move |_| {
-                        let _ = answers.send(handle.put(at, B));
-                        false
-                    }))
-                    .expect("install the peer's busy handler");
-                let busy: i64 = peer
-                    .connection
-                    .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
-                    .expect("run the peer's checkpoint");
-                assert_eq!(busy, 1, "the peer's checkpoint ended at its reader");
-                answered
-                    .try_recv()
-                    .expect("the peer's checkpoint waited at its reader")
+                store.put(peer.at, B)
             };
             assert!(
                 !armed.load(Ordering::SeqCst),
@@ -4922,11 +4913,11 @@ mod first_use {
                 ("empty the compartment's log", ErrorClass::Other, 9),
                 "{leg}"
             );
-            let ran = (checkpoints, 1);
+            let ran = (checkpoints + 1, 1);
             assert_eq!(
                 counts.read(),
                 ran,
-                "{leg}: the read of the timeout ahead of the checkpoint statement fails, and no checkpoint statement runs"
+                "{leg}: the reading runs, the read of the timeout ahead of the checkpoint statement fails, and no checkpoint statement runs"
             );
             assert!(
                 log_len(&peer.path) > 0,
@@ -5047,8 +5038,8 @@ mod first_use {
         );
         assert_eq!(
             counts.read(),
-            (checkpoints + 1, timeouts + 2),
-            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
+            (checkpoints + 2, timeouts + 2),
+            "the step runs the reading and one checkpoint, and reads the timeout ahead of the checkpoint and behind its restore"
         );
         assert_eq!(
             log_len(&peer.path),
@@ -5061,8 +5052,8 @@ mod first_use {
         );
         assert_eq!(
             settings(&store, peer.at),
-            (77, false),
-            "a held-back step sets no setting"
+            (77, true),
+            "behind a held-back step the close checkpoint stays held"
         );
         assert_eq!(
             store.put(peer.at, B),
