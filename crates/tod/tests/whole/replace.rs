@@ -1051,6 +1051,15 @@ pub fn sweep(shape: Shape) {
             }
         }
     }
+    if has("stallstep") {
+        let free = |site: &&&str| !site.ends_with(":locked") && !site.ends_with(":renamed");
+        for round in 0..crate::number(CARRY_ROUNDS).unwrap_or(1) {
+            for (nth, site) in STEP_SITES.iter().filter(free).enumerate() {
+                let name = format!("stallstep-{nth}-{round}");
+                cuts.push((name, vec![Cut::StallNamed(site)]));
+            }
+        }
+    }
     if has("carry2") {
         for round in 0..crate::number(CARRY_ROUNDS).unwrap_or(1) {
             for (first, earlier) in CARRY_SITES.iter().enumerate() {
