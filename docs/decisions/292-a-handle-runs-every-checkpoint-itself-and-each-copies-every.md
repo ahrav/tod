@@ -176,7 +176,9 @@ source alone, since no case can fail a sync. A change of the engine's version la
 and with that part of `walCheckpoint`, from the copy loop to the store of the mark, read again at the new version,
 or with a run of the sync-fault harness over the new build. Every pass and every reading takes the mark that the
 index holds for the current log as true, as the engine's own checkpoints and its last-close checkpoint do, so a
-truncating pass that reads whole rests on that mark. A mark at or above the log's frame count can come from a
+truncating pass that reads whole rests on that mark; with no foreign writer of the index the mark is false where a
+process of this binary is killed inside the engine's restart of the log beside a peer of another process that stays
+open, as limit 9 states. A mark at or above the log's frame count can come from a
 process killed inside the engine's restart of a log, between the store of the new header and the store of the
 copied count (`sqlite3.c` 69113 to 69116), as limit 2 of "A handle's first use empties a log that holds bytes"
 records; a reading then shows nothing owed, and a pass copies nothing behind that mark. A pass copies each frame as the log holds it, with no check of
@@ -236,7 +238,7 @@ What changes for a caller:
   write answers `Unavailable` at once: `PRAGMA busy_timeout` reads 0 for such a connection, the restore at 0 leaves
   no handler, and the binding gives no read of an installed one.
 
-Eight limits stay.
+Nine limits stay.
 
 1. A peer's automatic checkpoint. A connection that runs the engine's automatic checkpoint beside the store can still
    make an early pass: a handle of a build from before this entry, an adopted connection whose caller left the
@@ -275,6 +277,25 @@ Eight limits stay.
    back under load. `threshold` and `bound` are fixed figures, and no setting sets either.
 8. `NoSync`. The passes run in both modes; the mode promises nothing after a power loss, as before, the step does not
    run under it, and no case of this entry runs under it.
+9. A mark above the frame count. Where the index's mark stands above its frame count, the reading behind a commit
+   runs no pass and the put answers `Ok`, since `copy` runs a pass only for more frames than the mark; a `get` of
+   that payload can answer an I/O error, since a reader takes the pages of every frame up to the mark from the
+   file, where a payload's page past the file's end reads short (`sqlite3.c` 70213, 70545 to 70546, 78036 to
+   78044); a truncating pass, of the first-use step or at the bound, copies nothing, empties the log and answers
+   whole (69176, 69315 to 69338); and a last close removes the log (69488 to 69517). A put acknowledged in that
+   state is lost, and the compartment's file can then read corrupt, since a pass behind later puts that carry the
+   log past the mark copies only the frames above it (69266). Two roads make that state. One is a foreign writer
+   of the index, which the landed precondition "One host, and the compiled-in engine alone on a live store" rules
+   out. The other is the engine's own restart of the log, which stores the header with a frame count of 0 and then
+   the mark (`walRestartHdr`, 69114 to 69115): a process of this binary killed between the two stores, beside a
+   peer of another process that stays open, leaves the mark of the old log beside the header of the new one. A
+   measurement of the decision panel outside the repository made that state on this entry's build with processes
+   of this binary alone; no case of this repository makes it. The first deployment keeps one owning process a
+   root, which rules the peer out; issue 295 writes the entry on that window for the three stores, and the record
+   store's entry of issue 291 states the same limit for its log. The guard in `copy` that the review's finding
+   asked for is not taken: the decision panel's build of it changes the answer of that one put and keeps the
+   payload only where the same connection closes the file last, and beside a peer whose step runs first the
+   payload is lost all the same.
 
 **The cases.** Nine unit cases of the crate's module `tests::first_use::passes` hold the rule. A pass that a reader
 behind the log's end holds back, behind a put past the threshold on a connection of the lazy open, leaves the mark at
