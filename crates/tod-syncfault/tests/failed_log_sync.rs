@@ -628,3 +628,11 @@ scenario!(
     "c1:p6",
     RestThenReopen,
 );
+scenario!(
+    blob_store_keeps_its_puts_inside_the_copy_behind_a_reopen_of_a_filled_compartment,
+    inside_the_copy_behind_the_reopen,
+    "blobs-servepick",
+    "c1:p201",
+    RestThenReopen,
+    #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that a failed close left"]
+);

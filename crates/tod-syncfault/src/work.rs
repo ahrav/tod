@@ -497,6 +497,13 @@ impl Store for Blobs {
             let late = [Put("c1:p8"), Put("c2:p9"), Put("c1:p10")];
             return early.into_iter().chain(failed).chain(late).collect();
         }
+        if variant() == "servepick" && phase == "first" {
+            let pick = std::env::var("SYNCFAULT_PICK").unwrap_or_else(|_| "c1:p201".to_owned());
+            let pick: &'static str = Box::leak(pick.into_boxed_str());
+            let fill = [Create, Op::Puts(150), Close, Open];
+            let late = [Put("c1:p151"), Put(pick), Put("c1:p152"), Put("c2:p9")];
+            return fill.into_iter().chain(late).collect();
+        }
         if variant() == "getter" && phase != "first" {
             // The second process reads and closes, so its handle never reaches a first put.
             return vec![Open, Op::Peek, Close];
@@ -1466,6 +1473,7 @@ fn base(store: &str) -> &str {
         "adopted",
         "servelong",
         "serveturn",
+        "servepick",
         "serve",
     ] {
         if let Some(short) = store
