@@ -419,3 +419,107 @@ fn every_payload_is_read_behind_a_refused_write_of_a_compartments_file() {
 fn the_record_stores_first_use_step_answers_a_refused_write_with_an_error() {
     the_call_answers_an_error("records", &[1, 8, 16]);
 }
+
+impl Case {
+    fn set_up(&self, fill: Option<Fill>) -> String {
+        let mut command = Command::new(EXE);
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with("SYNCFAULT_") || name.starts_with("ORDER_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .arg("setup")
+            .arg(self.dir.join("world"))
+            .env("LD_PRELOAD", library())
+            .env("SYNCFAULT_SHADOW", self.dir.join("shadow"))
+            .env("SYNCFAULT_STEP", self.dir.join("step"))
+            .env("SYNCFAULT_KERNEL", "skip")
+            .env("SYNCFAULT_NAMES", "journal")
+            .env("SYNCFAULT_DATA", "drop")
+            .env("SYNCFAULT_FAIL", "0")
+            .env("SYNCFAULT_NOTE", self.dir.join("refused"));
+        if let Some(fill) = fill {
+            command
+                .env("SYNCFAULT_FULL", fill.call.to_string())
+                .env("SYNCFAULT_FULL_SHAPE", fill.shape);
+        }
+        let output = command.output().expect("start the set-up");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn leftovers(&self) -> usize {
+        let entries = fs::read_dir(self.dir.join("world/var/tod"));
+        let names = entries.into_iter().flatten().flatten();
+        names
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("setup-"))
+            .count()
+    }
+}
+
+#[test]
+fn the_services_set_up_completes_with_room_behind_a_set_up_that_the_volume_refused() {
+    let mut refused = 0;
+    for call in 1..400 {
+        let case = Case::new();
+        let fill = Fill {
+            call,
+            shape: "rest",
+            file: None,
+        };
+        let first = case.set_up(Some(fill));
+        if case.text("refused").is_empty() {
+            assert_eq!(first, "SETUP\tOK", "a set-up that met no refusal");
+            break;
+        }
+        refused += 1;
+        assert!(
+            first.starts_with("SETUP\tERR"),
+            "the set-up behind refused call {call}: {first}"
+        );
+        assert!(
+            case.leftovers() <= 1,
+            "the leftovers behind refused call {call}"
+        );
+        let second = case.set_up(None);
+        assert_eq!(
+            second, "SETUP\tOK",
+            "the set-up with room behind refused call {call}"
+        );
+    }
+    assert!(refused > 0, "no set-up met the full volume");
+}
+
+#[test]
+fn eight_set_ups_that_the_volume_refused_strand_the_root() {
+    let case = Case::new();
+    let fill = Fill {
+        call: 20,
+        shape: "rest",
+        file: None,
+    };
+    for round in 1..=7 {
+        let answer = case.set_up(Some(fill));
+        assert!(answer.starts_with("SETUP\tERR"), "set-up {round}: {answer}");
+        assert_eq!(
+            case.leftovers(),
+            round,
+            "the leftovers behind set-up {round}"
+        );
+    }
+    let spare = Case::new();
+    for _ in 1..=7 {
+        spare.set_up(Some(fill));
+    }
+    assert_eq!(
+        spare.set_up(None),
+        "SETUP\tOK",
+        "room behind seven refusals"
+    );
+    let eighth = case.set_up(Some(fill));
+    assert!(eighth.starts_with("SETUP\tERR"), "set-up 8: {eighth}");
+    assert_eq!(case.leftovers(), 8, "the leftovers behind set-up 8");
+    let stranded = case.set_up(None);
+    assert_eq!(stranded, "SETUP\tERR\tstores", "room behind eight refusals");
+}
