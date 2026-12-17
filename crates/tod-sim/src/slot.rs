@@ -4,17 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, Origin, Scope,
-    ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+    ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, OperationId,
+    Origin, Scope, ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Verb, Window, hold};
+use crate::ports::{Engine, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
@@ -320,8 +321,8 @@ impl SlotContext {
         self.lease = None;
     }
 
-    pub fn window(&self) -> Option<Window> {
-        self.shared.engine.window(self.slot)
+    pub fn window(&self, stage: Stage) -> Option<Window> {
+        self.shared.engine.window(self.slot, stage)
     }
 }
 
@@ -515,6 +516,118 @@ pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
 
 pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
     counted(snapshot, task).is_some()
+}
+
+/// `holds` tests whether `snapshot` supports the refusal on this ground.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ground {
+    Unproven(TaskId),
+    Denied(OperationId),
+    /// A chain of `least` scopes from `scope` puts the verb's commit past `TRANSACTION_BOUND`.
+    TooLarge {
+        scope: ScopeId,
+        least: usize,
+    },
+}
+
+impl Ground {
+    #[must_use]
+    pub const fn stage(&self) -> Stage {
+        match self {
+            Self::Unproven(_) => Stage::Protected,
+            Self::Denied(_) => Stage::Denied,
+            Self::TooLarge { .. } => Stage::Size,
+        }
+    }
+
+    #[must_use]
+    pub fn holds(&self, snapshot: &Snapshot) -> bool {
+        match self {
+            Self::Unproven(task) => !protected(snapshot, *task),
+            Self::Denied(id) => denied(snapshot, *id),
+            Self::TooLarge { scope, least } => {
+                chain(snapshot, *scope).is_some_and(|chain| chain.len() >= *least)
+            }
+        }
+    }
+}
+
+/// `denied` tests the send gate for operation `id`. A denial requires both the operation row and its task row.
+#[must_use]
+pub fn denied(snapshot: &Snapshot, id: OperationId) -> bool {
+    let Some(operation) = snapshot.operation(id) else {
+        return false;
+    };
+    let Some(task) = snapshot.task(operation.task) else {
+        return false;
+    };
+    let to = &operation.destination;
+    let granted = chain(snapshot, task.scope).is_some_and(|chain| {
+        chain
+            .iter()
+            .all(|scope| scope.paused_at.is_none() && scope.authority.can_publish(to))
+    });
+    store_paused(snapshot) || !granted || (task.exposed && task.read_private)
+}
+
+/// `Bind` and leased `Dispatch` commits count four entries besides the scope chain toward `TRANSACTION_BOUND`.
+#[must_use]
+pub fn grounds(
+    verb: &Verb,
+    lease: Option<&Lease>,
+    snapshot: &Snapshot,
+    judged: bool,
+) -> Vec<Ground> {
+    let least = |beside: usize| (TRANSACTION_BOUND + 1).saturating_sub(beside);
+    let mut grounds = Vec::new();
+    match (verb, lease) {
+        (Verb::Bind(event), _) => {
+            if let Some(event) = snapshot.event(*event) {
+                let scope = event.scope;
+                grounds.push(Ground::TooLarge {
+                    scope,
+                    least: least(4),
+                });
+            }
+        }
+        (Verb::Dispatch(id), Some(lease)) => {
+            let held = snapshot.operation(*id);
+            if held.is_some_and(|held| !is_owner_bound(&held.destination)) {
+                grounds.push(Ground::Denied(*id));
+            }
+            if let Some(task) = snapshot.task(lease.task) {
+                let scope = task.scope;
+                grounds.push(Ground::TooLarge {
+                    scope,
+                    least: least(4),
+                });
+            }
+        }
+        (
+            Verb::CommitStep {
+                then: StepEnd::Finish,
+                handled,
+                waits,
+                ..
+            },
+            Some(lease),
+        ) => {
+            if judged {
+                grounds.push(Ground::Unproven(lease.task));
+            }
+            let task = snapshot.task(lease.task);
+            let finding = task.filter(|task| matches!(task.serves, Serves::Finding(_)));
+            if let Some(task) = finding.filter(|_| waits.is_empty()) {
+                let scope = task.scope;
+                grounds.push(Ground::TooLarge {
+                    scope,
+                    least: least(2 + handled.len()),
+                });
+            }
+        }
+        _ => {}
+    }
+    grounds
 }
 
 pub const PAST_ROOM: &str = "finish.past_room";

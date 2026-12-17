@@ -21,19 +21,26 @@ pub const I4_LADDER: &str = "sim::i4::a_walk_across_two_moved_rows_plans_again";
 /// second reads 64 scopes, more than any one state of the store held and more than a transaction holds.
 pub const LADDERS: [usize; 2] = [56, 6];
 
-/// The shape of `sim::i4` with the operator on the fixture's ladders.
-fn ladder(seed: u64, oracle: Oracle) -> Report {
-    captured(I4_LADDER, seed, || {
-        let plan = TaskPlan::new(&I4_SHAPE, I4_LADDER, seed);
+pub const I4_DENIAL: &str = "sim::i4::a_denied_send_rests_on_one_state_of_the_authority";
+
+pub const I4_SPAN: &str = "sim::i4::a_size_refusal_rests_on_one_state_of_the_chain";
+
+fn laddered(
+    case: &'static str,
+    ladders: &[usize],
+    operator: Operator,
+    seed: u64,
+    oracle: Oracle,
+) -> Report {
+    captured(case, seed, || {
+        let plan = TaskPlan::new(&I4_SHAPE, case, seed);
         let mut scenario = scenario(&plan, &I4_SHAPE);
-        scenario.fixture.ladders = LADDERS.to_vec();
+        scenario.fixture.ladders = ladders.to_vec();
         // The operator holds the first slot, so the liveness phase restores a hung row ahead of every other
         // slot's step and plans no walk of a ladder.
         scenario.slots.pop();
-        scenario
-            .slots
-            .insert(0, vec![Box::new(Operator::on_ladders())]);
-        run(scenario, I4_LADDER, seed, oracle)
+        scenario.slots.insert(0, vec![Box::new(operator)]);
+        run(scenario, case, seed, oracle)
     })
 }
 
@@ -69,7 +76,17 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I4_LADDER,
             invariant: 4,
-            run: ladder,
+            run: |seed, oracle| laddered(I4_LADDER, &LADDERS, Operator::on_ladders(), seed, oracle),
+        },
+        Case {
+            name: I4_DENIAL,
+            invariant: 4,
+            run: |seed, oracle| laddered(I4_DENIAL, &[1], Operator::on_detour(), seed, oracle),
+        },
+        Case {
+            name: I4_SPAN,
+            invariant: 4,
+            run: |seed, oracle| laddered(I4_SPAN, &LADDERS, Operator::on_span(), seed, oracle),
         },
         Case {
             name: I4_RESULTS,

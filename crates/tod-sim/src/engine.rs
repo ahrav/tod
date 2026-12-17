@@ -34,7 +34,7 @@ use crate::faults::{
 };
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
-    Verb, Window, hold,
+    Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -42,8 +42,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Counted, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, counted,
-    finished, registration,
+    Attempt, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step,
+    counted, finished, grounds, registration,
 };
 use crate::world::World;
 
@@ -204,7 +204,7 @@ struct Core {
     lost_send: Option<(OperationId, Option<WorkerId>)>,
     /// The first rung of the fixture's last ladder, where the fixture holds two ladders or more.
     far_rung: Option<ScopeId>,
-    windows: BTreeMap<SlotId, (TaskId, Window, Vec<Counted>)>,
+    windows: BTreeMap<SlotId, Vec<Held>>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -1191,20 +1191,15 @@ impl Run {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
-            for (task, window, passing) in core.windows.values_mut() {
-                match counted(&after, *task) {
-                    Some(rows) => {
-                        window.passed = true;
-                        if !passing.contains(&rows) {
-                            passing.push(rows);
-                        }
-                    }
-                    None => window.refused = true,
-                }
+            for held in core.windows.values_mut().flatten() {
+                held.take(&after);
             }
             let passing = rules.finished.as_ref().and_then(|(mark, _)| {
-                let held = core.windows.get(&mark.slot);
-                held.map(|(_, _, passing)| passing.clone())
+                let held = core.windows.get(&mark.slot)?;
+                let held = held
+                    .iter()
+                    .find(|held| held.ground.stage() == Stage::Protected)?;
+                Some(held.passing.clone())
             });
             (before, core.snapshots, core.paths.clone(), passing)
         };
@@ -1394,10 +1389,49 @@ struct Rules {
     finished: Option<(Mark, usize)>,
 }
 
+/// One ground of the slot's last verb, judged at the verb's start mark and after each applied commit since.
+struct Held {
+    ground: Ground,
+    window: Window,
+    /// `passing` retains distinct `Counted` values from snapshots that passed the protected check.
+    passing: Vec<Counted>,
+}
+
+impl Held {
+    fn open(ground: Ground, state: &Snapshot) -> Self {
+        let mut held = Self {
+            ground,
+            window: Window::default(),
+            passing: Vec::new(),
+        };
+        held.take(state);
+        held
+    }
+
+    fn take(&mut self, state: &Snapshot) {
+        let refused = match &self.ground {
+            Ground::Unproven(task) => match counted(state, *task) {
+                Some(rows) => {
+                    if !self.passing.contains(&rows) {
+                        self.passing.push(rows);
+                    }
+                    false
+                }
+                None => true,
+            },
+            ground => ground.holds(state),
+        };
+        self.window.refused |= refused;
+        self.window.passed |= !refused;
+    }
+}
+
 impl Engine for Run {
-    fn window(&self, slot: SlotId) -> Option<Window> {
+    fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
         let core = self.core();
-        core.windows.get(&slot).map(|(_, window, _)| *window)
+        let held = core.windows.get(&slot)?;
+        let held = held.iter().find(|held| held.ground.stage() == stage)?;
+        Some(held.window)
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
@@ -1895,19 +1929,20 @@ impl Engine for Run {
                 ..
             }
         );
-        let judged = finish && self.oracle == Oracle::On && self.world.judged().is_some();
-        let window = lease.filter(|_| judged).map(|lease| {
-            let rows = counted(&self.world.snapshot(), lease.task);
-            let window = Window {
-                passed: rows.is_some(),
-                refused: rows.is_none(),
-            };
-            (lease.task, window, rows.into_iter().collect())
-        });
+        let windowed = finish || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
+        let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
+            let state = self.world.snapshot();
+            let judged = self.world.judged().is_some();
+            let grounds = grounds(verb, lease, &state, judged);
+            let open = |ground| Held::open(ground, &state);
+            grounds.into_iter().map(open).collect()
+        } else {
+            Vec::new()
+        };
         let mut core = self.core();
         core.windows.remove(&slot);
-        if let Some(window) = window {
-            core.windows.insert(slot, window);
+        if !held.is_empty() {
+            core.windows.insert(slot, held);
         }
         let flight = Flight {
             mark: Mark {

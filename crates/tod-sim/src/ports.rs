@@ -361,9 +361,16 @@ pub trait Engine: Send + Sync {
     /// with `LOCAL_BOUND_PANIC`.
     fn local(&self, slot: SlotId) -> bool;
 
-    fn window(&self, _slot: SlotId) -> Option<Window> {
+    fn window(&self, _slot: SlotId, _stage: Stage) -> Option<Window> {
         None
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Protected,
+    Denied,
+    Size,
 }
 
 /// A valid refusal requires one store state during the call that contains all rows supporting the refusal.

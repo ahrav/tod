@@ -15,7 +15,7 @@ use tod_core::records::{
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
-use crate::ports::{Verb, Window};
+use crate::ports::{Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
@@ -24,6 +24,12 @@ use crate::world::World;
 pub const CLAIM: u16 = 0x0200;
 
 pub const FINISH_UNPROVEN: &str = "finish.unproven";
+
+/// The bind, mark, and finish counters count `TooLarge` responses only when the size window witnesses a state
+/// above the bound.
+pub const BIND_TOO_LARGE: &str = "bound.bind_too_large";
+pub const MARK_TOO_LARGE: &str = "bound.mark_too_large";
+pub const FINISH_TOO_LARGE: &str = "bound.finish_too_large";
 
 /// `Acted`: the step took an action, whatever its verb answered. `Idle`: nothing was enabled, or the only
 /// enabled attempt is held on unchanged state.
@@ -344,6 +350,33 @@ fn finish_class(
     classify(error, false)
 }
 
+/// A `refused` flag in `denied` or `size` witnesses a store state during the call that justifies
+/// `Denied(Publish)` or `TooLarge`, respectively.
+///
+/// # Errors
+///
+/// `windowed` returns `unclassified-error` with the debug representation of `error` for `Denied(Publish)`
+/// when `denied` contains a window with `refused` clear, and for `TooLarge` when `size` is absent or its
+/// `refused` flag is clear. For other errors, `windowed` propagates failures from `classify`.
+pub fn windowed(
+    error: &KernelError,
+    denied: Option<Window>,
+    size: Option<Window>,
+) -> Result<Class, Failure> {
+    let supported = match error {
+        KernelError::Denied(DenialKind::Publish) => denied.is_none_or(|window| window.refused),
+        KernelError::TooLarge => size.is_some_and(|window| window.refused),
+        _ => return classify(error, false),
+    };
+    if supported {
+        return Ok(Class::Refused);
+    }
+    Err(Failure {
+        id: FailureId::UnclassifiedError,
+        detail: format!("{error:?}"),
+    })
+}
+
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
 /// dropped when the finish answers `Ok`. Where the stored task is other than `Running`, or no row is open and
 /// one is passed, the step sets the value aside and returns `Did::Acted`; a later claim takes up the task where
@@ -390,7 +423,13 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
             return Ok(None);
         };
         let judged = ctx.world().judged().is_some();
-        let class = finish_class(&error, ctx.window(), judged)?;
+        let class = if error == KernelError::TooLarge {
+            let class = windowed(&error, None, ctx.window(Stage::Size))?;
+            ctx.count(FINISH_TOO_LARGE);
+            class
+        } else {
+            finish_class(&error, ctx.window(Stage::Protected), judged)?
+        };
         if matches!(error, KernelError::Unproven(_)) {
             ctx.count(FINISH_UNPROVEN);
         }

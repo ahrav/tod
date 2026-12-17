@@ -34,6 +34,10 @@ pub mod witness {
     /// A hang of row `k` counts under `HUNG[k.min(1)]`.
     pub const HUNG: [&str; 2] = ["ladder.hung_source", "ladder.hung_rung"];
     pub const UNHUNG: &str = "ladder.unhung";
+    pub const SPANNED: &str = "ladder.spanned";
+    pub const SHUT: &str = "detour.shut";
+    pub const OUT: &str = "detour.out";
+    pub const BACK: &str = "detour.back";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,38 @@ enum Form {
 enum Moves {
     Grants,
     Ladders,
+    Detour,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trip {
+    Shut,
+    Out,
+    Back,
+    Pause(usize),
+    Resume(usize),
+}
+
+impl Trip {
+    const fn ordinal(self) -> usize {
+        match self {
+            Self::Shut => 0,
+            Self::Out => 1,
+            Self::Back => 2,
+            Self::Pause(target) => 3 + target,
+            Self::Resume(target) => 6 + target,
+        }
+    }
+
+    const fn counter(self) -> &'static str {
+        match self {
+            Self::Shut => witness::SHUT,
+            Self::Out => witness::OUT,
+            Self::Back => witness::BACK,
+            Self::Pause(_) => witness::PAUSED,
+            Self::Resume(_) => witness::RESTORED,
+        }
+    }
 }
 
 /// In the fault phase the operator moves a row only while a bind or a send is open and every scope row holds
@@ -60,6 +96,7 @@ pub struct Operator {
     left: u32,
     /// The hangs left for the time when no bind and no send is open and a task runs toward its finish.
     late: u32,
+    spans: u32,
     moves: Moves,
 }
 
@@ -68,6 +105,7 @@ impl Default for Operator {
         Self {
             left: MOVES,
             late: 0,
+            spans: 0,
             moves: Moves::Grants,
         }
     }
@@ -83,7 +121,28 @@ impl Operator {
         Self {
             left: 2 * MOVES,
             late: MOVES,
+            spans: 0,
             moves: Moves::Ladders,
+        }
+    }
+
+    #[must_use]
+    pub const fn on_span() -> Self {
+        Self {
+            left: 2 * MOVES,
+            late: MOVES,
+            spans: MOVES,
+            moves: Moves::Ladders,
+        }
+    }
+
+    #[must_use]
+    pub const fn on_detour() -> Self {
+        Self {
+            left: 2 * MOVES,
+            late: 0,
+            spans: 0,
+            moves: Moves::Detour,
         }
     }
 }
@@ -223,6 +282,13 @@ impl Operator {
         let mut candidates = Vec::new();
         if let Some(row) = hung {
             candidates.push((2 * row + 1, (row, root, false)));
+            let far = (rows.get(1), tops.get(1).copied().flatten());
+            if let (0, Phase::Fault, (Some(end), Some(top))) = (row, ctx.phase(), far)
+                && self.spans > 0
+                && parent(end) == Some(root)
+            {
+                candidates.push((2 * rows.len(), (1, top, true)));
+            }
         } else if ctx.phase() == Phase::Fault && budget > 0 && (early || running) {
             for (row, top) in tops.iter().enumerate().take(rows.len()) {
                 if let Some(top) = top {
@@ -234,10 +300,18 @@ impl Operator {
         let Some((row, to, hangs)) = ctx.pick(KIND_OPERATE, candidates) else {
             return Ok(Did::Idle);
         };
-        let ordinal = 2 * row + usize::from(!hangs);
+        let spans = hangs && hung.is_some();
+        let ordinal = if spans {
+            2 * rows.len()
+        } else {
+            2 * row + usize::from(!hangs)
+        };
         attempt(ctx, Attempt("climb", ordinal, 0), |ctx| {
             if Self::put(ctx, rows[row], Form::Hang(to), &[]) {
-                if hangs {
+                if spans {
+                    ctx.count(witness::SPANNED);
+                    self.spans = self.spans.saturating_sub(1);
+                } else if hangs {
                     ctx.count(witness::HUNG[row.min(1)]);
                     let budget = if early {
                         &mut self.left
@@ -252,12 +326,130 @@ impl Operator {
             Ok(None)
         })
     }
+
+    /// One commit puts each scope of `rows` as `change` leaves it, under the version read. Returns `true`
+    /// where a host read after the commit finds each row as written.
+    fn turn(ctx: &mut SlotContext, rows: &[ScopeId], change: impl Fn(&mut Scope)) -> bool {
+        let mut transaction = Transaction::new();
+        let mut wrote = Vec::new();
+        for id in rows {
+            let key = Key::Scope(*id);
+            let Ok(Some(read)) = ctx.store().get(&key) else {
+                return false;
+            };
+            let expect = Expect::Version(read.version());
+            let Record::Scope(mut scope) = read.into_record() else {
+                return false;
+            };
+            change(&mut scope);
+            let record = Record::Scope(scope);
+            wrote.push((key, record.clone()));
+            transaction = transaction.put(record, expect);
+        }
+        let _ = ctx.store().commit(transaction);
+        let mut stored = wrote.into_iter();
+        stored.all(|(key, record)| ctx.world().read(&key) == Some(record))
+    }
+
+    fn detour(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        let snapshot = ctx.world().snapshot();
+        let Some((root, rows)) = hangers(ctx, &snapshot) else {
+            return Ok(Did::Idle);
+        };
+        let side = ctx.world().ladders().first();
+        let side = side.and_then(|rungs| rungs.first().copied());
+        let (Some(side), Some(&source)) = (side, rows.first()) else {
+            return Ok(Did::Idle);
+        };
+        let destinations = ctx.world().fixture().destinations.clone();
+        let scopes = snapshot.records().values().map(Versioned::record);
+        let scopes: Vec<&Scope> = scopes
+            .filter_map(|record| match record {
+                Record::Scope(scope) => Some(scope),
+                _ => None,
+            })
+            .collect();
+        let held = |id: ScopeId| scopes.iter().find(|scope| scope.id == id);
+        let hung = held(source).is_some_and(|scope| scope.parent == Some(side));
+        let lacks = |scope: &&&Scope| {
+            destinations
+                .iter()
+                .any(|to| !scope.authority.can_publish(to))
+        };
+        let shut = held(side).filter(lacks).is_some();
+        let targets = [ScopeId::STORE, source, root];
+        let paused = |id: &ScopeId| held(*id).is_some_and(|scope| scope.paused_at.is_some());
+        let paused = targets.iter().position(paused);
+        let free = ctx.phase() == Phase::Fault;
+        let mut trips = Vec::new();
+        if let Some(target) = paused {
+            trips.push(Trip::Resume(target));
+        } else if hung {
+            trips.push(Trip::Back);
+        } else if !shut {
+            trips.extend(free.then_some(Trip::Shut));
+        } else if free && self.left > 0 && open_work(&snapshot) {
+            trips.extend([Trip::Out, Trip::Pause(0), Trip::Pause(1), Trip::Pause(2)]);
+        }
+        let mut candidates: Vec<(usize, Trip)> = trips
+            .into_iter()
+            .map(|trip| (trip.ordinal(), trip))
+            .collect();
+        candidates.retain(|(at, _)| !ctx.tried(Attempt("detour", *at, 0)));
+        let compartments: Vec<CompartmentId> = scopes
+            .iter()
+            .filter(|scope| scope.id != ScopeId::STORE)
+            .map(|scope| CompartmentId::of(scope.id))
+            .collect();
+        let Some(trip) = ctx.pick(KIND_OPERATE, candidates) else {
+            return Ok(Did::Idle);
+        };
+        let shuts = |scope: &mut Scope| {
+            for to in &destinations {
+                scope.authority = without(scope, to, &compartments);
+            }
+        };
+        let opens = |scope: &mut Scope| {
+            let publish = destinations.iter().cloned();
+            scope.authority = publish.fold(scope.authority.clone(), Authority::with_publish);
+        };
+        attempt(ctx, Attempt("detour", trip.ordinal(), 0), |ctx| {
+            let stored = match trip {
+                Trip::Pause(target) => Self::put(ctx, targets[target], Form::Pause, &[]),
+                Trip::Resume(target) => Self::put(ctx, targets[target], Form::Restore, &[]),
+                Trip::Shut => Self::turn(ctx, &[side], shuts),
+                Trip::Out => Self::turn(ctx, &[source, side], |scope| {
+                    if scope.id == source {
+                        scope.parent = Some(side);
+                    } else {
+                        opens(scope);
+                    }
+                }),
+                Trip::Back => Self::turn(ctx, &[source, side], |scope| {
+                    if scope.id == source {
+                        scope.parent = Some(root);
+                    } else {
+                        shuts(scope);
+                    }
+                }),
+            };
+            if stored {
+                ctx.count(trip.counter());
+                if matches!(trip, Trip::Out | Trip::Pause(_)) {
+                    self.left = self.left.saturating_sub(1);
+                }
+            }
+            Ok(None)
+        })
+    }
 }
 
 impl Role for Operator {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        if self.moves == Moves::Ladders {
-            return self.climb(ctx);
+        match self.moves {
+            Moves::Ladders => return self.climb(ctx),
+            Moves::Detour => return self.detour(ctx),
+            Moves::Grants => {}
         }
         let snapshot = ctx.world().snapshot();
         let destinations = ctx.world().fixture().destinations.clone();
