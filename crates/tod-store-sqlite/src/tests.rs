@@ -4878,10 +4878,7 @@ mod directory_sync {
                 assert_eq!(len(&dir), kept, "what the refusal's cleanup leaves; {leg}");
                 let syncs = Syncs::new(&dir, None);
                 let store = body(&dir, Some(connect(&dir)), &syncs).expect("a later call");
-                let mut expected = vec![("directory", Some(0))];
-                if fails {
-                    expected.insert(0, ("log", Some(0)));
-                }
+                let expected = [("log", Some(0)), ("directory", Some(0))];
                 assert_eq!(syncs.calls(), expected, "the later call's syncs; {leg}");
                 assert!(holds(&store, 2), "the later call reads record 2; {leg}");
                 drop(store);
