@@ -9713,9 +9713,18 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
         let before = files(&dir);
         let denying = |file: &Path| {
             let mut truncated = false;
-            watched(file, move |pragma| {
-                truncated |= checkpoint_pragma(pragma);
-                if pragma.eq_ignore_ascii_case("busy_timeout") && (truncated || !late) {
+            watching(file, move |action| {
+                let AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value,
+                } = action
+                else {
+                    return Authorization::Allow;
+                };
+                let truncating =
+                    pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("truncate"));
+                truncated |= checkpoint_pragma(pragma_name) && truncating;
+                if pragma_name.eq_ignore_ascii_case("busy_timeout") && (truncated || !late) {
                     Authorization::Deny
                 } else {
                     Authorization::Allow
@@ -9734,8 +9743,8 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
         let length = u64::try_from(before.1.len()).expect("a length");
         assert_eq!(
             calls.take(),
-            [("directory", length)],
-            "{leg}: the refused open syncs the directory alone"
+            [("directory", length), ("log", length)],
+            "{leg}: the refused open syncs the directory and the log at its length"
         );
         if late {
             assert_eq!(log_length(&dir), 0, "{leg}: the step truncated the log");
@@ -9746,7 +9755,12 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
                 before,
                 "{leg}: the file and the log keep their bytes"
             );
-            reopens(&dir, 1, &[("directory", length), ("log", 0)], leg);
+            reopens(
+                &dir,
+                2,
+                &[("directory", length), ("log", length), ("log", 0)],
+                leg,
+            );
         }
         case.remove();
     }
@@ -9819,6 +9833,7 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
     use std::os::unix::fs::MetadataExt;
     let mut case = case("step-descriptor");
     let (dir, _) = two_commits(&mut case, false);
+    let length = log_length(&dir);
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
     let moved = case.file(case.path().join("log-moved"));
     let identity = |file: &std::fs::Metadata| (file.dev(), file.ino());
@@ -9827,10 +9842,17 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
     let replacing = move |file: &Path| {
         let (log, moved) = (at_log.clone(), at_moved.clone());
         let mut truncated = false;
-        watched(file, move |pragma| {
-            if checkpoint_pragma(pragma) {
-                truncated = true;
-            } else if truncated && pragma.eq_ignore_ascii_case("busy_timeout") {
+        watching(file, move |action| {
+            let AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } = action
+            else {
+                return Authorization::Allow;
+            };
+            if checkpoint_pragma(pragma_name) {
+                truncated = pragma_value.is_some_and(|mode| mode.eq_ignore_ascii_case("truncate"));
+            } else if truncated && pragma_name.eq_ignore_ascii_case("busy_timeout") {
                 truncated = false;
                 std::fs::rename(&log, &moved).expect("move the emptied log away");
                 File::create_new(&log).expect("put another file at the log's name");
@@ -9849,7 +9871,9 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
                 found.len(),
             );
             synced.borrow_mut().push(event);
-            std::fs::rename(&moved, &log)?;
+            if identity(&named) != opened {
+                std::fs::rename(&moved, &log)?;
+            }
         }
         handle.sync_all()
     };
@@ -9858,8 +9882,8 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
         .expect("open beside a replaced entry");
     assert_eq!(
         synced.take(),
-        [(true, false, 0)],
-        "one sync, of the emptied log that the step opened, while another file stands at the log's name"
+        [(true, true, length), (true, false, 0)],
+        "the log's sync at its length, then the emptied log's, while another file stands at the log's name"
     );
     assert_eq!(
         account(&handle),
