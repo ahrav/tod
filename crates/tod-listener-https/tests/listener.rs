@@ -1344,6 +1344,121 @@ fn a_dropped_serving_ends_its_workers_and_closes_its_socket() {
     assert_eq!(refused, Some(io::ErrorKind::ConnectionRefused));
 }
 
+/// The child runs in a process of its own because its two limits bind a whole process. Its address space holds
+/// `STACKS` thread stacks, so the system refuses a later worker's thread. Its descriptor table is full, so each
+/// new socket of the process fails and the rollback runs with every wake connection refused a descriptor.
+#[cfg(target_os = "linux")]
+mod a_start_that_the_system_refuses {
+    use std::fs::File;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::thread;
+
+    use super::*;
+
+    const ROLE: &str = "TOD_LISTENER_CASE_ROLE";
+    /// The stack of each thread that the child spawns, which the standard library reads from `RUST_MIN_STACK`.
+    const STACK: usize = 1 << 30;
+    /// The child's address space in stacks, fewer than `WORKERS`.
+    const STACKS: usize = 5;
+    /// The size of the child's descriptor table, which bounds the descriptors that fill it.
+    const DESCRIPTORS: usize = 64;
+    /// The child's exit status behind its last assertion.
+    const ROLLED_BACK: i32 = 86;
+    const EMFILE: i32 = 24;
+
+    /// `fitting` spawns threads that wait on one lock until the system refuses a thread or `WORKERS` threads
+    /// wait, and returns the count that started.
+    fn fitting() -> usize {
+        let hold = Arc::new(Mutex::new(()));
+        let held = hold.lock().expect("the hold");
+        let mut probes = Vec::with_capacity(WORKERS);
+        while probes.len() < WORKERS {
+            let hold = Arc::clone(&hold);
+            match thread::Builder::new().spawn(move || drop(hold.lock())) {
+                Ok(probe) => probes.push(probe),
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+                    break;
+                }
+            }
+        }
+        drop(held);
+        let fit = probes.len();
+        for probe in probes {
+            probe.join().expect("a probe ends");
+        }
+        fit
+    }
+
+    /// `descriptors` opens descriptors until the system refuses one for the full table, and returns them.
+    fn descriptors() -> Vec<File> {
+        let mut held = Vec::with_capacity(DESCRIPTORS);
+        held.push(File::open("/dev/null").expect("a descriptor"));
+        loop {
+            match held[0].try_clone() {
+                Ok(next) => held.push(next),
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(EMFILE), "{error}");
+                    return held;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn child() {
+        if std::env::var(ROLE).as_deref() != Ok("refused") {
+            return;
+        }
+        let bound = listener(&keys())
+            .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .expect("a bind on loopback");
+        let address = bound.address();
+        let (handler, calls) = counting();
+        let fit = fitting();
+        assert!(
+            (2..WORKERS).contains(&fit),
+            "{fit} stacks fit: the first worker starts and a later one is refused"
+        );
+        let held = descriptors();
+        let wake = TcpStream::connect(address).map_err(|error| error.raw_os_error());
+        assert_eq!(wake.err(), Some(Some(EMFILE)), "a wake connection");
+        let refused = bound.serve(handler).err();
+        let spawn = ListenerError::Spawn(io::ErrorKind::WouldBlock);
+        assert_eq!(refused, Some(spawn), "the start's answer");
+        assert_eq!(
+            Arc::strong_count(&calls),
+            1,
+            "a worker outlives the start and holds the handler"
+        );
+        std::net::TcpListener::bind(address)
+            .expect("the port binds on the descriptor the start closed");
+        drop(held);
+        std::process::exit(ROLLED_BACK);
+    }
+
+    #[test]
+    fn a_refused_later_worker_ends_the_start_with_each_worker_joined_and_the_port_free() {
+        let limits = format!(
+            "ulimit -n {DESCRIPTORS} && ulimit -v {} && exec \"$0\" \"$@\"",
+            STACKS * STACK / 1024
+        );
+        let status = Command::new("/bin/sh")
+            .args(["-c", &limits])
+            .arg(std::env::current_exe().expect("the test binary"))
+            .args(["a_start_that_the_system_refuses::child", "--exact"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(ROLE, "refused")
+            .env("RUST_MIN_STACK", STACK.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .expect("the child runs");
+        assert_eq!(status.code(), Some(ROLLED_BACK), "{status}");
+    }
+}
+
 #[test]
 fn the_refusals_writes_take_the_time_left_to_the_answers_deadline() {
     let keys = keys();

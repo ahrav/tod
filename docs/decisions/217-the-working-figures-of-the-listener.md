@@ -57,7 +57,9 @@ reviews:
   under that deadline, and up to that deadline and the handler's time once a gate admits. Where a wake fails the
   drop takes up to 8 s, one connect timeout a worker, and joins none; the socket then stays open until each idle
   worker's next accept ends it, and a worker that finishes a connection reads the stop flag before it accepts
-  again. A worker that the system refuses at the start drops the started workers through the same wakes.
+  again. Each worker waits at a start latch before its first accept, so where the system refuses a worker at
+  the start, the start cancels the latch and joins the started workers before it answers, with no wake
+  connection.
 - The workers keep no count of a failed accept or of a connection that closes before its head parses; the
   gate's two counts move only for a parsed request, so a listener whose workers silent peers hold and an idle
   listener read the same counts.

@@ -1,8 +1,8 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -268,15 +268,16 @@ impl Bound {
     ///
     /// # Errors
     ///
-    /// If a worker fails to spawn, `serve_on` requests shutdown of the workers already started and returns
-    /// [`ListenerError::Spawn`].
+    /// Each worker waits at the start latch before its first accept, and `serve_on` releases the latch once
+    /// every worker has spawned. If a worker fails to spawn, `serve_on` cancels the latch, joins the workers
+    /// already started, which end at the latch, and returns [`ListenerError::Spawn`].
     pub fn serve_on(self, handler: Handler, clock: WorkerClock) -> Result<Serving, ListenerError> {
-        let stop = AtomicBool::new(false);
         let shared = Arc::new(Shared {
             bound: self,
             handler,
-            stop,
+            stop: AtomicBool::new(false),
             clock,
+            started: OnceLock::new(),
         });
         let mut serving = Serving {
             shared,
@@ -288,13 +289,15 @@ impl Bound {
             let failed = |error: io::Error| ListenerError::Spawn(error.kind());
             serving.workers.push(worker.map_err(failed)?);
         }
+        let _ = serving.shared.started.set(true);
         Ok(serving)
     }
 }
 
 /// Dropping a `Serving` sets the stop flag, attempts one wake connection for each worker with a one-second
 /// timeout each, and joins the workers if every attempt succeeds. If an attempt fails, the socket stays open
-/// until each idle worker's next accept returns.
+/// until each idle worker's next accept returns. A `Serving` that drops before `serve_on` releases the start
+/// latch cancels the latch and joins its workers, which end at the latch.
 #[must_use = "dropping the `Serving` stops its workers"]
 pub struct Serving {
     shared: Arc<Shared>,
@@ -304,9 +307,10 @@ pub struct Serving {
 impl Drop for Serving {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        let cancelled = self.shared.started.set(false).is_ok();
         let address = self.shared.bound.address;
-        let wake = |_| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
-        let woken = self.workers.iter().map(wake).filter(|woke| *woke).count();
+        let wake = || TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
+        let woken = self.workers.iter().filter(|_| cancelled || wake()).count();
         if woken == self.workers.len() {
             for worker in self.workers.drain(..) {
                 let _ = worker.join();
@@ -320,10 +324,14 @@ struct Shared {
     handler: Handler,
     stop: AtomicBool,
     clock: WorkerClock,
+    /// `started` is the start latch. `serve_on` sets it to `true` once every worker has spawned, and a
+    /// `Serving` that drops before that sets it to `false`.
+    started: OnceLock<bool>,
 }
 
+/// `work` waits at the start latch before its first accept and returns at a cancelled latch.
 fn work(shared: &Shared) {
-    while !shared.stop.load(Ordering::SeqCst) {
+    while *shared.started.wait() && !shared.stop.load(Ordering::SeqCst) {
         let accepted = shared.bound.socket.accept();
         if shared.stop.load(Ordering::SeqCst) {
             return;
