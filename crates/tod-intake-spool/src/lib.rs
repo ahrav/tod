@@ -224,7 +224,9 @@ impl IntakeSpool {
     ///
     /// # Errors
     ///
-    /// `NowOutOfRange`, `PathExists`, or `Failed` with its step for any other failure. A failed call keeps
+    /// `NowOutOfRange`, `PathExists`, `ApplicationId` for a `main.application_id` mismatch, `Layout` for a
+    /// `main.user_version` mismatch, `Schema` for a `schema` mismatch, or `Failed` with its step for any other
+    /// failure. A failed call keeps
     /// what it made. If `create` makes `dir` and then fails before the layout transaction commits, `open`
     /// rejects the incomplete spool; after that commit `open` accepts it, and producers may have appended to
     /// it. The operator removes the directory only where `open` rejects it and no producer has had its path.
@@ -342,12 +344,14 @@ impl IntakeSpool {
     }
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
-    /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. Files of zero
-    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
+    /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. In `sound`, a
+    /// `spool.db` with owner `user`, one hard link, and a length of zero or one byte yields
+    /// `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
     /// journal exists, the log has an irregular file type, or the log or its index is a regular file with more
     /// than one hard link.
-    /// Before the mode check, `open` refuses a `spool.db` whose owner differs from the user that `run_user` reads,
-    /// with `Failed` at "find the spool's files under this process's user" and code 0. After the `spool.db` mode
+    /// After the `dir` mode check and before the `spool.db` mode check, `open` refuses a `spool.db` whose owner
+    /// differs from the owner UID of a new pipe, with `Failed` at "find the spool's files under this process's user"
+    /// and code 0. After the `spool.db` mode
     /// check passes, `sound` refuses a `spool.db` with more than one hard link with `Failed` at "find the spool file
     /// under one name" and code 0.
     /// For a regular log file with one hard link, `sound` rejects an owner mismatch at "find the spool's files
@@ -1439,8 +1443,9 @@ fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// The engine sets 0600 on a log right after it creates one under the umask, so `repair` restores that mode on an
-/// empty log left by a crash between creation and the mode change. Path-based chmod works even at mode 0000.
+/// The engine gives an empty log that it opens the low nine bits of the main file's mode, which are 0600 for a spool
+/// that `create` made, so `repair` sets `OWNER_FILE` by path on an empty log left by a crash between creation and
+/// the mode change. Path-based chmod works even at mode 0000.
 fn repair(log: &Path, found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
     use std::os::unix::fs::MetadataExt;
     let masked = |seen: &fs::Metadata| {
