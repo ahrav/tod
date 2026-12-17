@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
@@ -144,6 +145,7 @@ struct Walk<'a> {
     arrived: Vec<(CorrelationId, EventId)>,
     intents: Vec<OperationId>,
     unsettled: Vec<OperationId>,
+    refused_calls: usize,
 }
 
 const STEPS: [&str; 14] = [
@@ -276,9 +278,17 @@ impl Walk<'_> {
                 }
             }
             3 => {
+                let refused = self.pick(4) == 0;
+                if refused {
+                    let sandbox = self.family.sandbox();
+                    sandbox.fail_next_submit(PortErrorKind::Refused);
+                }
                 let tool = ToolRequest::new(vec![COMMAND_V1]);
-                let job = kernel.run_tool(&self.lease, tool).expect("run_tool");
-                self.calls.push(job);
+                match kernel.run_tool(&self.lease, tool) {
+                    Ok(job) if !refused => self.calls.push(job),
+                    Err(KernelError::Refused) if refused => self.refused_calls += 1,
+                    other => panic!("run_tool with a refused submit {refused}: {other:?}"),
+                }
             }
             4 => {
                 let text = Statement::new("proceed").expect("a valid statement");
@@ -369,6 +379,7 @@ fn no_verb_takes_a_settled_row_out_of_a_tasks_checkpoint() {
             arrived: Vec::new(),
             intents: Vec::new(),
             unsettled: Vec::new(),
+            refused_calls: 0,
         };
         let (mut rows, mut checkpoint) = walk.observe("the start");
         let mut taken = [0_usize; STEPS.len()];
@@ -417,7 +428,11 @@ fn no_verb_takes_a_settled_row_out_of_a_tasks_checkpoint() {
             .zip(taken)
             .map(|(name, count)| format!("{name} {count}"))
             .collect();
-        println!("past_limit: walk seed {seed}: {}", tally.join("; "));
+        println!(
+            "past_limit: walk seed {seed}: {}; of the tool calls {} met a refused submit",
+            tally.join("; "),
+            walk.refused_calls
+        );
     }
     case.remove();
 }
