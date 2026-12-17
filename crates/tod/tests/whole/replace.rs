@@ -732,30 +732,34 @@ struct Ran {
     hosts: Vec<HostEnd>,
     differing: Vec<String>,
     notes: Vec<String>,
-    /// `unlogged` counts append-log gaps when the sole report difference is an oracle state with one
-    /// `i1_a/I1.a` entry per gap and `end=[]`.
+    /// `unlogged` counts stored appends that the append logs lack when the sole report difference is an
+    /// oracle state with one `i1_a/I1.a` entry per such append and `end=[]`.
     unlogged: usize,
 }
 
-/// `log_gaps` counts the positions between consecutive logged positions of one spool in each append log.
+/// `log_gaps` sums each source's excess stored appends over its distinct logged `(spool, position)` pairs.
+/// Feeder 0 also counts `crate::goals() - crate::fed()` toward its accounted appends.
 fn log_gaps(root: &Path) -> usize {
+    if crate::waits() {
+        return 0;
+    }
     let mut gaps = 0;
-    for name in FEED_LOGS {
-        let text = fs::read_to_string(root.join(name)).unwrap_or_default();
-        let mut by_spool: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for (feeder, source) in sources().iter().enumerate() {
+        let Ok(facts) = facts(root, source, Position::START) else {
+            return 0;
+        };
+        let text = fs::read_to_string(root.join(FEED_LOGS[feeder])).unwrap_or_default();
+        let mut logged = std::collections::BTreeSet::new();
         for line in text.lines() {
             let mut fields = line.split(' ');
-            let spool = fields.next().unwrap_or_default();
-            if let Some(at) = fields.next().and_then(|text| text.parse::<u64>().ok()) {
-                by_spool.entry(spool).or_default().push(at);
-            }
+            logged.insert((fields.next(), fields.next()));
         }
-        for positions in by_spool.values_mut() {
-            positions.sort_unstable();
-            positions.dedup();
-            let skipped = positions.windows(2).map(|pair| pair[1] - pair[0] - 1);
-            gaps += skipped.sum::<u64>() as usize;
-        }
+        let laid = if feeder == 0 {
+            crate::goals() - crate::fed()
+        } else {
+            0
+        };
+        gaps += facts.appended.saturating_sub(laid + logged.len());
     }
     gaps
 }
