@@ -1996,9 +1996,12 @@ fn adoption_preserves_the_callers_close_checkpoint_policy() {
         let db = Connection::open(dir.join(FILE_NAME)).expect("open the store");
         db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, retain)
             .expect("set the caller's close policy");
-        db.execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
+        let store = SqliteStore::from_connection(db, clock()).expect("adopt");
+        let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
+        peer.execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
             .expect("commit a frame");
-        drop(SqliteStore::from_connection(db, clock()).expect("adopt"));
+        drop(peer);
+        drop(store);
         let wal = dir.join(format!("{FILE_NAME}-wal"));
         assert_eq!(wal.try_exists().expect("check the closed WAL"), retain);
         if retain {
@@ -2927,6 +2930,43 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
         OpenError::JournalMode
     );
     remove(&parent);
+}
+
+#[test]
+fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-rollback-log-emptied",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let base_dir = case.store("base");
+    drop(SqliteStore::create(&base_dir, clock()).expect("create"));
+    Connection::open(base_dir.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.execute_batch("PRAGMA journal_mode = DELETE")?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("switch the copy to rollback mode");
+    let base = fs::read(base_dir.join(FILE_NAME)).expect("read the rollback-mode store");
+    assert_eq!(
+        base.get(18..20),
+        Some(&[1, 1][..]),
+        "a rollback-mode header"
+    );
+    let dir = case.store("store");
+    store_beside_log(&dir, &base, 0, &[7_u8; 4096]);
+    let log = dir.join(format!("{FILE_NAME}-wal"));
+    let first =
+        SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode");
+    let emptied = fs::metadata(&log).map(|found| found.len());
+    assert_eq!(emptied.ok(), Some(0), "the first open emptied the log");
+    let opened = SqliteStore::open(&dir, clock()).map(drop);
+    assert_eq!(opened, Err(OpenError::JournalMode), "a second open");
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open a connection");
+    let adopted = SqliteStore::from_connection(connection, clock()).map(drop);
+    assert_eq!(adopted, Err(OpenError::JournalMode), "a second adoption");
+    drop(first);
+    case.remove();
 }
 
 /// The main file's bytes and the log's bytes, each `None` where no file stands at its name, so an absent file
