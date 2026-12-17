@@ -88,21 +88,27 @@ fn first_seed_on<T: Send>(
             seeds.len()
         );
     };
-    let seed = seeds[at];
-    let position = format!("position {} of the range's {}", at + 1, seeds.len());
+    let line = found_line(&seeds, at, ended.is_ok(), premise);
     match ended {
         Ok(reached) => {
-            eprintln!("first_seed: seed {seed}, {position}, reaches the premise: {premise}");
-            (seed, reached)
+            eprintln!("{line}");
+            (seeds[at], reached)
         }
         Err(payload) => {
-            let line = format!(
-                "first_seed: seed {seed}, {position}, panicked under the premise: {premise}"
-            );
             let _ = writeln!(std::io::stderr(), "{line}");
             std::panic::resume_unwind(payload)
         }
     }
+}
+
+fn found_line(seeds: &[u64], at: usize, reached: bool, premise: &str) -> String {
+    let ended = if reached { "reaches" } else { "panicked under" };
+    format!(
+        "first_seed: seed {}, position {} of the range's {}, {ended} the premise: {premise}",
+        seeds[at],
+        at + 1,
+        seeds.len()
+    )
 }
 
 fn record<T>(found: &mut Option<(usize, T)>, at: usize, ended: T) -> Option<T> {
@@ -126,7 +132,7 @@ mod tests {
 
     use tod_sim::report::Word;
 
-    use super::{first_seed, first_seed_on, host, record, with_words};
+    use super::{first_seed, first_seed_on, found_line, host, record, with_words};
 
     fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
         let text = payload.downcast_ref::<String>().map(String::as_str);
@@ -170,6 +176,17 @@ mod tests {
             "record: an earlier entry recorded first"
         );
         assert_eq!(lost, [Ok('a')], "record: the losing entry");
+        let seeds = [40, 30, 20];
+        assert_eq!(
+            found_line(&seeds, 1, true, "p"),
+            "first_seed: seed 30, position 2 of the range's 3, reaches the premise: p",
+            "found_line: a reached seed"
+        );
+        assert_eq!(
+            found_line(&seeds, 2, false, "p"),
+            "first_seed: seed 20, position 3 of the range's 3, panicked under the premise: p",
+            "found_line: a panic"
+        );
         let reaches = |seed: u64| seed >= 1000 && seed % 7 == 3;
         let reaching = (0..4096).filter(|seed| reaches(*seed)).count();
         for threads in [1, 2, 8, host()] {
