@@ -3761,7 +3761,7 @@ mod directory_sync {
         use std::process::Command;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, mpsc};
-        use std::time::Duration;
+        use std::time::{Duration, UNIX_EPOCH};
 
         use rusqlite::Connection;
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
@@ -4285,6 +4285,12 @@ mod directory_sync {
                     .expect("begin the peer's transaction");
                 first_read(&peer);
                 let before = bytes(&dir);
+                let fixed = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+                File::options()
+                    .write(true)
+                    .open(log(&dir))
+                    .and_then(|file| file.set_modified(fixed))
+                    .expect("set the log's modification time");
                 let mut connection = zero(&dir);
                 let prepared = counting(&mut connection, Authorization::Allow, |_| {});
                 let answer = SqliteStore::from_connection(connection, clock()).map(drop);
@@ -4292,6 +4298,14 @@ mod directory_sync {
                     answer,
                     Err(busy()),
                     "the step answers busy; writes: {writes}"
+                );
+                let moved = fs::metadata(log(&dir))
+                    .and_then(|found| found.modified())
+                    .expect("read the log's modification time")
+                    != fixed;
+                assert_eq!(
+                    moved, !writes,
+                    "beside a writer the log is not written, beside a reader it is written again; writes: {writes}"
                 );
                 let runs: &[&str] = if writes {
                     &[]
@@ -6602,6 +6616,7 @@ mod directory_sync {
             remove(&dir);
 
             let dir = logged_store("second-write-ignored-begin");
+            let log = dir.join(format!("{FILE_NAME}-wal"));
             let mut connection = connect(&dir);
             let mut begins = 0;
             let hook = move |context: AuthContext<'_>| match context.action {
@@ -6621,6 +6636,11 @@ mod directory_sync {
                 .authorizer(Some(hook))
                 .expect("install the authorizer");
             let (before, synced) = (bytes(&dir), std::cell::Cell::new(0));
+            File::options()
+                .write(true)
+                .open(&log)
+                .and_then(|file| file.set_modified(fixed))
+                .expect("set the log's modification time");
             let sync = |handle: &File| {
                 synced.set(synced.get() + 1);
                 handle.sync_all()
@@ -6643,6 +6663,9 @@ mod directory_sync {
                 "no sync of the log and none of the directory"
             );
             assert_eq!(bytes(&dir), before, "the file and the log keep their bytes");
+            let written = fs::metadata(&log).and_then(|found| found.modified());
+            let written = written.expect("read the log's modification time") != fixed;
+            assert!(!written, "no byte of the log is written");
             remove(&dir);
         }
     }
