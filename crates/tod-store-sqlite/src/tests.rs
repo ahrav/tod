@@ -5621,7 +5621,7 @@ mod directory_sync {
             ];
             for (closed, at, mode, back, step) in legs {
                 let dir = logged_store("closed-log");
-                let before = bytes(&dir);
+                let (before, full) = (bytes(&dir), len(&dir));
                 let entry = if closed == "the log" {
                     log(&dir)
                 } else {
@@ -5665,11 +5665,11 @@ mod directory_sync {
                     "a refused call syncs nothing, runs no checkpoint and keeps the bytes; closed: {closed}"
                 );
                 if let Some(store) = store {
-                    let emptied = vec![("log", Some(0)), ("directory", Some(0))];
+                    let emptied = vec![("log", full), ("log", Some(0)), ("directory", Some(0))];
                     assert_eq!(
                         (syncs.calls(), ran.1, len(&dir), holds(&store, 2)),
                         (emptied, 1, Some(0), true),
-                        "past mode bits: the emptied log's sync, the directory's, one checkpoint, a log of 0 bytes, record 2; closed: {closed}"
+                        "past mode bits: the log's sync at its full length, the emptied log's, the directory's, one checkpoint, a log of 0 bytes, record 2; closed: {closed}"
                     );
                 }
                 remove(&dir);
