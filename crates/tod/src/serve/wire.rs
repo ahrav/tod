@@ -1,27 +1,38 @@
-use std::collections::BTreeSet;
-use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "listener-https")]
+use std::{collections::BTreeSet, io::Write, net::IpAddr, path::Path};
 
-use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::model_access::InMemoryModelAccess;
-use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CompartmentId, ContentHash, Key, ScopeId};
+#[cfg(feature = "listener-https")]
+use tod_core::{
+    ports::blob_store::BlobStore,
+    ports::record_store::{IndexEntry, PageLimit, Record, RecordStore},
+    records::{CompartmentId, ContentHash, Key, ScopeId},
+};
+#[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
+#[cfg(feature = "listener-https")]
+use tod_listener_https::{Bound, Gate, Listener};
+#[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
-use super::Stops;
-use super::args::Args;
-use super::health::{HealthFile, Reason, Status};
-use super::layout::{Layout, SPOOL};
 use super::peer;
-use super::setup::{self, Opened};
+use super::setup::Opened;
+#[cfg(feature = "listener-https")]
+use super::{
+    Stops, Tls,
+    args::Args,
+    health::{HealthFile, Reason, Status},
+    layout::{Layout, SPOOL},
+    setup,
+};
+#[cfg(feature = "listener-https")]
 use crate::stores::{self, Lock, Unlocked};
 
 pub struct Fixed {
@@ -43,6 +54,7 @@ impl Default for Fixed {
     }
 }
 
+#[cfg(feature = "listener-https")]
 pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
@@ -50,6 +62,7 @@ pub struct Wired {
     pub fixed: Fixed,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
+    pub listener: Bound,
     /// The service locks `var/tod` before its first health-file write. Keeping `lock` last holds that lock
     /// while `Wired` drops the opened handles and their lease.
     pub lock: Lock,
@@ -75,7 +88,14 @@ pub fn service_ports(
     }
 }
 
-pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) -> Option<Wired> {
+#[cfg(feature = "listener-https")]
+pub fn wire(
+    args: &Args,
+    root: &Path,
+    store_clock: &HostClock,
+    stops: &Stops,
+    tls: Tls,
+) -> Option<Wired> {
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -97,14 +117,21 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
-    match open(&layout, store_clock, &clock, stops) {
-        Ok((opened, entropy)) => Some(Wired {
+    let started = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
+        let listener = Listener::new(&tls.key_pem, &tls.chain_pem, Gate::unwired())
+            .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
+            .map_err(|_| Reason::Listener)?;
+        Ok((opened, entropy, listener))
+    });
+    match started {
+        Ok((opened, entropy, listener)) => Some(Wired {
             layout,
             health,
             opened,
             fixed: Fixed::default(),
             clock,
             entropy,
+            listener,
             lock,
         }),
         Err(reason) => {
@@ -114,6 +141,7 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     }
 }
 
+#[cfg(feature = "listener-https")]
 fn open(
     layout: &Layout,
     store_clock: &HostClock,
@@ -133,8 +161,10 @@ fn open(
     Ok((opened, entropy))
 }
 
+#[cfg(feature = "listener-https")]
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
+#[cfg(feature = "listener-https")]
 fn registered(opened: &Opened) -> Result<(), Reason> {
     let sources = opened
         .records

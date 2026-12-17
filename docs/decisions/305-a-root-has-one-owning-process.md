@@ -96,6 +96,13 @@ store's pause first, so the next arrival is stored and stays unbound until a `re
 `stores::open` and `stores::create` take no lease, so the cases that open a root's stores in the test process beside
 a live entry, the benches and the stores' own cases run as they did.
 
+**Beside the listener.** With #217 the wiring binds the listener behind the set-up's open, so behind both locks: a
+second start and a start beside a held data directory bind nothing, and the wired value holds the listener ahead
+of the service's lock, which stays its last field. Where this entry says that a start whose parts open reads
+`healthy`, such a start reads `unhealthy` with the reason `gate` until #218 hands the gate a trust anchor, and the
+cases read that state through the support's `gate()`. A refused start reads alike on both: nothing written and
+status 1 beside a held `var/tod`, `unhealthy` with `stores` and status 1 beside a held data directory.
+
 **The limit.** The lease binds the programs of this repository that open a root through the package `tod`'s two
 roads: the set-up, which the entry, the loads and the drills run, and the binary's four commands. It is advisory. A
 program that opens an engine's file by its path, that calls an adapter's own `open` or `stores::open` and

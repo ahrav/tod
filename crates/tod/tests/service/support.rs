@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tod::operator;
+use tod::serve::Tls;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
@@ -37,6 +38,9 @@ use tod_core::records::{
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::{HostClock, SqliteStore};
+
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rustls::pki_types::CertificateDer;
 
 pub const LINE: [&str; 10] = [
     "--mode",
@@ -409,7 +413,7 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
 
 pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops());
+    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops(), tls());
     wired.expect("the root wires")
 }
 
@@ -476,6 +480,10 @@ pub fn spawn(test: &str, role: &str, dir: &Path, words: &[&str]) -> Ran {
     ran(rerun(test, role, dir, words), role)
 }
 
+pub fn spawn_with(test: &str, role: &str, dir: &Path, words: &[&str], input: &str) -> Ran {
+    ran_with(rerun(test, role, dir, words), role, input)
+}
+
 pub fn rerun(test: &str, role: &str, dir: &Path, words: &[&str]) -> Command {
     let mut command = command(test, role, words);
     command
@@ -499,9 +507,19 @@ pub fn command(test: &str, role: &str, words: &[&str]) -> Command {
     command
 }
 
-pub fn ran(mut command: Command, role: &str) -> Ran {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    Child::start(command, role).ended()
+pub fn ran(command: Command, role: &str) -> Ran {
+    ran_with(command, role, &keys().text())
+}
+
+pub fn ran_with(mut command: Command, role: &str, input: &str) -> Ran {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = Child::start(command, role);
+    child.feed(input.as_bytes());
+    child.close_input();
+    child.ended()
 }
 
 /// `within` applies `CAPTURE` as a separate byte limit to each piped stream.
@@ -511,6 +529,7 @@ pub const OUT: usize = 0;
 pub const ERR: usize = 1;
 
 enum Piped {
+    Fed(std::process::ChildStdin, std::io::Result<()>),
     Bytes(usize, Vec<u8>),
     End(usize),
     Over(usize, Held),
@@ -602,11 +621,7 @@ impl Child {
     fn stop(&mut self, why: &str) -> Stopped {
         let _ = self.process.kill();
         let status = self.process.wait().expect("the child is reaped");
-        let err = String::from_utf8_lossy(&self.pipes[ERR].bytes);
-        let why = format!(
-            "the child of the role {} {why}; its standard error: {err}",
-            self.role
-        );
+        let why = format!("the child of the role {} {why}", self.role);
         Stopped { why, status }
     }
 
@@ -623,6 +638,14 @@ impl Child {
         let event = self.events.recv_timeout(left);
         self.remaining()?;
         match event {
+            Ok(Piped::Fed(stdin, result)) => {
+                if let Err(error) = result
+                    && error.kind() != ErrorKind::BrokenPipe
+                {
+                    return Err(self.stop(&format!("failed to write stdin: {}", error.kind())));
+                }
+                self.process.stdin = Some(stdin);
+            }
             Ok(Piped::Bytes(at, bytes)) => self.pipes[at].bytes.extend(bytes),
             Ok(Piped::End(at)) => self.pipes[at].open = false,
             Ok(Piped::Over(at, held)) => {
@@ -676,9 +699,9 @@ impl Child {
         self.polled(true, done)
     }
 
-    /// `running` uses the same deadline as `reached` and calls `done()` only while the child retains its PID, so
-    /// PID-based checks precede PID reuse.
-    pub fn running(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
+    /// `reached_alive` uses the same deadline as `reached` and calls `done()` only while the child retains its
+    /// PID, so PID-based checks precede PID reuse.
+    pub fn reached_alive(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
         self.polled(false, done)
     }
 
@@ -721,6 +744,39 @@ impl Child {
 
     pub fn close_input(&mut self) {
         drop(self.process.stdin.take());
+    }
+
+    pub fn expire_in(&mut self, left: Duration) {
+        self.end = Instant::now() + left;
+    }
+
+    pub fn feed(&mut self, input: &[u8]) {
+        self.write_input(input)
+            .unwrap_or_else(|stopped| panic!("{}", stopped.why));
+    }
+
+    pub fn write_input(&mut self, input: &[u8]) -> Result<(), Stopped> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let mut stdin = self.process.stdin.take().expect("the child's piped stdin");
+        let events = self.sender.clone();
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&input).and_then(|()| stdin.flush());
+            let _ = events.send(Piped::Fed(stdin, result));
+        });
+        while self.process.stdin.is_none() {
+            self.next()?;
+        }
+        Ok(())
+    }
+
+    pub fn running(&mut self) -> bool {
+        self.process
+            .try_wait()
+            .expect("the child's state")
+            .is_none()
     }
 
     pub(super) fn expire(&mut self) {
@@ -885,6 +941,312 @@ pub fn idle(stepped: &Stepped) -> bool {
                 false
             }
         },
+    }
+}
+
+/// `keys()` generates the listener credentials in memory. `chain_pem` holds the leaf and the intermediate that
+/// signs it, and `authority` is the root that signs the intermediate.
+pub struct Keys {
+    pub key_pem: String,
+    pub chain_pem: String,
+    pub authority: CertificateDer<'static>,
+}
+
+impl Keys {
+    pub fn tls(&self) -> Tls {
+        Tls {
+            key_pem: self.key_pem.clone(),
+            chain_pem: self.chain_pem.clone(),
+        }
+    }
+
+    /// `text` adds a newline after each PEM to form the empty-line delimiters for `read_tls`.
+    pub fn text(&self) -> String {
+        format!("{}\n{}\n", self.key_pem, self.chain_pem)
+    }
+}
+
+pub fn keys() -> Keys {
+    let authority = |name: &str| {
+        let mut params = CertificateParams::new(Vec::new()).expect("parameters");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        (params, KeyPair::generate().expect("a key"))
+    };
+    let (root, root_key) = authority("case root");
+    let root_cert = root.self_signed(&root_key).expect("the root");
+    let (middle, middle_key) = authority("case intermediate");
+    let middle_cert = middle
+        .signed_by(&middle_key, &Issuer::new(root, root_key))
+        .expect("the intermediate");
+    let leaf_key = KeyPair::generate().expect("a key");
+    let leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
+    let leaf = leaf
+        .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
+        .expect("the leaf");
+    Keys {
+        key_pem: leaf_key.serialize_pem(),
+        chain_pem: leaf.pem() + &middle_cert.pem(),
+        authority: root_cert.der().clone(),
+    }
+}
+
+pub fn tls() -> Tls {
+    keys().tls()
+}
+
+/// A section of a test child's input holds at most `SECTION` bytes, its closing empty line among them.
+pub const SECTION: usize = 16 * 1024;
+
+/// # Panics
+///
+/// `read_tls` panics with the error message if `tls_from` returns `Err` while reading standard input.
+pub fn read_tls() -> Tls {
+    let read = tls_from(&mut std::io::stdin().lock());
+    read.unwrap_or_else(|refused| panic!("{refused}"))
+}
+
+/// `tls_from` reads the key's section and then the chain's section, each up to its empty line.
+///
+/// # Errors
+///
+/// `tls_from` returns `Err` if `input` ends before a section's empty line or a section reaches `SECTION`
+/// bytes before its empty line. Each error names the section being read: `key` or `chain`.
+pub fn tls_from(input: &mut impl BufRead) -> Result<Tls, String> {
+    let mut section = |name: &str| {
+        let mut text = String::new();
+        loop {
+            let left = SECTION - text.len();
+            let mut line = String::new();
+            let read = input.by_ref().take(left as u64).read_line(&mut line);
+            let read = read.map_err(|error| format!("the {name}'s section: {error}"))?;
+            if line == "\n" {
+                return Ok(text);
+            }
+            if !line.ends_with('\n') {
+                return Err(if read < left {
+                    format!("the input ends inside the {name}'s section, before its empty line")
+                } else {
+                    format!("the {name}'s section passes the bound of {SECTION} bytes")
+                });
+            }
+            text.push_str(&line);
+        }
+    };
+    let key_pem = section("key")?;
+    let chain_pem = section("chain")?;
+    Ok(Tls { key_pem, chain_pem })
+}
+
+const READER: &str = "support::reader";
+/// The parent tests use `READ` as the child's signal that `read_tls` completed.
+const READ: &str = "@read";
+
+#[test]
+fn reader() {
+    if matches!(role(), Some((role, _)) if role == "reader") {
+        let tls = read_tls();
+        let certificates = tls.chain_pem.matches("BEGIN CERTIFICATE").count();
+        println!("{READ} {certificates}");
+    }
+}
+
+fn read_by_a_child(name: &str, input: &str) -> (Option<i32>, String, String) {
+    let case = Case::new(name);
+    let ran = spawn_with(READER, "reader", case.root(), &[], input);
+    case.finish();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (ran.status.code(), text(&ran.stdout), text(&ran.stderr))
+}
+
+#[test]
+fn an_input_cut_between_the_two_certificates_fails_the_childs_start() {
+    let text = keys().text();
+    let (status, out, _) = read_by_a_child("reader-whole", &text);
+    assert_eq!(status, Some(0), "the control: the whole input reads");
+    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
+    let end = "-----END CERTIFICATE-----";
+    let leaf = text.find(end).expect("the leaf's last line") + end.len();
+    let cut = leaf + text[leaf..].find('\n').expect("the line's end") + 1;
+    assert!(
+        text[cut..].contains(end),
+        "the cut precedes the second certificate"
+    );
+    let (status, out, err) = read_by_a_child("reader-cut", &text[..cut]);
+    assert_eq!(status, Some(101), "{err}");
+    let ended = "the input ends inside the chain's section, before its empty line";
+    assert!(err.contains(ended), "{err}");
+    assert!(!out.contains(READ), "{out}");
+}
+
+#[test]
+fn a_section_past_its_bound_fails_the_childs_start() {
+    let chain = keys().chain_pem;
+    let line = format!("{}\n", "A".repeat(63));
+    let long = line.repeat(SECTION / line.len());
+    assert_eq!(long.len(), SECTION);
+    let (status, out, err) = read_by_a_child("reader-bound", &format!("{long}\n{chain}\n"));
+    assert_eq!(status, Some(101), "{err}");
+    let passed = format!("the key's section passes the bound of {SECTION} bytes");
+    assert!(err.contains(&passed), "{err}");
+    assert!(!out.contains(READ), "{out}");
+    let fits = &long[line.len()..];
+    let (status, out, _) = read_by_a_child("reader-fits", &format!("{fits}\n{chain}\n"));
+    assert_eq!(status, Some(0), "the control: a shorter section reads");
+    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
+}
+
+pub fn unhealthy(reason: &str) -> (String, serde_json::Value) {
+    ("unhealthy".to_owned(), serde_json::Value::from(reason))
+}
+
+pub fn gate() -> (String, serde_json::Value) {
+    unhealthy("gate")
+}
+
+pub const PATHS: [&str; 4] = ["/v1/intake", "/v1/health", "/v1/reports", "/v1/operator"];
+
+pub fn probes() -> Vec<Vec<u8>> {
+    let forged = "AWS4-HMAC-SHA256 Credential=case-made-credential/20260101/region/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=00ff";
+    let mut probes = Vec::new();
+    for path in PATHS {
+        probes.push(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").into_bytes());
+        probes.push(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Amz-Date: 20260101T000000Z\r\nAuthorization: {forged}\r\n\r\n")
+                .into_bytes(),
+        );
+    }
+    probes
+}
+
+pub fn client(keys: &Keys, certified: bool) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(keys.authority.clone()).expect("the authority");
+    #[expect(
+        deprecated,
+        reason = "the cases' client runs on the listener's one provider"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the versions")
+        .with_root_certificates(roots);
+    let config = if certified {
+        let own = self::keys();
+        let chain = rustls::pki_types::CertificateDer::from_pem_slice(own.chain_pem.as_bytes());
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(own.key_pem.as_bytes());
+        config
+            .with_client_auth_cert(vec![chain.expect("a certificate")], key.expect("a key"))
+            .expect("the client's certificate")
+    } else {
+        config.with_no_client_auth()
+    };
+    Arc::new(config)
+}
+
+use rustls::pki_types::pem::PemObject;
+
+pub fn exchange(
+    at: std::net::SocketAddr,
+    config: &Arc<rustls::ClientConfig>,
+    request: &[u8],
+) -> Vec<u8> {
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+    let tls = rustls::ClientConnection::new(Arc::clone(config), name).expect("a client");
+    let socket = std::net::TcpStream::connect(at).expect("a connection");
+    socket
+        .set_read_timeout(Some(DEADLINE))
+        .expect("the probe's hang guard");
+    socket
+        .set_write_timeout(Some(DEADLINE))
+        .expect("the probe's hang guard");
+    let mut stream = rustls::StreamOwned::new(tls, socket);
+    while stream.conn.is_handshaking() {
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .expect("the handshake completes before the request");
+    }
+    let _ = stream.write_all(request).and_then(|()| stream.flush());
+    let mut answer = Vec::new();
+    let read = std::io::Read::read_to_end(&mut stream, &mut answer);
+    let late = |error: &std::io::Error| {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        matches!(error.kind(), WouldBlock | TimedOut)
+    };
+    assert!(
+        !read.as_ref().is_err_and(late),
+        "the probe ran past its hang guard"
+    );
+    if refused(&answer) {
+        read.expect("the refusal ends with the close alert");
+    }
+    answer
+}
+
+pub fn refused(answer: &[u8]) -> bool {
+    let Some(end) = answer.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let (head, body) = (String::from_utf8_lossy(&answer[..end]), &answer[end + 4..]);
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or_default().to_owned();
+    let length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().to_owned());
+    status.starts_with("HTTP/1.1 403 ") && length.as_deref() == Some("0") && body.is_empty()
+}
+
+pub fn started(line: &str) -> Option<std::net::SocketAddr> {
+    let at = line.find(tod::serve::STARTED)?;
+    let address = line[at + tod::serve::STARTED.len()..].strip_prefix(' ')?;
+    let parsed: std::net::SocketAddr = address.parse().ok()?;
+    (address == parsed.to_string()).then_some(parsed)
+}
+
+pub struct Up(Child);
+
+impl Up {
+    pub fn start(test: &str, dir: &Path, words: &[&str], input: &str) -> Self {
+        Self::guard(rerun(test, "up", dir, words), "up", input)
+    }
+
+    pub fn guard(mut command: Command, role: &str, input: &str) -> Self {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = Child::start(command, role);
+        child.feed(input.as_bytes());
+        Self(child)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    /// # Errors
+    ///
+    /// `address` propagates `Stopped` if `read_line` fails before `address` finds a start line.
+    pub fn address(&mut self) -> Result<std::net::SocketAddr, Stopped> {
+        loop {
+            let line = self.0.read_line(OUT, "")?;
+            if let Some(address) = started(&line) {
+                return Ok(address);
+            }
+        }
+    }
+
+    pub fn running(&mut self) -> bool {
+        self.0.running()
+    }
+
+    pub fn finish(mut self) -> Ran {
+        self.0.close_input();
+        self.0.ended()
     }
 }
 

@@ -5,6 +5,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,10 @@ fn outside(before: &Held, tod: &Path) -> Vec<(PathBuf, bool)> {
         .filter(|(fd, held)| before.get(fd) != Some(held));
     new.map(|(_, held)| held)
         .filter(|(target, _)| !target.starts_with(tod))
+        .map(|(target, read_only)| match listening(&target) {
+            true => (PathBuf::from(LISTENER), read_only),
+            false => (target, read_only),
+        })
         .collect()
 }
 
@@ -96,9 +101,32 @@ fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64, i64)> {
     found
 }
 
+fn listening(target: &Path) -> bool {
+    let inode = target
+        .to_str()
+        .and_then(|target| target.strip_prefix("socket:["));
+    let Some(inode) = inode.and_then(|inode| inode.strip_suffix(']')) else {
+        return false;
+    };
+    let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
+    let local = format!("{:08X}:", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
+    table.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let loopback = fields
+            .get(1)
+            .is_some_and(|address| address.starts_with(&local));
+        loopback && fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
+    })
+}
+
+const LISTENER: &str = "a socket that listens on 127.0.0.1";
+
 fn admitted(outside: &[(PathBuf, bool)]) -> bool {
     let device = (PathBuf::from("/dev/urandom"), true);
-    outside.len() <= 1 && outside.iter().all(|held| *held == device)
+    let devices = outside.iter().filter(|held| **held == device).count();
+    let listener = (PathBuf::from(LISTENER), false);
+    let sockets = outside.iter().filter(|held| **held == listener).count();
+    devices <= 1 && sockets <= 1 && devices + sockets == outside.len()
 }
 
 #[test]
@@ -127,8 +155,14 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
 
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
     let wired = || {
-        tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops())
-            .expect("the service root wires")
+        tod::serve::wire::wire(
+            &args,
+            &root,
+            &clock.host(),
+            &support::no_stops(),
+            support::tls(),
+        )
+        .expect("the service root wires")
     };
     let fresh = wired();
     let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
@@ -153,29 +187,29 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
             },
         clock: host_clock,
         entropy,
+        listener,
         lock,
     } = wired();
     let mut live = live;
     live.push((outside(&before, &tod), observed(case.root(), &tod)));
     for (held, listing) in &live {
         assert!(admitted(held), "a live wiring: {held:?}");
-        assert_eq!(held.len(), 1, "the random device's descriptor: {held:?}");
+        assert_eq!(
+            held.len(),
+            2,
+            "the random device's and the listener's: {held:?}"
+        );
         assert_eq!(
             *listing, listed,
             "the root outside var/tod beside a live wiring"
         );
     }
     assert_eq!(layout.tod(), tod);
+    assert_eq!(listener.address().ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert!(!listener.wired(), "the gate holds no trust anchor");
     drop((health, records, blobs, spool, sink, lease));
-    drop((
-        runner,
-        model_access,
-        sandbox,
-        compute,
-        host_clock,
-        entropy,
-        lock,
-    ));
+    drop((runner, model_access, sandbox, compute, host_clock, entropy));
+    drop((listener, lock));
     assert_eq!(
         outside(&before, &tod),
         Vec::new(),
@@ -183,6 +217,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     );
 
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let returned = before.clone();
     let (log, scope, kept) = (Arc::clone(&seen), case.root().to_path_buf(), tod.clone());
     let (appended, at, control_path) = (service.clone(), clock.clone(), beside.clone());
     let wait = Box::new(move |_| {
@@ -199,7 +234,15 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         Woke::Done
     });
     let host = support::host(&clock, wait, support::no_stops());
-    assert_eq!(tod::serve::entry(support::line(), &root, host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), &root, host, support::tls()),
+        0
+    );
+    assert_eq!(
+        outside(&returned, &tod),
+        Vec::new(),
+        "the entry closed its listener and its random device when it returned"
+    );
     support::delivered(&service, &clock, &["a"]);
 
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -213,7 +256,11 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     );
     for (held, listing) in clean {
         assert!(admitted(held), "{held:?}");
-        assert_eq!(held.len(), 1, "the random device's descriptor: {held:?}");
+        assert_eq!(
+            held.len(),
+            2,
+            "the random device's and the listener's: {held:?}"
+        );
         assert_eq!(*listing, listed, "the root outside var/tod");
     }
     let mut files = Vec::new();
