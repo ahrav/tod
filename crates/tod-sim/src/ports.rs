@@ -18,9 +18,9 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, EventStatus,
-    FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt, Serves, SourceId,
-    TaskId, Timestamp, WaitState,
+    Cause, CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId,
+    EventStatus, FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt,
+    Serves, SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
@@ -160,6 +160,7 @@ pub struct OperationPut {
     pub task: TaskId,
     pub compartment: CompartmentId,
     pub state: OperationState,
+    pub receipt: bool,
     pub destination: DestinationId,
     pub expect: Expect,
 }
@@ -239,6 +240,7 @@ impl Call {
                     task: held.task,
                     compartment: held.compartment,
                     state: held.state,
+                    receipt: held.receipt.is_some(),
                     destination: held.destination.clone(),
                     expect,
                 }),
@@ -374,6 +376,9 @@ pub struct Gate {
     engine: Arc<dyn Engine>,
     dead: AtomicBool,
     dead_calls: AtomicU64,
+    /// When `no_cause` is true, the store wrapper sets each trace entry's cause to `Cause::Unrecorded` before
+    /// calling the adapter.
+    no_cause: bool,
 }
 
 impl Gate {
@@ -443,6 +448,25 @@ struct Wrapper<T: ?Sized> {
 fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
     let gate = Arc::clone(gate);
     Arc::new(Wrapper { gate, inner })
+}
+
+/// `uncaused` changes only the `cause` field of each `Record::TraceEntry`, setting it to `Cause::Unrecorded`,
+/// preserving guard and put order and expectations.
+fn uncaused(transaction: &Transaction) -> Transaction {
+    let guarded = transaction
+        .guards()
+        .iter()
+        .fold(Transaction::new(), |held, guard| match guard {
+            Guard::Check(key, expect) => held.check(key.clone(), *expect),
+            Guard::Fence(task, token) => held.fence(*task, *token),
+        });
+    transaction.puts().iter().fold(guarded, |held, put| {
+        let mut record = put.record().clone();
+        if let Record::TraceEntry(entry) = &mut record {
+            entry.cause = Cause::Unrecorded;
+        }
+        held.put(record, put.expect())
+    })
 }
 
 impl RecordStore for Wrapper<dyn RecordStore> {
@@ -531,6 +555,11 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         let Some(grant) = self.gate.admit(&call) else {
             return Err(CommitError::Unavailable);
         };
+        let transaction = if self.gate.no_cause {
+            uncaused(&transaction)
+        } else {
+            transaction
+        };
         let result = self.inner.commit(transaction);
         let outcome = result
             .as_ref()
@@ -617,12 +646,22 @@ pub fn slot_ports(
     adapters: Arc<InMemoryPorts>,
     engine: Arc<dyn Engine>,
 ) -> (Ports, Arc<Gate>) {
+    wired(slot, adapters, engine, false)
+}
+
+pub(crate) fn wired(
+    slot: SlotId,
+    adapters: Arc<InMemoryPorts>,
+    engine: Arc<dyn Engine>,
+    no_cause: bool,
+) -> (Ports, Arc<Gate>) {
     assert_ne!(slot.0, Decision::NO_SLOT, "slot {} is reserved", slot.0);
     let gate = Arc::new(Gate {
         slot,
         engine,
         dead: AtomicBool::new(false),
         dead_calls: AtomicU64::new(0),
+        no_cause,
     });
     let inner = adapters.ports();
     let ports = Ports {
@@ -863,10 +902,11 @@ mod tests {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::ports::{blob_store, clock, destination, entropy, intake, record_store};
     use tod_core::records::{
-        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-        DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, Key,
-        Operation, OperationId, OperationState, Position, ScopeId, Serves, SourceId, SubjectId,
-        Task, TaskId, Timestamp, Trigger, Wait, WaitState,
+        CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+        DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
+        FencingToken, Key, Operation, OperationId, OperationState, PayloadRef, Position, RunId,
+        ScopeId, Serves, SourceId, SubjectId, Task, TaskId, Timestamp, TraceEntry, TraceId,
+        TraceKind, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{HealthState, IntakeHealth, Lease};
 
@@ -875,7 +915,7 @@ mod tests {
     use super::{
         Call, Completion, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Engine, Gate, Grant, ILLEGAL_GRANT,
         Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, TaskPut, Verb,
-        WaitPut, hold, slot_ports, wrapped,
+        WaitPut, hold, slot_ports, uncaused, wired, wrapped,
     };
 
     const A: SlotId = SlotId(0);
@@ -1402,6 +1442,7 @@ mod tests {
                 engine,
                 dead: AtomicBool::new(false),
                 dead_calls: AtomicU64::new(0),
+                no_cause: false,
             });
             let inner: Arc<dyn RecordStore> = adapter.clone();
             let store = wrapped(&gate, inner);
@@ -1414,6 +1455,87 @@ mod tests {
                 assert_eq!(payload.downcast_ref::<&str>(), Some(&LOCAL_BOUND_PANIC));
                 assert_eq!(reached, 0, "the refused query reaches no adapter");
             }
+        }
+    }
+
+    fn traced(draw: u128, cause: Cause, inputs: Vec<Key>) -> TraceEntry {
+        let id = TraceId::mint(at(), draw).expect("a time inside the id range");
+        let run = RunId::mint(at(), 1).expect("a time inside the id range");
+        let kind = TraceKind::new("send").expect("a valid kind label");
+        let payload = PayloadRef::Stored(ContentHash::of(&[]));
+        let (cost, place) = (Cost::from_billionths(0), compartment());
+        let owner = task(2).id;
+        let mut entry = TraceEntry::new(id, owner, run, kind, payload, cost, scope(), place, at());
+        (entry.cause, entry.inputs) = (cause, inputs);
+        entry
+    }
+
+    /// `uncaused` returns the guards and the puts of its transaction in their order, each put with its
+    /// expectation, and sets the cause of each trace entry to `Cause::Unrecorded`. A store wrapper whose gate
+    /// holds `no_cause` stores an entry with that cause, and a wrapper of `slot_ports` stores the entry's own.
+    #[test]
+    fn the_planted_store_wrapper_rewrites_the_cause_of_each_trace_entry_and_nothing_else() {
+        let completed = Some(tod_core::records::Outcome::Completed);
+        let held = task(2);
+        let sent = operation(2, b"x");
+        let event = EventId::mint(at(), 9).expect("a time inside the id range");
+        let mut first = traced(1, Cause::By(Key::Event(event)), Vec::new());
+        first.outcome.clone_from(&completed);
+        let by_first = Cause::By(Key::TraceEntry(first.id));
+        let mut receipt = traced(2, by_first, vec![Key::Operation(sent.id)]);
+        receipt.outcome.clone_from(&completed);
+        let legacy = traced(3, Cause::Legacy, Vec::new());
+        let built = |entries: [&TraceEntry; 3]| {
+            let [first, receipt, legacy] = entries.map(|entry| Record::TraceEntry(entry.clone()));
+            Transaction::new()
+                .fence(held.id, held.fencing_token)
+                .check(Key::Scope(scope()), Expect::Absent)
+                .check(Key::Operation(sent.id), Expect::Version(4))
+                .put(first, Expect::Absent)
+                .put(Record::Operation(sent.clone()), Expect::Version(4))
+                .put(receipt, Expect::Absent)
+                .put(Record::Task(held.clone()), Expect::Version(7))
+                .put(legacy, Expect::Version(1))
+        };
+        let unrecorded = |entry: &TraceEntry| {
+            let mut entry = entry.clone();
+            entry.cause = Cause::Unrecorded;
+            entry
+        };
+        let given = built([&first, &receipt, &legacy]);
+        let entries = [&first, &receipt, &legacy].map(unrecorded);
+        let planted = built(entries.each_ref());
+        assert_ne!(given, planted);
+        let outcomes = |transaction: &Transaction| -> Vec<_> {
+            let puts = transaction.puts().iter();
+            let entries = puts.filter_map(|put| match put.record() {
+                Record::TraceEntry(entry) => Some(entry.outcome.clone()),
+                _ => None,
+            });
+            entries.collect()
+        };
+        let kept = vec![completed.clone(), completed, None];
+        assert_eq!(outcomes(&given), kept);
+        assert_eq!(outcomes(&uncaused(&given)), kept, "each entry's outcome");
+        assert_eq!(uncaused(&given), planted);
+        assert_eq!(uncaused(&planted), planted);
+        for (no_cause, cause) in [(true, Cause::Unrecorded), (false, first.cause.clone())] {
+            let adapters = Arc::new(InMemoryPorts::new(5));
+            let (ports, _) = wired(A, Arc::clone(&adapters), Arc::new(Passing), no_cause);
+            let put = Transaction::new().put(Record::TraceEntry(first.clone()), Expect::Absent);
+            assert_eq!(
+                ports.record_store.commit(put),
+                Ok(()),
+                "no_cause {no_cause}"
+            );
+            let row = adapters.record_store().get(&Key::TraceEntry(first.id));
+            let stored = row
+                .expect("the adapter answers")
+                .map(Versioned::into_record);
+            let mut expected = first.clone();
+            expected.cause = cause;
+            let expected = Some(Record::TraceEntry(expected));
+            assert_eq!(stored, expected, "no_cause {no_cause}");
         }
     }
 
@@ -2665,6 +2787,7 @@ mod tests {
             task: held.task,
             compartment: compartment(),
             state,
+            receipt: false,
             destination: to(),
             expect: Expect::Absent,
         };
