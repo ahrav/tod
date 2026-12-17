@@ -608,7 +608,10 @@ fn unconfirmed_for_good(
 fn the_service_as_wired_sends_nothing_for_an_asked_effect() {
     let (case, clock) = (Case::new("serve-held-wired"), StoreClock::at(START));
     let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     support::append(&case.layout(), &["a"]);
     let wired = support::wired(&case, &clock);
     let plan = Plan::of(Bend::Straight, Then::Finish);
@@ -680,7 +683,10 @@ fn a_cancel_between_the_intent_and_the_send_leaves_the_operation_intended() {
 fn the_service_refuses_a_root_whose_scope_may_publish() {
     let (case, clock) = publishing("serve-held-refused", &[]);
     let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 1);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        1
+    );
     let (status, reason) = support::status(&case.layout());
     assert_eq!(
         (status.as_str(), reason.as_str()),
@@ -1200,7 +1206,10 @@ fn a_partial_line_in_the_sink_brings_its_task_to_the_restart_bound_with_the_oper
 fn wired_root(name: &str) -> (Case, StoreClock) {
     let (case, clock) = (Case::new(name), StoreClock::at(START));
     let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     support::append(&case.layout(), &["a"]);
     (case, clock)
 }

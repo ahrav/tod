@@ -270,6 +270,7 @@ fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>
         fixed,
         clock: host_clock,
         entropy,
+        ..
     } = support::wired(case, clock);
     health.write(Status::Healthy).expect("the healthy line");
     let mut runner: Arc<dyn Runner> = fixed.runner.clone();
@@ -344,7 +345,7 @@ fn entered(case: &Case, clock: &StoreClock, rounds: usize) -> Vec<Stepped> {
         wait,
         stops,
     };
-    let status = tod::serve::entry(support::line(), case.root(), host);
+    let status = tod::serve::entry(support::line(), case.root(), host, support::tls());
     assert_eq!(status, 0, "the entry's status");
     taken(&steps)
 }
@@ -352,7 +353,10 @@ fn entered(case: &Case, clock: &StoreClock, rounds: usize) -> Vec<Stepped> {
 fn set_up(name: &str, arrivals: &[&str]) -> (Case, StoreClock) {
     let (case, clock) = (Case::new(name), StoreClock::at(START));
     let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     support::append(&case.layout(), arrivals);
     (case, clock)
 }
@@ -695,7 +699,7 @@ fn ended_behind_claim(case: &Case, clock: &StoreClock) -> bool {
             wait: support::done_at_first_wait(),
             stops,
         };
-        tod::serve::entry(support::line(), case.root(), host)
+        tod::serve::entry(support::line(), case.root(), host, support::tls())
     }));
     match ended {
         Err(_) => true,
@@ -713,7 +717,10 @@ fn run_to_the_end(case: &Case, clock: &StoreClock) -> Passes {
         wait,
         stops,
     };
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     passes(&taken(&steps))
 }
 
@@ -748,7 +755,7 @@ fn starts_a_lease_term_apart_that_end_behind_their_claim_take_one_grant_each() {
             assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
             assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
         }
-        assert_eq!(support::status(&case.layout()).0, "healthy");
+        assert_eq!(support::status(&case.layout()), support::gate());
         case.finish();
     }
 }
@@ -796,7 +803,7 @@ fn the_entry_with_its_own_busy_timeout_counts_the_same_grants() {
         } else {
             ended_at_the_bound("the entry under a blob lock", rounds, count, &held, &lines);
             assert_eq!(held.entries(), 0);
-            assert_eq!(support::status(&case.layout()).0, "healthy");
+            assert_eq!(support::status(&case.layout()), support::gate());
         }
         case.finish();
     }
@@ -861,7 +868,10 @@ fn real_time(case: &Case, fault: Duration, total: Duration) -> Vec<(u128, String
         wait,
         stops,
     };
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     for (since, line) in &seen {
         eprintln!("bound: real time: {since} ms behind the first claim: {line}");
@@ -884,7 +894,7 @@ fn in_real_time_a_blob_lock_of_five_minutes_leaves_the_task_at_the_bound() {
     assert_eq!(claims, RESTART_BOUND as usize, "{seen:?}");
     assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
     assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
-    assert_eq!(support::status(&case.layout()).0, "healthy");
+    assert_eq!(support::status(&case.layout()), support::gate());
     case.finish();
 }
 
@@ -929,6 +939,7 @@ fn start_with_refused_blob_commit(case: &Case, clock: &StoreClock) -> (u8, Passe
         fixed,
         clock: host_clock,
         entropy,
+        ..
     } = support::wired(case, clock);
     health.write(Status::Healthy).expect("the healthy line");
     let at = CompartmentId::of(support::registered(&*opened.records));
@@ -993,7 +1004,7 @@ fn starts_that_end_unhealthy_behind_a_refused_blob_commit_take_one_grant_each() 
             assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
             assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
         }
-        assert_eq!(support::status(&case.layout()).0, "healthy");
+        assert_eq!(support::status(&case.layout()), support::gate());
         case.finish();
     }
     for tasks in [1, 3] {
@@ -1229,7 +1240,7 @@ fn child() {
         wait: support::done_at_first_wait(),
         stops,
     };
-    let status = tod::serve::entry(support::line(), &kill::dir(), host);
+    let status = tod::serve::entry(support::line(), &kill::dir(), host, support::read_tls());
     kill::report(&format!("ended {status}"));
 }
 
@@ -1248,6 +1259,7 @@ fn killed_behind_claim(case: &Case, clock: &StoreClock) -> bool {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = support::Child::start(command, &role);
+    child.feed(support::keys().text().as_bytes());
     let line = child.line(support::OUT, TOKEN);
     if line == format!("{TOKEN}{CLAIMED}") {
         let ran = child.kill();
