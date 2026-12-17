@@ -4032,6 +4032,47 @@ mod directory_sync {
             remove(&copy);
         }
 
+        /// The commit exposes the checkpoint sequence in the new log header. The sequence counts log restarts by
+        /// the connection that wrote the header. Each truncating checkpoint that answers 0, 0 and 0 restarts the
+        /// log once.
+        #[track_caller]
+        fn restarts(dir: &Path, store: &SqliteStore, draw: u128) -> usize {
+            assert_eq!(len(dir), Some(0), "the commit starts the log");
+            store.commit(put(draw)).expect("commit through the handle");
+            let header = read_log(dir, 16);
+            let sequence = header.get(12..16).expect("the log's header");
+            let sequence = u32::from_be_bytes(sequence.try_into().expect("four bytes"));
+            usize::try_from(sequence).expect("a count")
+        }
+
+        fn counted(
+            dir: &Path,
+            adopted: Option<Connection>,
+            syncs: &Syncs,
+        ) -> (Result<SqliteStore, OpenError>, Option<usize>) {
+            let Some(mut connection) = adopted else {
+                return (body(dir, None, syncs), None);
+            };
+            let count = counting(&mut connection, Authorization::Allow, |_| {});
+            let answer = body(dir, Some(connection), syncs);
+            (answer, Some(count.checkpoints()))
+        }
+
+        /// An adopted connection counts its compilations of the checkpoint statement. For a connection opened by
+        /// `enter`, `checkpoints` uses the log restart count as its checkpoint count.
+        #[track_caller]
+        fn checkpoints(dir: &Path, store: &SqliteStore, compiled: Option<usize>) -> usize {
+            match compiled {
+                Some(compiled) => compiled,
+                None => restarts(dir, store, 2),
+            }
+        }
+
+        fn log_entry(dir: &Path) -> ((u64, u64), u64) {
+            let found = fs::symlink_metadata(log(dir)).expect("read the log's entry");
+            ((found.dev(), found.ino()), found.len())
+        }
+
         #[test]
         fn an_open_rests_on_rows_that_the_image_holds() {
             let dir = closed_store("rests-open");
@@ -4210,11 +4251,17 @@ mod directory_sync {
             for adopted in [false, true] {
                 let dir = closed_store("gate-absent");
                 let syncs = Syncs::new(&dir, None);
-                let store = body(&dir, adopted.then(|| connect(&dir)), &syncs).expect("the call");
+                let (store, count) = counted(&dir, adopted.then(|| connect(&dir)), &syncs);
+                let store = store.expect("the call");
                 assert_eq!(
                     syncs.calls(),
                     [("directory", Some(0))],
                     "the directory alone; adopted: {adopted}"
+                );
+                assert_eq!(
+                    checkpoints(&dir, &store, count),
+                    0,
+                    "no checkpoint beside the log that the first read made; adopted: {adopted}"
                 );
                 drop(store);
                 remove(&dir);
@@ -4234,13 +4281,7 @@ mod directory_sync {
                     }
                     assert_eq!(len(&dir), Some(0), "an entry of 0 bytes stands");
                     let syncs = Syncs::new(&dir, None);
-                    let (store, count) = if adopted {
-                        let mut connection = connect(&dir);
-                        let count = counting(&mut connection, Authorization::Allow, |_| {});
-                        (body(&dir, Some(connection), &syncs), Some(count))
-                    } else {
-                        (body(&dir, None, &syncs), None)
-                    };
+                    let (store, count) = counted(&dir, adopted.then(|| connect(&dir)), &syncs);
                     let store = store.expect("the call");
                     let leg = format!("truncates: {truncates}, adopted: {adopted}");
                     assert_eq!(
@@ -4248,26 +4289,34 @@ mod directory_sync {
                         [("log", Some(0)), ("directory", Some(0))],
                         "the entry once, then the directory; {leg}"
                     );
-                    if let Some(count) = count {
-                        let count = count.checkpoints();
-                        assert_eq!(count, 0, "the step ran no checkpoint; {leg}");
-                    }
+                    let count = checkpoints(&dir, &store, count);
+                    assert_eq!(count, 0, "the step ran no checkpoint; {leg}");
                     drop((store, peer));
                     remove(&dir);
                 }
             }
-            let dir = closed_store("gate-empty-writer");
-            let peer = connect(&dir);
-            peer.execute_batch("BEGIN IMMEDIATE")
-                .expect("begin the peer's write");
-            first_read(&peer);
-            assert_eq!(len(&dir), Some(0), "an entry of 0 bytes stands");
-            let mut connection = zero(&dir);
-            let count = counting(&mut connection, Authorization::Allow, |_| {});
-            let store = SqliteStore::from_connection(connection, clock()).expect("adopt");
-            assert_eq!(count.checkpoints(), 0, "the step ran no checkpoint");
-            drop((store, peer));
-            remove(&dir);
+            for adopted in [false, true] {
+                let dir = closed_store("gate-empty-writer");
+                let peer = connect(&dir);
+                peer.execute_batch("BEGIN IMMEDIATE")
+                    .expect("begin the peer's write");
+                first_read(&peer);
+                assert_eq!(len(&dir), Some(0), "an entry of 0 bytes stands");
+                let (store, count) = if adopted {
+                    let mut connection = zero(&dir);
+                    let count = counting(&mut connection, Authorization::Allow, |_| {});
+                    let store = SqliteStore::from_connection(connection, clock());
+                    (store, Some(count.checkpoints()))
+                } else {
+                    (SqliteStore::open(&dir, clock()), None)
+                };
+                let store = store.expect("the call beside a held writer");
+                peer.execute_batch("COMMIT").expect("end the peer's write");
+                let count = checkpoints(&dir, &store, count);
+                assert_eq!(count, 0, "the step ran no checkpoint; adopted: {adopted}");
+                drop((store, peer));
+                remove(&dir);
+            }
         }
 
         #[test]
@@ -4927,29 +4976,20 @@ mod directory_sync {
                         } else {
                             first_read(&connection);
                         }
-                        *peer.lock().expect("the peer's slot") = Some(connection);
+                        let left = log_entry(&dir);
+                        *peer.lock().expect("the peer's slot") = Some((connection, left));
                     })
                 };
                 let syncs = Syncs::new(&dir, None);
                 let sync = |handle: &File| syncs.sync(handle);
-                let store = if adopted {
+                let (store, count) = if adopted {
                     let mut connection = connect(&dir);
-                    let hook = move |context: AuthContext<'_>| {
-                        if let AuthAction::Pragma {
-                            pragma_name: "synchronous",
-                            ..
-                        } = context.action
-                            && let Some(act) = act.take()
-                        {
-                            act();
-                        }
-                        Authorization::Allow
-                    };
-                    connection
-                        .authorizer(Some(hook))
-                        .expect("install the authorizer");
+                    let act = act.take().expect("the peer's act");
+                    let count = acting(&mut connection, Some("synchronous"), act);
                     let open = |path: &Path| File::open(path);
-                    SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync)
+                    let store =
+                        SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
+                    (store, Some(count.load(Ordering::SeqCst)))
                 } else {
                     let act = RefCell::new(act);
                     let open = |path: &Path| {
@@ -4958,7 +4998,7 @@ mod directory_sync {
                         }
                         File::open(path)
                     };
-                    SqliteStore::enter(&dir, clock(), &open, &sync)
+                    (SqliteStore::enter(&dir, clock(), &open, &sync), None)
                 };
                 let store = store.expect("the call");
                 let expected = if commits {
@@ -4972,6 +5012,23 @@ mod directory_sync {
                     len(&dir),
                     Some(0),
                     "the log holds 0 bytes behind the call; {leg}"
+                );
+                let left = peer
+                    .lock()
+                    .expect("the peer's slot")
+                    .as_ref()
+                    .map(|at| at.1);
+                let (file, held) = left.expect("the peer arrived between the gate's reads");
+                let kept = if commits { 0 } else { held };
+                assert_eq!(
+                    log_entry(&dir),
+                    (file, kept),
+                    "the peer's entry stands by its device and inode, at the length its read left or at 0 bytes behind its commit; {leg}"
+                );
+                assert_eq!(
+                    checkpoints(&dir, &store, count),
+                    usize::from(commits),
+                    "one checkpoint behind the peer's commit and none behind its read; {leg}"
                 );
                 drop((store, peer));
                 remove(&dir);
