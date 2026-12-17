@@ -753,11 +753,11 @@ mod tests {
             assert_eq!(arms, [Arm::DoNothing, Arm::Reference, Arm::Replay]);
             assert_eq!((probe.reading, probe.paired), (None, None));
             let rendered = text(&made);
-            let tail: Vec<&str> = rendered
-                .lines()
+            let tail: String = rendered
+                .split_inclusive('\n')
                 .skip_while(|line| !line.starts_with("invalid "))
                 .collect();
-            assert_eq!(tail, lines);
+            assert_eq!(tail, lines.map(|line| format!("{line}\n")).concat());
         }
     }
 
