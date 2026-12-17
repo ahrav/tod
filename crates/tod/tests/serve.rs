@@ -3739,10 +3739,11 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
                 .filter(|event| event.delivery_id == delivery)
                 .collect();
             assert_eq!(found.len(), 1, "{id}: {events:?}");
-            let hash = found[0].payload_hash;
+            let (hash, home) = (found[0].payload_hash, found[0].compartment);
+            assert_eq!(home, compartment, "{id}: the registered compartment");
             assert_eq!(hash, ContentHash::of(arrival.payload()), "{id}");
             assert!(hashes.insert(hash), "{id}: a hash of its own");
-            let stored = stores.blobs.get(compartment, &hash).expect("a read");
+            let stored = stores.blobs.get(home, &hash).expect("a read");
             assert_eq!(stored.as_deref(), Some(arrival.payload()), "{id}");
         }
         drop(stores);
