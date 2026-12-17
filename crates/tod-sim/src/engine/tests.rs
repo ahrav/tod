@@ -1002,7 +1002,7 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::{ClaimState, Key};
 
-    use crate::ports::Window;
+    use crate::ports::{Stage, Window};
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
     let mut calls = 0;
@@ -1028,7 +1028,7 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
             }
             Err::<(), _>(KernelError::Unavailable)
         });
-        hold(&sink, "the windows").push(ctx.window());
+        hold(&sink, "the windows").push(ctx.window(Stage::Protected));
         Some(taken(answer))
     });
     let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
@@ -1053,13 +1053,15 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
         let answer = ctx.call(finishing(), Some(&lease), |_| {
             Err::<(), _>(KernelError::Unavailable)
         });
-        *hold(&sink, "the window") = Some(ctx.window());
+        let held = [Stage::Protected, Stage::Size, Stage::Denied].map(|stage| ctx.window(stage));
+        *hold(&sink, "the window") = Some(held);
         Some(taken(answer))
     });
     let mut bare = scenario(vec![vec![pump(), role]], finding_arrival());
     bare.profile.drawn_crashes = false;
     let _ = run(bare, CASE, 0, Oracle::On);
-    assert_eq!(*hold(&unlinked, "the window"), Some(None));
+    let short = window(true, false);
+    assert_eq!(*hold(&unlinked, "the window"), Some([None, short, None]));
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.

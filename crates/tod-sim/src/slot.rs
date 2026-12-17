@@ -615,14 +615,12 @@ pub fn grounds(
             if judged {
                 grounds.push(Ground::Unproven(lease.task));
             }
-            let task = snapshot.task(lease.task);
-            let finding = task.filter(|task| matches!(task.serves, Serves::Finding(_)));
-            if let Some(task) = finding.filter(|_| waits.is_empty()) {
+            if let Some(task) = snapshot.task(lease.task) {
+                let chained = matches!(task.serves, Serves::Finding(_));
+                let beside = 2 + handled.len() + waits.len();
+                let least = if chained { least(beside) } else { usize::MAX };
                 let scope = task.scope;
-                grounds.push(Ground::TooLarge {
-                    scope,
-                    least: least(2 + handled.len()),
-                });
+                grounds.push(Ground::TooLarge { scope, least });
             }
         }
         _ => {}
@@ -1424,8 +1422,8 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            Counted, Mark, PAST_ROOM, UNCOUNTED, admitted, commit_step, counted, finished,
-            registration,
+            Counted, Ground, Mark, PAST_ROOM, UNCOUNTED, admitted, commit_step, counted, denied,
+            finished, grounds, registration,
         };
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -1619,6 +1617,66 @@ mod tests {
                 assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
                 assert_eq!(concerns(&admitted(&bind, &held)), []);
             }
+        }
+
+        #[test]
+        fn a_denial_holds_by_each_pause_a_missing_grant_and_a_broken_chain() {
+            let paused = |scope: &mut Scope| scope.paused_at = Some(START);
+            let narrowed = |scope: &mut Scope| scope.authority = Authority::empty();
+            let mut store = Scope::store(START);
+            paused(&mut store);
+            let edits: [Edit; 7] = [
+                Box::new(move |scopes| paused(&mut scopes[0])),
+                Box::new(move |scopes| paused(&mut scopes[1])),
+                Box::new(move |scopes| scopes.push(store)),
+                Box::new(move |scopes| narrowed(&mut scopes[0])),
+                Box::new(move |scopes| narrowed(&mut scopes[1])),
+                Box::new(|scopes| scopes.truncate(1)),
+                Box::new(|scopes| scopes[1].parent = Some(scope())),
+            ];
+            let sent = operation().id;
+            assert!(!denied(&admitting(|_| ()), sent));
+            for (at, edit) in edits.into_iter().enumerate() {
+                assert!(denied(&admitting(edit), sent), "edit {at}");
+            }
+            let held = admitting(|_| ());
+            let absent = OperationId::derive(home(), task(), Serves::Goal, &kind(), &to(1));
+            assert!(!denied(&held, absent));
+        }
+
+        fn kind() -> EffectKind {
+            EffectKind::new("send").expect("a valid label")
+        }
+
+        #[test]
+        fn the_grounds_of_a_mark_a_bind_and_a_finish_count_the_entries_beside_the_chain() {
+            let held = admitting(|_| ());
+            let [mark, bind] = marks();
+            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &held, true);
+            let size = |least| Ground::TooLarge {
+                scope: scope(),
+                least,
+            };
+            assert_eq!(of(&mark), [Ground::Denied(operation().id), size(61)]);
+            assert_eq!(of(&bind), [size(61)]);
+            assert_eq!(of(&step_mark(&[])), []);
+            let finish = |handled: Vec<EventId>| Mark {
+                verb: Verb::CommitStep {
+                    then: super::StepEnd::Finish,
+                    handled,
+                    waits: Vec::new(),
+                    destinations: Vec::new(),
+                },
+                ..step_mark(&[])
+            };
+            let unchained = [Ground::Unproven(task()), size(usize::MAX)];
+            assert_eq!(of(&finish(Vec::new())), unchained);
+            let serving = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &serving, false);
+            assert_eq!(of(&finish(Vec::new())), [size(63)]);
+            assert_eq!(of(&finish(vec![event(4, "k1").id])), [size(62)]);
+            assert!(size(2).holds(&held));
+            assert!(!size(3).holds(&held));
         }
 
         type Judged = Box<dyn FnOnce(&mut Vec<Scope>, &mut Link, &mut Claim)>;

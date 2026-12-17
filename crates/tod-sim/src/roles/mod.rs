@@ -352,12 +352,6 @@ fn finish_class(
 
 /// A `refused` flag in `denied` or `size` witnesses a store state during the call that justifies
 /// `Denied(Publish)` or `TooLarge`, respectively.
-///
-/// # Errors
-///
-/// `windowed` returns `unclassified-error` with the debug representation of `error` for `Denied(Publish)`
-/// when `denied` contains a window with `refused` clear, and for `TooLarge` when `size` is absent or its
-/// `refused` flag is clear. For other errors, `windowed` propagates failures from `classify`.
 pub fn windowed(
     error: &KernelError,
     denied: Option<Window>,
@@ -365,7 +359,7 @@ pub fn windowed(
 ) -> Result<Class, Failure> {
     let supported = match error {
         KernelError::Denied(DenialKind::Publish) => denied.is_none_or(|window| window.refused),
-        KernelError::TooLarge => size.is_some_and(|window| window.refused),
+        KernelError::TooLarge => size.is_none_or(|window| window.refused),
         _ => return classify(error, false),
     };
     if supported {
@@ -2038,6 +2032,39 @@ mod tests {
         }
         let lost = finish_class(&KernelError::LeaseLost, window(true, false), true);
         assert_eq!(lost, Ok(Class::Refused));
+    }
+
+    #[test]
+    fn a_denial_and_a_size_refusal_are_refusals_where_a_state_inside_the_call_holds_them() {
+        use super::{Class, windowed};
+        use crate::ports::Window;
+        let denial = KernelError::Denied(DenialKind::Publish);
+        let window = |passed, refused| Some(Window { passed, refused });
+        let (holds, mixed, stands) = (window(false, true), window(true, true), window(true, false));
+        let refused = [
+            (&denial, None, None),
+            (&denial, holds, stands),
+            (&denial, mixed, None),
+            (&KernelError::TooLarge, stands, holds),
+            (&KernelError::TooLarge, None, mixed),
+            (&KernelError::TooLarge, holds, None),
+            (&KernelError::LeaseLost, stands, stands),
+        ];
+        for (error, denied, size) in refused {
+            assert_eq!(windowed(error, denied, size), Ok(Class::Refused));
+        }
+        let unclassified = [
+            (&denial, stands, holds),
+            (&KernelError::TooLarge, holds, stands),
+            (&KernelError::Denied(DenialKind::Oversight), holds, holds),
+        ];
+        for (error, denied, size) in unclassified {
+            let failure = windowed(error, denied, size).expect_err("no class");
+            assert_eq!(failure.id, FailureId::UnclassifiedError);
+            assert_eq!(failure.detail, format!("{error:?}"));
+        }
+        let contended = windowed(&KernelError::Contended, stands, stands);
+        assert_eq!(contended, Ok(Class::Contended));
     }
 
     #[test]
