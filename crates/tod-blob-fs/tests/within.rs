@@ -6,6 +6,7 @@ mod scratch;
 
 mod within {
     use std::fs;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,8 +92,12 @@ mod within {
         let payload = vec![0x3c_u8; 2000];
         let hash = ContentHash::of(&payload);
         let (dir, root) = stored("a_read_within_less_loads_no_payload", at, &[payload]);
+        let mut header = [0_u8; 18];
+        fs::File::open(file_of(&root, at))
+            .and_then(|mut file| file.read_exact(&mut header))
+            .expect("read the compartment file's header");
         assert_eq!(
-            page_size(&fs::read(file_of(&root, at)).expect("read the compartment's file")),
+            page_size(&header),
             1024,
             "the payload of 2,000 bytes continues on overflow pages"
         );
@@ -254,8 +259,15 @@ mod within {
             at,
             std::slice::from_ref(&large),
         );
-        let path = file_of(&root, at);
-        let mut file = fs::read(&path).expect("read the closed compartment file");
+        let mut handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(file_of(&root, at))
+            .expect("open the closed compartment file");
+        let mut file = Vec::new();
+        handle
+            .read_to_end(&mut file)
+            .expect("read the closed compartment file");
         let mut offset = large.len() / 2;
         let found = loop {
             let window = &large[offset..offset + 64];
@@ -265,8 +277,11 @@ mod within {
             offset += 64;
         };
         let page = found - found % page_size(&file);
-        file[page..page + 4].copy_from_slice(&[0xff; 4]);
-        fs::write(&path, &file).expect("write the damaged overflow pointer");
+        handle
+            .seek(SeekFrom::Start(page as u64))
+            .and_then(|_| handle.write_all(&[0xff; 4]))
+            .expect("write the damaged overflow pointer");
+        drop(handle);
 
         let store = open(&root);
         let error = store
