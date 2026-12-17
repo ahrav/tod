@@ -2037,6 +2037,12 @@ mod acceptance {
                     names.sort();
                     names
                 };
+                let retried = open(&root);
+                assert_eq!(
+                    retried.get(working, &hash),
+                    Ok(Some(payload.clone())),
+                    "the handle holds another compartment's connection ahead of the refusals"
+                );
                 for (what, bytes, reason) in fixtures {
                     owner_file(&path, &bytes);
                     let before = snapshot(&names);
@@ -2079,6 +2085,17 @@ mod acceptance {
                         PortErrorKind::Refused,
                         "{what}: a put into the refused file is refused"
                     );
+                    for refused in [
+                        retried.get(home, &hash).map(|_| ()),
+                        retried.put(home, &payload).map(|_| ()),
+                    ] {
+                        let refused = refused.expect_err("a refused file is refused again");
+                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{what}: {refused}");
+                        assert!(
+                            refused.detail().contains(&format!("{reason:?}")),
+                            "{what}: {refused}"
+                        );
+                    }
                     assert_eq!(
                         snapshot(&names),
                         before,
@@ -2307,8 +2324,6 @@ mod acceptance {
                         "ModeBits",
                     ),
                 ];
-                let retried = open(&root);
-                assert_eq!(retried.get(working, &hash), Ok(Some(payload.clone())));
                 for (what, files, reason) in planted {
                     for &(at, mode, bytes) in files {
                         owner_file(at, bytes);
@@ -2342,6 +2357,11 @@ mod acceptance {
                     retried.put(home, written),
                     Ok(hash_of(written)),
                     "the handle writes into the file behind the refusals of its lazy open"
+                );
+                assert_eq!(
+                    open(&root).get(home, &hash_of(written)),
+                    Ok(Some(written.to_vec())),
+                    "a new handle reads what the handle wrote behind the refusals"
                 );
                 drop(retried);
                 for name in &names {
@@ -2377,6 +2397,12 @@ mod acceptance {
                         }
                     }
                 }
+                let warm = open(&root);
+                assert_eq!(
+                    warm.get(working, &hash),
+                    Ok(Some(payload.clone())),
+                    "the handle holds another compartment's connection ahead of the refusals"
+                );
                 for bit in MODE_BITS {
                     for at in [&path, log, shm] {
                         owner_file(&path, &base);
@@ -2389,6 +2415,8 @@ mod acceptance {
                         for refused in [
                             store.get(home, &hash).map(|_| ()),
                             store.put(home, &payload).map(|_| ()),
+                            warm.get(home, &hash).map(|_| ()),
+                            warm.put(home, &payload).map(|_| ()),
                         ] {
                             let refused = refused.expect_err("a mode bit is refused");
                             assert_eq!(
@@ -2428,6 +2456,8 @@ mod acceptance {
                         store.put(home, &payload).map(|_| ()),
                         second.get(home, &hash).map(|_| ()),
                         second.put(home, &payload).map(|_| ()),
+                        warm.get(home, &hash).map(|_| ()),
+                        warm.put(home, &payload).map(|_| ()),
                     ] {
                         let failed = failed.expect_err("the engine cannot open the file");
                         assert_eq!(
@@ -2447,6 +2477,12 @@ mod acceptance {
                         Ok(Some(payload.clone())),
                         "the handle reads the file once the engine can open it"
                     );
+                    assert_eq!(
+                        warm.get(home, &hash),
+                        Ok(Some(payload.clone())),
+                        "a handle that holds another compartment reads the file once the engine can open it"
+                    );
+                    drop(warm);
                 }
                 assert_eq!(
                     open(&root).get(home, &hash),
