@@ -286,13 +286,16 @@ impl SqliteStore {
     /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
     ///
     /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
-    /// When `first_byte` reads a byte, admission requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a successful sync of the WAL descriptor opened before the checkpoint. When `holds` is true, `rewrite` must succeed before the checkpoint.
+    /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
+    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `busy_timeout(BUSY_TIMEOUT)` installs for `open`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// Before the checkpoint, `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
+    /// If the kernel drops failed pages before `rewrite` reads them, `rewrite` syncs the device contents and the checkpoint copies those contents unchecked. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
+    /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
@@ -444,6 +447,7 @@ impl SqliteStore {
     /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that
     /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract:
     /// such a hook can drop a write that the engine then reports as done.
+    /// After attempting `BEGIN IMMEDIATE` on the caller's connection, `rewrite` issues `ROLLBACK` if autocommit is off. A transaction rollback invokes the caller's installed rollback hook during `rewrite`. If `ROLLBACK` returns an error and autocommit remains off, `rewrite` retries `ROLLBACK` once.
     ///
     /// Before its busy handler gives up, `store::checkpoint` interrupts the connection through `get_interrupt_handle`; that interrupt reaches the engine only when the connection owns its SQLite handle.
     /// On a connection wrapped by `Connection::from_handle`, if the busy handler returns `false` at a reader's mark behind the log's end, the checkpoint can copy a log prefix and record its mark while the copied pages remain unsynced in the store file.
@@ -466,7 +470,8 @@ impl SqliteStore {
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
-    /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
+    /// When `store::NOOP` answers a first column other than 0, or `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
+    /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::setting(EMPTY_LOG)` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -940,7 +945,8 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
 }
 
 /// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error. A failed
-/// `sync` takes precedence over the error from `truncate`.
+/// `sync` takes precedence over the error from `truncate`. An error from `rewrite` returns before `truncate` and
+/// before that `sync`.
 fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
     match fs::symlink_metadata(&wal) {
