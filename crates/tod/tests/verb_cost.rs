@@ -4,6 +4,9 @@
 #[path = "../../tod-store-sqlite/tests/scratch/mod.rs"]
 mod scratch;
 
+#[path = "verb_cost/model_path.rs"]
+mod model_path;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -361,6 +364,17 @@ fn fill(
     grown: Option<Kind>,
     base: usize,
 ) -> [TaskId; 2] {
+    fill_capped(dir, clock, family, grown, base, 1)
+}
+
+fn fill_capped(
+    dir: &Path,
+    clock: &HostClock,
+    family: &InMemoryPorts,
+    grown: Option<Kind>,
+    base: usize,
+    cap_billionths: u64,
+) -> [TaskId; 2] {
     let (own, other) = (source("own"), source("other"));
     let scope = scope_id();
     let compartment = CompartmentId::of(scope);
@@ -368,7 +382,7 @@ fn fill(
     let authority = Authority::empty()
         .with_read(compartment)
         .with_publish(tracker());
-    let budget = Budget::capped_at(Cost::from_billionths(1));
+    let budget = Budget::capped_at(Cost::from_billionths(cap_billionths));
     let cursor = |source: &SourceId| {
         let cursor = SourceCursor::new(source.clone(), 60_000, scope, compartment, at(AT));
         Record::SourceCursor(cursor)
