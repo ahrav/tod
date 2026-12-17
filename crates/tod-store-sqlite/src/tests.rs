@@ -3957,7 +3957,7 @@ mod directory_sync {
                     }
                     _ => {
                         ordered.lock().expect("the order").push(named);
-                        if name == "busy_timeout" {
+                        if name == "busy_timeout" && counted.load(Ordering::SeqCst) > 0 {
                             timeout
                         } else {
                             Authorization::Allow
@@ -4136,10 +4136,10 @@ mod directory_sync {
                 .expect("adopt beside the emptied log");
             let mut expected = unfilled.order();
             expected.retain(|name| name != "page_count");
-            expected.push("wal_checkpoint".to_owned());
+            expected.extend(["busy_timeout", "wal_checkpoint", "busy_timeout"].map(str::to_owned));
             assert_eq!(
                 order, expected,
-                "the pragmas of a call beside an empty log, less the length check's page count, then one checkpoint"
+                "the pragmas of a call beside an empty log, less the length check's page count, then one checkpoint between the two reads of the busy timeout"
             );
             drop((second, store, peer));
             remove(&dir);
@@ -4356,7 +4356,7 @@ mod directory_sync {
             );
             assert_eq!(
                 count.runs(),
-                ["wal_checkpoint", "busy_timeout"],
+                ["busy_timeout", "wal_checkpoint", "busy_timeout"],
                 "the denied read follows the answer of a peer's checkpoint"
             );
             remove(&dir);
@@ -5024,7 +5024,7 @@ mod directory_sync {
                 *calls.borrow_mut() += 1;
                 Ok(())
             };
-            let connection = Connection::open_in_memory().expect("an engine connection");
+            let mut connection = Connection::open_in_memory().expect("an engine connection");
             for on in ["the store file", "the index"] {
                 let dir = fresh("aliased-log");
                 DirBuilder::new()
@@ -5045,7 +5045,7 @@ mod directory_sync {
                 assert!(found.is_file() && found.nlink() == 1, "one name; {on}");
                 let gate = crate::gate(&main, true, &sync).map(drop);
                 assert_eq!(gate, Err(OpenError::NotRegularFile), "the gate; {on}");
-                let step = crate::empty_log(&connection, &main, &sync);
+                let step = crate::empty_log(&mut connection, &main, &sync);
                 assert_eq!(step, Err(OpenError::NotRegularFile), "the step; {on}");
                 assert_eq!(*calls.borrow(), 0, "no sync; {on}");
                 assert_eq!(
