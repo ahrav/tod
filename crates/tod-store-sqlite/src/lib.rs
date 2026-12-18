@@ -287,11 +287,6 @@ impl SqliteStore {
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
-    /// When the `-wal` file is empty and its low nine mode bits differ from 0600, `open` calls `owner_only` to set
-    /// its mode to 0600 by path. `open` then returns `OpenError::setting(OPEN_FILE)` where `owner_only`'s second
-    /// read finds another file, a second hard link or a nonempty file whose low nine mode bits differ from 0600,
-    /// and `OpenError::io(LOG_MODE)` where `fs::set_permissions` fails.
-    ///
     /// If resolving the canonical path of `dir` fails for a cause other than an absent entry, `open` returns
     /// `Failed` at "resolve the store directory" at once. If a metadata read of the directory comparison fails
     /// for such a cause, `open` returns the first error from the file checks. If those checks pass, `open`
@@ -340,10 +335,6 @@ impl SqliteStore {
     /// every commit answers `Unavailable` and runs no statement for a commit. The handle's close still folds
     /// the log into the main file. The caller reads `fault()` after the call, drops every handle on the store,
     /// in every process, and opens again.
-    ///
-    /// # Errors
-    ///
-    /// `open` returns the first error in the order listed, then the errors of `from_connection`.
     pub fn open(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         Self::enter(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }

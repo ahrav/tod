@@ -837,13 +837,23 @@ fn open_refuses_a_level_1_store_whose_log_has_a_second_link() {
 
 #[test]
 fn open_refuses_a_store_file_with_a_second_link() {
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{CompartmentId, ScopeId, Spend};
+
+    let at = Timestamp::from_millis(1);
+    let scope = ScopeId::mint(at, 1).expect("a scope id");
+    let expected = Record::Spend(Spend::new(scope, CompartmentId::of(scope), at));
     let mut case = scratch::Scratch::new(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         "store-file-second-link-main",
     );
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let dir = case.store("store");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    store
+        .commit(Transaction::new().put(expected.clone(), Expect::Absent))
+        .expect("commit the record");
+    drop(store);
     let file = dir.join(FILE_NAME);
     let outside = case.store("outside");
     fs::create_dir(&outside).expect("make the second name's directory");
@@ -864,7 +874,16 @@ fn open_refuses_a_store_file_with_a_second_link() {
         "the refusal's text names the store file"
     );
     fs::remove_file(outside.join(FILE_NAME)).expect("remove the second name");
-    drop(SqliteStore::open(&dir, clock()).expect("with one name the store opens"));
+    let store = SqliteStore::open(&dir, clock()).expect("with one name the store opens");
+    assert_eq!(
+        store
+            .get(&expected.key())
+            .expect("read the record")
+            .as_ref()
+            .map(|row| row.record()),
+        Some(&expected)
+    );
+    drop(store);
     case.remove();
 }
 

@@ -6560,12 +6560,15 @@ mod directory_sync {
             assert_eq!([&dir, &outside].map(|at| entries(at)), before);
             assert!(read(&main) == bytes, "the store file keeps its bytes");
             set_mode(&main, 0o640);
+            let masked = [&dir, &outside].map(|at| entries(at));
             let (answer, opens) = counted(&dir);
             assert_eq!(
                 (answer.map(drop), opens),
                 (Err(OpenError::NotRegularFile), 0),
                 "the count answers ahead of a group bit"
             );
+            assert_eq!([&dir, &outside].map(|at| entries(at)), masked);
+            assert_eq!(read(&main), bytes);
             set_mode(&main, 0o600);
             assert_eq!([&dir, &outside].map(|at| entries(at)), before);
             fs::remove_file(&second).expect("remove the second name");
@@ -6726,36 +6729,47 @@ mod directory_sync {
             let second = dir.join("second-name");
             for (named, row) in [(&path, "the log"), (&main, "the store file")] {
                 fs::hard_link(named, &second).expect("a second name");
+                let linked = entries(&dir);
                 let (answer, opens) = counted(&dir);
                 assert_eq!(
                     (answer.map(drop), opens),
                     (Err(OpenError::NotRegularFile), 0),
                     "a second name of {row} answers ahead of the log's length on the direct route"
                 );
+                assert_eq!(entries(&dir), linked);
+                for (name, bytes) in &files {
+                    assert_eq!(&read(&dir.join(name)), bytes);
+                }
                 fs::remove_file(&second).expect("remove the second name");
             }
             fs::hard_link(&main, &second).expect("a second name");
+            let linked = (entries(&dir), contents(&dir, &skipped));
             assert_eq!(
                 preflight(&main),
                 Err(OpenError::NotRegularFile),
                 "a second name of the store file answers ahead of the log's length on the adopted route"
             );
+            assert_eq!((entries(&dir), contents(&dir, &skipped)), linked);
             fs::remove_file(&second).expect("remove the second name");
             let kept = dir.join("kept-store-file");
             fs::rename(&main, &kept).expect("move the store file");
             fs::write(&main, [0]).expect("a store file of one byte");
             set_mode(&main, 0o600);
+            let snapshot = || (entries(&dir), contents(&dir, &skipped));
+            let planted = snapshot();
             let (answer, opens) = counted(&dir);
             assert_eq!(
                 (answer.map(drop), opens),
                 (Err(refused(LOG_LENGTH)), 0),
                 "the log's length answers ahead of a store file of one byte on the direct route"
             );
+            assert_eq!(snapshot(), planted);
             assert_eq!(
                 preflight(&main),
                 Err(refused(LOG_LENGTH)),
                 "the log's length answers ahead of a store file of one byte on the adopted route"
             );
+            assert_eq!(snapshot(), planted);
             fs::remove_file(&main).expect("remove the store file of one byte");
             fs::rename(&kept, &main).expect("move the store file back");
             assert_eq!(
@@ -6777,18 +6791,21 @@ mod directory_sync {
                 "every file but the log keeps its bytes at 0640"
             );
             sized(AT_THE_BOUND + 535);
+            let partial = snapshot();
             let (answer, opens) = counted(&dir);
             assert_eq!(
                 (answer.map(drop), opens),
                 (Err(OpenError::ModeBits), 0),
                 "the last byte before the next whole frame passes the length on the direct route"
             );
+            assert_eq!(snapshot(), partial);
             set_mode(&path, 0o600);
             assert_eq!(preflight(&main), Ok(()), "a part of the next frame passes");
             sized(AT_THE_BOUND + 536);
             let moved = dir.join("moved-log");
             fs::rename(&path, &moved).expect("move the log");
             std::os::unix::fs::symlink(&moved, &path).expect("a link at the log's name");
+            let linked = entries(&dir);
             assert_eq!(preflight(&main), Ok(()), "the preflight follows no link");
             let (answer, opens) = counted(&dir);
             assert_eq!(
@@ -6796,6 +6813,11 @@ mod directory_sync {
                 (Err(OpenError::NotRegularFile), 0),
                 "a link at the log's name on the direct route"
             );
+            assert_eq!(entries(&dir), linked);
+            assert_eq!(fs::read_link(&path).expect("read the link"), moved);
+            for (name, bytes) in &files {
+                assert_eq!(&read(&dir.join(name)), bytes);
+            }
             fs::remove_file(&path).expect("remove the link");
             fs::rename(&moved, &path).expect("move the log back");
             sized(AT_THE_BOUND);

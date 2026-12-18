@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rusqlite::Connection;
+use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_store_sqlite::{ErrorClass, FILE_NAME, OpenError, SqliteStore};
 
 use crate::harness::{self, fixed, owner_file};
@@ -152,7 +153,21 @@ fn child(case: &Path) {
         mounted() == bound,
         "each refused store as found inside the namespace"
     );
-    drop(SqliteStore::open(&sound, fixed(1)).expect("a sound store opens inside the namespace"));
+    let store =
+        SqliteStore::open(&sound, fixed(1)).expect("a sound store opens inside the namespace");
+    check_record(&store);
+}
+
+fn check_record(store: &SqliteStore) {
+    let expected = Record::Event(crate::level_1::decoded().event);
+    assert_eq!(
+        store
+            .get(&expected.key())
+            .expect("read the record")
+            .as_ref()
+            .map(|row| row.record()),
+        Some(&expected)
+    );
 }
 
 pub fn case() {
@@ -165,7 +180,11 @@ pub fn case() {
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let stores = STORES.map(|name| {
         let dir = case.store(name);
-        drop(SqliteStore::create(&dir, fixed(1)).expect("create a store"));
+        let store = SqliteStore::create(&dir, fixed(1)).expect("create a store");
+        let record = Record::Event(crate::level_1::decoded().event);
+        store
+            .commit(Transaction::new().put(record, Expect::Absent))
+            .expect("commit the record");
         dir
     });
     owner_file(&stores[2].join(format!("{FILE_NAME}-wal")), &[]);
@@ -248,11 +267,12 @@ pub fn case() {
     }
     let [main, adopted, log, sound] = &stores;
     for dir in [main, log, sound] {
-        drop(SqliteStore::open(dir, fixed(1)).expect("the store opens in the parent"));
+        check_record(&SqliteStore::open(dir, fixed(1)).expect("the store opens in the parent"));
     }
     let caller = Connection::open(adopted.join(FILE_NAME)).expect("open the caller's connection");
     let store =
         SqliteStore::from_connection(caller, fixed(1)).expect("the store adopts in the parent");
+    check_record(&store);
     drop(store);
     case.remove();
 }
