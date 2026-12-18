@@ -11,6 +11,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -224,6 +225,12 @@ fn written(writer: JoinHandle<io::Result<()>>) {
         .join()
         .expect("the writer")
         .expect("the answer written");
+}
+
+fn checkpoint(pipe: PathBuf) -> Receiver<io::Result<Vec<u8>>> {
+    let (sender, read) = mpsc::channel();
+    thread::spawn(move || sender.send(fs::read(pipe)));
+    read
 }
 
 fn parameter(kind: &str, value: &str) -> Vec<u8> {
@@ -637,10 +644,10 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
     let closed = scratch.path("closed");
     let wait: Wait = Box::new(move |ended: &Ended, deadline: Duration| {
         let begun = Instant::now();
-        let mut line = String::new();
-        let _ = File::open(&closed).and_then(|file| BufReader::new(file).read_line(&mut line));
+        let line = checkpoint(closed.clone()).recv_timeout(GUARD);
         assert_eq!(
-            line, "closed\n",
+            line.ok().and_then(Result::ok).as_deref(),
+            Some(&b"closed\n"[..]),
             "the stand-in closed its output and runs on"
         );
         ended.within(begun.elapsed() + deadline)
@@ -661,24 +668,46 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
     );
 
     let writer = answer(&pipe, parameter(SECURE, "value"));
-    let drained = {
-        let closed = scratch.path("closed");
-        thread::spawn(move || fs::read(&closed))
-    };
+    let drained = checkpoint(scratch.path("closed"));
     let release = answer(&hold, Vec::new());
     let value = guarded(&client, &scratch.home()).read("tls-key", Kind::Sealed);
+    let drained = drained.recv_timeout(GUARD);
+    assert_eq!(
+        drained.ok().and_then(Result::ok).as_deref(),
+        Some(&b"closed\n"[..]),
+        "the control's stand-in passed its checkpoint"
+    );
     written(writer);
     written(release);
-    let drained = drained
-        .join()
-        .expect("the drain")
-        .expect("the checkpoint read");
-    assert_eq!(drained, b"closed\n");
     assert_eq!(
         value
             .expect("the control: a child that ends after its output reads")
             .as_str(),
         "value"
+    );
+}
+
+#[test]
+fn a_checkpoint_that_no_stand_in_writes_ends_at_its_callers_guard() {
+    let scratch = Scratch::new("early");
+    let closed = scratch.fifo("closed");
+    let client = scratch.client("client", "exit 0\necho closed > \"{root}/closed\"\n");
+    let ended = Command::new(&client).status().expect("the stand-in starts");
+    assert!(
+        ended.success(),
+        "the stand-in exits ahead of its checkpoint"
+    );
+    let line = checkpoint(closed.path.clone());
+    assert_eq!(
+        line.recv_timeout(Duration::from_millis(100)).map(drop),
+        Err(RecvTimeoutError::Timeout),
+        "the caller's guard ends the wait for a line that no stand-in writes"
+    );
+    written(answer(&closed, Vec::new()));
+    assert_eq!(
+        line.recv_timeout(GUARD).ok().and_then(Result::ok),
+        Some(Vec::new()),
+        "the helper ends where a writer opens and closes the pipe"
     );
 }
 
