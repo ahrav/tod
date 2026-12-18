@@ -572,7 +572,6 @@ scenario!(
     "records-closer",
     "m7",
     Call,
-    #[ignore = "fails on main at 7ba25e41: the first-use step copies a log that the device never received"]
 );
 scenario!(
     spool_opens_inside_the_next_handles_copy,
@@ -587,7 +586,6 @@ scenario!(
     "blobs-closer",
     "c1:p6",
     Call,
-    #[ignore = "fails on main at 7ba25e41: the first-use step copies a log that the device never received"]
 );
 scenario!(
     record_store_keeps_the_puts_behind_a_reopen_in_one_process,
@@ -665,7 +663,6 @@ scenario!(
     "blobs-servepick",
     "c1:p201",
     RestThenReopen,
-    #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that a failed close left"]
 );
 scenario!(
     record_store_keeps_the_next_starts_puts_behind_a_close_on_a_failing_device,
@@ -722,7 +719,6 @@ scenario!(
     "blobs-servepick",
     "c1:p201",
     Call,
-    #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that the device never received"]
 );
 scenario!(
     blob_store_keeps_a_filled_compartment_inside_the_next_starts_copy_behind_a_close_on_a_failing_device,
@@ -730,7 +726,6 @@ scenario!(
     "blobs-servepick",
     "c1:p201",
     RestThenClose,
-    #[ignore = "fails on main at 1b656ea3: the first-use step copies a log that a failed close left"]
 );
 scenario!(
     record_store_keeps_a_commit_that_the_next_start_finds_present,

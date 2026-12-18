@@ -679,9 +679,7 @@ scenario!(
     "cancel",
     "status",
     Rest,
-    Inside,
-    ignore =
-        "fails on main at f82a2ef6: the next command admits a log that the device never received"
+    Inside
 );
 // A command whose close fails answers 0 and leaves a log that the device holds. The faulted command
 // then writes behind those frames, as a later commit of that log.
