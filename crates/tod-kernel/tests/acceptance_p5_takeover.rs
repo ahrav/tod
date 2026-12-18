@@ -23,8 +23,8 @@ use tod_core::ports::sandbox::{
 use tod_core::records::{
     Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
     EventId, EventStatus, InstructionVersion, Key, ModelVersion, Operation, OperationId,
-    OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceId, Spend, Task, TaskId,
-    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
+    OperationState, PayloadRef, Receipt, RunId, Scope, ScopeId, Serves, SourceId, Spend, Task,
+    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{TraceLabel, run_entry_id};
@@ -6348,6 +6348,181 @@ mod acceptance {
                     assert_eq!(world.rig.wait(job).state, WaitState::Completed, "{leg}");
                 }
             }
+        }
+
+        #[test]
+        fn walk_visits_no_call_under_the_stores_pause() {
+            let seed = tod_seed();
+            let name = "walk_visits_no_call_under_the_stores_pause";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let pause = |world: &World, at: Option<Timestamp>| {
+                let mut store = Scope::store(world.rig.at());
+                store.paused_at = at;
+                world.rig.put(Record::Scope(store));
+            };
+            let scope_reads = |walker: &Hand| walker.store.reads(&Key::Scope(ScopeId::STORE));
+            let page_reads = |walker: &Hand| walker.store.due_reads(DueIndex::OpenWaitDeadline);
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let (task, job, _) = parked_call(&world, "paused", &input, true);
+            pause(&world, Some(world.rig.at()));
+            let (submits, row) = (world.submitted(), world.rig.row(&Key::Task(task)));
+            let instance = submits[0].instance;
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            for take_in in 1..=2 {
+                walker.worker.take_in();
+                assert_eq!(
+                    (scope_reads(&walker), page_reads(&walker)),
+                    (take_in, take_in),
+                    "take-in {take_in} under the pause: the walk reads the store's scope row and no page"
+                );
+                assert!(
+                    probed.probes().is_empty(),
+                    "take-in {take_in}: under the pause the walk probes no call"
+                );
+                assert_eq!(world.submitted(), submits, "take-in {take_in}: no submit");
+                assert_eq!(world.rig.wait(job).state, WaitState::Open);
+                assert_eq!(
+                    world.rig.row(&Key::Task(task)),
+                    row,
+                    "take-in {take_in}: the task's row stands"
+                );
+            }
+            assert!(putting(&commits, &Key::Wait(job)).is_empty(), "no cancel");
+            pause(&world, None);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)],
+                "behind the resume the next take-in's walk probes the call"
+            );
+            assert_eq!(
+                probed.sent(),
+                [(instance, job, input.input.clone())],
+                "and repeats it under the stored id with the stored command"
+            );
+            assert_eq!(world.submitted()[1].answer, Ok(Submitted::New));
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            let read = scope_reads(&walker);
+            walker.worker.take_in();
+            assert_eq!(
+                scope_reads(&walker),
+                read,
+                "a take-in in which no walk is due reads no scope row"
+            );
+
+            let mut world = World::new();
+            let (task, job, _) = parked_call(&world, "lost under a pause", &input, false);
+            let (probed, _, _) = restart(&mut world);
+            pause(&world, Some(world.rig.at()));
+            let (open, row) = (world.rig.wait(job), world.rig.row(&Key::Task(task)));
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            walker.worker.take_in();
+            assert!(
+                probed.probes().is_empty(),
+                "under the pause the walk probes no lost call"
+            );
+            assert_eq!(
+                world.rig.wait(job),
+                open,
+                "under the pause the walk cancels nothing"
+            );
+            assert_eq!(
+                world.rig.row(&Key::Task(task)),
+                row,
+                "the task's row stands"
+            );
+            assert!(
+                putting(&commits, &Key::Wait(job)).is_empty()
+                    && putting(&commits, &Key::Task(task)).is_empty(),
+                "the walk writes neither row under the pause"
+            );
+            pause(&world, None);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Cancelled,
+                "behind the resume the next take-in's walk cancels the lost call's wait"
+            );
+            assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let (_, job, _) = parked_call(&world, "unread", &input, true);
+            let submits = world.submitted();
+            let mut walker = world.plain(64);
+            walker
+                .store
+                .fail_get_of(Key::Scope(ScopeId::STORE), PortErrorKind::Unavailable);
+            walker.worker.take_in();
+            assert_eq!(scope_reads(&walker), 1, "the walk's read of the row failed");
+            assert!(
+                probed.probes().is_empty() && world.submitted() == submits,
+                "a failed read of the store's scope row serves nothing"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.sent(),
+                [(submits[0].instance, job, input.input.clone())],
+                "the next take-in reads the row and serves the call"
+            );
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let (_, job, _) = parked_call(&world, "behind", &input, true);
+            let filler = world.rig.task(world.task("filler")).0;
+            for n in 0..16 {
+                let wait = Wait::new(
+                    world.rig.correlation(),
+                    filler.id,
+                    Trigger::CompletionEvent,
+                    Timestamp::from_millis(START + LONG + n),
+                    CancelRule::WithTask,
+                    filler.scope,
+                    filler.compartment,
+                    world.rig.at(),
+                );
+                world.rig.put(Record::Wait(wait));
+            }
+            let submits = world.submitted();
+            let mut walker = world.plain(64);
+            walker.worker.take_in();
+            assert_eq!(
+                page_reads(&walker),
+                2,
+                "the due walk's page and a full first page of the walk"
+            );
+            pause(&world, Some(world.rig.at()));
+            walker.worker.take_in();
+            assert_eq!(
+                page_reads(&walker),
+                3,
+                "under the pause a walk under way reads no page"
+            );
+            assert!(probed.probes().is_empty());
+            pause(&world, None);
+            walker.worker.take_in();
+            assert_eq!(page_reads(&walker), 5);
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)],
+                "behind the resume the walk goes on at its second page and reaches the call"
+            );
+            assert_eq!(
+                probed.sent(),
+                [(submits[0].instance, job, input.input.clone())]
+            );
         }
     }
 }

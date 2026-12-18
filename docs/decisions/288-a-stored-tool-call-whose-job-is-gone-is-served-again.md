@@ -96,7 +96,7 @@ With no `Gone` report `serve_gone` returns at once and the pass makes no added p
 - A report that reads `Live` or `Unknown` is left as it is.
 
 **The walk over the open calls of parked tasks.** The take-in gains one step behind its due walk. While a walk is
-under way, each take-in reads one page (`RunLimits::page`) of the open waits whose deadline lies at most one
+under way and the store holds no pause, each take-in reads one page (`RunLimits::page`) of the open waits whose deadline lies at most one
 sandbox term past the clock reading of the walk's first page, in deadline order, through the due index that the due
 walk reads (`records_due` of `DueIndex::OpenWaitDeadline` with the later bound). The bound stands for the whole
 walk. A call on an instance that `run_tool` provisions has its deadline one sandbox term past the call's clock
@@ -146,6 +146,18 @@ starts once one period has passed since that page's clock reading.
   commits against; an instance provisioned or a result stored behind those reads is still unseen (limits 6 and 8).
   The waking pass's cancel is `cancel_call`, whose bytes stand: it judges
   the wait's task and state again and the lease, and no other field of the wait.
+- The walk visits no call under the store's pause. In a take-in whose walk is due or under way, behind the period's
+  check and ahead of the page read, the walk reads the store's scope row as `claim` does, through
+  `Kernel::load_store_scope`. Where the row holds a pause time, that take-in reads no page of the walk and probes,
+  submits and cancels nothing; a failed read of the row and a row out of the store's shape do the same, and an
+  absent row is no pause. The cursor, the bound and the clock reading of the last walk's end stand as they were, so
+  the first take-in behind the resume goes on where the walk stood. The service's step calls `Worker::take_in` alone
+  while the store is paused (`216-how-each-part-of-72-s-blocking-condition-is-met.md`), and the take-in ends in the
+  walk, so with no such read a paused service would start a sandbox job for a parked task with no claim. The
+  take-in's other steps run under the pause as before: the intake, the binds and offers of completions and the due
+  walk's timeouts. The read holds for a pause that stands when the walk reads the row: a pause that commits behind
+  the read does not stop that take-in's page, at most one page of calls, and a submit that the sandbox took is not
+  taken back. The walk reads no scope of a task's chain, as `claim` reads none.
 - A call whose serve fails (a read of its rows, of the instances, of the command, of the clock or of the stored
   completions, or the cancel's commit) is passed: the error is dropped, the cursor moves behind its row, and the
   walk goes on, as the due walk goes on behind a failed settle. The next walk meets the call again. A failed read
@@ -161,7 +173,8 @@ lease is run again only once that lease has expired or its parker claims it, so 
 find the call sooner than another worker can wake its task. On the other paths (a repeat, a walk of the parker
 itself, a cancel behind an expired kept lease) the period is the added delay itself. No measurement stands behind
 the figure. A take-in in which no walk is due makes one read of the store's clock more than before and no other
-call. A walk makes one page read of the due index for each page of open waits inside the bound; for each of those
+call. A take-in in which a walk is due or under way makes one point read of the store's scope row, and under a
+pause no further call of the walk. A walk makes one page read of the due index for each page of open waits inside the bound; for each of those
 waits one point read of its task's row; for each wait of a parked task one point read of a note; and for each
 parked tool call whose note stands in its wait's compartment and cites it alone one probe of the sandbox. A call that reads `Gone`
 costs one point read of its wait and one read of the instances. Where an instance of its limit stands it then costs
@@ -240,7 +253,8 @@ with no job in the states of limits 1, 2, 4 and 5 below.
    eligible once a walk starts within one sandbox term of its deadline, and the timeout answers it where the due
    walk reaches it first. A call whose serve failed in a walk, and a call made behind a walk's
    first page on a new instance, wait for the next walk as well. Its task then runs once its kept lease has expired
-   or its parker claims it.
+   or its parker claims it. Under the store's pause no walk visits a call: a parked call waits for the first take-in
+   behind the resume, and the due walk, which runs under the pause, times it out where its deadline comes first.
 4. A call whose instance ends while its run is in flight is found by no pass of that run. The walk finds it once
    the task has parked, and the next waking pass otherwise.
 5. Three calls are left to the timeout at the wait's deadline: one whose command the blob store no longer holds;
@@ -292,15 +306,16 @@ of the sandbox and compute ports, and what they must keep for the repeat to be s
 ids, so that a submit under one answers `Duplicate` through any adapter value, and a `held` that lists every live
 instance of a task at each read, since the rule reads a missing instance as a lost one. A probe of `Unknown` that
 lasts. A second call by the run beside an open first wait, which stays refused at the finish. The walk's period as
-a setting. A cancel of a call whose accepted id's job is gone beside a second instance of the same limit. Three
-orders that need a change of `run_tool`, the relay or the pause: a `run_tool` whose cancel behind a refused or
+a setting. A cancel of a call whose accepted id's job is gone beside a second instance of the same limit. Two
+orders that need a change of `run_tool` or the relay: a `run_tool` whose cancel behind a refused or
 unavailable submit spends its attempts answers `Contended` with its wait `Open` behind the wait's commit, the relay
 answers the run `Busy`, and a run that then retries starts a second job beside the first call's repeat, which needs
-eight foreign commits on the task's or the wait's row inside one cancel, and one worker on a root makes none; a repeat and `run_tool`'s cancel of
-the same call hold no order on the wait row; and the walk reads no pause, as `run_tool` reads none under a held
+eight foreign commits on the task's or the wait's row inside one cancel, and one worker on a root makes none; and a repeat and `run_tool`'s cancel of
+the same call hold no order on the wait row. What a store's pause stops under a held lease: the walk reads the
+pause and visits no call under it, and the waking pass reads none, as `run_tool` reads none under a held
 lease (`82-either-worker-entry-point-requires-pause-enforcement.md`, `215-claim-refuses-under-the-store-s-pause.md`),
-so under the store's pause it still submits a stored call again and cancels a lost call's wait, and `claim` refuses
-the task that cancel stores `Pending`. The repeat reads its task again ahead of the submit
+so a holder whose claim was granted ahead of a pause still submits a stored call again and cancels a lost call's
+wait in its waking pass. The repeat reads its task again ahead of the submit
 and makes none where the task reads `Cancelled`. A cancel that commits between that read and the submit still races
 it, as behind `run_tool`'s own submit: the job runs under the call's id, and its result completes the wait where the
 wait still reads `Open` when the result arrives, and settles nothing where the cancel's sweep of the waits came
@@ -366,3 +381,10 @@ wait `Open` and is settled by the next take-in, and the call that no deferred co
 cancel, at the cancel's first read and at its commit, beside an instance of the wait's limit that came back and
 beside a completion that arrived: each ends with no cancel and the second park's row as it stood, the next walk
 repeats the call on the instance that came back, and the next take-in settles the wait with the result.
+`walk_visits_no_call_under_the_stores_pause` holds a parked call whose job is gone under the store's pause, beside
+a standing instance and a lost one: two take-ins read the store's scope row and no page of the walk, and probe,
+submit and cancel nothing, and behind the resume the next take-in's walk repeats the one call and cancels the
+other's wait; a failed read of the row serves nothing in its take-in; a pause that lands while a walk is under way
+keeps its cursor, and the walk goes on at its second page behind the resume; and a take-in in which no walk is due
+reads no scope row. The landed case `acceptance::p8::a_pause_changes_no_other_verb` keeps its table: it reads the
+scope rows around each kernel verb and steps no take-in, so the walk's read stands outside it.

@@ -68,10 +68,17 @@ impl Worker {
         let rest =
             |end: Timestamp| now.as_millis().saturating_sub(end.as_millis()) < WALK_PERIOD_MS;
         let resting = self.walk_ended.is_some_and(rest);
+        if self.walk_after.is_none() && resting {
+            return;
+        }
+        let unpaused = self
+            .kernel
+            .load_store_scope()
+            .is_ok_and(|store| store.is_none_or(|(scope, _)| scope.paused_at.is_none()));
+        if !unpaused {
+            return;
+        }
         if self.walk_after.is_none() {
-            if resting {
-                return;
-            }
             let through = now.as_millis().saturating_add(SANDBOX_TERM_MS);
             self.walk_through = Timestamp::from_millis(through);
         }
