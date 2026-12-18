@@ -558,6 +558,7 @@ pub(super) mod tests {
         assert_eq!(AliasSet::MAX_MEMBERS, 16);
         let names: Vec<Alias> = (0..17).map(|i| alias(&format!("alias {i:02}"))).collect();
         let sixteen_and_a_repeat = [&names[..16], &names[5..6]].concat();
+        assert_eq!(sixteen_and_a_repeat.len(), 17);
         for (conversion, kept) in [
             ("new", AliasSet::new(sixteen_and_a_repeat.clone())),
             ("try_from", AliasSet::try_from(sixteen_and_a_repeat)),

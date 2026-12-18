@@ -31,7 +31,10 @@ store reads its clock from an `InMemoryClock` that the drill moves, which starts
 draw from the core's `InMemoryEntropy` seeded by the bitwise complement of the drill's seed, a stream apart
 from the schedule's, so one seed gives one set of ids.
 The kernel is `Kernel` over `serve::wire::service_ports` of the opened root and the fixed peer's in-memory parts,
-the ports the service builds.
+the ports the service builds. A world closes in one order, in `World::remove` and where it is dropped whole: the
+kernel with its clones of the set-up's four handles, then the set-up's handles with the lease on the data
+directory last of them, then the descriptor the world keeps on the sink; the declaration order of `World` holds
+that order for a world dropped whole.
 
 A drill's stores stand beneath its directory, and on the deployment that directory stands under `/var/tmp`.
 `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` ends the following requirements for loads. This decision
