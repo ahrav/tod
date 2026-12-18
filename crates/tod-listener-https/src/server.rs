@@ -137,12 +137,16 @@ impl Listener {
         Self::new_on(key, chain, gate, &SystemTime::now)
     }
 
-    /// When configured, the gate uses one `clock` reading to check all pinned certificates.
+    /// A wired gate uses one `clock` reading to find a possible client leaf among its pins.
     ///
     /// # Errors
     ///
     /// `new_on` returns the errors of [`Listener::new`], and [`ListenerError::Anchor`] when a wired gate's
     /// reading of `clock` precedes the Unix epoch.
+    ///
+    /// # Panics
+    ///
+    /// The TLS provider requirements are the same as for [`Listener::new`].
     pub fn new_on(
         key: &str,
         chain: &str,

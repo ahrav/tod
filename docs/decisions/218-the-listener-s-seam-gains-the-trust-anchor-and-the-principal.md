@@ -3,8 +3,7 @@ Area: Listener and gate
 
 This entry supersedes the following statement in `217-the-seam-between-the-listener-and-the-package-tod.md`:
 "The seam below is the one the wired gate's and the endpoints' changes build on, and neither changes it:"
-The wired gate adds an anchor error to listener construction and a principal to each admission. The clauses
-quoted below give the rest of the changes to that interface.
+The wired gate adds an anchor error to listener construction and a principal to each admission.
 
 "`Listener::new(key, chain, gate)` ... answers `ListenerError::Chain` where ..., and `ListenerError::Key` for every
 other refusal": from this change it answers `ListenerError::Anchor` where the TLS library builds no client
@@ -14,7 +13,7 @@ for every other refusal. `Gate::anchored` answers `ListenerError::Anchor` where 
 `ANCHOR_BYTES`, the PEM parser refuses the bundle, the bundle holds no certificate, or the TLS library refuses one
 of its certificates as a trust anchor.
 
-The start asks the verifier about each certificate of the anchor with no intermediate, and the verifier rules a
+The start checks pins without intermediates until it finds a possible client leaf. The verifier rules a
 certificate out as a client's leaf where its answer rests on the certificate's own fields: an authority's
 certificate presented as an end entity (the library's `CaUsedAsEndEntity`, which it wraps in
 `CertificateError::Other` and which the gate reads by that name), an extended key usage that holds no client
@@ -28,7 +27,7 @@ leaf outside the name constraint of its issuer in the bundle is admitted with th
 second root of the bundle. The handshake's verifier is unchanged and judges each chain that a client presents. A
 bundle whose every leaf is not yet valid, or a clock set wrong, keeps a start down until a valid leaf stands.
 
-A wired start reads its clock once and judges every certificate of the anchor at that reading; an unwired start
+A wired start uses the same clock reading for every pin it checks; an unwired start
 reads no clock. `Listener::new` reads the system's clock, and `Listener::new_on(key, chain, gate, clock)` reads a
 clock that its caller passes, as `Bound::serve_on` does for the workers. A reading before 1970 answers
 `ListenerError::Anchor`: the library takes its time as a count of seconds from 1970, and the start converts the
