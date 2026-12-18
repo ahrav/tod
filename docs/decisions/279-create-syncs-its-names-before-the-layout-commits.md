@@ -21,7 +21,9 @@ alone makes neither the log nor its index: SQLite 3.54.1 runs the change of the 
 journal and opens no log, and the next read transaction opens the log with the create flag and maps the index,
 which that map creates. The read makes both names ahead of the store directory's sync, so that sync covers them;
 the layout's commit makes no name, and behind the call the directory holds `store.db`, `store.db-shm` and
-`store.db-wal`, the three names it held at the parent's sync. An engine error of the read is answered at the step
+`store.db-wal`, the three names it held at the parent's sync. The store directory's sync also covers the engine's
+unlink of the rollback journal that the switch used, which comes behind the engine's own directory sync. An engine
+error of the read is answered at the step
 `switch to the write-ahead log`, as the spool answers its read there; no step string is added. The handles open
 where they opened: the parent's before the store directory is made, and the directory's once its mode is set and
 before `store.db` is created. Each answer keeps its class and code. Adapters share no code, so the lines are this
@@ -45,7 +47,8 @@ directory sync came sixth to eighth, and `create`'s two directory syncs ninth an
   directory holds `store.db` with the header that the switch wrote, the index, and a log of 0 bytes. A later
   `open` answers `ApplicationId { found: 0 }`. That refusal runs the cleanup of a refused open beside an empty log:
   where no other connection holds the store, it removes the empty log and the index and keeps the bytes of
-  `store.db`, so a second `open` finds `store.db` alone and answers the same.
+  `store.db`, so a second `open` finds `store.db` alone and answers the same. A read behind the switch that fails
+  answers at the step `switch to the write-ahead log`, ahead of both syncs, and has committed no layout either.
 - **The layout's transaction fails before its commit,** by a busy start or an error of a layout step. No layout
   has committed, and a later `open` answers `ApplicationId { found: 0 }`. Both directory syncs have passed.
 - **The layout's commit fails behind its frames,** by a failed sync of the log inside `COMMIT`. `create` answers
@@ -95,8 +98,10 @@ from the read, and the paragraph on the handle each sync runs on stand as they a
 2. **The evidence.** The cases pass recording or failing functions to `make` and read the directory and the store
    file at a sync. They show the order of the calls, the answers and what the files hold at each sync. No case
    observes a sync, a name that the kernel wrote or a power loss. The directory that a failed `make` leaves, which
-   the edited case opens, models the image that a power loss would leave at each directory sync where no frame of
-   the layout's commit was written.
+   the edited case opens, models one image that a power loss would leave at a directory sync: the one where every
+   entry the call made survived and no frame of the layout's commit was written. A power loss there can also leave
+   the rollback journal standing again or an entry absent; `open` refuses each, and `create` answers `PathExists`
+   wherever the store directory stands.
 3. **The engine's own directory sync,** which it makes behind the first sync of a log it opened with the create
    flag and whose result it ignores, now runs inside the layout's commit, behind `create`'s two syncs. It covers no
    name that they do not cover.
