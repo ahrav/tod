@@ -83,6 +83,32 @@ pub enum Recovery {
 }
 
 pub fn seed() -> u64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    seed_at(std::time::SystemTime::now())
+}
+
+fn seed_at(time: std::time::SystemTime) -> u64 {
+    let since = time.duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |since| since.as_nanos() as u64 & SEED_BOUND)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn clock_seed_uses_the_low_53_nanosecond_bits_or_zero_before_the_epoch() {
+        let period = 1_u64 << 53;
+        for (nanos, expected) in [
+            (0, 0),
+            (period - 1, period - 1),
+            (period, 0),
+            (period + 7, 7),
+        ] {
+            assert_eq!(
+                super::seed_at(UNIX_EPOCH + Duration::from_nanos(nanos)),
+                expected
+            );
+        }
+        assert_eq!(super::seed_at(UNIX_EPOCH - Duration::from_nanos(1)), 0);
+    }
 }

@@ -149,7 +149,7 @@ type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
 type Registered = Result<CompartmentId, super::health::Reason>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
-    use {super::health::Reason, super::setup, tod_core::records::Authority};
+    use super::{health::Reason, setup};
     let sources = opened
         .records
         .records_with(&IndexEntry::Source, None, SOURCES);
@@ -167,15 +167,13 @@ pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
         return Err(Reason::Stores);
     };
     let compartment = CompartmentId::of(scope.id);
-    let read = Authority::empty().with_read(compartment);
-    let granted = publish.iter().cloned().fold(read, Authority::with_publish);
     let placed = scope.id != ScopeId::STORE
         && scope.is_well_formed()
         && scope.parent.is_none()
         && cursor.compartment == compartment
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
-        && scope.authority == granted;
+        && scope.authority.publish_set().eq(publish.iter());
     let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
     let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
     (placed && stored)

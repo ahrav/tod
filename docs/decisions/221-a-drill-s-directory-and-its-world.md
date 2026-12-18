@@ -7,7 +7,7 @@ A drill's directory follows the rule of `220-a-load-s-directory-under-tmpdir-or-
 a parent chain that passes that file's rule. The deployment runs the command as the superuser with no directory
 argument, and the service's user cannot open the superuser's files, so a drill opens no file of the live root.
 The case `each_drill_run_from_a_wired_root_leaves_its_listing_sizes_and_inodes_unchanged` starts the built binary
-with a root that the service's wiring set up as its working directory and `TMPDIR` elsewhere, and reads each name
+with the service's stores and health file in its working directory and `TMPDIR` elsewhere, and reads each name
 of that root with its size and inode unchanged.
 
 Inside its directory the drill makes one `stores::Scratch` whose name starts with the drill's name, as
@@ -33,11 +33,24 @@ from the schedule's, so one seed gives one set of ids.
 The kernel is `Kernel` over `serve::wire::service_ports` of the opened root and the fixed peer's in-memory parts,
 the ports the service builds.
 
-A drill's stores stand beneath its directory, and on the deployment that directory stands under `/var/tmp`. The
-six sentences that `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` quotes, which ask that every directory
-above a live store be writable by its owner alone, end for a store beneath a drill's directory as they end there
-for a load's: for the record store, the blob store and the spool inside the drill's `Scratch`. The caller's duty
-that file restates holds for the directory that `load::within` made and checked at mode 0700, and for a directory
+A drill's stores stand beneath its directory, and on the deployment that directory stands under `/var/tmp`.
+`220-a-load-s-directory-under-tmpdir-or-var-tmp.md` ends the following requirements for loads. This decision
+ends them for the record store, blob store and spool inside a drill's `Scratch`:
+
+- "keeps the store directory and its ancestors in place, writable by the owner alone, for the life of the
+  handle" of `36-one-host-and-the-compiled-in-engine-alone-on-a-live-store.md`;
+- "The caller therefore keeps the root and its ancestors in place, writable by the owner alone, for each call and
+  for the life of a handle" of `38-the-root-s-namespace-and-the-engine-files-that-travel-togeth.md`;
+- "The caller keeps the root, `root/records`, `root/blobs` and every directory above them in place and writable by
+  its owner alone" of `40-the-package-tod-wires-the-two-stores-behind-two-features.md`;
+- "the removal relies on the caller keeping `scratch` and every directory above it in place and writable by the
+  owner alone through the call" of `60-recovery-throughput-is-measured-over-the-sqlite-store-the-bu.md`;
+- "the caller keeps the spool directory and its ancestors in place and writable by the owner alone for each call
+  and for each handle's life" of `67-one-host-one-user-the-three-stores-restore-as-one-unit.md`;
+- "The caller of `burst::on_disk` keeps the run directory and every directory above it in place and writable by
+  the owner alone until `burst::remove` returns" of `69-burst-intake-and-oldest-pending-age-are-measured-the-budget.md`.
+
+The caller's duty holds for the directory that `load::within` made and checked at mode 0700, and for a directory
 that a caller of `World::build`, `play` or `judge` passes and `load::private` accepts: that directory
 and every directory beneath it stay in place and writable by their owner alone, each directory above it is owned
 by the run's user or by user 0 and writable by a group or others only where its sticky bit is set, and each path
@@ -64,9 +77,9 @@ scripts ensure: each observes between its own steps, and no thread of the kernel
 writes behind them. It makes that read twice in a row and answers the state that both reads found. Two reads that
 differ show a write during the call, and the snapshot then fails as a step's error, so the judge reads no state
 joined from the rows of one state and the cursor, the acknowledgement or the sink of another; the case
-`a_commit_between_the_scan_and_the_cursors_read_fails_the_snapshot` places a take-in between the scan of the
-records and the read of the cursor. It holds every record of the store, by a scan of each record kind, at the
-store's time; the
+`a_commit_between_the_scan_and_the_spools_read_fails_the_snapshot` places a take-in between the scan of the
+records and the read of the spool acknowledgement. The scan must contain exactly one source cursor, for `intake`.
+The snapshot holds every record of the store, by a scan of each record kind, at the store's time; the
 source's log, the keys the drill appended to the spool in append order, with the stored and acknowledged lengths
 the cursor's position and the spool's `acked` less the spool's base, the spool's creation time
 `drill::world::START` in milliseconds times 2^20, which `World::build` takes only where the source's last and
@@ -85,12 +98,11 @@ when the set-up has the sink under its final name, and the world keeps that desc
 destination writes through. Each read of a snapshot takes the sink's bytes through the kept descriptor from the
 file's start, at most `SINK_BOUND`, 1 MiB. A sink longer than the bound fails the snapshot as a step's error, and
 so does a descriptor of anything but a regular file and a sink path that, read without following a link, names
-another device and inode than the descriptor's, so a file or a link placed under the sink's name is never read
-as the drill's sink. The cases `a_sink_whose_path_names_another_file_fails_the_snapshot` and
-`a_sink_longer_than_the_bound_fails_the_snapshot` hold the two rules. Between the set-up's own check of the sink
-and the world's open, the name is replaceable by the run's user and user 0 alone, the boundary of
-`220-a-load-s-directory-under-tmpdir-or-var-tmp.md`; a name replaced there fails every snapshot, since its
-identity is compared at each read. The drill `kill-after-accept` of PR7b reads the sink through the hooked
+another device or inode than the descriptor's. The cases `a_sink_whose_path_names_another_file_fails_the_snapshot` and
+`a_sink_longer_than_the_bound_fails_the_snapshot` hold the two rules. The comparison detects replacement after
+the world opens its descriptor. Between the destination's open and the world's open, identity depends on the
+caller keeping the name in place under the rule of `220-a-load-s-directory-under-tmpdir-or-var-tmp.md`.
+The drill `kill-after-accept` of PR7b reads the sink through the hooked
 destination's own descriptor in the place of the world's, with the same bound and the same comparison.
 
 A byte budget stands ahead of the snapshot's scan. Before a read of a snapshot calls the record store, it reads

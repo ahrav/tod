@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{RecordKind, RecordStore};
+use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     CompartmentId, ContentHash, DeliveryId, DeliveryKey, DestinationId, EventId, EventKind, Key,
@@ -106,24 +106,25 @@ impl World {
         };
         let blobs = &self.opened.blobs;
         let bytes = blobs.get(self.compartment, &event.payload_hash)?;
-        let placed = event.compartment == self.compartment;
+        let cursor = last.cursor(delivery.source().clone()).ok_or(Missed)?;
+        let placed = (event.scope, event.compartment) == (cursor.scope, cursor.compartment)
+            && event.compartment == self.compartment;
         Ok((placed && bytes.as_deref() == Some(sent.payload())).then_some(event.id))
     }
 
     /// `sink` returns text from the descriptor that `build` opened only when the sink path identifies the same
     /// regular file.
     fn sink(&self) -> Result<String, Missed> {
-        let (mut file, mut bytes) = (&self.sink, Vec::new());
-        let held = file.metadata()?;
+        let held = self.sink.metadata()?;
         let named = fs::symlink_metadata(self.layout.data().join(SINK))?;
         if !held.is_file() || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
             return Err(Missed);
         }
-        file.seek(SeekFrom::Start(0))?;
-        file.take(SINK_BOUND + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > SINK_BOUND {
+        if held.len() > SINK_BOUND {
             return Err(Missed);
         }
+        let mut bytes = vec![0; held.len() as usize];
+        self.sink.read_exact_at(&mut bytes, 0)?;
         Ok(String::from_utf8(bytes)?)
     }
 
@@ -132,7 +133,6 @@ impl World {
         self.settled(&|| {})
     }
 
-    /// Each read calls `scanned` after scanning the record kinds and before reading the cursor.
     fn settled(&self, scanned: &dyn Fn()) -> Result<Snapshot, Missed> {
         let first = self.read(scanned)?;
         let again = self.read(scanned)?;
@@ -159,7 +159,15 @@ impl World {
             None if at == Position::START => Ok(0),
             None => Err(Missed),
         };
-        let stored = ordinal(self.cursor()?.position)?;
+        let mut cursors = rows.iter().filter_map(|row| match row.record() {
+            Record::SourceCursor(cursor) => Some(cursor),
+            _ => None,
+        });
+        let cursor = cursors.next().ok_or(Missed)?;
+        if cursor.source != source || cursors.next().is_some() {
+            return Err(Missed);
+        }
+        let stored = ordinal(cursor.position)?;
         let acked = ordinal(self.opened.spool.acked(&source)?)?;
         let log = SourceLog::new(source, self.appended.clone(), stored, acked);
         let writes = held_writes(&self.sink()?)?;
@@ -305,7 +313,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::BTreeSet;
     use std::fs::{self, OpenOptions, Permissions};
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Arc;
@@ -385,7 +393,10 @@ mod tests {
             let put = Transaction::new().put(put, Expect::Absent);
             world.opened.records.commit(put).expect("a commit");
         }
+        let mut shared = world.sink.try_clone().unwrap();
+        shared.seek(SeekFrom::Start(7)).unwrap();
         let snapshot = world.snapshot().expect("a snapshot");
+        assert_eq!(shared.stream_position().unwrap(), 7, "shared sink offset");
         let stored: Vec<OperationId> = snapshot.operations().map(|held| held.id).collect();
         assert_eq!(stored, [sent[1].0.id, sent[0].0.id], "each operation");
         let scanned = |kind| world.opened.records.scan(kind).expect("a scan").len();
@@ -535,6 +546,12 @@ mod tests {
         let snapshot = world.snapshot().expect("a snapshot");
         let logs: Vec<&DestinationId> = snapshot.destinations().keys().collect();
         assert_eq!(logs, [&test]);
+        let mut other = cursor;
+        other.source = SourceId::new("other").unwrap();
+        other.position = Position::new(world.base.get() + 1).unwrap();
+        let put = Transaction::new().put(Record::SourceCursor(other), Expect::Absent);
+        world.opened.records.commit(put).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "unlogged cursor");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
@@ -712,6 +729,12 @@ mod tests {
         };
         let version = || world.opened.records.get(&key).unwrap().unwrap().version();
         let mut elsewhere = placed.clone();
+        elsewhere.scope = ScopeId::STORE;
+        assert_ne!(elsewhere.scope, placed.scope);
+        put(&elsewhere, Expect::Version(version()));
+        world.observe(&mut judge).expect("a snapshot");
+        assert_eq!(world.stored(&judge, &sent), Ok(None), "another scope");
+        elsewhere.scope = placed.scope;
         elsewhere.compartment = CompartmentId::of(ScopeId::STORE);
         assert_ne!(elsewhere.compartment, world.compartment);
         put(&elsewhere, Expect::Version(version()));
@@ -938,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_between_the_scan_and_the_cursors_read_fails_the_snapshot() {
+    fn a_commit_between_the_scan_and_the_spools_read_fails_the_snapshot() {
         let case = case("drill-moved");
         let mut world = World::build(case.path(), Drill::StopIntake, 10).expect("a world");
         let source = setup::source();
@@ -954,14 +977,10 @@ mod tests {
         };
         let joined = world.read(&take_one).expect("one read");
         let found = (joined.events().count(), joined.sources()[&source].stored);
-        assert_eq!(
-            found,
-            (0, 1),
-            "the rows of one state, the cursor of the next"
-        );
+        assert_eq!(found, (0, 0), "scanned events and cursor");
         let clauses = check_state(&joined).violations;
         let clauses: Vec<&str> = clauses.iter().map(|violation| violation.clause).collect();
-        assert_eq!(clauses, ["I1.a"], "one read alone judges a joined state");
+        assert_eq!(clauses, ["I1.b"], "the spool has acknowledged the event");
         calls.set(0);
         assert_eq!(world.settled(&take_one).err(), Some(Missed));
         assert_eq!(calls.get(), 2, "two reads");

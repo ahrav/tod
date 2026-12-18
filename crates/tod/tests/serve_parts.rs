@@ -1,3 +1,6 @@
+#[path = "service/parent_arms.rs"]
+mod parent_arms;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
@@ -601,15 +604,8 @@ mod sv_02_args_refused_line {
     const READS: [(&str, &str); 1] =
         [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
 
-    /// `two_arms` accepts line breaks within the load and drill call sites. Outside tests, the helper definition and
-    /// those two sites must account for all four `parent` matches.
     fn two_arms(text: &str) -> bool {
-        let kept: String = outside_tests(text).split_whitespace().collect();
-        let one = |site: &str| kept.matches(site).count() == 1;
-        let helper = "fnparent()->PathBuf{load::parent(std::env::var_os(\"TMPDIR\"))}";
-        let load = "load::run(name,&parent())";
-        let drill = "drill::world::run(name,drill::seed(),&parent(),";
-        kept.matches("parent").count() == 4 && one(helper) && one(load) && one(drill)
+        crate::parent_arms::two_arms(&outside_tests(text))
     }
 
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
@@ -667,6 +663,7 @@ mod sv_02_args_refused_line {
         let third = format!("{main}\nfn other() {{\n    let _ = status(&parent());\n}}\n");
         assert!(!two_arms(&third), "a third caller of parent() is refused");
         let swapped = main.replace("drill::world::run(", "operator::run(");
+        crate::parent_arms::check_relocations(main, two_arms);
         assert!(
             !two_arms(&swapped),
             "a caller outside the drill arm is refused"
