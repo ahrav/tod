@@ -26,7 +26,7 @@ impl Case {
     pub fn new(name: &str) -> Self {
         let root =
             fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root resolves");
-        let scratch = Scratch::fresh(&root, name).expect("a new case directory");
+        let scratch = Scratch::new(&root, name).expect("a new case directory");
         let dir = scratch.path().to_path_buf();
         let made = fs::symlink_metadata(&dir).expect("the case directory reads");
         Self {

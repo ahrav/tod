@@ -90,18 +90,20 @@ From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
 - "A step is one act of the script: an append to the spool, a call of a kernel verb or a health reading." In its
   place: a step is one of those acts, or the holder's start, report and kill, which the drill observes as one step.
 
-The drill and its shared service-test fixture use `stores::Scratch::fresh`. A directory name includes the case
-name, process id, per-process serial number and attempt number. Exclusive directory creation decides whether
-the name is available. An occupied name stays untouched. This replaces the time field for these callers in:
+The drill's world and the unit fixtures of `crates/tod/src/drill/kill.rs` and `crates/tod/src/drill/world.rs`
+use `stores::Scratch::fresh`. A directory name includes the case name, process id, per-process serial number and
+attempt number. Exclusive directory creation decides whether the name is available. An occupied name stays
+untouched. This replaces the time field for these callers in:
 
 - `40-each-run-of-a-bench-or-an-on-disk-case-makes-a-scratch-direc.md`: "process id, the time in nanoseconds
   since the epoch and a count that rises with each call in the process."
-- `216-the-service-s-cases-remove-their-case-directory-whole.md`: "a new name that holds the case, the process
-  id, the time and a count".
 
-Benchmarks keep the timestamped names from `stores::Scratch::new`.
+Benchmarks and the service's shared fixture, `Case::new` of `crates/tod/tests/service/case.rs`, keep the
+timestamped names from `stores::Scratch::new`, so the service's cases keep the directory names they had, and the
+sentences of `216-the-service-s-cases-remove-their-case-directory-whole.md` and
+`221-the-drill-s-cases-remove-their-case-directory-whole.md` on that fixture stand as landed.
 
-Three related descriptions change with these rules:
+Two related descriptions change with these rules:
 
 - `221-the-command-drill-its-words-its-statuses-and-its-line.md`: "the drill's end condition, which judges a
   script that reached its end, is not called." For `kill-after-accept` behind a seen kill, a script that an
@@ -120,5 +122,3 @@ Three related descriptions change with these rules:
 - `221-a-drill-s-directory-and-its-world.md`: "One function builds the snapshot that the judge reads,
   `World::snapshot`." `World::observe` and `World::snapshot` share `World::read`; observation forwards cursor
   overrun evidence to the judge even when the read rejects the snapshot.
-- `221-the-drill-s-cases-remove-their-case-directory-whole.md`: "with `stores::Scratch::new`" becomes
-  "with `stores::Scratch::fresh`" for `support::Case::new`. The identity check and removal stay the same.
