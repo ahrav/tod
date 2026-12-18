@@ -1143,24 +1143,37 @@ mod ep_8_operator_answer_is_the_command {
         let (entered, waiting) = mpsc::channel();
         *served.calls.refuse_commit.lock().unwrap() = Some(Box::new(move || {
             entered.send(()).unwrap();
-            release.recv().unwrap();
+            release
+                .recv_timeout(support::DEADLINE)
+                .expect("the case releases the commit");
         }));
         let mut peer = served.peer();
+        let guard = Some(support::DEADLINE);
+        peer.sock.set_read_timeout(guard).expect("the hang guard");
+        peer.sock.set_write_timeout(guard).expect("the hang guard");
         use std::io::{Read, Write};
         peer.write_all(&request).unwrap();
         peer.flush().unwrap();
-        waiting.recv().unwrap();
+        waiting
+            .recv_timeout(support::DEADLINE)
+            .expect("the handler enters the commit");
         peer.sock.set_nonblocking(true).unwrap();
         let observed = peer.read(&mut [0; 1]);
         peer.sock.set_nonblocking(false).unwrap();
         proceed.send(()).unwrap();
         assert_eq!(observed.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         let mut response = Vec::new();
-        let _ = peer.read_to_end(&mut response);
+        let read = peer.read_to_end(&mut response);
+        let late = |error: &std::io::Error| {
+            use std::io::ErrorKind::{TimedOut, WouldBlock};
+            matches!(error.kind(), WouldBlock | TimedOut)
+        };
+        assert!(!read.as_ref().is_err_and(late), "the hang guard ran out");
         let (exit, out, err) = ran(&response);
-        assert_ne!(exit, 0);
+        assert_eq!(exit, 1);
         assert!(out.is_empty());
-        assert_eq!(err.len(), 1);
+        let line = "tod pause: the commit's outcome is unknown; tod status shows whether the store is paused";
+        assert_eq!(err, [line]);
         assert_eq!(ran(&served.exchange(&request)).0, 0);
         served.close();
         case.finish();
