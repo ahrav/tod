@@ -975,9 +975,8 @@ fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(),
         class: ErrorClass::Busy,
         code: rusqlite::ffi::SQLITE_BUSY,
     };
-    let (0, frames, _) =
-        store::row(connection, store::NOOP).map_err(OpenError::engine(EMPTY_LOG))?
-    else {
+    let engine = OpenError::engine(EMPTY_LOG);
+    let (0, frames, _) = store::row(connection, store::NOOP).map_err(&engine)? else {
         return Err(HELD);
     };
     let page: i64 = scalar(connection, "PRAGMA main.page_size", EMPTY_LOG)?;
@@ -986,18 +985,10 @@ fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(),
     let require = |kept: bool| kept.then_some(()).ok_or(OpenError::setting(EMPTY_LOG));
     let begun = match connection.execute_batch("BEGIN IMMEDIATE") {
         Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Err(HELD),
-        begun => begun.map_err(OpenError::engine(EMPTY_LOG)),
+        begun => begun.map_err(&engine),
     };
     let state = connection.transaction_state(Some(rusqlite::MAIN_DB));
-    let write = || {
-        let (end, mut piece) = (end.min(log.metadata()?.len()), vec![0; PIECE]);
-        for at in (0..end).step_by(PIECE) {
-            piece.truncate(usize::try_from(end - at).unwrap_or(PIECE));
-            log.read_exact_at(&mut piece, at)?;
-            log.write_all_at(&piece, at)?;
-        }
-        sync(log)
-    };
+    let write = || rewrite_prefix(log, end.min(log.metadata()?.len())).and_then(|()| sync(log));
     let locked = begun.and(require(state == Ok(TransactionState::Write)));
     let written = locked.and_then(|()| write().map_err(OpenError::io(SYNC_LOG)));
     let roll = || match connection.is_autocommit() {
@@ -1005,8 +996,18 @@ fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(),
         false => connection.execute_batch("ROLLBACK"),
     };
     let rolled = roll().or_else(|error| roll().or(Ok(())).and(Err(error)));
-    let rolled = rolled.map_err(OpenError::engine(EMPTY_LOG));
-    written.and(rolled).and(require(connection.is_autocommit()))
+    let idle = require(connection.is_autocommit());
+    written.and(rolled.map_err(engine)).and(idle)
+}
+
+fn rewrite_prefix(log: &impl FileExt, end: u64) -> std::io::Result<()> {
+    let mut piece = vec![0; PIECE];
+    for at in (0..end).step_by(PIECE) {
+        piece.truncate(usize::try_from(end - at).unwrap_or(PIECE));
+        log.read_exact_at(&mut piece, at)?;
+        log.write_all_at(&piece, at)?;
+    }
+    Ok(())
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.

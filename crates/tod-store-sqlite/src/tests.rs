@@ -6895,10 +6895,6 @@ mod directory_sync {
             thread_io("wchar")
         }
 
-        fn write_calls_by_this_thread() -> Option<u64> {
-            thread_io("syscw")
-        }
-
         fn thread_io(field: &str) -> Option<u64> {
             let read = fs::read_to_string("/proc/thread-self/io");
             let found = read.as_deref().ok().and_then(|text| {
@@ -7099,72 +7095,35 @@ mod directory_sync {
 
         #[test]
         fn the_second_write_puts_back_no_piece_longer_than_1_mib() {
-            const MIB: u64 = 1 << 20;
-            let dir = closed_store("second-write-piece-bound");
-            let writer = connect(&dir);
-            writer
-                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-                .expect("hold the close checkpoint");
-            let writer = SqliteStore::from_connection(writer, clock()).expect("the writer");
-            for draw in 2..=5 {
-                writer.commit(one(draw)).expect("commit a large record");
+            use std::cell::Cell;
+
+            const MIB: usize = 1 << 20;
+            #[derive(Default)]
+            struct ShortFile {
+                read: Cell<u64>,
+                written: Cell<u64>,
             }
-            let (_, frames, _) = reading(live(&writer.raw()));
-            let page = setting(&writer, "main.page_size");
-            drop(writer);
-            let covered = u64::try_from(32 + frames * (24 + page)).expect("a frame count");
-            let length = 2 * MIB + 1;
-            assert!(
-                covered > length,
-                "the log's frames reach past the file's end: {covered}"
-            );
-            let made = File::options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(dir.join("pieces"));
-            let file = made.expect("make a file beside the store");
-            file.set_len(length)
-                .expect("give the file 2 MiB and one byte");
-            let mut connection = connect(&dir);
-            let start = Arc::new(Mutex::new(None));
-            let began = Arc::clone(&start);
-            let hook = move |context: AuthContext<'_>| {
-                if let AuthAction::Transaction {
-                    operation: TransactionOperation::Begin,
-                } = context.action
-                {
-                    *began.lock().expect("the start") = Some(write_calls_by_this_thread());
+            impl FileExt for ShortFile {
+                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    assert_eq!(at, self.read.get(), "next read offset");
+                    assert!(bytes.len() <= MIB);
+                    self.read.set(at + bytes.len() as u64);
+                    Ok(bytes.len())
                 }
-                Authorization::Allow
-            };
-            connection
-                .authorizer(Some(hook))
-                .expect("install the authorizer");
-            let calls = std::cell::Cell::new(None);
-            let sync = |handle: &File| {
-                calls.set(Some(write_calls_by_this_thread()));
-                handle.sync_all()
-            };
-            let answer = crate::rewrite(&connection, &file, &sync);
-            assert_eq!(
-                answer,
-                Ok(()),
-                "the second write over a file of 2 MiB and one byte"
-            );
-            let start = start.lock().expect("the start").take();
-            let start = start.expect("the hook saw the second write's BEGIN");
-            match (start, calls.get().expect("the file's sync ran")) {
-                (Some(start), Some(calls)) => assert_eq!(
-                    calls.checked_sub(start),
-                    Some(3),
-                    "the write calls between the second write's BEGIN and the file's sync: two pieces of 1 MiB and one of a byte"
-                ),
-                _ => assert!(no_proc_io(), "a reading of the write calls failed"),
+
+                fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+                    assert_eq!(at, self.written.get(), "next write offset");
+                    assert!(bytes.len() <= MIB);
+                    assert!(at + bytes.len() as u64 <= self.read.get());
+                    let accepted = bytes.len().min(MIB / 2);
+                    self.written.set(at + accepted as u64);
+                    Ok(accepted)
+                }
             }
-            drop(connection);
-            fs::remove_file(dir.join("pieces")).expect("remove the file beside the store");
-            remove(&dir);
+            let file = ShortFile::default();
+            let end = 2 * MIB as u64 + 4097;
+            crate::rewrite_prefix(&file, end).expect("rewrite with short writes");
+            assert_eq!((file.read.get(), file.written.get()), (end, end));
         }
 
         #[test]
