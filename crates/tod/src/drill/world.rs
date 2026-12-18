@@ -290,7 +290,6 @@ mod tests {
         Alert, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind, Key, Operation,
         OperationId, Position, Receipt, ScopeId, Serves, TaskId, Timestamp, WaitState,
     };
-
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_store_sqlite::HostClock;
 
